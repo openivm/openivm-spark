@@ -35,7 +35,8 @@ final class RefreshSqlLog private (
     val viewName: String,
     val mode: String, // "create" or "refresh"
     private val active: Boolean,
-    private val exportInvocation: Option[QueryLogExport.Invocation]
+    private val exportInvocation: Option[QueryLogExport.Invocation],
+    private val privateCapture: Option[PrivateStatementCapture.Invocation]
 ) {
 
   // Per-instance, per-thread buffer. RefreshMutex serialises CREATE /
@@ -48,6 +49,9 @@ final class RefreshSqlLog private (
   private var finalOutcome = "refresh_failed"
 
   def isActive: Boolean = active
+
+  private[commands] def recordExecutedStatement(sql: String): Unit =
+    if (privateCapture.isDefined) privateCapture.get.record(sql)
 
   /** Append one row. Hot path is ~200 ns when active, zero-cost when
     * inactive. NEVER throws — telemetry must not fail the refresh.
@@ -249,12 +253,20 @@ object RefreshSqlLog {
             RefreshPerfBridge.logProfileFailure(refreshId, viewName, t)
             None
         }
-    val log = new RefreshSqlLog(spark, refreshId, viewName, mode, active, exportInvocation)
+    val log = new RefreshSqlLog(
+      spark,
+      refreshId,
+      viewName,
+      mode,
+      active,
+      exportInvocation,
+      PrivateStatementCapture.start(spark, refreshId)
+    )
     current.set(log)
     log
   }
 
   /** Inactive instance for code paths that never opt into the query log. */
   val NoOp: RefreshSqlLog =
-    new RefreshSqlLog(null, "", "", "", active = false, None)
+    new RefreshSqlLog(null, "", "", "", active = false, None, None)
 }
