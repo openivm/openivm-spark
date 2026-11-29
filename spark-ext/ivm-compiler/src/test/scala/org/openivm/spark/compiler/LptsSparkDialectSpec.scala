@@ -12,6 +12,19 @@ import org.scalatest.matchers.should.Matchers
   */
 class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
 
+  describe("native extrema argument aliases") {
+    it("restores positional arguments without interpreting nested labels or protected text") {
+      val sql = """SELECT greatest(l.lo, lo := r.lo), least("end" := l.hi, least(x, y := y)),
+                  |greatest(x, size(struct_pack(field := y))),
+                  |'least(x, y := y)' /* greatest(a, b := b) */""".stripMargin
+      val result = LptsSparkDialect.translate(sql)
+      result should include("greatest(l.lo, r.lo), least(l.hi, least(x, y))")
+      result should include("struct_pack(field := y)")
+      result should include("'least(x, y := y)' /* greatest(a, b := b) */")
+      CatalystSqlParser.parsePlan(LptsSparkDialect.translate("SELECT greatest(l.lo, lo := r.lo) FROM t"))
+    }
+  }
+
   describe("boolean WHERE predicates") {
     it("protects a parenthesized column from being parsed as a table alias") {
       val sql = """SELECT * FROM t WHERE (active);

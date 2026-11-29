@@ -1308,6 +1308,35 @@ private[compiler] object SparkFunctionShimSql {
     }
   }
 
+  private val BoundArgumentLabel = """\s*(?:[A-Za-z_][\w$]*|"(?:[^"]|"")*"|`(?:[^`]|``)*`)\s*:=\s*""".r.pattern
+
+  // DuckDB serializes expression aliases as named arguments even for these
+  // variadic positional builtins. Keep labels inside other calls (e.g. struct_pack).
+  private[compiler] def restorePositionalExtrema(sql: String): String = {
+    if (!sql.contains(":=")) return sql
+    val label = BoundArgumentLabel.matcher(sql)
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      val call = parseFunctionCallAt(sql, i, "greatest").orElse(parseFunctionCallAt(sql, i, "least"))
+      call
+        .filter { _ =>
+          var before = i - 1
+          while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
+          before < 0 || sql.charAt(before) != '.'
+        }
+        .flatMap { fn =>
+          splitTopLevelArgs(sql, fn).map { ranges =>
+            val args = ranges.map { case (start, end) =>
+              label.region(start, end)
+              val exprStart = if (label.lookingAt()) label.end() else start
+              val leading   = if (exprStart == start) "" else sql.substring(start, end).takeWhile(_.isWhitespace)
+              leading + restorePositionalExtrema(sql.substring(exprStart, end))
+            }
+            fn.closeParen + 1 -> (sql.substring(i, fn.openParen + 1) + args.mkString(",") + ")")
+          }
+        }
+    }
+  }
+
   private def splitTopLevelArgs(sql: String, call: FunctionCall): Option[Seq[(Int, Int)]] = {
     val args     = scala.collection.mutable.ArrayBuffer.empty[(Int, Int)]
     var depth    = 1
