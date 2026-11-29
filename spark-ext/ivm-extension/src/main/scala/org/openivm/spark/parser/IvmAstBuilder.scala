@@ -316,7 +316,9 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       ifNotExists,
       provider,
       queryText,
-      clusterColumns(ctx)
+      clusterColumns(ctx),
+      partitionColumns =
+        Option(ctx.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName))
     )
   }
 

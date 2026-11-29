@@ -98,6 +98,45 @@ class ClusterByCreateSpec extends IvmParitySpecBase("cluster-by-create") with In
   private def replaceWhereWriterCounter(suffix: String): Long =
     OpenIvmMetrics.counter(s"refresh.sql_stmt.replace_where_writer.$suffix").getCount
 
+  describe("CREATE MATERIALIZED VIEW ... PARTITIONED BY") {
+    it("retains the requested Delta partitions across an incremental refresh") {
+      sql("CREATE TABLE cbc_part_src(region STRING, day INT, amount INT) USING DELTA")
+      sql("INSERT INTO cbc_part_src VALUES ('east', 1, 10)")
+      val body  = "SELECT region, day, SUM(amount) AS total FROM cbc_part_src GROUP BY region, day"
+      val props = """TBLPROPERTIES ('openivm.contract.notNullColumns'='["region","day"]')"""
+      sql(s"CREATE MATERIALIZED VIEW cbc_part_mv $props PARTITIONED BY (day, region) AS $body")
+      mvRefreshType("cbc_part_mv") shouldBe RefreshTypeCode.AggregateGroup
+      sql("INSERT INTO cbc_part_src VALUES ('west', 2, 25)")
+      refreshMv("cbc_part_mv")
+      val metadata = DeltaLog.forTable(spark, mvDataLocation("cbc_part_mv")).update().metadata
+      metadata.partitionColumns shouldBe Seq("day", "region")
+      metadata.schema("region").nullable shouldBe false
+      metadata.schema("day").nullable shouldBe false
+      assertMvCorrect("cbc_part_mv", body)
+    }
+  }
+
+  describe("materialized view column contracts") {
+    it("rejects NULL during initial load without publishing an empty table") {
+      sql("CREATE TABLE cbc_nn_src(id INT) USING DELTA")
+      sql("INSERT INTO cbc_nn_src VALUES (NULL)")
+      val ddl = """CREATE MATERIALIZED VIEW cbc_nn_mv
+                  |TBLPROPERTIES ('openivm.contract.notNullColumns'='["id"]')
+                  |AS SELECT id FROM cbc_nn_src""".stripMargin
+      val error = intercept[Exception](sql(ddl).collect())
+      Iterator
+        .iterate[Throwable](error)(_.getCause)
+        .takeWhile(_ != null)
+        .map(_.getMessage)
+        .mkString(" ")
+        .toLowerCase(Locale.ROOT) should include("not null")
+      spark.catalog.tableExists("cbc_nn_mv") shouldBe false
+      sql("UPDATE cbc_nn_src SET id = 5")
+      sql(ddl).collect()
+      assertMvCorrect("cbc_nn_mv", "SELECT id FROM cbc_nn_src")
+    }
+  }
+
   describe("CREATE MATERIALIZED VIEW ... CLUSTER BY") {
     it("clusters the Delta data table and persists the CLUSTER BY columns in metadata") {
       sql("CREATE TABLE cbc_sales (region STRING, day STRING, amount INT) USING DELTA")
