@@ -22,6 +22,25 @@ requiring Delta CDF, with opt-in CDF paths where supported.
 - [RocksDB window experiments](docs/ROCKSDB_WINDOW_EXPERIMENTS.md) records experimental measurements and their limitations.
 - [Darwin experiments](../experiments/darwin/README.md) introduces the trusted state-guard evaluator and maintained lane samples.
 
+## Materialized view storage
+
+Put table properties before the partition clause. Partition columns name
+top-level output columns and cannot be combined with `CLUSTER BY`.
+
+```sql
+CREATE MATERIALIZED VIEW sales_by_day USING delta
+TBLPROPERTIES ('openivm.contract.notNullColumns' = '["sale_day"]')
+PARTITIONED BY (sale_day)
+AS SELECT sale_day, SUM(amount) AS total FROM sales GROUP BY sale_day;
+```
+
+The optional `openivm.contract.notNullColumns` property declares physical
+Delta `NOT NULL` constraints. Its value is a JSON array of distinct, top-level
+output names. The initial load and subsequent writes must satisfy those
+constraints. A contracted load uses a typed Delta table before inserting data;
+an interrupted, unsealed load is never reused as a completed MV. Without this
+property, ordinary Delta CTAS nullability is unchanged.
+
 ## License
 
 See [LICENSE](../LICENSE).

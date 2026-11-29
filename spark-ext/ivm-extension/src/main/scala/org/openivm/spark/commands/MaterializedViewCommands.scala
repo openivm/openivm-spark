@@ -2070,14 +2070,24 @@ private[commands] object MvCommandHelper {
       querySql: String,
       managedTarget: Option[TableIdentifier] = None
   ): String = {
-    val target = managedTarget
-      .map(sqlIdent)
-      .getOrElse(s"delta.`${location.replace("`", "``")}`")
+    createDataDefinitionSql(location, clusterClause, tablePropertiesClause, managedTarget, "") + s"AS $querySql"
+  }
+
+  def physicalDataTarget(location: String, managedTarget: Option[TableIdentifier]): String =
+    managedTarget.map(sqlIdent).getOrElse(s"delta.`${location.replace("`", "``")}`")
+
+  def createDataDefinitionSql(
+      location: String,
+      layoutClause: String,
+      tablePropertiesClause: String,
+      managedTarget: Option[TableIdentifier],
+      schemaClause: String
+  ): String = {
     val locationClause = managedTarget
       .map(_ => s"LOCATION '${location.replace("'", "\\'")}' ")
       .getOrElse("")
-    s"CREATE TABLE $target USING DELTA " +
-      s"$clusterClause${tablePropertiesClause}${locationClause}AS $querySql"
+    s"CREATE TABLE ${physicalDataTarget(location, managedTarget)}$schemaClause USING DELTA " +
+      s"$layoutClause$tablePropertiesClause$locationClause"
   }
 
   def fullRefreshReplaceWhereWriterLog(location: String, querySql: String): String = {
@@ -2105,23 +2115,24 @@ private[commands] object MvCommandHelper {
 
   def recoverCreateWatermarkProperties(
       spark: SparkSession,
-      location: String
+      location: String,
+      reclaimPendingFor: Option[(TableIdentifier, TableIdentifier)] = None
   ): Option[Map[String, String]] =
     if (!DeltaTable.isDeltaTable(spark, location)) None
     else {
-      val properties = Option(
-        DeltaTable
-          .forPath(spark, location)
-          .detail()
-          .select("properties")
-          .head()
-          .getAs[Map[String, String]]("properties")
-      ).getOrElse(Map.empty)
+      val detail     = DeltaTable.forPath(spark, location).detail().select("id", "properties").head()
+      val properties = Option(detail.getAs[Map[String, String]]("properties")).getOrElse(Map.empty)
       properties.get(CreateRecoveryWatermarksMarker) match {
         case Some(value) if value.equalsIgnoreCase("true") =>
           Some(properties.filter { case (key, _) =>
             key.startsWith(MvMetadata.WatermarkKeyPrefix) || key == CdfCreateSnapshots.Property
           })
+        case Some("pending") =>
+          val (name, dataIdent) = reclaimPendingFor.getOrElse {
+            throw new IllegalStateException(s"Existing Delta path $location has a pending CREATE; refusing to reuse it")
+          }
+          reclaimPendingCreate(spark, name, dataIdent, location, detail.getAs[String]("id"))
+          None
         case _ =>
           throw new IllegalStateException(
             s"Existing Delta path $location lacks $CreateRecoveryWatermarksMarker; " +
@@ -2129,6 +2140,43 @@ private[commands] object MvCommandHelper {
           )
       }
     }
+
+  /** Called under the CREATE lock before capturing fresh source watermarks. */
+  private def reclaimPendingCreate(
+      spark: SparkSession,
+      name: TableIdentifier,
+      dataIdent: TableIdentifier,
+      location: String,
+      expectedId: String
+  ): Unit = {
+    val path                             = new Path(location)
+    val hconf                            = spark.sessionState.newHadoopConf()
+    def qualified(p: Path): java.net.URI = p.getFileSystem(hconf).makeQualified(p).toUri.normalize()
+    val target                           = qualified(path)
+    val sessionCatalog                   = "spark_catalog"
+    val catalog                          = spark.sharedState.externalCatalog
+    def hasRegistration = catalog.listDatabases().exists { db =>
+      catalog.listTables(db).exists { table =>
+        catalog.getTable(db, table).storage.locationUri.exists(uri => qualified(new Path(uri)) == target)
+      }
+    }
+    if (
+      !dataIdent.catalog.getOrElse(spark.catalog.currentCatalog()).equalsIgnoreCase(sessionCatalog) ||
+      spark.catalog.tableExists(sqlIdent(name)) || spark.catalog.tableExists(sqlIdent(dataIdent)) ||
+      MvCatalog.lookupForRelation(spark, name).isDefined ||
+      MvCatalog.list(spark).exists(m => qualified(new Path(m.location)) == target) || hasRegistration
+    )
+      throw new IllegalStateException(
+        s"Cannot establish that pending CREATE data at $location is unclaimed; refusing to remove it"
+      )
+
+    val metadata = DeltaLog.forTable(spark, path).update().metadata
+    if (metadata.id != expectedId || !metadata.configuration.get(CreateRecoveryWatermarksMarker).contains("pending"))
+      throw new IllegalStateException(s"Pending CREATE data at $location changed; refusing to remove it")
+    if (!path.getFileSystem(hconf).delete(path, true))
+      throw new java.io.IOException(s"Could not remove pending CREATE data at $location")
+    DeltaLog.invalidateCache(spark, path)
+  }
 
   /** Physical identity of a registered relation, as read back from the catalog. */
   final case class RegisteredRelation(
@@ -2429,7 +2477,8 @@ private[commands] object MvCommandHelper {
       namedRegistrationPublished && !mvMetadataPublished && {
         deltaIdentityAt(spark, location).exists { case (actualId, props) =>
           val ownedMarker =
-            props.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true"))
+            props.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true")) ||
+              (ownedDataTableId.isDefined && props.get(CreateRecoveryWatermarksMarker).contains("pending"))
           val idMatches = ownedDataTableId.forall(expected => actualId.contains(expected))
           ownedMarker && idMatches && registrationResolvesTo(spark, dataIdent, location)
         }
@@ -3096,7 +3145,8 @@ case class CreateMaterializedViewCommand(
     provider: Option[String],
     originalQueryText: String,
     clusterColumns: Seq[String] = Seq.empty,
-    publicOutputs: PublicOutputNames = PublicOutputNames.Empty
+    publicOutputs: PublicOutputNames = PublicOutputNames.Empty,
+    partitionColumns: Seq[String] = Seq.empty
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
@@ -3204,6 +3254,7 @@ case class CreateMaterializedViewCommand(
                       qualified.copy(
                         originalQueryText = mapped.physicalSql,
                         clusterColumns = qualified.clusterColumns.map(mapped.names.physical),
+                        partitionColumns = qualified.partitionColumns.map(mapped.names.physical),
                         publicOutputs = mapped.names
                       )
                     }
@@ -3691,6 +3742,8 @@ case class CreateMaterializedViewCommand(
       spark.sql(viewBodySql).queryExecution.analyzed
     }
     val physicalOutput = physicalInitialPlan.output
+    val requiredColumns =
+      MvColumnContract.resolve(spark, properties, analyzed.schema, physicalInitialPlan.schema, publicOutputs)
     val requiresPublicProjection =
       physicalOutput.size != analyzed.output.size ||
         physicalOutput.zip(analyzed.output).exists { case (physical, logical) =>
@@ -3813,7 +3866,7 @@ case class CreateMaterializedViewCommand(
       val pinnedWatermarks = MvMetadata.changeWatermarkProperties(
         pinnedVersions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
       )
-      recoverCreateWatermarkProperties(spark, dataLocation) match {
+      recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent)) match {
         case Some(recovered) =>
           pinnedWatermarks.foreach { case (key, expected) =>
             if (!recovered.get(key).contains(expected))
@@ -3922,13 +3975,19 @@ case class CreateMaterializedViewCommand(
     // A user-supplied `CLUSTER BY` (#24) overrides the window-partition
     // auto-prune columns; otherwise fall back to the window-prune behaviour.
     val effectiveClusterCols: Option[Seq[String]] =
-      if (clusterColumns.nonEmpty) Some(clusterColumns)
+      if (partitionColumns.nonEmpty) {
+        require(clusterColumns.isEmpty, "PARTITIONED BY and CLUSTER BY cannot be used together on a materialized view")
+        None
+      } else if (clusterColumns.nonEmpty) Some(clusterColumns)
       else windowClusterCols
-    val clusterClause =
-      effectiveClusterCols
-        .filter(_.nonEmpty)
-        .map(cols => s"CLUSTER BY (${cols.map(c => s"`${c.replace("`", "``")}`").mkString(", ")}) ")
-        .getOrElse("")
+    val layoutClause =
+      if (partitionColumns.nonEmpty)
+        s"PARTITIONED BY (${partitionColumns.map(c => s"`${c.replace("`", "``")}`").mkString(", ")}) "
+      else
+        effectiveClusterCols
+          .filter(_.nonEmpty)
+          .map(cols => s"CLUSTER BY (${cols.map(c => s"`${c.replace("`", "``")}`").mkString(", ")}) ")
+          .getOrElse("")
 
     val requiredDataTableProps =
       FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
@@ -3951,8 +4010,32 @@ case class CreateMaterializedViewCommand(
       if (tblProps.nonEmpty) s"TBLPROPERTIES (${tblProps.mkString(", ")}) " else ""
     val managedDataTarget =
       spark.conf.getOption("spark.openivm.managedTablesRoot").map(_.trim).filter(_.nonEmpty).map(_ => dataIdent)
-    var dataWriteSql =
-      createDataWriteSql(dataLocation, clusterClause, tblPropsClause, viewBodySql, managedDataTarget)
+    var initialQuery = viewBodySql
+    val target       = physicalDataTarget(dataLocation, managedDataTarget)
+    val declareSchema =
+      if (requiredColumns.isEmpty) None
+      else
+        Some {
+          // Delta CTAS makes every column nullable. Declare the schema first and let Delta
+          // enforce it during the load. An interrupted partial load must never be adopted.
+          val pendingProps = renderTableProperties(dataTableProps.updated(CreateRecoveryWatermarksMarker, "pending"))
+          createDataDefinitionSql(
+            dataLocation,
+            layoutClause,
+            s"TBLPROPERTIES (${pendingProps.mkString(", ")}) ",
+            managedDataTarget,
+            MvColumnContract.schemaClause(physicalInitialPlan.schema, requiredColumns)
+          )
+        }
+    val sealLoad =
+      declareSchema.map(_ => s"ALTER TABLE $target SET TBLPROPERTIES ('$CreateRecoveryWatermarksMarker'='true')")
+    def loadSql: String = if (declareSchema.isEmpty)
+      createDataWriteSql(dataLocation, layoutClause, tblPropsClause, initialQuery, managedDataTarget)
+    else {
+      val columns = physicalOutput.map(a => s"`${a.name.replace("`", "``")}`").mkString(", ")
+      s"INSERT INTO $target ($columns) $initialQuery"
+    }
+    def dataWriteSql: String = (declareSchema.toSeq ++ Seq(loadSql) ++ sealLoad.toSeq).mkString(";\n")
     val catalogRegistrationSql =
       createCatalogRegistrationSql(dataIdent, dataLocation)
     val preexistingCatalogRegistration = profile.timeStep("create_validate_catalog_registration") {
@@ -4023,25 +4106,13 @@ case class CreateMaterializedViewCommand(
                 groupedInitial.foreach { initial =>
                   val temp = "openivm_grouped_initial_" + UUID.randomUUID().toString.replace("-", "")
                   initial.rows.createOrReplaceTempView(temp); groupedInitialView = Some(temp)
-                  dataWriteSql = createDataWriteSql(
-                    dataLocation,
-                    clusterClause,
-                    tblPropsClause,
-                    s"SELECT * FROM `$temp`",
-                    managedDataTarget
-                  )
+                  initialQuery = s"SELECT * FROM `$temp`"
                 }
                 if (groupedInitial.isEmpty) cdfCreateSnapshots.foreach { snapshots =>
                   val temp = "openivm_cdf_initial_" + UUID.randomUUID().toString.replace("-", "")
                   snapshots.initialRows(spark, physicalInitialPlan).createOrReplaceTempView(temp)
                   cdfInitialView = Some(temp)
-                  dataWriteSql = createDataWriteSql(
-                    dataLocation,
-                    clusterClause,
-                    tblPropsClause,
-                    s"SELECT * FROM `$temp`",
-                    managedDataTarget
-                  )
+                  initialQuery = s"SELECT * FROM `$temp`"
                 }
                 val ctasStmtKind = RefreshPerf.classify(dataWriteSql, "")
                 var attempt      = 0
@@ -4056,8 +4127,15 @@ case class CreateMaterializedViewCommand(
                     groupedInitial.foreach(_.verifySources(spark))
                     val dataWriteT0 = System.nanoTime()
                     val dataWriteOutcome =
-                      try Right(spark.sql(dataWriteSql))
-                      catch { case t: Throwable => Left(t) }
+                      try {
+                        declareSchema.foreach { ddl =>
+                          spark.sql(ddl)
+                          writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
+                        }
+                        val load = spark.sql(loadSql)
+                        sealLoad.foreach(spark.sql(_))
+                        Right(load)
+                      } catch { case t: Throwable => Left(t) }
                     dataWriteMs = (System.nanoTime() - dataWriteT0) / 1000000L
                     dataWriteOutcome match {
                       case Right(df) =>
@@ -4065,7 +4143,7 @@ case class CreateMaterializedViewCommand(
                         attemptSucceeded = true
                         done = true
                       case Left(t)
-                          if attempt < 3 &&
+                          if requiredColumns.isEmpty && attempt < 3 &&
                             isCtasCleanupMissingTarget(t, dataIdent.identifier, dataLocation) =>
                         attempt += 1
                         try Thread.sleep(100L * attempt)
@@ -4100,6 +4178,7 @@ case class CreateMaterializedViewCommand(
           }
 
           CommandConcurrencyInjection.maybePauseAfterCreateDataWrite()
+          MvColumnContract.verify(spark, dataLocation, requiredColumns, partitionColumns)
 
           // CREATE POST: strictly after the successful CTAS retry loop and before
           // catalog registration / metadata publication. Re-read each pinned

@@ -99,8 +99,8 @@ private[spark] object SourceChangeLedger extends Logging {
       captureCommittedChanges: Boolean = false
   ): Seq[StagingDelta] =
     DeltaTableVersion.deltaLogOption(spark, baseTable).flatMap(log => position(log).map(log -> _)) match {
-      case None if captureCommittedChanges =>
-        throw new IllegalStateException(s"Cannot capture committed MERGE changes for missing Delta table $baseTable")
+      case None if captureCommittedChanges || deltas.isEmpty =>
+        throw new IllegalStateException(s"Cannot capture committed changes for missing Delta table $baseTable")
       case None =>
         deltas.foreach(StagingCatalog.record(spark, _))
         deltas
@@ -124,7 +124,8 @@ private[spark] object SourceChangeLedger extends Logging {
         publish(spark, baseTable, after, captured)
         captured
       case Some((_, after))
-          if before.exists(start => start.tableId == after.tableId && start.version + 1L == after.version) =>
+          if deltas.nonEmpty && before
+            .exists(start => start.tableId == after.tableId && start.version + 1L == after.version) =>
         publish(spark, baseTable, after, deltas)
         deltas
       case Some((log, after)) =>

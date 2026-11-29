@@ -65,6 +65,7 @@ private[spark] object SparkExpressionPrepass {
     "replace",
     "date_add",
     "date_sub",
+    "make_date",
     "to_date",
     "to_timestamp",
     "concat",
@@ -316,7 +317,6 @@ private[spark] object SparkExpressionPrepass {
             case _ => None
           }
         } else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
-        else if (name == "date_format" && !canTemplate(f)) None
         else resultTypes.get(name)
       case _ => None
     }
@@ -609,6 +609,11 @@ private[spark] object SparkExpressionPrepass {
           args =>
             s"named_struct(${names.zip(values).flatMap { case (name, value) => Seq(name, value(args)) }.mkString(", ")})"
         )
+      // Keep a constant format and its date expression in Spark SQL, even when they contain
+      // builtins outside the template allowlist. DuckDB cannot fold Spark date patterns.
+      case f: UnresolvedFunction
+          if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("date_format") &&
+            f.arguments.forall(isSparkConstant) =>
       case f: UnresolvedFunction =>
         if (
           f.nameParts.size != 1 || !allowedFunctions.contains(f.nameParts.head.toLowerCase(Locale.ROOT)) ||
@@ -650,5 +655,25 @@ private[spark] object SparkExpressionPrepass {
       result ++= sql.substring(offset, span.end)
       result.toString
     }
+  }
+
+  private def isSparkConstant(expr: Expression): Boolean = {
+    if (
+      expr.exists {
+        case _: UnresolvedAttribute | _: SubqueryExpression => true
+        case _                                              => false
+      }
+    ) return false
+    val bound = expr.transformUp {
+      case f: UnresolvedFunction
+          if f.nameParts.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls &&
+            f.arguments.forall(_.resolved) &&
+            FunctionRegistry.builtin.functionExists(FunctionIdentifier(f.nameParts.head.toLowerCase(Locale.ROOT))) =>
+        FunctionRegistry.builtin.lookupFunction(
+          FunctionIdentifier(f.nameParts.head.toLowerCase(Locale.ROOT)),
+          f.arguments
+        )
+    }
+    bound.resolved && bound.deterministic && bound.foldable
   }
 }

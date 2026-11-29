@@ -25,6 +25,21 @@ abstract class CompileBridgeDateFunctionsScenarios extends IvmParitySpecBase("co
     meta.refreshTypeName should not equal "FULL_REFRESH"
   }
 
+  describe("compile-bridge shim: positional timestamp extrema") {
+    it("preserves GREATEST and LEAST through initial load and refresh") {
+      sql("CREATE TABLE cbdf_extrema_src (k INT, t TIMESTAMP, u TIMESTAMP) USING DELTA")
+      sql("INSERT INTO cbdf_extrema_src VALUES (1, TIMESTAMP '2024-01-01', TIMESTAMP '2024-01-03')")
+      val body = "SELECT k, greatest(t,u) AS hi, least(t,u) AS lo FROM cbdf_extrema_src"
+      val mv   = "cbdf_extrema_mv"
+      sql(s"CREATE MATERIALIZED VIEW $mv AS $body")
+      assertIncremental(mv)
+      assertMvCorrect(mv, body)
+      sql("INSERT INTO cbdf_extrema_src VALUES (2, TIMESTAMP '2024-01-04', NULL)")
+      refreshMv(mv)
+      assertMvCorrect(mv, body)
+    }
+  }
+
   describe("compile-bridge shim: date arithmetic") {
     it("preserves date offsets and nulls through incremental refresh") {
       sql("CREATE TABLE cbdf_offset_src (id INT, d DATE, n INT) USING DELTA")
