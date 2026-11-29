@@ -62,15 +62,20 @@ class IvmDmlInterceptorRule(session: SparkSession) extends Rule[LogicalPlan] wit
       // -----------------------------------------------------------------------
       // INSERT — pre-read staging: capture incoming rows before write
       // -----------------------------------------------------------------------
-      case a: AppendData =>
+      case a: AppendData if a.table.resolved && a.query.resolved =>
         val tableName  = extractTableName(a.table)
         val dependents = dependentMvs(tableName)
         if (tableName.isEmpty || dependents.isEmpty) a
         else {
           requireCommittedTarget(a.table, tableName)
-          val sp  = stagingPath(tableName, "INSERT")
-          val ops = Seq((a.query, sp, "INSERT"))
-          StagedDmlNode(a, ops, tableName, dependentMaterializedViews = dependents)
+          // For INSERT with omitted target columns the input is not the committed row:
+          // Delta supplies nulls, defaults or generated values. Stage the appended files.
+          if (a.query.output.size < a.table.output.size)
+            StagedDmlNode(a, Seq.empty, tableName, dependentMaterializedViews = dependents)
+          else {
+            val sp = stagingPath(tableName, "INSERT")
+            StagedDmlNode(a, Seq((a.query, sp, "INSERT")), tableName, dependentMaterializedViews = dependents)
+          }
         }
 
       // -----------------------------------------------------------------------
