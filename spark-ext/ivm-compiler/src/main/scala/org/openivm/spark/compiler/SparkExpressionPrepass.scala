@@ -65,6 +65,7 @@ private[spark] object SparkExpressionPrepass {
     "replace",
     "date_add",
     "date_sub",
+    "make_date",
     "to_date",
     "to_timestamp",
     "concat",

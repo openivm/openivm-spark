@@ -82,6 +82,24 @@ abstract class DateFormatGroupRecomputeScenarios extends IvmParitySpecBase("date
     assertMvCorrect("dfgr_mv", query)
   }
 
+  it("preserves both formatted MAKE_DATE bounds during guarded projection refresh") {
+    spark.conf.set("spark.openivm.stateSync.async.enabled", "false")
+    val hash = "0123456789abcdef0123456789abcdef"
+    sql("CREATE TABLE dfgr_bounds_src (k STRING, spare STRING, day STRING) USING DELTA")
+    sql("INSERT INTO dfgr_bounds_src(k,day) VALUES ('a','20240221')")
+    val body = """SELECT k, spare, day FROM dfgr_bounds_src
+      |WHERE day >= date_format(date_sub(make_date(2024,2,29),364),'yyyyMMdd')
+      |AND day <= date_format(make_date(2024,2,29),'yyyyMMdd')""".stripMargin
+    sql(s"""CREATE MATERIALIZED VIEW dfgr_bounds_mv
+      |TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
+      |PARTITIONED BY(day) AS $body""".stripMargin)
+    assertMvCorrect("dfgr_bounds_mv", body)
+    sql("INSERT INTO dfgr_bounds_src(k,day) VALUES ('lo','20230302'),('hi','20240229'),('out','20240301')")
+    val receipt = sql(s"REFRESH MATERIALIZED VIEW dfgr_bounds_mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect("dfgr_bounds_mv", body)
+  }
+
   it("preserves Spark date formats for constant expressions") {
     sql("CREATE TABLE dfgr_const_source (id INT) USING DELTA")
     sql("INSERT INTO dfgr_const_source VALUES (1)")
