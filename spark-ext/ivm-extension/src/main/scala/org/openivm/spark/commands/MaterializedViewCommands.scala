@@ -4122,10 +4122,15 @@ case class CreateMaterializedViewCommand(
                       try {
                         declareSchema.foreach { ddl =>
                           spark.sql(ddl)
+                          sqlLog.recordExecutedStatement(ddl)
                           writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
                         }
                         val load = spark.sql(loadSql)
-                        sealLoad.foreach(spark.sql(_))
+                        sqlLog.recordExecutedStatement(loadSql)
+                        sealLoad.foreach { ddl =>
+                          spark.sql(ddl)
+                          sqlLog.recordExecutedStatement(ddl)
+                        }
                         Right(load)
                       } catch { case t: Throwable => Left(t) }
                     dataWriteMs = (System.nanoTime() - dataWriteT0) / 1000000L
@@ -4206,6 +4211,7 @@ case class CreateMaterializedViewCommand(
                 var publicationSucceeded = false
                 try {
                   spark.sql(catalogRegistrationSql)
+                  sqlLog.recordExecutedStatement(catalogRegistrationSql)
                   // The registration must resolve to the exact Delta table this
                   // operation just wrote — same path AND same Delta metadata.id.
                   // A managed catalog that relocated or substituted the relation
@@ -4299,6 +4305,7 @@ case class CreateMaterializedViewCommand(
             var viewSucceeded = false
             try {
               spark.sql(viewSql)
+              sqlLog.recordExecutedStatement(viewSql)
               createdPublicView = spark.table(sqlIdent(name)).queryExecution.analyzed.collectFirst { case view: View =>
                 view.desc
               }
@@ -6432,6 +6439,7 @@ case class RefreshMaterializedViewCommand(
                               .mode("overwrite")
                               .option("replaceWhere", "true")
                               .save(meta.location)
+                            sqlLog.recordExecutedStatement(fullRefreshSql)
                           }
                         }
                         OpenIvmMetrics.recordWriterMetricsUnavailable(kind)
@@ -7372,6 +7380,7 @@ case class RefreshMaterializedViewCommand(
                       }
                       result -> rows
                     }
+                    sqlLog.recordExecutedStatement(sql)
                     recordPlanMetrics(df, kind)
                     val ms = (System.nanoTime() - t0) / 1000000L
                     sqlLog.record("rewritten_stmt", qOrder, 0, kind, sql, ms)
@@ -7577,6 +7586,7 @@ case class RefreshMaterializedViewCommand(
                           (rows, FusedProjectionScratch(scratchView, hasRetracts, allPositive, partitions))
                         }
                         val elapsedMs = (System.nanoTime() - t0) / 1000000L
+                        sqlLog.recordExecutedStatement(selectBody)
                         advanceStmtCounterPast(0)
                         RefreshPerf.logStmt(
                           refreshId,
@@ -8348,6 +8358,7 @@ case class RefreshMaterializedViewCommand(
                             val result = spark.sql(deleteSql)
                             result -> result.collect()
                           }
+                          sqlLog.recordExecutedStatement(deleteSql)
                           recordPlanMetrics(df, "delete")
                           val ms = (System.nanoTime() - t0) / 1000000L
                           sqlLog.record(
@@ -8643,6 +8654,7 @@ case class RefreshMaterializedViewCommand(
             catch { case _: Throwable => () }
             try {
               spark.sql(dropSql)
+              sqlLog.recordExecutedStatement(dropSql)
             } catch {
               case _: Throwable =>
                 dropSucceeded = false

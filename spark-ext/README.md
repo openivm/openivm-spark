@@ -17,6 +17,24 @@ requiring Delta CDF, with opt-in CDF paths where supported.
 - [Standalone streaming tables](docs/STREAMING_TABLES.md) covers streaming sources, managed targets and status polling.
 - [Completed execution telemetry](docs/EXECUTION_TELEMETRY.md) defines synchronous export and generated-action diagnostics.
 - [Bounded telemetry queue](docs/BOUNDED_TELEMETRY_QUEUE.md) explains the optional best-effort mirror, trace interpretation and health counters.
+
+For a trusted, local benchmark driver only, set the startup configuration
+`spark.openivm.telemetry.privateStatementDir` to a fresh absolute local directory
+owned by the driver with mode `0700`. Capture is off by default and requires a
+`dbt-bench-<32 lowercase hex>` request ID (`openivm.request_id` local property,
+or `spark.openivm.request_id` session configuration). Keep this directory out of
+shared logs, uploads and exports, and delete it after the run. Do not enable
+capture for inputs that may contain secrets.
+
+Capture writes up to 8,192 immutable UUID-named `.json` files with mode `0600`.
+Each v1 `executed` record contains the request and refresh IDs, a zero-based
+sequence scoped to that refresh, and the submitted SQL for an observed
+successful execution boundary. Oversize SQL (over 65,536 UTF-8 bytes) and
+potentially sensitive SQL are omitted with `text_status` set to `truncated` or
+`unavailable`. This is best-effort, not an audit log: failures, operations with
+no SQL statement, and uninstrumented helpers are not captured. A surrounding
+Spark execution ID cannot identify nested SQL, so these records do not claim
+execution IDs or timing/stage ownership.
 - [SQL insights](docs/SQL_INSIGHTS.md) documents request-scoped SQL capture and query-hash annotations.
 - [SQL log export](docs/QUERY_LOG_EXPORT.md) documents the request-scoped JVM export API.
 - [RocksDB window experiments](docs/ROCKSDB_WINDOW_EXPERIMENTS.md) records experimental measurements and their limitations.
