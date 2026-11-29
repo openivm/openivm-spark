@@ -117,6 +117,29 @@ class ClusterByCreateSpec extends IvmParitySpecBase("cluster-by-create") with In
   }
 
   describe("materialized view column contracts") {
+    it("rebuilds pending CREATE data only after its catalog registration is absent") {
+      val name     = "cbc_pending_mv"
+      val location = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/") + s"/_ivm/views/$name"
+      val target   = s"delta.`$location`"
+      val body     = "SELECT id FROM cbc_pending_src"
+      val contract = """TBLPROPERTIES ('openivm.contract.notNullColumns'='["id"]')"""
+      val ddl      = s"CREATE MATERIALIZED VIEW $name $contract AS $body"
+      sql("CREATE TABLE cbc_pending_src(id INT) USING DELTA")
+      sql("INSERT INTO cbc_pending_src VALUES (12), (12)")
+      sql(s"CREATE TABLE $target (id INT NOT NULL) USING DELTA TBLPROPERTIES ('_ivm_create_watermarks_v1'='pending')")
+      sql(s"INSERT INTO $target VALUES (99)")
+      val pendingId = DeltaLog.forTable(spark, location).update().metadata.id
+      sql(s"CREATE TABLE cbc_pending_alias USING DELTA LOCATION '$location'")
+      intercept[IllegalStateException](sql(ddl).collect()).getMessage should include("unclaimed")
+      sql("SELECT id FROM cbc_pending_alias").head().getInt(0) shouldBe 99
+      DeltaLog.forTable(spark, location).update().metadata.id shouldBe pendingId
+
+      sql("DROP TABLE cbc_pending_alias")
+      sql(ddl).collect()
+      deltaMetadataId(name) should not be pendingId
+      assertMvCorrect(name, body)
+    }
+
     it("rejects NULL during initial load without publishing an empty table") {
       sql("CREATE TABLE cbc_nn_src(id INT) USING DELTA")
       sql("INSERT INTO cbc_nn_src VALUES (NULL)")

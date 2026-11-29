@@ -2115,23 +2115,24 @@ private[commands] object MvCommandHelper {
 
   def recoverCreateWatermarkProperties(
       spark: SparkSession,
-      location: String
+      location: String,
+      reclaimPendingFor: Option[(TableIdentifier, TableIdentifier)] = None
   ): Option[Map[String, String]] =
     if (!DeltaTable.isDeltaTable(spark, location)) None
     else {
-      val properties = Option(
-        DeltaTable
-          .forPath(spark, location)
-          .detail()
-          .select("properties")
-          .head()
-          .getAs[Map[String, String]]("properties")
-      ).getOrElse(Map.empty)
+      val detail     = DeltaTable.forPath(spark, location).detail().select("id", "properties").head()
+      val properties = Option(detail.getAs[Map[String, String]]("properties")).getOrElse(Map.empty)
       properties.get(CreateRecoveryWatermarksMarker) match {
         case Some(value) if value.equalsIgnoreCase("true") =>
           Some(properties.filter { case (key, _) =>
             key.startsWith(MvMetadata.WatermarkKeyPrefix) || key == CdfCreateSnapshots.Property
           })
+        case Some("pending") =>
+          val (name, dataIdent) = reclaimPendingFor.getOrElse {
+            throw new IllegalStateException(s"Existing Delta path $location has a pending CREATE; refusing to reuse it")
+          }
+          reclaimPendingCreate(spark, name, dataIdent, location, detail.getAs[String]("id"))
+          None
         case _ =>
           throw new IllegalStateException(
             s"Existing Delta path $location lacks $CreateRecoveryWatermarksMarker; " +
@@ -2139,6 +2140,43 @@ private[commands] object MvCommandHelper {
           )
       }
     }
+
+  /** Called under the CREATE lock before capturing fresh source watermarks. */
+  private def reclaimPendingCreate(
+      spark: SparkSession,
+      name: TableIdentifier,
+      dataIdent: TableIdentifier,
+      location: String,
+      expectedId: String
+  ): Unit = {
+    val path                             = new Path(location)
+    val hconf                            = spark.sessionState.newHadoopConf()
+    def qualified(p: Path): java.net.URI = p.getFileSystem(hconf).makeQualified(p).toUri.normalize()
+    val target                           = qualified(path)
+    val sessionCatalog                   = "spark_catalog"
+    val catalog                          = spark.sharedState.externalCatalog
+    def hasRegistration = catalog.listDatabases().exists { db =>
+      catalog.listTables(db).exists { table =>
+        catalog.getTable(db, table).storage.locationUri.exists(uri => qualified(new Path(uri)) == target)
+      }
+    }
+    if (
+      !dataIdent.catalog.getOrElse(spark.catalog.currentCatalog()).equalsIgnoreCase(sessionCatalog) ||
+      spark.catalog.tableExists(sqlIdent(name)) || spark.catalog.tableExists(sqlIdent(dataIdent)) ||
+      MvCatalog.lookupForRelation(spark, name).isDefined ||
+      MvCatalog.list(spark).exists(m => qualified(new Path(m.location)) == target) || hasRegistration
+    )
+      throw new IllegalStateException(
+        s"Cannot establish that pending CREATE data at $location is unclaimed; refusing to remove it"
+      )
+
+    val metadata = DeltaLog.forTable(spark, path).update().metadata
+    if (metadata.id != expectedId || !metadata.configuration.get(CreateRecoveryWatermarksMarker).contains("pending"))
+      throw new IllegalStateException(s"Pending CREATE data at $location changed; refusing to remove it")
+    if (!path.getFileSystem(hconf).delete(path, true))
+      throw new java.io.IOException(s"Could not remove pending CREATE data at $location")
+    DeltaLog.invalidateCache(spark, path)
+  }
 
   /** Physical identity of a registered relation, as read back from the catalog. */
   final case class RegisteredRelation(
@@ -3828,7 +3866,7 @@ case class CreateMaterializedViewCommand(
       val pinnedWatermarks = MvMetadata.changeWatermarkProperties(
         pinnedVersions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
       )
-      recoverCreateWatermarkProperties(spark, dataLocation) match {
+      recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent)) match {
         case Some(recovered) =>
           pinnedWatermarks.foreach { case (key, expected) =>
             if (!recovered.get(key).contains(expected))
