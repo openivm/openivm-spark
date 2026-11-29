@@ -21,7 +21,7 @@ private[commands] object PrivateStatementCapture {
   private val requestPattern  = """dbt-bench-[a-f0-9]{32}""".r.pattern
   private val statements      = """(?is)^\s*(?:WITH|SELECT|INSERT|MERGE|DELETE|UPDATE|CREATE|ALTER|DROP)\b""".r
   private val sensitive = (
-    """(?is)\b(?:password|passphrase|passwd|secret|token|credential|authorization|bearer|access[_-]?key|private[_-]?key|client[_-]?key|connection[_-]?string|jdbc|oauth|sas|options?)\b""" +
+    """(?is)(?<![\p{L}\p{N}])(?:password|passphrase|passwd|secret|token|credential|authorization|bearer|(?:access|private|client|api)[_-]?key|connection[_-]?string|jdbc|oauth|sas|options?)(?![\p{L}\p{N}])""" +
       """|://[^/\s]+@|[?&](?:sig|key|code)=|-----BEGIN |--|/\*"""
   ).r
   private val mapper             = new ObjectMapper()

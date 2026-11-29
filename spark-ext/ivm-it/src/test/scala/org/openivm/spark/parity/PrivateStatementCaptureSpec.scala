@@ -33,7 +33,7 @@ class PrivateStatementCaptureSpec extends IvmParitySpecBase("private-statement-c
       finally paths.close()
     }
 
-    sql("CREATE TABLE psc_src(k INT, password STRING) USING DELTA")
+    sql("CREATE TABLE psc_src(k INT, api_token STRING) USING DELTA")
     sql("INSERT INTO psc_src VALUES (1, 'synthetic-sentinel')")
     val body = "SELECT k FROM psc_src"
     sql(
@@ -55,7 +55,7 @@ class PrivateStatementCaptureSpec extends IvmParitySpecBase("private-statement-c
     captured.exists(row => row.path("sql").asText().contains("INSERT INTO")) shouldBe true
     assertMvCorrect("psc_mv", body)
 
-    sql("CREATE MATERIALIZED VIEW psc_sensitive_mv AS SELECT k FROM psc_src WHERE password = 'synthetic-sentinel'")
+    sql("CREATE MATERIALIZED VIEW psc_sensitive_mv AS SELECT k FROM psc_src WHERE api_token = 'synthetic-sentinel'")
     val unavailable = records.filter(_.path("text_status").asText() == "unavailable")
     unavailable should not be empty
     all(unavailable.map(_.path("sql").isNull)) shouldBe true
