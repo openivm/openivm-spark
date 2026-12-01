@@ -4416,7 +4416,7 @@ case class CreateMaterializedViewCommand(
                   witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
                   fullSourceSnapshot
                     .filterNot(_ => reusedDeltaPath)
-                    .map(sources => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, sources))
+                    .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
               )
             )
             witnessToken.foreach(token =>
@@ -6150,7 +6150,7 @@ case class RefreshMaterializedViewCommand(
 
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
-      var fullSourceSnapshot       = Option.empty[Seq[FullSourceSnapshot.Source]]
+      var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
 
@@ -6187,8 +6187,8 @@ case class RefreshMaterializedViewCommand(
         val snapshotMeta = cleanupMeta.copy(properties =
           fullSourceSnapshot.fold(
             cleanupMeta.properties - FullSourceSnapshot.Key
-          )(sources =>
-            cleanupMeta.properties + (FullSourceSnapshot.Key -> FullSourceSnapshot.encode(dataVersion, sources))
+          )(snapshot =>
+            cleanupMeta.properties + (FullSourceSnapshot.Key -> FullSourceSnapshot.encode(dataVersion, snapshot))
           )
         )
         val replacementMeta = preparedSourceAdvance.map(_.updatedMeta(snapshotMeta, dataVersion)).orElse {

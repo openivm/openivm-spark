@@ -155,6 +155,22 @@ abstract class RefreshPolicyNoopScenarios extends IvmParitySpecBase("refresh-pol
     assertMvCorrect(view, s"SELECT k, SUM(v) AS total FROM $source GROUP BY k")
   }
 
+  it("recomputes a FULL view after a SQL session setting its rows depend on changes") {
+    val source   = s"rpn_${modeLabel}_tz_src"
+    val view     = s"rpn_${modeLabel}_tz"
+    val body     = s"SELECT k, CAST('2024-01-01 00:00:00' AS TIMESTAMP) AS observed_at FROM $source"
+    val key      = "spark.sql.session.timeZone"
+    val original = spark.conf.get(key)
+    table(source, "(1, 4), (2, 9)")
+    create(view, body, "FULL")
+    skip(view)
+    try {
+      spark.conf.set(key, if (spark.sessionState.conf.sessionLocalTimeZone == "Asia/Tokyo") "UTC" else "Asia/Tokyo")
+      recompute(view)
+      assertMvCorrect(view, body)
+      skip(view)
+    } finally spark.conf.set(key, original)
+  }
   it("skips a FULL view pinned to a source version while the live source changes") {
     val source = s"rpn_${modeLabel}_pinned_src"
     val view   = s"rpn_${modeLabel}_pinned"

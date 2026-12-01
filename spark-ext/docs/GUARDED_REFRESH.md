@@ -20,7 +20,7 @@ ordinary refresh path.
 The single result row contains `status`, `query_hash`, `target`,
 `target_table_id`, `refresh_id`, `outcome`, and `reason`. An intentional full
 refresh reports `outcome=full_refresh_executed` and `reason=policy_full`. A `FULL`-policy refresh that skips
-the recompute because its sources are unchanged reports `outcome=no_pending_deltas` and `reason=policy_full`.
+the recompute because its sources and SQL session settings are unchanged reports `outcome=no_pending_deltas` and `reason=policy_full`.
 `target` is the input identifier
 rendered with each component backtick-quoted and escaped; it is not resolved to
 a default namespace. One to three identifier components are supported; four or
