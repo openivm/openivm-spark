@@ -34,13 +34,7 @@ object WindowStateCatalog {
       db.withBatch { batch =>
         OpenIvmRocksDBBatchOps.deleteRange(db, batch, Cf, RowStart, RowEnd)
         OpenIvmRocksDBBatchOps.delete(db, batch, Cf, StampKey)
-        OpenIvmRocksDBBatchOps.deleteRange(
-          db,
-          batch,
-          Cf,
-          RocksDBCodec.utf8("grouped_distinct:v1:"),
-          RocksDBCodec.utf8("grouped_distinct:v1;")
-        )
+        GroupedDistinctState.retire(db, batch)
       }
     }
   }

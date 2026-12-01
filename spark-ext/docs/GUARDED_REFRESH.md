@@ -18,10 +18,11 @@ legacy MVs without this identity fail closed and remain usable through the
 ordinary refresh path.
 
 The single result row contains `status`, `query_hash`, `target`,
-`target_table_id`, `refresh_id`, and `outcome`. `target` is the input identifier
+`target_table_id`, `refresh_id`, `outcome`, and `reason`. An intentional full
+refresh reports `outcome=full_refresh_executed` and `reason=policy_full`. `target` is the input identifier
 rendered with each component backtick-quoted and escaped; it is not resolved to
 a default namespace. One to three identifier components are supported; four or
-more are rejected. The final three fields are null for `absent`. A guarded
+more are rejected. The final four fields are null for `absent`. A guarded
 refresh of a registered MV requires `spark.openivm.stateSync.async.enabled=false`
 and fails before writing otherwise. When a state-sync URI is configured, a
 `refreshed` result follows synchronous publication; ordinary asynchronous

@@ -78,6 +78,19 @@ abstract class RefreshPolicyScenarios extends IvmParitySpecBase("refresh-policy"
     sql(s"UPDATE $source SET k = 2, v = 8 WHERE id = 1")
     sql(s"DELETE FROM $source WHERE id = 4")
     checkChain()
+
+    for ((policy, id) <- Seq(RefreshPolicy.Incremental -> 6, RefreshPolicy.Full -> 7)) {
+      // The middle commits a new physical layout while the leaf is behind; the
+      // next leaf refresh must cross that boundary using its original watermark.
+      sql(s"INSERT INTO $source VALUES ($id, 3, 7)")
+      refresh(first, "incremental_executed")
+      changePolicy(middle, policy.sql)
+      checkPolicy(middle, policy)
+      refresh(leaf, "incremental_executed")
+      assertMvCorrect(middle, expectedGroups)
+      assertMvCorrect(leaf, grand(s"($expectedGroups) g"))
+      if (policy == RefreshPolicy.Full) checkFullState(middle, "k", "total")
+    }
   }
 
   it("rejects ineligible CREATE and ALTER without publishing a target or changing the old policy") {
@@ -143,16 +156,18 @@ abstract class RefreshPolicyScenarios extends IvmParitySpecBase("refresh-policy"
     for (policy <- Seq(RefreshPolicy.Incremental, RefreshPolicy.Full)) {
       val before   = metadata(view)
       val previous = mvDataVersion(view)
+      sql(s"INSERT INTO $source VALUES (5, 13)")
       val failure =
-        CommandConcurrencyInjection.withBeforeRefreshApply(throw new IllegalStateException("policy retry")) {
+        CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("policy retry")) {
           intercept[Exception](changePolicy(view, policy.sql))
         }
       Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).map(_.getMessage).toList should contain(
         "policy retry"
       )
-      metadata(view) shouldBe before
-      mvDataVersion(view) shouldBe previous
-      assertMvCorrect(view, body)
+      val restoredVersion = mvDataVersion(view)
+      restoredVersion should be > previous
+      metadata(view) shouldBe before.copy(lastVersion = restoredVersion)
+      assertMvCorrect(view, s"SELECT k, total FROM delta.`${before.location}` VERSION AS OF $previous")
 
       changePolicy(view, policy.sql)
       checkPolicy(view, policy)
@@ -161,6 +176,10 @@ abstract class RefreshPolicyScenarios extends IvmParitySpecBase("refresh-policy"
       changePolicy(view, policy.sql)
       metadata(view) shouldBe committed
       mvDataVersion(view) shouldBe version
+      spark.table(view).columns.toSeq shouldBe Seq("k", "total")
+      committed.properties(MvMetadata.TargetDeltaTableIdKey) shouldBe before.properties(
+        MvMetadata.TargetDeltaTableIdKey
+      )
       val full = policy == RefreshPolicy.Full
       if (full) checkFullState(view, "k", "total")
       else metadata(view).refreshType shouldBe RefreshTypeCode.AggregateGroup

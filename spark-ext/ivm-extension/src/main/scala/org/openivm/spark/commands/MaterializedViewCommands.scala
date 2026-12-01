@@ -3776,8 +3776,10 @@ case class CreateMaterializedViewCommand(
         val public = publicOutputs.publicName(column.name)
         public != public.toLowerCase(java.util.Locale.ROOT)
       } && !catalogPreservesColumnCase(spark)
+    // A policy switch may add hidden maintenance columns. Keep the public schema
+    // stable across switches without a second materialization or a new Delta ID.
     val usesBackingDataTable =
-      isHavingViewIncremental || topKViewSuffix.nonEmpty || requiresPublicProjection ||
+      forceFull || isHavingViewIncremental || topKViewSuffix.nonEmpty || requiresPublicProjection ||
         requiresCasePreservingView || publicOutputs.nonEmpty
     val dataIdent: TableIdentifier =
       if (usesBackingDataTable) dataTableId(name) else name
@@ -5411,12 +5413,25 @@ case class RefreshMaterializedViewCommand(
           s"Materialized view ${sqlIdent(name)} requires recovery before advancing source versions"
         )
       val previous = staleWitness.fold(recoveredMeta)(witness => recoveredMeta.copy(lastVersion = witness.dataVersion))
-      if (policyChange.contains(previous.refreshPolicy)) return Seq.empty
+      if (policyChange.nonEmpty) {
+        val ownership = MaterializedViewLifecycle.liveOwnership(spark, name, previous)
+        require(ownership.owned, s"Cannot change policy of $viewLabel: ${ownership.reason}")
+        require(
+          !MvCommandHelper.hasPinnedOperationGuard(spark, name),
+          s"Cannot change policy of $viewLabel during pinned recovery"
+        )
+      }
+      if (policyChange.contains(previous.refreshPolicy)) {
+        emitEnd("policy_unchanged", previous.refreshTypeName, 0)
+        return Seq.empty
+      }
       val meta               = policyChange.map(RefreshPolicyTransition.prepare(spark, previous, _)).getOrElse(previous)
       val forcedFull         = meta.refreshPolicy == RefreshPolicy.Full
       val initializingPolicy = policyChange.nonEmpty && previous.refreshPolicy == RefreshPolicy.Full
       if (policyChange.nonEmpty && !forcedFull && !initializingPolicy) {
+        require(staleWitness.isEmpty, s"Materialized view $viewLabel requires recovery before changing its policy")
         MvCatalog.upsert(spark, meta)
+        emitEnd("policy_changed", meta.refreshTypeName, 0)
         return Seq.empty
       }
       val compileRefreshType = meta.properties
@@ -5702,7 +5717,7 @@ case class RefreshMaterializedViewCommand(
 
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
-          if (initializingPolicy) Seq.empty[ChangeBatch]
+          if (initializingPolicy && !propagation.requiresDmlInterception) Seq.empty[ChangeBatch]
           else
             preparedSourceAdvance match {
               case Some(advance) =>
@@ -5846,7 +5861,7 @@ case class RefreshMaterializedViewCommand(
                 }
               try {
                 CommandConcurrencyInjection.maybeFailCatalogRepairMarkerUpsert()
-                MvCatalog.upsert(spark, meta.copy(lastVersion = restoredVersion))
+                MvCatalog.upsert(spark, previous.copy(lastVersion = restoredVersion))
               } catch {
                 case NonFatal(syncFailure) =>
                   throw markRepairRequiredAndCoherent(rebind, s"version sync failed: ${syncFailure.getMessage}")
@@ -5925,7 +5940,9 @@ case class RefreshMaterializedViewCommand(
         return Seq.empty
       }
 
-      val cdfChangeBatches = changeBatches.collect { case b: CdfChangeBatch => b }
+      val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
+      lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
+      lazy val ordinaryCdf   = cdfChangeBatches.filterNot(b => layoutBatches.contains(b.baseTable))
 
       // A CDF source whose change rows cannot be applied on top of the view's rows -- no consumed
       // version is known, or Delta no longer holds the range (VACUUM, log cleanup) -- routes this
@@ -5943,7 +5960,7 @@ case class RefreshMaterializedViewCommand(
             RefreshPerf.timePhase(refreshId, viewLabel, "cdf_change_availability") {
               CdfChangeAvailability.unavailableReasons(
                 spark,
-                cdfChangeBatches,
+                ordinaryCdf,
                 spark.conf.get(CdfChangeAvailability.ParallelSourcesKey, "false").toBoolean
               )
             }
@@ -5994,7 +6011,8 @@ case class RefreshMaterializedViewCommand(
           .map { case (source, batches) =>
             val startVersion = batches.map(_.startVersionExclusive).min
             val verdict =
-              if (cdfRebaselineReasons.contains(source)) BatchVerdict.Replace
+              if (layoutBatches.contains(source)) BatchVerdict.Mutating
+              else if (cdfRebaselineReasons.contains(source)) BatchVerdict.Replace
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
@@ -6005,7 +6023,7 @@ case class RefreshMaterializedViewCommand(
           }
 
       val canConsumeCdfWithoutWrite =
-        stateLag.isEmpty &&
+        !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh &&
           cdfChangeBatches.size == changeBatches.size &&
           cdfChangeBatches.nonEmpty
@@ -6046,6 +6064,7 @@ case class RefreshMaterializedViewCommand(
         return Seq.empty
       }
 
+      var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
@@ -6073,8 +6092,10 @@ case class RefreshMaterializedViewCommand(
         groupedWindowStateUpdate.foreach { update =>
           profile.timeStep("window_grouped_state_commit", s"version=$dataVersion") { update.commit(dataVersion) }
         }
+        if (policyChange.nonEmpty)
+          policyBaselineProperties += RefreshPolicyTransition.LayoutVersionKey -> dataVersion.toString
         val replacementMeta = preparedSourceAdvance.map(_.updatedMeta(cleanupMeta, dataVersion)).orElse {
-          if (policyChange.isDefined || policyBaselineProperties.nonEmpty)
+          if (policyChange.isDefined || forcedFull || policyBaselineProperties.nonEmpty)
             Some(cleanupMeta.copy(properties = cleanupMeta.properties ++ policyBaselineProperties))
           else None
         }
@@ -6220,6 +6241,7 @@ case class RefreshMaterializedViewCommand(
           sourceDeltaShape.values.forall(_ != DeltaShape.General)
 
       def downstreamSourceKeysForThisMv: Set[String] = {
+        if (forcedFull || initializingPolicy) return RefreshPolicyTransition.consumers(spark, previous, allMvsCached)
         val mvShortName = name.identifier
         allMvsCached
           .filterNot(_.refreshPolicy == RefreshPolicy.Full)
@@ -6247,7 +6269,7 @@ case class RefreshMaterializedViewCommand(
       // for older Delta writers that omit those metrics. Failure is conservative.
       lazy val cdfRowsInsertOnly: Boolean =
         insertOnlyAggregateShapeCandidate &&
-          !batchInsertOnly &&
+          !batchInsertOnly && layoutBatches.isEmpty &&
           cdfChangeBatches.nonEmpty &&
           cdfChangeBatches.size == changeBatches.size &&
           profile.timeStep(
@@ -6264,17 +6286,18 @@ case class RefreshMaterializedViewCommand(
           (batchInsertOnly || cdfRowsInsertOnly) &&
           changeBatches.nonEmpty
 
-      profile.appendStep(
-        "generate_refresh_sql.eligibility",
-        s"batch_insert_only=$batchInsertOnly;cdf_rows_insert_only=$cdfRowsInsertOnly;" +
-          s"insert_only_aggregate_shape_candidate=$insertOnlyAggregateShapeCandidate;" +
-          s"insert_only_aggregate=$insertOnlyAggregate;" +
-          s"requires_dml_interception=${propagation.requiresDmlInterception};" +
-          s"proven_intercept_terminal=${propagation.requiresDmlInterception && provenTerminal};" +
-          s"source_delta_shape=${sourceDeltaShape.toSeq.sortBy(_._1).mkString("|")};" +
-          s"downstream_sources=${downstreamSourceKeysForThisMv.toSeq.sorted.mkString("|")}",
-        0L
-      )
+      if (!forcedFull && !initializingPolicy)
+        profile.appendStep(
+          "generate_refresh_sql.eligibility",
+          s"batch_insert_only=$batchInsertOnly;cdf_rows_insert_only=$cdfRowsInsertOnly;" +
+            s"insert_only_aggregate_shape_candidate=$insertOnlyAggregateShapeCandidate;" +
+            s"insert_only_aggregate=$insertOnlyAggregate;" +
+            s"requires_dml_interception=${propagation.requiresDmlInterception};" +
+            s"proven_intercept_terminal=${propagation.requiresDmlInterception && provenTerminal};" +
+            s"source_delta_shape=${sourceDeltaShape.toSeq.sortBy(_._1).mkString("|")};" +
+            s"downstream_sources=${downstreamSourceKeysForThisMv.toSeq.sorted.mkString("|")}",
+          0L
+        )
 
       lazy val compileSchemas: Map[String, StructType] = freshSchemas.map { case (q, schema) =>
         q.split("\\.").last -> schema
@@ -6341,16 +6364,7 @@ case class RefreshMaterializedViewCommand(
       // FULL_REFRESH at CREATE.
       lazy val replaceBatch: Boolean =
         hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
-      if (
-        forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh || replaceBatch || stateLag.nonEmpty
-      ) {
-        val reason =
-          if (forcedFull) "policy_full"
-          else if (initializingPolicy) "policy_initialization"
-          else if (stateLag.nonEmpty) "state_lag"
-          else if (meta.refreshType == RefreshTypeCode.FullRefresh) "persisted_full_refresh"
-          else if (cdfRebaselineReasons.nonEmpty) "cdf_rebaseline"
-          else "replacement_or_unavailable_classifier"
+      def executeFull(reason: String): Seq[Row] = {
         decisionReason = Some(reason)
         if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy) {
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
@@ -6362,7 +6376,7 @@ case class RefreshMaterializedViewCommand(
             s"cdf_rebaseline=${cdfRebaselineReasons.nonEmpty}",
           0L
         )
-        if (meta.refreshType != RefreshTypeCode.FullRefresh && stateLag.isEmpty && cdfRebaselineReasons.isEmpty)
+        if (reason == "replacement_or_unavailable_classifier")
           logInfo(
             s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='replace_full_refresh' reason='source_overwritten'"
           )
@@ -6455,6 +6469,7 @@ case class RefreshMaterializedViewCommand(
             )
           )
         var stmtCounter = 0
+        var journalPath = Option.empty[String]
         try {
           // The signed view-delta of this recompute. Produced for THIS view,
           // not merely for cascade propagation: a FULL_REFRESH MV that
@@ -6497,9 +6512,27 @@ case class RefreshMaterializedViewCommand(
             if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
               Some(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql))
             else None
-          policyBaselineProperties = baseline.map(_.properties).getOrElse(Map.empty)
+          policyBaselineProperties = baseline.map(_.properties).getOrElse {
+            if (forcedFull && propagation.requiresDmlInterception)
+              MvMetadata.changeWatermarkProperties(changeBatches.collect { case b: StagingChangeBatch =>
+                b.baseTable -> b.endWatermark
+              }.toMap)
+            else Map.empty
+          }
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
+          if ((policyChange.nonEmpty || forcedFull) && preparedSourceAdvance.isEmpty) {
+            // The existing restore journal protects both backing schema and rows. Its presence
+            // also prevents a downstream fingerprint from accepting an uncommitted cascade.
+            val preVersion =
+              if (stateLag.nonEmpty) previous.lastVersion else DeltaTableVersion.requireLatest(spark, previous.location)
+            val journal = previous.properties ++ Map(
+              MvMetadata.SourceVersionAdvancePreMvVersionKey -> preVersion.toString,
+              MvMetadata.SourceVersionAdvanceCascadePathKey  -> cascadePath
+            )
+            MvCatalog.upsert(spark, previous.copy(properties = journal))
+            journalPath = Some(cascadePath)
+          }
           beginPinnedGuardBeforeMutation()
           preparedSourceAdvance.foreach { advance => advance.trackPath(cascadePath); advance.begin(spark, meta) }
           CommandLocalState.withDmlBypass {
@@ -6536,11 +6569,19 @@ case class RefreshMaterializedViewCommand(
                               )
                             if (schemaChange) {
                               require(meta.usesBackingDataTable, s"Cannot change the public Delta schema of $viewLabel")
+                              val target = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata
+                              require(
+                                target.partitionColumns.isEmpty && meta.clusterColumns.isEmpty &&
+                                  !target.schema.fields.exists(!_.nullable) && !target.configuration.keys
+                                    .exists(_.startsWith("delta.constraints.")),
+                                s"Cannot change the backing schema of $viewLabel without preserving its physical constraints"
+                              )
                               writer.option("overwriteSchema", "true")
                             } else writer.option("replaceWhere", "true")
                             if (forcedFull && propagation.mode == ChangeFeedMode.Cdf)
                               writer.option("userMetadata", DeltaCommitClassifier.FullPolicyCdfCommit)
                             writer.save(meta.location)
+                            policyLayoutChanged = schemaChange
                             sqlLog.recordExecutedStatement(fullRefreshSql)
                           }
                         }
@@ -6583,6 +6624,14 @@ case class RefreshMaterializedViewCommand(
           // batch whose downstream feed was lost. A terminal view records no
           // staging row, so its delta is always swept; it is still written
           // because it is the audit record of what this refresh changed.
+          if (policyLayoutChanged) {
+            spark.catalog.refreshTable(sqlIdent(fullRefreshTarget))
+            spark.catalog.refreshTable(sqlIdent(name))
+            require(
+              DataType.equalsIgnoreNullability(publicSchema, spark.table(sqlIdent(name)).schema),
+              s"Policy transition changed the public schema of $viewLabel"
+            )
+          }
           baseline.foreach(_.capture.verify(spark))
           if (preparedSourceAdvance.nonEmpty) RefreshFailureInjection.maybeFailSourceVersionAdvanceBeforeCommit(spark)
           cascadePreRefreshVersion.foreach { preVersion =>
@@ -6608,12 +6657,7 @@ case class RefreshMaterializedViewCommand(
                     val oldRows =
                       RefreshPolicyTransition.publicSnapshot(spark, previous, publicSchema, publicNames, preVersion)
                     val newRows = spark.table(sqlIdent(name))
-                    val exact   = supportsExactDiffCascade(publicSchema)
-                    val removed = if (exact) oldRows.exceptAll(newRows) else oldRows
-                    val added   = if (exact) newRows.exceptAll(oldRows) else newRows
-                    removed
-                      .withColumn("openivm_multiplicity", lit(-1))
-                      .unionByName(added.withColumn("openivm_multiplicity", lit(1)))
+                    RefreshPolicyTransition.signedRows(oldRows, newRows)
                   } else spark.sql(cascadeSelect)
                   signed.write
                     .format("delta")
@@ -6690,6 +6734,30 @@ case class RefreshMaterializedViewCommand(
             emitEnd("full_refresh_failed", meta.refreshTypeName, changeBatches.size)
             throw r
           case t: Throwable =>
+            journalPath.foreach { path =>
+              try
+                MvCatalog
+                  .lookup(spark, name)
+                  .filter(_.properties.get(MvMetadata.SourceVersionAdvanceCascadePathKey).contains(path))
+                  .foreach { pending =>
+                    val recovered = recoverInterruptedSourceVersionAdvance(spark, pending)
+                    if (interceptWitnessEnabled(spark)) {
+                      StagingCatalog.completedRefreshWitness(spark, viewMeta).foreach { witness =>
+                        if (recovered.properties.get(StagingCatalog.CompletedRefreshTokenKey).contains(witness.token))
+                          StagingCatalog.recordCompletedRefresh(
+                            spark,
+                            viewMeta,
+                            witness.token,
+                            recovered.lastVersion,
+                            witness.tableId
+                          )
+                      }
+                    }
+                    if (refreshPinnedIdentities.nonEmpty && MvCommandHelper.hasPinnedOperationGuard(spark, name))
+                      MvCommandHelper.releasePinnedOperationGuard(spark, name, pinnedOpToken)
+                  }
+              catch { case NonFatal(recoveryFailure) => t.addSuppressed(recoveryFailure) }
+            }
             emitEnd("full_refresh_failed", meta.refreshTypeName, changeBatches.size)
             val sqlSnippet = assembled.statements.mkString(";\n---\n")
             throw new RuntimeException(
@@ -6697,7 +6765,19 @@ case class RefreshMaterializedViewCommand(
               t
             )
         }
-        return Seq.empty
+        Seq.empty
+      }
+      if (
+        forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh || replaceBatch || stateLag.nonEmpty
+      ) {
+        val reason =
+          if (forcedFull) "policy_full"
+          else if (initializingPolicy) "policy_initialization"
+          else if (stateLag.nonEmpty) "state_lag"
+          else if (meta.refreshType == RefreshTypeCode.FullRefresh) "persisted_full_refresh"
+          else if (cdfRebaselineReasons.nonEmpty) "cdf_rebaseline"
+          else "replacement_or_unavailable_classifier"
+        return executeFull(reason)
       }
 
       // -----------------------------------------------------------------------
@@ -6755,29 +6835,39 @@ case class RefreshMaterializedViewCommand(
         )
       val compileCacheHit = cached.isDefined
       OpenIvmMetrics.recordCompileCache(compileCacheHit)
-      val compiled = profile.timeStep(
-        "generate_refresh_sql.compile",
-        s"compile_cache_hit=$compileCacheHit;compile_cache_tier=$compileCacheTier"
-      ) {
-        RefreshPerf.timePhase(
-          refreshId,
-          viewLabel,
-          "compile",
-          s"compile_cache_hit=$compileCacheHit compile_cache_tier=$compileCacheTier"
-        ) {
-          cached.getOrElse {
-            val fresh = sessionCompiler.compiler.compile(compileRequest, profile.compilerTrace)
-            if (reuseInSession) sessionCompiler.rememberRefresh(compileRequest, fresh)
-            fresh
+      val compiled =
+        try
+          profile.timeStep(
+            "generate_refresh_sql.compile",
+            s"compile_cache_hit=$compileCacheHit;compile_cache_tier=$compileCacheTier"
+          ) {
+            RefreshPerf.timePhase(
+              refreshId,
+              viewLabel,
+              "compile",
+              s"compile_cache_hit=$compileCacheHit compile_cache_tier=$compileCacheTier"
+            ) {
+              cached.getOrElse {
+                val fresh = sessionCompiler.compiler.compile(compileRequest, profile.compilerTrace)
+                if (reuseInSession) sessionCompiler.rememberRefresh(compileRequest, fresh)
+                fresh
+              }
+            }
           }
+        catch {
+          case _: org.openivm.spark.compiler.OpenIvmCompileException
+              if meta.refreshPolicy == RefreshPolicy.Incremental && preparedSourceAdvance.isEmpty =>
+            return executeFull("runtime_compile_failed")
         }
-      }
       // Persist cache-generation invalidation even when the per-session LRU
       // supplied the program. Otherwise stale persisted entries survive a
       // successful refresh and the metadata continues advertising the old
       // compiler generation.
-      if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && compiled.refreshType == RefreshTypeCode.FullRefresh)
-        throw new IllegalStateException(s"INCREMENTAL STRICT refuses a full refresh program for ${sqlIdent(name)}")
+      if (
+        (meta.refreshPolicy == RefreshPolicy.IncrementalStrict || meta.refreshPolicy == RefreshPolicy.Incremental) &&
+        preparedSourceAdvance.isEmpty && (compiled.refreshType == RefreshTypeCode.FullRefresh || compiled.sql.trim.isEmpty)
+      )
+        return executeFull("runtime_incremental_program_unavailable")
       if (compileCacheEnabled && compiled.sql.nonEmpty && (cached.isEmpty || refreshProperties != meta.properties)) {
         val backfilled = refreshProperties ++
           MvMetadata.compiledProperties(
@@ -6885,6 +6975,8 @@ case class RefreshMaterializedViewCommand(
                     case Some(batch) => SourceVersionDelta.registerSourceDeltaView(spark, batch, schema)
                     case None =>
                       propagation match {
+                        case _: CdfChangePropagation if layoutBatches.contains(qualTable) =>
+                          RefreshPolicyTransition.registerLayoutDelta(spark, layoutBatches(qualTable))
                         case cdf: CdfChangePropagation if meta.refreshType == RefreshTypeCode.WindowPartition =>
                           val (_, coverage) =
                             cdf.registerSourceDeltaWithCoverage(spark, qualTable, schema, tableBatches)
@@ -7552,7 +7644,7 @@ case class RefreshMaterializedViewCommand(
               if (
                 FeatureGate.groupedWindowStateEnabled(spark) && meta.refreshType == RefreshTypeCode.WindowPartition &&
                 propagation.requiresMvCdf && !propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
-                refreshResolvedPins.isEmpty && cdfChangeBatches.size == changeBatches.size
+                refreshResolvedPins.isEmpty && layoutBatches.isEmpty && cdfChangeBatches.size == changeBatches.size
               )
                 profile.timeStep("window_grouped_prepare") {
                   GroupedWindowStatePlan.load(spark, viewNameStr, meta, freshSchemas).flatMap { plan =>
@@ -8086,7 +8178,7 @@ case class RefreshMaterializedViewCommand(
                   windowInsertIdx >= 0
               var deferredWindowTargetSql: Option[(Int, String)] = None
               val cdfWindowNetChangeProbeEligible =
-                !propagation.requiresDmlInterception &&
+                !propagation.requiresDmlInterception && layoutBatches.isEmpty &&
                   downstreamSourceKeysForThisMv.nonEmpty &&
                   cdfChangeBatches.size == changeBatches.size &&
                   cdfChangeBatches.nonEmpty &&

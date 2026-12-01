@@ -16,6 +16,72 @@ import org.openivm.spark.compiler.{
 private[commands] object RefreshPolicyTransition {
   import MvCommandHelper._
 
+  val LayoutVersionKey = "_ivm_policy_layout_version"
+
+  def layoutBoundaries(
+      spark: SparkSession,
+      sources: Seq[CdfChangeBatch],
+      inventory: => Seq[MvMetadata]
+  ): Map[String, CdfChangeBatch] = {
+    if (sources.isEmpty) return Map.empty
+    val changed = inventory.flatMap(m => m.properties.get(LayoutVersionKey).map(version => m -> version.toLong))
+    if (changed.isEmpty) return Map.empty
+    sources
+      .filter { b =>
+        b.hasBaseline && changed.exists { case (upstream, version) =>
+          b.startVersionExclusive < version && version <= b.endVersionInclusive &&
+          (!upstream.usesBackingDataTable || MvProjectionSource.isProjection(spark, b.baseTable)) &&
+          mvBackingIdentity(spark, upstream).exists(id => deltaPhysicalIdentity(spark, b.baseTable).contains(id))
+        }
+      }
+      .map(b => b.baseTable -> b)
+      .toMap
+  }
+
+  def signedRows(oldRows: DataFrame, newRows: DataFrame): DataFrame = {
+    require(
+      org.apache.spark.sql.types.DataType.equalsIgnoreNullability(oldRows.schema, newRows.schema),
+      "Public materialized-view schema changed across a policy transition"
+    )
+    require(
+      !newRows.columns.exists(c =>
+        c.equalsIgnoreCase("openivm_multiplicity") || c.equalsIgnoreCase("openivm_timestamp")
+      ),
+      "Public source columns conflict with reserved signed-delta metadata"
+    )
+    val exact   = supportsExactDiffCascade(newRows.schema)
+    val removed = if (exact) oldRows.exceptAll(newRows) else oldRows
+    val added   = if (exact) newRows.exceptAll(oldRows) else newRows
+    import org.apache.spark.sql.functions.lit
+    removed.withColumn("openivm_multiplicity", lit(-1)).unionByName(added.withColumn("openivm_multiplicity", lit(1)))
+  }
+
+  def registerLayoutDelta(spark: SparkSession, b: CdfChangeBatch): Unit = {
+    def snapshot(version: Long) = MvProjectionSource.read(spark, b.baseTable, Map("versionAsOf" -> version.toString))
+    signedRows(snapshot(b.startVersionExclusive), snapshot(b.endVersionInclusive))
+      .withColumn("openivm_timestamp", org.apache.spark.sql.functions.current_timestamp())
+      .createOrReplaceTempView(StagingDeltaView.deltaViewName(b.baseTable))
+  }
+
+  def consumers(spark: SparkSession, meta: MvMetadata, views: Seq[MvMetadata]): Set[String] = {
+    val key      = metaName(meta.name)
+    val identity = mvBackingIdentity(spark, meta).getOrElse(mvDependencyMapFailClosed(key, "missing backing table"))
+    views
+      .filterNot(m => metaName(m.name) == key || m.refreshPolicy == RefreshPolicy.Full)
+      .flatMap { other =>
+        readMvDependencyMap(other.properties) match {
+          case Left(reason) => mvDependencyMapFailClosed(metaName(other.name), reason)
+          case Right(deps) if deps.exists(_.key == key) =>
+            val matching = other.sourceTables.filter(s => deltaPhysicalIdentity(spark, s).contains(identity))
+            if (matching.isEmpty)
+              mvDependencyMapFailClosed(key, s"consumer ${metaName(other.name)} no longer resolves to this MV")
+            matching
+          case _ => Nil
+        }
+      }
+      .toSet
+  }
+
   final case class Baseline(rows: DataFrame, capture: CdfCreateSnapshots.Captured, properties: Map[String, String])
 
   def baseline(
