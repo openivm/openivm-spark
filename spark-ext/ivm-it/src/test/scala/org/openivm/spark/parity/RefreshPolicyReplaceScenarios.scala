@@ -1,0 +1,300 @@
+package org.openivm.spark.parity
+
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewReplacement, SimulatedReplaceCrash}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy, RefreshTypeCode}
+import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
+
+abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-policy-replace") {
+  self: IvmParityMode =>
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+
+  private val journal          = MaterializedViewReplacement.JournalKey
+  private def id(name: String) = spark.sessionState.sqlParser.parseTableIdentifier(name)
+  private def metadata(name: String): MvMetadata =
+    MvCatalog.lookup(spark, id(name)).getOrElse(fail(s"Missing MV $name"))
+
+  private def table(name: String, rows: String): Unit = {
+    sql(s"CREATE TABLE $name (k INT, v INT, tag STRING) USING DELTA")
+    sql(s"INSERT INTO $name VALUES $rows")
+  }
+
+  private def replace(name: String, clauses: String, body: String): Unit =
+    sql(s"CREATE OR REPLACE MATERIALIZED VIEW $name $clauses AS $body").collect()
+
+  private def identity(name: String): (String, String) = {
+    val meta = metadata(name)
+    meta.location -> meta.properties(MvMetadata.TargetDeltaTableIdKey)
+  }
+
+  private def causes(failure: Throwable): List[Throwable] =
+    Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).toList
+
+  private def exists(location: String): Boolean = {
+    val path = new Path(location)
+    path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
+  }
+
+  /** Replacement data left next to the live view's data. */
+  private def orphans(name: String): Seq[String] = {
+    val live = new Path(metadata(name).location)
+    live
+      .getFileSystem(spark.sessionState.newHadoopConf())
+      .listStatus(live.getParent)
+      .map(_.getPath.getName)
+      .filter(file => file.startsWith(id(name).table + "__") && file.contains("__ivm_r") && file != live.getName)
+      .toSeq
+  }
+
+  it("creates an absent view exactly like CREATE") {
+    val source = s"rpr_${modeLabel}_absent_src"
+    val view   = s"rpr_${modeLabel}_absent"
+    val twin   = s"rpr_${modeLabel}_absent_twin"
+    val body   = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 9, 'a')")
+    replace(view, "REFRESH POLICY INCREMENTAL", body)
+    sql(s"CREATE MATERIALIZED VIEW $twin REFRESH POLICY INCREMENTAL AS $body").collect()
+    val (created, plain) = (metadata(view), metadata(twin))
+    created.refreshPolicy shouldBe RefreshPolicy.Incremental
+    created.refreshType shouldBe RefreshTypeCode.AggregateGroup
+    created.location shouldBe plain.location.replace(twin, view)
+    created.properties.keySet shouldBe plain.properties.keySet
+    sql(s"INSERT INTO $source VALUES (3, 5, 'c')")
+    sql(s"UPDATE $source SET v = v + 1 WHERE k = 1")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+  }
+
+  it("moves FULL, INCREMENTAL, FULL, then an omitted policy to AUTO in place on the same Delta table") {
+    val source = s"rpr_${modeLabel}_policy_src"
+    val view   = s"rpr_${modeLabel}_policy"
+    val body   = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 9, 'a')")
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY FULL AS $body").collect()
+    val original = identity(view)
+    val steps = Seq(
+      "REFRESH POLICY INCREMENTAL" -> RefreshPolicy.Incremental,
+      "REFRESH POLICY FULL"        -> RefreshPolicy.Full,
+      ""                           -> RefreshPolicy.Auto
+    )
+    for (((clause, policy), step) <- steps.zipWithIndex) {
+      sql(s"INSERT INTO $source VALUES (${step + 3}, 5, 'c')")
+      replace(view, clause, body)
+      identity(view) shouldBe original
+      metadata(view).refreshPolicy shouldBe policy
+      metadata(view).refreshType shouldBe
+        (if (policy == RefreshPolicy.Full) RefreshTypeCode.FullRefresh else RefreshTypeCode.AggregateGroup)
+      sql(s"UPDATE $source SET v = v + 1 WHERE k = 1")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+    }
+  }
+
+  it("treats a restated definition with the same policy as a no-op") {
+    val source = s"rpr_${modeLabel}_noop_src"
+    val view   = s"rpr_${modeLabel}_noop"
+    val body   = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k"
+    table(source, "(1, 4, 'a'), (2, 9, 'a')")
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY FULL AS $body").collect()
+    def unchanged(clauses: String*): Unit = {
+      val before  = metadata(view)
+      val version = mvDataVersion(view)
+      for (clause <- clauses) {
+        replace(view, clause, body)
+        metadata(view) shouldBe before
+        mvDataVersion(view) shouldBe version
+      }
+    }
+    unchanged("REFRESH POLICY FULL")
+    replace(view, "", body)
+    unchanged("", "REFRESH POLICY AUTO")
+    sql(s"INSERT INTO $source VALUES (3, 5, 'c')")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+  }
+
+  it("keeps whitespace and comments between tokens in place but redefines on changed tokens") {
+    val source = s"rpr_${modeLabel}_tokens_src"
+    val view   = s"rpr_${modeLabel}_tokens"
+    table(source, "(1, 4, 'a b'), (1, 7, 'a  b'), (2, 9, 'a b'), (3, 2, 'a  b')")
+    def body(filter: String) = s"SELECT k, SUM(v) AS total FROM $source WHERE $filter GROUP BY k"
+    sql(s"CREATE MATERIALIZED VIEW $view AS ${body("tag = 'a b' -- keep\n AND k > 1")}").collect()
+    val original = metadata(view)
+    replace(
+      view,
+      "",
+      s"SELECT  k ,\n SUM( v ) AS total /* same */ FROM $source\n WHERE tag = 'a b'\n -- x\n AND k > 1 GROUP BY k"
+    )
+    metadata(view) shouldBe original
+    // A comment that swallows code, then whitespace inside a string literal.
+    for (changed <- Seq(body("tag = 'a b' -- keep AND k > 1\n"), body("tag = 'a  b' -- keep AND k > 1\n"))) {
+      val location = metadata(view).location
+      replace(view, "", changed)
+      metadata(view).location should not be location
+      assertMvCorrect(view, changed)
+    }
+  }
+
+  it("redefines a changed query at fresh paths and retires the old data") {
+    val source = s"rpr_${modeLabel}_redefine_src"
+    val view   = s"rpr_${modeLabel}_redefine"
+    val having = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k HAVING SUM(v) > 5"
+    val counts = s"SELECT k, COUNT(*) AS n, SUM(v) AS total FROM $source GROUP BY k"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 3, 'a')")
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL AS $having").collect()
+    for (next <- Seq(counts, having)) {
+      val old = metadata(view)
+      sql(s"INSERT INTO $source VALUES (3, 8, 'c')")
+      replace(view, "REFRESH POLICY INCREMENTAL", next)
+      val meta = metadata(view)
+      meta.location should not be old.location
+      meta.properties.keySet should not contain journal
+      exists(old.location) shouldBe false
+      orphans(view) shouldBe empty
+      assertMvCorrect(view, next)
+      refreshMv(view)
+      assertMvCorrect(view, next)
+      sql(s"UPDATE $source SET v = v + 1 WHERE k = 1")
+      sql(s"DELETE FROM $source WHERE k = 2")
+      refreshMv(view)
+      assertMvCorrect(view, next)
+    }
+  }
+
+  it("redefines a view whose properties or partitioning change") {
+    val source = s"rpr_${modeLabel}_layout_src"
+    val view   = s"rpr_${modeLabel}_layout"
+    val body   = s"SELECT k, v FROM $source WHERE v > 0"
+    table(source, "(1, 4, 'a'), (2, 9, 'b')")
+    sql(s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('team' = 'a') AS $body").collect()
+    val changes = Seq(
+      "TBLPROPERTIES ('team' = 'b')"                    -> Seq.empty[String],
+      "TBLPROPERTIES ('team' = 'b') PARTITIONED BY (k)" -> Seq("k")
+    )
+    for (((clauses, partitions), step) <- changes.zipWithIndex) {
+      val old = metadata(view).location
+      replace(view, clauses, body)
+      val meta = metadata(view)
+      meta.location should not be old
+      meta.properties.get("team") shouldBe Some("b")
+      DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.partitionColumns shouldBe partitions
+      sql(s"INSERT INTO $source VALUES (${step + 3}, ${step + 5}, 'c')")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+    }
+    val same = metadata(view)
+    replace(view, changes.last._1, body)
+    metadata(view) shouldBe same
+  }
+
+  it("changes the policy of a view read by another view in place but refuses to redefine it") {
+    val source   = s"rpr_${modeLabel}_chain_src"
+    val up       = s"rpr_${modeLabel}_chain_up"
+    val down     = s"rpr_${modeLabel}_chain_down"
+    val upBody   = s"SELECT k, v FROM $source WHERE v > 0"
+    val downBody = s"SELECT k, SUM(v) AS total FROM $up GROUP BY k"
+    table(source, "(1, 4, 'a'), (2, 9, 'b')")
+    sql(s"CREATE MATERIALIZED VIEW $up REFRESH POLICY FULL AS $upBody").collect()
+    sql(s"CREATE MATERIALIZED VIEW $down AS $downBody").collect()
+    val original = identity(up)
+    sql(s"INSERT INTO $source VALUES (3, 5, 'c')")
+    replace(up, "REFRESH POLICY INCREMENTAL", upBody)
+    identity(up) shouldBe original
+    metadata(up).refreshPolicy shouldBe RefreshPolicy.Incremental
+    val (before, downstream) = (metadata(up), metadata(down))
+    val failure              = intercept[Exception](replace(up, "REFRESH POLICY INCREMENTAL", s"$upBody AND k > 1"))
+    causes(failure).map(_.getMessage).mkString("\n") should include("read it")
+    metadata(up) shouldBe before
+    metadata(down) shouldBe downstream
+    sql(s"INSERT INTO $source VALUES (4, 6, 'd')")
+    refreshMv(up)
+    refreshMv(down)
+    assertMvCorrect(up, upBody)
+    assertMvCorrect(down, s"SELECT k, SUM(v) AS total FROM ($upBody) u GROUP BY k")
+  }
+
+  it("leaves a failed in-place policy change retryable") {
+    val source = s"rpr_${modeLabel}_retry_src"
+    val view   = s"rpr_${modeLabel}_retry"
+    val body   = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 9, 'a')")
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY FULL AS $body").collect()
+    val original = identity(view)
+    val previous = mvDataVersion(view)
+    sql(s"INSERT INTO $source VALUES (5, 13, 'c')")
+    val failure =
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("replace retry")) {
+        intercept[Exception](replace(view, "REFRESH POLICY INCREMENTAL", body))
+      }
+    causes(failure).map(_.getMessage) should contain("replace retry")
+    metadata(view).refreshPolicy shouldBe RefreshPolicy.Full
+    identity(view) shouldBe original
+    assertMvCorrect(view, s"SELECT k, total FROM delta.`${original._1}` VERSION AS OF $previous")
+    replace(view, "REFRESH POLICY INCREMENTAL", body)
+    identity(view) shouldBe original
+    metadata(view).refreshPolicy shouldBe RefreshPolicy.Incremental
+    sql(s"UPDATE $source SET v = v + 2 WHERE k = 1")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+  }
+
+  it("keeps the old view readable and refreshable when a redefinition fails, then converges on retry") {
+    val source = s"rpr_${modeLabel}_abort_src"
+    val old    = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k HAVING SUM(v) > 5"
+    val next   = s"SELECT k, COUNT(*) AS n FROM $source GROUP BY k"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 3, 'a')")
+    def failingAt(point: String)(body: => Unit): Unit = {
+      def fault(): Unit = throw new IllegalStateException(s"replace fails at $point")
+      point match {
+        case "load"        => CommandConcurrencyInjection.withBeforeCreateDataWrite(fault())(body)
+        case "written"     => CommandConcurrencyInjection.withAfterCreateDataWrite(fault())(body)
+        case "publication" => CommandConcurrencyInjection.withBeforeReplacePublication(fault())(body)
+      }
+    }
+    for (point <- Seq("load", "written", "publication")) {
+      val view = s"rpr_${modeLabel}_abort_$point"
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL AS $old").collect()
+      val before  = metadata(view)
+      val failure = intercept[Exception](failingAt(point)(replace(view, "REFRESH POLICY INCREMENTAL", next)))
+      causes(failure).map(_.getMessage) should contain(s"replace fails at $point")
+      metadata(view) shouldBe before
+      orphans(view) shouldBe empty
+      assertMvCorrect(view, old)
+      sql(s"INSERT INTO $source VALUES (2, 8, 'c')")
+      refreshMv(view)
+      assertMvCorrect(view, old)
+      replace(view, "REFRESH POLICY INCREMENTAL", next)
+      metadata(view).location should not be before.location
+      assertMvCorrect(view, next)
+    }
+  }
+
+  it("recovers a crash in the middle of the swap on the next command, then converges on retry") {
+    val source = s"rpr_${modeLabel}_crash_src"
+    val view   = s"rpr_${modeLabel}_crash"
+    val old    = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k HAVING SUM(v) > 5"
+    val next   = s"SELECT k, COUNT(*) AS n FROM $source GROUP BY k"
+    table(source, "(1, 4, 'a'), (1, 7, 'b'), (2, 3, 'a')")
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL AS $old").collect()
+    val before = metadata(view)
+    val failure = intercept[Exception] {
+      CommandConcurrencyInjection.withBeforeReplacePublication(throw new SimulatedReplaceCrash) {
+        replace(view, "REFRESH POLICY INCREMENTAL", next)
+      }
+    }
+    causes(failure).exists(_.isInstanceOf[SimulatedReplaceCrash]) shouldBe true
+    MvCatalog.list(spark).find(_.name.table == view).exists(_.properties.contains(journal)) shouldBe true
+    sql(s"INSERT INTO $source VALUES (2, 8, 'c')")
+    refreshMv(view)
+    metadata(view).location shouldBe before.location
+    metadata(view).properties.keySet should not contain journal
+    orphans(view) shouldBe empty
+    assertMvCorrect(view, old)
+    replace(view, "REFRESH POLICY INCREMENTAL", next)
+    assertMvCorrect(view, next)
+    sql(s"INSERT INTO $source VALUES (4, 1, 'd')")
+    refreshMv(view)
+    assertMvCorrect(view, next)
+  }
+}

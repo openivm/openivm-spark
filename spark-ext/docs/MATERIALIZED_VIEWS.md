@@ -30,7 +30,7 @@ changes the policy on the existing registration; it is not a one-time override
 for the next refresh. To inspect the registered policy with a guarded refresh,
 see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` and
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
-strategy and do not accept an explicit policy clause.
+strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
 ### Switching a filtered or limited view
 
@@ -59,6 +59,45 @@ refresh, as it is for a Top-K view created incremental. In CDF mode the consumer
 recomputes once for the range that crosses the switch, which an
 `INCREMENTAL STRICT` consumer refuses as it refuses any upstream overwrite, and
 afterwards applies the public diff between the range's two snapshots.
+
+### CREATE OR REPLACE
+
+`CREATE OR REPLACE MATERIALIZED VIEW` declares the complete desired state of a
+view, so an omitted policy clause means `AUTO`. It cannot be combined with
+`IF NOT EXISTS`. If the view does not exist, it behaves exactly like `CREATE`.
+
+If the view exists with the same definition, only its refresh policy changes, in
+place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table,
+its identity and its data are kept, and restating the current policy commits
+nothing. The definition is the same only when all of these match the
+registration:
+
+- the query, compared as Spark SQL tokens: whitespace and comments between tokens
+  are ignored, but string literals, quoted identifiers, hints and keyword case are
+  compared exactly, and text the Spark lexer cannot account for exactly is
+  treated as different;
+- the `USING` provider, `PARTITIONED BY` and `CLUSTER BY` columns and user
+  `TBLPROPERTIES`;
+- the resolved source tables, their schemas and the analyzed output schema.
+
+Any other definition is a redefinition. The new definition is built completely
+at fresh physical paths, so it gets a new location and Delta table identity.
+Only after its data is committed does a short, journaled swap re-point the
+catalog registrations and publish the new metadata; the old data is then
+deleted. A failure at any point before the new metadata is published leaves or
+restores the old view, its data and its refresh state. If the driver dies during
+the swap, the next
+`CREATE OR REPLACE`, `REFRESH` or `DROP` of the view restores the old view
+before it does anything else; until then, plain Spark readers of the name may
+see the new data. Retrying the statement then performs the redefinition again.
+
+A redefinition is rejected, before anything is touched, when other materialized
+views or streaming tables read the view, when either definition pins source
+snapshots or keeps grouped-window state, when a source-version advance, policy
+switch or pin repair is pending, when the new definition reads the view itself,
+when OpenIVM does not own the view's catalog registration, or when
+`spark.openivm.managedTablesRoot` is set. Use `ALTER ... SET REFRESH POLICY` or
+`DROP` followed by `CREATE` for those views.
 
 ## Supported RefreshTypes
 

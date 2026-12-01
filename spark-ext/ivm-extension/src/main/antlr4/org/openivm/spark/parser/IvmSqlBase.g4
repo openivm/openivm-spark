@@ -3,7 +3,7 @@
  *
  * Adds these productions to Spark's surface SQL:
  *
- *   CREATE MATERIALIZED VIEW <multipart_identifier>
+ *   CREATE [OR REPLACE] MATERIALIZED VIEW <multipart_identifier>
  *     [USING <provider>] [<table_clauses>] [CLUSTER BY (<cols>)] [REFRESH POLICY <policy>] AS <query>
  *
  *   REFRESH MATERIALIZED VIEW <multipart_identifier>
@@ -97,7 +97,7 @@ ivmStatement
     ;
 
 createMaterializedView
-    : CREATE MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
+    : CREATE (OR REPLACE)? MATERIALIZED VIEW (IF NOT EXISTS)? multipartIdentifier
       (USING tableProvider=identifier)?
       (TBLPROPERTIES tableProperties)?
       partitionedClause?
@@ -254,10 +254,12 @@ nonReserved
     | SOURCE | VERSIONS | STREAMING | TABLE | TABLES | LOCATION | OPTIONS | IN | STOP | LIKE
     | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
-    | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT
+    | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT | OR | REPLACE
     ;
 
 CREATE        : [Cc][Rr][Ee][Aa][Tt][Ee];
+OR            : [Oo][Rr];
+REPLACE       : [Rr][Ee][Pp][Ll][Aa][Cc][Ee];
 MATERIALIZED  : [Mm][Aa][Tt][Ee][Rr][Ii][Aa][Ll][Ii][Zz][Ee][Dd];
 VIEW          : [Vv][Ii][Ee][Ww];
 REFRESH       : [Rr][Ee][Ff][Rr][Ee][Ss][Hh];

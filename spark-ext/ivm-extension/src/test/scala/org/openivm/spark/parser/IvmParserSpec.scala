@@ -16,6 +16,7 @@ import org.openivm.spark.commands.CreateMaterializedViewCommand
 import org.openivm.spark.commands.DropMaterializedViewCommand
 import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ExplainCreateMaterializedViewCommand
+import org.openivm.spark.commands.MaterializedViewReplacement
 import org.openivm.spark.commands.AdvanceMaterializedViewSourceVersionsCommand
 import org.openivm.spark.commands.RefreshMaterializedViewCommand
 import org.openivm.spark.commands.ReleaseOpenIvmInsightsRequestCommand
@@ -317,6 +318,55 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         s"EXPLAIN $create REFRESH POLICY FULL AS SELECT 1",
         s"SHOW REFRESH SQL FOR $create REFRESH POLICY FULL AS SELECT 1"
       ).foreach(sql => intercept[ParseException](spark.sessionState.sqlParser.parsePlan(sql)))
+    }
+
+    it("parses CREATE OR REPLACE with and without a policy without reserving OR or REPLACE") {
+      val parser              = spark.sessionState.sqlParser
+      val body                = "SELECT a OR b AS replace FROM input"
+      def create(sql: String) = parser.parsePlan(sql).asInstanceOf[CreateMaterializedViewCommand]
+      val plain               = create(s"CREATE MATERIALIZED VIEW or.replace AS $body")
+      plain.name shouldBe TableIdentifier("replace", Some("or"))
+      plain.orReplace shouldBe false
+      val omitted = create(s"create or replace materialized view v AS $body")
+      omitted.orReplace shouldBe true
+      omitted.ifNotExists shouldBe false
+      omitted.refreshPolicy shouldBe RefreshPolicy.Auto
+      omitted.originalQueryText shouldBe body
+      val full = create(s"CREATE OR REPLACE MATERIALIZED VIEW v TBLPROPERTIES ('k' = 'v') REFRESH POLICY FULL AS $body")
+      full.orReplace shouldBe true
+      full.refreshPolicy shouldBe RefreshPolicy.Full
+      full.properties shouldBe Map("k" -> "v")
+    }
+
+    it("rejects OR REPLACE with IF NOT EXISTS and in dry runs") {
+      Seq(
+        "CREATE OR REPLACE MATERIALIZED VIEW IF NOT EXISTS v AS SELECT 1",
+        "EXPLAIN CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 1",
+        "SHOW REFRESH SQL FOR CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 1"
+      ).foreach { sql =>
+        intercept[ParseException](spark.sessionState.sqlParser.parsePlan(sql)).getMessage should include("OR REPLACE")
+      }
+    }
+
+    it("compares CREATE OR REPLACE bodies by their Spark tokens") {
+      val base = "SELECT k, SUM(v) AS total FROM t WHERE tag = 'a b' GROUP BY k"
+      Seq(
+        s"$base ;",
+        "SELECT k , SUM( v ) AS total /* c */ FROM t\n  WHERE tag = 'a b' -- c\n GROUP BY k"
+      ).foreach(other => withClue(other)(MaterializedViewReplacement.sameQueryText(base, other) shouldBe true))
+      Seq(
+        base -> "select k, SUM(v) AS total FROM t WHERE tag = 'a b' GROUP BY k",
+        base -> "SELECT k, SUM(v) AS total FROM t WHERE tag = 'a  b' GROUP BY k",
+        base -> "SELECT k, SUM(v) AS `total` FROM t WHERE tag = 'a b' GROUP BY k",
+        base -> "SELECT /*+ REPARTITION(2) */ k, SUM(v) AS total FROM t WHERE tag = 'a b' GROUP BY k",
+        base -> s"$base /* open",
+        "SELECT a -- c\n, b FROM t" -> "SELECT a -- c, b FROM t",
+        "SELECT `a b` FROM t"       -> "SELECT `a  b` FROM t",
+        "SELECT 'it''s ok' FROM t"  -> "SELECT 'it''s  ok' FROM t",
+        "SELECT 'a\\' b' FROM t"    -> "SELECT 'a\\'  b' FROM t"
+      ).foreach { case (left, right) =>
+        withClue(right)(MaterializedViewReplacement.sameQueryText(left, right) shouldBe false)
+      }
     }
   }
 

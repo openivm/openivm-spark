@@ -78,8 +78,10 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     )
   }
 
-  private def rejectDryRunPolicy(ctx: IvmSqlBaseParser.CreateMaterializedViewContext): Unit =
+  private def rejectDryRunPolicy(ctx: IvmSqlBaseParser.CreateMaterializedViewContext): Unit = {
+    if (ctx.REPLACE() != null) parseError("OR REPLACE is not supported in materialized view dry runs")
     if (ctx.refreshPolicyClause() != null) parseError("REFRESH POLICY is not supported in materialized view dry runs")
+  }
 
   private def refreshPolicy(ctx: IvmSqlBaseParser.RefreshPolicyClauseContext): RefreshPolicy =
     if (ctx.AUTO() != null) RefreshPolicy.Auto
@@ -323,6 +325,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
   ): CreateMaterializedViewCommand = {
     val name        = toTableIdentifier(ctx.multipartIdentifier())
     val ifNotExists = ctx.IF() != null
+    if (ctx.REPLACE() != null && ifNotExists)
+      parseError("CREATE OR REPLACE MATERIALIZED VIEW cannot be combined with IF NOT EXISTS")
     val provider =
       if (ctx.USING() != null) Some(identifierText(ctx.tableProvider)) else None
     val properties =
@@ -340,7 +344,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       clusterColumns(ctx),
       partitionColumns =
         Option(ctx.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName)),
-      refreshPolicy = Option(ctx.refreshPolicyClause()).map(refreshPolicy).getOrElse(RefreshPolicy.Auto)
+      refreshPolicy = Option(ctx.refreshPolicyClause()).map(refreshPolicy).getOrElse(RefreshPolicy.Auto),
+      orReplace = ctx.REPLACE() != null
     )
   }
 

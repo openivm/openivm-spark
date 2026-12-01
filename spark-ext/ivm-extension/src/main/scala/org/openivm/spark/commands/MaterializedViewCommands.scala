@@ -699,6 +699,24 @@ private[spark] object CommandConcurrencyInjection {
     if (hook != null) hook()
   }
 
+  @volatile private var beforeReplacePublication: () => Unit = null
+
+  /** Fires after CREATE OR REPLACE detached the old registrations and published
+    * the new ones, but BEFORE the replacement metadata commit. Throwing
+    * [[SimulatedReplaceCrash]] skips the in-process rollback so the next command
+    * must recover the journaled swap. */
+  def withBeforeReplacePublication[A](hook: => Unit)(body: => A): A = synchronized {
+    val previous = beforeReplacePublication
+    beforeReplacePublication = () => hook
+    try body
+    finally beforeReplacePublication = previous
+  }
+
+  private[commands] def maybeBeforeReplacePublication(): Unit = {
+    val hook = beforeReplacePublication
+    if (hook != null) hook()
+  }
+
   @volatile private var forcePinRollbackRestoreFailure: Boolean = false
 
   /** Forces the post-apply pinned-identity gate's rollback RESTORE to fail, so a
@@ -3147,10 +3165,15 @@ case class CreateMaterializedViewCommand(
     clusterColumns: Seq[String] = Seq.empty,
     publicOutputs: PublicOutputNames = PublicOutputNames.Empty,
     partitionColumns: Seq[String] = Seq.empty,
-    refreshPolicy: RefreshPolicy = RefreshPolicy.Auto
+    refreshPolicy: RefreshPolicy = RefreshPolicy.Auto,
+    orReplace: Boolean = false,
+    replacing: Option[MaterializedViewReplacement.Intent] = None
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] =
+    if (orReplace) MaterializedViewReplacement.run(spark, this) else runStatement(spark)
+
+  private def runStatement(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
     val createT0    = System.nanoTime()
@@ -3213,7 +3236,7 @@ case class CreateMaterializedViewCommand(
         val createUpstreamReadKeys = profile.timeObservedStep("create_guard_discovery") {
           org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
             MvCatalog.ensureTables(isolated)
-            if (MvCatalog.lookupForRelation(isolated, name).isDefined) Seq.empty[String]
+            if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined) Seq.empty[String]
             else {
               val analyzed    = isolated.sql(originalQueryText).queryExecution.analyzed
               val sourceNames = collectSourceSchemas(analyzed)._1
@@ -3327,9 +3350,10 @@ case class CreateMaterializedViewCommand(
     }
 
     // Existence guard
-    profile.timeStep("create_catalog_lookup") {
-      MvCatalog.lookupForRelation(spark, name)
+    val replaced = profile.timeStep("create_catalog_lookup") {
+      MaterializedViewReplacement.recoverHeld(spark, name, MvCatalog.lookupForRelation(spark, name))
     } match {
+      case Some(meta) if replacing.isDefined => Some(MaterializedViewReplacement.admit(spark, name, meta))
       case Some(meta) if ifNotExists =>
         if (OpenIvmExecutionSpan.hasActiveExport) {
           profile.timeObservedStep("create_guard_validation") {
@@ -3350,13 +3374,13 @@ case class CreateMaterializedViewCommand(
           "TABLE_OR_VIEW_ALREADY_EXISTS",
           Map("relationName" -> sqlIdent(name))
         )
-      case None => // proceed
+      case None => None
     }
 
     // A fresh CREATE (the view did not exist above) deterministically FORCE-clears
     // any stale pinned-operation guard for this name (the explicit DROP+recreate
     // recovery), regardless of a prior op's token.
-    MvCommandHelper.forceClearPinnedOperationGuard(spark, name)
+    if (replaced.isEmpty) MvCommandHelper.forceClearPinnedOperationGuard(spark, name)
 
     // Analyze once and reuse the resolved relation nodes for source discovery,
     // query-shape extraction, and full source schemas.
@@ -3392,6 +3416,8 @@ case class CreateMaterializedViewCommand(
     // re-verify identity at the PRE (before CTAS) and POST (after CTAS, before
     // publish) checkpoints.
     val createPinnedIdentities = MvCommandHelper.pathIdentities(pinBinding.resolvedPins)
+    if (replaced.isDefined && pinBinding.resolvedPins.nonEmpty)
+      MaterializedViewReplacement.reject(name, "the new definition pins source snapshots")
 
     // Validate that every source is configured correctly for the active
     // change-propagation mode (e.g. under CDF mode: requires
@@ -3511,7 +3537,9 @@ case class CreateMaterializedViewCommand(
       }
 
     // Storage location
-    val location = mvLocation(spark, name)
+    val replaceSuffix                         = replaced.flatMap(_ => replacing.map(_.suffix))
+    def replacementIdent(id: TableIdentifier) = replaceSuffix.fold(id)(s => id.copy(table = id.table + s))
+    val location                              = mvLocation(spark, replacementIdent(name))
     lazy val aggregateHavingDataColumns: Option[Set[String]] =
       profile.timeStep("create_classification_inputs") {
         computeAggregateHavingDataColumns(spark, compiled, originalQueryText)
@@ -3603,6 +3631,8 @@ case class CreateMaterializedViewCommand(
         "_LEGACY_ERROR_TEMP_2273",
         Map("message" -> s"Managed materialized-view sources for '${metaName(name)}' changed during CREATE admission")
       )
+    if (replaced.exists(old => actualUpstreamMvLockKeys.contains(metaName(old.name))))
+      MaterializedViewReplacement.reject(name, "the new definition reads the view it replaces")
     // Upstream MVs that cannot feed a view-delta. DIAGNOSTIC ONLY — it never
     // demotes; see computeUpstreamSnapshotTriggerDetail.
     val upstreamSnapshotTriggerDetail: Option[String] =
@@ -3797,8 +3827,8 @@ case class CreateMaterializedViewCommand(
     // Delta table. Identical to `location` whenever the MV owns its own data
     // table (`dataIdent == name`), which is every non-backing-table layout.
     val dataLocation: String =
-      if (dataIdent == name) location else mvLocation(spark, dataIdent)
-    if (usesBackingDataTable && spark.catalog.tableExists(sqlIdent(name)))
+      if (dataIdent == name) location else mvLocation(spark, replacementIdent(dataIdent))
+    if (replaced.isEmpty && usesBackingDataTable && spark.catalog.tableExists(sqlIdent(name)))
       throw new AnalysisException("TABLE_OR_VIEW_ALREADY_EXISTS", Map("relationName" -> sqlIdent(name)))
     val havingPred: Option[String] = if (isHavingViewIncremental) rawHavingPred else None
 
@@ -3965,6 +3995,8 @@ case class CreateMaterializedViewCommand(
           GroupedWindowStatePlan.create(spark, metaName(name), originalQueryText, qualNames, qualSchemas, compiler)
         }
       else None
+    if (replaced.isDefined && groupedWindowPlan.nonEmpty)
+      MaterializedViewReplacement.reject(name, "the new definition maintains grouped-window state")
     val allProps =
       userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++ clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
@@ -4055,7 +4087,7 @@ case class CreateMaterializedViewCommand(
     def dataWriteSql: String = (declareSchema.toSeq ++ Seq(loadSql) ++ sealLoad.toSeq).mkString(";\n")
     val catalogRegistrationSql =
       createCatalogRegistrationSql(dataIdent, dataLocation)
-    val preexistingCatalogRegistration = profile.timeStep("create_validate_catalog_registration") {
+    val preexistingCatalogRegistration = replaced.isEmpty && profile.timeStep("create_validate_catalog_registration") {
       validateCatalogRegistration(spark, dataIdent, dataLocation, requireExists = false)
     }
     // Wipe stray files from a previous aborted CREATE so Delta's
@@ -4078,6 +4110,7 @@ case class CreateMaterializedViewCommand(
     var writtenDataTableId: Option[String]      = None
     var createdPublicView: Option[CatalogTable] = None
     var publicationCommitted                    = false
+    var replaceJournal                          = Option.empty[MaterializedViewReplacement.Journal]
     var groupedInitial                          = Option.empty[GroupedWindowStatePlan.Initial]
     var groupedInitialView                      = Option.empty[String]
     var cdfInitialView                          = Option.empty[String]
@@ -4225,6 +4258,11 @@ case class CreateMaterializedViewCommand(
                 )
               )
           )
+          replaced.foreach { old =>
+            replaceJournal = Some(
+              MaterializedViewReplacement.detach(spark, name, old, Seq(location, dataLocation).distinct)
+            )
+          }
 
           try {
             profile.timeStep(
@@ -4350,6 +4388,7 @@ case class CreateMaterializedViewCommand(
           }
         }
 
+        if (replaced.isDefined) CommandConcurrencyInjection.maybeBeforeReplacePublication()
         profile.timeStep("create_mv_publish_metadata", s"sources=${meta.sourceTables.size}") {
           // Publish complete metadata only after CTAS (and the optional HAVING
           // view) succeeded. A failed catalog write is safely retryable because
@@ -4389,7 +4428,11 @@ case class CreateMaterializedViewCommand(
       }
     } catch {
       case t: Throwable =>
-        if (!publicationCommitted) {
+        if (replaced.isDefined) {
+          if (!publicationCommitted && !t.isInstanceOf[SimulatedReplaceCrash])
+            try MaterializedViewReplacement.rollback(spark, replaced.get, Seq(location, dataLocation).distinct)
+            catch { case NonFatal(rollbackFailure) => t.addSuppressed(rollbackFailure) }
+        } else if (!publicationCommitted) {
           cleanupFailedCreatePublicView(spark, name, createdPublicView)
           if (rollbackOwnedArtifactsOnFailure)
             OpenIvmStateBarrier.withMutation(spark) {
@@ -4402,6 +4445,7 @@ case class CreateMaterializedViewCommand(
       cdfInitialView.foreach(spark.catalog.dropTempView)
       groupedInitial.foreach(_.close())
     }
+    replaceJournal.foreach(MaterializedViewReplacement.retire(spark, _, replaced.get))
 
     recordInsightClassification(
       OpenIvmMaterializedViewInsightEvents.Classification(
@@ -4652,7 +4696,8 @@ case class RefreshMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
-    val initialMeta = MvCatalog.lookupForRelation(spark, name)
+    val initialMeta =
+      MaterializedViewReplacement.recoverInterrupted(spark, name, MvCatalog.lookupForRelation(spark, name))
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
         val storedName = TableIdentifier(meta.name.table, meta.name.database, name.catalog.orElse(meta.name.catalog))
@@ -10889,7 +10934,8 @@ case class DropMaterializedViewCommand(
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
-    val initialMeta = MvCatalog.lookupForRelation(spark, name)
+    val initialMeta =
+      MaterializedViewReplacement.recoverInterrupted(spark, name, MvCatalog.lookupForRelation(spark, name))
     if (name.database.isDefined && initialMeta.exists(_.name.database.isEmpty)) {
       // Legacy cascade identities are bare and must resolve in the target namespace.
       return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
