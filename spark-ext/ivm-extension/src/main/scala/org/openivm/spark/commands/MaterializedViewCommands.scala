@@ -5156,6 +5156,11 @@ case class RefreshMaterializedViewCommand(
     val fs         = hadoopPath.getFileSystem(spark.sessionState.newHadoopConf())
     if (fs.exists(hadoopPath)) fs.delete(hadoopPath, /* recursive = */ true)
 
+    val viewPin = meta.properties.get(RefreshPolicyTransition.ViewPinVersionKey).map { raw =>
+      val schema = spark.table(MvCommandHelper.sqlIdent(name)).schema
+      RefreshPolicyTransition.pinView(spark, name, meta, schema, raw.toLong)
+      schema
+    }
     DeltaTableVersion.latestOption(spark, meta.location).foreach { currentVersion =>
       if (currentVersion != preVersion) {
         val escaped = meta.location.replace("`", "``")
@@ -5164,12 +5169,14 @@ case class RefreshMaterializedViewCommand(
         }
       }
     }
+    viewPin.foreach(RefreshPolicyTransition.publishView(spark, name, meta, _))
     val restoredVersion = DeltaTableVersion.requireLatest(spark, meta.location)
     val recovered = meta.copy(
       lastVersion = restoredVersion,
       properties = meta.properties -- Seq(
         MvMetadata.SourceVersionAdvancePreMvVersionKey,
-        MvMetadata.SourceVersionAdvanceCascadePathKey
+        MvMetadata.SourceVersionAdvanceCascadePathKey,
+        RefreshPolicyTransition.ViewPinVersionKey
       )
     )
     MvCatalog.upsert(spark, recovered)
@@ -5942,6 +5949,7 @@ case class RefreshMaterializedViewCommand(
 
       val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
       lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
+      lazy val wrapperResets = RefreshPolicyTransition.wrapperResets(spark, cdfChangeBatches, allMvsCached)
       lazy val ordinaryCdf   = cdfChangeBatches.filterNot(b => layoutBatches.contains(b.baseTable))
 
       // A CDF source whose change rows cannot be applied on top of the view's rows -- no consumed
@@ -6012,7 +6020,7 @@ case class RefreshMaterializedViewCommand(
             val startVersion = batches.map(_.startVersionExclusive).min
             val verdict =
               if (layoutBatches.contains(source)) BatchVerdict.Mutating
-              else if (cdfRebaselineReasons.contains(source)) BatchVerdict.Replace
+              else if (cdfRebaselineReasons.contains(source) || wrapperResets.contains(source)) BatchVerdict.Replace
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
@@ -6094,6 +6102,11 @@ case class RefreshMaterializedViewCommand(
         }
         if (policyChange.nonEmpty)
           policyBaselineProperties += RefreshPolicyTransition.LayoutVersionKey -> dataVersion.toString
+        if (
+          policyChange.nonEmpty &&
+          RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(cleanupMeta)
+        )
+          policyBaselineProperties += RefreshPolicyTransition.WrapperVersionKey -> dataVersion.toString
         val replacementMeta = preparedSourceAdvance.map(_.updatedMeta(cleanupMeta, dataVersion)).orElse {
           if (policyChange.isDefined || forcedFull || policyBaselineProperties.nonEmpty)
             Some(cleanupMeta.copy(properties = cleanupMeta.properties ++ policyBaselineProperties))
@@ -6521,17 +6534,22 @@ case class RefreshMaterializedViewCommand(
           }
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
+          // HAVING and Top-K change the public view's filter or limit together with the backing rows.
+          val wrapperChange = policyChange.nonEmpty && preparedSourceAdvance.isEmpty && meta.usesBackingDataTable &&
+            RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(meta)
           if ((policyChange.nonEmpty || forcedFull) && preparedSourceAdvance.isEmpty) {
             // The existing restore journal protects both backing schema and rows. Its presence
             // also prevents a downstream fingerprint from accepting an uncommitted cascade.
-            val preVersion =
-              if (stateLag.nonEmpty) previous.lastVersion else DeltaTableVersion.requireLatest(spark, previous.location)
+            val pinVersion = DeltaTableVersion.requireLatest(spark, previous.location)
+            val preVersion = if (stateLag.nonEmpty) previous.lastVersion else pinVersion
             val journal = previous.properties ++ Map(
               MvMetadata.SourceVersionAdvancePreMvVersionKey -> preVersion.toString,
               MvMetadata.SourceVersionAdvanceCascadePathKey  -> cascadePath
-            )
+            ) ++ (if (wrapperChange) Map(RefreshPolicyTransition.ViewPinVersionKey -> pinVersion.toString)
+                  else Map.empty)
             MvCatalog.upsert(spark, previous.copy(properties = journal))
             journalPath = Some(cascadePath)
+            if (wrapperChange) RefreshPolicyTransition.pinView(spark, name, previous, publicSchema, pinVersion)
           }
           beginPinnedGuardBeforeMutation()
           preparedSourceAdvance.foreach { advance => advance.trackPath(cascadePath); advance.begin(spark, meta) }
@@ -6633,6 +6651,13 @@ case class RefreshMaterializedViewCommand(
             )
           }
           baseline.foreach(_.capture.verify(spark))
+          if (wrapperChange) {
+            RefreshPolicyTransition.publishView(spark, name, meta, publicSchema)
+            require(
+              DataType.equalsIgnoreNullability(publicSchema, spark.table(sqlIdent(name)).schema),
+              s"Policy transition changed the public schema of $viewLabel"
+            )
+          }
           if (preparedSourceAdvance.nonEmpty) RefreshFailureInjection.maybeFailSourceVersionAdvanceBeforeCommit(spark)
           cascadePreRefreshVersion.foreach { preVersion =>
             val targetSchema = spark.table(sqlIdent(fullRefreshTarget)).schema
@@ -6976,7 +7001,7 @@ case class RefreshMaterializedViewCommand(
                     case None =>
                       propagation match {
                         case _: CdfChangePropagation if layoutBatches.contains(qualTable) =>
-                          RefreshPolicyTransition.registerLayoutDelta(spark, layoutBatches(qualTable))
+                          RefreshPolicyTransition.registerLayoutDelta(spark, layoutBatches(qualTable), schema)
                         case cdf: CdfChangePropagation if meta.refreshType == RefreshTypeCode.WindowPartition =>
                           val (_, coverage) =
                             cdf.registerSourceDeltaWithCoverage(spark, qualTable, schema, tableBatches)
@@ -7178,6 +7203,15 @@ case class RefreshMaterializedViewCommand(
             )
               Some(DeltaTableVersion.requireLatest(spark, meta.location))
             else None
+          // A consumer of a filtered or limited public view sees only the rows the wrapper keeps, so
+          // it needs the public diff instead of the backing table's maintenance delta.
+          val publicWrapperVersionBeforeRefresh: Option[Long] =
+            if (
+              propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && filteredBackingCascade &&
+              downstreamSourceKeysForThisMv.nonEmpty
+            )
+              Some(DeltaTableVersion.requireLatest(spark, meta.location))
+            else None
 
           // Workload-aware insert-only fast path. For a SIMPLE_PROJECTION on the
           // recompute path (DELETE by openivm_left_key + recompute), when this batch
@@ -7300,6 +7334,11 @@ case class RefreshMaterializedViewCommand(
                     }
                     relation
                       .flatMap(MvProjectionSource.readProjection(spark, _, Map("versionAsOf" -> version.toString)))
+                      .orElse(layoutBatches.get(source).flatMap(_.wrapped).map { upstream =>
+                        val names = PublicOutputNames.of(upstream.properties)
+                        RefreshPolicyTransition
+                          .publicSnapshot(spark, upstream, spark.table(source).schema, names, version)
+                      })
                       .map { snapshot =>
                         val tempName = s"openivm_source_snapshot_${source.split("\\.").last}"
                         snapshot.createOrReplaceTempView(tempName)
@@ -8664,7 +8703,7 @@ case class RefreshMaterializedViewCommand(
               propagation.requiresDmlInterception &&
               meta.emitsCascadeViewDelta &&
               cascadeProducedChanges &&
-              publicAggregateVersionBeforeRefresh.isEmpty &&
+              publicAggregateVersionBeforeRefresh.isEmpty && publicWrapperVersionBeforeRefresh.isEmpty &&
               (preparedSourceAdvance.isEmpty || filteredBackingCascade)
             ) {
               profile.timeStep("metadata_post_sql", "phase=record_cascade") {
@@ -8726,9 +8765,10 @@ case class RefreshMaterializedViewCommand(
               }
             }
 
-            val exactCascadeOldVersion = publicAggregateVersionBeforeRefresh.orElse {
-              preparedSourceAdvance.filter(_ => !filteredBackingCascade).map(_.preRefreshMvVersion)
-            }
+            val exactCascadeOldVersion =
+              publicAggregateVersionBeforeRefresh.orElse(publicWrapperVersionBeforeRefresh).orElse {
+                preparedSourceAdvance.filter(_ => !filteredBackingCascade).map(_.preRefreshMvVersion)
+              }
             exactCascadeOldVersion.foreach { oldVersion =>
               if (
                 propagation.requiresDmlInterception &&
@@ -8737,7 +8777,22 @@ case class RefreshMaterializedViewCommand(
                 val triggerKeys = downstreamSourceKeysForThisMv
                 if (triggerKeys.nonEmpty) {
                   val userSchema = spark.table(sqlIdent(name)).schema
-                  if (publicAggregateVersionBeforeRefresh.nonEmpty) {
+                  if (publicWrapperVersionBeforeRefresh.nonEmpty) {
+                    profile.timeStep(
+                      "public_wrapper_cascade",
+                      s"pre_version=$oldVersion;consumers=${triggerKeys.size}"
+                    ) {
+                      val names   = PublicOutputNames.of(meta.properties)
+                      val oldRows = RefreshPolicyTransition.publicSnapshot(spark, meta, userSchema, names, oldVersion)
+                      RefreshPolicyTransition
+                        .signedRows(oldRows, spark.table(sqlIdent(name)))
+                        .write
+                        .format("delta")
+                        .mode("overwrite")
+                        .option("overwriteSchema", "true")
+                        .save(viewDeltaPath)
+                    }
+                  } else if (publicAggregateVersionBeforeRefresh.nonEmpty) {
                     val endVersion = DeltaTableVersion.requireLatest(spark, meta.location)
                     val source     = metaName(name)
                     val deltaView  = StagingDeltaView.deltaViewName(source)
