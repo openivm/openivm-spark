@@ -32,6 +32,34 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause.
 
+### Switching a filtered or limited view
+
+While maintained incrementally, an `AGGREGATE_HAVING` view keeps every group
+in its backing table and a Top-K view (`ORDER BY ... LIMIT k [OFFSET m]`) keeps
+the unlimited ordered result; the public view applies the `HAVING` filter or the
+`ORDER BY ... LIMIT ... OFFSET` suffix when read. Under `FULL` the backing table
+holds exactly the query result and the public view is a plain projection.
+`ALTER ... SET REFRESH POLICY` switches between these layouts in place, in either
+direction, including back to a view created incremental:
+
+1. Journal the backing table's version and pin the public view, in its committed
+   shape, to that version with `VERSION AS OF`.
+2. Rewrite the backing table from one snapshot of the sources.
+3. Point the public view at the live backing table in the new shape.
+
+Readers see the committed result until step 3 and the new result after it, so
+an `OFFSET` is never applied to an already limited result. A failed switch, or a
+later command that finds the journal, restores the backing table and the public
+view's committed shape, and a retry converges.
+
+An incremental consumer of the public view stays exact. In intercept mode a
+consumer of a `HAVING` view receives the public diff of each refresh, while a
+consumer of an incrementally maintained Top-K view is recomputed on each
+refresh, as it is for a Top-K view created incremental. In CDF mode the consumer
+recomputes once for the range that crosses the switch, which an
+`INCREMENTAL STRICT` consumer refuses as it refuses any upstream overwrite, and
+afterwards applies the public diff between the range's two snapshots.
+
 ## Supported RefreshTypes
 
 | RefreshType            | Code | Strategy                                         | Reference spec         |
