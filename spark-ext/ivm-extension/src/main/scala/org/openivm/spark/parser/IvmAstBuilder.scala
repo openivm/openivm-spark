@@ -5,6 +5,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.ParserInterface
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.openivm.spark.commands.AlterMaterializedViewSetRefreshPolicyCommand
 import org.openivm.spark.commands.CreateStreamingTableCommand
 import org.openivm.spark.commands.CreateMaterializedViewCommand
 import org.openivm.spark.commands.DropMaterializedViewCommand
@@ -23,6 +24,7 @@ import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ReleaseOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
+import org.openivm.spark.common.RefreshPolicy
 import org.openivm.spark.parser.gen.IvmSqlBaseBaseVisitor
 import org.openivm.spark.parser.gen.IvmSqlBaseParser
 import org.openivm.spark.streaming.{StreamingRuntimeOptions, StreamingTableSpec}
@@ -56,6 +58,7 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       ctx: IvmSqlBaseParser.ExplainCreateMaterializedViewContext
   ): AnyRef = {
     val create = ctx.createMaterializedView()
+    rejectDryRunPolicy(create)
     ExplainCreateMaterializedViewCommand(
       toTableIdentifier(create.multipartIdentifier()),
       extractQueryBody(create.queryBody()),
@@ -67,12 +70,30 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       ctx: IvmSqlBaseParser.ShowRefreshSqlContext
   ): AnyRef = {
     val create = ctx.createMaterializedView()
+    rejectDryRunPolicy(create)
     ShowMaterializedViewRefreshSqlCommand(
       toTableIdentifier(create.multipartIdentifier()),
       extractQueryBody(create.queryBody()),
       clusterColumns(create)
     )
   }
+
+  private def rejectDryRunPolicy(ctx: IvmSqlBaseParser.CreateMaterializedViewContext): Unit =
+    if (ctx.refreshPolicyClause() != null) parseError("REFRESH POLICY is not supported in materialized view dry runs")
+
+  private def refreshPolicy(ctx: IvmSqlBaseParser.RefreshPolicyClauseContext): RefreshPolicy =
+    if (ctx.AUTO() != null) RefreshPolicy.Auto
+    else if (ctx.FULL() != null) RefreshPolicy.Full
+    else if (ctx.STRICT() != null) RefreshPolicy.IncrementalStrict
+    else RefreshPolicy.Incremental
+
+  override def visitSetMaterializedViewRefreshPolicy(
+      ctx: IvmSqlBaseParser.SetMaterializedViewRefreshPolicyContext
+  ): AnyRef =
+    AlterMaterializedViewSetRefreshPolicyCommand(
+      toTableIdentifier(ctx.multipartIdentifier()),
+      refreshPolicy(ctx.refreshPolicyClause())
+    )
 
   override def visitRefreshMaterializedView(
       ctx: IvmSqlBaseParser.RefreshMaterializedViewContext
@@ -318,7 +339,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       queryText,
       clusterColumns(ctx),
       partitionColumns =
-        Option(ctx.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName))
+        Option(ctx.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName)),
+      refreshPolicy = Option(ctx.refreshPolicyClause()).map(refreshPolicy).getOrElse(RefreshPolicy.Auto)
     )
   }
 

@@ -3,6 +3,35 @@
 The bridge classifies materialized-view queries (via openivm's `PRAGMA
 compile_refresh`) and dispatches to one of several Spark-side rewrite paths:
 
+## Per-view refresh policy
+
+A refresh policy applies to one materialized view, not to its sources or its
+consumers. Put `REFRESH POLICY` after any table clauses and immediately before
+`AS`. Omit it to keep the existing `AUTO` behavior.
+
+```sql
+CREATE MATERIALIZED VIEW sales_summary USING delta
+  REFRESH POLICY INCREMENTAL STRICT AS
+  SELECT region, SUM(amount) AS total FROM sales GROUP BY region;
+
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY FULL;
+REFRESH MATERIALIZED VIEW sales_summary;
+```
+
+| Policy | Behavior |
+| --- | --- |
+| `AUTO` | Use the engine's normal classification and fallback rules. Older registrations without a policy also use `AUTO`. |
+| `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. |
+| `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
+| `INCREMENTAL STRICT` | Require an incrementalizable definition and fail a refresh rather than silently switching to full recomputation. |
+
+The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
+changes the policy on the existing registration; it is not a one-time override
+for the next refresh. To inspect the registered policy with a guarded refresh,
+see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` and
+`SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
+strategy and do not accept an explicit policy clause.
+
 ## Supported RefreshTypes
 
 | RefreshType            | Code | Strategy                                         | Reference spec         |

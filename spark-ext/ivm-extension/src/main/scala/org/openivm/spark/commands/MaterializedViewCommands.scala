@@ -3146,7 +3146,8 @@ case class CreateMaterializedViewCommand(
     originalQueryText: String,
     clusterColumns: Seq[String] = Seq.empty,
     publicOutputs: PublicOutputNames = PublicOutputNames.Empty,
-    partitionColumns: Seq[String] = Seq.empty
+    partitionColumns: Seq[String] = Seq.empty,
+    refreshPolicy: RefreshPolicy = RefreshPolicy.Auto
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] = {
@@ -3412,8 +3413,9 @@ case class CreateMaterializedViewCommand(
     OpenIvmExecutionSpan.recordActiveTimeTravelPinStatus(pinTelemetry.status, pinTelemetry.reason)
 
     // Extract GROUP BY keys and other optional metadata from the analyzed plan
-    val groupKeys      = extractGroupKeys(analyzed)
-    val countStarAlias = extractCountStarAlias(analyzed)
+    val forceFull      = refreshPolicy == RefreshPolicy.Full
+    lazy val groupKeys = extractGroupKeys(analyzed)
+    lazy val countStarAlias = extractCountStarAlias(analyzed)
     val queryShapeProps = MvMetadata.queryShapeProperties(analyzed.exists {
       case _: Join => true
       case _       => false
@@ -3427,7 +3429,7 @@ case class CreateMaterializedViewCommand(
     // incrementality for correctness: the MV stays bag-equal to the live
     // query while the user retains source-of-truth control over the SQL
     // they wrote.
-    val workloadFacts = profile.timeStep("create_collect_workload_facts", s"sources=${qualNames.size}") {
+    lazy val workloadFacts = profile.timeStep("create_collect_workload_facts", s"sources=${qualNames.size}") {
       // A pinned relation's analyzed schema may be historical; preserve current
       // fact discovery for those sources rather than mixing old schema metadata
       // with current table properties. Other schemas are already Spark-resolved.
@@ -3446,8 +3448,8 @@ case class CreateMaterializedViewCommand(
         declareRelyFk = FeatureGate.declareRelyFkEnabled(spark)
       )
     }
-    val compiler = OpenIvmCompilers.forSession(spark)
-    val originalCreateCompileRequest = CompileRequest(
+    lazy val compiler = OpenIvmCompilers.forSession(spark)
+    lazy val originalCreateCompileRequest = CompileRequest(
       viewName = name.table,
       viewSql = originalQueryText,
       sources = compileSchemas,
@@ -3455,15 +3457,21 @@ case class CreateMaterializedViewCommand(
       sourceSnapshotPinnedPaths = MvCommandHelper.pinnedPathByShort(pinBinding),
       facts = workloadFacts
     )
-    val expressionBridge = SparkExpressionPrepass.prepare(
+    lazy val expressionBridge = SparkExpressionPrepass.prepare(
       originalQueryText,
       spark.sessionState.conf.caseSensitiveAnalysis,
       Some(compiler.compileCacheTier(originalCreateCompileRequest).split(":").last),
       Some(analyzed)
     )
-    val createCompileRequest        = originalCreateCompileRequest.copy(viewSql = expressionBridge.sql)
+    lazy val createCompileRequest = originalCreateCompileRequest.copy(viewSql = expressionBridge.sql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
-    val compiled = profile.timeStep(
+    val compiled = if (forceFull) {
+      authoritativeClassification = Some(
+        authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "policy_full")
+          .copy(emitsCascadeViewDelta = true)
+      )
+      CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
+    } else profile.timeStep(
       "create_compile_classification",
       s"sources=${qualNames.size};group_cols=${groupKeys.size}"
     ) {
@@ -3503,12 +3511,12 @@ case class CreateMaterializedViewCommand(
 
     // Storage location
     val location = mvLocation(spark, name)
-    val aggregateHavingDataColumns: Option[Set[String]] =
+    lazy val aggregateHavingDataColumns: Option[Set[String]] =
       profile.timeStep("create_classification_inputs") {
         computeAggregateHavingDataColumns(spark, compiled, originalQueryText)
       }
 
-    val simpleProjectionHasDataApply: Boolean =
+    lazy val simpleProjectionHasDataApply: Boolean =
       profile.timeStep("create_simple_projection_check") {
         computeSimpleProjectionHasDataApply(
           spark,
@@ -3565,7 +3573,7 @@ case class CreateMaterializedViewCommand(
     // that applies ORDER BY/LIMIT/OFFSET. Keeping rows outside the current K in the
     // sibling table is what lets a DELETE or UPDATE promote the next-best row
     // without recomputing the full query.
-    val topKViewSpec = validateTopKViewSpec(
+    lazy val topKViewSpec = validateTopKViewSpec(
       spark,
       extractTopKViewSpec(spark, originalQueryText),
       compiled,
@@ -3639,16 +3647,19 @@ case class CreateMaterializedViewCommand(
     // INFO-level for "kept" so the per-MV decision is always visible during
     // normal operation; ERROR-level for any demotion so even
     // production-tuned log filters surface it.
-    val classification = classifyEffectiveRefreshType(
+    val classification = authoritativeClassification.getOrElse(classifyEffectiveRefreshType(
       compiled = compiled,
       viewShortName = name.table,
       topKViewSpec = topKViewSpec,
       simpleProjectionHasDataApply = simpleProjectionHasDataApply,
       upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
       rawHavingPred = rawHavingPred,
-      aggregateHavingDataColumns = aggregateHavingDataColumns,
-      authoritativeClassification = authoritativeClassification
-    )
+      aggregateHavingDataColumns = aggregateHavingDataColumns
+    ))
+    if ((refreshPolicy == RefreshPolicy.Incremental || refreshPolicy == RefreshPolicy.IncrementalStrict) &&
+        classification.refreshType == RefreshTypeCode.FullRefresh)
+      throw new AnalysisException("_LEGACY_ERROR_TEMP_2273", Map("message" ->
+        s"MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: ${sqlIdent(name)} cannot use ${refreshPolicy.sql}: ${classification.reason}"))
     val effectiveRefreshType     = classification.refreshType
     val classifyReason           = classification.reason
     val effectiveRefreshTypeName = classification.refreshTypeName
@@ -3780,8 +3791,8 @@ case class CreateMaterializedViewCommand(
     val havingPred: Option[String] = if (isHavingViewIncremental) rawHavingPred else None
 
     // Persist internal metadata alongside any user-provided properties.
-    val baseProps  = Map("_ivm_group_keys" -> groupKeys.mkString(","))
-    val countProp  = countStarAlias.map(a => "_ivm_count_col" -> a).toMap
+    val baseProps = if (forceFull) Map.empty[String, String] else Map("_ivm_group_keys" -> groupKeys.mkString(","))
+    val countProp = if (forceFull) Map.empty[String, String] else countStarAlias.map(a => "_ivm_count_col" -> a).toMap
     val havingProp = havingPred.map(p => "_ivm_having_pred" -> p).toMap
     val backingViewProp =
       topKViewSuffix.map(MvMetadata.BackingViewSuffixKey -> _).toMap ++
@@ -3820,7 +3831,7 @@ case class CreateMaterializedViewCommand(
     // cache gate.  The cached SQL is shape-stable only: REFRESH still invokes
     // SparkRefreshRewriter every time, so per-refresh snapshot temp views and
     // scratch Delta paths are always recreated.
-    val createCompileTier = compiler.compileCacheTier(createCompileRequest)
+    lazy val createCompileTier = compiler.compileCacheTier(createCompileRequest)
     // The compiled initial-load SQL is ALWAYS persisted at CREATE: the FULL_REFRESH
     // arity fix (count-monoid MVs re-routed to FULL_REFRESH) reads
     // `CompiledInitialLoadSqlKey` to reproduce hidden bookkeeping columns,
@@ -3920,7 +3931,7 @@ case class CreateMaterializedViewCommand(
         telemetrySourceVersions(spark, qualNames, watermarksBySource)
       )
     }
-    val userProps = properties - MvMetadata.BackingViewSuffixKey
+    val userProps = properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
     // persist a strict, versioned map so REFRESH/ADVANCE can take the upstream
@@ -3944,7 +3955,7 @@ case class CreateMaterializedViewCommand(
       userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++ clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
-        publicOutputs.properties
+        publicOutputs.properties ++ MvMetadata.refreshPolicyProperties(refreshPolicy)
     val now = new Timestamp(System.currentTimeMillis())
 
     val meta = MvMetadata(
@@ -4537,19 +4548,20 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
     AttributeReference("query_hash", StringType, nullable = false)(),
     AttributeReference("target", StringType, nullable = false)(),
     AttributeReference("target_table_id", StringType, nullable = true)(),
-    AttributeReference("reason", StringType, nullable = true)()
+    AttributeReference("reason", StringType, nullable = true)(),
+    AttributeReference("refresh_policy", StringType, nullable = true)()
   )
 
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
     val target = sqlIdent(name)
-    def decline(reason: String): Seq[Row] =
-      Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason))
+    def decline(reason: String, policy: String): Seq[Row] =
+      Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason, policy))
 
     val lockKeys = mvLockKeys(spark, name, MvCatalog.lookupReadOnly(spark, name))
     RefreshMutex.withLocks(lockKeys, Seq.empty) {
       MvCatalog.lookupReadOnly(spark, name) match {
-        case None => decline("registration_missing")
+        case None => decline("registration_missing", null)
         case Some(meta) =>
           if (!lockKeys.contains(metaName(meta.name)))
             throw new IllegalStateException(s"Materialized view $target changed while acquiring locks")
@@ -4577,14 +4589,15 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
               throw new IllegalStateException(s"Materialized view $target has no verifiable backing registration")
             validateCatalogRegistration(spark, dataTableId(name), meta.location, requireExists = true, Some(tableId))
           }
-          if (persistedId.isEmpty) decline("legacy_identity_missing")
+          val policy = meta.refreshPolicy.sql
+          if (persistedId.isEmpty) decline("legacy_identity_missing", policy)
           else if (!meta.properties.get(MaterializedViewLifecycle.QueryHashKey).contains(expectedQueryHash))
-            decline("query_hash_policy")
-          else if (!ownership.publicPresent) decline("public_relation_missing")
+            decline("query_hash_policy", policy)
+          else if (!ownership.publicPresent) decline("public_relation_missing", policy)
           else if (!MaterializedViewLifecycle.liveQueryHash(spark, name).contains(expectedQueryHash))
-            decline("query_hash_policy")
-          else if (FeatureGate.stateSyncAsyncEnabled(spark)) decline("async_unsupported")
-          else Seq(Row("eligible", expectedQueryHash, target, tableId, null))
+            decline("query_hash_policy", policy)
+          else if (FeatureGate.stateSyncAsyncEnabled(spark)) decline("async_unsupported", policy)
+          else Seq(Row("eligible", expectedQueryHash, target, tableId, null, policy))
       }
     }
   }

@@ -4,13 +4,15 @@
  * Adds these productions to Spark's surface SQL:
  *
  *   CREATE MATERIALIZED VIEW <multipart_identifier>
- *     [USING <provider>] [<table_clauses>] [CLUSTER BY (<cols>)] AS <query>
+ *     [USING <provider>] [<table_clauses>] [CLUSTER BY (<cols>)] [REFRESH POLICY <policy>] AS <query>
  *
  *   REFRESH MATERIALIZED VIEW <multipart_identifier>
  *     [EXPECT QUERY HASH '<32-hex>' [EXPECT TABLE ID '<uuid>'] IF EXISTS]
  *
  *   ALTER MATERIALIZED VIEW <multipart_identifier>
  *     ADVANCE SOURCE VERSIONS (<source>=<version> [, ...])
+ *
+ *   ALTER MATERIALIZED VIEW <multipart_identifier> SET REFRESH POLICY <policy>
  *
  *   DROP MATERIALIZED VIEW [IF EXISTS] <multipart_identifier>
  *
@@ -75,6 +77,7 @@ ivmStatement
       | showRefreshSql
       | createMaterializedView
       | refreshMaterializedView
+      | setMaterializedViewRefreshPolicy
       | advanceMaterializedViewSourceVersions
       | dropMaterializedView
       | showOpenivmRefreshEligibility
@@ -99,7 +102,16 @@ createMaterializedView
       (TBLPROPERTIES tableProperties)?
       partitionedClause?
       clusterByClause?
+      refreshPolicyClause?
       AS queryBody
+    ;
+
+refreshPolicyClause
+    : REFRESH POLICY (AUTO | FULL | INCREMENTAL STRICT?)
+    ;
+
+setMaterializedViewRefreshPolicy
+    : ALTER MATERIALIZED VIEW multipartIdentifier SET refreshPolicyClause
     ;
 
 partitionedClause
@@ -242,7 +254,7 @@ nonReserved
     | SOURCE | VERSIONS | STREAMING | TABLE | TABLES | LOCATION | OPTIONS | IN | STOP | LIKE
     | INSIGHTS | BEGIN | REQUEST | RUN | NODE | AFTER | LIMIT | END | STATUS | SUCCEEDED | FAILED | RELEASE
     | MATERIALIZATION | TARGET | ERROR_CLASS | ERROR_CODE | ANNOTATE | HASH | OLD | NEW | POLICY | DECISION | REASON
-    | ELIGIBILITY | ID
+    | ELIGIBILITY | ID | SET | AUTO | FULL | INCREMENTAL | STRICT
     ;
 
 CREATE        : [Cc][Rr][Ee][Aa][Tt][Ee];
@@ -250,6 +262,11 @@ MATERIALIZED  : [Mm][Aa][Tt][Ee][Rr][Ii][Aa][Ll][Ii][Zz][Ee][Dd];
 VIEW          : [Vv][Ii][Ee][Ww];
 REFRESH       : [Rr][Ee][Ff][Rr][Ee][Ss][Hh];
 ALTER         : [Aa][Ll][Tt][Ee][Rr];
+SET           : [Ss][Ee][Tt];
+AUTO          : [Aa][Uu][Tt][Oo];
+FULL          : [Ff][Uu][Ll][Ll];
+INCREMENTAL   : [Ii][Nn][Cc][Rr][Ee][Mm][Ee][Nn][Tt][Aa][Ll];
+STRICT        : [Ss][Tt][Rr][Ii][Cc][Tt];
 ADVANCE       : [Aa][Dd][Vv][Aa][Nn][Cc][Ee];
 SOURCE        : [Ss][Oo][Uu][Rr][Cc][Ee];
 VERSIONS      : [Vv][Ee][Rr][Ss][Ii][Oo][Nn][Ss];

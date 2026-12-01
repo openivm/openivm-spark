@@ -50,6 +50,9 @@ final case class MvMetadata(
     properties: Map[String, String]
 ) {
 
+  def refreshPolicy: RefreshPolicy =
+    properties.get(MvMetadata.RefreshPolicyKey).map(RefreshPolicy.fromSql).getOrElse(RefreshPolicy.Auto)
+
   /** Decode `_ivm_watermark:<src>=<ts>` properties into a per-source low
     * water-mark map. Used by `StagingCatalog.collectFor` at REFRESH time to
     * skip staging rows that pre-date this MV's CREATE (otherwise a newly
@@ -179,6 +182,9 @@ final case class MvMetadata(
 }
 
 object MvMetadata {
+  val RefreshPolicyKey: String = "_ivm_refresh_policy"
+
+  def refreshPolicyProperties(policy: RefreshPolicy): Map[String, String] = Map(RefreshPolicyKey -> policy.sql)
 
   /** Property-key prefix for per-source low-water-mark timestamps. The
     * full key is `<WatermarkKeyPrefix><qualified-source-name>`, value is

@@ -36,7 +36,9 @@ SHOW OPENIVM REFRESH ELIGIBILITY db.view EXPECT QUERY HASH '0123456789abcdef0123
 ```
 
 The single row contains `status`, `query_hash`, `target`, `target_table_id`,
-and `reason`. `eligible` has a verified physical ID and null reason;
+`reason`, and `refresh_policy`. The last field is the registered policy (including
+`AUTO` for older registrations), or null when no registration exists. This is
+not the strategy that a future refresh is guaranteed to execute. `eligible` has a verified physical ID and null reason;
 `lifecycle_required` has a null ID and one of `registration_missing`,
 `legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
 or `async_unsupported`. The command does not refresh or publish state. Unsafe

@@ -9,6 +9,7 @@ import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StringType, TimestampType}
+import org.openivm.spark.commands.AlterMaterializedViewSetRefreshPolicyCommand
 import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.BeginOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.CreateMaterializedViewCommand
@@ -22,6 +23,7 @@ import org.openivm.spark.commands.ShowMaterializedViewRefreshSqlCommand
 import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
 import org.openivm.spark.commands.ShowRefreshProfileCommand
 import org.openivm.spark.commands.ShowRefreshEligibilityCommand
+import org.openivm.spark.common.RefreshPolicy
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -274,6 +276,50 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
     }
   }
 
+  describe("materialized view refresh policy") {
+    it("parses CREATE and ALTER policies without reserving identifiers or changing the query body") {
+      val parser = spark.sessionState.sqlParser
+      val target = "full.set.incremental"
+      val create = s"CREATE MATERIALIZED VIEW $target USING delta TBLPROPERTIES (auto = 'keep') " +
+        "PARTITIONED BY (strict) CLUSTER BY (full)"
+      val body = "SELECT 'REFRESH POLICY FULL' AS value FROM input"
+      val policies = Seq(
+        "auto"                     -> RefreshPolicy.Auto,
+        "Full"                     -> RefreshPolicy.Full,
+        "InCreMental"              -> RefreshPolicy.Incremental,
+        "INCREMENTAL /*x*/ strict" -> RefreshPolicy.IncrementalStrict
+      )
+      policies.foreach { case (sql, policy) =>
+        val cmd = parser.parsePlan(s"$create REFRESH POLICY $sql AS $body").asInstanceOf[CreateMaterializedViewCommand]
+        cmd.refreshPolicy shouldBe policy
+        cmd.originalQueryText shouldBe body
+        cmd.partitionColumns shouldBe Seq("strict")
+        cmd.clusterColumns shouldBe Seq("full")
+        val alter = parser.parsePlan(s"ALTER MATERIALIZED VIEW $target SET REFRESH POLICY $sql")
+        alter shouldBe AlterMaterializedViewSetRefreshPolicyCommand(
+          TableIdentifier("incremental", Some("set"), Some("full")),
+          policy
+        )
+      }
+      val default = parser.parsePlan(s"$create AS $body").asInstanceOf[CreateMaterializedViewCommand]
+      default.refreshPolicy shouldBe RefreshPolicy.Auto
+    }
+
+    it("rejects unknown, repeated and misplaced policies, including unsupported policy dry runs") {
+      val create = "CREATE MATERIALIZED VIEW v"
+      val alter  = "ALTER MATERIALIZED VIEW v SET REFRESH POLICY"
+      Seq(
+        s"$create REFRESH POLICY UNKNOWN AS SELECT 1",
+        s"$create REFRESH POLICY FULL REFRESH POLICY AUTO AS SELECT 1",
+        s"$create REFRESH POLICY FULL USING delta AS SELECT 1",
+        s"$alter STRICT",
+        s"$alter FULL STRICT",
+        s"EXPLAIN $create REFRESH POLICY FULL AS SELECT 1",
+        s"SHOW REFRESH SQL FOR $create REFRESH POLICY FULL AS SELECT 1"
+      ).foreach(sql => intercept[ParseException](spark.sessionState.sqlParser.parsePlan(sql)))
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Test 11 — EXPLAIN CREATE MATERIALIZED VIEW (#4)
   // ---------------------------------------------------------------------------
@@ -351,7 +397,7 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         .asInstanceOf[ShowRefreshEligibilityCommand]
       cmd.name shouldBe TableIdentifier("mv", Some("dbo"), Some("Lakehouse"))
       cmd.expectedQueryHash shouldBe "0123456789abcdefabcdef0123456789"
-      cmd.output.map(_.name) shouldBe Seq("status", "query_hash", "target", "target_table_id", "reason")
+      cmd.output.map(_.name) shouldBe Seq("status", "query_hash", "target", "target_table_id", "reason", "refresh_policy")
       Seq(
         prefix + "`a`.`b`.`c`.`d`" + suffix,
         prefix + "mv EXPECT QUERY HASH 'bad'",
