@@ -3870,6 +3870,8 @@ case class CreateMaterializedViewCommand(
             compiled.refreshTypeName
           )
     val compiledProps = initialLoadProps ++ cacheCompiledProps
+    val fullSourceSnapshot =
+      if (forceFull) FullSourceSnapshot.capture(spark, qualNames, physicalInitialPlan) else None
     // Capture per-source watermarks BEFORE the MV's initial CTAS so the first
     // REFRESH ignores any staging rows / Delta versions that pre-date this MV
     // (otherwise we'd double-apply upstream view-deltas this MV already
@@ -4372,7 +4374,10 @@ case class CreateMaterializedViewCommand(
               meta.copy(
                 lastVersion = version,
                 properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
-                  witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _)
+                  witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
+                  fullSourceSnapshot
+                    .filterNot(_ => reusedDeltaPath)
+                    .map(sources => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, sources))
               )
             )
             witnessToken.foreach(token =>
@@ -5947,6 +5952,32 @@ case class RefreshMaterializedViewCommand(
         return Seq.empty
       }
 
+      // A FULL recompute of unchanged Delta sources would reproduce the view's rows exactly.
+      if (
+        forcedFull && policyChange.isEmpty && sourceVersionAdvance.isEmpty && preparedSourceAdvance.isEmpty &&
+        staleWitness.isEmpty && changeBatches.isEmpty && stateLag.isEmpty &&
+        FullSourceSnapshot.unchanged(
+          spark,
+          meta,
+          MvCommandHelper
+            .pathBindUserFullQuery(name, meta.querySql, refreshBinding, meta.sourceTables, refreshResolvedPins)
+        )
+      ) {
+        enforcePinnedSourceIdentityGate(meta)
+        consumeFrozenSourceDeltas()
+        decisionReason = Some("policy_full")
+        logInfo(
+          s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
+            "outcome='no_pending_deltas' reason='policy_full'"
+        )
+        profile.appendObservedSkip(
+          "execute_refresh_sql_attempt",
+          "work_class=refresh_sql_skipped;reason=no_pending_deltas;origin_class=unknown;credit_ns=0"
+        )
+        emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
+        return Seq.empty
+      }
+
       val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
       lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
       lazy val wrapperResets = RefreshPolicyTransition.wrapperResets(spark, cdfChangeBatches, allMvsCached)
@@ -6074,6 +6105,7 @@ case class RefreshMaterializedViewCommand(
 
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
+      var fullSourceSnapshot       = Option.empty[Seq[FullSourceSnapshot.Source]]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
 
@@ -6107,9 +6139,16 @@ case class RefreshMaterializedViewCommand(
           RefreshPolicyTransition.wrapper(previous) != RefreshPolicyTransition.wrapper(cleanupMeta)
         )
           policyBaselineProperties += RefreshPolicyTransition.WrapperVersionKey -> dataVersion.toString
-        val replacementMeta = preparedSourceAdvance.map(_.updatedMeta(cleanupMeta, dataVersion)).orElse {
+        val snapshotMeta = cleanupMeta.copy(properties =
+          fullSourceSnapshot.fold(
+            cleanupMeta.properties - FullSourceSnapshot.Key
+          )(sources =>
+            cleanupMeta.properties + (FullSourceSnapshot.Key -> FullSourceSnapshot.encode(dataVersion, sources))
+          )
+        )
+        val replacementMeta = preparedSourceAdvance.map(_.updatedMeta(snapshotMeta, dataVersion)).orElse {
           if (policyChange.isDefined || forcedFull || policyBaselineProperties.nonEmpty)
-            Some(cleanupMeta.copy(properties = cleanupMeta.properties ++ policyBaselineProperties))
+            Some(snapshotMeta.copy(properties = snapshotMeta.properties ++ policyBaselineProperties))
           else None
         }
         val consumedBatches = preparedSourceAdvance.map(_.consumedBatches).getOrElse(changeBatches)
@@ -6521,6 +6560,10 @@ case class RefreshMaterializedViewCommand(
           val warehouse   = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
           val safeMvName  = metaName(name).replace(".", "_").replace(" ", "_")
           val cascadePath = s"$warehouse/_ivm/view_deltas/$safeMvName/${UUID.randomUUID()}"
+          fullSourceSnapshot =
+            if (forcedFull)
+              FullSourceSnapshot.capture(spark, meta.sourceTables, spark.sql(fullRefreshSql).queryExecution.analyzed)
+            else None
           val baseline =
             if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
               Some(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql))
