@@ -397,7 +397,8 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         .asInstanceOf[ShowRefreshEligibilityCommand]
       cmd.name shouldBe TableIdentifier("mv", Some("dbo"), Some("Lakehouse"))
       cmd.expectedQueryHash shouldBe "0123456789abcdefabcdef0123456789"
-      cmd.output.map(_.name) shouldBe Seq("status", "query_hash", "target", "target_table_id", "reason", "refresh_policy")
+      cmd.output
+        .map(_.name) shouldBe Seq("status", "query_hash", "target", "target_table_id", "reason", "refresh_policy")
       Seq(
         prefix + "`a`.`b`.`c`.`d`" + suffix,
         prefix + "mv EXPECT QUERY HASH 'bad'",

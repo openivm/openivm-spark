@@ -27,6 +27,24 @@ object WindowStateCatalog {
   private def key(partitionKey: String): Array[Byte]         = RocksDBCodec.utf8(s"window_state:row:$partitionKey")
   private def stamp(identity: String, version: Long): String = s"$version\n$identity"
 
+  /** Retire only derived namespaces in this MV's shard; lifecycle and consumption records stay live. */
+  private[spark] def retireDerivedState(spark: SparkSession, view: String): Unit = {
+    if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.perMvDbPath(spark, view))) {
+      val db = openDb(spark, view)
+      db.withBatch { batch =>
+        OpenIvmRocksDBBatchOps.deleteRange(db, batch, Cf, RowStart, RowEnd)
+        OpenIvmRocksDBBatchOps.delete(db, batch, Cf, StampKey)
+        OpenIvmRocksDBBatchOps.deleteRange(
+          db,
+          batch,
+          Cf,
+          RocksDBCodec.utf8("grouped_distinct:v1:"),
+          RocksDBCodec.utf8("grouped_distinct:v1;")
+        )
+      }
+    }
+  }
+
   def getMany(
       spark: SparkSession,
       view: String,

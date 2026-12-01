@@ -10,7 +10,7 @@ import org.apache.spark.sql.delta.UpdateExpressionsSupport
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshPolicy}
 import org.rocksdb.RocksDBException
 
 import java.time.format.DateTimeFormatter
@@ -317,6 +317,7 @@ class IvmDmlInterceptorRule(session: SparkSession) extends Rule[LogicalPlan] wit
           MvCatalog.ensureTables(session)
           MvCatalog
             .viewsForSource(session, tableName)
+            .filterNot(_.refreshPolicy == RefreshPolicy.Full)
             .map { metadata =>
               metadata.name.database.fold(metadata.name.table)(database => s"$database.${metadata.name.table}")
             }
