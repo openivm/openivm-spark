@@ -146,6 +146,7 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
       row.getString(2) shouldBe target
       row.isNullAt(3) shouldBe true
       row.getString(4) shouldBe reason
+      Option(row.getString(5)) shouldBe (if (reason == "registration_missing") None else Some("AUTO"))
     }
 
     it("reports only truly absent names as absent") {
@@ -294,6 +295,7 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
           result.getString(2) shouldBe target
           result.getString(3) should not be empty
           result.isNullAt(4) shouldBe true
+          result.getAs[String]("refresh_policy") shouldBe "AUTO"
           decline(target, "query_hash_policy", "ffffffffffffffffffffffffffffffff")
           probeBackups shouldBe 0
         } finally {
@@ -469,11 +471,13 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
       try {
         sql("CREATE TABLE ensure_src_p17 (id INT) USING DELTA")
         sql("INSERT INTO ensure_src_p17 VALUES (1)")
-        val create = s"CREATE MATERIALIZED VIEW default.ensure_mv_p17 TBLPROPERTIES ('$key' = '$hash') AS " +
+        val create = s"CREATE MATERIALIZED VIEW default.ensure_mv_p17 TBLPROPERTIES ('$key' = '$hash') " +
+          "REFRESH POLICY INCREMENTAL AS " +
           "SELECT id FROM ensure_src_p17"
         sql(create)
         val first = eligibility(target)
         first.getString(0) shouldBe "eligible"
+        first.getAs[String]("refresh_policy") shouldBe "INCREMENTAL"
         sql("DROP MATERIALIZED VIEW default.ensure_mv_p17")
         sql(create)
         val second = eligibility(target)

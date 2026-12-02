@@ -178,10 +178,13 @@ class DeltaMvCatalogBackendSpec extends AnyFunSpec with BeforeAndAfterAll with M
       MvCatalog.viewsForSource(spark, "db.orders").map(_.name) shouldBe Seq(orders.name)
 
       MvCatalog.advance(spark, orders.name, 9L)
-      MvCatalog.updateProperties(spark, orders.name, Map("owner" -> "delta"))
+      MvCatalog.lookup(spark, customer.name).get.refreshPolicy shouldBe RefreshPolicy.Auto
+      val newProps = Map("owner" -> "delta") ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.Full)
+      MvCatalog.updateProperties(spark, orders.name, newProps)
       val updated = MvCatalog.lookup(spark, orders.name).get
       updated.lastVersion shouldBe 9L
-      updated.properties shouldBe Map("owner" -> "delta")
+      updated.properties shouldBe newProps
+      updated.refreshPolicy shouldBe RefreshPolicy.Full
 
       MvCatalog.remove(spark, orders.name)
       MvCatalog.lookup(spark, orders.name) shouldBe None

@@ -3,6 +3,108 @@
 The bridge classifies materialized-view queries (via openivm's `PRAGMA
 compile_refresh`) and dispatches to one of several Spark-side rewrite paths:
 
+## Per-view refresh policy
+
+A refresh policy applies to one materialized view, not to its sources or its
+consumers. Put `REFRESH POLICY` after any table clauses and immediately before
+`AS`. Omit it to keep the existing `AUTO` behavior.
+
+```sql
+CREATE MATERIALIZED VIEW sales_summary USING delta
+  REFRESH POLICY INCREMENTAL STRICT AS
+  SELECT region, SUM(amount) AS total FROM sales GROUP BY region;
+
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY FULL;
+REFRESH MATERIALIZED VIEW sales_summary;
+```
+
+| Policy | Behavior |
+| --- | --- |
+| `AUTO` | Use the engine's normal classification and fallback rules. Older registrations without a policy also use `AUTO`. |
+| `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. A later refresh skips the recompute and reports no pending deltas when the query is deterministic, reads no views, user-defined functions or session values (the current catalog, database or user, or a session variable), every source is a Delta table with the identity and version that the last recompute read, and the SQL session settings that can affect its rows (such as the session time zone, ANSI mode and the Spark version) match the last recompute's. |
+| `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
+| `INCREMENTAL STRICT` | Require an incrementalizable definition and fail a refresh rather than silently switching to full recomputation. |
+
+The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
+changes the policy on the existing registration; it is not a one-time override
+for the next refresh. To inspect the registered policy with a guarded refresh,
+see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` and
+`SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
+strategy and do not accept an explicit policy clause or `OR REPLACE`.
+
+### Switching a filtered or limited view
+
+While maintained incrementally, an `AGGREGATE_HAVING` view keeps every group
+in its backing table and a Top-K view (`ORDER BY ... LIMIT k [OFFSET m]`) keeps
+the unlimited ordered result; the public view applies the `HAVING` filter or the
+`ORDER BY ... LIMIT ... OFFSET` suffix when read. Under `FULL` the backing table
+holds exactly the query result and the public view is a plain projection.
+`ALTER ... SET REFRESH POLICY` switches between these layouts in place, in either
+direction, including back to a view created incremental:
+
+1. Journal the backing table's version and pin the public view, in its committed
+   shape, to that version with `VERSION AS OF`.
+2. Rewrite the backing table from one snapshot of the sources.
+3. Point the public view at the live backing table in the new shape.
+
+Readers see the committed result until step 3 and the new result after it, so
+an `OFFSET` is never applied to an already limited result. A failed switch, or a
+later command that finds the journal, restores the backing table and the public
+view's committed shape, and a retry converges.
+
+An incremental consumer of the public view stays exact. In intercept mode a
+consumer of a `HAVING` view receives the public diff of each refresh, while a
+consumer of an incrementally maintained Top-K view is recomputed on each
+refresh, as it is for a Top-K view created incremental. In CDF mode the consumer
+recomputes once for the range that crosses the switch, which an
+`INCREMENTAL STRICT` consumer refuses as it refuses any upstream overwrite, and
+afterwards applies the public diff between the range's two snapshots.
+
+### CREATE OR REPLACE
+
+`CREATE OR REPLACE MATERIALIZED VIEW` declares the complete desired state of a
+view, so an omitted policy clause means `AUTO`. It cannot be combined with
+`IF NOT EXISTS`. If the view does not exist, it behaves exactly like `CREATE`.
+
+If the view exists with the same definition, only its refresh policy changes, in
+place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table,
+its identity and its data are kept, and restating the current policy commits
+nothing. The definition is the same only when all of these match the
+registration:
+
+- the query, compared as Spark SQL tokens: whitespace and comments between tokens
+  are ignored, but string literals, quoted identifiers, hints and keyword case are
+  compared exactly, and text the Spark lexer cannot account for exactly is
+  treated as different;
+- the `USING` provider, `PARTITIONED BY` and `CLUSTER BY` columns and user
+  `TBLPROPERTIES`;
+- the resolved source tables, their schemas and the analyzed output schema.
+
+Any other definition is a redefinition. The new definition is built completely
+at fresh physical paths, so it gets a new location and Delta table identity.
+Only after its data is committed does a short, journaled swap re-point the
+catalog registrations and publish the new metadata; the old data is then
+deleted. A failure at any point before the new metadata is published leaves or
+restores the old view, its data and its refresh state. If the driver dies during
+the swap, the next
+`CREATE OR REPLACE`, `REFRESH` or `DROP` of the view restores the old view
+before it does anything else; until then, plain Spark readers of the name may
+see the new data. Retrying the statement then performs the redefinition again.
+
+A redefinition is rejected, before anything is touched, when other materialized
+views or streaming tables read the view, under its name or through another
+catalog name or SQL view that resolves to its Delta table, either now or when
+that reader was created, when either definition pins source
+snapshots or keeps grouped-window state, when a source-version advance, policy
+switch or pin repair is pending, when the new definition reads the view itself,
+when OpenIVM does not own the view's catalog registration, or when
+`spark.openivm.managedTablesRoot` is set. Use `ALTER ... SET REFRESH POLICY` or
+`DROP` followed by `CREATE` for those views. A `CREATE MATERIALIZED VIEW` whose
+sources resolve to the view's Delta table, under any name, waits for a running
+redefinition and fails if that redefinition retired the table, and a
+redefinition waits for such a `CREATE` to finish. A source that is a non-Delta
+V2 table counts as reading every materialized view's Delta table.
+
 ## Supported RefreshTypes
 
 | RefreshType            | Code | Strategy                                         | Reference spec         |

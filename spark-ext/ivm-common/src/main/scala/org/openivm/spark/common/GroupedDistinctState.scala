@@ -491,6 +491,17 @@ private[spark] object GroupedDistinctState {
     if (!condition) throw new CapacityExceeded(message)
 
   private val CheckpointKey = RocksDBCodec.utf8("grouped_window:v1:checkpoint")
+  private[common] def retire(db: OpenIvmRocksDB, batch: org.rocksdb.WriteBatch): Unit = {
+    OpenIvmRocksDBBatchOps.delete(db, batch, "default", CheckpointKey)
+    OpenIvmRocksDBBatchOps.deleteRange(
+      db,
+      batch,
+      "default",
+      RocksDBCodec.utf8("grouped_distinct:v1:"),
+      RocksDBCodec.utf8("grouped_distinct:v1;")
+    )
+  }
+
   def checkpoint(spark: SparkSession, view: String): Option[Array[Byte]] = {
     val db = OpenIvmRocksDBRegistry.getOrOpen(
       spark,

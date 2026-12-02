@@ -9,12 +9,14 @@ import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.Filter
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.types.{BooleanType, IntegerType, LongType, StringType, TimestampType}
+import org.openivm.spark.commands.AlterMaterializedViewSetRefreshPolicyCommand
 import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.BeginOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.CreateMaterializedViewCommand
 import org.openivm.spark.commands.DropMaterializedViewCommand
 import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ExplainCreateMaterializedViewCommand
+import org.openivm.spark.commands.MaterializedViewReplacement
 import org.openivm.spark.commands.AdvanceMaterializedViewSourceVersionsCommand
 import org.openivm.spark.commands.RefreshMaterializedViewCommand
 import org.openivm.spark.commands.ReleaseOpenIvmInsightsRequestCommand
@@ -22,6 +24,7 @@ import org.openivm.spark.commands.ShowMaterializedViewRefreshSqlCommand
 import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
 import org.openivm.spark.commands.ShowRefreshProfileCommand
 import org.openivm.spark.commands.ShowRefreshEligibilityCommand
+import org.openivm.spark.common.RefreshPolicy
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -274,6 +277,99 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
     }
   }
 
+  describe("materialized view refresh policy") {
+    it("parses CREATE and ALTER policies without reserving identifiers or changing the query body") {
+      val parser = spark.sessionState.sqlParser
+      val target = "full.set.incremental"
+      val create = s"CREATE MATERIALIZED VIEW $target USING delta TBLPROPERTIES (auto = 'keep') " +
+        "PARTITIONED BY (strict) CLUSTER BY (full)"
+      val body = "SELECT 'REFRESH POLICY FULL' AS value FROM input"
+      val policies = Seq(
+        "auto"                     -> RefreshPolicy.Auto,
+        "Full"                     -> RefreshPolicy.Full,
+        "InCreMental"              -> RefreshPolicy.Incremental,
+        "INCREMENTAL /*x*/ strict" -> RefreshPolicy.IncrementalStrict
+      )
+      policies.foreach { case (sql, policy) =>
+        val cmd = parser.parsePlan(s"$create REFRESH POLICY $sql AS $body").asInstanceOf[CreateMaterializedViewCommand]
+        cmd.refreshPolicy shouldBe policy
+        cmd.originalQueryText shouldBe body
+        cmd.partitionColumns shouldBe Seq("strict")
+        cmd.clusterColumns shouldBe Seq("full")
+        val alter = parser.parsePlan(s"ALTER MATERIALIZED VIEW $target SET REFRESH POLICY $sql")
+        alter shouldBe AlterMaterializedViewSetRefreshPolicyCommand(
+          TableIdentifier("incremental", Some("set"), Some("full")),
+          policy
+        )
+      }
+      val default = parser.parsePlan(s"$create AS $body").asInstanceOf[CreateMaterializedViewCommand]
+      default.refreshPolicy shouldBe RefreshPolicy.Auto
+    }
+
+    it("rejects unknown, repeated and misplaced policies, including unsupported policy dry runs") {
+      val create = "CREATE MATERIALIZED VIEW v"
+      val alter  = "ALTER MATERIALIZED VIEW v SET REFRESH POLICY"
+      Seq(
+        s"$create REFRESH POLICY UNKNOWN AS SELECT 1",
+        s"$create REFRESH POLICY FULL REFRESH POLICY AUTO AS SELECT 1",
+        s"$create REFRESH POLICY FULL USING delta AS SELECT 1",
+        s"$alter STRICT",
+        s"$alter FULL STRICT",
+        s"EXPLAIN $create REFRESH POLICY FULL AS SELECT 1",
+        s"SHOW REFRESH SQL FOR $create REFRESH POLICY FULL AS SELECT 1"
+      ).foreach(sql => intercept[ParseException](spark.sessionState.sqlParser.parsePlan(sql)))
+    }
+
+    it("parses CREATE OR REPLACE with and without a policy without reserving OR or REPLACE") {
+      val parser              = spark.sessionState.sqlParser
+      val body                = "SELECT a OR b AS replace FROM input"
+      def create(sql: String) = parser.parsePlan(sql).asInstanceOf[CreateMaterializedViewCommand]
+      val plain               = create(s"CREATE MATERIALIZED VIEW or.replace AS $body")
+      plain.name shouldBe TableIdentifier("replace", Some("or"))
+      plain.orReplace shouldBe false
+      val omitted = create(s"create or replace materialized view v AS $body")
+      omitted.orReplace shouldBe true
+      omitted.ifNotExists shouldBe false
+      omitted.refreshPolicy shouldBe RefreshPolicy.Auto
+      omitted.originalQueryText shouldBe body
+      val full = create(s"CREATE OR REPLACE MATERIALIZED VIEW v TBLPROPERTIES ('k' = 'v') REFRESH POLICY FULL AS $body")
+      full.orReplace shouldBe true
+      full.refreshPolicy shouldBe RefreshPolicy.Full
+      full.properties shouldBe Map("k" -> "v")
+    }
+
+    it("rejects OR REPLACE with IF NOT EXISTS and in dry runs") {
+      Seq(
+        "CREATE OR REPLACE MATERIALIZED VIEW IF NOT EXISTS v AS SELECT 1",
+        "EXPLAIN CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 1",
+        "SHOW REFRESH SQL FOR CREATE OR REPLACE MATERIALIZED VIEW v AS SELECT 1"
+      ).foreach { sql =>
+        intercept[ParseException](spark.sessionState.sqlParser.parsePlan(sql)).getMessage should include("OR REPLACE")
+      }
+    }
+
+    it("compares CREATE OR REPLACE bodies by their Spark tokens") {
+      val base = "SELECT k, SUM(v) AS total FROM t WHERE tag = 'a b' GROUP BY k"
+      Seq(
+        s"$base ;",
+        "SELECT k , SUM( v ) AS total /* c */ FROM t\n  WHERE tag = 'a b' -- c\n GROUP BY k"
+      ).foreach(other => withClue(other)(MaterializedViewReplacement.sameQueryText(base, other) shouldBe true))
+      Seq(
+        base -> "select k, SUM(v) AS total FROM t WHERE tag = 'a b' GROUP BY k",
+        base -> "SELECT k, SUM(v) AS total FROM t WHERE tag = 'a  b' GROUP BY k",
+        base -> "SELECT k, SUM(v) AS `total` FROM t WHERE tag = 'a b' GROUP BY k",
+        base -> "SELECT /*+ REPARTITION(2) */ k, SUM(v) AS total FROM t WHERE tag = 'a b' GROUP BY k",
+        base -> s"$base /* open",
+        "SELECT a -- c\n, b FROM t" -> "SELECT a -- c, b FROM t",
+        "SELECT `a b` FROM t"       -> "SELECT `a  b` FROM t",
+        "SELECT 'it''s ok' FROM t"  -> "SELECT 'it''s  ok' FROM t",
+        "SELECT 'a\\' b' FROM t"    -> "SELECT 'a\\'  b' FROM t"
+      ).foreach { case (left, right) =>
+        withClue(right)(MaterializedViewReplacement.sameQueryText(left, right) shouldBe false)
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Test 11 — EXPLAIN CREATE MATERIALIZED VIEW (#4)
   // ---------------------------------------------------------------------------
@@ -351,7 +447,8 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         .asInstanceOf[ShowRefreshEligibilityCommand]
       cmd.name shouldBe TableIdentifier("mv", Some("dbo"), Some("Lakehouse"))
       cmd.expectedQueryHash shouldBe "0123456789abcdefabcdef0123456789"
-      cmd.output.map(_.name) shouldBe Seq("status", "query_hash", "target", "target_table_id", "reason")
+      cmd.output
+        .map(_.name) shouldBe Seq("status", "query_hash", "target", "target_table_id", "reason", "refresh_policy")
       Seq(
         prefix + "`a`.`b`.`c`.`d`" + suffix,
         prefix + "mv EXPECT QUERY HASH 'bad'",

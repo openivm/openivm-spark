@@ -28,8 +28,8 @@ import org.openivm.spark.parser.gen.IvmSqlBaseParser
  *  - If the SQL text starts (after stripping leading whitespace / SQL comments) with
  *    `EXPLAIN CREATE MATERIALIZED VIEW`,
  *    `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW`,
- *    `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`,
- *    `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS`,
+ *    `CREATE [OR REPLACE] MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW`,
+ *    `ALTER MATERIALIZED VIEW ... ADVANCE SOURCE VERSIONS` or `SET REFRESH POLICY`,
  *    `DROP MATERIALIZED VIEW`, `SHOW OPENIVM REFRESH PROFILE`, or
  *    `SHOW OPENIVM QUERY LOG`, the request-scoped OpenIVM INSIGHTS statements,
  *    plus the streaming-table lifecycle statements
@@ -169,8 +169,9 @@ private object IvmParser {
    */
   val IvmKeyword: Pattern = Pattern.compile(
     "\\A(?:" +
-      "explain\\s+create\\s+materialized\\s+view|" +
-      "show\\s+refresh\\s+sql\\s+for\\s+create\\s+materialized\\s+view|" +
+      "explain\\s+create\\s+(?:or\\s+replace\\s+)?materialized\\s+view|" +
+      "show\\s+refresh\\s+sql\\s+for\\s+create\\s+(?:or\\s+replace\\s+)?materialized\\s+view|" +
+      "create\\s+or\\s+replace\\s+materialized\\s+view|" +
       "(?:create|refresh|alter|drop)\\s+materialized\\s+view|" +
       "show\\s+openivm\\s+refresh\\s+profile|" +
       "show\\s+openivm\\s+refresh\\s+eligibility|" +

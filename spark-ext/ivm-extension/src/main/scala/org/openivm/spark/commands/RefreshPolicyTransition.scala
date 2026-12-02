@@ -1,0 +1,377 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.types.StructType
+import org.openivm.spark.common._
+import org.openivm.spark.compiler.{
+  CompileRequest,
+  CompiledRefresh,
+  LptsSparkDialect,
+  OpenIvmCompileException,
+  OpenIvmCompiler,
+  SparkExpressionPrepass,
+  SparkTimeTravelSql
+}
+
+private[commands] object RefreshPolicyTransition {
+  import MvCommandHelper._
+
+  val LayoutVersionKey = "_ivm_policy_layout_version"
+
+  /** Latest backing version at which a policy transition changed the public view's filter or limit. */
+  val WrapperVersionKey = "_ivm_policy_wrapper_version"
+
+  /** A CDF range that the source's own change feed cannot describe: it crosses a policy transition of a
+    * projected upstream, or it is read through `wrapped`'s filtered or limited public view.
+    */
+  final case class LayoutBatch(batch: CdfChangeBatch, wrapped: Option[MvMetadata])
+
+  private def crosses(b: CdfChangeBatch, version: Long): Boolean =
+    b.startVersionExclusive < version && version <= b.endVersionInclusive
+
+  private def wrapperCrossed(upstream: MvMetadata, b: CdfChangeBatch): Boolean =
+    upstream.properties.get(WrapperVersionKey).exists(v => crosses(b, v.toLong))
+
+  private def isWrapped(upstream: MvMetadata): Boolean =
+    upstream.usesBackingDataTable && wrapper(upstream) != ((None, None))
+
+  private def feeds(spark: SparkSession, b: CdfChangeBatch, upstream: MvMetadata): Boolean =
+    mvBackingIdentity(spark, upstream).exists(id => deltaPhysicalIdentity(spark, b.baseTable).contains(id))
+
+  private def readsPublicView(spark: SparkSession, b: CdfChangeBatch, upstream: MvMetadata): Boolean =
+    b.baseTable.split("\\.").last.equalsIgnoreCase(upstream.name.table) && feeds(spark, b, upstream)
+
+  def layoutBoundaries(
+      spark: SparkSession,
+      sources: Seq[CdfChangeBatch],
+      inventory: => Seq[MvMetadata]
+  ): Map[String, LayoutBatch] = {
+    if (sources.isEmpty) return Map.empty
+    val changed = inventory.flatMap(m => m.properties.get(LayoutVersionKey).map(version => m -> version.toLong))
+    val wrapped = inventory.filter(isWrapped)
+    if (changed.isEmpty && wrapped.isEmpty) return Map.empty
+    sources
+      .filter(_.hasBaseline)
+      .flatMap { b =>
+        val projected = changed.exists { case (upstream, version) =>
+          crosses(b, version) && !wrapperCrossed(upstream, b) &&
+          (!upstream.usesBackingDataTable || MvProjectionSource.isProjection(spark, b.baseTable)) &&
+          feeds(spark, b, upstream)
+        }
+        if (projected) Some(b.baseTable -> LayoutBatch(b, None))
+        else
+          wrapped
+            .find(upstream => !wrapperCrossed(upstream, b) && readsPublicView(spark, b, upstream))
+            .map(upstream => b.baseTable -> LayoutBatch(b, Some(upstream)))
+      }
+      .toMap
+  }
+
+  /** Sources whose range crosses a change of an upstream's public filter or limit, which only a recompute
+    * absorbs: neither side of that range can be read through the other side's view.
+    */
+  def wrapperResets(spark: SparkSession, sources: Seq[CdfChangeBatch], inventory: => Seq[MvMetadata]): Set[String] =
+    if (sources.isEmpty) Set.empty
+    else {
+      val changed = inventory.filter(_.properties.contains(WrapperVersionKey))
+      sources
+        .filter(b => changed.exists(upstream => wrapperCrossed(upstream, b) && readsPublicView(spark, b, upstream)))
+        .map(_.baseTable)
+        .toSet
+    }
+
+  def signedRows(oldRows: DataFrame, newRows: DataFrame): DataFrame = {
+    require(
+      org.apache.spark.sql.types.DataType.equalsIgnoreNullability(oldRows.schema, newRows.schema),
+      "Public materialized-view schema changed across a policy transition"
+    )
+    require(
+      !newRows.columns.exists(c =>
+        c.equalsIgnoreCase("openivm_multiplicity") || c.equalsIgnoreCase("openivm_timestamp")
+      ),
+      "Public source columns conflict with reserved signed-delta metadata"
+    )
+    val exact   = supportsExactDiffCascade(newRows.schema)
+    val removed = if (exact) oldRows.exceptAll(newRows) else oldRows
+    val added   = if (exact) newRows.exceptAll(oldRows) else newRows
+    import org.apache.spark.sql.functions.lit
+    removed.withColumn("openivm_multiplicity", lit(-1)).unionByName(added.withColumn("openivm_multiplicity", lit(1)))
+  }
+
+  def registerLayoutDelta(spark: SparkSession, layout: LayoutBatch, schema: StructType): Unit = {
+    val b = layout.batch
+    def snapshot(version: Long) = layout.wrapped match {
+      case Some(upstream) => publicSnapshot(spark, upstream, schema, PublicOutputNames.of(upstream.properties), version)
+      case None           => MvProjectionSource.read(spark, b.baseTable, Map("versionAsOf" -> version.toString))
+    }
+    signedRows(snapshot(b.startVersionExclusive), snapshot(b.endVersionInclusive))
+      .withColumn("openivm_timestamp", org.apache.spark.sql.functions.current_timestamp())
+      .createOrReplaceTempView(StagingDeltaView.deltaViewName(b.baseTable))
+  }
+
+  def consumers(spark: SparkSession, meta: MvMetadata, views: Seq[MvMetadata]): Set[String] = {
+    val key      = metaName(meta.name)
+    val identity = mvBackingIdentity(spark, meta).getOrElse(mvDependencyMapFailClosed(key, "missing backing table"))
+    views
+      .filterNot(m => metaName(m.name) == key || m.refreshPolicy == RefreshPolicy.Full)
+      .flatMap { other =>
+        readMvDependencyMap(other.properties) match {
+          case Left(reason) => mvDependencyMapFailClosed(metaName(other.name), reason)
+          case Right(deps) if deps.exists(_.key == key) =>
+            val matching = other.sourceTables.filter(s => deltaPhysicalIdentity(spark, s).contains(identity))
+            if (matching.isEmpty)
+              mvDependencyMapFailClosed(key, s"consumer ${metaName(other.name)} no longer resolves to this MV")
+            matching
+          case _ => Nil
+        }
+      }
+      .toSet
+  }
+
+  final case class Baseline(rows: DataFrame, capture: CdfCreateSnapshots.Captured, properties: Map[String, String])
+
+  def baseline(
+      spark: SparkSession,
+      meta: MvMetadata,
+      schemas: Map[String, StructType],
+      pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
+      sql: String
+  ): Baseline = {
+    val propagation = ChangePropagationFactory.forSession(spark)
+    val plan        = spark.sql(sql).queryExecution.analyzed
+    val capture     = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, pins, plan)
+    val watermarks = if (propagation.requiresDmlInterception) {
+      val pinned          = SparkTimeTravelSql.resolvedVersionPins(pins)
+      val tracked         = meta.sourceTables.filterNot(s => pins.exists(_.emitsResolved == s))
+      val upstreamSources = computeUpstreamMvByQual(spark, tracked).keySet
+      capture.sources.filter(s => tracked.contains(s.name) && !upstreamSources.contains(s.name)).foreach { source =>
+        require(
+          StagingCatalog.ledger(spark, source.name).contains(SourceLedgerEntry(source.tableId, source.version)),
+          s"Source ${source.name} changed while capturing its policy baseline; retry ALTER"
+        )
+      }
+      propagation.currentWatermarks(spark, tracked) ++ pinned.map { case (src, v) =>
+        src -> ChangeWatermark.DeltaVersion(v)
+      }
+    } else capture.versions.map { case (src, version) => src -> ChangeWatermark.DeltaVersion(version) }
+    Baseline(
+      capture.initialRows(spark, plan),
+      capture,
+      MvMetadata.changeWatermarkProperties(watermarks) ++
+        (if (propagation.mode == ChangeFeedMode.Cdf) capture.properties else Map.empty[String, String])
+    )
+  }
+
+  def publicSnapshot(
+      spark: SparkSession,
+      meta: MvMetadata,
+      schema: StructType,
+      names: PublicOutputNames,
+      version: Long
+  ): DataFrame = {
+    val path   = meta.location.replace("`", "``")
+    val filter = meta.properties.get("_ivm_having_pred").map(p => s" WHERE ($p)").getOrElse("")
+    val suffix = meta.backingViewSuffix.getOrElse("")
+    val raw    = spark.sql(s"SELECT * FROM delta.`$path` VERSION AS OF $version$filter $suffix")
+    MvProjectionSource.project(raw, schema, names = names)
+  }
+
+  /** Journaled backing version that the public view was pinned to while its filter or limit changes. */
+  val ViewPinVersionKey = "_ivm_policy_view_pin_version"
+
+  /** The read-time HAVING filter and Top-K suffix that the public view applies over the backing table. */
+  def wrapper(meta: MvMetadata): (Option[String], Option[String]) =
+    (meta.properties.get("_ivm_having_pred"), meta.backingViewSuffix)
+
+  private def viewSql(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      schema: StructType,
+      version: Option[Long]
+  ): String = {
+    val backing = sqlIdent(dataTableId(MvCatalog.qualifiedName(spark, name)))
+    val reader  = spark.read.format("delta")
+    val data    = version.fold(reader)(v => reader.option("versionAsOf", v.toString)).load(meta.location).schema
+    val names   = PublicOutputNames.of(meta.properties)
+    val columns = schema.fields.map { column =>
+      val matches = data.fields.filter(_.name.equalsIgnoreCase(names.physical(column.name)))
+      require(matches.length == 1, s"Public column ${column.name} does not resolve uniquely on $backing")
+      val physical = s"`${matches.head.name.replace("`", "``")}`"
+      val value =
+        if (matches.head.dataType == column.dataType) physical else s"CAST($physical AS ${column.dataType.sql})"
+      s"$value AS `${column.name.replace("`", "``")}`"
+    }
+    val (having, suffix) = wrapper(meta)
+    having.foreach { p =>
+      require(havingPredicateIsSafe(p, data.fieldNames.toSet), s"HAVING predicate of ${sqlIdent(name)} is unsafe")
+    }
+    s"SELECT ${columns.mkString(", ")} FROM $backing" + version.fold("")(v => s" VERSION AS OF $v") +
+      having.fold("")(p => s" WHERE ($p)") + suffix.fold("")(s => s" $s")
+  }
+
+  /** Freezes the public view in `meta`'s shape over the backing table at `version`, so readers keep the
+    * committed result while the backing table and the view's filter or limit change. */
+  def pinView(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, schema: StructType, version: Long): Unit = {
+    spark.sql(s"ALTER VIEW ${sqlIdent(name)} UNSET TBLPROPERTIES IF EXISTS ('${MvProjectionSource.CatalogProperty}')")
+    spark.sql(s"ALTER VIEW ${sqlIdent(name)} AS ${viewSql(spark, name, meta, schema, Some(version))}")
+  }
+
+  /** Points the public view at the live backing table in `meta`'s shape, matching CREATE's layout. */
+  def publishView(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, schema: StructType): Unit = {
+    spark.catalog.refreshTable(sqlIdent(dataTableId(name)))
+    spark.sql(s"ALTER VIEW ${sqlIdent(name)} AS ${viewSql(spark, name, meta, schema, None)}")
+    if (wrapper(meta) == ((None, None)))
+      spark.sql(s"ALTER VIEW ${sqlIdent(name)} SET TBLPROPERTIES ('${MvProjectionSource.CatalogProperty}' = 'true')")
+  }
+
+  private def reject(meta: MvMetadata, policy: RefreshPolicy, detail: String): Nothing =
+    throw new AnalysisException(
+      "_LEGACY_ERROR_TEMP_2273",
+      Map(
+        "message" ->
+          s"Cannot set REFRESH POLICY ${policy.sql} on ${sqlIdent(meta.name)}: $detail"
+      )
+    )
+
+  def prepare(spark: SparkSession, meta: MvMetadata, policy: RefreshPolicy): MvMetadata = {
+    val requested        = MvMetadata.refreshPolicyProperties(policy)
+    val needsIncremental = policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict
+    if (policy == RefreshPolicy.Full) {
+      val obsolete = Set(
+        MvMetadata.CompiledInitialLoadSqlKey,
+        SparkExpressionPrepass.RestoredInitialLoadProperty,
+        MvMetadata.RefreshDecisionKey,
+        MvMetadata.LastCostModelHintKey,
+        CdfCreateSnapshots.Property,
+        "_ivm_grouped_window_input_v1",
+        "_ivm_group_keys",
+        "_ivm_count_col",
+        "_ivm_having_pred",
+        MvMetadata.BackingViewSuffixKey
+      )
+      val retained = meta.properties.filterNot { case (key, _) =>
+        obsolete.contains(key) || key.startsWith("_ivm_compile_cache")
+      }
+      val backing =
+        if (meta.usesBackingDataTable) Map(MvMetadata.BackingDataTableKey -> "true") else Map.empty[String, String]
+      meta.copy(
+        refreshType = RefreshTypeCode.FullRefresh,
+        refreshTypeName = RefreshTypeCode.FullRefreshName,
+        properties = retained ++ backing ++ requested ++ MvMetadata.cascadeViewDeltaProperties(true) ++
+          MvMetadata.refreshClassificationProperties(RefreshTypeCode.FullRefreshName, "policy_full")
+      )
+    } else if (meta.refreshPolicy != RefreshPolicy.Full) {
+      if (needsIncremental && meta.refreshType == RefreshTypeCode.FullRefresh)
+        reject(
+          meta,
+          policy,
+          meta.properties.getOrElse(MvMetadata.RefreshReasonKey, "definition is not incrementally maintainable")
+        )
+      meta.copy(properties = meta.properties ++ requested)
+    } else {
+      val plan                                            = spark.sql(meta.querySql).queryExecution.analyzed
+      val (sources, schemas, compileSchemas, shortToQual) = collectSourceSchemas(plan)
+      require(sources.toSet == meta.sourceTables.toSet, "Source bindings changed since CREATE")
+      ChangePropagationFactory.forSession(spark).validateSources(spark, sources)
+      val binding = requirePinBinding(
+        spark,
+        SparkTimeTravelSql.PinIdentityOperation.Refresh,
+        meta.name,
+        meta.querySql,
+        sources,
+        shortToQual,
+        meta.properties
+      )
+      val facts = WorkloadFactsRegistry
+        .forRefresh()
+        .discover(
+          spark,
+          sources,
+          resolvedSourceSchemas = schemas -- binding.resolvedPins.map(_.operationalSource.alias)
+        )
+      val compiler = OpenIvmCompilers.forSession(spark)
+      val request = CompileRequest(
+        viewName = meta.name.table,
+        viewSql = meta.querySql,
+        sources = compileSchemas,
+        sourceQualifiedNames = binding.friendlyByShort,
+        sourceSnapshotPinnedPaths = pinnedPathByShort(binding),
+        facts = WorkloadFacts(
+          fkRelations = facts.fkRelations,
+          uniqueKeys = facts.uniqueKeys,
+          declareRelyFk = FeatureGate.declareRelyFkEnabled(spark)
+        )
+      )
+      val bridge = SparkExpressionPrepass.prepare(
+        meta.querySql,
+        spark.sessionState.conf.caseSensitiveAnalysis,
+        Some(compiler.compileCacheTier(request).split(":").last),
+        Some(plan)
+      )
+      var overrideClass = Option.empty[EffectiveClassification]
+      val compiled =
+        try compiler.compile(request.copy(viewSql = bridge.sql))
+        catch {
+          case _: OpenIvmCompileException =>
+            overrideClass = Some(authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed"))
+            CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
+        }
+      val topK =
+        validateTopKViewSpec(spark, extractTopKViewSpec(spark, meta.querySql), compiled, plan.output.map(_.name))
+      val having =
+        if (compiled.refreshType == RefreshTypeCode.AggregateHaving) extractHavingPredicateSql(plan) else None
+      val classification = classifyEffectiveRefreshType(
+        compiled,
+        meta.name.table,
+        topK,
+        computeSimpleProjectionHasDataApply(
+          spark,
+          compiled,
+          meta.name,
+          meta.location,
+          schemas,
+          binding.friendlyByShort,
+          pinnedClauseByShort(binding),
+          pinnedPathByShort(binding)
+        ),
+        computeUpstreamSnapshotTriggerDetail(computeUpstreamMvByQual(spark, sources)),
+        having,
+        computeAggregateHavingDataColumns(spark, compiled, meta.querySql),
+        overrideClass
+      )
+      if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
+        reject(meta, policy, classification.reason)
+      val incremental = classification.refreshType != RefreshTypeCode.FullRefresh
+      if (incremental && MvDeterminism.varyingExpressions(plan).nonEmpty && !FeatureGate.allowNonDeterministic(spark))
+        reject(meta, policy, "definition contains random or time-dependent expressions")
+      val havingPred = having.filter(_ => classification.refreshType == RefreshTypeCode.AggregateHaving)
+      val suffix     = topK.suffixSql.filter(_ => incremental)
+      if ((suffix.nonEmpty || havingPred.nonEmpty) && !meta.usesBackingDataTable)
+        reject(meta, policy, "this incremental strategy requires a public view over a backing table")
+      val initial = if (incremental && compiled.initialLoadSql.nonEmpty) {
+        val restored = bridge.markers.restore(LptsSparkDialect.translate(compiled.initialLoadSql))
+        bridge.markers.requireAllSeen()
+        Map(
+          MvMetadata.CompiledInitialLoadSqlKey -> compiled.initialLoadSql,
+          SparkExpressionPrepass.RestoredInitialLoadProperty -> OpenIvmCompiler.reattachBareInitialLoadSources(
+            restored,
+            request
+          )
+        )
+      } else Map.empty[String, String]
+      val properties = meta.properties ++ requested ++ initial ++
+        MvMetadata.cascadeViewDeltaProperties(classification.emitsCascadeViewDelta) ++
+        MvMetadata.refreshClassificationProperties(classification.compileRefreshTypeName, classification.reason) ++
+        Map("_ivm_group_keys" -> extractGroupKeys(plan).mkString(",")) ++
+        extractCountStarAlias(plan).map("_ivm_count_col" -> _) ++ havingPred.map("_ivm_having_pred" -> _) ++
+        suffix.map(MvMetadata.BackingViewSuffixKey -> _)
+      meta.copy(
+        refreshType = classification.refreshType,
+        refreshTypeName = classification.refreshTypeName,
+        properties = properties
+      )
+    }
+  }
+}

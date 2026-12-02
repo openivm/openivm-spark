@@ -18,10 +18,13 @@ legacy MVs without this identity fail closed and remain usable through the
 ordinary refresh path.
 
 The single result row contains `status`, `query_hash`, `target`,
-`target_table_id`, `refresh_id`, and `outcome`. `target` is the input identifier
+`target_table_id`, `refresh_id`, `outcome`, and `reason`. An intentional full
+refresh reports `outcome=full_refresh_executed` and `reason=policy_full`. A `FULL`-policy refresh that skips
+the recompute because its sources and SQL session settings are unchanged reports `outcome=no_pending_deltas` and `reason=policy_full`.
+`target` is the input identifier
 rendered with each component backtick-quoted and escaped; it is not resolved to
 a default namespace. One to three identifier components are supported; four or
-more are rejected. The final three fields are null for `absent`. A guarded
+more are rejected. The final four fields are null for `absent`. A guarded
 refresh of a registered MV requires `spark.openivm.stateSync.async.enabled=false`
 and fails before writing otherwise. When a state-sync URI is configured, a
 `refreshed` result follows synchronous publication; ordinary asynchronous
@@ -36,7 +39,9 @@ SHOW OPENIVM REFRESH ELIGIBILITY db.view EXPECT QUERY HASH '0123456789abcdef0123
 ```
 
 The single row contains `status`, `query_hash`, `target`, `target_table_id`,
-and `reason`. `eligible` has a verified physical ID and null reason;
+`reason`, and `refresh_policy`. The last field is the registered policy (including
+`AUTO` for older registrations), or null when no registration exists. This is
+not the strategy that a future refresh is guaranteed to execute. `eligible` has a verified physical ID and null reason;
 `lifecycle_required` has a null ID and one of `registration_missing`,
 `legacy_identity_missing`, `query_hash_policy`, `public_relation_missing`,
 or `async_unsupported`. The command does not refresh or publish state. Unsafe

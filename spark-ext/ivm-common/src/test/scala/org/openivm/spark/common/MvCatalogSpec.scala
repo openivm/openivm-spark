@@ -456,6 +456,21 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
     }
   }
 
+  describe("MvMetadata refresh policy") {
+    it("defaults legacy records to AUTO and reads policy changes without altering the compiler classification") {
+      val entry = sampleMeta("policy_rt")
+      MvCatalog.upsert(spark, entry)
+      MvCatalog.lookup(spark, entry.name).get.refreshPolicy shouldBe RefreshPolicy.Auto
+      val changed = entry.properties ++ MvMetadata.refreshPolicyProperties(RefreshPolicy.IncrementalStrict)
+      MvCatalog.updateProperties(spark, entry.name, changed)
+      val stored = MvCatalog.lookup(spark, entry.name).get
+      stored.refreshPolicy shouldBe RefreshPolicy.IncrementalStrict
+      stored.refreshType shouldBe entry.refreshType
+      MvCatalog.updateProperties(spark, entry.name, entry.properties.updated(MvMetadata.RefreshPolicyKey, "UNKNOWN"))
+      intercept[IllegalArgumentException](MvCatalog.lookup(spark, entry.name).get.refreshPolicy)
+    }
+  }
+
   describe("MvMetadata time-travel pin telemetry") {
     it("round-trips the pin status, reason and identity through the catalog") {
       val pins = Seq(
