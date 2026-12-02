@@ -10,7 +10,7 @@ import org.apache.spark.sql.delta.UpdateExpressionsSupport
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshPolicy}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy}
 import org.rocksdb.RocksDBException
 
 import java.time.format.DateTimeFormatter
@@ -309,35 +309,51 @@ class IvmDmlInterceptorRule(session: SparkSession) extends Rule[LogicalPlan] wit
   private def dependentMvs(tableName: String): Seq[String] =
     if (tableName.isEmpty) Seq.empty
     else
-      try {
-        // Allow calling Spark SQL (DataFrame.collect) from within this analysis rule.
-        // Without this, the nested query triggered by MvCatalog re-enters the analyzer,
-        // which may be blocked by Spark's re-entrancy guard.
-        AnalysisHelper.allowInvokingTransformsInAnalyzer {
-          MvCatalog.ensureTables(session)
-          MvCatalog
-            .viewsForSource(session, tableName)
-            .filterNot(_.refreshPolicy == RefreshPolicy.Full)
-            .map { metadata =>
-              metadata.name.database.fold(metadata.name.table)(database => s"$database.${metadata.name.table}")
-            }
-            .distinct
-            .sorted
+      viewsForSource(tableName)
+        .filterNot(metadata => stagingPolicy(metadata, tableName) == RefreshPolicy.Full)
+        .map { metadata =>
+          metadata.name.database.fold(metadata.name.table)(database => s"$database.${metadata.name.table}")
         }
-      } catch {
-        case e: RocksDBException =>
-          logError(s"[openivm] RocksDB failure resolving dependent MVs for $tableName: ${e.getMessage}", e)
-          throw new IllegalStateException(
-            s"[openivm] cannot determine dependent MVs for $tableName (RocksDB error: ${e.getMessage}); " +
-              "refusing to silently un-tee INSERT. Likely cause: another Spark driver JVM holds the openivm " +
-              "RocksDB LOCK. If running under ivm-bench, ensure all callers share one Livy session " +
-              "(see services/spark_openivm_sources.py).",
-            e
-          )
-        case e: Exception =>
-          logError(s"[openivm] dependentMvs failed for $tableName: ${e.getClass.getName}: ${e.getMessage}", e)
-          Seq.empty
+        .distinct
+        .sorted
+
+  /** A FULL view needs no staged changes. An undecodable policy may be incremental,
+    * so the DML is refused instead of running without staging that view's changes.
+    */
+  private def stagingPolicy(metadata: MvMetadata, tableName: String): RefreshPolicy =
+    try metadata.refreshPolicy
+    catch {
+      case e: IllegalArgumentException =>
+        throw new IllegalStateException(
+          s"[openivm] cannot decode the refresh policy of materialized view ${metadata.name.unquotedString}, " +
+            s"which reads $tableName; refusing to run this DML without staging its changes",
+          e
+        )
+    }
+
+  private def viewsForSource(tableName: String): Seq[MvMetadata] =
+    try {
+      // Allow calling Spark SQL (DataFrame.collect) from within this analysis rule.
+      // Without this, the nested query triggered by MvCatalog re-enters the analyzer,
+      // which may be blocked by Spark's re-entrancy guard.
+      AnalysisHelper.allowInvokingTransformsInAnalyzer {
+        MvCatalog.ensureTables(session)
+        MvCatalog.viewsForSource(session, tableName)
       }
+    } catch {
+      case e: RocksDBException =>
+        logError(s"[openivm] RocksDB failure resolving dependent MVs for $tableName: ${e.getMessage}", e)
+        throw new IllegalStateException(
+          s"[openivm] cannot determine dependent MVs for $tableName (RocksDB error: ${e.getMessage}); " +
+            "refusing to silently un-tee INSERT. Likely cause: another Spark driver JVM holds the openivm " +
+            "RocksDB LOCK. If running under ivm-bench, ensure all callers share one Livy session " +
+            "(see services/spark_openivm_sources.py).",
+          e
+        )
+      case e: Exception =>
+        logError(s"[openivm] dependentMvs failed for $tableName: ${e.getClass.getName}: ${e.getMessage}", e)
+        Seq.empty
+    }
 
   private def extractTableName(relation: LogicalPlan): String = relation match {
     case r: DataSourceV2Relation if r.identifier.isDefined =>

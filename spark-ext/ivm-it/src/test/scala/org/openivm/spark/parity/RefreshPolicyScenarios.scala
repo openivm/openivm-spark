@@ -146,6 +146,34 @@ abstract class RefreshPolicyScenarios extends IvmParitySpecBase("refresh-policy"
     assertMvCorrect(view, body)
   }
 
+  it("never runs source DML without staging when a dependent view's stored policy cannot be decoded") {
+    val source = s"rp_${modeLabel}_badpolicy_src"
+    val view   = s"rp_${modeLabel}_badpolicy"
+    val body   = s"SELECT k, SUM(v) AS total FROM $source GROUP BY k"
+    sql(s"CREATE TABLE $source (k INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, 4), (2, 9)")
+    create(view, body, "INCREMENTAL")
+    val stored = metadata(view)
+    MvCatalog.upsert(spark, stored.copy(properties = stored.properties + (MvMetadata.RefreshPolicyKey -> "SOMETIMES")))
+    if (modeLabel == "intercept") {
+      val failure = intercept[Exception](sql(s"INSERT INTO $source VALUES (1, 6)"))
+      Iterator
+        .iterate[Throwable](failure)(_.getCause)
+        .takeWhile(_ != null)
+        .exists(e =>
+          String.valueOf(e.getMessage).contains("cannot decode the refresh policy of materialized view")
+        ) shouldBe true
+      spark.table(source).count() shouldBe 2
+      MvCatalog.upsert(spark, stored)
+      sql(s"INSERT INTO $source VALUES (1, 6)")
+    } else {
+      sql(s"INSERT INTO $source VALUES (1, 6)")
+      MvCatalog.upsert(spark, stored)
+    }
+    refresh(view, "incremental_executed")
+    assertMvCorrect(view, body)
+  }
+
   it("rebuilds aggregate state in both directions and leaves repeated or failed policy changes retryable") {
     val source = s"rp_${modeLabel}_switch_src"
     val view   = s"rp_${modeLabel}_switch"
