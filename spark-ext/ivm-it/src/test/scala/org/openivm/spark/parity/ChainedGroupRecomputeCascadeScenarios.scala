@@ -2,7 +2,7 @@ package org.openivm.spark.parity
 
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
 
 /** Depth-2 cascade regression for a GROUP_RECOMPUTE upstream after openivm
   * `4471f4e929fd3b21ac55ea0c47249d4716853c98` started emitting
@@ -12,6 +12,12 @@ import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
   */
 abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("chained-group-recompute-cascade") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf ++ Map(
+      "spark.openivm.queryLog.enabled"     -> "true",
+      FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    )
 
   protected def refreshChain(mvs: String*): Unit =
     mvs.foreach(m => sql(s"REFRESH MATERIALIZED VIEW $m").collect())
@@ -62,6 +68,39 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
       sql("DELETE FROM cgrc_src WHERE id = 5")
       refreshChain("cgrc_totals", "cgrc_totals_proj")
       assertMvCorrect("cgrc_totals_proj", downstreamSql)
+    }
+
+    it("reuses a fan-in recompute for strict target and downstream bags including a null key") {
+      val tables = (1 to 3).map(i => s"cgrc_wide_src_$i")
+      tables.zipWithIndex.foreach { case (table, index) =>
+        sql(s"CREATE TABLE $table (region STRING, amount INT) USING DELTA")
+        sql(s"INSERT INTO $table VALUES (NULL, 10), ('unaffected', $index)")
+      }
+      val union    = tables.map(table => s"SELECT region, amount FROM $table").mkString(" UNION ALL ")
+      val expected = s"SELECT region, SUM(DISTINCT amount) AS amount FROM ($union) u GROUP BY region"
+      val hash     = "0123456789abcdef0123456789abcdef"
+      val props    = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
+      sql(s"CREATE MATERIALIZED VIEW cgrc_wide $props REFRESH POLICY INCREMENTAL STRICT AS $expected")
+      sql(
+        s"CREATE MATERIALIZED VIEW cgrc_wide_leaf $props REFRESH POLICY INCREMENTAL STRICT AS " +
+          "SELECT region, amount FROM cgrc_wide"
+      )
+      mvRefreshType("cgrc_wide") shouldBe RefreshTypeCode.GroupRecompute
+
+      sql(s"DELETE FROM ${tables(0)} WHERE region IS NULL")
+      sql(s"INSERT INTO ${tables(1)} VALUES (NULL, 30)")
+      sql(s"INSERT INTO ${tables(2)} VALUES (NULL, 30)")
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW cgrc_wide EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      val refreshId = receipt.getAs[String]("refresh_id")
+      val staged = sql("SHOW OPENIVM QUERY LOG").collect().count { row =>
+        val text = row.getString(9)
+        row.getString(0) == refreshId && text.startsWith("CREATE TABLE delta.") && text.contains("-recompute-")
+      }
+      staged shouldBe 2
+      refreshChain("cgrc_wide_leaf")
+      assertMvCorrect("cgrc_wide", expected)
+      assertMvCorrect("cgrc_wide_leaf", expected)
     }
   }
 }
