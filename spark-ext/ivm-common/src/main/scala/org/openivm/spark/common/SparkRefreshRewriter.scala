@@ -774,7 +774,7 @@ object SparkRefreshRewriter {
           case StatementKind.ViewDeltaCompanion =>
             Seq(rewriteViewDeltaCompanion(stmt, viewLogicalName, mvName, inputPath))
           case StatementKind.MvMerge =>
-            Seq(rewriteMvMerge(stmt, viewLogicalName, mvName, inputPath))
+            rewriteMvMerge(stmt, viewLogicalName, mvName, inputPath)
           case StatementKind.SimpleProjectionDataInsert =>
             rewriteSimpleProjectionDataInsert(
               stmt,
@@ -2919,7 +2919,7 @@ object SparkRefreshRewriter {
       viewLogicalName: String,
       mvName: TableIdentifier,
       viewDeltaPath: String
-  ): String = {
+  ): Seq[String] = {
     var s = stmt
     s = stripTimestampPredicate(s)
 
@@ -2960,7 +2960,23 @@ object SparkRefreshRewriter {
       }
     }
 
-    s
+    val repairCte = "WITH openivm_repair_scope AS ("
+    if (!s.contains(repairCte)) return Seq(s)
+
+    val open = findMergeUsingOpenParen(s, 0).getOrElse(return Seq(s))
+    if (!s.startsWith(repairCte, skipWhitespace(s, open + 1))) return Seq(s)
+    val close = findMatchingCloseParen(s, open)
+    if (close < 0) return Seq(s)
+
+    // Analyze the repair source separately. Delta cannot read the MERGE target
+    // inside a nested EXISTS in the same MERGE, even when the scope is empty.
+    val rows = rewriteMemoryMainPrefix(s.substring(open + 1, close).trim)
+    val view = s"openivm_repair_rows_${RewriteLineage.sha256Utf8(mvSqlName).take(16)}"
+    Seq(
+      s"CREATE OR REPLACE TEMP VIEW $view AS $rows",
+      s"${s.substring(0, open)}$view${s.substring(close + 1)}",
+      s"DROP VIEW IF EXISTS $view"
+    )
   }
 
   // ── Statement C (SIMPLE_PROJECTION): bag-correct view-delta apply ─────────
