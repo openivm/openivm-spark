@@ -20,6 +20,7 @@ import {
   type Options,
   type RecordState,
   type Model,
+  type Instance,
   type Providers,
   type Workflow,
 } from './remediation.js';
@@ -124,7 +125,11 @@ function fixture() {
           provisioningState: 'Succeeded',
           latestModelApplied: true,
           storageProfile: {
-            imageReference: model.properties.virtualMachineProfile.storageProfile.imageReference,
+            imageReference: {
+              ...model.properties.virtualMachineProfile.storageProfile.imageReference,
+              exactVersion:
+                model.properties.virtualMachineProfile.storageProfile.imageReference.version,
+            },
           },
         },
       })),
@@ -696,4 +701,99 @@ test('expiry during receipt polling restores workflows and retains the single su
   assert.equal(state.operations[0]?.receipt, 'https://management.azure.com/operations/rotation');
   assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
   assert.deepEqual(state.paused, []);
+});
+
+function withExactVersion(instance: Instance, exactVersion: string): Instance {
+  return {
+    ...instance,
+    properties: {
+      ...instance.properties,
+      storageProfile: {
+        imageReference: { ...instance.properties.storageProfile.imageReference, exactVersion },
+      },
+    },
+  };
+}
+function legacyAfterReboot(id: string): Guest {
+  const guest = makeGuest(id, true);
+  return {
+    ...guest,
+    scriptHash: sha256(original),
+    dataHash: sha256(cloudInit(guest.config, 'REDACTED', original)),
+  };
+}
+test('fresh boot with stale exactVersion reimages only the still-required instance once', async () => {
+  const { p, state, calls } = fixture();
+  const inventory = p.instances;
+  let repaired = false;
+  p.instances = async () =>
+    (await inventory()).map((instance) =>
+      instance.instanceId === '0' && !repaired ? withExactVersion(instance, '1.0.0') : instance,
+    );
+  p.reimage = async (ids) => {
+    calls.push(`reimage:${ids.join(',')}`);
+    repaired = true;
+  };
+  await remediate(options, p, state);
+  assert.deepEqual(
+    calls.filter((call) => call.startsWith('reimage:')),
+    ['reimage:0'],
+  );
+  assert.deepEqual(state.verifiedInstances, [
+    { id: '0', exactVersion: '2.0.0' },
+    { id: '1', exactVersion: '2.0.0' },
+  ]);
+});
+test('requested model version never proves actual image when exactVersion remains stale', async () => {
+  const { p, state, calls, model } = fixture();
+  const inventory = p.instances;
+  p.instances = async () =>
+    (await inventory()).map((instance) => withExactVersion(instance, '1.0.0'));
+  await assert.rejects(remediate(options, p, state), /deadline/);
+  assert.equal(
+    model.properties.virtualMachineProfile.storageProfile.imageReference.version,
+    '2.0.0',
+  );
+  assert.deepEqual(
+    calls.filter((call) => call.startsWith('reimage:')),
+    ['reimage:0,1'],
+  );
+  assert.deepEqual(state.verified, []);
+  assert.equal(state.verifiedInstances, undefined);
+  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+});
+test('fresh boot and exact target image with legacy bootstrap still require one scoped reimage', async () => {
+  const { p, state, calls } = fixture();
+  const probe = p.guest;
+  let repaired = false;
+  p.guest = async (id) => {
+    const guest = await probe(id);
+    return id === '0' && guest.boot.startsWith('new') && !repaired ? legacyAfterReboot(id) : guest;
+  };
+  p.reimage = async (ids) => {
+    calls.push(`reimage:${ids.join(',')}`);
+    repaired = true;
+  };
+  await remediate(options, p, state);
+  assert.deepEqual(
+    calls.filter((call) => call.startsWith('reimage:')),
+    ['reimage:0'],
+  );
+  assert.ok(state.verified.every((guest) => guest.scriptHash === sha256(hardened)));
+});
+test('postverification rejects known legacy bootstrap even after fresh boot and exact image', async () => {
+  const { p, state, calls } = fixture();
+  const probe = p.guest;
+  p.guest = async (id) => {
+    const guest = await probe(id);
+    return guest.boot.startsWith('new') ? legacyAfterReboot(id) : guest;
+  };
+  await assert.rejects(remediate(options, p, state), /deadline/);
+  assert.deepEqual(
+    calls.filter((call) => call.startsWith('reimage:')),
+    ['reimage:0,1'],
+  );
+  assert.deepEqual(state.verified, []);
+  assert.equal(state.verifiedInstances, undefined);
+  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
 });

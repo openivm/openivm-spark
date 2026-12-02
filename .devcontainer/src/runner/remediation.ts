@@ -1,4 +1,12 @@
-import { cloudInit, GuestNotReady, sha256, validateGuest, type Guest } from './bootstrap.js';
+import {
+  bootstrapContracts,
+  cloudInit,
+  GuestNotReady,
+  sha256,
+  unitHash,
+  validateGuest,
+  type Guest,
+} from './bootstrap.js';
 
 export interface Model {
   id: string;
@@ -30,7 +38,7 @@ export interface Instance {
   properties: {
     provisioningState: string;
     latestModelApplied: boolean;
-    storageProfile: { imageReference: Image };
+    storageProfile: { imageReference: Image & { exactVersion?: string } };
   };
 }
 export interface Workflow {
@@ -73,6 +81,7 @@ export interface RecordState {
   operations: { requestId: string; method: string; url: string; receipt?: string; state: string }[];
   before: { id: string; boot: string }[];
   verified: Guest[];
+  verifiedInstances?: { id: string; exactVersion: string }[];
   rerun: number[];
   image?: Image;
   startedAt?: string;
@@ -226,6 +235,24 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
     'Shared runner label spans another pool',
   );
   const image = await p.image(model, o.imageVersion);
+  const desiredConfig = { ...guests[0]!.config, GH_REPO: `https://github.com/${repo}` };
+  const desiredDataHash = sha256(cloudInit(desiredConfig, 'REDACTED'));
+  const hasTargetImage = (instance: Instance): boolean => {
+    const actual = instance.properties.storageProfile.imageReference;
+    return (
+      actual.publisher === image.publisher &&
+      actual.offer === image.offer &&
+      actual.sku === image.sku &&
+      actual.exactVersion === image.version
+    );
+  };
+  const hasDesiredBootstrap = (guest: Guest): boolean =>
+    guest.scriptHash === bootstrapContracts.safe.hash &&
+    guest.unitHash === unitHash &&
+    guest.dataHash === desiredDataHash &&
+    (Object.keys(desiredConfig) as (keyof typeof desiredConfig)[]).every(
+      (key) => guest.config[key] === desiredConfig[key],
+    );
   state.image = image;
   state.previousImage = reference;
   state.modelFingerprint = sha256(functional(model));
@@ -324,12 +351,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
     await p.patch(
       patchBase,
       image,
-      Buffer.from(
-        cloudInit(
-          { ...guests[0]!.config, GH_REPO: `https://github.com/${repo}` },
-          registration.token,
-        ),
-      ).toString('base64'),
+      Buffer.from(cloudInit(desiredConfig, registration.token)).toString('base64'),
     );
     registration.token = '';
     tokenValid();
@@ -351,7 +373,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
     }
     {
       let settled = 0;
-      await poll(
+      const settledInventory = await poll(
         p,
         () => p.instances(),
         (list) => {
@@ -375,17 +397,24 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
           return list.every((g) => g !== null);
         },
       );
-      const unchanged = observed
+      const stillRequired = observed
         .filter((g): g is Guest => g !== null)
-        .filter((g) => g.boot === guests.find((old) => old.id === g.id)!.boot)
+        .filter(
+          (g) =>
+            g.boot === guests.find((old) => old.id === g.id)!.boot ||
+            !hasDesiredBootstrap(g) ||
+            !settledInventory.some(
+              (instance) => instance.instanceId === g.id && hasTargetImage(instance),
+            ),
+        )
         .map((g) => g.id);
-      if (unchanged.length) {
+      if (stillRequired.length) {
         const latest = await p.model();
         assert(
           latest.etag === updated.etag && latest.properties.provisioningState === 'Succeeded',
           'Concurrent model operation before reimage',
         );
-        await p.reimage(unchanged);
+        await p.reimage(stillRequired);
       }
     }
     state.stage = 'verification';
@@ -404,7 +433,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
             (i) =>
               i.properties.latestModelApplied &&
               i.properties.provisioningState === 'Succeeded' &&
-              i.properties.storageProfile.imageReference.version === image.version,
+              hasTargetImage(i),
           )
         )
           return false;
@@ -415,6 +444,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
           validateGuest(g, repo, o.labels);
           if (
             g.config.GH_REPO !== `https://github.com/${repo}` ||
+            !hasDesiredBootstrap(g) ||
             g.boot === guests.find((old) => old.id === g.id)!.boot ||
             !g.ready ||
             !g.policy ||
@@ -430,6 +460,10 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
             return false;
         }
         state.verified = fresh as Guest[];
+        state.verifiedInstances = inventory.map((instance) => ({
+          id: instance.instanceId,
+          exactVersion: instance.properties.storageProfile.imageReference.exactVersion!,
+        }));
         return true;
       },
       Boolean,
