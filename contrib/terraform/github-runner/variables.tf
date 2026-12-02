@@ -42,3 +42,14 @@ variable "instance_count" {
   description = "Number of VMSS instances. The VMSS is not autoscaled, so this is both the current and the max node count."
   default     = 2
 }
+
+variable "vm_image_version" {
+  type        = string
+  description = "Explicit, region-available Canonical Ubuntu 24.04 server image version, approved after boot/kernel testing. No automatic latest selection."
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.vm_image_version))
+    error_message = "vm_image_version must be an explicit numeric Azure image version (major.minor.patch), not latest or an empty value."
+  }
+}
