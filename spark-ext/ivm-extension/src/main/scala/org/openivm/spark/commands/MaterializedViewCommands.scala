@@ -39,6 +39,7 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.types.{
   ArrayType,
   BooleanType,
@@ -1621,20 +1622,42 @@ private[commands] object MvCommandHelper {
 
   /** Paths already resolved by Spark, including backing relations beneath public
     * MV views and subqueries. These are pruning hints, never dependency proof. */
-  private[commands] def analyzedDeltaPaths(plan: LogicalPlan): Set[String] = {
+  private[commands] def analyzedDeltaPaths(plan: LogicalPlan): Set[String] = relationDeltaPaths(plan).flatten.toSet
+
+  /** Every Delta path `plan` reads, or `None` when it reads a V2 relation whose Delta table is unknown. */
+  private[commands] def readDeltaPaths(plan: LogicalPlan): Option[Set[String]] = {
+    val paths = relationDeltaPaths(plan)
+    if (paths.forall(_.isDefined)) Some(paths.flatten.toSet) else None
+  }
+
+  /** The Delta path of each relation `plan` reads; `None` for a V2 relation that is not a Delta table. */
+  private def relationDeltaPaths(plan: LogicalPlan): Seq[Option[String]] = {
     val local = plan match {
       case relation: LogicalRelation =>
-        DeltaTableVersion.deltaLogFromPlan(relation).map(log => normalizeDeltaPath(log.dataPath)).toSet
-      case _ => Set.empty[String]
+        DeltaTableVersion.deltaLogFromPlan(relation).map(log => Some(normalizeDeltaPath(log.dataPath))).toSeq
+      case relation: DataSourceV2Relation =>
+        relation.table match {
+          case delta: DeltaTableV2 => Seq(Some(normalizeDeltaPath(delta.deltaLog.dataPath)))
+          case _                   => Seq(None)
+        }
+      case _ => Seq.empty
     }
     val subqueries = plan.expressions.flatMap(_.collect { case s: SubqueryExpression => s.plan })
-    local ++ (plan.children ++ subqueries).flatMap(analyzedDeltaPaths)
+    local ++ (plan.children ++ subqueries).flatMap(relationDeltaPaths)
   }
 
   /** Lock key of the Delta table at a normalized data path, which serializes commands that reach the same table
     * under different names.
     */
   private[commands] def deltaPathLockKey(path: String): String = s"delta-path:$path"
+
+  /** Lock keys of the Delta tables `plan` reads. A V2 relation whose Delta table is unknown could read any
+    * materialized view's table, so it takes the key of every one.
+    */
+  private[commands] def deltaPathLockKeys(spark: SparkSession, plan: LogicalPlan): Set[String] =
+    readDeltaPaths(plan)
+      .getOrElse(analyzedDeltaPaths(plan) ++ MvCatalog.list(spark).flatMap(mvBackingIdentity(spark, _)).map(_._1))
+      .map(deltaPathLockKey)
 
   /** Resolve, at CREATE, the DIRECT managed-MV dependencies of the view being
     * created, AUTHORITATIVELY by physical Delta identity.
@@ -3252,7 +3275,7 @@ case class CreateMaterializedViewCommand(
                   .toSeq
                   .distinct
                   .sorted,
-                analyzedDeltaPaths(analyzed).toSeq.sorted.map(deltaPathLockKey)
+                deltaPathLockKeys(isolated, analyzed).toSeq.sorted
               )
             }
           }
@@ -3407,7 +3430,7 @@ case class CreateMaterializedViewCommand(
     val analyzed = profile.timeStep("create_analyze_query") {
       spark.sql(originalQueryText).queryExecution.analyzed
     }
-    if (!analyzedDeltaPaths(analyzed).map(deltaPathLockKey).subsetOf(lockedSourcePathKeys))
+    if (!deltaPathLockKeys(spark, analyzed).subsetOf(lockedSourcePathKeys))
       throw new AnalysisException(
         "_LEGACY_ERROR_TEMP_2273",
         Map("message" -> s"Delta sources for '${metaName(name)}' changed during CREATE admission")

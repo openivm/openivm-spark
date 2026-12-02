@@ -133,7 +133,8 @@ private[spark] object MaterializedViewReplacement {
 
   /** Whether another view reads `meta`'s Delta table: through an entry of its direct dependency map, or through
     * what any of its sources resolves to now, which follows catalog aliases and SQL views repointed after that view
-    * was created. A source that no longer resolves counts as a reader.
+    * was created. A source that no longer resolves, or reads a V2 relation that is not a Delta table, counts as a
+    * reader.
     */
   private def hasReader(spark: SparkSession, meta: MvMetadata): Boolean = {
     val key = metaName(meta.name)
@@ -144,7 +145,7 @@ private[spark] object MaterializedViewReplacement {
       reads.getOrElseUpdate(
         source,
         source.split('.').last.equalsIgnoreCase(meta.name.table) ||
-          analyzedDeltaPaths(spark.table(source).queryExecution.analyzed).contains(path)
+          readDeltaPaths(spark.table(source).queryExecution.analyzed).forall(_.contains(path))
       )
     MvCatalog.list(spark).exists { other =>
       metaName(other.name) != key && (readMvDependencyMap(other.properties).toOption.exists(
