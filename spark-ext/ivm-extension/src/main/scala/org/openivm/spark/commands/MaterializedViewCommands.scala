@@ -1631,6 +1631,11 @@ private[commands] object MvCommandHelper {
     local ++ (plan.children ++ subqueries).flatMap(analyzedDeltaPaths)
   }
 
+  /** Lock key of the Delta table at a normalized data path, which serializes commands that reach the same table
+    * under different names.
+    */
+  private[commands] def deltaPathLockKey(path: String): String = s"delta-path:$path"
+
   /** Resolve, at CREATE, the DIRECT managed-MV dependencies of the view being
     * created, AUTHORITATIVELY by physical Delta identity.
     *
@@ -3233,25 +3238,35 @@ case class CreateMaterializedViewCommand(
           if (OpenIvmStateSync.publicationBinding(spark) != required)
             throw new java.io.IOException("CREATE publication retry binding does not match the failed publication")
         }
-        val createUpstreamReadKeys = profile.timeObservedStep("create_guard_discovery") {
+        val (createUpstreamReadKeys, createSourcePathKeys) = profile.timeObservedStep("create_guard_discovery") {
           org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
             MvCatalog.ensureTables(isolated)
-            if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined) Seq.empty[String]
+            if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
+              (Seq.empty[String], Seq.empty[String])
             else {
               val analyzed    = isolated.sql(originalQueryText).queryExecution.analyzed
               val sourceNames = collectSourceSchemas(analyzed)._1
-              computeUpstreamMvByQual(isolated, sourceNames).values
-                .map(meta => metaName(meta.name))
-                .toSeq
-                .distinct
-                .sorted
+              (
+                computeUpstreamMvByQual(isolated, sourceNames).values
+                  .map(meta => metaName(meta.name))
+                  .toSeq
+                  .distinct
+                  .sorted,
+                analyzedDeltaPaths(analyzed).toSeq.sorted.map(deltaPathLockKey)
+              )
             }
           }
         }
+        // A replacement retires the old Delta table, so it excludes every CREATE that reads that table, whatever
+        // name the CREATE reads it through.
+        val replacedDataPath =
+          replacing.flatMap(_ =>
+            MvCatalog.lookupForRelation(spark, name).flatMap(mvBackingIdentity(spark, _)).map(_._1)
+          )
         val lockWaitT0 = System.nanoTime()
         val outcome = RefreshMutex.withLocks(
-          createUpstreamReadKeys,
-          createLockKeys,
+          createUpstreamReadKeys ++ createSourcePathKeys,
+          createLockKeys ++ replacedDataPath.map(deltaPathLockKey),
           createLockKeys,
           metaName(MvCatalog.qualifiedName(spark, name))
         ) {
@@ -3287,6 +3302,8 @@ case class CreateMaterializedViewCommand(
                   profile,
                   sqlLog,
                   createUpstreamReadKeys.toSet,
+                  createSourcePathKeys.toSet,
+                  replacedDataPath,
                   classification => createInsightClassification = Some(classification),
                   () => publication.metadataPublicationAttempted = true
                 )
@@ -3336,6 +3353,8 @@ case class CreateMaterializedViewCommand(
       profile: RefreshProfile,
       sqlLog: RefreshSqlLog,
       expectedUpstreamMvLockKeys: Set[String],
+      lockedSourcePathKeys: Set[String],
+      lockedReplacedPath: Option[String],
       recordInsightClassification: OpenIvmMaterializedViewInsightEvents.Classification => Unit,
       beforeMetadataPublication: () => Unit
   ): String = {
@@ -3353,7 +3372,8 @@ case class CreateMaterializedViewCommand(
     val replaced = profile.timeStep("create_catalog_lookup") {
       MaterializedViewReplacement.recoverHeld(spark, name, MvCatalog.lookupForRelation(spark, name))
     } match {
-      case Some(meta) if replacing.isDefined => Some(MaterializedViewReplacement.admit(spark, name, meta))
+      case Some(meta) if replacing.isDefined =>
+        Some(MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath))
       case Some(meta) if ifNotExists =>
         if (OpenIvmExecutionSpan.hasActiveExport) {
           profile.timeObservedStep("create_guard_validation") {
@@ -3387,6 +3407,11 @@ case class CreateMaterializedViewCommand(
     val analyzed = profile.timeStep("create_analyze_query") {
       spark.sql(originalQueryText).queryExecution.analyzed
     }
+    if (!analyzedDeltaPaths(analyzed).map(deltaPathLockKey).subsetOf(lockedSourcePathKeys))
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map("message" -> s"Delta sources for '${metaName(name)}' changed during CREATE admission")
+      )
 
     // Resolve source schemas without issuing duplicate catalog lookups.
     val (qualNames, qualSchemas, compileSchemas, shortToQual) =

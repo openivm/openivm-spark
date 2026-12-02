@@ -1,10 +1,16 @@
 package org.openivm.spark.parity
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewReplacement, SimulatedReplaceCrash}
 import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy, RefreshTypeCode}
 import org.openivm.spark.parity.base.{IvmParityMode, IvmParitySpecBase}
+
+import scala.concurrent.{Await, Promise}
+import scala.concurrent.duration.DurationInt
+import scala.util.Try
 
 abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-policy-replace") {
   self: IvmParityMode =>
@@ -230,6 +236,41 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     refreshMv(aliased)
     assertMvCorrect(up, upBody)
     assertMvCorrect(aliased, s"SELECT k, v FROM ($upBody) u WHERE k > 1")
+    // A CREATE over this view's Delta table waits for a redefinition admitted before it.
+    sql(s"DROP MATERIALIZED VIEW $aliased")
+    val late                = s"rpr_${modeLabel}_chain_late"
+    val retired             = metadata(up).location
+    val (paused, resume)    = (new CountDownLatch(1), new CountDownLatch(1))
+    val (replaced, created) = (Promise[Unit](), Promise[Unit]())
+    def start(result: Promise[Unit])(body: => Unit): Thread = {
+      val thread = new Thread(() => { result.complete(Try(body)); () })
+      thread.start()
+      thread
+    }
+    def parked(thread: Thread): Boolean =
+      thread.getState == Thread.State.WAITING &&
+        thread.getStackTrace
+          .find(_.getClassName.startsWith("org.openivm"))
+          .exists(_.getClassName.contains("RefreshMutex"))
+    start(replaced) {
+      CommandConcurrencyInjection.withBeforeReplacePublication {
+        paused.countDown()
+        resume.await(120, TimeUnit.SECONDS)
+        ()
+      }(replace(up, "REFRESH POLICY INCREMENTAL", s"$upBody AND k > 1"))
+    }
+    try {
+      paused.await(120, TimeUnit.SECONDS) shouldBe true
+      val creator  = start(created)(spark.sql(s"CREATE MATERIALIZED VIEW $late AS SELECT k, v FROM $alias").collect())
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
+      while (!created.isCompleted && !parked(creator) && System.nanoTime() < deadline) Thread.sleep(50)
+      created.isCompleted shouldBe false
+    } finally resume.countDown()
+    Await.result(replaced.future, 300.seconds)
+    Try(Await.result(created.future, 300.seconds)).isFailure shouldBe true
+    exists(retired) shouldBe false
+    MvCatalog.lookup(spark, id(late)) shouldBe None
+    assertMvCorrect(up, s"$upBody AND k > 1")
   }
 
   it("leaves a failed in-place policy change retryable") {

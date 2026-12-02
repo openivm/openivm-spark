@@ -99,7 +99,10 @@ snapshots or keeps grouped-window state, when a source-version advance, policy
 switch or pin repair is pending, when the new definition reads the view itself,
 when OpenIVM does not own the view's catalog registration, or when
 `spark.openivm.managedTablesRoot` is set. Use `ALTER ... SET REFRESH POLICY` or
-`DROP` followed by `CREATE` for those views.
+`DROP` followed by `CREATE` for those views. A `CREATE MATERIALIZED VIEW` whose
+sources resolve to the view's Delta table, under any name, waits for a running
+redefinition and fails if that redefinition retired the table, and a
+redefinition waits for such a `CREATE` to finish.
 
 ## Supported RefreshTypes
 

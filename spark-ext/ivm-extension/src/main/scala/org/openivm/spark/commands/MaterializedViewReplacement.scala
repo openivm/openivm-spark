@@ -92,7 +92,7 @@ private[spark] object MaterializedViewReplacement {
     )
 
   /** Admits a redefinition of `meta`, rejecting every view whose state the swap cannot restore. */
-  def admit(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): MvMetadata = {
+  def admit(spark: SparkSession, name: TableIdentifier, meta: MvMetadata, lockedPath: Option[String]): MvMetadata = {
     def require(ok: => Boolean, reason: String): Unit =
       if (
         !(try ok
@@ -114,6 +114,10 @@ private[spark] object MaterializedViewReplacement {
       "a source-version advance or pin repair is pending"
     )
     require(MaterializedViewLifecycle.liveOwnership(spark, name, meta).publicOwned, "OpenIVM does not own it")
+    require(
+      lockedPath.isDefined && mvBackingIdentity(spark, meta).map(_._1) == lockedPath,
+      "its data moved while the replacement acquired its locks"
+    )
     require(
       StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).isEmpty && !hasReader(spark, meta),
       "other materialized views or streaming tables read it"
