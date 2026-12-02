@@ -2,6 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.execution.SparkSqlParser
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -599,6 +600,40 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       // The MERGE INTO target must still use the full MV name
       mergeStmt should include("MERGE INTO `mydb`.`mv_r`")
       mergeStmt should include regex "MERGE INTO `mydb`.`mv_r` (AS )?v"
+    }
+
+    it("binds non-finite SUM repair rows before executing the MERGE") {
+      val input = """MERGE INTO openivm_data_mv_r AS target USING (
+        |  WITH openivm_repair_scope AS (
+        |    SELECT region FROM openivm_data_mv_r WHERE isnan(total)
+        |  ), scan AS (
+        |    SELECT region, amount FROM `memory`.`main`.`sales`
+        |    WHERE EXISTS (SELECT 1 FROM openivm_repair_scope)
+        |  )
+        |  SELECT region, sum(amount) AS total FROM scan GROUP BY region
+        |) AS repaired ON target.region <=> repaired.region
+        |WHEN MATCHED THEN UPDATE SET total = repaired.total;""".stripMargin
+      val statements = SparkRefreshRewriter
+        .rewrite(
+          input,
+          mvName,
+          mvLocation,
+          viewLogicalName,
+          Map.empty,
+          viewDeltaPath,
+          sourceQualifiedNames = Map("sales" -> "silver.sales")
+        )
+        .statements
+      statements should have size 3
+      val repair = s"openivm_repair_rows_${RewriteLineage.sha256Utf8("`mydb`.`mv_r`").take(16)}"
+      val source = statements.head
+      source should startWith(s"CREATE OR REPLACE TEMP VIEW $repair AS WITH openivm_repair_scope")
+      source should include("FROM `mydb`.`mv_r` WHERE isnan(total)")
+      source should include("FROM `silver`.`sales`")
+      source should not include "`memory`.`main`"
+      statements(1) should startWith(s"MERGE INTO `mydb`.`mv_r` AS target USING $repair AS repaired")
+      statements(2) shouldBe s"DROP VIEW IF EXISTS $repair"
+      statements.foreach(new SparkSqlParser().parsePlan)
     }
 
     it("uses the MERGE alias with a qualified multi-part MV name (fact_market_history repro)") {
