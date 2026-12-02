@@ -127,19 +127,25 @@ private[spark] object MaterializedViewReplacement {
     meta
   }
 
-  /** Whether another view reads `meta` by name, through its direct dependency map (which records readers of the
-    * backing Delta table under any name), or, when that map is absent or unreadable, through any source that does
-    * not provably resolve to a different Delta table.
+  /** Whether another view reads `meta`'s Delta table: through an entry of its direct dependency map, or through
+    * what any of its sources resolves to now, which follows catalog aliases and SQL views repointed after that view
+    * was created. A source that no longer resolves counts as a reader.
     */
   private def hasReader(spark: SparkSession, meta: MvMetadata): Boolean = {
-    val key      = metaName(meta.name)
-    val identity = mvBackingIdentity(spark, meta).getOrElse(throw new IllegalStateException(s"$key has no data"))
+    val key = metaName(meta.name)
+    val identity @ (path, _) =
+      mvBackingIdentity(spark, meta).getOrElse(throw new IllegalStateException(s"$key has no data"))
+    val reads = scala.collection.mutable.Map.empty[String, Boolean]
+    def readsNow(source: String): Boolean =
+      reads.getOrElseUpdate(
+        source,
+        source.split('.').last.equalsIgnoreCase(meta.name.table) ||
+          analyzedDeltaPaths(spark.table(source).queryExecution.analyzed).contains(path)
+      )
     MvCatalog.list(spark).exists { other =>
-      metaName(other.name) != key && (other.sourceTables.exists(_.split('.').last.equalsIgnoreCase(meta.name.table)) ||
-        (readMvDependencyMap(other.properties) match {
-          case Right(deps) => deps.exists(d => d.key == key || (d.deltaLogDataPath, d.deltaTableMetadataId) == identity)
-          case Left(_)     => other.sourceTables.exists(s => deltaPhysicalIdentity(spark, s).forall(_ == identity))
-        }))
+      metaName(other.name) != key && (readMvDependencyMap(other.properties).toOption.exists(
+        _.exists(d => d.key == key || (d.deltaLogDataPath, d.deltaTableMetadataId) == identity)
+      ) || other.sourceTables.exists(readsNow))
     }
   }
 

@@ -214,10 +214,13 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     refreshMv(down)
     assertMvCorrect(up, upBody)
     assertMvCorrect(down, s"SELECT k, SUM(v) AS total FROM ($upBody) u GROUP BY k")
-    // A reader of the view's Delta table under another catalog name is a reader too.
+    // A view whose source is later repointed at this view's Delta table reads it too.
     sql(s"DROP MATERIALIZED VIEW $down")
-    spark.sql(s"CREATE TABLE $alias USING DELTA LOCATION '${metadata(up).location}'")
+    sql(s"CREATE TABLE $alias (k INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $alias VALUES (7, 1)")
     sql(s"CREATE MATERIALIZED VIEW $aliased REFRESH POLICY FULL AS SELECT k, v FROM $alias WHERE k > 1").collect()
+    sql(s"DROP TABLE $alias")
+    spark.sql(s"CREATE TABLE $alias USING DELTA LOCATION '${metadata(up).location}'")
     val held         = metadata(up)
     val aliasFailure = intercept[Exception](replace(up, "REFRESH POLICY INCREMENTAL", s"$upBody AND k > 1"))
     causes(aliasFailure).map(_.getMessage).mkString("\n") should include("read it")

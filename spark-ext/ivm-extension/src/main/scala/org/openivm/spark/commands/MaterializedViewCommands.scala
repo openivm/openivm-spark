@@ -1621,7 +1621,7 @@ private[commands] object MvCommandHelper {
 
   /** Paths already resolved by Spark, including backing relations beneath public
     * MV views and subqueries. These are pruning hints, never dependency proof. */
-  private def analyzedDeltaPaths(plan: LogicalPlan): Set[String] = {
+  private[commands] def analyzedDeltaPaths(plan: LogicalPlan): Set[String] = {
     val local = plan match {
       case relation: LogicalRelation =>
         DeltaTableVersion.deltaLogFromPlan(relation).map(log => normalizeDeltaPath(log.dataPath)).toSet
