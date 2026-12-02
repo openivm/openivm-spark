@@ -1497,6 +1497,27 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   }
 
   describe("indexed GROUP_RECOMPUTE rewrites") {
+    it("stages only expensive affected snapshots reused by the target and signed cascade") {
+      val affected = "SELECT k FROM a UNION SELECT k FROM b UNION SELECT k FROM c"
+      val updated  = "SELECT k FROM current_rows SEMI JOIN `openivm_affected_mv_r` USING (k)"
+      val statements = Seq(
+        s"CREATE OR REPLACE TEMPORARY VIEW `openivm_affected_mv_r` AS $affected",
+        "CREATE OR REPLACE TEMPORARY VIEW openivm_old_mv_r AS SELECT * FROM openivm_affected_mv_r",
+        s"CREATE OR REPLACE TEMPORARY VIEW openivm_new_mv_r AS $updated",
+        "MERGE INTO mv_r USING openivm_affected_mv_r a ON a.k = mv_r.k WHEN MATCHED THEN DELETE",
+        "INSERT INTO mv_r SELECT * FROM openivm_new_mv_r",
+        "CREATE TABLE delta.`cascade` USING DELTA AS SELECT * FROM openivm_new_mv_r"
+      )
+      val selected = SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r")
+      selected(0).body shouldBe affected
+      selected(2).body shouldBe updated
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements.dropRight(1), "mv_r") shouldBe empty
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(
+        statements.updated(0, "CREATE OR REPLACE TEMPORARY VIEW openivm_affected_mv_r AS SELECT k FROM a"),
+        "mv_r"
+      ) shouldBe empty
+    }
+
     it("materializes recomputed rows and replaces DuckDB's guarded upsert with delete plus insert") {
       val input =
         """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
