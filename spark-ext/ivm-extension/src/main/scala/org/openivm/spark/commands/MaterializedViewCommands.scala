@@ -1651,13 +1651,26 @@ private[commands] object MvCommandHelper {
     */
   private[commands] def deltaPathLockKey(path: String): String = s"delta-path:$path"
 
-  /** Lock keys of the Delta tables `plan` reads. A V2 relation whose Delta table is unknown could read any
-    * materialized view's table, so it takes the key of every one.
+  /** Lock keys of the materialized-view Delta tables `plan` reads, the only tables a redefinition retires. A V2
+    * relation whose Delta table is unknown could read any materialized view's table, so it takes the key of every one.
     */
   private[commands] def deltaPathLockKeys(spark: SparkSession, plan: LogicalPlan): Set[String] =
-    readDeltaPaths(plan)
-      .getOrElse(analyzedDeltaPaths(plan) ++ MvCatalog.list(spark).flatMap(mvBackingIdentity(spark, _)).map(_._1))
-      .map(deltaPathLockKey)
+    (readDeltaPaths(plan) match {
+      case Some(paths) if paths.isEmpty => Set.empty[String]
+      case Some(paths) =>
+        lazy val hconf = spark.sessionState.newHadoopConf()
+        MvCatalog
+          .list(spark)
+          .flatMap { mv =>
+            try {
+              val path = new Path(mv.location)
+              Some(normalizeDeltaPath(path.getFileSystem(hconf).makeQualified(path)))
+            } catch { case NonFatal(_) => mvBackingIdentity(spark, mv).map(_._1) }
+          }
+          .filter(paths.contains)
+          .toSet
+      case None => MvCatalog.list(spark).flatMap(mvBackingIdentity(spark, _)).map(_._1).toSet
+    }).map(deltaPathLockKey)
 
   /** Resolve, at CREATE, the DIRECT managed-MV dependencies of the view being
     * created, AUTHORITATIVELY by physical Delta identity.

@@ -58,14 +58,14 @@ class DeltaPathLockKeysSpec extends AnyFunSpec with Matchers with BeforeAndAfter
     } finally super.afterAll()
 
   describe("CREATE Delta path lock keys") {
-    it("lock a V2 Delta relation's table, and every materialized view's table for a non-Delta V2 relation") {
+    it("lock only materialized views' tables, and every one for a non-Delta V2 relation") {
       spark.sql("CREATE TABLE default.dplk_src (id INT, v INT) USING DELTA").collect()
       spark.sql("INSERT INTO default.dplk_src VALUES (1, 10)").collect()
       spark.sql("CREATE MATERIALIZED VIEW default.dplk_mv AS SELECT id, v FROM default.dplk_src").collect()
-      val meta  = MvCatalog.lookup(spark, TableIdentifier("dplk_mv", Some("default"))).get
-      val mvKey = MvCommandHelper.deltaPathLockKey(MvCommandHelper.mvBackingIdentity(spark, meta).get._1)
-      val srcKey =
-        MvCommandHelper.deltaPathLockKey(MvCommandHelper.deltaPhysicalIdentity(spark, "default.dplk_src").get._1)
+      val meta   = MvCatalog.lookup(spark, TableIdentifier("dplk_mv", Some("default"))).get
+      val mvKey  = MvCommandHelper.deltaPathLockKey(MvCommandHelper.mvBackingIdentity(spark, meta).get._1)
+      val source = spark.table("default.dplk_src").queryExecution.analyzed
+      MvCommandHelper.deltaPathLockKeys(spark, source) shouldBe empty
 
       val v2Delta = DataSourceV2Relation.create(
         DeltaTableV2(spark, new Path(meta.location)),
@@ -82,9 +82,8 @@ class DeltaPathLockKeysSpec extends AnyFunSpec with Matchers with BeforeAndAfter
           java.util.Collections.emptySet[TableCapability]()
       }
       val v2Foreign = DataSourceV2Relation.create(foreign, None, Some(Identifier.of(Array("default"), "dplk_foreign")))
-      val source    = spark.table("default.dplk_src").queryExecution.analyzed
       MvCommandHelper.deltaPathLockKeys(spark, Join(source, v2Foreign, Inner, None, JoinHint.NONE)) shouldBe
-        Set(srcKey, mvKey)
+        Set(mvKey)
     }
   }
 }
