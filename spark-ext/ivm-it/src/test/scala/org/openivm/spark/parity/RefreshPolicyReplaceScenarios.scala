@@ -192,6 +192,8 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     val source   = s"rpr_${modeLabel}_chain_src"
     val up       = s"rpr_${modeLabel}_chain_up"
     val down     = s"rpr_${modeLabel}_chain_down"
+    val alias    = s"rpr_${modeLabel}_chain_alias"
+    val aliased  = s"rpr_${modeLabel}_chain_aliased"
     val upBody   = s"SELECT k, v FROM $source WHERE v > 0"
     val downBody = s"SELECT k, SUM(v) AS total FROM $up GROUP BY k"
     table(source, "(1, 4, 'a'), (2, 9, 'b')")
@@ -212,6 +214,19 @@ abstract class RefreshPolicyReplaceScenarios extends IvmParitySpecBase("refresh-
     refreshMv(down)
     assertMvCorrect(up, upBody)
     assertMvCorrect(down, s"SELECT k, SUM(v) AS total FROM ($upBody) u GROUP BY k")
+    // A reader of the view's Delta table under another catalog name is a reader too.
+    sql(s"DROP MATERIALIZED VIEW $down")
+    spark.sql(s"CREATE TABLE $alias USING DELTA LOCATION '${metadata(up).location}'")
+    sql(s"CREATE MATERIALIZED VIEW $aliased REFRESH POLICY FULL AS SELECT k, v FROM $alias WHERE k > 1").collect()
+    val held         = metadata(up)
+    val aliasFailure = intercept[Exception](replace(up, "REFRESH POLICY INCREMENTAL", s"$upBody AND k > 1"))
+    causes(aliasFailure).map(_.getMessage).mkString("\n") should include("read it")
+    metadata(up) shouldBe held
+    sql(s"INSERT INTO $source VALUES (5, 7, 'e')")
+    refreshMv(up)
+    refreshMv(aliased)
+    assertMvCorrect(up, upBody)
+    assertMvCorrect(aliased, s"SELECT k, v FROM ($upBody) u WHERE k > 1")
   }
 
   it("leaves a failed in-place policy change retryable") {

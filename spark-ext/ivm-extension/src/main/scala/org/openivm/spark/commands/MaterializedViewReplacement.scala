@@ -115,11 +115,7 @@ private[spark] object MaterializedViewReplacement {
     )
     require(MaterializedViewLifecycle.liveOwnership(spark, name, meta).publicOwned, "OpenIVM does not own it")
     require(
-      StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).isEmpty &&
-        MvCatalog.list(spark).forall { other =>
-          metaName(other.name) == metaName(meta.name) ||
-          !other.sourceTables.exists(_.split('.').last.equalsIgnoreCase(meta.name.table))
-        },
+      StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta).isEmpty && !hasReader(spark, meta),
       "other materialized views or streaming tables read it"
     )
     val registered = if (meta.usesBackingDataTable) dataTableId(name) else name
@@ -129,6 +125,22 @@ private[spark] object MaterializedViewReplacement {
       "its catalog registration is not an external table at its data location"
     )
     meta
+  }
+
+  /** Whether another view reads `meta` by name, through its direct dependency map (which records readers of the
+    * backing Delta table under any name), or, when that map is absent or unreadable, through any source that does
+    * not provably resolve to a different Delta table.
+    */
+  private def hasReader(spark: SparkSession, meta: MvMetadata): Boolean = {
+    val key      = metaName(meta.name)
+    val identity = mvBackingIdentity(spark, meta).getOrElse(throw new IllegalStateException(s"$key has no data"))
+    MvCatalog.list(spark).exists { other =>
+      metaName(other.name) != key && (other.sourceTables.exists(_.split('.').last.equalsIgnoreCase(meta.name.table)) ||
+        (readMvDependencyMap(other.properties) match {
+          case Right(deps) => deps.exists(d => d.key == key || (d.deltaLogDataPath, d.deltaTableMetadataId) == identity)
+          case Left(_)     => other.sourceTables.exists(s => deltaPhysicalIdentity(spark, s).forall(_ == identity))
+        }))
+    }
   }
 
   /** Journals the old registrations into the old metadata row, then detaches them. */

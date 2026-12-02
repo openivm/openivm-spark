@@ -92,7 +92,8 @@ before it does anything else; until then, plain Spark readers of the name may
 see the new data. Retrying the statement then performs the redefinition again.
 
 A redefinition is rejected, before anything is touched, when other materialized
-views or streaming tables read the view, when either definition pins source
+views or streaming tables read the view, under its name or through another
+catalog name for its Delta table, when either definition pins source
 snapshots or keeps grouped-window state, when a source-version advance, policy
 switch or pin repair is pending, when the new definition reads the view itself,
 when OpenIVM does not own the view's catalog registration, or when
