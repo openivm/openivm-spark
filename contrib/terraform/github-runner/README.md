@@ -12,6 +12,50 @@ Requires `gh auth status` logged in (fresh runner token is minted per apply).
 
 The runner labels itself `openivm-spark-azure`; CI in `.github/workflows/gci.yaml` targets that via `runs-on: [self-hosted, openivm-spark-azure]`.
 
+## Existing infrastructure: review drift before applying
+
+The existing Terraform root has unrelated drift: Bastion/public-IP replacements,
+NSG rule/association changes, and VMSS identity/tag changes. In particular, the
+pinned module hardcodes `SystemAssigned`, while the live VMSS also has a
+user-assigned security identity. **Do not apply that plan to refresh an image.**
+A reviewed reconciliation is required before the next full apply; targeting the
+VMSS still includes its module dependencies.
+
+An authorized out-of-band image update must preserve identity, tags, networking,
+upgrade policy, SKU and capacity. Save the full model privately, use a narrowly
+scoped update, and compare the resulting model with that snapshot. If bootstrap
+credentials must change, preserve the existing custom data and verify that only
+the registration token changed. The saved model/custom data contains sensitive
+information and must not enter commits, PRs or shared logs. Reconcile the exact
+image selection with Terraform before future deployment, without blindly
+removing platform-managed security settings.
+
+## Deployment tools and GitHub identity
+
+The normal contributor bootstrap does not install Terraform or Azure CLI.
+Provide Terraform >= 1.7 and authenticated Azure CLI in the deployment layer.
+On Windows devboxes, WSL can use the authenticated Windows Azure CLI through
+interoperability; Terraform needs an executable `az` on `PATH`, not only a shell
+function. Spark/Java/Scala work remains in the pinned devcontainer.
+
+For leased devboxes, have repo-bootstrapper inject `GHCR_TOKEN` into the
+gitignored `.env` from `gh auth token --hostname github.com --user <login>` on
+the trusted host. Do not copy a token into a job script or print it. Inside the
+remote deployment shell:
+
+```bash
+set -a
+source .env
+set +a
+export GH_TOKEN="${GHCR_TOKEN:?repo-bootstrapper GitHub token missing}"
+export GH_HOST=github.com
+gh api user --jq .login
+```
+
+Verify that login is the intended repository administrator before minting
+registration tokens. Use the canonical `GH_REPO=https://github.com/openivm/openivm-spark`
+for API requests; a redirected repository name is not a reliable POST target.
+
 ## Approve an explicit OS image
 
 Set `TF_VAR_vm_image_version` in `.env` to an exact, approved image version.
@@ -60,6 +104,15 @@ execute the authorized rollout. With a platform `latest` reference, Azure's
 says create, scale-out and reimage resolve the latest available image. With
 an explicit version, selection is pinned. Neither operation alone proves
 the expected image or a fixed running kernel; verify both after replacement.
+
+For an authorized repository-wide maintenance window, record the prior state
+of `gci.yaml` and `devcontainer-image.yaml`, temporarily disable both, then
+cancel or drain their outstanding runs. Preserve cancelled run IDs and any PR
+heads updated during the pause. Restore the prior workflow states in a
+`finally`/`trap` path even if servicing fails, rerun cancelled runs, and cover
+checks missed during the pause. After successful boot checks, dispatch `gci.yaml`
+on `main` and record its green run URL and per-job runner names; an older green
+run or an online runner is not new-image proof.
 
 The bootstrap token expires after one hour and is stored in the model.
 A later replacement or scale-out can replay an expired token. A reboot after
