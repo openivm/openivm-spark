@@ -79,14 +79,20 @@ abstract class RefreshPolicyNoopScenarios extends IvmParitySpecBase("refresh-pol
     skip(view)
   }
 
-  it("recomputes a non-deterministic FULL query on every refresh") {
-    val source = s"rpn_${modeLabel}_clock_src"
-    val view   = s"rpn_${modeLabel}_clock"
+  it("recomputes a FULL query that reads the clock or the session on every refresh") {
+    val source  = s"rpn_${modeLabel}_clock_src"
+    val view    = s"rpn_${modeLabel}_clock"
+    val session = s"rpn_${modeLabel}_session"
+    val body    = s"SELECT k, v, current_database() AS db FROM $source"
     table(source, "(1, 4), (2, 9)")
     create(view, s"SELECT k, v, current_timestamp() AS observed_at FROM $source", "FULL")
     recompute(view)
     recompute(view)
     assertMvCorrect(view, s"SELECT k, v FROM $source")
+    create(session, body, "FULL")
+    recompute(session)
+    recompute(session)
+    assertMvCorrect(session, body)
   }
 
   it("leaves a downstream view with no pending deltas when its FULL upstream skips") {

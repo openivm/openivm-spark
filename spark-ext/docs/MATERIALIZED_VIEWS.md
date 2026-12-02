@@ -21,7 +21,7 @@ REFRESH MATERIALIZED VIEW sales_summary;
 | Policy | Behavior |
 | --- | --- |
 | `AUTO` | Use the engine's normal classification and fallback rules. Older registrations without a policy also use `AUTO`. |
-| `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. A later refresh skips the recompute and reports no pending deltas when the query is deterministic, reads no views or user-defined functions, every source is a Delta table with the identity and version that the last recompute read, and the SQL session settings that can affect its rows (such as the session time zone, ANSI mode and the Spark version) match the last recompute's. |
+| `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. A later refresh skips the recompute and reports no pending deltas when the query is deterministic, reads no views, user-defined functions or session values (the current catalog, database or user, or a session variable), every source is a Delta table with the identity and version that the last recompute read, and the SQL session settings that can affect its rows (such as the session time zone, ANSI mode and the Spark version) match the last recompute's. |
 | `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
 | `INCREMENTAL STRICT` | Require an incrementalizable definition and fail a refresh rather than silently switching to full recomputation. |
 

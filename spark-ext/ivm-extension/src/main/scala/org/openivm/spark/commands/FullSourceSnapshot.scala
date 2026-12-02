@@ -3,7 +3,13 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.UserDefinedExpression
+import org.apache.spark.sql.catalyst.expressions.{
+  CurrentCatalog,
+  CurrentDatabase,
+  CurrentUser,
+  Expression,
+  UserDefinedExpression
+}
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationRef,
   LeafNode,
@@ -50,6 +56,14 @@ private[commands] object FullSourceSnapshot {
     spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
   }
 
+  /** A user-defined function, or a value Spark reads from the session rather than from a source: its
+    * current catalog, namespace or user, or a session variable (`VariableReference`, Spark 4 only).
+    */
+  private def changesWithoutCommit(expression: Expression): Boolean = expression match {
+    case _: UserDefinedExpression | _: CurrentCatalog | _: CurrentDatabase | _: CurrentUser => true
+    case other => other.getClass.getSimpleName == "VariableReference"
+  }
+
   private def normalize(path: String): String = new Path(path).toUri.normalize().toString.stripSuffix("/")
 
   private def deltaScan(leaf: LogicalPlan): Option[TahoeFileIndex] = leaf match {
@@ -78,10 +92,11 @@ private[commands] object FullSourceSnapshot {
         case _: LocalRelation | _: OneRowRelation | _: CTERelationRef => false
         case leaf                                                     => deltaScan(leaf).isEmpty
       }
-      // A view or function can be redefined without a commit to any table the query reads.
+      // A view or function can be redefined, and the session's catalog, namespace, user or variables
+      // can change, without a commit to any table the query reads.
       val redefinable = plan.collectWithSubqueries {
-        case view: View                                                                              => view
-        case node if node.expressions.exists(_.find(_.isInstanceOf[UserDefinedExpression]).nonEmpty) => node
+        case view: View                                                             => view
+        case node if node.expressions.exists(_.find(changesWithoutCommit).nonEmpty) => node
       }
       if (opaque || redefinable.nonEmpty || MvDeterminism.varyingExpressions(plan).nonEmpty) None
       else {
