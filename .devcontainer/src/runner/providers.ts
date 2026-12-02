@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { GuestNotReady, guestScript, type Guest } from './bootstrap.js';
+import { rotationBudgetMs, requireRotationLifetime, type ArmCredential } from './arm-auth.js';
 import {
   targetId,
   type Image,
@@ -46,13 +47,36 @@ export class NativeProviders implements Providers {
     private readonly request: typeof fetch = fetch,
     private readonly cli: typeof commandJson = commandJson,
     private readonly interrupted: () => boolean = () => false,
+    private readonly stdinCredential?: ArmCredential,
   ) {
     this.canonical = options.repo;
   }
   sleep(): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, 15_000));
+    if (!this.state.restoring) this.checkDeadline();
+    const remaining =
+      this.state.rotationDeadline && !this.state.restoring && !this.state.rotationFinishedAt
+        ? this.state.rotationDeadline - Date.now()
+        : 15_000;
+    return new Promise((resolve) => setTimeout(resolve, Math.min(15_000, Math.max(1, remaining))));
+  }
+  private checkDeadline(): void {
+    if (
+      this.state.rotationDeadline &&
+      !this.state.rotationFinishedAt &&
+      Date.now() >= this.state.rotationDeadline
+    )
+      throw new Error(
+        'Bounded rotation deadline exceeded; restore workflows and inspect receipts, never replay',
+      );
+  }
+  async beginRotation(): Promise<void> {
+    if (this.stdinCredential) requireRotationLifetime(this.stdinCredential);
+    this.state.rotationDeadline = Date.now() + rotationBudgetMs;
+    delete this.state.rotationFinishedAt;
+    this.save(this.state);
   }
   private async gh(path: string, method = 'GET', body?: unknown): Promise<Json> {
+    if (method !== 'GET' && !path.endsWith('/enable')) this.checkDeadline();
     const args = ['api', '--method', method, '-H', 'Accept: application/vnd.github+json', path];
     if (body !== undefined) args.push('--input', '-');
     return this.cli('gh', args, body);
@@ -93,26 +117,32 @@ export class NativeProviders implements Providers {
     etag?: string,
     requestId?: string,
   ): Promise<Response> {
+    this.checkDeadline();
     const parsed = new URL(url);
     if (parsed.origin !== arm) throw new Error('Rejected non-ARM receipt URL');
     if (this.expires < Date.now() + 300_000) {
-      const auth = this.cli('az', [
-        'account',
-        'get-access-token',
-        '--subscription',
-        this.options.subscription,
-        '--resource',
-        `${arm}/`,
-        '--output',
-        'json',
-      ]);
-      if (
-        auth.subscription &&
-        String(auth.subscription).toLowerCase() !== this.options.subscription.toLowerCase()
-      )
-        throw new Error('Azure credential subscription mismatch');
-      this.token = String(auth.accessToken ?? '');
-      this.expires = Number(auth.expires_on) * 1000;
+      if (this.stdinCredential) {
+        this.token = this.stdinCredential.token;
+        this.expires = this.stdinCredential.expiresAt;
+      } else {
+        const auth = this.cli('az', [
+          'account',
+          'get-access-token',
+          '--subscription',
+          this.options.subscription,
+          '--resource',
+          `${arm}/`,
+          '--output',
+          'json',
+        ]);
+        if (
+          auth.subscription &&
+          String(auth.subscription).toLowerCase() !== this.options.subscription.toLowerCase()
+        )
+          throw new Error('Azure credential subscription mismatch');
+        this.token = String(auth.accessToken ?? '');
+        this.expires = Number(auth.expires_on) * 1000;
+      }
       if (!this.token || !Number.isFinite(this.expires) || this.expires < Date.now() + 300_000)
         throw new Error('Azure CLI token contract/lifetime mismatch');
     }
@@ -123,10 +153,14 @@ export class NativeProviders implements Providers {
     if (etag) headers['If-Match'] = etag;
     if (requestId) headers['x-ms-client-request-id'] = requestId;
     try {
+      const remaining = this.state.rotationDeadline
+        ? this.state.rotationDeadline - Date.now()
+        : 60_000;
+      if (remaining <= 0) throw new Error();
       return await this.request(url, {
         method,
         headers,
-        signal: AbortSignal.timeout(60_000),
+        signal: AbortSignal.timeout(Math.min(60_000, remaining)),
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       });
     } catch {
@@ -235,6 +269,7 @@ export class NativeProviders implements Providers {
     return { ...old, version: selected };
   }
   private async mutate(url: string, method: string, body: unknown, etag?: string): Promise<Json> {
+    this.checkDeadline();
     const operation: RecordState['operations'][number] = {
       requestId: randomUUID(),
       method,

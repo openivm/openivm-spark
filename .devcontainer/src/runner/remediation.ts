@@ -81,11 +81,15 @@ export interface RecordState {
   previousImage?: Image;
   modelFingerprint?: string;
   afterModelFingerprint?: string;
+  rotationDeadline?: number;
+  rotationFinishedAt?: number;
+  restoring?: boolean;
 }
 export interface Providers {
   repo(slug: string): Promise<{ id: number; full_name: string; permissions: { admin?: boolean } }>;
   model(): Promise<Model>;
   authorize(model: Model): Promise<void>;
+  beginRotation(): Promise<void>;
   instances(): Promise<Instance[]>;
   image(model: Model, version?: string): Promise<Image>;
   guest(id: string): Promise<Guest>;
@@ -240,6 +244,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
     'Only known workflows in settled states are supported; possible concurrent maintenance',
   );
   state.stage = 'admission';
+  await p.beginRotation();
   state.startedAt = new Date().toISOString();
   p.save(state);
   try {
@@ -430,6 +435,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
       Boolean,
     );
     state.stage = 'verified';
+    state.rotationFinishedAt = Date.now();
     p.save(state);
   } finally {
     await restore(p, state);
@@ -441,6 +447,8 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
 }
 
 export async function restore(p: Providers, state: RecordState): Promise<void> {
+  state.restoring = true;
+  p.save(state);
   const failures: number[] = [];
   for (const id of [...state.paused]) {
     try {
@@ -457,6 +465,8 @@ export async function restore(p: Providers, state: RecordState): Promise<void> {
       failures.push(id);
     }
   }
+  state.restoring = false;
+  p.save(state);
   if (failures.length)
     throw new Error('Workflow restoration incomplete; use --recover with the recovery record');
 }

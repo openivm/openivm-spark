@@ -10,6 +10,7 @@ import {
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { commandJson, NativeProviders } from './providers.js';
+import { readArmToken } from './arm-auth.js';
 import {
   remediate,
   restore,
@@ -23,6 +24,7 @@ const help = `Runner VMSS maintenance (preview by default; Azure CLI and gh auth
 npx --no-install nx run devcontainer:runner-reimage -- --vmss NAME --subscription UUID --resource-group GROUP
   --repo OWNER/REPO --repo-id ID --labels LABEL --kernel-flavor FLAVOR
   --minimum-kernel-package-version VERSION [--image-version VERSION] [--execute]
+  [--arm-token-stdin] reads one AzureCloud ARM JWT only from stdin (35+ minutes remaining).
 Recovery (restores workflows only, never replays Azure mutations):
   same target/identity/policy options --recover .logs/runner-maintenance/NAME.json
 `;
@@ -45,6 +47,7 @@ export async function main(args: string[]): Promise<void> {
       execute: { type: 'boolean', default: false },
       recover: { type: 'string' },
       help: { type: 'boolean' },
+      'arm-token-stdin': { type: 'boolean', default: false },
     },
   });
   if (values.help) {
@@ -82,6 +85,7 @@ export async function main(args: string[]): Promise<void> {
   )
     throw new Error('Invalid explicit resource/repository selection');
   if (values.recover && options.execute) throw new Error('Recovery cannot execute a new rollout');
+  const stdinCredential = values['arm-token-stdin'] ? await readArmToken() : undefined;
   const directory = resolve('.logs/runner-maintenance');
   const path = values.recover
     ? resolve(values.recover)
@@ -131,7 +135,15 @@ export async function main(args: string[]): Promise<void> {
     writeFileSync(lock, String(process.pid));
   }
   let interrupted = false;
-  const provider = new NativeProviders(options, state, save, fetch, commandJson, () => interrupted);
+  const provider = new NativeProviders(
+    options,
+    state,
+    save,
+    fetch,
+    commandJson,
+    () => interrupted,
+    stdinCredential,
+  );
   const interrupt = (): void => {
     interrupted = true;
   };

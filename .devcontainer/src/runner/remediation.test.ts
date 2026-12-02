@@ -116,6 +116,7 @@ function fixture() {
     repo: async () => ({ id: 123, full_name: 'new-owner/example', permissions: { admin: true } }),
     model: async () => structuredClone(model),
     authorize: async () => {},
+    beginRotation: async () => {},
     instances: async () =>
       ['0', '1'].map((instanceId) => ({
         instanceId,
@@ -654,4 +655,45 @@ test('expired or wrong-subscription native credentials fail before any ARM reque
     );
     assert.equal(requests, 0);
   }
+});
+test('insufficient remaining rotation lifetime stops before any workflow is paused', async () => {
+  const { p, state, calls } = fixture();
+  p.beginRotation = async () => {
+    throw new Error('ARM credential lifetime insufficient');
+  };
+  await assert.rejects(remediate(options, p, state), /lifetime insufficient/);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(state.paused, []);
+});
+test('expiry during receipt polling restores workflows and retains the single submitted operation', async () => {
+  const { p, state, calls } = fixture();
+  let submitted = 0;
+  const request: typeof fetch = async () => {
+    submitted++;
+    state.rotationDeadline = Date.now() - 1;
+    return new Response('', {
+      status: 202,
+      headers: { Location: 'https://management.azure.com/operations/rotation' },
+    });
+  };
+  const native = new NativeProviders(
+    options,
+    state,
+    () => {},
+    request,
+    () => ({}),
+    () => false,
+    { token: 'memory-only-test-auth', expiresAt: Date.now() + 3600_000 },
+  );
+  p.beginRotation = () => native.beginRotation();
+  p.patch = async (model, image, data) => {
+    calls.push('patch');
+    await native.patch(model, image, data);
+  };
+  await assert.rejects(remediate(options, p, state), /rotation deadline/);
+  assert.equal(submitted, 1);
+  assert.equal(state.operations.length, 1);
+  assert.equal(state.operations[0]?.receipt, 'https://management.azure.com/operations/rotation');
+  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(state.paused, []);
 });

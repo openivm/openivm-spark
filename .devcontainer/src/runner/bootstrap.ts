@@ -9,7 +9,21 @@ const original = readFileSync(
   new URL('./templates/bootstrap-github-runner.sh', import.meta.url),
   'utf8',
 );
+export const hardened = readFileSync(
+  new URL('./templates/bootstrap-github-runner.safe-v1.sh', import.meta.url),
+  'utf8',
+);
 export const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
+export const bootstrapContracts = {
+  legacy: {
+    version: 'upstream-02e981eb-runner-2.331.0',
+    hash: '95253d877b2ffffadddf31809eebf4b7ca8f36b802c2a856982c484a501f122d',
+  },
+  safe: {
+    version: 'safe-v1-runner-2.331.0',
+    hash: '01c4e084c9fd8255e255c8b03303d7d7e894b9740e9f638add1f070c4fc623cd',
+  },
+} as const;
 
 if (sha256(original) !== '95253d877b2ffffadddf31809eebf4b7ca8f36b802c2a856982c484a501f122d') {
   throw new Error('Pinned bootstrap fingerprint mismatch');
@@ -17,22 +31,9 @@ if (sha256(original) !== '95253d877b2ffffadddf31809eebf4b7ca8f36b802c2a856982c48
 if (sha256(template) !== 'cb2b6417dd1a9b13b70d9a99b45d8431b03bfa9990fcd95e2769acd61c02c70f') {
   throw new Error('Pinned cloud-init fingerprint mismatch');
 }
-
-export const hardened = original
-  .replace('SUDOERS_TMP="$(mktemp)"', 'SUDOERS_TMP="/etc/sudoers.d/.gh-runner-validated"')
-  .replace(
-    'sudo -u "$RUNNER_USER" -H bash -c "cd \'$RUNNER_HOME\' && ./config.sh remove --token \'$GH_RUNNER_TOKEN\'" || true',
-    'export ACTIONS_RUNNER_INPUT_TOKEN="$GH_RUNNER_TOKEN"\nsudo --preserve-env=ACTIONS_RUNNER_INPUT_TOKEN -u "$RUNNER_USER" -H bash -c "cd \'$RUNNER_HOME\' && ./config.sh remove" || true',
-  )
-  .replace(
-    'sudo -u "$RUNNER_USER" -H bash -c "cd \'$RUNNER_HOME\' && ./config.sh \\\n',
-    'export ACTIONS_RUNNER_INPUT_TOKEN="$GH_RUNNER_TOKEN"\nsudo --preserve-env=ACTIONS_RUNNER_INPUT_TOKEN -u "$RUNNER_USER" -H bash -c "cd \'$RUNNER_HOME\' && ./config.sh \\\n',
-  )
-  .replace("  --token '$GH_RUNNER_TOKEN' \\\n", '')
-  .replace(
-    'echo "Installing runner as systemd service..."',
-    'unset ACTIONS_RUNNER_INPUT_TOKEN GH_RUNNER_TOKEN\nsed -i \'/^GH_RUNNER_TOKEN=/d\' "$ENV_FILE"\necho "Installing runner as systemd service..."',
-  );
+if (sha256(hardened) !== bootstrapContracts.safe.hash) {
+  throw new Error('Safe bootstrap fingerprint mismatch');
+}
 
 export interface BootstrapConfig {
   GH_REPO: string;
@@ -42,6 +43,15 @@ export interface BootstrapConfig {
 }
 
 export function cloudInit(config: BootstrapConfig, token: string, script = hardened): string {
+  if (
+    ![original, hardened].includes(script) ||
+    (script === original && token !== 'REDACTED') ||
+    config.RUNNER_VERSION !== '2.331.0'
+  ) {
+    throw new Error(
+      'Only the verified Runner 2.331.0 safe bootstrap can receive a registration token',
+    );
+  }
   const values: Record<string, string> = {
     github_repo: config.GH_REPO,
     github_runner_token: token,
@@ -53,7 +63,7 @@ export function cloudInit(config: BootstrapConfig, token: string, script = harde
   if (Object.values(values).some((value) => !/^[A-Za-z0-9_.,:/=+-]+$/.test(value))) {
     throw new Error('Unsafe bootstrap configuration');
   }
-  return template.replace(/\$\{([a-z_]+)\}/g, (_, key: string) => values[key]!);
+  return template.replace(/\$\{([a-z_][a-z0-9_]*)\}/g, (_, key: string) => values[key]!);
 }
 
 const unit = template.split('      [Unit]')[1]!.split('\nruncmd:')[0]!;
@@ -88,7 +98,7 @@ export function validateGuest(guest: Guest, repo: string, labels: string): void 
   if (
     !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(config.GH_REPO) ||
     config.RUNNER_LABELS !== labels ||
-    !/^\d+\.\d+\.\d+$/.test(config.RUNNER_VERSION) ||
+    config.RUNNER_VERSION !== '2.331.0' ||
     !/^[a-z_][a-z0-9_-]*$/.test(config.RUNNER_USER) ||
     !guest.name ||
     !guest.boot ||
