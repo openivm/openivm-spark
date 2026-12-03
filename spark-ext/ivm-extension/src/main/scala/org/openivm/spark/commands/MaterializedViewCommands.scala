@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  CommandResult,
   Filter,
   GlobalLimit,
   Join,
@@ -7711,7 +7712,15 @@ case class RefreshMaterializedViewCommand(
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1"
             ): Unit = {
-              executeSqlRowsAt(sql, stmtIdx, fullDomainCdfMerge, sourceIndex, fusedAggregateSources, sourceDispatchRule)
+              executeSqlRowsAt(
+                sql,
+                stmtIdx,
+                fullDomainCdfMerge,
+                sourceIndex,
+                fusedAggregateSources,
+                sourceDispatchRule,
+                needsRows = false
+              )
               ()
             }
             def actionOwnership(order: Int, segment: String, lineage: String): Option[String] =
@@ -7725,7 +7734,8 @@ case class RefreshMaterializedViewCommand(
                 fullDomainCdfMerge: Boolean = false,
                 sourceIndex: Option[Int] = None,
                 fusedAggregateSources: Seq[Int] = Seq.empty,
-                sourceDispatchRule: String = "strip-execution-marker@1"
+                sourceDispatchRule: String = "strip-execution-marker@1",
+                needsRows: Boolean = true
             ): Array[Row] = {
               advanceStmtCounterPast(stmtIdx)
               val kind =
@@ -7766,9 +7776,15 @@ case class RefreshMaterializedViewCommand(
                           GeneratedActionOwnership.withBoundary(spark, ownership, "sql")(spark.sql(sql))
                         }
                       }
-                      val rows = profile.timeObservedStep("spark_collect", s"query_log_order=$qOrder;attempt=0") {
-                        GeneratedActionOwnership.withTrace(spark, traceAction, "collect") {
-                          GeneratedActionOwnership.withBoundary(spark, ownership, "collect")(result.collect())
+                      val collectDetail = s"query_log_order=$qOrder;attempt=0"
+                      val rows = if (!needsRows && result.queryExecution.commandExecuted.isInstanceOf[CommandResult]) {
+                        profile.appendObservedSkip("spark_collect", s"$collectDetail;reason=eager_command_result")
+                        Array.empty[Row]
+                      } else {
+                        profile.timeObservedStep("spark_collect", collectDetail) {
+                          GeneratedActionOwnership.withTrace(spark, traceAction, "collect") {
+                            GeneratedActionOwnership.withBoundary(spark, ownership, "collect")(result.collect())
+                          }
                         }
                       }
                       result -> rows

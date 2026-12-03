@@ -15,6 +15,7 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
 
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf ++ Map(
+      "spark.openivm.profile.refresh"      -> "true",
       "spark.openivm.queryLog.enabled"     -> "true",
       FeatureGate.StateSyncAsyncEnabledKey -> "false"
     )
@@ -98,6 +99,12 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
         row.getString(0) == refreshId && text.startsWith("CREATE TABLE delta.") && text.contains("-recompute-")
       }
       staged shouldBe 2
+      val refreshSteps = sql("SHOW OPENIVM REFRESH PROFILE").collect().filter(_.getString(0) == refreshId)
+      val skipped = refreshSteps.filter(row =>
+        row.getString(4) == "spark_collect" && row.getString(6).contains("reason=eager_command_result")
+      )
+      skipped.length should be >= 2
+      all(skipped.map(_.getString(6)).toSeq) should include("status=skipped")
       refreshChain("cgrc_wide_leaf")
       assertMvCorrect("cgrc_wide", expected)
       assertMvCorrect("cgrc_wide_leaf", expected)
