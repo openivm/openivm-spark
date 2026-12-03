@@ -4,6 +4,7 @@ import { GuestNotReady, guestScript, type Guest } from './bootstrap.js';
 import { rotationBudgetMs, requireRotationLifetime, type ArmCredential } from './arm-auth.js';
 import {
   targetId,
+  platformWorkflowPaths,
   type Image,
   type Instance,
   type Model,
@@ -388,6 +389,48 @@ export class NativeProviders implements Providers {
   }
   async workflows(): Promise<Workflow[]> {
     return this.pages(`repos/${this.canonical}/actions/workflows`, 'workflows');
+  }
+  async verifyPlatformWorkflows(workflows: Workflow[]): Promise<void> {
+    if (!workflows.every((w) => platformWorkflowPaths.includes(w.path)))
+      throw new Error('Unrecognized platform workflow');
+    const selected = (await this.runners()).filter((runner) =>
+      runner.labels.some((label) => label.name.toLowerCase() === this.options.labels.toLowerCase()),
+    );
+    if (!selected.length) throw new Error('Cannot identify selected pool for platform job checks');
+    for (const workflow of workflows) {
+      for (const run of await this.runs(workflow.id)) {
+        const jobs = await this.pages<{
+          status: string;
+          labels?: unknown;
+          runner_id?: number;
+        }>(`repos/${this.canonical}/actions/runs/${run.id}/jobs`, 'jobs');
+        const active = jobs.filter((job) => job.status !== 'completed');
+        if (!active.length) throw new Error('Platform run has no readable active job labels');
+        for (const job of active) {
+          if (
+            !Array.isArray(job.labels) ||
+            !job.labels.length ||
+            !job.labels.every(
+              (label): label is string => typeof label === 'string' && !!label.trim(),
+            )
+          )
+            throw new Error('Platform job requested labels are unreadable');
+          const labels = job.labels.map((label) => label.trim().toLowerCase());
+          if (
+            labels.includes('self-hosted') ||
+            labels.includes(this.options.labels.toLowerCase()) ||
+            selected.some(
+              (runner) =>
+                runner.id === job.runner_id ||
+                labels.every((label) =>
+                  runner.labels.some((actual) => actual.name.toLowerCase() === label),
+                ),
+            )
+          )
+            throw new Error('Platform job may consume the selected runner pool');
+        }
+      }
+    }
   }
   async runs(id: number): Promise<Run[]> {
     return this.pages<Run>(

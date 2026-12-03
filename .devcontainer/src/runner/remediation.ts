@@ -103,6 +103,7 @@ export interface Providers {
   image(model: Model, version?: string): Promise<Image>;
   guest(id: string): Promise<Guest>;
   workflows(): Promise<Workflow[]>;
+  verifyPlatformWorkflows(workflows: Workflow[]): Promise<void>;
   runs(workflow: number): Promise<Run[]>;
   runners(): Promise<Runner[]>;
   workflow(id: number, enable: boolean): Promise<void>;
@@ -120,6 +121,29 @@ export const workflowPaths = [
   '.github/workflows/gci.yaml',
   '.github/workflows/devcontainer-image.yaml',
 ];
+export const platformWorkflowPaths = [
+  'dynamic/agents/copilot-pull-request-reviewer',
+  'dynamic/copilot-swe-agent/copilot',
+];
+
+async function poolWorkflows(p: Providers): Promise<Workflow[]> {
+  const inventory = await p.workflows();
+  assert(
+    inventory.every(
+      (w) =>
+        Number.isSafeInteger(w.id) &&
+        w.id > 0 &&
+        ['active', 'disabled_manually', 'disabled_inactivity'].includes(w.state) &&
+        (workflowPaths.includes(w.path) || platformWorkflowPaths.includes(w.path)),
+    ) &&
+      new Set(inventory.map((w) => w.id)).size === inventory.length &&
+      new Set(inventory.map((w) => w.path)).size === inventory.length,
+    'Only known workflows in settled states are supported; possible concurrent maintenance',
+  );
+  const platform = inventory.filter((w) => platformWorkflowPaths.includes(w.path));
+  if (platform.length) await p.verifyPlatformWorkflows(platform);
+  return inventory.filter((w) => workflowPaths.includes(w.path));
+}
 export const targetId = (o: Options): string =>
   `/subscriptions/${o.subscription}/resourceGroups/${o.resourceGroup}/providers/Microsoft.Compute/virtualMachineScaleSets/${o.vmss}`;
 
@@ -257,9 +281,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
   state.previousImage = reference;
   state.modelFingerprint = sha256(functional(model));
   state.before = guests.map((g) => ({ id: g.id, boot: g.boot }));
-  state.stage = 'preview';
-  if (!o.execute) return;
-  state.workflows = await p.workflows();
+  state.workflows = await poolWorkflows(p);
   assert(
     state.workflows.length === workflowPaths.length &&
       state.workflows.every(
@@ -270,6 +292,8 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
       state.workflows.some((w) => w.state === 'active'),
     'Only known workflows in settled states are supported; possible concurrent maintenance',
   );
+  state.stage = 'preview';
+  if (!o.execute) return;
   state.stage = 'admission';
   await p.beginRotation();
   state.startedAt = new Date().toISOString();
@@ -281,18 +305,22 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
       p.save(state);
       await p.workflow(w.id, false);
     }
-    const closed = await p.workflows();
-    assert(
-      closed.length === state.workflows.length &&
-        state.workflows.every((old) =>
-          closed.some(
-            (w) =>
-              w.id === old.id &&
-              w.state === (old.state === 'active' ? 'disabled_manually' : old.state),
+    const verifyClosed = async (): Promise<void> => {
+      const closed = await poolWorkflows(p);
+      assert(
+        closed.length === state.workflows.length &&
+          state.workflows.every((old) =>
+            closed.some(
+              (w) =>
+                w.id === old.id &&
+                w.path === old.path &&
+                w.state === (old.state === 'active' ? 'disabled_manually' : old.state),
+            ),
           ),
-        ),
-      'Workflow admission did not close',
-    );
+        'Workflow admission did not close',
+      );
+    };
+    await verifyClosed();
     await poll(
       p,
       async () => {
@@ -348,6 +376,8 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
       patchBase.etag === current.etag && functional(patchBase) === functional(current),
       'Concurrent model operation immediately before PATCH',
     );
+    await verifyClosed();
+    tokenValid();
     await p.patch(
       patchBase,
       image,

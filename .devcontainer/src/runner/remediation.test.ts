@@ -13,6 +13,7 @@ import {
 } from './bootstrap.js';
 import {
   functional,
+  platformWorkflowPaths,
   poll,
   remediate,
   restore,
@@ -136,6 +137,7 @@ function fixture() {
     image: async () => ({ ...image, version: '2.0.0' }),
     guest: async (id) => makeGuest(id, changed),
     workflows: async () => structuredClone(workflows),
+    verifyPlatformWorkflows: async () => {},
     runs: async () => [],
     runners: async () =>
       ['0', '1'].map((id) => ({
@@ -196,6 +198,111 @@ test('preview verifies immutable identity and every guest without pausing or tok
     ['0', '1'],
   );
   assert.deepEqual(calls, []);
+});
+test('recognized platform workflows are checked but never paused, drained, or restored', async () => {
+  const { p, state, calls, workflows } = fixture();
+  const platform = platformWorkflowPaths.map((path, index) => ({
+    id: index + 3,
+    path,
+    state: 'active',
+  }));
+  workflows.push(...platform);
+  let checks = 0;
+  p.verifyPlatformWorkflows = async (observed) => {
+    assert.deepEqual(observed, platform);
+    checks++;
+  };
+  p.runs = async (id) => {
+    assert.ok(id < 3, 'platform runs must not enter cancellation/drain');
+    return [];
+  };
+  await remediate(options, p, state);
+  assert.equal(checks, 3);
+  assert.deepEqual(
+    state.workflows.map((w) => w.id),
+    [1, 2],
+  );
+  assert.ok(calls.every((call) => !/^(disable|enable):[34]$/.test(call)));
+  assert.ok(platform.every((w) => w.state === 'active'));
+});
+test('preview rejects unknown repository or dynamic workflows without provider writes', async () => {
+  for (const path of [
+    '.github/workflows/unrecognized.yaml',
+    'dynamic/agents/unknown',
+    'dynamic/agents/copilot-pull-request-reviewer/other',
+  ]) {
+    const { p, state, calls, workflows } = fixture();
+    workflows.push({ id: 3, path, state: 'active' });
+    await assert.rejects(
+      remediate({ ...options, execute: false }, p, state),
+      /Only known workflows/,
+    );
+    assert.deepEqual(calls, []);
+  }
+});
+test('unreadable platform targeting fails in preview and execute before admission', async () => {
+  for (const execute of [false, true]) {
+    const { p, state, calls, workflows } = fixture();
+    workflows.push({ id: 3, path: platformWorkflowPaths[0]!, state: 'active' });
+    p.verifyPlatformWorkflows = async () => {
+      throw new Error('Platform job requested labels are unreadable');
+    };
+    await assert.rejects(remediate({ ...options, execute }, p, state), /unreadable/);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(state.paused, []);
+  }
+});
+test('new pool-targeting platform work immediately before PATCH restores admission without patching', async () => {
+  const { p, state, calls, workflows } = fixture();
+  workflows.push({ id: 3, path: platformWorkflowPaths[0]!, state: 'active' });
+  let checks = 0;
+  p.verifyPlatformWorkflows = async () => {
+    if (++checks === 3) throw new Error('Platform job may consume the selected runner pool');
+  };
+  await assert.rejects(remediate(options, p, state), /selected runner pool/);
+  assert.deepEqual(calls, ['disable:1', 'disable:2', 'registration', 'enable:1', 'enable:2']);
+});
+test('native platform guard accepts hosted jobs and refuses unreadable or pool-compatible requests', async () => {
+  const cases = [
+    { jobs: [], allowed: true, idle: true },
+    { jobs: [{ status: 'queued', labels: ['ubuntu-latest'] }], allowed: true },
+    { jobs: [{ status: 'in_progress', labels: ['ubuntu-cca-8'] }], allowed: true },
+    { jobs: [], allowed: false },
+    { jobs: [{ status: 'queued' }], allowed: false },
+    { jobs: [{ status: 'queued', labels: [] }], allowed: false },
+    { jobs: [{ status: 'queued', labels: [null] }], allowed: false },
+    { jobs: [{ status: 'queued', labels: ['self-hosted', 'unrelated-pool'] }], allowed: false },
+    { jobs: [{ status: 'queued', labels: [options.labels.toUpperCase()] }], allowed: false },
+    { jobs: [{ status: 'queued', labels: ['linux', 'x64'] }], allowed: false },
+    { jobs: [{ status: 'in_progress', labels: ['ubuntu-latest'], runner_id: 10 }], allowed: false },
+  ];
+  for (const { jobs, allowed, idle } of cases) {
+    const { state } = fixture();
+    const cli = (_command: string, args: string[]) => {
+      assert.equal(args[args.indexOf('--method') + 1], 'GET');
+      const path = args[args.indexOf('Accept: application/vnd.github+json') + 1]!;
+      assert.ok(!path.startsWith('orgs/'));
+      if (path.includes('/actions/runners'))
+        return {
+          runners: [
+            { id: 10, labels: [{ name: options.labels }, { name: 'Linux' }, { name: 'X64' }] },
+          ],
+        };
+      if (path.includes('/jobs')) return { jobs };
+      return {
+        workflow_runs:
+          !idle && path.includes('status=queued')
+            ? [{ id: 100, status: 'queued', event: 'dynamic' }]
+            : [],
+      };
+    };
+    const p = new NativeProviders(options, state, () => {}, fetch, cli);
+    const checked = p.verifyPlatformWorkflows([
+      { id: 3, path: platformWorkflowPaths[0]!, state: 'active' },
+    ]);
+    if (allowed) await checked;
+    else await assert.rejects(checked, /Platform (run|job)/);
+  }
 });
 test('Automatic rollout avoids duplicate reimage and restores admission before reruns', async () => {
   const { p, state, calls } = fixture();
