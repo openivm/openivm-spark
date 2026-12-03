@@ -572,6 +572,63 @@ object SparkRefreshRewriter {
     } yield Map(affected, updated)).getOrElse(Map.empty)
   }
 
+  private[spark] def fuseStagedGroupRecomputeApply(
+      deleteSql: String,
+      insertSql: String,
+      mvName: TableIdentifier,
+      affected: String,
+      updated: String,
+      columns: => Seq[String]
+  ): Option[String] = {
+    import java.util.regex.Pattern.quote
+
+    def ident(name: String): String    = s"`${name.replace("`", "``")}`"
+    def exactRef(name: String): String = s"(?:${quote(name)}|${quote(ident(name))})"
+
+    val target        = backtickMvName(mvName)
+    val targetPattern = quote(target)
+    val delete = (
+      s"(?is)^MERGE INTO $targetPattern AS v\\s+USING ${exactRef(affected)} AS d\\s+" +
+        """ON\s+(.+?)\s+WHEN MATCHED THEN DELETE$"""
+    ).r
+    val insert = (s"(?is)^INSERT INTO $targetPattern\\s+SELECT \\* FROM ${exactRef(updated)}$$").r
+    val predicate = deleteSql match {
+      case delete(on) if insert.pattern.matcher(insertSql).matches() => on
+      case _                                                         => return None
+    }
+    val column     = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
+    val comparison = (s"(?i)^d\\.($column)\\s*<=>\\s*v\\.($column)$$").r
+    val terms      = predicate.split("(?i)\\s+AND\\s+").toSeq
+    val keys       = terms.collect { case comparison(source, target) => source -> target }
+    if (keys.isEmpty || keys.size != terms.size) return None
+
+    val output = columns.map(ident)
+    if (output.isEmpty) return None
+    val affectedFields = keys.zipWithIndex
+      .map { case ((source, _), index) => s"'k$index', a.$source" }
+      .mkString(", ")
+    val comparisons = keys.zipWithIndex
+      .map { case ((_, targetKey), index) => s"d.delete_keys.k$index <=> v.$targetKey" }
+      .mkString(" AND ")
+    val rowFields    = output.map(c => s"n.$c").mkString(", ")
+    val names        = output.mkString(", ")
+    val insertValues = output.map(c => s"d.new_row.$c").mkString(", ")
+
+    // A non-null struct marks every inserted row, including an all-NULL row.
+    Some(
+      s"""|MERGE INTO $target AS v
+          |USING (
+          |  SELECT named_struct($affectedFields) AS delete_keys, NULL AS new_row FROM ${ident(affected)} AS a
+          |  UNION ALL
+          |  SELECT NULL, struct($rowFields) FROM ${ident(updated)} AS n ($names)
+          |) AS d
+          |ON d.new_row IS NULL AND $comparisons
+          |WHEN MATCHED THEN DELETE
+          |WHEN NOT MATCHED AND d.new_row IS NOT NULL THEN
+          |  INSERT ($names) VALUES ($insertValues)""".stripMargin
+    )
+  }
+
   /** Inline a view-delta CTAS body into its single aggregate MERGE consumer.
     *
     * Eligible insert-only aggregates do not need a durable cascade

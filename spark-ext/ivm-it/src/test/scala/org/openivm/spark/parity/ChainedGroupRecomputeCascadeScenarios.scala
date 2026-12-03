@@ -74,7 +74,7 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
       val tables = (1 to 3).map(i => s"cgrc_wide_src_$i")
       tables.zipWithIndex.foreach { case (table, index) =>
         sql(s"CREATE TABLE $table (region STRING, amount INT) USING DELTA")
-        sql(s"INSERT INTO $table VALUES (NULL, 10), ('unaffected', $index)")
+        sql(s"INSERT INTO $table VALUES (NULL, 10), ('unaffected', $index), ('removed', $index)")
       }
       val union    = tables.map(table => s"SELECT region, amount FROM $table").mkString(" UNION ALL ")
       val expected = s"SELECT region, SUM(DISTINCT amount) AS amount FROM ($union) u GROUP BY region"
@@ -87,17 +87,23 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
       )
       mvRefreshType("cgrc_wide") shouldBe RefreshTypeCode.GroupRecompute
 
+      tables.foreach(table => sql(s"DELETE FROM $table WHERE region = 'removed'"))
       sql(s"DELETE FROM ${tables(0)} WHERE region IS NULL")
       sql(s"INSERT INTO ${tables(1)} VALUES (NULL, 30)")
       sql(s"INSERT INTO ${tables(2)} VALUES (NULL, 30)")
       val receipt = sql(s"REFRESH MATERIALIZED VIEW cgrc_wide EXPECT QUERY HASH '$hash' IF EXISTS").head()
       receipt.getAs[String]("outcome") shouldBe "incremental_executed"
       val refreshId = receipt.getAs[String]("refresh_id")
-      val staged = sql("SHOW OPENIVM QUERY LOG").collect().count { row =>
-        val text = row.getString(9)
-        row.getString(0) == refreshId && text.startsWith("CREATE TABLE delta.") && text.contains("-recompute-")
-      }
+      val statements = sql("SHOW OPENIVM QUERY LOG")
+        .collect()
+        .filter(_.getString(0) == refreshId)
+        .flatMap(row => Option(row.getString(9)))
+      val staged = statements.count(text => text.startsWith("CREATE TABLE delta.") && text.contains("-recompute-"))
       staged shouldBe 2
+      statements.count(text => text.startsWith("MERGE INTO ") && text.contains("d.new_row IS NOT NULL")) shouldBe 1
+      statements.exists(text =>
+        text.startsWith("INSERT INTO ") && text.contains("openivm_new_cgrc_wide")
+      ) shouldBe false
       refreshChain("cgrc_wide_leaf")
       assertMvCorrect("cgrc_wide", expected)
       assertMvCorrect("cgrc_wide_leaf", expected)

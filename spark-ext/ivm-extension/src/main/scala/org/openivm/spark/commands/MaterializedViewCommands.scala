@@ -8317,6 +8317,27 @@ case class RefreshMaterializedViewCommand(
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
 
+              val fusedRecomputeApply = {
+                val snapshots = recomputeSnapshots.toSeq.sortBy(_._1)
+                if (snapshots.size != 2) None
+                else {
+                  val (lastIndex, updated) = snapshots.last
+                  val affected             = snapshots.head._2
+                  val deleteIndex          = lastIndex + 1
+                  for {
+                    delete <- rewrittenSql.lift(deleteIndex)
+                    insert <- rewrittenSql.lift(deleteIndex + 1)
+                    sql <- SparkRefreshRewriter.fuseStagedGroupRecomputeApply(
+                      delete,
+                      insert,
+                      mergeTargetId,
+                      affected.name,
+                      updated.name,
+                      spark.table(sqlIdent(mergeTargetId)).columns.toSeq
+                    )
+                  } yield deleteIndex -> sql
+                }
+              }
               val windowCascadeMergeShape: Option[WindowCascadeMergeShape] =
                 if (
                   FeatureGate.windowCascadeMergeEnabled(spark) &&
@@ -8587,6 +8608,18 @@ case class RefreshMaterializedViewCommand(
                       "outcome='window_target_cdf_cascade_skip' reason='target_cdf_is_downstream_feed'"
                   )
                   logSkippedStmt(idx, "window_target_cdf_cascade_skipped")
+                } else if (fusedRecomputeApply.exists(_._1 == idx)) {
+                  val (_, fusedSql) = fusedRecomputeApply.get
+                  withPlanTimeBroadcastDisabled {
+                    executeSqlAt(
+                      fusedSql,
+                      idx,
+                      sourceIndex = Some(idx),
+                      sourceDispatchRule = "fuse-staged-group-recompute-apply@1"
+                    )
+                  }
+                } else if (fusedRecomputeApply.exists(_._1 + 1 == idx)) {
+                  logSkippedStmt(idx, "staged_group_recompute_insert_fused")
                 } else if (recomputeSnapshots.contains(idx)) {
                   val snapshot = recomputeSnapshots(idx)
                   val path     = s"$viewDeltaPath-recompute-$idx"
