@@ -6190,6 +6190,27 @@ case class RefreshMaterializedViewCommand(
             }
           }
         ) Some("public_cdf_no_write")
+        // An upstream MV that rewrites whole partitions (REPLACE WHERE, delete +
+        // reinsert) publishes every rewritten row through CDF even when its content
+        // is unchanged. When the signed CDF rows of every source cancel exactly, all
+        // sources are identical to the snapshot this MV last consumed, so the MV is
+        // unchanged and the refresh only has to consume the batches.
+        else if (
+          canConsumeCdfWithoutWrite && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) &&
+          !propagation.requiresDmlInterception && cdfRebaselineReasons.isEmpty &&
+          preparedSourceAdvance.isEmpty &&
+          !cdfBatchVerdicts.values.exists(_ == BatchVerdict.InsertOnly) && {
+            val hasNetChanges = profile.timeStep(
+              "metadata_pre_sql",
+              s"phase=cdf_net_change_probe;sources=${cdfChangeBatches.map(_.baseTable).distinct.size}"
+            ) {
+              RefreshPerf.timePhase(refreshId, viewLabel, "cdf_net_change_probe") {
+                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches)
+              }
+            }
+            !hasNetChanges
+          }
+        ) Some("cdf_net_zero_skip")
         else None
 
       if (noWriteOutcome.nonEmpty) {
@@ -9289,6 +9310,36 @@ case class RefreshMaterializedViewCommand(
       case other          => other == StringType
     }
   }
+
+  /** Whether the signed change feed of the given source batches nets to any row change. */
+  private def cdfSourceBatchesHaveNetChanges(spark: SparkSession, batches: Seq[CdfChangeBatch]): Boolean =
+    try {
+      batches
+        .groupBy(_.baseTable)
+        .exists { case (source, sourceBatches) =>
+          val sourceSchema = spark.table(source).schema
+          if (sourceSchema.isEmpty || !sourceSchema.forall(field => RowOrdering.isOrderable(field.dataType))) true
+          else {
+            val sourceColumns = sourceSchema.fieldNames.toSeq.map(col)
+            cdfRows(spark, source, sourceBatches)
+              .filter(col("_change_type").isin("insert", "delete", "update_preimage", "update_postimage"))
+              .select(
+                sourceColumns :+ when(col("_change_type").isin("insert", "update_postimage"), lit(1L))
+                  .otherwise(lit(-1L))
+                  .as("openivm_cdf_multiplicity"): _*
+              )
+              .groupBy(sourceColumns: _*)
+              .agg(sum(col("openivm_cdf_multiplicity")).as("openivm_cdf_net_multiplicity"))
+              .filter(col("openivm_cdf_net_multiplicity") =!= lit(0L))
+              .head(1)
+              .nonEmpty
+          }
+        }
+    } catch {
+      case NonFatal(error) =>
+        logWarning("[openivm-mv] CDF source net-zero probe failed; using the conservative refresh path", error)
+        true
+    }
 
   private def cdfBatchesHaveNetChanges(
       spark: SparkSession,
