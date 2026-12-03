@@ -2,6 +2,9 @@
 
 Thin wrapper around [`KangarooKube/terraform-infrastructure-modules//modules/github-runner/azure-vmss`](https://github.com/KangarooKube/terraform-infrastructure-modules/tree/main/modules/github-runner/azure-vmss).
 
+For an existing compatible runner pool, use the TypeScript maintenance command
+below. Terraform remains the provisioning tool, not the image-rotation runtime.
+
 ```bash
 contrib/deploy-gh-runner.sh apply     # ~15 min end-to-end
 contrib/deploy-gh-runner.sh destroy
@@ -11,6 +14,75 @@ contrib/deploy-gh-runner.sh plan
 Requires `gh auth status` logged in (fresh runner token is minted per apply).
 
 The runner labels itself `openivm-spark-azure`; CI in `.github/workflows/gci.yaml` targets that via `runs-on: [self-hosted, openivm-spark-azure]`.
+
+## Rotate one runner pool without Terraform
+
+Run inside the repository devcontainer. The command uses the locked TypeScript
+tooling and authenticated `gh`/Azure identities; it never reads Terraform state
+or requires its backend key. The GitHub identity must administer the selected
+repository, and Azure permissions must cover the selected VMSS and guest probes.
+For native Azure authentication, install Azure CLI and run `az login` before
+maintenance. No role grants or interactive credential prompts occur during a run.
+
+Select the complete target explicitly and supply an approved Ubuntu kernel
+package floor for the same kernel flavor. Discover the expected immutable
+repository ID from its canonical identity, not from an untrusted bootstrap URL:
+
+```bash
+REPO=openivm/openivm-spark
+REPO_ID=$(gh api "repos/$REPO" --jq .id)
+npx --no-install nx run devcontainer:runner-reimage -- \
+  --vmss "$VMSS" --subscription "$SUBSCRIPTION" --resource-group "$RG" \
+  --repo "$REPO" --repo-id "$REPO_ID" --labels openivm-spark-azure \
+  --kernel-flavor azure --minimum-kernel-package-version "$MIN_KERNEL_VERSION"
+```
+
+This is a preview: read-only guest probes may temporarily show provisioning
+activity, but no image update, reimage, registration-token mint or workflow pause
+occurs. Review the exact regional image and target before repeating with
+`--execute`. Use `--image-version "$APPROVED_IMAGE_VERSION"` to select a specific
+reviewed version instead of resolving the newest available exact version.
+All instances of the selected VMSS are included; no other runner pool is serviced.
+
+Execution verifies the canonical repository ID, runner names/labels and complete
+sanitized cloud-init fingerprint before closing admission. It pauses the known
+runner-targeting workflows, cancels/drains outstanding runs, conditionally patches
+only the image reference and verified bootstrap, and observes existing Azure
+rollout before reimaging still-required instances. Fresh boot, actual exact image,
+running kernel package/flavor, no pending reboot and online/idle registration
+are required. The safe bootstrap supplies the newly minted short-lived
+registration token through `ACTIONS_RUNNER_INPUT_TOKEN`, not command arguments.
+Long-lived operator credentials are never sent to guests.
+
+The two recognized GitHub-managed Copilot workflow paths are not paused,
+cancelled or restored. Their queued/in-progress job labels are checked at
+admission and again before the model update; unreadable or pool-matching labels
+stop maintenance. Unknown workflow paths are refused rather than ignored.
+
+If Azure authentication exists only on the host, `--arm-token-stdin` accepts one
+management-scope AzureCloud JWT in memory. Pipe it directly into the container's
+command with `docker exec -i`; when Docker is in WSL, use `wsl.exe ... docker exec -i`.
+For example, the source can be
+`az account get-access-token --scope https://management.azure.com/.default --subscription "$SUBSCRIPTION" --query accessToken -o tsv`.
+Never put the bearer token in arguments, environment variables, files or logs.
+The source rejects insufficient lifetime before admission closes: the bounded
+30-minute rotation requires a further five-minute margin. Native authenticated
+Azure CLI remains the default; stdin tokens cannot refresh themselves.
+
+Workflow states are restored on handled exits, and affected CI is accounted for.
+The private, token-free recovery record is
+`.logs/runner-maintenance/<VMSS>.json`; it still contains infrastructure identifiers
+and must not be published unredacted. For an interrupted operation, inspect its
+saved request ID/receipt, then run the same target/identity/policy options with
+`--recover <record>` to restore workflows. Recovery never replays an uncertain
+Azure mutation. A hard process kill or lost host cannot run cleanup automatically.
+
+After rotation, dispatch `gh workflow run gci.yaml --ref main --repo "$REPO"`.
+Record the returned run URL and verify its terminal conclusion and per-job runner
+IDs/names against the fresh-boot evidence. Confirm every selected runner is idle
+after CI settles; an older green run is not proof of this rotation.
+This command automates deliberate maintenance, not recurring OS patching,
+automatic image promotion or a guarantee against future vulnerabilities.
 
 ## Existing infrastructure: review drift before applying
 
@@ -22,13 +94,17 @@ A reviewed reconciliation is required before the next full apply; targeting the
 VMSS still includes its module dependencies.
 
 An authorized out-of-band image update must preserve identity, tags, networking,
-upgrade policy, SKU and capacity. Save the full model privately, use a narrowly
-scoped update, and compare the resulting model with that snapshot. If bootstrap
-credentials must change, preserve the existing custom data and verify that only
-the registration token changed. The saved model/custom data contains sensitive
-information and must not enter commits, PRs or shared logs. Reconcile the exact
-image selection with Terraform before future deployment, without blindly
-removing platform-managed security settings.
+upgrade policy, SKU and capacity. Compare the functional model before/after the
+narrow update, retaining only redacted evidence. VMSS GET does not expose the
+write-only custom data in this deployment: the maintenance command validates the
+known guest bootstrap and reconstructs its versioned template without Terraform.
+Unknown customization is refused rather than overwritten. Do not retain
+token-bearing model, custom-data or patch snapshots in evidence.
+
+The image was changed out of band. Reconcile its exact selection and the
+repo-owned safe bootstrap with Terraform before future deployment, without
+blindly removing platform-managed security settings or reverting registration
+to the legacy token-in-arguments bootstrap.
 
 ## Deployment tools and GitHub identity
 
@@ -140,6 +216,15 @@ These safeguards reduce stale-image and unsafe-rollout risk; they cannot prevent
 all future vulnerabilities.
 
 ## Validate without cloud access
+
+The TypeScript tests include identity/template rejection, credential redaction,
+operation receipts, boot/image gates and workflow restoration:
+
+```bash
+npx --no-install nx run devcontainer:typecheck
+npx --no-install nx run devcontainer:lint
+npx --no-install nx run devcontainer:unit
+```
 
 With Terraform >= 1.7 and the repository's locked npm dependencies installed:
 
