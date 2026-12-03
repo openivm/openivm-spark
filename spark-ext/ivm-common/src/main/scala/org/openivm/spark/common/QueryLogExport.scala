@@ -32,7 +32,6 @@ object QueryLogExport {
     "rewritten_stmt",
     "full_refresh_stmt",
     "count_monoid_cleanup",
-    "drop_cleanup",
     "fused_view_delta_select"
   )
 

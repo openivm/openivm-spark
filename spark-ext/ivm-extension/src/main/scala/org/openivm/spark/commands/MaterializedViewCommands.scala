@@ -9099,11 +9099,8 @@ case class RefreshMaterializedViewCommand(
             val dropSql       = StagingDeltaView.dropSourceDeltaViewSql(n)
             val t0            = System.nanoTime()
             var dropSucceeded = true
-            try spark.catalog.uncacheTable(s"openivm_delta_$n")
-            catch { case _: Throwable => () }
             try {
-              spark.sql(dropSql)
-              sqlLog.recordExecutedStatement(dropSql)
+              spark.catalog.dropTempView(StagingDeltaView.deltaViewName(n))
             } catch {
               case _: Throwable =>
                 dropSucceeded = false

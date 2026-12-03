@@ -94,9 +94,11 @@ abstract class QueryLogExportScenarios
       records(refreshed).map(_.path("category").asText()) should contain allOf (
         "original_query", "register_source_delta", "rewritten_stmt", "drop_cleanup"
       )
-      records(refreshed).filter(_.path("category").asText() == "register_source_delta").foreach { row =>
+      val diagnosticCategories = Set("register_source_delta", "drop_cleanup")
+      records(refreshed).filter(row => diagnosticCategories.contains(row.path("category").asText())).foreach { row =>
         row.path("representation_kind").asText() shouldBe "diagnostic"
       }
+      spark.catalog.tableExists("openivm_delta_qexport_source") shouldBe false
       records(refreshed).map(_.path("refresh_id").asText()).distinct should have size 1
       records(refreshed).head.path("refresh_id").asText() should not be
         created.path("invocations").get(0).path("refresh_id").asText()
