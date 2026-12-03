@@ -8593,11 +8593,32 @@ case class RefreshMaterializedViewCommand(
                   val relation = s"delta.${quoteCol(path)}"
                   recomputeSnapshotPaths += path
                   withPlanTimeBroadcastDisabled {
+                    val sharedScans =
+                      if (snapshot.name == s"openivm_affected_${name.table}" &&
+                          spark.conf.get("spark.sql.exchange.reuse", "true").toBoolean &&
+                          "(?i)\\bUNION(?:\\s+ALL)?\\b".r.findAllIn(snapshot.body).take(4).size == 4)
+                        GroupRecomputeAffectedUnion.shareScans(
+                          spark.sql(snapshot.body).queryExecution.optimizedPlan,
+                          spark.sessionState.conf.numShufflePartitions
+                        )
+                      else None
+                    val sharedView = sharedScans.map { plan =>
+                      val temp = s"openivm_shared_affected_${java.util.UUID.randomUUID().toString.replace("-", "")}"
+                      org.apache.spark.sql.openivm.StreamingDatasetAccess
+                        .ofRows(spark, plan)
+                        .createOrReplaceTempView(temp)
+                      sourceSnapshotTempViews += temp
+                      temp
+                    }
+                    val captureBody = sharedView.map(temp => s"SELECT * FROM ${quoteCol(temp)}").getOrElse(snapshot.body)
+                    val dispatchRule =
+                      if (sharedView.isDefined) "share-group-recompute-affected-scans@1"
+                      else "stage-group-recompute-snapshot@1"
                     executeSqlAt(
-                      s"CREATE TABLE $relation USING DELTA AS ${snapshot.body}",
+                      s"CREATE TABLE $relation USING DELTA AS $captureBody",
                       idx,
                       sourceIndex = Some(idx),
-                      sourceDispatchRule = "stage-group-recompute-snapshot@1"
+                      sourceDispatchRule = dispatchRule
                     )
                   }
                   executeSqlAt(

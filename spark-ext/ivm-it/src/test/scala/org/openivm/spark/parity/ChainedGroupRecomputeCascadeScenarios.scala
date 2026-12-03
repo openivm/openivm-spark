@@ -2,7 +2,9 @@ package org.openivm.spark.parity
 
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
+import org.apache.spark.sql.execution.exchange.ReusedExchangeExec
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.common.{FeatureGate, GroupRecomputeAffectedUnion, MvCatalog, RefreshTypeCode}
 
 /** Depth-2 cascade regression for a GROUP_RECOMPUTE upstream after openivm
   * `4471f4e929fd3b21ac55ea0c47249d4716853c98` started emitting
@@ -33,6 +35,33 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
   }
 
   describe("GROUP_RECOMPUTE upstream → SIMPLE_PROJECTION downstream") {
+    it("shares repeated affected-key scans without changing DISTINCT or null and floating keys") {
+      val tables = (1 to 4).map(i => s"cgrc_scan_arm_$i")
+      tables.zipWithIndex.foreach { case (table, index) =>
+        sql(s"CREATE TABLE $table (k STRING, v DOUBLE) USING DELTA")
+        sql(s"INSERT INTO $table VALUES (NULL, double('NaN')), ('gone', -0.0), ('new', $index)")
+      }
+      val variants = tables.map { replaced =>
+        val inner = tables.map { table =>
+          val predicate = if (table == replaced) " WHERE v >= 0.0" else ""
+          s"SELECT k, v FROM $table$predicate"
+        }.mkString(" UNION ALL ")
+        s"SELECT upper(k) AS k, v FROM (SELECT DISTINCT k, v FROM ($inner))"
+      }
+      val adaptive = spark.conf.get("spark.sql.adaptive.enabled")
+      spark.conf.set("spark.sql.adaptive.enabled", "false")
+      try {
+        val expected = spark.sql(variants.mkString(" UNION "))
+        val factored = GroupRecomputeAffectedUnion
+          .shareScans(expected.queryExecution.optimizedPlan, partitions = 2)
+          .getOrElse(fail("repeated scans were not selected"))
+        val actual = StreamingDatasetAccess.ofRows(spark, factored)
+        actual.queryExecution.executedPlan.collect { case _: ReusedExchangeExec => 1 }.sum should be > 0
+        actual.exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(actual).count() shouldBe 0L
+      } finally spark.conf.set("spark.sql.adaptive.enabled", adaptive)
+    }
+
     it("keeps the downstream incremental across a no-op recompute plus two refresh batches") {
       sql("CREATE TABLE IF NOT EXISTS cgrc_src(id INT, region STRING, amount INT) USING DELTA")
       sql(
