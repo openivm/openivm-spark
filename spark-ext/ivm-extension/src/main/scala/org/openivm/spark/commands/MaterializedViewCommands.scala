@@ -3211,8 +3211,9 @@ case class CreateMaterializedViewCommand(
     replacing: Option[MaterializedViewReplacement.Intent] = None
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] =
+  override def run(spark: SparkSession): Seq[Row] = CatalogServiceIdentity.run(spark) {
     if (orReplace) MaterializedViewReplacement.run(spark, this) else runStatement(spark)
+  }
 
   private def runStatement(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
@@ -4674,7 +4675,9 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
     AttributeReference("refresh_policy", StringType, nullable = true)()
   )
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = CatalogServiceIdentity.run(spark)(runAsService(spark))
+
+  private def runAsService(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
     val target = sqlIdent(name)
     def decline(reason: String, policy: String): Seq[Row] =
@@ -4754,7 +4757,9 @@ case class RefreshMaterializedViewCommand(
       )
     else Seq.empty
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] = CatalogServiceIdentity.run(spark)(runAsService(spark))
+
+  private def runAsService(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
     val initialMeta =

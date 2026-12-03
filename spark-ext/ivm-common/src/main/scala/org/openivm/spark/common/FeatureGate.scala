@@ -19,6 +19,8 @@ object FeatureGate {
 
   val EnabledKey: String = "spark.openivm.enabled"
 
+  val CatalogServiceIdentityEnabledKey: String = "spark.openivm.catalog.serviceIdentity.enabled"
+
   /** Optional override for the base directory under which openivm places its
     * local RocksDB stores (``<base>/_openivm/…/rocksdb`` — the index, per-MV,
     * per-table, refresh-profile, refresh-sql-log and CDF-watermark DBs).
@@ -536,6 +538,9 @@ object FeatureGate {
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
     boolConf(spark.sparkContext.getConf, StateSyncCheckpointEnabledKey, default = false)
+
+  def catalogServiceIdentityEnabled(spark: SparkSession): Boolean =
+    boolConf(spark.sparkContext.getConf, CatalogServiceIdentityEnabledKey, default = false)
 
   def stateSyncAsyncEnabled(spark: SparkSession): Boolean =
     spark.conf
