@@ -14,14 +14,14 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
   import SparkExpressionMarker._
 
   require(stableToken.forall(_.matches("[0-9a-f]{64}")), "Invalid stable Spark expression marker token")
-  private val prefix  = "__openivm_expr_" + stableToken.getOrElse(UUID.randomUUID().toString.replace("-", "")) + "_"
-  private val markers = mutable.Map.empty[String, Marker]
-  private val seen    = mutable.Set.empty[String]
+  private val prefix     = "__openivm_expr_" + stableToken.getOrElse(UUID.randomUUID().toString.replace("-", "")) + "_"
+  private val markers    = mutable.Map.empty[String, Marker]
+  private val seen       = mutable.Set.empty[String]
   private var dateSeries = false
 
   def dailyDateSeries(lo: String, hi: String): String = {
     dateSeries = true
-    val epoch = "DATE '1970-01-01'"
+    val epoch                   = "DATE '1970-01-01'"
     def days(d: String): String = s"date_diff('day', $epoch, $d)"
     s"($epoch + CAST(UNNEST(GENERATE_SERIES(${days(lo)}, ${days(hi)}, 1)) AS INTEGER))"
   }
@@ -88,41 +88,46 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     }
     val hasDateBounds = markers.valuesIterator.exists(_.result == DateBound)
     val out = SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      (if (dateSeries) parseCall(sql, i, "unnest") else None).flatMap { unnest =>
-        def epochDays(arg: String): Option[String] =
-          parseCall(arg, 0, "date_diff").filter(_.end == arg.length).flatMap {
-            case Call(_, Seq(unit, epoch, d)) if unit == "'day'" &&
-                epoch.matches("(?i)CAST\\s*\\(\\s*'1970-01-01'\\s+AS\\s+DATE\\s*\\)") =>
-              Some(s"datediff(${restore(d)}, $epoch)")
-            case _ => None
-          }
-        for {
-          arg <- unnest.args.headOption if unnest.args.size == 1
-          seq <- parseCall(arg, 0, "sequence") if seq.end == arg.length && seq.args.size == 3
-          lo <- epochDays(seq.args.head)
-          hi <- epochDays(seq.args(1))
-          if seq.args(2).matches("(?i)(?:1|CAST\\s*\\(\\s*1\\s+AS\\s+BIGINT\\s*\\))")
-        } yield unnest.end -> s"explode(sequence($lo, $hi, 1))"
-      }.orElse((if (hasDateBounds) parseCall(sql, i, "unnest") else None)
+      (if (dateSeries) parseCall(sql, i, "unnest") else None)
         .flatMap { unnest =>
-          if (unnest.args.size != 1) None
-          else {
-            val arg = unnest.args.head.trim
-            parseCall(arg, 0, "sequence")
-              .filter(seq =>
-                seq.end == arg.length && seq.args.size == 3 && seq.args.take(2).forall(dateBound(_).isDefined)
-              )
-              .map { seq =>
-                val nativeStep = normalizeDateGeneratorStep(seq.args(2))
-                val sequence =
-                  if (oneDayGeneratorSteps.contains(nativeStep))
-                    s"sequence(${seq.args.take(2).map(restore).mkString(", ")}, INTERVAL 1 DAY)"
-                  else restore(arg)
-                unnest.end -> s"explode($sequence)"
-              }
-          }
+          def epochDays(arg: String): Option[String] =
+            parseCall(arg, 0, "date_diff").filter(_.end == arg.length).flatMap {
+              case Call(_, Seq(unit, epoch, d))
+                  if unit == "'day'" &&
+                    epoch.matches("(?i)CAST\\s*\\(\\s*'1970-01-01'\\s+AS\\s+DATE\\s*\\)") =>
+                Some(s"datediff(${restore(d)}, $epoch)")
+              case _ => None
+            }
+          for {
+            arg <- unnest.args.headOption if unnest.args.size == 1
+            seq <- parseCall(arg, 0, "sequence") if seq.end == arg.length && seq.args.size == 3
+            lo  <- epochDays(seq.args.head)
+            hi  <- epochDays(seq.args(1))
+            if seq.args(2).matches("(?i)(?:1|CAST\\s*\\(\\s*1\\s+AS\\s+BIGINT\\s*\\))")
+          } yield unnest.end -> s"explode(sequence($lo, $hi, 1))"
         }
-        ).orElse {
+        .orElse(
+          (if (hasDateBounds) parseCall(sql, i, "unnest") else None)
+            .flatMap { unnest =>
+              if (unnest.args.size != 1) None
+              else {
+                val arg = unnest.args.head.trim
+                parseCall(arg, 0, "sequence")
+                  .filter(seq =>
+                    seq.end == arg.length && seq.args.size == 3 && seq.args.take(2).forall(dateBound(_).isDefined)
+                  )
+                  .map { seq =>
+                    val nativeStep = normalizeDateGeneratorStep(seq.args(2))
+                    val sequence =
+                      if (oneDayGeneratorSteps.contains(nativeStep))
+                        s"sequence(${seq.args.take(2).map(restore).mkString(", ")}, INTERVAL 1 DAY)"
+                      else restore(arg)
+                    unnest.end -> s"explode($sequence)"
+                  }
+              }
+            }
+        )
+        .orElse {
           if (hasDateBounds)
             parseCall(sql, i, "cast").flatMap(cast =>
               dateBound(sql.substring(i, cast.end)).map(marker => cast.end -> restore(marker))

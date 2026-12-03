@@ -59,6 +59,13 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
   }
 
   describe("DuckDB 2.0 qualified interval functions") {
+    it("preserves both timestamp addition and bare microsecond precision") {
+      val interval = """system.main.add(system.main.add(system.main.to_months(0),system.main.to_days(0)),
+        |system.main.to_microseconds(-216000000001))""".stripMargin
+      val sql = s"SELECT system.main.add(CAST(t AS TIMESTAMP_US), $interval) AS TIMESTAMP_US FROM source"
+      LptsSparkDialect.translate(sql) shouldBe
+        "SELECT ((CAST(t AS TIMESTAMP)) + (INTERVAL '-216000.000001' SECOND)) AS TIMESTAMP_US FROM source"
+    }
     it("translates the initial-load interval expression without catalog-qualified functions") {
       val sql = """SELECT ts - "system".main."add"("system".main."add"(
         |"system".main.to_months(0), "system".main.to_days(0)),

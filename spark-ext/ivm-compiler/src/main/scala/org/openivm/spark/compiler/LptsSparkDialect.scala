@@ -426,6 +426,16 @@ object LptsSparkDialect {
   private[compiler] def rewriteStructExtract(sql: String): String =
     SparkFunctionShimSql.rewriteStructExtract(sql)
 
+  private def intervalLiteral(matcher: java.util.regex.Matcher): Option[String] =
+    scala.util.Try(Option(matcher.group(1)).getOrElse(matcher.group(2)).toLong).toOption.map { micros =>
+      s"INTERVAL '${java.math.BigDecimal.valueOf(micros, 6).toPlainString}' SECOND"
+    }
+
+  private[compiler] def nativeMicrosecondLiteral(sql: String): Option[String] = {
+    val matcher = NativeMicrosecondInterval.matcher(sql)
+    if (matcher.matches()) intervalLiteral(matcher) else None
+  }
+
   private[compiler] def rewriteNativeMicrosecondInterval(sql: String): String = {
     var previous = '\u0000'
     SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { i =>
@@ -436,11 +446,7 @@ object LptsSparkDialect {
       else {
         val matcher = NativeMicrosecondInterval.matcher(sql).region(i, sql.length)
         if (!matcher.lookingAt()) None
-        else
-          scala.util.Try(Option(matcher.group(1)).getOrElse(matcher.group(2)).toLong).toOption.map { micros =>
-            val seconds = java.math.BigDecimal.valueOf(micros, 6).toPlainString
-            matcher.end() -> s"INTERVAL '$seconds' SECOND"
-          }
+        else intervalLiteral(matcher).map(literal => matcher.end() -> literal)
       }
     }
   }

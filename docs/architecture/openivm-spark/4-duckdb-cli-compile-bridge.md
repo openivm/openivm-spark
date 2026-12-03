@@ -398,6 +398,22 @@ __sparkfn_to_timestamp
 
 ## This design lets the pre-pass choose the right macro from the observed arity. It also gives the post-pass enough structure to recover the original Spark function call.
 
+### 6.4 Fixed cutoffs and daily DATE sequences
+
+A timestamp literal joined from a one-row CTE is a fixed input, not a clock.
+The initial-load translator maps DuckDB's microsecond timestamp cast to Spark
+`TIMESTAMP` and reconstructs sub-day interval literals without rounding them.
+This does not change `current_timestamp()` eligibility.
+
+The compiler accepts `explode(sequence(lo, hi, INTERVAL 1 DAY))` for analyzed
+DATE bounds that are column references or single-argument `to_date` / DATE
+casts of references. For non-outer `LATERAL VIEW`, the supported shape projects
+expressions of the qualified generated column from a named relation. The
+compiler rewrites its own copy, leaving the stored Spark query unchanged.
+When a global aggregate can produce a bounds row on empty input, native
+initialization uses day offsets from the epoch rather than opaque Spark
+expressions. A NULL bound still generates no rows.
+
 ## 7. Snapshot pins (Delta time travel)
 
 A view body may pin a source to a Delta snapshot.

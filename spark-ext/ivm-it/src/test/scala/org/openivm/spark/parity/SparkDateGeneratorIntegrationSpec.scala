@@ -171,13 +171,14 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
       assertMvCorrect(mv, query)
     }
     check(s"""INSERT INTO $source VALUES (1, TIMESTAMP '2024-01-02 12:00:00'),
-      |(2, TIMESTAMP '2024-01-02 12:00:00'), (3, TIMESTAMP '2024-01-04 23:59:59'), (4, NULL)""".stripMargin)
+      |(2, TIMESTAMP '2024-01-02 12:00:00'), (3, TIMESTAMP '2024-01-04 23:59:59'),
+      |(7, TIMESTAMP '2024-01-04 23:59:59'), (4, NULL)""".stripMargin)
     check(
       s"DELETE FROM $source WHERE id = 1",
       s"UPDATE $source SET ts = TIMESTAMP '2024-01-07 00:00:00' WHERE id = 3",
       s"INSERT INTO $source VALUES (5, TIMESTAMP '2023-12-31 23:59:59')"
     )
-    check(s"DELETE FROM $source WHERE id IN (3, 5)")
+    check(s"DELETE FROM $source WHERE id IN (3, 5, 7)")
     check(s"DELETE FROM $source WHERE ts IS NOT NULL")
     check(s"DELETE FROM $source", s"INSERT INTO $source VALUES (6, TIMESTAMP '2024-02-01 01:00:00')")
   }
@@ -227,8 +228,9 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
       sql(s"""INSERT INTO $peer VALUES (1, TIMESTAMP '2024-01-01 09:00:00', 10, false),
         |(1, TIMESTAMP '2024-01-02 12:00:00', 20, true),
         |(1, TIMESTAMP '2024-01-04 15:00:00', 30, false)""".stripMargin)
-      val pick = if (kind == "grouped") "SELECT k, d, MAX(v) AS v FROM peer_rows GROUP BY k, d"
-      else """SELECT k, d, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k, d ORDER BY ts DESC, v DESC) AS rn
+      val pick =
+        if (kind == "grouped") "SELECT k, d, MAX(v) AS v FROM peer_rows GROUP BY k, d"
+        else """SELECT k, d, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k, d ORDER BY ts DESC, v DESC) AS rn
              |FROM peer_rows) ranked WHERE rn = 1""".stripMargin
       val query = datedEvents(source) + s""", changes AS (
         |  SELECT p.*, LEAD(ts) OVER (PARTITION BY k ORDER BY ts, v) AS next_ts
