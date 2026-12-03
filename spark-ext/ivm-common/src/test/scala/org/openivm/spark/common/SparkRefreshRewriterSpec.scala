@@ -1590,6 +1590,42 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("affected-key broadcast hints") {
+    it("recognizes affected-key view creation and drop statements only") {
+      SparkRefreshRewriter.affectedViewCreated(
+        "CREATE OR REPLACE TEMPORARY VIEW openivm_affected_mv_a AS SELECT DISTINCT k FROM openivm_delta_t"
+      ) shouldBe Some("openivm_affected_mv_a")
+      SparkRefreshRewriter.affectedViewCreated(
+        "CREATE OR REPLACE TEMPORARY VIEW `openivm_affected_mv_b` AS (SELECT k FROM t)"
+      ) shouldBe Some("openivm_affected_mv_b")
+      SparkRefreshRewriter.affectedViewCreated(
+        "CREATE OR REPLACE TEMPORARY VIEW openivm_new_mv_a AS SELECT k FROM t"
+      ) shouldBe None
+      SparkRefreshRewriter.affectedViewDropped("DROP VIEW IF EXISTS openivm_affected_mv_a") shouldBe
+        Some("openivm_affected_mv_a")
+      SparkRefreshRewriter.affectedViewDropped("DROP VIEW IF EXISTS openivm_new_mv_a") shouldBe None
+    }
+
+    it("broadcasts the affected view inside EXISTS probes without touching other blocks") {
+      val sql =
+        """CREATE OR REPLACE TEMPORARY VIEW openivm_new_mv_a AS
+          |SELECT v.k, v.x FROM (SELECT b.k, b.x FROM db.base b JOIN db.dim d ON b.d = d.id) AS v
+          |WHERE EXISTS ( SELECT 1 FROM openivm_affected_mv_a AS openivm_aff WHERE v.k <=> openivm_aff.k)""".stripMargin
+      val hinted = SparkRefreshRewriter.injectAffectedKeyBroadcastHints(sql, Set("openivm_affected_mv_a"))
+
+      hinted should include("SELECT /*+ BROADCAST(openivm_aff) */ 1 FROM openivm_affected_mv_a")
+      hinted.split("BROADCAST").length shouldBe 2
+      SparkRefreshRewriter.injectAffectedKeyBroadcastHints(hinted, Set("openivm_affected_mv_a")) shouldBe hinted
+    }
+
+    it("leaves statements unchanged when no measured view is referenced") {
+      val sql = "DELETE FROM db.mv WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_b AS a WHERE a.k = mv.k)"
+
+      SparkRefreshRewriter.injectAffectedKeyBroadcastHints(sql, Set.empty) shouldBe sql
+      SparkRefreshRewriter.injectAffectedKeyBroadcastHints(sql, Set("openivm_affected_mv_a")) shouldBe sql
+    }
+  }
+
   describe("skew fanout delta broadcast planning") {
     it("plans and injects a delta BROADCAST hint for narrow min/max overlap") {
       val facts = WorkloadFacts(
