@@ -6513,8 +6513,12 @@ case class RefreshMaterializedViewCommand(
       lazy val constraintFacts = WorkloadFactsRegistry
         .forRefresh()
         .discover(spark, meta.sourceTables, resolvedSourceSchemas = currentSourceSchemas)
+      // GROUP_RECOMPUTE refreshes its target by affected-key DELETE + INSERT; its signed
+      // view delta only feeds downstream MVs, so a terminal one skips that snapshot too.
+      // A source-version advance still requires a signed-delta program, so it keeps the cascade.
       lazy val unconsumedCascade =
-        (meta.refreshType == RefreshTypeCode.AggregateGroup || meta.refreshType == RefreshTypeCode.AggregateHaving) &&
+        (meta.refreshType == RefreshTypeCode.AggregateGroup || meta.refreshType == RefreshTypeCode.AggregateHaving ||
+          (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)) &&
           provenTerminal
       lazy val cacheTierFacts = WorkloadFacts(
         // Delta CDF supplies pre/post images to downstream consumers of these grouped aggregates.
