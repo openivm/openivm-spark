@@ -131,6 +131,56 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
     RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
     assertMvCorrect("date_gen_join_mv", query)
   }
+
+  it("uses the same fixed cutoff and interval expiry at creation and incremental refresh") {
+    val source = "date_gen_clock"
+    val mv     = "date_gen_clock_mv"
+    spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+    sql(s"CREATE TABLE $source (id INT, ts TIMESTAMP) USING DELTA")
+    sql(s"""INSERT INTO $source VALUES (1, TIMESTAMP '2024-03-08 23:59:59.999999'),
+      |(2, TIMESTAMP '2024-03-12 00:00:00.123456'), (3, NULL)""".stripMargin)
+    val query = s"""WITH cutoff AS (SELECT CAST('2024-03-12 00:00:00.123456' AS TIMESTAMP) AS t)
+      |SELECT id, ts + INTERVAL 1 HOUR AS short_expiry, ts + INTERVAL 60 HOURS AS expiry,
+      |TO_DATE(ts + INTERVAL 73 HOURS) AS last_day FROM $source CROSS JOIN cutoff WHERE ts <= t""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect(mv, query)
+    sql(s"""INSERT INTO $source VALUES (4, TIMESTAMP '2024-03-12 00:00:00.123457'),
+      |(5, TIMESTAMP '2024-03-11 23:59:59.999999')""".stripMargin)
+    sql(s"UPDATE $source SET ts = NULL WHERE id = 1")
+    RefreshProfileCatalog.removeAll(spark)
+    refreshMv(mv)
+    RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+    assertMvCorrect(mv, query)
+  }
+
+  it("maintains a lateral daily calendar across changing global extrema") {
+    val source = "date_gen_global"
+    val mv     = "date_gen_global_mv"
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    sql(s"CREATE TABLE $source (id INT, ts TIMESTAMP) USING DELTA")
+    val query = s"""WITH bounds AS (SELECT MIN(TO_DATE(ts)) AS lo, MAX(ts) AS hi FROM $source)
+      |SELECT cal.d AS sample_day FROM bounds
+      |LATERAL VIEW EXPLODE(SEQUENCE(bounds.lo, TO_DATE(bounds.hi), INTERVAL 1 DAY)) cal AS d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect(mv, query)
+    def check(dml: String*): Unit = {
+      dml.foreach(sql(_))
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv(mv)
+      RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+      assertMvCorrect(mv, query)
+    }
+    check(s"""INSERT INTO $source VALUES (1, TIMESTAMP '2024-01-02 12:00:00'),
+      |(2, TIMESTAMP '2024-01-02 12:00:00'), (3, TIMESTAMP '2024-01-04 23:59:59'), (4, NULL)""".stripMargin)
+    check(
+      s"DELETE FROM $source WHERE id = 1",
+      s"UPDATE $source SET ts = TIMESTAMP '2024-01-07 00:00:00' WHERE id = 3",
+      s"INSERT INTO $source VALUES (5, TIMESTAMP '2023-12-31 23:59:59')"
+    )
+    check(s"DELETE FROM $source WHERE id IN (3, 5)")
+    check(s"DELETE FROM $source WHERE ts IS NOT NULL")
+    check(s"DELETE FROM $source", s"INSERT INTO $source VALUES (6, TIMESTAMP '2024-02-01 01:00:00')")
+  }
 }
 
 class SparkDateGeneratorCdfIntegrationSpec       extends SparkDateGeneratorScenarios with CdfMode
