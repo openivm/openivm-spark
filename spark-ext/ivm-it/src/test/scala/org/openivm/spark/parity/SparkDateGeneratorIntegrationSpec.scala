@@ -182,14 +182,8 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
     check(s"DELETE FROM $source", s"INSERT INTO $source VALUES (6, TIMESTAMP '2024-02-01 01:00:00')")
   }
 
-  it("joins a fixed-cutoff global calendar to per-event expiry dates") {
-    val source = "date_gen_observations"
-    val mv     = "date_gen_observations_mv"
-    spark.conf.set("spark.sql.session.timeZone", "UTC")
-    sql(s"CREATE TABLE $source (k INT, ts TIMESTAMP) USING DELTA")
-    sql(s"""INSERT INTO $source VALUES (1, TIMESTAMP '2024-01-02 23:59:59.999999'),
-      |(2, TIMESTAMP '2024-01-04 00:00:00'), (3, NULL)""".stripMargin)
-    val query = s"""WITH clock AS (SELECT CAST('2024-01-06 00:00:00.123456' AS TIMESTAMP) AS t),
+  private def datedEvents(source: String): String =
+    s"""WITH clock AS (SELECT CAST('2024-01-06 00:00:00.123456' AS TIMESTAMP) AS t),
       |eligible AS (SELECT e.* FROM $source e CROSS JOIN clock WHERE CAST(e.ts AS TIMESTAMP) <= clock.t),
       |bounds AS (SELECT MIN(TO_DATE(CAST(e.ts AS TIMESTAMP))) AS lo, MAX(clock.t) AS hi
       |  FROM eligible e CROSS JOIN clock),
@@ -197,8 +191,18 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
       |  FROM bounds b LATERAL VIEW EXPLODE(SEQUENCE(b.lo, TO_DATE(b.hi), INTERVAL 1 DAY)) g AS d),
       |windows AS (SELECT k, TO_DATE(ts) AS lo, TO_DATE(LEAST(ts + INTERVAL 60 HOURS, hi)) AS hi
       |  FROM eligible CROSS JOIN bounds),
-      |candidates AS (SELECT k, EXPLODE(SEQUENCE(lo, hi, INTERVAL 1 DAY)) AS d FROM windows)
-      |SELECT c.k, d.day_key, d.midnight FROM candidates c JOIN dates d ON d.d = c.d""".stripMargin
+      |candidates AS (SELECT k, EXPLODE(SEQUENCE(lo, hi, INTERVAL 1 DAY)) AS d FROM windows),
+      |observations AS (SELECT c.k, d.d, d.day_key, d.midnight FROM candidates c JOIN dates d ON d.d = c.d)
+      |""".stripMargin
+
+  it("joins a fixed-cutoff global calendar to per-event expiry dates") {
+    val source = "date_gen_observations"
+    val mv     = "date_gen_observations_mv"
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    sql(s"CREATE TABLE $source (k INT, ts TIMESTAMP) USING DELTA")
+    sql(s"""INSERT INTO $source VALUES (1, TIMESTAMP '2024-01-02 23:59:59.999999'),
+      |(2, TIMESTAMP '2024-01-04 00:00:00'), (3, NULL)""".stripMargin)
+    val query = datedEvents(source) + "SELECT k, day_key, midnight FROM observations"
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
     assertMvCorrect(mv, query)
     sql(s"DELETE FROM $source WHERE k = 1")
@@ -208,6 +212,45 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
     refreshMv(mv)
     RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
     assertMvCorrect(mv, query)
+  }
+
+  Seq("grouped", "ranked").foreach { kind =>
+    it(s"maintains a $kind companion joined to the daily calendar") {
+      val source = s"date_gen_${kind}_events"
+      val peer   = s"date_gen_${kind}_peer"
+      val mv     = s"date_gen_${kind}_mv"
+      spark.conf.set("spark.sql.session.timeZone", "UTC")
+      sql(s"CREATE TABLE $source (k INT, ts TIMESTAMP) USING DELTA")
+      sql(s"CREATE TABLE $peer (k INT, ts TIMESTAMP, v INT, removed BOOLEAN) USING DELTA")
+      sql(s"""INSERT INTO $source VALUES (1, TIMESTAMP '2024-01-01 09:00:00'),
+        |(1, TIMESTAMP '2024-01-04 10:00:00'), (2, TIMESTAMP '2024-01-04 10:00:00')""".stripMargin)
+      sql(s"""INSERT INTO $peer VALUES (1, TIMESTAMP '2024-01-01 09:00:00', 10, false),
+        |(1, TIMESTAMP '2024-01-02 12:00:00', 20, true),
+        |(1, TIMESTAMP '2024-01-04 15:00:00', 30, false)""".stripMargin)
+      val pick = if (kind == "grouped") "SELECT k, d, MAX(v) AS v FROM peer_rows GROUP BY k, d"
+      else """SELECT k, d, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k, d ORDER BY ts DESC, v DESC) AS rn
+             |FROM peer_rows) ranked WHERE rn = 1""".stripMargin
+      val query = datedEvents(source) + s""", changes AS (
+        |  SELECT p.*, LEAD(ts) OVER (PARTITION BY k ORDER BY ts, v) AS next_ts
+        |  FROM $peer p CROSS JOIN clock WHERE p.ts <= clock.t),
+        |peer_intervals AS (SELECT k, ts, v, TO_DATE(ts) AS lo,
+        |  TO_DATE(LEAST(COALESCE(next_ts, hi), hi, ts + INTERVAL 73 HOURS)) AS hi
+        |  FROM changes CROSS JOIN bounds WHERE NOT removed),
+        |expanded AS (SELECT k, ts, v, EXPLODE(SEQUENCE(lo, hi, INTERVAL 1 DAY)) AS d FROM peer_intervals),
+        |peer_rows AS (SELECT p.k, p.ts, p.v, d.d FROM expanded p JOIN dates d ON p.d = d.d),
+        |picked AS ($pick)
+        |SELECT o.k, o.day_key, p.v FROM observations o LEFT JOIN picked p ON o.k = p.k AND o.d = p.d""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(mv, query)
+      sql(s"DELETE FROM $source WHERE k = 1 AND ts < TIMESTAMP '2024-01-02'")
+      sql(s"DELETE FROM $peer WHERE v = 20")
+      sql(s"""INSERT INTO $peer VALUES (2, TIMESTAMP '2024-01-04 08:00:00', 40, false),
+        |(1, TIMESTAMP '2024-01-05 13:15:00', 50, true)""".stripMargin)
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv(mv)
+      RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+      assertMvCorrect(mv, query)
+    }
   }
 }
 

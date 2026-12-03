@@ -452,7 +452,8 @@ private[spark] object SparkExpressionPrepass {
                 }
                 for {
                   g <- Option(gen.generator).collect {
-                    case f: UnresolvedGenerator if f.name == FunctionIdentifier("explode") => f
+                    case f: UnresolvedGenerator if f.name.funcName.equalsIgnoreCase("explode") &&
+                        f.name == FunctionIdentifier(f.name.funcName) => f
                   }
                   alias <- gen.qualifier
                   name = gen.generatorOutput.head.name
@@ -468,7 +469,7 @@ private[spark] object SparkExpressionPrepass {
                   stop <- gen.origin.stopIndex
                   series <- dailySeries(g)
                 } {
-                  def quoted(s: String): String = "\"" + s.replace("\"", "\"\"") + "\""
+                  def quoted(s: String): String = "`" + s.replace("`", "``") + "`"
                   val source = sql.substring(from, end + 1)
                   generators.update(Span(from, stop + 1), s"(SELECT $series AS ${quoted(name)} FROM $source) AS ${quoted(alias)}")
                 }
