@@ -4,7 +4,16 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { cloudInit, hardened, bootstrapContracts, sha256 } from './bootstrap.js';
+import {
+  cloudInit,
+  hardened,
+  bootstrapContracts,
+  sha256,
+  guestScript,
+  GuestNotReady,
+} from './bootstrap.js';
+import { NativeProviders } from './providers.js';
+import type { Options, RecordState } from './remediation.js';
 
 const config = {
   GH_REPO: 'https://github.com/fixture/repository',
@@ -151,3 +160,118 @@ test('guest registration and removal deliver environment input without token arg
   runRegistration(0));
 test('guest registration failure preserves failure status without token argv, trace or diagnostic leakage', () =>
   runRegistration(17));
+
+function metadataProbe(contents?: Buffer): Record<string, unknown> {
+  const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
+  mkdirSync(root, { recursive: true });
+  const filename = join(root, 'runner.json');
+  if (contents) writeFileSync(filename, contents);
+  const body = guestScript('azure', '0').split("python3 - <<'PY'\n")[1]!.split('\nPY')[0]!;
+  const env = Object.entries(config)
+    .map(([key, value]) => `${key}=${value}`)
+    .join('\n');
+  const source = `
+import pathlib,subprocess,socket,types
+runner_file=${JSON.stringify(filename)}
+class ProbePath:
+    def __init__(self,path): self.path=str(path)
+    def read_text(self,encoding=None):
+        if self.path.endswith('/actions-runner/.runner'):
+            with open(runner_file,encoding=encoding or 'utf-8') as stream: return stream.read()
+        if self.path=='/opt/gh-runner/runner.env': return ${JSON.stringify(env)}
+        return 'fixture-file'
+    def exists(self): return self.path!='/var/run/reboot-required'
+pathlib.Path=ProbePath
+socket.gethostname=lambda:'fixture-name'
+def command(args,**kwargs):
+    output='active'
+    if args[0]=='uname': output='x86_64' if args[1]=='-m' else '6.0.0-1-azure'
+    if args[0]=='dpkg-query': output='6.0.0-1.1'
+    return types.SimpleNamespace(returncode=0,stdout=output)
+subprocess.run=command
+${body}`;
+  try {
+    const result = spawnSync('python3', ['-c', source], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '' },
+    });
+    assert.equal(result.status, 0);
+    assert.ok(!result.stdout.includes('fixture-sensitive'));
+    return JSON.parse(result.stdout) as Record<string, unknown>;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+test('actual guest probe reads both UTF-8 and UTF-8-BOM runner settings without zero-ID defaults', () => {
+  const json = Buffer.from(JSON.stringify({ agentId: 123, agentName: 'fixture-name' }));
+  for (const contents of [json, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), json])]) {
+    const frame = metadataProbe(contents);
+    assert.equal(frame.runnerId, 123);
+    assert.equal(frame.ready, true);
+    assert.equal(frame.probeError, undefined);
+  }
+});
+test('guest probe reports missing, malformed and invalid-schema metadata without leaking contents', () => {
+  assert.deepEqual(metadataProbe(), { probeError: 'runner_metadata_missing' });
+  for (const contents of [
+    Buffer.from('{fixture-sensitive-invalid-json'),
+    Buffer.from(JSON.stringify({ agentId: 'fixture-sensitive-invalid-id' })),
+  ]) {
+    assert.deepEqual(metadataProbe(contents), { probeError: 'runner_metadata_invalid' });
+  }
+});
+test('native probe surfaces invalid runner metadata and treats missing registration as not ready', async () => {
+  const options: Options = {
+    vmss: 'fixture',
+    subscription: '00000000-0000-0000-0000-000000000000',
+    resourceGroup: 'fixture',
+    repo: 'fixture/repository',
+    repoId: 123,
+    labels: 'fixture',
+    flavor: 'azure',
+    minimum: '0',
+    execute: false,
+  };
+  const state: RecordState = {
+    target: 'fixture',
+    repo: options.repo,
+    repoId: 123,
+    stage: 'preflight',
+    workflows: [],
+    paused: [],
+    runs: [],
+    operations: [],
+    before: [],
+    verified: [],
+    rerun: [],
+  };
+  let error = 'runner_metadata_invalid';
+  const request: typeof fetch = async (_url, init) =>
+    init?.method === 'POST'
+      ? new Response('', {
+          status: 202,
+          headers: { Location: 'https://management.azure.com/operations/fixture' },
+        })
+      : Response.json({
+          value: [
+            {
+              code: 'ProvisioningState/succeeded',
+              level: 'Info',
+              message: `[stdout]\n${JSON.stringify({ probeError: error })}\n[stderr]`,
+            },
+          ],
+        });
+  const provider = new NativeProviders(
+    options,
+    state,
+    () => {},
+    request,
+    () => ({
+      accessToken: 'memory-only-test-auth',
+      expires_on: Math.floor(Date.now() / 1000) + 3600,
+    }),
+  );
+  await assert.rejects(provider.guest('0'), /invalid runner metadata/);
+  error = 'runner_metadata_missing';
+  await assert.rejects(provider.guest('0'), (failure: unknown) => failure instanceof GuestNotReady);
+});

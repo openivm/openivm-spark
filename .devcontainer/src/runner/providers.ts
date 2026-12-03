@@ -372,11 +372,19 @@ export class NativeProviders implements Providers {
       throw new GuestNotReady(
         `Guest ${id} read-only bootstrap probe not ready (output suppressed)`,
       );
+    let frame: Guest & { probeError?: string };
     try {
-      return { ...(JSON.parse(line) as Guest), id };
+      frame = JSON.parse(line) as Guest & { probeError?: string };
     } catch {
       throw new Error(`Guest ${id} returned invalid evidence (output suppressed)`);
     }
+    if (frame.probeError === 'runner_metadata_missing') {
+      throw new GuestNotReady(`Guest ${id} runner metadata is not ready`);
+    }
+    if (frame.probeError) {
+      throw new Error(`Guest ${id} has invalid runner metadata (content suppressed)`);
+    }
+    return { ...frame, id };
   }
   async workflows(): Promise<Workflow[]> {
     return this.pages(`repos/${this.canonical}/actions/workflows`, 'workflows');

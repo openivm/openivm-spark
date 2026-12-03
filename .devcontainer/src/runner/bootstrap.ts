@@ -145,14 +145,20 @@ kernel=run(['uname','-r'])[1]
 rc,version=run(['dpkg-query','-W','-f=\${Version}','linux-image-'+kernel])
 policy=rc==0 and kernel.endswith('-${flavor}') and run(['dpkg','--compare-versions',version,'ge','${minimum}'])[0]==0
 services=run(['systemctl','is-active','gh-runner-bootstrap.service'])[0]==0
-runner={}
-try: runner=json.loads(read('/home/'+config['RUNNER_USER']+'/actions-runner/.runner'))
-except (FileNotFoundError,json.JSONDecodeError): pass
+def metadata_error(code):
+    print(json.dumps(dict(probeError=code)))
+    raise SystemExit(0)
+try:
+    runner=json.loads(pathlib.Path('/home/'+config['RUNNER_USER']+'/actions-runner/.runner').read_text(encoding='utf-8-sig'))
+except FileNotFoundError: metadata_error('runner_metadata_missing')
+except (OSError,UnicodeDecodeError,json.JSONDecodeError): metadata_error('runner_metadata_invalid')
+if not isinstance(runner,dict) or type(runner.get('agentId')) is not int or runner['agentId']<=0:
+    metadata_error('runner_metadata_invalid')
 svc=run(['systemctl','is-active','actions.runner.*.service'])[0]==0
 print(json.dumps(dict(name=socket.gethostname(),boot=read('/proc/sys/kernel/random/boot_id').strip(),
 config=config,scriptHash=digest(read('/opt/gh-runner/bootstrap-github-runner.sh')),
 unitHash=digest(read('/etc/systemd/system/gh-runner-bootstrap.service')),dataHash=digest(data),
-kernel=kernel,packageVersion=version,policy=policy,runnerId=runner.get('agentId',0),
+kernel=kernel,packageVersion=version,policy=policy,runnerId=runner['agentId'],
 architecture=run(['uname','-m'])[1],generation='V2' if pathlib.Path('/sys/firmware/efi').exists() else 'V1',
 ready=services and svc and pathlib.Path('/var/lib/gh-runner/.bootstrap-complete').exists() and not pathlib.Path('/var/run/reboot-required').exists())))
 PY`;
