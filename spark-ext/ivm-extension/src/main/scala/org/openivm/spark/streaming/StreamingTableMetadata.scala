@@ -13,7 +13,7 @@ import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.delta.stats.SkippingEligibleDataType
 import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, RefreshCatalogMemo}
 
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -389,8 +389,10 @@ object StreamingTableMetadata {
   def renderColumnReference(reference: Seq[String]): String =
     reference.map(part => s"`${part.replace("`", "``")}`").mkString(".")
 
-  def catalogTableExists(spark: SparkSession, name: Seq[String]): Boolean =
-    spark.catalog.tableExists(quoteMultipart(name))
+  def catalogTableExists(spark: SparkSession, name: Seq[String]): Boolean = {
+    val tableRef = quoteMultipart(name)
+    RefreshCatalogMemo.tableExists(spark, tableRef)(spark.catalog.tableExists(tableRef))
+  }
 
   def resolveDeltaTarget(
       spark: SparkSession,

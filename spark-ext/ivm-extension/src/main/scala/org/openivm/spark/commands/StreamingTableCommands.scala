@@ -4,6 +4,7 @@ import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types.{BooleanType, StringType}
+import org.openivm.spark.common.RefreshCatalogMemo
 import org.openivm.spark.streaming.{StreamingTableManager, StreamingTableSpec, StreamingTableStatus}
 
 /** Command nodes for the standalone native Structured Streaming table surface. */
@@ -12,7 +13,9 @@ case class CreateStreamingTableCommand(spec: StreamingTableSpec) extends LeafRun
   override val output: Seq[Attribute] = StreamingTableCommands.lifecycleOutput
 
   override def run(spark: SparkSession): Seq[Row] =
-    Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.create(spark, spec)))
+    RefreshCatalogMemo.withScope(spark) {
+      Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.create(spark, spec)))
+    }
 }
 
 case class StopStreamingTableCommand(name: Seq[String]) extends LeafRunnableCommand {

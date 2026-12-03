@@ -8,6 +8,7 @@ import org.apache.logging.log4j.core.config.Property
 import org.apache.logging.log4j.core.layout.PatternLayout
 import org.apache.logging.log4j.core.{LogEvent, Logger}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.telemetry.OpenIvmExecutionSpan
 import org.scalatest.BeforeAndAfterAll
@@ -339,6 +340,50 @@ class DeltaTableVersionSpec extends AnyFunSpec with BeforeAndAfterAll with Match
       payload.get("delta_version_lookup_count").asLong() shouldBe 2L
       payload.get("delta_version_lookup_ms").asLong() should be >= 0L
       payload.has("catalog_ms") shouldBe false
+    }
+  }
+
+  describe("RefreshCatalogMemo") {
+    it("reuses name resolution within one refresh, follows driver DDL, and re-reads the catalog in the next refresh") {
+      val first    = newLocation("memo_first")
+      val second   = newLocation("memo_second")
+      val third    = newLocation("memo_third")
+      val external = spark.sharedState.externalCatalog.unwrapped
+      spark.sql(s"CREATE TABLE memo_target (id INT) USING delta LOCATION '$first'")
+      spark.sql(s"CREATE TABLE memo_other (id INT) USING delta LOCATION '$second'")
+
+      def resolvedDir: String = DeltaTableVersion.deltaLogFor(spark, "default.memo_target").dataPath.getName
+      def relocateOutsideDriver(location: String): Unit = {
+        val table = external.getTable("default", "memo_target")
+        external.alterTable(table.copy(storage = table.storage.copy(locationUri = Some(new Path(location).toUri))))
+      }
+      val existenceReads = new AtomicInteger(0)
+      def exists(): Boolean =
+        RefreshCatalogMemo.tableExists(spark, "default.memo_target") {
+          existenceReads.incrementAndGet()
+          spark.catalog.tableExists("default.memo_target")
+        }
+
+      RefreshCatalogMemo.withScope(spark) {
+        resolvedDir shouldBe new File(first).getName
+        exists() shouldBe true
+        relocateOutsideDriver(second)
+        RefreshCatalogMemo.withScope(spark)(resolvedDir) shouldBe new File(first).getName
+        exists() shouldBe true
+        existenceReads.get() shouldBe 1
+
+        spark.sql("DROP TABLE memo_target")
+        exists() shouldBe false
+        spark.sql(s"CREATE TABLE memo_target (id INT) USING delta LOCATION '$third'")
+        resolvedDir shouldBe new File(third).getName
+      }
+
+      relocateOutsideDriver(second)
+      RefreshCatalogMemo.withScope(spark) {
+        resolvedDir shouldBe new File(second).getName
+        exists() shouldBe true
+      }
+      existenceReads.get() shouldBe 3
     }
   }
 }

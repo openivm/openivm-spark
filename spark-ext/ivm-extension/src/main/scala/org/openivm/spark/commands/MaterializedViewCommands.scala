@@ -4754,7 +4754,10 @@ case class RefreshMaterializedViewCommand(
       )
     else Seq.empty
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  override def run(spark: SparkSession): Seq[Row] =
+    RefreshCatalogMemo.withScope(spark)(runRefresh(spark))
+
+  private def runRefresh(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
     val initialMeta =

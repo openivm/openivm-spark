@@ -106,10 +106,12 @@ object DeltaTableVersion {
     } catch { case _: AnalysisException => None }
 
   private def sessionCatalogDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
-    try {
-      val log = DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableRef))
-      if (log.tableExists) Some(log) else None
-    } catch { case NonFatal(_) => None }
+    RefreshCatalogMemo.deltaLog(spark, "session-delta-log", tableRef) {
+      try {
+        val log = DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableRef))
+        if (log.tableExists) Some(log) else None
+      } catch { case NonFatal(_) => None }
+    }
 
   /** The `DeltaLog` `tableRef` names, resolved through Spark's own analyzer.
     *
@@ -132,7 +134,9 @@ object DeltaTableVersion {
     * @param tableRef qualified target identifier
     */
   def analyzedDeltaLogOption(spark: SparkSession, tableRef: String): Option[DeltaLog] =
-    deltaLogFromPlan(spark.table(tableRef).queryExecution.analyzed)
+    RefreshCatalogMemo.deltaLog(spark, "analyzed-delta-log", tableRef) {
+      deltaLogFromPlan(spark.table(tableRef).queryExecution.analyzed)
+    }
 
   private[spark] def deltaLogFromPlan(plan: LogicalPlan): Option[DeltaLog] =
     plan.collectFirst {
