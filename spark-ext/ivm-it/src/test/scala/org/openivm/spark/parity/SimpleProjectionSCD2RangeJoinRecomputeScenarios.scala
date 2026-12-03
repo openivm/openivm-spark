@@ -99,7 +99,7 @@ abstract class SimpleProjectionSCD2RangeJoinRecomputeScenarios
 
   describe("SIMPLE_PROJECTION recompute with WHERE EXISTS over SCD2 range join") {
 
-    it("incremental INSERT into daily_market hits the affected-keys semi-join path and stays correct") {
+    it("recomputes affected keys through an append while preserving duplicate and deleted rows") {
       sql(
         """CREATE TABLE IF NOT EXISTS spsj_daily_market(
           |  dm_date DATE, dm_s_symb STRING,
@@ -139,16 +139,14 @@ abstract class SimpleProjectionSCD2RangeJoinRecomputeScenarios
           |  (DATE'2020-06-01', 'CCC', 50.0,  51.0,  49.5,  3000)""".stripMargin
       )
 
-      sql(s"CREATE MATERIALIZED VIEW spsj_mv AS $MarketHistorySql")
+      val hash  = "0123456789abcdef0123456789abcdef"
+      val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
+      sql(s"CREATE MATERIALIZED VIEW spsj_mv $props REFRESH POLICY INCREMENTAL STRICT AS $MarketHistorySql")
 
       assertMvCorrect("spsj_mv", MarketHistorySql)
 
-      // ── BATCH 2: small DML — appends a few new daily_market rows.
-      // openivm will classify this as SIMPLE_PROJECTION and emit a recompute
-      // INSERT shaped like `MERGE INTO <mv> USING ( <view body> WHERE EXISTS
-      // (... IS NOT DISTINCT FROM ...)) AS d ON false WHEN NOT MATCHED THEN INSERT`.
-      // The rewrite must replace that WHERE EXISTS with a LEFT SEMI JOIN on the
-      // affected-keys delta — assertMvCorrect proves the result set is unchanged.
+      sql("DELETE FROM spsj_daily_market WHERE dm_s_symb = 'CCC'")
+      sql("UPDATE spsj_daily_market SET dm_close = 90.0 WHERE dm_s_symb = 'AAA'")
       sql(
         """INSERT INTO spsj_daily_market VALUES
           |  (DATE'2017-04-11', 'AAA', 102.0, 103.0, 101.5, 1100),
@@ -157,7 +155,7 @@ abstract class SimpleProjectionSCD2RangeJoinRecomputeScenarios
           |  (DATE'2019-08-16', 'BBB', 201.0, 206.0, 199.0, 2100)""".stripMargin
       )
 
-      val receipt = sql("REFRESH MATERIALIZED VIEW spsj_mv").head()
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW spsj_mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
       receipt.getAs[String]("outcome") shouldBe "incremental_executed"
       val refreshId = receipt.getAs[String]("refresh_id")
       val statements = sql("SHOW OPENIVM QUERY LOG")
