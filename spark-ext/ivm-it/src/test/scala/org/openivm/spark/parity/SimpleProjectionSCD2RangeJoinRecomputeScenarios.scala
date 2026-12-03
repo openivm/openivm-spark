@@ -1,6 +1,7 @@
 package org.openivm.spark.parity
 
 import org.openivm.spark.parity.base.IvmParitySpecBase
+import org.openivm.spark.common.FeatureGate
 
 import org.apache.spark.sql.DataFrame
 
@@ -53,6 +54,12 @@ import org.apache.spark.sql.DataFrame
 abstract class SimpleProjectionSCD2RangeJoinRecomputeScenarios
     extends IvmParitySpecBase("simple-projection-scd2-range-join-recompute") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def extraSparkConf: Map[String, String] =
+    super.extraSparkConf ++ Map(
+      "spark.openivm.queryLog.enabled"     -> "true",
+      FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    )
 
   protected def assertMvCorrect(mvName: String, expectedSql: String): Unit = {
     val expected: DataFrame = sql(expectedSql)
