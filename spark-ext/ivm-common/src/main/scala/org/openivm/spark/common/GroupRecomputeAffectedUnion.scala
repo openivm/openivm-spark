@@ -12,22 +12,19 @@ private[spark] object GroupRecomputeAffectedUnion {
   private val MaxSharedBytes = BigInt(64L << 20)
   private val MinReferences = 3
 
-  def shareScans(plan: LogicalPlan, partitions: Int): Option[LogicalPlan] = {
+  def shareScans(plan: LogicalPlan, maxPartitions: Int): Option[LogicalPlan] = {
     val repeated = mutable.LinkedHashMap.empty[LogicalPlan, (Int, BigInt)]
-    val isCandidate = (child: LogicalPlan) =>
-      scanProjection(child) && child.stats.sizeInBytes > 0 && child.stats.sizeInBytes <= MaxInputBytes
-    def count(node: LogicalPlan): Unit = node match {
+    def count(node: LogicalPlan, inUnion: Boolean): Unit = node match {
       case union: Union =>
-        union.children.filter(isCandidate).foreach { child =>
-          val key = child.canonicalized
-          val count = repeated.get(key).fold(1)(_._1 + 1)
-          repeated.update(key, (count, child.stats.sizeInBytes))
-        }
-        union.children.foreach(count)
-      case other if orderIndependent(other) => other.children.foreach(count)
+        union.children.foreach(count(_, inUnion = true))
+      case relation: LogicalRelation if inUnion && eligible(relation) =>
+        val key = relation.canonicalized
+        val count = repeated.get(key).fold(1)(_._1 + 1)
+        repeated.update(key, (count, relation.stats.sizeInBytes))
+      case other if orderIndependent(other) => other.children.foreach(count(_, inUnion))
       case _ =>
     }
-    count(plan)
+    count(plan, inUnion = false)
     var budget = MaxSharedBytes
     val shared = repeated.iterator.collect {
       case (key, (count, bytes)) if count >= MinReferences && bytes <= budget =>
@@ -38,16 +35,16 @@ private[spark] object GroupRecomputeAffectedUnion {
     else {
       // Keep every DISTINCT and branch intact. Spark decides whether the new
       // exchanges are physically equivalent within this one query.
-      def rewrite(node: LogicalPlan): LogicalPlan = node match {
-        case union: Union =>
-          union.withNewChildren(union.children.map { child =>
-            if (isCandidate(child) && shared(child.canonicalized)) Repartition(partitions, true, child)
-            else rewrite(child)
-          })
-        case other if orderIndependent(other) => other.withNewChildren(other.children.map(rewrite))
+      def rewrite(node: LogicalPlan, inUnion: Boolean): LogicalPlan = node match {
+        case u: Union => u.withNewChildren(u.children.map(rewrite(_, inUnion = true)))
+        case relation: LogicalRelation if inUnion && eligible(relation) && shared(relation.canonicalized) =>
+          val parts = ((relation.stats.sizeInBytes + (8L << 20) - 1) / (8L << 20)).toInt
+          Repartition(math.min(parts, maxPartitions), true, relation)
+        case other if orderIndependent(other) =>
+          other.withNewChildren(other.children.map(rewrite(_, inUnion)))
         case other => other
       }
-      Some(rewrite(plan))
+      Some(rewrite(plan, inUnion = false))
     }
   }
 
@@ -59,13 +56,8 @@ private[spark] object GroupRecomputeAffectedUnion {
     case _ => false
   }
 
-  private def scanProjection(plan: LogicalPlan): Boolean = plan match {
-    case _: LogicalRelation  => true
-    case p: Project          => p.projectList.forall(pure) && scanProjection(p.child)
-    case filter: Filter      => pure(filter.condition) && scanProjection(filter.child)
-    case alias: SubqueryAlias => scanProjection(alias.child)
-    case _                   => false
-  }
+  private def eligible(relation: LogicalRelation): Boolean =
+    relation.stats.sizeInBytes > 0 && relation.stats.sizeInBytes <= MaxInputBytes
 
   private def pure(expression: Expression): Boolean =
     expression.deterministic && !expression.exists {

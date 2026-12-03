@@ -41,10 +41,10 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
         sql(s"CREATE TABLE $table (k STRING, v DOUBLE) USING DELTA")
         sql(s"INSERT INTO $table VALUES (NULL, double('NaN')), ('gone', -0.0), ('new', $index)")
       }
-      val variants = tables.map { replaced =>
-        val inner = tables.map { table =>
-          val predicate = if (table == replaced) " WHERE v >= 0.0" else ""
-          s"SELECT k, v FROM $table$predicate"
+      val variants = tables.indices.map { variant =>
+        val inner = tables.zipWithIndex.map { case (table, index) =>
+          val adjustment = if (variant == index) "v" else s"v + ${variant + 1}.0"
+          s"SELECT k, $adjustment AS v FROM $table"
         }.mkString(" UNION ALL ")
         s"SELECT upper(k) AS k, v FROM (SELECT DISTINCT k, v FROM ($inner))"
       }
@@ -58,7 +58,7 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
             u.children.map(c => s"${c.nodeName}:${c.stats.sizeInBytes}:${c.semanticHash()}")
         }
         val factored = GroupRecomputeAffectedUnion
-          .shareScans(original, partitions = 2)
+          .shareScans(original, maxPartitions = 2)
           .getOrElse(fail(s"repeated scans were not selected: $shapes\n${original.treeString}"))
         val actual = StreamingDatasetAccess.ofRows(spark, factored)
         actual.queryExecution.executedPlan.collect { case _: ReusedExchangeExec => 1 }.sum should be > 0
