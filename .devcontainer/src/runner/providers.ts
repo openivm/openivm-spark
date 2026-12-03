@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { GuestNotReady, guestScript, type Guest } from './bootstrap.js';
+import { GuestNotReady, guestScript, runnerVersionSupported, type Guest } from './bootstrap.js';
 import { rotationBudgetMs, requireRotationLifetime, type ArmCredential } from './arm-auth.js';
 import {
   targetId,
@@ -20,6 +20,32 @@ type Json = Record<string, unknown>;
 const arm = 'https://management.azure.com';
 const version = '2025-04-01';
 const statuses = new Set(['Succeeded', 'Failed', 'Canceled', 'Cancelled']);
+
+export function selectRunnerVersion(downloads: unknown): string {
+  if (!Array.isArray(downloads) || downloads.length > 100)
+    throw new Error('Invalid repository runner downloads metadata (content suppressed)');
+  const versions: string[] = [];
+  for (const entry of downloads) {
+    if (!entry || entry.os !== 'linux' || entry.architecture !== 'x64') continue;
+    const match = /^actions-runner-linux-x64-(2\.[0-9]+\.[0-9]+)\.tar\.gz$/.exec(
+      typeof entry.filename === 'string' ? entry.filename : '',
+    );
+    if (
+      !match ||
+      !runnerVersionSupported(match[1]!) ||
+      entry.download_url !==
+        `https://github.com/actions/runner/releases/download/v${match[1]}/${entry.filename}`
+    )
+      throw new Error('Invalid supported runner release provenance (content suppressed)');
+    versions.push(match[1]!);
+  }
+  if (!versions.length) throw new Error('No supported linux-x64 runner download');
+  return versions.sort((a, b) => {
+    const left = a.split('.').map(Number),
+      right = b.split('.').map(Number);
+    return right[1]! - left[1]! || right[2]! - left[2]!;
+  })[0]!;
+}
 
 export function commandJson(command: string, args: string[], input?: unknown): Json {
   const result = spawnSync(command, args, {
@@ -389,6 +415,9 @@ export class NativeProviders implements Providers {
   }
   async workflows(): Promise<Workflow[]> {
     return this.pages(`repos/${this.canonical}/actions/workflows`, 'workflows');
+  }
+  async supportedRunnerVersion(): Promise<string> {
+    return selectRunnerVersion(await this.gh(`repos/${this.canonical}/actions/runners/downloads`));
   }
   async verifyPlatformWorkflows(workflows: Workflow[]): Promise<void> {
     if (!workflows.every((w) => platformWorkflowPaths.includes(w.path)))

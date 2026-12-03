@@ -84,6 +84,7 @@ export interface RecordState {
   verifiedInstances?: { id: string; exactVersion: string }[];
   rerun: number[];
   image?: Image;
+  runnerVersion?: string;
   startedAt?: string;
   missed?: { number: number; sha: string; ref: string; runId?: number; state: string }[];
   reruns?: { id: number; before: number; after?: number; state: string }[];
@@ -101,6 +102,7 @@ export interface Providers {
   beginRotation(): Promise<void>;
   instances(): Promise<Instance[]>;
   image(model: Model, version?: string): Promise<Image>;
+  supportedRunnerVersion(): Promise<string>;
   guest(id: string): Promise<Guest>;
   workflows(): Promise<Workflow[]>;
   verifyPlatformWorkflows(workflows: Workflow[]): Promise<void>;
@@ -199,6 +201,8 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
   );
   const repo = repository.full_name;
   state.repo = repo;
+  const runnerVersion = await p.supportedRunnerVersion();
+  state.runnerVersion = runnerVersion;
   const model = await p.model();
   assert(
     model.id.toLowerCase() === targetId(o).toLowerCase() && model.name === o.vmss,
@@ -259,7 +263,11 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
     'Shared runner label spans another pool',
   );
   const image = await p.image(model, o.imageVersion);
-  const desiredConfig = { ...guests[0]!.config, GH_REPO: `https://github.com/${repo}` };
+  const desiredConfig = {
+    ...guests[0]!.config,
+    GH_REPO: `https://github.com/${repo}`,
+    RUNNER_VERSION: runnerVersion,
+  };
   const desiredDataHash = sha256(cloudInit(desiredConfig, 'REDACTED'));
   const hasTargetImage = (instance: Instance): boolean => {
     const actual = instance.properties.storageProfile.imageReference;
@@ -271,6 +279,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
     );
   };
   const hasDesiredBootstrap = (guest: Guest): boolean =>
+    guest.runningVersion === runnerVersion &&
     guest.scriptHash === bootstrapContracts.safe.hash &&
     guest.unitHash === unitHash &&
     guest.dataHash === desiredDataHash &&
@@ -424,7 +433,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
         () => Promise.all(instances.map((i) => probe(i.instanceId))),
         (list) => {
           tokenValid();
-          return list.every((g) => g !== null);
+          return list.every((g) => g !== null && typeof g.runningVersion === 'string');
         },
       );
       const stillRequired = observed

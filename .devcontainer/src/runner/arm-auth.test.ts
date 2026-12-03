@@ -29,6 +29,21 @@ test('stdin source consumes one bounded raw ARM token and keeps it in memory', a
   assert.equal((await readArmToken(source)).token, token);
   assert.equal(source.readableEnded, true);
 });
+test('standard AzureCloud ARM audiences work with and without trailing slash', () => {
+  for (const aud of [
+    'https://management.azure.com',
+    'https://management.azure.com/',
+    'https://management.core.windows.net',
+    'https://management.core.windows.net/',
+  ]) {
+    const token = jwt({ aud });
+    assert.equal(parseArmToken(token, now).token, token);
+    assert.throws(
+      () => parseArmToken(jwt({ aud, iss: 'https://untrusted.invalid/' }), now),
+      /suppressed/,
+    );
+  }
+});
 test('wrong scope, malformed JWT, future validity and insufficient rotation lifetime are redacted', () => {
   for (const token of [
     jwt({ aud: 'https://graph.microsoft.com/' }),

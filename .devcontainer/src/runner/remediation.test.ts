@@ -25,7 +25,7 @@ import {
   type Providers,
   type Workflow,
 } from './remediation.js';
-import { NativeProviders } from './providers.js';
+import { NativeProviders, selectRunnerVersion } from './providers.js';
 
 const options: Options = {
   vmss: 'test-pool',
@@ -51,6 +51,7 @@ const original = readFileSync(
 const makeGuest = (id: string, fresh = false): Guest => {
   const settings = {
     ...config,
+    RUNNER_VERSION: fresh ? '2.332.0' : config.RUNNER_VERSION,
     GH_REPO: fresh ? 'https://github.com/new-owner/example' : config.GH_REPO,
   };
   return {
@@ -68,6 +69,7 @@ const makeGuest = (id: string, fresh = false): Guest => {
     runnerId: Number(id) + 10,
     architecture: 'x86_64',
     generation: 'V2',
+    runningVersion: fresh ? '2.332.0' : '2.331.0',
   };
 };
 function fixture() {
@@ -135,6 +137,7 @@ function fixture() {
         },
       })),
     image: async () => ({ ...image, version: '2.0.0' }),
+    supportedRunnerVersion: async () => '2.332.0',
     guest: async (id) => makeGuest(id, changed),
     workflows: async () => structuredClone(workflows),
     verifyPlatformWorkflows: async () => {},
@@ -169,6 +172,7 @@ function fixture() {
       const decoded = Buffer.from(data, 'base64').toString();
       assert.ok(decoded.includes('GH_REPO=https://github.com/new-owner/example'));
       assert.ok(decoded.includes('GH_RUNNER_TOKEN=short-lived-test-input'));
+      assert.ok(decoded.includes('RUNNER_VERSION=2.332.0'));
       changed = true;
       model.etag = 'after';
       model.properties.virtualMachineProfile.storageProfile.imageReference = target;
@@ -198,6 +202,103 @@ test('preview verifies immutable identity and every guest without pausing or tok
     ['0', '1'],
   );
   assert.deepEqual(calls, []);
+  assert.equal(state.runnerVersion, '2.332.0');
+});
+test('supported runner selector validates exact official release provenance and numeric version ordering', () => {
+  const download = (version: string) => ({
+    os: 'linux',
+    architecture: 'x64',
+    filename: `actions-runner-linux-x64-${version}.tar.gz`,
+    download_url: `https://github.com/actions/runner/releases/download/v${version}/actions-runner-linux-x64-${version}.tar.gz`,
+    temp_download_token: 'fixture-secret-download-token',
+  });
+  assert.equal(selectRunnerVersion([download('2.332.9'), download('2.332.10')]), '2.332.10');
+  for (const entries of [
+    [],
+    [{ ...download('2.332.0'), architecture: 'arm64' }],
+    [download('2.330.0')],
+    [{ ...download('2.332.0'), filename: 'actions-runner-linux-x64-latest.tar.gz' }],
+    [{ ...download('2.332.0'), download_url: download('2.333.0').download_url }],
+    [
+      {
+        ...download('2.332.0'),
+        download_url: download('2.332.0').download_url + '?token=fixture-secret-download-token',
+      },
+    ],
+    [
+      {
+        ...download('2.332.0'),
+        download_url: download('2.332.0').download_url.replace('github.com/', 'github.com.evil/'),
+      },
+    ],
+  ]) {
+    assert.throws(
+      () => selectRunnerVersion(entries),
+      (error: unknown) =>
+        error instanceof Error && !error.message.includes('fixture-secret-download-token'),
+    );
+  }
+});
+test('downloads lookup uses validated canonical repository and keeps temporary credentials out of evidence', async () => {
+  const { state } = fixture();
+  const seen: string[] = [];
+  const cli = (_command: string, args: string[]): Record<string, unknown> => {
+    const path = args[args.indexOf('Accept: application/vnd.github+json') + 1]!;
+    seen.push(path);
+    if (path.endsWith('/downloads'))
+      return [
+        {
+          os: 'linux',
+          architecture: 'x64',
+          filename: 'actions-runner-linux-x64-2.332.0.tar.gz',
+          download_url:
+            'https://github.com/actions/runner/releases/download/v2.332.0/actions-runner-linux-x64-2.332.0.tar.gz',
+          temp_download_token: 'fixture-secret-download-token',
+        },
+      ] as unknown as Record<string, unknown>;
+    return { id: 123, full_name: 'new-owner/example', permissions: { admin: true } };
+  };
+  const p = new NativeProviders(options, state, () => {}, fetch, cli);
+  await p.repo(options.repo);
+  assert.equal(await p.supportedRunnerVersion(), '2.332.0');
+  assert.equal(seen.at(-1), 'repos/new-owner/example/actions/runners/downloads');
+  assert.ok(!JSON.stringify(state).includes('fixture-secret-download-token'));
+});
+test('missing supported runner download fails preview and execute before any provider write', async () => {
+  for (const execute of [false, true]) {
+    const { p, state, calls } = fixture();
+    p.supportedRunnerVersion = async () => selectRunnerVersion([]);
+    await assert.rejects(remediate({ ...options, execute }, p, state), /No supported/);
+    assert.deepEqual(calls, []);
+  }
+});
+test('fresh boot with desired payload but old running version is deliberately reimaged and cannot pass verification', async () => {
+  const { p, state, calls } = fixture();
+  let patched = false;
+  const patch = p.patch;
+  p.patch = async (...args) => {
+    await patch(...args);
+    patched = true;
+  };
+  p.guest = async (id) => ({ ...makeGuest(id, patched), runningVersion: '2.331.0' });
+  await assert.rejects(remediate(options, p, state), /Bounded readiness/);
+  assert.equal(calls.filter((call) => call.startsWith('reimage:')).length, 1);
+  assert.ok(calls.includes('enable:1') && calls.includes('enable:2'));
+  assert.equal(state.verified.length, 0);
+});
+test('Automatic rollout waits for readable live startup version without duplicate reimage', async () => {
+  const { p, state, calls } = fixture();
+  const guest = p.guest;
+  let startup = 0;
+  p.guest = async (id) => {
+    const observed = await guest(id);
+    return observed.boot.startsWith('new') && startup++ < 2
+      ? { ...observed, runningVersion: null }
+      : observed;
+  };
+  await remediate(options, p, state);
+  assert.ok(!calls.some((call) => call.startsWith('reimage:')));
+  assert.ok(state.verified.every((observed) => observed.runningVersion === state.runnerVersion));
 });
 test('recognized platform workflows are checked but never paused, drained, or restored', async () => {
   const { p, state, calls, workflows } = fixture();
@@ -823,6 +924,8 @@ function withExactVersion(instance: Instance, exactVersion: string): Instance {
 }
 function legacyAfterReboot(id: string): Guest {
   const guest = makeGuest(id, true);
+  guest.config.RUNNER_VERSION = '2.331.0';
+  guest.runningVersion = '2.331.0';
   return {
     ...guest,
     scriptHash: sha256(original),

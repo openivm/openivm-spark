@@ -20,7 +20,7 @@ export const bootstrapContracts = {
     hash: '95253d877b2ffffadddf31809eebf4b7ca8f36b802c2a856982c484a501f122d',
   },
   safe: {
-    version: 'safe-v1-runner-2.331.0',
+    version: 'safe-v1-env-token',
     hash: '01c4e084c9fd8255e255c8b03303d7d7e894b9740e9f638add1f070c4fc623cd',
   },
 } as const;
@@ -42,14 +42,20 @@ export interface BootstrapConfig {
   RUNNER_USER: string;
 }
 
+export function runnerVersionSupported(version: string): boolean {
+  const match = /^2\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$/.exec(version);
+  return !!match && Number(match[1]) >= 331;
+}
+
 export function cloudInit(config: BootstrapConfig, token: string, script = hardened): string {
   if (
     ![original, hardened].includes(script) ||
     (script === original && token !== 'REDACTED') ||
-    config.RUNNER_VERSION !== '2.331.0'
+    !runnerVersionSupported(config.RUNNER_VERSION) ||
+    (script === original && config.RUNNER_VERSION !== '2.331.0')
   ) {
     throw new Error(
-      'Only the verified Runner 2.331.0 safe bootstrap can receive a registration token',
+      'Only a supported Runner version and verified safe bootstrap can receive a registration token',
     );
   }
   const values: Record<string, string> = {
@@ -90,6 +96,7 @@ export interface Guest {
   runnerId: number;
   architecture: string;
   generation: string;
+  runningVersion: string | null;
 }
 export class GuestNotReady extends Error {}
 
@@ -98,7 +105,7 @@ export function validateGuest(guest: Guest, repo: string, labels: string): void 
   if (
     !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(config.GH_REPO) ||
     config.RUNNER_LABELS !== labels ||
-    config.RUNNER_VERSION !== '2.331.0' ||
+    !runnerVersionSupported(config.RUNNER_VERSION) ||
     !/^[a-z_][a-z0-9_-]*$/.test(config.RUNNER_USER) ||
     !guest.name ||
     !guest.boot ||
@@ -124,12 +131,13 @@ export function guestScript(flavor: string, minimum: string): string {
   }
   return `set -eu
 python3 - <<'PY'
-import hashlib,json,pathlib,re,subprocess,socket
+import hashlib,json,pathlib,re,subprocess,socket,os
 def read(p): return pathlib.Path(p).read_text()
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def run(args):
     p=subprocess.run(args,capture_output=True,text=True)
     return p.returncode,p.stdout.strip()
+${listenerVersionProbe}
 env=read('/opt/gh-runner/runner.env')
 config={}
 for line in env.splitlines():
@@ -160,6 +168,33 @@ config=config,scriptHash=digest(read('/opt/gh-runner/bootstrap-github-runner.sh'
 unitHash=digest(read('/etc/systemd/system/gh-runner-bootstrap.service')),dataHash=digest(data),
 kernel=kernel,packageVersion=version,policy=policy,runnerId=runner['agentId'],
 architecture=run(['uname','-m'])[1],generation='V2' if pathlib.Path('/sys/firmware/efi').exists() else 'V1',
+runningVersion=listener_version('/home/'+config['RUNNER_USER']+'/actions-runner'),
 ready=services and svc and pathlib.Path('/var/lib/gh-runner/.bootstrap-complete').exists() and not pathlib.Path('/var/run/reboot-required').exists())))
 PY`;
 }
+
+export const listenerVersionProbe = `def listener_version(home):
+    try:
+        rc,value=run(['systemctl','show','actions.runner.*.service','--property=MainPID','--value'])
+        if rc!=0 or not re.fullmatch(r'[1-9][0-9]*',value): return None
+        pending=[int(value)]
+        visited=set()
+        versions=set()
+        while pending and len(visited)<64:
+            pid=pending.pop()
+            if pid in visited: continue
+            visited.add(pid)
+            proc='/proc/'+str(pid)
+            pending.extend(int(child) for child in read(proc+'/task/'+str(pid)+'/children').split())
+            if read(proc+'/comm').strip()!='Runner.Listener': continue
+            if os.readlink(proc+'/exe')!=home+'/bin/Runner.Listener': continue
+            for fd in list(pathlib.Path(proc+'/fd').iterdir())[:128]:
+                try: target=os.readlink(str(fd))
+                except OSError: continue
+                if not re.fullmatch(re.escape(home)+r'/_diag/Runner_[0-9]{8}-[0-9]{6}-utc\\.log',target): continue
+                with open(target,encoding='utf-8',errors='replace') as log: text=log.read(65536)
+                matches=re.findall(r'(?m)^\\[[^\\n\\]]+ INFO [^\\n\\]]+\\] Version: (2\\.[0-9]+\\.[0-9]+)\\s*$',text)
+                versions.update(matches)
+        return versions.pop() if len(versions)==1 and not pending else None
+    except (OSError,ValueError): return None
+`;
