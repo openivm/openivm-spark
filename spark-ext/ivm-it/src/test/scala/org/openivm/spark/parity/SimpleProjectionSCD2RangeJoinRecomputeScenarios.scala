@@ -169,7 +169,7 @@ abstract class SimpleProjectionSCD2RangeJoinRecomputeScenarios
         .collect()
         .filter(_.getString(0) == refreshId)
         .flatMap(r => Option(r.getString(9)))
-      statements.count(s => s.startsWith("INSERT INTO ") && s.contains("`spsj_mv`")) shouldBe 1
+      statements.count(s => s.startsWith("INSERT INTO delta.") && s.contains("spsj_mv__ivm_data`")) shouldBe 1
       statements.exists(s => s.startsWith("MERGE INTO ") && s.contains("WHEN NOT MATCHED THEN INSERT")) shouldBe false
       assertMvCorrect("spsj_mv", MarketHistorySql)
 

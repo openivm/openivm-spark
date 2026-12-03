@@ -8141,7 +8141,13 @@ case class RefreshMaterializedViewCommand(
                         }
                       } else None
                     val append =
-                      if (atomicSql.isEmpty) SparkRefreshRewriter.recomputeInsertAsAppend(sql, mergeTargetId)
+                      if (atomicSql.isEmpty)
+                        SparkRefreshRewriter.recomputeInsertAsAppend(
+                          sql,
+                          mergeTargetId,
+                          meta.location,
+                          spark.table(sqlIdent(mergeTargetId)).columns.toSeq
+                        )
                       else None
                     val applySql = atomicSql.orElse(append).getOrElse(sql)
                     val sqlForExec = fusedView match {

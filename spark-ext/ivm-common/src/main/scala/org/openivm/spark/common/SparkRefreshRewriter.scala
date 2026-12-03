@@ -496,14 +496,21 @@ object SparkRefreshRewriter {
     tailRe.findFirstMatchIn(tail).isDefined
   }
 
-  private[spark] def recomputeInsertAsAppend(sql: String, targetId: TableIdentifier): Option[String] = {
+  private[spark] def recomputeInsertAsAppend(
+      sql: String,
+      targetId: TableIdentifier,
+      location: String,
+      targetColumns: => Seq[String]
+  ): Option[String] = {
     import java.util.regex.Pattern.quote
 
-    val stmt   = stripExecutionMarker(sql).trim
-    val target = backtickMvName(targetId)
-    val header = s"(?is)^MERGE\\s+INTO\\s+${quote(target)}\\s+AS\\s+v\\s+USING\\s*\\(".r
-    val start  = header.findFirstMatchIn(stmt).map(_.end - 1).getOrElse(return None)
-    val end    = findMatchingCloseParen(stmt, start)
+    val stmt    = stripExecutionMarker(sql).trim
+    val targets = Seq(backtickMvName(targetId), s"delta.`${location.replace("`", "``")}`").map(quote).mkString("|")
+    val header  = s"(?is)^MERGE\\s+INTO\\s+((?-i:$targets))\\s+AS\\s+v\\s+USING\\s*\\(".r
+    val matched = header.findFirstMatchIn(stmt).getOrElse(return None)
+    val target  = matched.group(1)
+    val start   = matched.end - 1
+    val end     = findMatchingCloseParen(stmt, start)
     if (end < 0) return None
     val identifier = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val list       = s"$identifier(?:\\s*,\\s*$identifier)*"
@@ -514,7 +521,9 @@ object SparkRefreshRewriter {
       case tail(columns, values) =>
         val names     = identifier.r.findAllIn(columns).toList
         val projected = s"d\\.($identifier)".r.findAllMatchIn(values).map(_.group(1)).toList
-        if (names != projected) None
+        val targetNames =
+          names.map(name => if (name.startsWith("`")) name.substring(1, name.length - 1).replace("``", "`") else name)
+        if (names != projected || targetNames.sorted != targetColumns.sorted) None
         else Some(s"INSERT INTO $target ($columns) SELECT $values FROM ${stmt.substring(start, end + 1)} AS d")
       case _ => None
     }
