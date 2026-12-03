@@ -44,12 +44,19 @@ occurs. Review the exact regional image and target before repeating with
 reviewed version instead of resolving the newest available exact version.
 All instances of the selected VMSS are included; no other runner pool is serviced.
 
+The preview also selects the supported Linux x64 runner release from the
+canonical repository's runner-download metadata and validates its official
+release URL. Maintenance does not replay an obsolete bootstrap version and
+assume self-update succeeded. Temporary download tokens are not retained or
+sent to guests.
+
 Execution verifies the canonical repository ID, runner names/labels and complete
 sanitized cloud-init fingerprint before closing admission. It pauses the known
 runner-targeting workflows, cancels/drains outstanding runs, conditionally patches
 only the image reference and verified bootstrap, and observes existing Azure
 rollout before reimaging still-required instances. Fresh boot, actual exact image,
-running kernel package/flavor, no pending reboot and online/idle registration
+running kernel package/flavor, no pending reboot, actual process-bound runner
+version and online/idle registration
 are required. The safe bootstrap supplies the newly minted short-lived
 registration token through `ACTIONS_RUNNER_INPUT_TOKEN`, not command arguments.
 Long-lived operator credentials are never sent to guests.
@@ -101,8 +108,8 @@ known guest bootstrap and reconstructs its versioned template without Terraform.
 Unknown customization is refused rather than overwritten. Do not retain
 token-bearing model, custom-data or patch snapshots in evidence.
 
-The image was changed out of band. Reconcile its exact selection and the
-repo-owned safe bootstrap with Terraform before future deployment, without
+The image was changed out of band. Reconcile its exact selection, current runner
+release and the repo-owned safe bootstrap with Terraform before future deployment, without
 blindly removing platform-managed security settings or reverting registration
 to the legacy token-in-arguments bootstrap.
 
