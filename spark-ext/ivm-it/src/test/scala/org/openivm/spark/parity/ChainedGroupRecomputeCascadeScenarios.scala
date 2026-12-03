@@ -52,9 +52,14 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
       spark.conf.set("spark.sql.adaptive.enabled", "false")
       try {
         val expected = spark.sql(variants.mkString(" UNION "))
+        val original = expected.queryExecution.optimizedPlan
+        val shapes = original.collect {
+          case u: org.apache.spark.sql.catalyst.plans.logical.Union =>
+            u.children.map(c => s"${c.nodeName}:${c.stats.sizeInBytes}:${c.semanticHash()}")
+        }
         val factored = GroupRecomputeAffectedUnion
-          .shareScans(expected.queryExecution.optimizedPlan, partitions = 2)
-          .getOrElse(fail("repeated scans were not selected"))
+          .shareScans(original, partitions = 2)
+          .getOrElse(fail(s"repeated scans were not selected: $shapes\n${original.treeString}"))
         val actual = StreamingDatasetAccess.ofRows(spark, factored)
         actual.queryExecution.executedPlan.collect { case _: ReusedExchangeExec => 1 }.sum should be > 0
         actual.exceptAll(expected).count() shouldBe 0L
