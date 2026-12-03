@@ -181,6 +181,34 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
     check(s"DELETE FROM $source WHERE ts IS NOT NULL")
     check(s"DELETE FROM $source", s"INSERT INTO $source VALUES (6, TIMESTAMP '2024-02-01 01:00:00')")
   }
+
+  it("joins a fixed-cutoff global calendar to per-event expiry dates") {
+    val source = "date_gen_observations"
+    val mv     = "date_gen_observations_mv"
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    sql(s"CREATE TABLE $source (k INT, ts TIMESTAMP) USING DELTA")
+    sql(s"""INSERT INTO $source VALUES (1, TIMESTAMP '2024-01-02 23:59:59.999999'),
+      |(2, TIMESTAMP '2024-01-04 00:00:00'), (3, NULL)""".stripMargin)
+    val query = s"""WITH clock AS (SELECT CAST('2024-01-06 00:00:00.123456' AS TIMESTAMP) AS t),
+      |eligible AS (SELECT e.* FROM $source e CROSS JOIN clock WHERE CAST(e.ts AS TIMESTAMP) <= clock.t),
+      |bounds AS (SELECT MIN(TO_DATE(CAST(e.ts AS TIMESTAMP))) AS lo, MAX(clock.t) AS hi
+      |  FROM eligible e CROSS JOIN clock),
+      |dates AS (SELECT date_format(g.d, 'yyyyMMdd') AS day_key, CAST(g.d AS TIMESTAMP) AS midnight, g.d
+      |  FROM bounds b LATERAL VIEW EXPLODE(SEQUENCE(b.lo, TO_DATE(b.hi), INTERVAL 1 DAY)) g AS d),
+      |windows AS (SELECT k, TO_DATE(ts) AS lo, TO_DATE(LEAST(ts + INTERVAL 60 HOURS, hi)) AS hi
+      |  FROM eligible CROSS JOIN bounds),
+      |candidates AS (SELECT k, EXPLODE(SEQUENCE(lo, hi, INTERVAL 1 DAY)) AS d FROM windows)
+      |SELECT c.k, d.day_key, d.midnight FROM candidates c JOIN dates d ON d.d = c.d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect(mv, query)
+    sql(s"DELETE FROM $source WHERE k = 1")
+    sql(s"""INSERT INTO $source VALUES (1, TIMESTAMP '2024-01-05 13:15:00'),
+      |(4, TIMESTAMP '2024-01-06 00:00:00.123456'), (5, TIMESTAMP '2024-01-06 00:00:00.123457')""".stripMargin)
+    RefreshProfileCatalog.removeAll(spark)
+    refreshMv(mv)
+    RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+    assertMvCorrect(mv, query)
+  }
 }
 
 class SparkDateGeneratorCdfIntegrationSpec       extends SparkDateGeneratorScenarios with CdfMode

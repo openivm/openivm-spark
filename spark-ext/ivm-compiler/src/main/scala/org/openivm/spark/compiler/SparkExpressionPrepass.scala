@@ -10,6 +10,7 @@ import org.apache.spark.sql.catalyst.analysis.{
   FunctionRegistry,
   UnresolvedAttribute,
   UnresolvedFunction,
+  UnresolvedGenerator,
   UnresolvedStar
 }
 import org.apache.spark.sql.catalyst.expressions.{
@@ -27,7 +28,8 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.{NaturalJoin, UsingJoin}
-import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan, Project, UnresolvedWith}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Generate, Join, LogicalPlan, Project, SubqueryAlias, UnresolvedWith}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.types.{ArrayType, DateType, StringType, TimestampType}
 import org.openivm.spark.compiler.SparkExpressionMarker._
 
@@ -112,7 +114,8 @@ private[spark] object SparkExpressionPrepass {
   ): Prepared = {
     val markers    = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
     val targets    = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
-    val generators = mutable.ArrayBuffer.empty[(UnresolvedFunction, UnresolvedFunction)]
+    val generators = mutable.LinkedHashMap.empty[Span, String]
+    var hasGlobalAggregate = false
     lazy val dateGenerators: Set[(Int, Int)] = {
       val spans   = mutable.Set.empty[(Int, Int)]
       val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
@@ -131,6 +134,10 @@ private[spark] object SparkExpressionPrepass {
       def collectPlan(plan: LogicalPlan): Unit = {
         if (!visited.containsKey(plan)) {
           visited.put(plan, java.lang.Boolean.TRUE)
+          plan match {
+            case a: Aggregate if a.groupingExpressions.isEmpty => hasGlobalAggregate = true
+            case _ =>
+          }
           plan.expressions.foreach(collectExpression)
           plan.children.foreach(collectPlan)
           plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(collectPlan)
@@ -323,6 +330,43 @@ private[spark] object SparkExpressionPrepass {
 
     var nextScope    = 0
     val visitedPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+
+    def nativeDateBound(expr: Expression): Option[String] = expr match {
+      case a: UnresolvedAttribute =>
+        val span = expressionSpan(sql, a)
+        Some(sql.substring(span.start, span.end))
+      case c: Cast if c.dataType == DateType =>
+        nativeDateBound(c.child).map(arg => s"CAST($arg AS DATE)")
+      case f: UnresolvedFunction
+          if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("to_date") && f.arguments.size == 1 &&
+            !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls =>
+        nativeDateBound(f.arguments.head).map(arg => s"CAST($arg AS DATE)")
+      case _ => None
+    }
+
+    def dailySeries(generator: Expression): Option[String] = {
+      for {
+        start <- generator.origin.startIndex
+        stop  <- generator.origin.stopIndex if dateGenerators.contains((start, stop))
+        sequence <- generator.children.toList match {
+          case (f: UnresolvedFunction) :: Nil
+              if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("sequence") && f.arguments.size == 3 &&
+                !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls => Some(f)
+          case _ => None
+        }
+        step = expressionSpan(sql, sequence.arguments(2))
+        if sql.substring(step.start, step.end).trim.matches("(?i)INTERVAL(?:\\s*'1'|\\s+1)\\s+DAY")
+        lo <- nativeDateBound(sequence.arguments.head)
+        hi <- nativeDateBound(sequence.arguments(1))
+      } yield {
+        if (!hasGlobalAggregate && generator.isInstanceOf[UnresolvedFunction] &&
+            sequence.arguments.take(2).forall(_.isInstanceOf[UnresolvedAttribute])) {
+          val bounds = Seq(lo, hi).map(arg => markers.encode(Seq(arg), DateBound)(_.head))
+          s"CAST(UNNEST(GENERATE_SERIES(${bounds.mkString(", ")}, to_days(1))) AS DATE)"
+        } else markers.dailyDateSeries(lo, hi)
+      }
+    }
+
     def expressions(expr: Expression, scope: Int): Unit = expr match {
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
         val span = expressionSpan(sql, alias.child)
@@ -336,23 +380,9 @@ private[spark] object SparkExpressionPrepass {
       case explode: UnresolvedFunction
           if explode.nameParts.size == 1 && explode.nameParts.head.equalsIgnoreCase("explode") &&
             explode.arguments.size == 1 && !explode.isDistinct && explode.filter.isEmpty && !explode.ignoreNulls &&
-            explode.origin.startIndex.isDefined && explode.origin.stopIndex.isDefined &&
-            dateGenerators.contains((explode.origin.startIndex.get, explode.origin.stopIndex.get)) =>
-        explode.arguments.head match {
-          case sequence: UnresolvedFunction
-              if sequence.nameParts.size == 1 && sequence.nameParts.head.equalsIgnoreCase("sequence") &&
-                sequence.arguments.size == 3 && sequence.arguments
-                  .take(2)
-                  .forall(_.isInstanceOf[UnresolvedAttribute]) &&
-                !sequence.isDistinct && sequence.filter.isEmpty && !sequence.ignoreNulls &&
-                sql
-                  .substring(
-                    expressionSpan(sql, sequence.arguments(2)).start,
-                    expressionSpan(sql, sequence.arguments(2)).end
-                  )
-                  .trim
-                  .matches("(?i)INTERVAL(?:\\s*'1'|\\s+1)\\s+DAY") =>
-            generators += ((explode, sequence))
+            explode.origin.startIndex.isDefined && explode.origin.stopIndex.isDefined =>
+        dailySeries(explode) match {
+          case Some(series) => generators.update(expressionSpan(sql, explode), series)
           case _ => explode.children.foreach(child => expressions(child, scope))
         }
       case branch: CaseWhen
@@ -411,6 +441,41 @@ private[spark] object SparkExpressionPrepass {
         visitedPlans.put(plan, java.lang.Boolean.TRUE)
         val scope = nextScope
         nextScope += 1
+        plan match {
+          case project: Project =>
+            project.child match {
+              case gen: Generate if !gen.outer && gen.generatorOutput.size == 1 =>
+                val relation = gen.child match {
+                  case a: SubqueryAlias if a.child.isInstanceOf[UnresolvedRelation] => Some(a)
+                  case r: UnresolvedRelation => Some(r)
+                  case _ => None
+                }
+                for {
+                  g <- Option(gen.generator).collect {
+                    case f: UnresolvedGenerator if f.name == FunctionIdentifier("explode") => f
+                  }
+                  alias <- gen.qualifier
+                  name = gen.generatorOutput.head.name
+                  if !project.projectList.exists(_.exists {
+                    case a: UnresolvedAttribute =>
+                      a.nameParts.map(normalized) != Seq(alias, name).map(normalized)
+                    case _: UnresolvedStar | _: SubqueryExpression => true
+                    case _ => false
+                  })
+                  input <- relation
+                  from <- input.origin.startIndex
+                  end <- input.origin.stopIndex
+                  stop <- gen.origin.stopIndex
+                  series <- dailySeries(g)
+                } {
+                  def quoted(s: String): String = "\"" + s.replace("\"", "\"\"") + "\""
+                  val source = sql.substring(from, end + 1)
+                  generators.update(Span(from, stop + 1), s"(SELECT $series AS ${quoted(name)} FROM $source) AS ${quoted(alias)}")
+                }
+              case _ =>
+            }
+          case _ =>
+        }
         plan.expressions.foreach(expr => expressions(expr, scope))
         plan.children.foreach(plans)
         plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(plans)
@@ -491,22 +556,7 @@ private[spark] object SparkExpressionPrepass {
         targetEnd = span.end
       }
     }
-    val generatorEdits = generators
-      .groupBy { case (explode, _) => expressionSpan(sql, explode) }
-      .toSeq
-      .sortBy(_._1.start)
-      .map(_._2.head)
-      .map { case (explode, sequence) =>
-        val bounds = sequence.arguments.take(2).map { arg =>
-          val span      = expressionSpan(sql, arg)
-          val arguments = mutable.ArrayBuffer.empty[String]
-          val body      = template(sql, arg, span, arguments, caseSensitive, nativeInput)
-          markers.encode(arguments.toSeq, DateBound)(body)
-        }
-        expressionSpan(sql, explode) ->
-          s"CAST(UNNEST(GENERATE_SERIES(${bounds.mkString(", ")}, to_days(1))) AS DATE)"
-      }
-    val edits  = (replacements ++ generatorEdits).sortBy(_._1.start)
+    val edits  = (replacements ++ generators).sortBy(_._1.start)
     var cursor = 0
     val output = new StringBuilder
     edits.foreach { case (span, encoded) =>
