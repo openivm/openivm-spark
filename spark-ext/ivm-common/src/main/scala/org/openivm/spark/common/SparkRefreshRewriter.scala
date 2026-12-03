@@ -376,6 +376,42 @@ object SparkRefreshRewriter {
     }
   }
 
+  private val AffectedViewIdent = """(?:`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)"""
+
+  private def affectedViewName(raw: String): Option[String] =
+    Some(raw.stripPrefix("`").stripSuffix("`").replace("``", "`"))
+      .filter(_.toLowerCase(java.util.Locale.ROOT).startsWith("openivm_affected_"))
+
+  /** Name of the `openivm_affected_*` temp view a refresh statement creates. */
+  private[spark] def affectedViewCreated(sql: String): Option[String] =
+    ("""(?is)^\s*CREATE\s+OR\s+REPLACE\s+TEMPORARY\s+VIEW\s+(""" + AffectedViewIdent + """)\s+AS\b""").r
+      .findFirstMatchIn(sql)
+      .flatMap(m => affectedViewName(m.group(1)))
+
+  /** Name of the `openivm_affected_*` temp view a refresh statement drops. */
+  private[spark] def affectedViewDropped(sql: String): Option[String] =
+    ("""(?is)^\s*DROP\s+VIEW\s+(?:IF\s+EXISTS\s+)?(""" + AffectedViewIdent + """)\s*$""").r
+      .findFirstMatchIn(sql)
+      .flatMap(m => affectedViewName(m.group(1)))
+
+  /** Add `BROADCAST` hints for measured-small affected-key views to every
+    * SELECT block that reads them, including `EXISTS` probe subqueries.
+    */
+  private[spark] def injectAffectedKeyBroadcastHints(sql: String, views: Set[String]): String = {
+    val names = views.map(normalizeSqlIdentifier)
+    if (names.isEmpty || !names.exists(n => sql.toLowerCase(java.util.Locale.ROOT).contains(n))) sql
+    else {
+      val edits = selectKeywordOffsets(sql).flatMap { selectIdx =>
+        val block   = sql.substring(selectIdx, selectBlockEnd(sql, selectIdx))
+        val aliases = broadcastAliasesInBlock(block, names)
+        val hint    = s" /*+ BROADCAST(${aliases.mkString(", ")}) */"
+        if (aliases.isEmpty || block.contains(hint.trim)) None
+        else Some(selectIdx + "SELECT".length -> hint)
+      }
+      replaceSqlRanges(sql, edits.map { case (offset, text) => (offset, offset, text) })
+    }
+  }
+
   private[spark] def planSkewFanoutDeltaBroadcasts(
       facts: WorkloadFacts,
       maxDeltaRows: Long,

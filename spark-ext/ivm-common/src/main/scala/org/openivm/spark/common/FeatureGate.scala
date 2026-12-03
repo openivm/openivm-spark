@@ -320,6 +320,26 @@ object FeatureGate {
     */
   val SelectiveBroadcastEnabledKey: String = "spark.openivm.refresh.selectiveBroadcast.enabled"
 
+  /** Broadcast the refresh's affected-key relation into the probes that read it.
+    *
+    * Recompute refreshes create an `openivm_affected_<view>` temp view of the
+    * keys touched by the source deltas and probe the old target and the full
+    * view body with `EXISTS (SELECT 1 FROM openivm_affected_<view> ...)`.
+    * Plan-time broadcast is disabled for those statements, so Spark plans the
+    * probe as a sort-merge semi join that shuffles and sorts the whole base
+    * relation. When this gate is ON (default) the executor caches the affected
+    * view as soon as it is created, measures its actual row count and size,
+    * and, when both are within [[AffectedKeyBroadcastMaxRowsKey]] and the
+    * adaptive broadcast budget, adds `BROADCAST` hints for it to every later
+    * statement of the same refresh. The join result is unchanged.
+    */
+  val AffectedKeyBroadcastEnabledKey: String = "spark.openivm.refresh.affectedKeyBroadcast.enabled"
+
+  /** Largest measured affected-key row count that may be broadcast. */
+  val AffectedKeyBroadcastMaxRowsKey: String = "spark.openivm.refresh.affectedKeyBroadcast.maxRows"
+
+  val AffectedKeyBroadcastDefaultMaxRows: Long = 1000000L
+
   /** Inject exact semi-join prefilters into JOIN_DELTA `full_source` CTEs.
     *
     * OpenIVM's range-join delta programs can materialise a full base-table CTE
@@ -680,6 +700,17 @@ object FeatureGate {
 
   def selectiveBroadcastEnabled(spark: SparkSession): Boolean =
     selectiveBroadcastEnabled(spark.sparkContext.getConf)
+
+  def affectedKeyBroadcastEnabled(conf: SparkConf): Boolean =
+    boolConf(conf, AffectedKeyBroadcastEnabledKey, default = true)
+
+  def affectedKeyBroadcastEnabled(spark: SparkSession): Boolean =
+    affectedKeyBroadcastEnabled(spark.sparkContext.getConf)
+
+  def affectedKeyBroadcastMaxRows(conf: SparkConf): Long =
+    scala.util
+      .Try(conf.getLong(AffectedKeyBroadcastMaxRowsKey, AffectedKeyBroadcastDefaultMaxRows))
+      .getOrElse(AffectedKeyBroadcastDefaultMaxRows)
 
   def semiJoinPruneEnabled(conf: SparkConf): Boolean =
     boolConf(conf, SemiJoinPruneEnabledKey, default = true)

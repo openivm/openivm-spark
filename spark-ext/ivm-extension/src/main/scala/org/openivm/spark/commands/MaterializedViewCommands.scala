@@ -7119,6 +7119,7 @@ case class RefreshMaterializedViewCommand(
       var fusedScratchView: Option[String]               = None
       var fusedScratchRecordedForCascade: Boolean        = false
       var materializedWindowAffectedView: Option[String] = None
+      val affectedKeyBroadcastViews                      = scala.collection.mutable.LinkedHashSet[String]()
       var cascadeProducedChanges: Boolean                = true
       lazy val filteredBackingCascade: Boolean =
         meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, sqlIdent(name))
@@ -7718,14 +7719,40 @@ case class RefreshMaterializedViewCommand(
                 Some(s"refresh_id=$refreshId;action_id=$order:0:$segment;attempt=0;credit_ns=0$lineage")
               else None
 
+            def trackAffectedKeyBroadcastView(executed: String): Unit =
+              if (FeatureGate.affectedKeyBroadcastEnabled(spark)) {
+                SparkRefreshRewriter.affectedViewDropped(executed).foreach(affectedKeyBroadcastViews -= _)
+                SparkRefreshRewriter.affectedViewCreated(executed).foreach { view =>
+                  affectedKeyBroadcastViews -= view
+                  try {
+                    spark.catalog.cacheTable(view)
+                    val df    = spark.table(view)
+                    val rows  = df.count()
+                    val bytes = df.queryExecution.optimizedPlan.stats.sizeInBytes
+                    val budget = FeatureGate.adaptiveBroadcastThresholdBytes(
+                      spark.sparkContext.getConf,
+                      spark.conf.getOption("spark.sql.autoBroadcastJoinThreshold").flatMap(v => scala.util.Try(v.toLong).toOption)
+                    )
+                    if (rows <= FeatureGate.affectedKeyBroadcastMaxRows(spark.sparkContext.getConf) && bytes <= BigInt(budget))
+                      affectedKeyBroadcastViews += view
+                    else spark.catalog.uncacheTable(view)
+                  } catch {
+                    case NonFatal(_) =>
+                      try spark.catalog.uncacheTable(view)
+                      catch { case NonFatal(_) => () }
+                  }
+                }
+              }
+
             def executeSqlRowsAt(
-                sql: String,
+                rawSql: String,
                 stmtIdx: Int,
                 fullDomainCdfMerge: Boolean = false,
                 sourceIndex: Option[Int] = None,
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1"
             ): Array[Row] = {
+              val sql = SparkRefreshRewriter.injectAffectedKeyBroadcastHints(rawSql, affectedKeyBroadcastViews.toSet)
               advanceStmtCounterPast(stmtIdx)
               val kind =
                 if (fullDomainCdfMerge) "global_window_cdf_merge" else RefreshPerf.classify(sql, viewDeltaPath)
@@ -7773,6 +7800,7 @@ case class RefreshMaterializedViewCommand(
                       result -> rows
                     }
                     sqlLog.recordExecutedStatement(sql)
+                    trackAffectedKeyBroadcastView(sql)
                     recordPlanMetrics(df, kind)
                     val ms = (System.nanoTime() - t0) / 1000000L
                     sqlLog.record("rewritten_stmt", qOrder, 0, kind, sql, ms)
@@ -9097,6 +9125,10 @@ case class RefreshMaterializedViewCommand(
             try spark.catalog.uncacheTable(affectedView)
             catch { case _: Throwable => () }
             try spark.catalog.dropTempView(affectedView)
+            catch { case _: Throwable => () }
+          }
+          affectedKeyBroadcastViews.foreach { view =>
+            try spark.catalog.uncacheTable(view)
             catch { case _: Throwable => () }
           }
           // emitEnd() above already flushed sqlLog, but drop_cleanup rows
