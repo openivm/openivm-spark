@@ -9820,11 +9820,18 @@ case class RefreshMaterializedViewCommand(
     // Native snapshot names use the public MV name, including for backing-table layouts.
     val view          = name.table.replace("`", "``")
     val targetRef     = MvCommandHelper.sqlIdent(targetId)
-    val targetColumns = spark.table(targetRef).columns.toSeq.map(quoteCol).mkString(", ")
+    val targetSchema  = spark.table(targetRef).schema
+    val targetColumns = targetSchema.fieldNames.toSeq.map(quoteCol).mkString(", ")
+    val diffWritable =
+      FeatureGate.windowDiffWriteEnabled(spark) && targetSchema.nonEmpty &&
+        targetSchema.forall(field => RowOrdering.isOrderable(field.dataType)) &&
+        !targetSchema.fieldNames.exists(_.toLowerCase(java.util.Locale.ROOT).startsWith("__openivm_diff_"))
     val directSql =
-      s"""|INSERT INTO delta.`$escapedLocation`
-          |REPLACE WHERE $predicate
-          |SELECT * FROM `openivm_new_$view`""".stripMargin
+      if (diffWritable) windowDiffMergeSql(escapedLocation, view, targetSchema.fieldNames.toSeq, predicate)
+      else
+        s"""|INSERT INTO delta.`$escapedLocation`
+            |REPLACE WHERE $predicate
+            |SELECT * FROM `openivm_new_$view`""".stripMargin
     val escapedDeltaPath = viewDeltaPath.replace("`", "``")
     val cascadeSql =
       s"""|INSERT INTO delta.`$escapedLocation`
@@ -9833,6 +9840,46 @@ case class RefreshMaterializedViewCommand(
           |FROM delta.`$escapedDeltaPath`
           |WHERE `openivm_multiplicity` > 0""".stripMargin
     WindowSinglePassWrite(directSql, cascadeSql)
+  }
+
+  /** MERGE only the rows whose multiplicity differs between the affected
+    * partitions' current rows and their recomputed snapshot. Every copy of a
+    * changed row is deleted and its new copies are inserted, so duplicates stay
+    * exact. Rows carry their partition columns, so a changed row can only match
+    * target rows inside the affected partitions. The recomputed snapshot is read
+    * once: each changed row explodes into one delete marker (ordinal 0) plus one
+    * insert per new copy.
+    */
+  private def windowDiffMergeSql(
+      escapedLocation: String,
+      view: String,
+      columns: Seq[String],
+      predicate: String
+  ): String = {
+    val cols    = columns.map(quoteCol)
+    val colList = cols.mkString(", ")
+    val ord     = "__openivm_diff_ord"
+    val sign    = "__openivm_diff_sign"
+    val newCnt  = "__openivm_diff_new"
+    s"""|MERGE INTO delta.`$escapedLocation` AS v
+        |USING (
+        |  SELECT $colList, $ord = 0 AS __openivm_diff_delete
+        |  FROM (
+        |    SELECT $colList, CAST(SUM(CASE WHEN $sign > 0 THEN 1 ELSE 0 END) AS BIGINT) AS $newCnt
+        |    FROM (
+        |      SELECT $colList, 1 AS $sign FROM `openivm_new_$view`
+        |      UNION ALL
+        |      SELECT $colList, -1 AS $sign FROM delta.`$escapedLocation` WHERE $predicate
+        |    ) AS s
+        |    GROUP BY $colList
+        |    HAVING SUM($sign) <> 0
+        |  ) AS c
+        |  LATERAL VIEW explode(sequence(CAST(0 AS BIGINT), $newCnt)) e AS $ord
+        |) AS d
+        |ON d.__openivm_diff_delete AND ${cols.map(c => s"v.$c <=> d.$c").mkString(" AND ")}
+        |WHEN MATCHED THEN DELETE
+        |WHEN NOT MATCHED AND NOT d.__openivm_diff_delete THEN
+        |  INSERT ($colList) VALUES (${cols.map(c => s"d.$c").mkString(", ")})""".stripMargin
   }
 
   private def buildWindowCascadeMergeShape(
