@@ -70,7 +70,7 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
       assertMvCorrect("cgrc_totals_proj", downstreamSql)
     }
 
-    it("reuses a fan-in recompute for strict target and downstream bags including a null key") {
+    it("reuses only the current fan-in snapshots for the strict target and its downstream") {
       val tables = (1 to 3).map(i => s"cgrc_wide_src_$i")
       tables.zipWithIndex.foreach { case (table, index) =>
         sql(s"CREATE TABLE $table (region STRING, amount INT) USING DELTA")
@@ -90,17 +90,27 @@ abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("
       sql(s"DELETE FROM ${tables(0)} WHERE region IS NULL")
       sql(s"INSERT INTO ${tables(1)} VALUES (NULL, 30)")
       sql(s"INSERT INTO ${tables(2)} VALUES (NULL, 30)")
-      val receipt = sql(s"REFRESH MATERIALIZED VIEW cgrc_wide EXPECT QUERY HASH '$hash' IF EXISTS").head()
-      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
-      val refreshId = receipt.getAs[String]("refresh_id")
-      val staged = sql("SHOW OPENIVM QUERY LOG").collect().count { row =>
-        val text = row.getString(9)
-        row.getString(0) == refreshId && text.startsWith("CREATE TABLE delta.") && text.contains("-recompute-")
+      def refreshAndCheck(): Unit = {
+        val receipt = sql(s"REFRESH MATERIALIZED VIEW cgrc_wide EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+        val refreshId = receipt.getAs[String]("refresh_id")
+        val staged = sql("SHOW OPENIVM QUERY LOG").collect().count { row =>
+          val text = row.getString(9)
+          row.getString(0) == refreshId && text.startsWith("CREATE TABLE delta.") && text.contains("-recompute-")
+        }
+        staged shouldBe 2
+        refreshChain("cgrc_wide_leaf")
+        assertMvCorrect("cgrc_wide", expected)
+        assertMvCorrect("cgrc_wide_leaf", expected)
       }
-      staged shouldBe 2
-      refreshChain("cgrc_wide_leaf")
-      assertMvCorrect("cgrc_wide", expected)
-      assertMvCorrect("cgrc_wide_leaf", expected)
+      refreshAndCheck()
+
+      sql("CREATE OR REPLACE TEMPORARY VIEW openivm_affected_cgrc_wide AS SELECT 'foreign' AS region")
+      sql("CREATE OR REPLACE TEMPORARY VIEW openivm_new_cgrc_wide AS SELECT 'foreign' AS region, 999L AS amount")
+      tables.zipWithIndex.foreach { case (table, index) =>
+        sql(s"INSERT INTO $table VALUES ('second', ${50 + index})")
+      }
+      refreshAndCheck()
     }
   }
 }
