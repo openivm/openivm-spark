@@ -153,10 +153,19 @@ abstract class SimpleProjectionSCD2RangeJoinRecomputeScenarios
         """INSERT INTO spsj_daily_market VALUES
           |  (DATE'2017-04-11', 'AAA', 102.0, 103.0, 101.5, 1100),
           |  (DATE'2018-01-02', 'AAA', 110.0, 112.0, 109.0, 1200),
+          |  (DATE'2018-01-02', 'AAA', 110.0, 112.0, 109.0, 1200),
           |  (DATE'2019-08-16', 'BBB', 201.0, 206.0, 199.0, 2100)""".stripMargin
       )
 
-      sql("REFRESH MATERIALIZED VIEW spsj_mv").collect()
+      val receipt = sql("REFRESH MATERIALIZED VIEW spsj_mv").head()
+      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      val refreshId = receipt.getAs[String]("refresh_id")
+      val statements = sql("SHOW OPENIVM QUERY LOG")
+        .collect()
+        .filter(_.getString(0) == refreshId)
+        .flatMap(r => Option(r.getString(9)))
+      statements.count(s => s.startsWith("INSERT INTO ") && s.contains("`spsj_mv`")) shouldBe 1
+      statements.exists(s => s.startsWith("MERGE INTO ") && s.contains("WHEN NOT MATCHED THEN INSERT")) shouldBe false
       assertMvCorrect("spsj_mv", MarketHistorySql)
 
       // ── BATCH 3: a row whose SCD2 version-window expands to MULTIPLE

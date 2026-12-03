@@ -496,6 +496,30 @@ object SparkRefreshRewriter {
     tailRe.findFirstMatchIn(tail).isDefined
   }
 
+  private[spark] def recomputeInsertAsAppend(sql: String, targetId: TableIdentifier): Option[String] = {
+    import java.util.regex.Pattern.quote
+
+    val stmt   = stripExecutionMarker(sql).trim
+    val target = backtickMvName(targetId)
+    val header = s"(?is)^MERGE\\s+INTO\\s+${quote(target)}\\s+AS\\s+v\\s+USING\\s*\\(".r
+    val start  = header.findFirstMatchIn(stmt).map(_.end - 1).getOrElse(return None)
+    val end    = findMatchingCloseParen(stmt, start)
+    if (end < 0) return None
+    val identifier = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
+    val list       = s"$identifier(?:\\s*,\\s*$identifier)*"
+    val refs       = s"d\\.$identifier(?:\\s*,\\s*d\\.$identifier)*"
+    val tail = (s"(?is)^\\s+AS\\s+d\\s+ON\\s+FALSE\\s+WHEN\\s+NOT\\s+MATCHED\\s+THEN\\s+" +
+      s"INSERT\\s*\\(($list)\\)\\s+VALUES\\s*\\(($refs)\\)\\s*$$").r
+    stmt.substring(end + 1) match {
+      case tail(columns, values) =>
+        val names     = identifier.r.findAllIn(columns).toList
+        val projected = s"d\\.($identifier)".r.findAllMatchIn(values).map(_.group(1)).toList
+        if (names != projected) None
+        else Some(s"INSERT INTO $target ($columns) SELECT $values FROM ${stmt.substring(start, end + 1)} AS d")
+      case _ => None
+    }
+  }
+
   /** True iff `sql` is any `MERGE INTO …` statement (after stripping our
     * execution marker). Used by `MaterializedViewCommands` to wrap *every*
     * openivm-emitted MERGE in a per-statement plan-time broadcast disable

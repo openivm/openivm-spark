@@ -8140,7 +8140,10 @@ case class RefreshMaterializedViewCommand(
                             }
                         }
                       } else None
-                    val applySql = atomicSql.getOrElse(sql)
+                    val append =
+                      if (atomicSql.isEmpty) SparkRefreshRewriter.recomputeInsertAsAppend(sql, mergeTargetId)
+                      else None
+                    val applySql = atomicSql.orElse(append).getOrElse(sql)
                     val sqlForExec = fusedView match {
                       case Some(view) =>
                         SparkRefreshRewriter.substituteViewDeltaPath(applySql, viewDeltaPath, s"global_temp`.`$view")
@@ -8173,7 +8176,16 @@ case class RefreshMaterializedViewCommand(
                     val dispatchRule =
                       if (sqlForExec == sql) "strip-execution-marker@1"
                       else "strip-execution-marker@1,substitute-cached-view-delta@1"
-                    if (SparkRefreshRewriter.isMergeStatement(sqlForExec)) {
+                    if (append.nonEmpty) {
+                      withPlanTimeBroadcastDisabled {
+                        executeSqlAt(
+                          sqlForExec,
+                          stmtIdx,
+                          sourceIndex = directSourceIndex,
+                          sourceDispatchRule = "append-unmatched-recompute@1"
+                        )
+                      }
+                    } else if (SparkRefreshRewriter.isMergeStatement(sqlForExec)) {
                       withPlanTimeBroadcastDisabled {
                         executeSqlAt(sqlForExec, stmtIdx, sourceIndex = directSourceIndex)
                       }
