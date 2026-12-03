@@ -73,6 +73,25 @@ class SparkSessionAccessSpec extends AnyFunSpec with Matchers with BeforeAndAfte
       }
       session.catalog.tableExists("isolated_only") shouldBe false
     }
+    it("scopes SQL conf to the clone and restores it on success and failure") {
+      val key     = "spark.sql.optimizer.expressionProjectionCandidateLimit"
+      val session = spark.newSession()
+      session.conf.set(key, "7")
+      var inside = Option.empty[(String, String)]
+      SparkSessionAccess.withIsolatedSession(session, Map(key -> "1")) { clone =>
+        inside = Some(clone.conf.get(key) -> session.conf.get(key))
+      }
+      inside shouldBe Some("1" -> "7")
+      session.conf.get(key) shouldBe "7"
+      var leaked: SparkSession = null
+      an[IllegalStateException] should be thrownBy
+        SparkSessionAccess.withIsolatedSession(session, Map(key -> "1")) { clone =>
+          leaked = clone
+          throw new IllegalStateException("refresh failed")
+        }
+      leaked.conf.get(key) shouldBe "7"
+      session.conf.get(key) shouldBe "7"
+    }
   }
 }
 

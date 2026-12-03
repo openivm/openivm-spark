@@ -11,6 +11,7 @@
 package org.apache.spark.sql.openivm
 
 import org.apache.spark.sql.SparkSession
+import org.openivm.spark.common.RefreshSqlConf
 
 object SparkSessionAccess {
 
@@ -57,4 +58,21 @@ object SparkSessionAccess {
       body(cloned)
     }
   }
+
+  /** [[withIsolatedSession]] with `sqlConf` set on the clone for the duration of `body` and the
+    * clone's prior values restored afterwards, whether `body` succeeds or fails.
+    */
+  def withIsolatedSession[A](spark: SparkSession, sqlConf: Map[String, String])(body: SparkSession => A): A =
+    withIsolatedSession(spark) { cloned =>
+      val prior = sqlConf.keys.map(k => k -> cloned.conf.getOption(k)).toList
+      try {
+        sqlConf.foreach { case (k, v) => cloned.conf.set(k, v) }
+        RefreshSqlConf.logEffective(sqlConf.keys.map(k => k -> cloned.conf.get(k)))
+        body(cloned)
+      } finally
+        prior.foreach {
+          case (k, Some(v)) => cloned.conf.set(k, v)
+          case (k, None)    => cloned.conf.unset(k)
+        }
+    }
 }

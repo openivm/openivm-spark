@@ -234,4 +234,14 @@ class FeatureGateSpec extends AnyFunSpec with Matchers {
       FeatureGate.autoCompactSupported(Seq("region", "day", "sku")) shouldBe true
     }
   }
+
+  describe("RefreshSqlConf.overrides") {
+    it("strips the refresh prefix and keeps only spark.sql keys") {
+      val conf = new SparkConf(false)
+        .set(RefreshSqlConf.Prefix + "spark.sql.optimizer.expressionProjectionCandidateLimit", "1")
+        .set(RefreshSqlConf.Prefix + "spark.driver.memory", "1g")
+        .set("spark.sql.shuffle.partitions", "4")
+      RefreshSqlConf.overrides(conf) shouldBe Map("spark.sql.optimizer.expressionProjectionCandidateLimit" -> "1")
+    }
+  }
 }

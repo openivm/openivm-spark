@@ -4884,7 +4884,8 @@ case class RefreshMaterializedViewCommand(
             OpenIvmMetrics.RefreshInflight.incrementAndGet()
             try {
               DriverHeavyOperationAdmission.withPermit(spark, "refresh") {
-                org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { cloned =>
+                org.apache.spark.sql.openivm.SparkSessionAccess
+                  .withIsolatedSession(spark, RefreshSqlConf.overrides(spark.sparkContext.getConf)) { cloned =>
                   val baselineSources = currentMeta
                     .filter(m =>
                       policyChange.nonEmpty && m.refreshPolicy == RefreshPolicy.Full &&
