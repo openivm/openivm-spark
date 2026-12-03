@@ -59,6 +59,14 @@ require_env TF_STATE_STORAGE_ACCOUNT_NAME
 require_env TF_STATE_STORAGE_ACCOUNT_CONTAINER
 require_env TF_STATE_STORAGE_ACCOUNT_KEY
 
+if [[ "$ACTION" == "apply" || "$ACTION" == "plan" || "$ACTION" == "destroy" ]]; then
+  require_env TF_VAR_vm_image_version
+  if [[ ! "$TF_VAR_vm_image_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "ERROR: TF_VAR_vm_image_version must be an approved explicit Azure image version, not latest." >&2
+    exit 1
+  fi
+fi
+
 if ! command -v terraform >/dev/null 2>&1; then
   echo "ERROR: terraform not found. Run contrib/bootstrap-dev-env.sh first." >&2
   exit 1
@@ -128,6 +136,9 @@ terraform -chdir="$TF_DIR" init -reconfigure \
 # but Terraform still requires the variable to be set — pass a placeholder).
 RUNNER_TOKEN="unused"
 if [[ "$ACTION" == "apply" ]]; then
+  echo "WARNING: apply mints a new registration token, changing VMSS custom_data." >&2
+  echo "The pinned module uses Automatic model upgrades, which may disrupt all instances at once." >&2
+  echo "Review the maintenance/drain and image boot-verification procedure before approving." >&2
   RUNNER_TOKEN="$(mint_runner_token)"
 fi
 
@@ -142,7 +153,7 @@ TF_VARS=(
 case "$ACTION" in
   apply)
     echo "=== terraform apply ==="
-    terraform -chdir="$TF_DIR" apply -auto-approve "${TF_VARS[@]}"
+    terraform -chdir="$TF_DIR" apply "${TF_VARS[@]}"
     echo ""
     echo "=== terraform outputs ==="
     terraform -chdir="$TF_DIR" output
@@ -157,6 +168,7 @@ case "$ACTION" in
     terraform -chdir="$TF_DIR" destroy -auto-approve "${TF_VARS[@]}"
     ;;
   plan)
+    echo "NOTE: plan uses a placeholder token; apply produces a different custom_data plan with a fresh token." >&2
     terraform -chdir="$TF_DIR" plan "${TF_VARS[@]}"
     ;;
   output|outputs)

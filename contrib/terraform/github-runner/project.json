@@ -1,0 +1,20 @@
+{
+  "name": "github-runner",
+  "$schema": "../../../node_modules/nx/schemas/project-schema.json",
+  "projectType": "application",
+  "targets": {
+    "test": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "cwd": "contrib/terraform/github-runner",
+        "parallel": false,
+        "commands": [
+          "terraform fmt -check -recursive",
+          "terraform init -backend=false -input=false",
+          "terraform test"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  cloudInit,
+  hardened,
+  bootstrapContracts,
+  sha256,
+  guestScript,
+  GuestNotReady,
+  listenerVersionProbe,
+} from './bootstrap.js';
+import { NativeProviders } from './providers.js';
+import type { Options, RecordState } from './remediation.js';
+
+const config = {
+  GH_REPO: 'https://github.com/fixture/repository',
+  RUNNER_LABELS: 'fixture-one,fixture-two',
+  RUNNER_VERSION: '2.331.0',
+  RUNNER_USER: 'fixture-user',
+};
+test('rendering permits only the fingerprinted safe variant to receive registration credentials', () => {
+  const token = 'fixture-short-lived-registration-token';
+  const rendered = cloudInit(config, token);
+  const script = rendered.match(/    content: ([A-Za-z0-9+/=]+)\n/)![1]!;
+  assert.equal(sha256(Buffer.from(script, 'base64').toString()), bootstrapContracts.safe.hash);
+  for (const [key, value] of Object.entries(config))
+    assert.ok(rendered.includes(`${key}=${value}`));
+  const legacy = readFileSync(
+    new URL('./templates/bootstrap-github-runner.sh', import.meta.url),
+    'utf8',
+  );
+  assert.throws(
+    () => cloudInit(config, token, legacy),
+    (error) => error instanceof Error && !error.message.includes(token),
+  );
+  assert.throws(() => cloudInit(config, token, hardened + '\nset -x'), /verified/);
+  assert.ok(
+    cloudInit({ ...config, RUNNER_VERSION: '2.332.0' }, token).includes('RUNNER_VERSION=2.332.0'),
+  );
+  assert.throws(() => cloudInit({ ...config, RUNNER_VERSION: '2.330.0' }, token), /verified/);
+});
+
+function runRegistration(status: number) {
+  const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
+  mkdirSync(root, { recursive: true });
+  const token = 'fixture-short-lived-registration-token';
+  const log = join(root, 'calls.jsonl'),
+    envFile = join(root, 'runner.env');
+  const sudoHelper = join(root, 'sudo.mjs'),
+    configHelper = join(root, 'config.mjs');
+  writeFileSync(envFile, `GH_RUNNER_TOKEN=${token}\nRUNNER_LABELS=${config.RUNNER_LABELS}\n`, {
+    mode: 0o600,
+  });
+  writeFileSync(join(root, '.runner'), '{}');
+  writeFileSync(join(root, 'sudo'), '#!/bin/bash\nexec node "$SUDO_HELPER" "$@"\n', {
+    mode: 0o700,
+  });
+  writeFileSync(join(root, 'config.sh'), '#!/bin/bash\nexec node "$CONFIG_HELPER" "$@"\n', {
+    mode: 0o700,
+  });
+  writeFileSync(
+    sudoHelper,
+    `
+import {appendFileSync} from 'node:fs';
+import {spawnSync} from 'node:child_process';
+const args=process.argv.slice(2),token=process.env.ACTIONS_RUNNER_INPUT_TOKEN;
+if(!token || args.some(arg=>arg.includes(token)) || !args.includes('--preserve-env=ACTIONS_RUNNER_INPUT_TOKEN'))process.exit(99);
+appendFileSync(process.env.CALL_LOG,JSON.stringify({kind:'sudo',args,tokenPresent:!!token,tracing:(process.env.SHELLOPTS??'').includes('xtrace')})+'\\n');
+const command=args.indexOf('bash');
+const result=spawnSync(args[command],args.slice(command+1),{env:process.env,encoding:'utf8'});
+process.stdout.write(result.stdout??'');process.stderr.write(result.stderr??'');process.exit(result.status??99);
+`,
+  );
+  writeFileSync(
+    configHelper,
+    `
+import {appendFileSync} from 'node:fs';
+const args=process.argv.slice(2),token=process.env.ACTIONS_RUNNER_INPUT_TOKEN;
+if(!token || args.some(arg=>arg.includes(token)))process.exit(99);
+appendFileSync(process.env.CALL_LOG,JSON.stringify({kind:'config',args,tokenPresent:!!token})+'\\n');
+if(args[0]==='remove')process.exit(0);
+if(Number(process.env.CONFIG_STATUS)!==0)process.stderr.write('registration failed (credential masked)\\n');
+process.exit(Number(process.env.CONFIG_STATUS));
+`,
+  );
+  const begin = hardened.indexOf('# Best-effort de-register');
+  const end = hardened.indexOf('echo "Installing runner as systemd service..."');
+  assert.ok(begin > 0 && end > begin);
+  const guard = hardened.slice(hardened.indexOf('set +x'), hardened.indexOf('LOG_FILE='));
+  const program = `${guard}${hardened.slice(begin, end)}
+if [[ -v ACTIONS_RUNNER_INPUT_TOKEN || -v GH_RUNNER_TOKEN ]]; then echo 'credential cleanup failed'; exit 97; fi`;
+  const args = ['-x', '-c', program];
+  assert.ok(args.every((arg) => !arg.includes(token)));
+  try {
+    const result = spawnSync('bash', args, {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        PATH: `${root}:${process.env.PATH ?? ''}`,
+        SHELLOPTS: 'braceexpand:hashall:interactive-comments:xtrace',
+        ...config,
+        RUNNER_HOME: root,
+        RUNNER_NAME: 'fixture-name',
+        GH_RUNNER_TOKEN: token,
+        ENV_FILE: envFile,
+        SUDO_HELPER: sudoHelper,
+        CONFIG_HELPER: configHelper,
+        CALL_LOG: log,
+        CONFIG_STATUS: String(status),
+      },
+    });
+    const records = readFileSync(log, 'utf8')
+      .trim()
+      .split('\n')
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            kind: string;
+            args: string[];
+            tokenPresent: boolean;
+            tracing?: boolean;
+          },
+      );
+    assert.equal(result.status, status);
+    assert.ok(!(result.stdout + result.stderr + JSON.stringify(records)).includes(token));
+    assert.ok(
+      records.every(
+        (record) =>
+          record.tokenPresent &&
+          !record.args.some((arg) => arg.includes('--token') || arg.includes('TOKEN=')),
+      ),
+    );
+    assert.ok(
+      records
+        .filter((record) => record.kind === 'sudo')
+        .every((record) => record.tracing === false),
+    );
+    const calls = records.filter((record) => record.kind === 'config');
+    assert.deepEqual(calls[0]!.args, ['remove']);
+    assert.deepEqual(calls[1]!.args, [
+      '--unattended',
+      '--replace',
+      '--url',
+      config.GH_REPO,
+      '--name',
+      'fixture-name',
+      '--labels',
+      config.RUNNER_LABELS,
+      '--runnergroup',
+      'default',
+      '--work',
+      '_work',
+    ]);
+    if (status === 0) assert.ok(!readFileSync(envFile, 'utf8').includes('GH_RUNNER_TOKEN='));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+test('guest registration and removal deliver environment input without token argv or inherited xtrace', () =>
+  runRegistration(0));
+test('guest registration failure preserves failure status without token argv, trace or diagnostic leakage', () =>
+  runRegistration(17));
+
+test('running version comes only from the live service listener open log, never a newer config log or --version subprocess', () => {
+  const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
+  mkdirSync(join(root, '_diag'), { recursive: true });
+  const activeLog = join(root, '_diag', 'Runner_20260101-000000-utc.log');
+  const staleLog = join(root, '_diag', 'Runner_20260102-000000-utc.log');
+  writeFileSync(
+    activeLog,
+    '[2026-01-01 00:00:00Z INFO GitHub.Runner.Listener] Version: 2.332.0\nfixture-sensitive-log-content\n',
+  );
+  writeFileSync(staleLog, '[2026-01-02 00:00:00Z INFO GitHub.Runner.Listener] Version: 2.333.0\n');
+  try {
+    for (const [live, readable] of [
+      [true, true],
+      [false, true],
+      [true, false],
+    ]) {
+      if (!readable) writeFileSync(activeLog, 'fixture-sensitive-log-content\n');
+      const source = `
+import pathlib,re,os,json,types
+home=${JSON.stringify(root)}
+def run(args):
+    assert args==['systemctl','show','actions.runner.*.service','--property=MainPID','--value']
+    return 0,'100'
+def read(path):
+    return {'/proc/100/task/100/children':'101','/proc/101/task/101/children':'','/proc/100/comm':'node','/proc/101/comm':'Runner.Listener'}[path]
+original_path=pathlib.Path
+class Fds:
+    def __init__(self,path): pass
+    def iterdir(self): return [original_path('/proc/101/fd/3')]
+pathlib.Path=Fds
+def link(path):
+    if path=='/proc/101/exe': return home+${JSON.stringify(live ? '/bin/Runner.Listener' : '/other/Runner.Listener')}
+    return ${JSON.stringify(activeLog)}
+os.readlink=link
+${listenerVersionProbe}
+print(json.dumps(listener_version(home)))
+`;
+      const result = spawnSync('python3', ['-c', source], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout), live && readable ? '2.332.0' : null);
+      assert.ok(!result.stdout.includes('fixture-sensitive'));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function metadataProbe(contents?: Buffer): Record<string, unknown> {
+  const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
+  mkdirSync(root, { recursive: true });
+  const filename = join(root, 'runner.json');
+  if (contents) writeFileSync(filename, contents);
+  const body = guestScript('azure', '0').split("python3 - <<'PY'\n")[1]!.split('\nPY')[0]!;
+  const env = Object.entries(config)
+    .map(([key, value]) => `${key}=${value}`)
+    .join('\n');
+  const source = `
+import pathlib,subprocess,socket,types
+runner_file=${JSON.stringify(filename)}
+class ProbePath:
+    def __init__(self,path): self.path=str(path)
+    def read_text(self,encoding=None):
+        if self.path.endswith('/actions-runner/.runner'):
+            with open(runner_file,encoding=encoding or 'utf-8') as stream: return stream.read()
+        if self.path=='/opt/gh-runner/runner.env': return ${JSON.stringify(env)}
+        return 'fixture-file'
+    def exists(self): return self.path!='/var/run/reboot-required'
+pathlib.Path=ProbePath
+socket.gethostname=lambda:'fixture-name'
+def command(args,**kwargs):
+    output='active'
+    if args[0]=='uname': output='x86_64' if args[1]=='-m' else '6.0.0-1-azure'
+    if args[0]=='dpkg-query': output='6.0.0-1.1'
+    return types.SimpleNamespace(returncode=0,stdout=output)
+subprocess.run=command
+${body}`;
+  try {
+    const result = spawnSync('python3', ['-c', source], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH ?? '' },
+    });
+    assert.equal(result.status, 0);
+    assert.ok(!result.stdout.includes('fixture-sensitive'));
+    return JSON.parse(result.stdout) as Record<string, unknown>;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+test('actual guest probe reads both UTF-8 and UTF-8-BOM runner settings without zero-ID defaults', () => {
+  const json = Buffer.from(JSON.stringify({ agentId: 123, agentName: 'fixture-name' }));
+  for (const contents of [json, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), json])]) {
+    const frame = metadataProbe(contents);
+    assert.equal(frame.runnerId, 123);
+    assert.equal(frame.ready, true);
+    assert.equal(frame.probeError, undefined);
+  }
+});
+test('guest probe reports missing, malformed and invalid-schema metadata without leaking contents', () => {
+  assert.deepEqual(metadataProbe(), { probeError: 'runner_metadata_missing' });
+  for (const contents of [
+    Buffer.from('{fixture-sensitive-invalid-json'),
+    Buffer.from(JSON.stringify({ agentId: 'fixture-sensitive-invalid-id' })),
+  ]) {
+    assert.deepEqual(metadataProbe(contents), { probeError: 'runner_metadata_invalid' });
+  }
+});
+test('native probe surfaces invalid runner metadata and treats missing registration as not ready', async () => {
+  const options: Options = {
+    vmss: 'fixture',
+    subscription: '00000000-0000-0000-0000-000000000000',
+    resourceGroup: 'fixture',
+    repo: 'fixture/repository',
+    repoId: 123,
+    labels: 'fixture',
+    flavor: 'azure',
+    minimum: '0',
+    execute: false,
+  };
+  const state: RecordState = {
+    target: 'fixture',
+    repo: options.repo,
+    repoId: 123,
+    stage: 'preflight',
+    workflows: [],
+    paused: [],
+    runs: [],
+    operations: [],
+    before: [],
+    verified: [],
+    rerun: [],
+  };
+  let error = 'runner_metadata_invalid';
+  const request: typeof fetch = async (_url, init) =>
+    init?.method === 'POST'
+      ? new Response('', {
+          status: 202,
+          headers: { Location: 'https://management.azure.com/operations/fixture' },
+        })
+      : Response.json({
+          value: [
+            {
+              code: 'ProvisioningState/succeeded',
+              level: 'Info',
+              message: `[stdout]\n${JSON.stringify({ probeError: error })}\n[stderr]`,
+            },
+          ],
+        });
+  const provider = new NativeProviders(
+    options,
+    state,
+    () => {},
+    request,
+    () => ({
+      accessToken: 'memory-only-test-auth',
+      expires_on: Math.floor(Date.now() / 1000) + 3600,
+    }),
+  );
+  await assert.rejects(provider.guest('0'), /invalid runner metadata/);
+  error = 'runner_metadata_missing';
+  await assert.rejects(provider.guest('0'), (failure: unknown) => failure instanceof GuestNotReady);
+});

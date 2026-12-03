@@ -10,6 +10,12 @@ module "github_runner" {
   runner_labels       = ["openivm-spark-azure"]
   instance_sku        = var.instance_sku
   instance_count      = var.instance_count
+  vm_image = {
+    publisher = "Canonical"
+    offer     = "ubuntu-24_04-lts"
+    sku       = "server"
+    version   = var.vm_image_version
+  }
   tags = {
     project = "openivm-spark"
     purpose = "github-actions-runner"

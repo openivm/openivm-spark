@@ -3,6 +3,14 @@
   "$schema": "../node_modules/nx/schemas/project-schema.json",
   "projectType": "application",
   "targets": {
+    "runner-reimage": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "command": "tsx .devcontainer/src/runner/main.ts",
+        "forwardAllArgs": true
+      }
+    },
     "lint": {
       "executor": "nx:run-commands",
       "options": {
