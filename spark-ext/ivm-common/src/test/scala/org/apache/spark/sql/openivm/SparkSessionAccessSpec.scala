@@ -1,9 +1,11 @@
 package org.apache.spark.sql.openivm
 
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.catalog.SessionCatalog
 import org.apache.spark.sql.connector.catalog.{CatalogPlugin, NamespaceChange, SupportsNamespaces}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.openivm.spark.common.RefreshSqlConf
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -72,6 +74,17 @@ class SparkSessionAccessSpec extends AnyFunSpec with Matchers with BeforeAndAfte
         SparkSession.getActiveSession shouldBe Some(session)
       }
       session.catalog.tableExists("isolated_only") shouldBe false
+    }
+    it("defaults the refresh clone to one projection candidate without changing the caller") {
+      val key     = "spark.sql.optimizer.expressionProjectionCandidateLimit"
+      val session = spark.newSession()
+      val caller  = session.conf.get(key)
+      val seen = SparkSessionAccess.withIsolatedSession(session, RefreshSqlConf.overrides(new SparkConf(false))) {
+        clone => clone.conf.get(key) -> session.conf.get(key)
+      }
+      seen shouldBe ("1" -> caller)
+      caller should not be "1"
+      session.conf.get(key) shouldBe caller
     }
     it("scopes SQL conf to the clone and restores it on success and failure") {
       val key     = "spark.sql.optimizer.expressionProjectionCandidateLimit"
