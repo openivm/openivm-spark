@@ -340,6 +340,14 @@ object FeatureGate {
 
   val AffectedKeyBroadcastDefaultMaxRows: Long = 1000000L
 
+  /** Smallest maintained target, by Delta plan statistics, whose refresh measures
+    * and broadcasts its affected-key view. Measuring costs a cache and a count per
+    * refresh, which only pays off when the probes scan a large target and view body.
+    */
+  val AffectedKeyBroadcastMinTargetBytesKey: String = "spark.openivm.refresh.affectedKeyBroadcast.minTargetBytes"
+
+  val AffectedKeyBroadcastDefaultMinTargetBytes: Long = 24L * 1024 * 1024
+
   /** Inject exact semi-join prefilters into JOIN_DELTA `full_source` CTEs.
     *
     * OpenIVM's range-join delta programs can materialise a full base-table CTE
@@ -711,6 +719,11 @@ object FeatureGate {
     scala.util
       .Try(conf.getLong(AffectedKeyBroadcastMaxRowsKey, AffectedKeyBroadcastDefaultMaxRows))
       .getOrElse(AffectedKeyBroadcastDefaultMaxRows)
+
+  def affectedKeyBroadcastMinTargetBytes(conf: SparkConf): Long =
+    scala.util
+      .Try(conf.getLong(AffectedKeyBroadcastMinTargetBytesKey, AffectedKeyBroadcastDefaultMinTargetBytes))
+      .getOrElse(AffectedKeyBroadcastDefaultMinTargetBytes)
 
   def semiJoinPruneEnabled(conf: SparkConf): Boolean =
     boolConf(conf, SemiJoinPruneEnabledKey, default = true)

@@ -7120,6 +7120,11 @@ case class RefreshMaterializedViewCommand(
       var fusedScratchRecordedForCascade: Boolean        = false
       var materializedWindowAffectedView: Option[String] = None
       val affectedKeyBroadcastViews                      = scala.collection.mutable.LinkedHashSet[String]()
+      lazy val affectedKeyBroadcastTargetLarge: Boolean =
+        scala.util
+          .Try(spark.table(sqlIdent(name)).queryExecution.optimizedPlan.stats.sizeInBytes)
+          .toOption
+          .forall(_ >= BigInt(FeatureGate.affectedKeyBroadcastMinTargetBytes(spark.sparkContext.getConf)))
       var cascadeProducedChanges: Boolean                = true
       lazy val filteredBackingCascade: Boolean =
         meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, sqlIdent(name))
@@ -7720,7 +7725,7 @@ case class RefreshMaterializedViewCommand(
               else None
 
             def trackAffectedKeyBroadcastView(executed: String): Unit =
-              if (FeatureGate.affectedKeyBroadcastEnabled(spark)) {
+              if (FeatureGate.affectedKeyBroadcastEnabled(spark) && affectedKeyBroadcastTargetLarge) {
                 SparkRefreshRewriter.affectedViewDropped(executed).foreach(affectedKeyBroadcastViews -= _)
                 SparkRefreshRewriter.affectedViewCreated(executed).foreach { view =>
                   affectedKeyBroadcastViews -= view
