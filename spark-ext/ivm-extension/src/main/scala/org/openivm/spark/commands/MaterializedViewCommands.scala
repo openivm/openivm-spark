@@ -70,6 +70,7 @@ import org.openivm.spark.compiler.{
   SparkTimeTravelSql
 }
 import org.openivm.spark.insights.OpenIvmInsightsBroker
+import org.openivm.spark.optimizer.SharedMaxByAggregateRule
 import org.openivm.spark.streaming.{
   StreamingInsightEvents,
   StreamingLifecycleSettings,
@@ -7817,7 +7818,7 @@ case class RefreshMaterializedViewCommand(
                 RefreshPerf.timeStmt(refreshId, viewLabel, stmtIdx, kind) {
                   val t0 = System.nanoTime()
                   try {
-                    val (df, r) = profile.timeObservedStep(
+                    def runStatement() = profile.timeObservedStep(
                       "execute_refresh_sql_attempt",
                       s"statement=${stmtIdx + 1};query_log_order=$qOrder;attempt=0;stmt_kind=$kind;" +
                         s"work_class=incremental_sql;segment=statement;action_id=$qOrder:0:statement;" +
@@ -7835,6 +7836,14 @@ case class RefreshMaterializedViewCommand(
                       }
                       result -> rows
                     }
+                    val (df, r) =
+                      if (meta.refreshType == RefreshTypeCode.GroupRecompute)
+                        SharedMaxByAggregateRule.duringRefresh(
+                          spark,
+                          count =>
+                            profile.appendStep("shared_max_by_aggregate", s"statement=${stmtIdx + 1};plans=$count", 0L)
+                        )(runStatement())
+                      else runStatement()
                     recordPlanMetrics(df, kind)
                     val ms = (System.nanoTime() - t0) / 1000000L
                     sqlLog.recordExecutedStatement(sql, Some(kind -> ms))
