@@ -1497,6 +1497,21 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   }
 
   describe("indexed GROUP_RECOMPUTE rewrites") {
+    it("stages terminal fan-in keys once when both writes reuse them") {
+      val affected = "SELECT k FROM a UNION SELECT k FROM b UNION SELECT k FROM c"
+      val statements = Seq(
+        s"CREATE OR REPLACE TEMPORARY VIEW `openivm_affected_mv_r` AS $affected",
+        "MERGE INTO mv_r USING openivm_affected_mv_r a ON a.k = mv_r.k WHEN MATCHED THEN DELETE",
+        "INSERT INTO mv_r SELECT k FROM current_rows SEMI JOIN `openivm_affected_mv_r` USING (k)",
+        "DROP VIEW openivm_affected_mv_r"
+      )
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r") shouldBe empty
+      val staged = SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r", true)
+      staged.keySet shouldBe Set(0)
+      staged(0).body shouldBe affected
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements.take(2), "mv_r", true) shouldBe empty
+    }
+
     it("stages only expensive affected snapshots reused by the target and signed cascade") {
       val affected = "SELECT k FROM a UNION SELECT k FROM b UNION SELECT k FROM c"
       val updated  = "SELECT k FROM current_rows SEMI JOIN `openivm_affected_mv_r` USING (k)"

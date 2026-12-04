@@ -8387,7 +8387,12 @@ case class RefreshMaterializedViewCommand(
                 else None
               val recomputeSnapshots =
                 if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
-                  SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
+                  SparkRefreshRewriter.reusedGroupRecomputeSnapshots(
+                    rewrittenSql,
+                    name.table,
+                    stageTerminalAffectedKeys = FeatureGate.stageTerminalGroupKeysEnabled(spark) &&
+                      stateLag.isEmpty && provenTerminal
+                  )
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
 
               val windowCascadeMergeShape: Option[WindowCascadeMergeShape] =

@@ -543,7 +543,8 @@ object SparkRefreshRewriter {
 
   private[spark] def reusedGroupRecomputeSnapshots(
       statements: Seq[String],
-      view: String
+      view: String,
+      stageTerminalAffectedKeys: Boolean = false
   ): Map[Int, RecomputeSnapshot] = {
     import java.util.regex.Pattern.quote
 
@@ -562,10 +563,16 @@ object SparkRefreshRewriter {
       }
     }
 
-    val union = "(?i)\\bUNION\\b".r
+    val union            = "(?i)\\bUNION\\b".r
+    val affectedSnapshot = reusedSnapshot(s"openivm_affected_$view")
+    if (stageTerminalAffectedKeys) {
+      return affectedSnapshot.filter { case (_, snapshot) =>
+        union.findAllIn(snapshot.body).take(2).size == 2
+      }.toMap
+    }
     // A fan-in with at least three arms can repay the two staging writes.
     (for {
-      affected <- reusedSnapshot(s"openivm_affected_$view")
+      affected <- affectedSnapshot
       updated  <- reusedSnapshot(s"openivm_new_$view")
       if affected._1 < updated._1
       if Seq(affected._2.body, updated._2.body).exists(body => union.findAllIn(body).take(2).size == 2)
