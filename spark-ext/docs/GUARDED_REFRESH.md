@@ -70,5 +70,16 @@ retains its original behavior. The pin check is protected against concurrent
 managed operations sharing the same resolved metadata lock key in one driver;
 it is not an alias-based or distributed lock.
 
+`spark.openivm.refresh.guardResolutionReuse.enabled` is a session setting
+(default `false`). When enabled, eligibility and guarded REFRESH each resolve an
+owned direct Delta table once under their own locks and reuse that relation for
+presence, path and the redacted live query hash. Each command still checks a
+fresh Delta snapshot at the registered location for ownership and physical
+identity. Backing views and unsupported relations use the existing catalog and
+`SHOW TBLPROPERTIES` path. Nothing is cached between commands. Unset the flag
+or set it to `false` to restore the catalog path. The guarded REFRESH profile
+step `guard_query_hash` records `resolution=direct_delta` or `resolution=catalog`
+when validation reaches the live hash check; eligibility does not write profile rows.
+
 See [materialized views](MATERIALIZED_VIEWS.md) for ordinary DDL and
 [state synchronization](STATE_SYNCHRONIZATION.md) for publication and restore semantics.

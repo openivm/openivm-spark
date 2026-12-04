@@ -434,6 +434,8 @@ object FeatureGate {
 
   val GlobalWindowCdfMergeEnabledKey: String = "spark.openivm.refresh.globalWindowCdfMerge.enabled"
 
+  val GuardResolutionReuseEnabledKey: String = "spark.openivm.refresh.guardResolutionReuse.enabled"
+
   /** Reuse a materialized affected-partition key set plus the persisted signed
     * WINDOW_PARTITION cascade for target DELETE+INSERT when the literal-key
     * `REPLACE WHERE` path is unavailable. Default ON; flip OFF to disable key
@@ -789,6 +791,9 @@ object FeatureGate {
       .getOption(GlobalWindowCdfMergeEnabledKey)
       .map(_.toBoolean)
       .getOrElse(boolConf(spark.sparkContext.getConf, GlobalWindowCdfMergeEnabledKey, default = false))
+
+  def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
+    spark.conf.get(GuardResolutionReuseEnabledKey, "false").toBoolean
 
   def windowCascadeMergeEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowCascadeMergeEnabledKey, default = true)
