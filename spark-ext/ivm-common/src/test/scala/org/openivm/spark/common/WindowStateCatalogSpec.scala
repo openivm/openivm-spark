@@ -234,6 +234,95 @@ class WindowStateCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       } finally state.close()
     }
 
+    it("keeps the grouped-state identity of frozen main under the REFRESH projection-candidate cap") {
+      import com.fasterxml.jackson.databind.ObjectMapper
+      import org.apache.spark.sql.{DataFrame, Row}
+      import org.apache.spark.sql.functions._
+      import org.apache.spark.sql.types._
+      import java.security.MessageDigest
+      val limitKey               = FeatureGate.ProjectionCandidateLimitSparkKey
+      val schema                 = new StructType().add("g", LongType).add("v", LongType)
+      def summary(df: DataFrame) = df.groupBy("g").agg(count(lit(1L)).as("n"), countDistinct(col("v")).as("d"))
+      // The settings fingerprint as frozen main computed it, before the cap existed.
+      def frozenFingerprint(session: SparkSession): String = {
+        val conf    = session.sessionState.conf
+        val defined = conf.getAllDefinedConfs.map(entry => entry._1 -> entry._2).toMap
+        val sql = (defined ++ conf.getAllConfs).toVector
+          .filter { case (key, _) =>
+            key.startsWith("spark.sql.") && key != "spark.sql.adaptive.autoBroadcastJoinThreshold"
+          }
+          .sortBy(_._1)
+        val encoded = new ObjectMapper().writeValueAsBytes(sql.map { case (k, v) => Array(k, v) }.toArray)
+        session.version + ":" + MessageDigest
+          .getInstance("SHA-256")
+          .digest(encoded)
+          .map(b => f"${b & 255}%02x")
+          .mkString
+      }
+      Seq(None, Some("31")).foreach { explicit =>
+        val view = s"default.pcl_grouped_${explicit.getOrElse("unset")}"
+        def caller(): SparkSession = {
+          val session = spark.newSession()
+          explicit.foreach(session.conf.set(limitKey, _))
+          session
+        }
+        def refreshClone(): SparkSession = {
+          val session = caller()
+          session.conf.set(
+            FeatureGate.ProjectionCandidateLimitInheritedKey,
+            SqlSettingsDigestInput.limitMarker(session)
+          )
+          session.conf.set(limitKey, "1")
+          session
+        }
+        def newState(session: SparkSession) = new GroupedDistinctState(
+          session,
+          view,
+          "pcl",
+          schema,
+          summary(session.createDataFrame(java.util.Collections.emptyList[Row](), schema)).schema,
+          Vector("g"),
+          "n",
+          Vector("v" -> "d")
+        )
+        def bootstrap(session: SparkSession, state: GroupedDistinctState, epoch: String): Unit =
+          state
+            .prepareBootstrap(summary(session.createDataFrame(Seq(Row(1L, 1L)).asJava, schema)), epoch)
+            .publish(Array[Byte](0))
+        def storedIdentity(): String = {
+          val db = OpenIvmRocksDBRegistry.getOrOpen(
+            spark,
+            OpenIvmStatePaths.perMvDbPath(spark, view),
+            OpenIvmStatePaths.PerMvColumnFamilies
+          )
+          new ObjectMapper()
+            .readTree(db.get("default", RocksDBCodec.utf8("grouped_distinct:v1:header")).get)
+            .get(0)
+            .asText()
+        }
+
+        val creator = caller()
+        val state   = newState(creator)
+        try {
+          bootstrap(creator, state, "0")
+          storedIdentity() should endWith("\n" + frozenFingerprint(creator))
+          newState(caller()).cachedSize("0") shouldBe 0L
+          newState(refreshClone()).cachedSize("0") shouldBe 0L
+
+          val clone = refreshClone()
+          bootstrap(clone, newState(clone), "1")
+          storedIdentity() should endWith("\n" + frozenFingerprint(creator))
+          newState(caller()).cachedSize("1") shouldBe 0L
+
+          val raw = caller()
+          raw.conf.set(limitKey, "1")
+          intercept[IllegalArgumentException] { newState(raw).cachedSize("1") }.getMessage should include(
+            "stale demand-state generation"
+          )
+        } finally state.close()
+      }
+    }
+
     it("preserves timestamp and timestamp-NTZ microseconds in grouped snapshots and refreshes") {
       import org.apache.spark.sql.DataFrame
       import org.apache.spark.sql.functions._
