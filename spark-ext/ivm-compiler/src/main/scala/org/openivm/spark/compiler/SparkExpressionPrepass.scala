@@ -766,9 +766,37 @@ private[spark] object SparkExpressionPrepass {
       }
     } yield sql
 
+  /** Calls Spark reports as foldable that read the clock or the session. Spark fixes them once per
+    * query; folding them here would fix them once per MV definition instead.
+    */
+  private val QueryTimeFunctions = Set(
+    "current_timestamp",
+    "current_date",
+    "current_time",
+    "curdate",
+    "now",
+    "localtimestamp",
+    "current_timezone",
+    "unix_timestamp",
+    "current_user",
+    "user",
+    "session_user",
+    "current_database",
+    "current_schema",
+    "current_catalog"
+  )
+
+  private def readsQueryTime(expr: Expression): Boolean = expr.exists {
+    case function: UnresolvedFunction =>
+      QueryTimeFunctions.contains(function.nameParts.last.toLowerCase(Locale.ROOT))
+    case resolved =>
+      val name = resolved.getClass.getSimpleName
+      name.startsWith("Current") || name == "Now" || name == "LocalTimestamp"
+  }
+
   private def bindSparkConstant(expr: Expression): Option[Expression] = {
     if (
-      expr.exists {
+      readsQueryTime(expr) || expr.exists {
         case _: UnresolvedAttribute | _: SubqueryExpression => true
         case _                                              => false
       }
@@ -779,6 +807,6 @@ private[spark] object SparkExpressionPrepass {
       .Try(SimpleAnalyzer.execute(plan))
       .toOption
       .collect { case Project(Seq(alias: Alias), _) => alias.child }
-      .filter(b => b.resolved && b.deterministic && b.foldable)
+      .filter(b => b.resolved && b.deterministic && b.foldable && !readsQueryTime(b))
   }
 }

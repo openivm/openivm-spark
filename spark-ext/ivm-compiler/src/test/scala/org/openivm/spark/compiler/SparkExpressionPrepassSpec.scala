@@ -69,6 +69,18 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "not fold constant expressions that read the clock or the session" in {
+    // Spark reports these as foldable, but a folded literal would freeze the MV's definition time.
+    Seq(
+      "SELECT date_format(current_date(), 'yyyyMMdd') AS n FROM src",
+      "SELECT date_format(now(), 'yyyy') AS n FROM src",
+      "SELECT lower(current_user()) AS n FROM src",
+      "SELECT unix_timestamp() AS n FROM src"
+    ).foreach { query =>
+      SparkExpressionPrepass.prepare(query, caseSensitive = false).sql should include("__openivm_spark_expression")
+    }
+  }
+
   it should "protect projected struct keys used only by max_by" in {
     val query = """SELECT g, max_by(named_struct('value', v), k) FROM
       |(SELECT g, v, named_struct('a', CAST(ts AS TIMESTAMP), 'b', coalesce(v, '')) AS k FROM src) s
