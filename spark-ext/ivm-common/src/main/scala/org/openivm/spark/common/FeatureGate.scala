@@ -463,6 +463,23 @@ object FeatureGate {
     */
   val GroupedWindowStateEnabledKey: String = "spark.openivm.refresh.groupedWindowState.enabled"
 
+  /** Cap [[ProjectionCandidateLimitSparkKey]] to 1 on the isolated REFRESH session only, so the
+    * optimizer stops searching expression-projection candidates while planning long openivm
+    * recompute programs. Default OFF: the inherited Spark value is used unchanged. CREATE, the
+    * caller session, sibling refreshes and ordinary SQL are never affected.
+    */
+  val ProjectionCandidateLimitEnabledKey: String = "spark.openivm.refresh.projectionCandidateLimit.enabled"
+
+  /** Spark optimizer setting capped by [[ProjectionCandidateLimitEnabledKey]]. It tunes planning
+    * cost only and cannot change a query's rows.
+    */
+  val ProjectionCandidateLimitSparkKey: String = "spark.sql.optimizer.expressionProjectionCandidateLimit"
+
+  /** Set only on a REFRESH clone whose cap is applied: the value [[ProjectionCandidateLimitSparkKey]]
+    * had before the cap. Persisted-state digests read it so the cap never changes their input.
+    */
+  val ProjectionCandidateLimitInheritedKey: String = "spark.openivm.internal.projectionCandidateLimit.inherited"
+
   /** Fast-exit a CDF refresh when every source-table Delta commit since the
     * last consumed version is metadata-only / dataChange=false NOOP. Default
     * OFF: the legacy empty-batch guard remains unchanged, and this opt-in skips
@@ -813,6 +830,12 @@ object FeatureGate {
       .getOption(GroupedWindowStateEnabledKey)
       .map(_.toBoolean)
       .getOrElse(boolConf(spark.sparkContext.getConf, GroupedWindowStateEnabledKey, default = false))
+
+  def projectionCandidateLimitEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ProjectionCandidateLimitEnabledKey)
+      .map(_.toBoolean)
+      .getOrElse(boolConf(spark.sparkContext.getConf, ProjectionCandidateLimitEnabledKey, default = false))
 
   def noopFastExitEnabled(conf: SparkConf): Boolean =
     boolConf(conf, NoopFastExitEnabledKey, default = false)
