@@ -163,25 +163,28 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
     case other => winner(other).map(_ -> Seq.empty)
   }
 
-  private def filteredWinner(base: Winner, right: Winner): Option[Alias] = {
+  private def partitionRebinding(base: Winner, right: Winner): Either[String, AttributeMap[Attribute]] = {
     val leftScan  = base.input.scan
     val rightScan = right.input.scan
     if (
       !leftScan.sameResult(rightScan) ||
       leftScan.output.map(a => (a.name, a.dataType)) != rightScan.output.map(a => (a.name, a.dataType))
-    ) None
+    ) scala.util.Left("winner_source")
     else {
       val replacements = AttributeMap(rightScan.output.zip(leftScan.output))
-      def rebind(expression: Expression): Expression =
-        expression.transform { case a: Attribute => replacements.getOrElse(a, a) }
-      def onBase(expression: Expression): Expression = rebind(right.input.expand(expression))
+      val baseKey      = base.input.expand(base.group)
+      val rightKey     = rebindKey(right.input.expand(right.group), replacements)
+      Either.cond(baseKey.semanticEquals(rightKey), replacements, "winner_key")
+    }
+  }
+
+  private def filteredWinner(base: Winner, right: Winner): Option[Alias] =
+    partitionRebinding(base, right).toOption.flatMap { replacements =>
+      def onBase(expression: Expression): Expression = rebindKey(right.input.expand(expression), replacements)
       val baseKey                                    = base.input.expand(base.group)
-      val filters                                    = right.input.filters.map(rebind)
+      val filters                                    = right.input.filters.map(rebindKey(_, replacements))
       def inBase(predicate: Expression): Boolean     = base.input.filters.exists(_.semanticEquals(predicate))
-      if (
-        !baseKey.semanticEquals(onBase(right.group)) ||
-        !base.input.filters.forall(p => filters.exists(_.semanticEquals(p)))
-      ) None
+      if (!base.input.filters.forall(p => filters.exists(_.semanticEquals(p)))) None
       else {
         // A NULL key still has a base group, but an ordinary equality join cannot match it.
         val keyPresent = IsNotNull(baseKey)
@@ -194,7 +197,6 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
         Some(right.result.withNewChildren(Seq(filtered)).asInstanceOf[Alias])
       }
     }
-  }
 
   private def combine(project: Project): Option[Project] = for {
     pair <- chain(project.child)
@@ -227,8 +229,11 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
           pair <- chain(project.child).toRight("winner_shape")
           (base, others) = pair
           leaf           = base.input.scan
-          _          <- Either.cond(others.nonEmpty, (), "winner_shape")
-          _          <- Either.cond(others.forall(filteredWinner(base, _).isDefined), (), "winner_lineage")
+          _ <- Either.cond(others.nonEmpty, (), "winner_shape")
+          // Each branch retains its original filters. Only the source and key must match.
+          _ <- others.foldLeft[Either[String, Unit]](scala.util.Right(())) { (lineage, right) =>
+            lineage.flatMap(_ => partitionRebinding(base, right).map(_ => ()))
+          }
           _          <- Either.cond(leaf.sameResult(source.queryExecution.optimizedPlan), (), "source_relation")
           exposedKey <- project.projectList.find(valueOf(_).semanticEquals(base.key.toAttribute)).toRight("output_key")
           key = base.input.expand(base.group)
@@ -253,7 +258,7 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
   }
 
   private def rebindKey(key: Expression, attributes: AttributeMap[Attribute]): Expression =
-    key.transform { case attribute: Attribute => attributes(attribute) }
+    key.transform { case attribute: Attribute => attributes.getOrElse(attribute, attribute) }
 
   private def keyColumns(source: Seq[Attribute], destination: Seq[Attribute]): Option[AttributeMap[Attribute]] = {
     val resolver = spark.sessionState.conf.resolver
