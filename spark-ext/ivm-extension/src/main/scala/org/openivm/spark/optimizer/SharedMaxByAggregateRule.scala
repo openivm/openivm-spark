@@ -51,12 +51,21 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       spark: SparkSession,
       sql: String,
       source: DataFrame,
-      delta: DataFrame
+      delta: DataFrame,
+      report: String => Unit = _ => ()
   ): Option[(DataFrame, DataFrame)] = try {
-    new SharedMaxByAggregateRule(spark).keyedRecompute(spark.sql(sql), source, delta)
+    new SharedMaxByAggregateRule(spark).keyedRecompute(spark.sql(sql), source, delta) match {
+      case scala.util.Right(plan) =>
+        report("applied")
+        Some(plan)
+      case scala.util.Left(reason) =>
+        report(reason)
+        None
+    }
   } catch {
     case NonFatal(error) =>
       logDebug("Retaining current-result diff for an unsupported keyed MAX_BY plan", error)
+      report("analysis_error")
       None
   }
 
@@ -205,22 +214,27 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
     if project.references.subsetOf(combined.outputSet)
   } yield project.copy(child = combined)
 
-  private def keyedRecompute(query: DataFrame, source: DataFrame, delta: DataFrame): Option[(DataFrame, DataFrame)] = {
-    if (!SharedMaxByAggregateRule.stableQuery(query.queryExecution.analyzed)) return None
+  private def keyedRecompute(
+      query: DataFrame,
+      source: DataFrame,
+      delta: DataFrame
+  ): Either[String, (DataFrame, DataFrame)] = {
+    if (!SharedMaxByAggregateRule.stableQuery(query.queryExecution.analyzed)) return scala.util.Left("unstable_query")
 
     query.queryExecution.optimizedPlan match {
       case project: Project =>
         for {
-          pair <- chain(project.child)
+          pair <- chain(project.child).toRight("winner_shape")
           (base, others) = pair
           leaf           = base.input.scan
-          if others.nonEmpty && others.forall(filteredWinner(base, _).isDefined)
-          if leaf.sameResult(source.queryExecution.optimizedPlan)
-          exposedKey <- project.projectList.find(valueOf(_).semanticEquals(base.key.toAttribute))
+          _          <- Either.cond(others.nonEmpty, (), "winner_shape")
+          _          <- Either.cond(others.forall(filteredWinner(base, _).isDefined), (), "winner_lineage")
+          _          <- Either.cond(leaf.sameResult(source.queryExecution.optimizedPlan), (), "source_relation")
+          exposedKey <- project.projectList.find(valueOf(_).semanticEquals(base.key.toAttribute)).toRight("output_key")
           key = base.input.expand(base.group)
-          if key.references.subsetOf(leaf.outputSet)
+          _ <- Either.cond(key.references.subsetOf(leaf.outputSet), (), "key_lineage")
           deltaPlan = delta.queryExecution.analyzed
-          deltaColumns <- keyColumns(leaf.output, deltaPlan.output)
+          deltaColumns <- keyColumns(leaf.output, deltaPlan.output).toRight("delta_schema")
           affected = Distinct(Project(Seq(Alias(rebindKey(key, deltaColumns), exposedKey.name)()), deltaPlan))
           restricted = project.transformUp {
             case scan: LeafNode if scan.sameResult(leaf) =>
@@ -234,7 +248,7 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
               )
           }
         } yield (StreamingDatasetAccess.ofRows(spark, affected), StreamingDatasetAccess.ofRows(spark, restricted))
-      case _ => None
+      case _ => scala.util.Left("output_projection")
     }
   }
 

@@ -8409,33 +8409,51 @@ case class RefreshMaterializedViewCommand(
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
 
               val keyedMaxBy =
-                if (
-                  meta.refreshType == RefreshTypeCode.GroupRecompute && provenTerminal &&
-                  propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
-                  layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && meta.sourceTables.size == 1 &&
-                  spark.sparkContext.getConf.getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, false)
-                ) {
-                  val source        = meta.sourceTables.head
-                  val affectedName  = s"openivm_affected_${name.table}"
-                  val affectedStart = s"CREATE OR REPLACE TEMPORARY VIEW $affectedName AS"
-                  val affectedIndex = rewrittenSql.indexWhere(_.startsWith(affectedStart))
-                  SparkRefreshRewriter
-                    .reusedCurrentRecomputeSnapshot(rewrittenSql, name.table)
-                    .toSeq
-                    .headOption
-                    .filter { case (index, _) => affectedIndex == index + 1 }
-                    .flatMap { case (currentIndex, snapshot) =>
-                      SharedMaxByAggregateRule
-                        .keyedRecompute(
-                          spark,
-                          snapshot.body,
-                          spark.table(source),
-                          spark.table(s"openivm_delta_${source.split("\\.").last}")
-                        )
-                        .map { case (keys, current) =>
-                          KeyedMaxByRefresh(currentIndex, snapshot.name, affectedIndex, affectedName, keys, current)
-                        }
-                    }
+                if (spark.sparkContext.getConf.getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, false)) {
+                  def report(reason: String): Unit = profile.appendStep("max_by_keyed_eligibility", reason, 0L)
+                  val rejection =
+                    if (meta.refreshType != RefreshTypeCode.GroupRecompute) Some("refresh_type")
+                    else if (!provenTerminal) Some("terminal_unproven")
+                    else if (!propagation.requiresDmlInterception) Some("change_feed")
+                    else if (preparedSourceAdvance.nonEmpty) Some("source_advance")
+                    else if (stateLag.nonEmpty) Some("state_lag")
+                    else if (layoutBatches.nonEmpty) Some("layout_batch")
+                    else if (executionSnapshotPinsByQualified.nonEmpty) Some("snapshot_pin")
+                    else if (meta.sourceTables.size != 1) Some("source_count")
+                    else None
+                  rejection match {
+                    case Some(reason) =>
+                      report(reason)
+                      None
+                    case None =>
+                      val source        = meta.sourceTables.head
+                      val affectedName  = s"openivm_affected_${name.table}"
+                      val affectedStart = s"CREATE OR REPLACE TEMPORARY VIEW $affectedName AS"
+                      val affectedIndex = rewrittenSql.indexWhere(_.startsWith(affectedStart))
+                      SparkRefreshRewriter
+                        .reusedCurrentRecomputeSnapshot(rewrittenSql, name.table)
+                        .toSeq
+                        .headOption match {
+                        case None =>
+                          report("current_snapshot")
+                          None
+                        case Some((currentIndex, _)) if affectedIndex != currentIndex + 1 =>
+                          report("affected_snapshot")
+                          None
+                        case Some((currentIndex, snapshot)) =>
+                          SharedMaxByAggregateRule
+                            .keyedRecompute(
+                              spark,
+                              snapshot.body,
+                              spark.table(source),
+                              spark.table(s"openivm_delta_${source.split("\\.").last}"),
+                              report
+                            )
+                            .map { case (keys, current) =>
+                              KeyedMaxByRefresh(currentIndex, snapshot.name, affectedIndex, affectedName, keys, current)
+                            }
+                      }
+                  }
                 } else None
 
               val sharedMaxBySnapshots =
