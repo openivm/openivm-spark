@@ -13,7 +13,7 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
       "CREATE TABLE max_by_events (id STRING, sequence INT, physical INT, logical INT) USING DELTA PARTITIONED BY (physical)"
     )
     sql("""INSERT INTO max_by_events VALUES
-          |(' a ', 1, 4, 8), ('a', 2, 0, 16), ('a', 3, 0, NULL), ('b', 1, 0, 0),
+          |(' a ', 1, 4, 8), ('a', 2, 0, 16), ('a', 3, 0, NULL), ('b', 4, 0, 0),
           |(NULL, 1, 2, 4), ('c', 1, NULL, 0)""".stripMargin)
     val query =
       """WITH candidates AS (
@@ -22,14 +22,15 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
         |  SELECT key, max_by(named_struct('sequence', sequence, 'latest_physical', physical, 'latest_logical', logical),
         |    named_struct('seq', sequence)) AS winner FROM candidates GROUP BY key
         |), physical AS (
-        |  SELECT key, max_by(physical, sequence) AS winner FROM candidates
+        |  SELECT key, max_by(named_struct('physical', physical, 'sequence', sequence), named_struct('seq', sequence)) AS winner FROM candidates
         |  WHERE physical > 0 GROUP BY key
         |), logical AS (
-        |  SELECT key, max_by(logical, sequence) AS winner FROM candidates
+        |  SELECT key, max_by(named_struct('logical', logical, 'sequence', sequence), named_struct('seq', sequence)) AS winner FROM candidates
         |  WHERE coalesce(logical, 0) > 0 GROUP BY key
         |)
         |SELECT b.key, b.winner.sequence, b.winner.latest_physical, b.winner.latest_logical,
-        |       p.winner AS physical, l.winner AS logical
+        |       p.winner.physical AS physical, p.winner.sequence AS physical_sequence,
+        |       l.winner.logical AS logical, l.winner.sequence AS logical_sequence
         |FROM base b LEFT JOIN physical p ON b.key = p.key LEFT JOIN logical l ON b.key = l.key""".stripMargin
     val fullPlan = sql(query).queryExecution.optimizedPlan
     fullPlan.treeString.linesIterator.count(_.contains("Join LeftOuter")) shouldBe 2
@@ -71,6 +72,30 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     eligibility shouldBe "applied"
     val expectedFiltered = sql(differentFilters).filter("key = 'a' OR key IS NULL").collect().toSeq
     filteredCurrent.collect().toSeq should contain theSameElementsAs expectedFiltered
+    sql(s"CREATE TABLE saved_max_by USING DELTA AS $differentFilters")
+    val appended = sql("""SELECT * FROM VALUES
+      |('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8)
+      |AS delta(id, sequence, physical, logical)""".stripMargin)
+    sql(
+      "INSERT INTO max_by_events VALUES ('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8)"
+    )
+    var repaired = Option.empty[Boolean]
+    val (appendKeys, appendRows) = SharedMaxByAggregateRule
+      .keyedRecompute(
+        spark,
+        differentFilters,
+        spark.table("max_by_events"),
+        appended,
+        saved = Some(spark.table("saved_max_by")),
+        onStoredWinners = ambiguous => repaired = Some(ambiguous),
+        allowKeyedRecompute = false
+      )
+      .getOrElse(fail("expected stored-winner MAX_BY repair"))
+    repaired shouldBe Some(true)
+    appendKeys.collect().map(_.getString(0)).toSet shouldBe Set("a", "b", "x", "w", null)
+    val expectedAppend = sql(differentFilters).filter("key IN ('a', 'b', 'x', 'w') OR key IS NULL").collect().toSeq
+    appendRows.collect().toSeq should contain theSameElementsAs expectedAppend
+
     sql("DELETE FROM max_by_events WHERE sequence = 2")
     sql("INSERT INTO max_by_events VALUES ('a', 4, 32, NULL), ('b', 2, NULL, 16), (NULL, 2, 9, 9)")
     val previousSource = sql("SELECT * FROM max_by_events VERSION AS OF 1")

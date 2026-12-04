@@ -4,7 +4,7 @@ import org.apache.spark.sql.Column
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.types._
 
-private[commands] object CdfNetChangeGrouping {
+private[spark] object CdfNetChangeGrouping {
   private val doubleBits = udf((value: java.lang.Double) =>
     if (value == null) null else java.lang.Long.valueOf(java.lang.Double.doubleToRawLongBits(value))
   )
