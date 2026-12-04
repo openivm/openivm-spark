@@ -558,7 +558,13 @@ private[spark] object SparkExpressionPrepass {
       encodedExpressions.get(key) match {
         case Some((previous, existing)) if expr.semanticEquals(previous) => existing
         case _ =>
-          val created = markers.encode(inputs, result)(args => body(args))
+          val rowLocal = canTemplate(expr) && !expr.exists {
+            case function: UnresolvedFunction =>
+              val name = function.nameParts.head.toLowerCase(Locale.ROOT)
+              name == "unix_timestamp" || name == "raise_error"
+            case _ => false
+          }
+          val created = markers.encode(inputs, result, rowLocal = rowLocal)(args => body(args))
           encodedExpressions.update(key, expr -> created)
           created
       }
