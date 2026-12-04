@@ -70,7 +70,7 @@ object LptsSparkDialect {
   private val IntervalRe = """(?i)INTERVAL\s+'(\d+)\s+(\w+)'""".r
 
   private val NativeMicrosecondInterval =
-    """(?i)(?:"add"|add)\s*\(\s*(?:"add"|add)\s*\(\s*to_months\s*\(\s*0\s*\)\s*,\s*to_days\s*\(\s*0\s*\)\s*\)\s*,\s*to_microseconds\s*\(\s*CAST\s*\(\s*([+-]?\d+)\s+AS\s+BIGINT\s*\)\s*\)\s*\)""".r.pattern
+    """(?i)(?:"add"|add)\s*\(\s*(?:"add"|add)\s*\(\s*to_months\s*\(\s*0\s*\)\s*,\s*to_days\s*\(\s*0\s*\)\s*\)\s*,\s*to_microseconds\s*\(\s*(?:CAST\s*\(\s*([+-]?\d+)\s+AS\s+BIGINT\s*\)|([+-]?\d+))\s*\)\s*\)""".r.pattern
 
   /** `count_star()` — DuckDB's count-star spelling. Rewritten to Spark's
     * standard `COUNT(*)` form.
@@ -348,6 +348,7 @@ object LptsSparkDialect {
   private def normalizeSparkTypeName(rawType: String): String =
     rawType.toUpperCase match {
       case "VARCHAR" | "CHAR" | "TEXT" => "STRING"
+      case "TIMESTAMP_US"              => "TIMESTAMP"
       case "HUGEINT" | "UHUGEINT"      => "BIGINT"
       case t                           => t
     }
@@ -358,7 +359,7 @@ object LptsSparkDialect {
     */
   private[compiler] def rewriteQuotedCastTypes(sql: String): String = {
     val castStart  = "(?i)(?:TRY_)?CAST\\s*\\(".r.pattern.matcher(sql)
-    val castType   = "(?i)AS\\s+([\"`])([A-Za-z][A-Za-z0-9_]*)\\1(?=\\s*[()])".r.pattern.matcher(sql)
+    val castType   = "(?i)AS\\s+(?:([\"`])([A-Za-z][A-Za-z0-9_]*)\\1|(TIMESTAMP_US))(?=\\s*[()])".r.pattern.matcher(sql)
     var castParens = List.empty[Boolean]
     SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { index =>
       val boundary = index == 0 || !(sql.charAt(index - 1).isLetterOrDigit || sql.charAt(index - 1) == '_')
@@ -368,7 +369,8 @@ object LptsSparkDialect {
         castParens = true :: castParens
         Some(castStart.end() -> sql.substring(index, castStart.end()))
       } else if (boundary && castParens.headOption.contains(true) && castType.lookingAt()) {
-        Some(castType.end() -> s"AS ${normalizeSparkTypeName(castType.group(2))}")
+        val name = Option(castType.group(2)).getOrElse(castType.group(3))
+        Some(castType.end() -> s"AS ${normalizeSparkTypeName(name)}")
       } else {
         sql.charAt(index) match {
           case '(' => castParens = false :: castParens
@@ -424,6 +426,16 @@ object LptsSparkDialect {
   private[compiler] def rewriteStructExtract(sql: String): String =
     SparkFunctionShimSql.rewriteStructExtract(sql)
 
+  private def intervalLiteral(matcher: java.util.regex.Matcher): Option[String] =
+    scala.util.Try(Option(matcher.group(1)).getOrElse(matcher.group(2)).toLong).toOption.map { micros =>
+      s"INTERVAL '${java.math.BigDecimal.valueOf(micros, 6).toPlainString}' SECOND"
+    }
+
+  private[compiler] def nativeMicrosecondLiteral(sql: String): Option[String] = {
+    val matcher = NativeMicrosecondInterval.matcher(sql)
+    if (matcher.matches()) intervalLiteral(matcher) else None
+  }
+
   private[compiler] def rewriteNativeMicrosecondInterval(sql: String): String = {
     var previous = '\u0000'
     SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { i =>
@@ -434,11 +446,7 @@ object LptsSparkDialect {
       else {
         val matcher = NativeMicrosecondInterval.matcher(sql).region(i, sql.length)
         if (!matcher.lookingAt()) None
-        else
-          scala.util.Try(matcher.group(1).toLong).toOption.map { micros =>
-            val seconds = java.math.BigDecimal.valueOf(micros, 6).toPlainString
-            matcher.end() -> s"INTERVAL '$seconds' SECOND"
-          }
+        else intervalLiteral(matcher).map(literal => matcher.end() -> literal)
       }
     }
   }

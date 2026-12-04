@@ -215,13 +215,12 @@ private[compiler] object SparkFunctionShimSql {
             splitTopLevelArgs(sql, call).collect { case Seq(left, right) =>
               val original    = sql.substring(i, call.closeParen + 1)
               val unqualified = LptsSparkDialect.stripNativeBuiltinQualification(original)
-              val precise     = LptsSparkDialect.rewriteNativeMicrosecondInterval(unqualified)
-              if (precise != unqualified) (call.closeParen + 1, precise)
-              else {
+              val replacement = LptsSparkDialect.nativeMicrosecondLiteral(unqualified).getOrElse {
                 val lhs = rewriteQualifiedSystemIntervals(sql.substring(left._1, left._2).trim)
                 val rhs = rewriteQualifiedSystemIntervals(sql.substring(right._1, right._2).trim)
-                (call.closeParen + 1, s"(($lhs) + ($rhs))")
+                s"(($lhs) + ($rhs))"
               }
+              (call.closeParen + 1, replacement)
             }
           }
         } else {
