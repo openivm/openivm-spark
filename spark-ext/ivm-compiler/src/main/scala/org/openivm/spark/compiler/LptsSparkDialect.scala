@@ -154,7 +154,9 @@ object LptsSparkDialect {
     val expressions = rewriteStructExtract(rewriteTimestampWithTimeZone(functions))
     val casts       = rewriteBareHugeIntCast(rewriteBareVarcharCast(rewritePostfixCasts(expressions)))
     val intervals = rewriteIntervalLiterals(
-      rewriteToTemporalUnit(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
+      rewriteToTemporalUnit(
+        SparkFunctionShimSql.rewriteNativeAddCalls(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
+      )
     )
     val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(intervals)))
     val translated  = rewriteBareBackslashLiterals(rewriteTrimTwoArg(rewriteNativeInfinityAndTrim(identifiers)))

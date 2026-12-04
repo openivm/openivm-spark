@@ -8,6 +8,7 @@ import scala.collection.mutable
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{
   FunctionRegistry,
+  SimpleAnalyzer,
   UnresolvedAttribute,
   UnresolvedFunction,
   UnresolvedGenerator,
@@ -33,6 +34,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Generate,
   Join,
   LogicalPlan,
+  OneRowRelation,
   Project,
   SubqueryAlias,
   UnresolvedWith
@@ -771,16 +773,12 @@ private[spark] object SparkExpressionPrepass {
         case _                                              => false
       }
     ) return None
-    val bound = expr.transformUp {
-      case f: UnresolvedFunction
-          if f.nameParts.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls &&
-            f.arguments.forall(_.resolved) &&
-            FunctionRegistry.builtin.functionExists(FunctionIdentifier(f.nameParts.head.toLowerCase(Locale.ROOT))) =>
-        FunctionRegistry.builtin.lookupFunction(
-          FunctionIdentifier(f.nameParts.head.toLowerCase(Locale.ROOT)),
-          f.arguments
-        )
-    }
-    Some(bound).filter(b => b.resolved && b.deterministic && b.foldable)
+    // Resolve builtins with Spark's analyzer so implicit casts apply (e.g. `chr(39)` takes BIGINT).
+    val plan = Project(Seq(Alias(expr, "openivm_constant")()), OneRowRelation())
+    scala.util
+      .Try(SimpleAnalyzer.execute(plan))
+      .toOption
+      .collect { case Project(Seq(alias: Alias), _) => alias.child }
+      .filter(b => b.resolved && b.deterministic && b.foldable)
   }
 }
