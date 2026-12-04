@@ -1,5 +1,6 @@
 package org.openivm.spark.optimizer
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -9,6 +10,9 @@ import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.JOIN
+import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
+import org.apache.spark.sql.delta.stats.PreparedDeltaFileIndex
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.openivm.spark.common.FeatureGate
 
 import scala.util.control.NonFatal
@@ -163,11 +167,35 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
     case other => winner(other).map(_ -> Seq.empty)
   }
 
-  private def partitionRebinding(base: Winner, right: Winner): Either[String, AttributeMap[Attribute]] = {
+  private def deltaSnapshot(plan: LogicalPlan): Option[(Path, String, Long)] = {
+    val index: Option[TahoeFileIndex] = plan match {
+      case leaf: LogicalRelation =>
+        leaf.relation match {
+          case relation: HadoopFsRelation =>
+            relation.location match {
+              case read: TahoeLogFileIndex      => Some(read)
+              case read: PreparedDeltaFileIndex => Some(read)
+              case _                            => None
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+    index.map(read => (read.deltaLog.dataPath, read.metadata.id, read.version))
+  }
+
+  private def sameDeltaSnapshot(left: LogicalPlan, right: LogicalPlan): Boolean =
+    deltaSnapshot(left).exists(read => deltaSnapshot(right).contains(read))
+
+  private def partitionRebinding(
+      base: Winner,
+      right: Winner,
+      allowPrunedScans: Boolean = false
+  ): Either[String, AttributeMap[Attribute]] = {
     val leftScan  = base.input.scan
     val rightScan = right.input.scan
     if (
-      !leftScan.sameResult(rightScan) ||
+      !(leftScan.sameResult(rightScan) || (allowPrunedScans && sameDeltaSnapshot(leftScan, rightScan))) ||
       leftScan.output.map(a => (a.name, a.dataType)) != rightScan.output.map(a => (a.name, a.dataType))
     ) scala.util.Left("winner_source")
     else {
@@ -230,19 +258,21 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
           (base, others) = pair
           leaf           = base.input.scan
           _ <- Either.cond(others.nonEmpty, (), "winner_shape")
-          // Each branch retains its original filters. Only the source and key must match.
+          // Each branch retains its original scan and filters, including Delta file pruning.
           _ <- others.foldLeft[Either[String, Unit]](scala.util.Right(())) { (lineage, right) =>
-            lineage.flatMap(_ => partitionRebinding(base, right).map(_ => ()))
+            lineage.flatMap(_ => partitionRebinding(base, right, allowPrunedScans = true).map(_ => ()))
           }
-          _          <- Either.cond(leaf.sameResult(source.queryExecution.optimizedPlan), (), "source_relation")
+          sourcePlan = source.queryExecution.optimizedPlan
+          _ <- Either.cond(leaf.sameResult(sourcePlan) || sameDeltaSnapshot(leaf, sourcePlan), (), "source_relation")
           exposedKey <- project.projectList.find(valueOf(_).semanticEquals(base.key.toAttribute)).toRight("output_key")
           key = base.input.expand(base.group)
           _ <- Either.cond(key.references.subsetOf(leaf.outputSet), (), "key_lineage")
           deltaPlan = delta.queryExecution.analyzed
           deltaColumns <- keyColumns(leaf.output, deltaPlan.output).toRight("delta_schema")
           affected = Distinct(Project(Seq(Alias(rebindKey(key, deltaColumns), exposedKey.name)()), deltaPlan))
+          scans    = (base +: others).map(_.input.scan).toSet
           restricted = project.transformUp {
-            case scan: LeafNode if scan.sameResult(leaf) =>
+            case scan: LeafNode if scans(scan) =>
               val columns = AttributeMap(leaf.output.zip(scan.output))
               Join(
                 scan,
