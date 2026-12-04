@@ -111,7 +111,9 @@ private[spark] object SparkExpressionPrepass {
     "UnaryMinus",
     "UnaryPositive",
     "In",
-    "InSet"
+    "InSet",
+    // `a || b` parses to Concat. Spark and DuckDB both return NULL when any operand is NULL.
+    "Concat"
   )
 
   def prepare(

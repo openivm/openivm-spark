@@ -46,6 +46,18 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "accept string concatenation inside a marked expression" in {
+    val queries = Seq(
+      "SELECT lower(regexp_replace(s || '_' || t, '[^A-Za-z0-9_]+', '_')) FROM src",
+      "SELECT lower(regexp_replace('unknown' || '_' || 'Unknown', '[^A-Za-z0-9_]+', '_')) FROM src"
+    )
+    queries.foreach { query =>
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
+      prepared.sql should include("__openivm_spark_expression")
+      CatalystSqlParser.parsePlan(prepared.sql)
+    }
+  }
+
   it should "protect projected struct keys used only by max_by" in {
     val query = """SELECT g, max_by(named_struct('value', v), k) FROM
       |(SELECT g, v, named_struct('a', CAST(ts AS TIMESTAMP), 'b', coalesce(v, '')) AS k FROM src) s
