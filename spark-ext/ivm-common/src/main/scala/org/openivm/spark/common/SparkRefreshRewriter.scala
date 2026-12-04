@@ -1342,7 +1342,7 @@ object SparkRefreshRewriter {
       StatementKind.ScalarDeleteMv
     } else if (
       upper.contains(s"INSERT INTO OPENIVM_DATA_${viewLogicalName.toUpperCase}") &&
-      upper.contains(s"FROM $newSnapshotName")
+      (upper.contains(s"FROM $newSnapshotName") || upper.contains(s"FROM $currentName)"))
     ) {
       StatementKind.SnapshotDataInsert
     } else if (
@@ -4178,8 +4178,9 @@ object SparkRefreshRewriter {
     s
   }
 
-  /** Rewrites `INSERT INTO openivm_data_<view> SELECT * FROM openivm_new_<view>`
-    * to target the actual MV identifier.
+  /** Retargets a snapshot INSERT into the actual MV. Terminal current-diff
+    * refreshes read openivm_current_<view> directly through the affected-key
+    * filter instead of staging openivm_new_<view> for cascade.
     */
   private def rewriteSnapshotDataInsert(
       stmt: String,
