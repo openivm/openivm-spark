@@ -4796,6 +4796,15 @@ case class RefreshMaterializedViewCommand(
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
 
+  private case class KeyedMaxByRefresh(
+      currentIndex: Int,
+      currentName: String,
+      affectedIndex: Int,
+      affectedName: String,
+      keys: DataFrame,
+      current: DataFrame
+  )
+
   override val output: Seq[Attribute] =
     if (expectedQueryHash.isDefined)
       Seq(
@@ -8416,6 +8425,36 @@ case class RefreshMaterializedViewCommand(
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
 
+              val keyedMaxBy =
+                if (
+                  meta.refreshType == RefreshTypeCode.GroupRecompute && provenTerminal &&
+                  propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
+                  layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && meta.sourceTables.size == 1 &&
+                  spark.sparkContext.getConf.getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, false)
+                ) {
+                  val source        = meta.sourceTables.head
+                  val affectedName  = s"openivm_affected_${name.table}"
+                  val affectedStart = s"CREATE OR REPLACE TEMPORARY VIEW $affectedName AS"
+                  val affectedIndex = rewrittenSql.indexWhere(_.startsWith(affectedStart))
+                  SparkRefreshRewriter
+                    .reusedCurrentRecomputeSnapshot(rewrittenSql, name.table)
+                    .toSeq
+                    .headOption
+                    .filter { case (index, _) => affectedIndex == index + 1 }
+                    .flatMap { case (currentIndex, snapshot) =>
+                      SharedMaxByAggregateRule
+                        .keyedRecompute(
+                          spark,
+                          snapshot.body,
+                          spark.table(source),
+                          spark.table(s"openivm_delta_${source.split("\\.").last}")
+                        )
+                        .map { case (keys, current) =>
+                          KeyedMaxByRefresh(currentIndex, snapshot.name, affectedIndex, affectedName, keys, current)
+                        }
+                    }
+                } else None
+
               val sharedMaxBySnapshots =
                 if (
                   meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty &&
@@ -8595,7 +8634,15 @@ case class RefreshMaterializedViewCommand(
                     !useCascadeFirstWindowPlan &&
                     FeatureGate.windowSnapshotCacheEnabled(spark)
 
-                if (appendWinners.exists(_.affectedIdx == idx)) {
+                if (keyedMaxBy.exists(_.currentIndex == idx)) {
+                  val plan = keyedMaxBy.get
+                  sourceSnapshotTempViews ++= Seq(plan.currentName, plan.affectedName)
+                  plan.keys.createOrReplaceTempView(plan.affectedName)
+                  plan.current.createOrReplaceTempView(plan.currentName)
+                  profile.appendStep("max_by_keyed_recompute", s"statement=${idx + 1}", 0L)
+                } else if (keyedMaxBy.exists(_.affectedIndex == idx)) {
+                  logSkippedStmt(idx, "max_by_current_diff_skipped")
+                } else if (appendWinners.exists(_.affectedIdx == idx)) {
                   val plan = appendWinners.get
                   plan.deltaRows.createOrReplaceTempView(plan.deltaName)
                   sourceSnapshotTempViews += plan.deltaName
