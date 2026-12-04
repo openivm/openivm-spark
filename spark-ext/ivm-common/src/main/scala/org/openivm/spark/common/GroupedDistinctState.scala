@@ -54,11 +54,9 @@ private[spark] final class GroupedDistinctState(
   private val FreqEnd     = RocksDBCodec.utf8("grouped_distinct:v1:f;")
   private val Header      = RocksDBCodec.utf8("grouped_distinct:v1:header")
   private def settingsFingerprint: String = {
-    val conf    = spark.sessionState.conf
-    val defined = conf.getAllDefinedConfs.map(entry => entry._1 -> entry._2).toMap
     // REFRESH overrides this execution-policy knob in its isolated session.
     // It changes join selection, not the meaning of cached grouped values.
-    val sql = (defined ++ conf.getAllConfs).toVector
+    val sql = SqlSettingsDigestInput(spark).toVector
       .filter { case (key, _) =>
         key.startsWith("spark.sql.") && key != "spark.sql.adaptive.autoBroadcastJoinThreshold"
       }
