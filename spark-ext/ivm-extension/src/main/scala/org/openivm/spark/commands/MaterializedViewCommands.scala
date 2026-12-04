@@ -826,6 +826,27 @@ private[commands] object CommandLocalState {
   }
 }
 
+/** Whether a source's change feed over a version range nets to any row change. Delta commits
+  * are immutable and the key carries the table id, so a verdict never goes stale; sibling
+  * views that consume the same upstream feed read it once instead of once per view.
+  */
+private[commands] object CdfNetChangeMemo {
+  private val MaxEntries = 4096
+  private val verdicts   = new java.util.concurrent.ConcurrentHashMap[(String, Long, Long), java.lang.Boolean]()
+
+  def getOrCompute(tableId: String, startExclusive: Long, endInclusive: Long)(compute: => Boolean): Boolean = {
+    val key    = (tableId, startExclusive, endInclusive)
+    val cached = verdicts.get(key)
+    if (cached != null) cached.booleanValue()
+    else {
+      val verdict = compute
+      if (verdicts.size >= MaxEntries) verdicts.clear()
+      verdicts.put(key, verdict)
+      verdict
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Structured per-refresh timing telemetry — emits `[openivm-perf]` log lines
 // that a downstream parser can use to break a refresh down into phases and
@@ -9320,19 +9341,43 @@ case class RefreshMaterializedViewCommand(
           val sourceSchema = spark.table(source).schema
           if (sourceSchema.isEmpty || !sourceSchema.forall(field => RowOrdering.isOrderable(field.dataType))) true
           else {
-            val sourceColumns = sourceSchema.fieldNames.toSeq.map(col)
-            cdfRows(spark, source, sourceBatches)
-              .filter(col("_change_type").isin("insert", "delete", "update_preimage", "update_postimage"))
-              .select(
-                sourceColumns :+ when(col("_change_type").isin("insert", "update_postimage"), lit(1L))
-                  .otherwise(lit(-1L))
-                  .as("openivm_cdf_multiplicity"): _*
-              )
-              .groupBy(sourceColumns: _*)
-              .agg(sum(col("openivm_cdf_multiplicity")).as("openivm_cdf_net_multiplicity"))
-              .filter(col("openivm_cdf_net_multiplicity") =!= lit(0L))
-              .head(1)
-              .nonEmpty
+            def probe(): Boolean = {
+              val sourceColumns = sourceSchema.fieldNames.toSeq.map(col)
+              cdfRows(spark, source, sourceBatches)
+                .filter(col("_change_type").isin("insert", "delete", "update_preimage", "update_postimage"))
+                .select(
+                  sourceColumns :+ when(col("_change_type").isin("insert", "update_postimage"), lit(1L))
+                    .otherwise(lit(-1L))
+                    .as("openivm_cdf_multiplicity"): _*
+                )
+                .groupBy(sourceColumns: _*)
+                .agg(sum(col("openivm_cdf_multiplicity")).as("openivm_cdf_net_multiplicity"))
+                .filter(col("openivm_cdf_net_multiplicity") =!= lit(0L))
+                .head(1)
+                .nonEmpty
+            }
+            scala.util.Try(
+              DeltaLog
+                .forTable(
+                  spark,
+                  new Path(
+                    spark.sessionState.catalog
+                      .getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(source))
+                      .location
+                  )
+                )
+                .update()
+                .metadata
+                .id
+            ).toOption match {
+              case Some(tableId) =>
+                CdfNetChangeMemo.getOrCompute(
+                  tableId,
+                  sourceBatches.map(_.startVersionExclusive).min,
+                  sourceBatches.map(_.endVersionInclusive).max
+                )(probe())
+              case None => probe()
+            }
           }
         }
     } catch {
