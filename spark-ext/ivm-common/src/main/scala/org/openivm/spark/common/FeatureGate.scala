@@ -456,6 +456,10 @@ object FeatureGate {
     */
   val WindowDiffWriteEnabledKey: String = "spark.openivm.refresh.windowDiffWrite.enabled"
 
+  /** Expose bounded date keys to the snapshot query so Catalyst can prune
+    * its input before evaluating the window. Default OFF. */
+  val WindowSourceDatePruneEnabledKey: String = "spark.openivm.refresh.windowSourceDatePrune.enabled"
+
   /** Emit the running-window suffix-extend refresh for cumulative
     * `SUM/MIN/MAX/COUNT/AVG OVER (PARTITION BY k ORDER BY d)` WINDOW MVs on a
     * proven insert-only batch: affected partitions whose new rows sort strictly
@@ -814,6 +818,9 @@ object FeatureGate {
 
   def windowDiffWriteEnabled(spark: SparkSession): Boolean =
     windowDiffWriteEnabled(spark.sparkContext.getConf)
+
+  def windowSourceDatePruneEnabled(spark: SparkSession): Boolean =
+    boolConf(spark.sparkContext.getConf, WindowSourceDatePruneEnabledKey, default = false)
 
   def windowRunningIncrementalEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowRunningIncrementalEnabledKey, default = false)

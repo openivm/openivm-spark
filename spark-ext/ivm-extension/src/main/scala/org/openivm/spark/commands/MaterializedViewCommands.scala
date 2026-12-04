@@ -9844,7 +9844,11 @@ case class RefreshMaterializedViewCommand(
     val predicate = predicates.mkString("(", " OR ", ")")
     if (predicate.length > WindowReplaceMaxPredicateBytes) return None
 
-    Some(windowSinglePassWrite(spark, meta, targetId, predicate, viewDeltaPath))
+    val scopeDate = keySets.map(_.targetCol).distinct match {
+      case Seq(column) if FeatureGate.windowSourceDatePruneEnabled(spark) => Some(stripSqlIdent(column))
+      case _                                                              => None
+    }
+    Some(windowSinglePassWrite(spark, meta, targetId, predicate, viewDeltaPath, scopeDate))
   }
 
   private def globalWindowCdfMerge(
@@ -9868,7 +9872,8 @@ case class RefreshMaterializedViewCommand(
       meta: MvMetadata,
       targetId: TableIdentifier,
       predicate: String,
-      viewDeltaPath: String
+      viewDeltaPath: String,
+      scopeDate: Option[String] = None
   ): WindowSinglePassWrite = {
     val escapedLocation = meta.location.replace("`", "``")
     // Native snapshot names use the public MV name, including for backing-table layouts.
@@ -9880,12 +9885,19 @@ case class RefreshMaterializedViewCommand(
       FeatureGate.windowDiffWriteEnabled(spark) && targetSchema.nonEmpty &&
         targetSchema.forall(field => RowOrdering.isOrderable(field.dataType)) &&
         !targetSchema.fieldNames.exists(_.toLowerCase(java.util.Locale.ROOT).startsWith("__openivm_diff_"))
+    val scopeSource = scopeDate.exists { key =>
+      targetSchema.fields.exists(field => field.name == key && field.dataType == DateType)
+    }
     val directSql =
       if (diffWritable) windowDiffMergeSql(escapedLocation, view, targetSchema.fieldNames.toSeq, predicate)
-      else
+      else {
+        // REPLACE WHERE scopes the target. An explicit source predicate lets Catalyst push the
+        // same restriction through joins and windows when it is on a partition column.
+        val sourceFilter = if (scopeSource) s" WHERE $predicate" else ""
         s"""|INSERT INTO delta.`$escapedLocation`
             |REPLACE WHERE $predicate
-            |SELECT * FROM `openivm_new_$view`""".stripMargin
+            |SELECT * FROM `openivm_new_$view`$sourceFilter""".stripMargin
+      }
     val escapedDeltaPath = viewDeltaPath.replace("`", "``")
     val cascadeSql =
       s"""|INSERT INTO delta.`$escapedLocation`
