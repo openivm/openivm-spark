@@ -445,6 +445,9 @@ object FeatureGate {
   /** Write changed winners with one keyed MERGE for a terminal rank-one window. */
   val WindowKeyedMergeEnabledKey: String = "spark.openivm.refresh.windowKeyedMerge.enabled"
 
+  /** Reuse stored winners for insert-only terminal rank-one refreshes. */
+  val WindowTopOneAppendEnabledKey: String = "spark.openivm.refresh.windowTopOneAppend.enabled"
+
   /** Cache WINDOW_PARTITION's post-refresh snapshot when the single-pass
     * `REPLACE WHERE` fallback will consume it twice. Default OFF: eligible raw
     * signed-cascade programs instead materialize the cascade first and reuse
@@ -804,6 +807,12 @@ object FeatureGate {
       .getOption(WindowKeyedMergeEnabledKey)
       .map(_.toBoolean)
       .getOrElse(boolConf(spark.sparkContext.getConf, WindowKeyedMergeEnabledKey, default = false))
+
+  def windowTopOneAppendEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(WindowTopOneAppendEnabledKey)
+      .map(_.toBoolean)
+      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTopOneAppendEnabledKey, default = false))
 
   def windowSnapshotCacheEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowSnapshotCacheEnabledKey, default = false)
