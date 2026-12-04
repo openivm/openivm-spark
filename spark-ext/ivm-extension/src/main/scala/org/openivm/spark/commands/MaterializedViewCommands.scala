@@ -8399,6 +8399,13 @@ case class RefreshMaterializedViewCommand(
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
 
+              val sharedMaxBySnapshots =
+                if (
+                  meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty &&
+                  SharedMaxByAggregateRule.stageCurrentEnabled(spark)
+                ) SparkRefreshRewriter.reusedCurrentRecomputeSnapshot(rewrittenSql, name.table)
+                else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
+
               val windowCascadeMergeShape: Option[WindowCascadeMergeShape] =
                 if (
                   keyedWindowMerge.isEmpty && FeatureGate.windowCascadeMergeEnabled(spark) &&
@@ -8732,8 +8739,16 @@ case class RefreshMaterializedViewCommand(
                       "outcome='window_target_cdf_cascade_skip' reason='target_cdf_is_downstream_feed'"
                   )
                   logSkippedStmt(idx, "window_target_cdf_cascade_skipped")
-                } else if (recomputeSnapshots.contains(idx)) {
-                  val snapshot = recomputeSnapshots(idx)
+                } else if (
+                  recomputeSnapshots.contains(idx) ||
+                  sharedMaxBySnapshots
+                    .get(idx)
+                    .exists(snapshot => SharedMaxByAggregateRule.canStageCurrent(spark, snapshot.body))
+                ) {
+                  val snapshot = recomputeSnapshots.getOrElse(idx, sharedMaxBySnapshots(idx))
+                  val dispatchRule =
+                    if (sharedMaxBySnapshots.contains(idx)) "stage-shared-max-by-current@1"
+                    else "stage-group-recompute-snapshot@1"
                   val path     = s"$viewDeltaPath-recompute-$idx"
                   val relation = s"delta.${quoteCol(path)}"
                   recomputeSnapshotPaths += path
@@ -8742,7 +8757,7 @@ case class RefreshMaterializedViewCommand(
                       s"CREATE TABLE $relation USING DELTA AS ${snapshot.body}",
                       idx,
                       sourceIndex = Some(idx),
-                      sourceDispatchRule = "stage-group-recompute-snapshot@1"
+                      sourceDispatchRule = dispatchRule
                     )
                   }
                   executeSqlAt(

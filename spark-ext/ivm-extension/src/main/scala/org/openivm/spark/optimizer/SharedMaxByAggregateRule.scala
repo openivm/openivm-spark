@@ -11,6 +11,7 @@ import org.openivm.spark.common.FeatureGate
 
 private[spark] object SharedMaxByAggregateRule {
   val EnabledKey              = "spark.openivm.refresh.sharedMaxByAggregate.enabled"
+  val StageCurrentSnapshotKey = "spark.openivm.refresh.sharedMaxByAggregateStageCurrent.enabled"
   private val RefreshProperty = "openivm.refresh.sharedMaxByAggregate"
 
   def duringRefresh[A](spark: SparkSession, onFused: Int => Unit = _ => ())(run: => A): A = {
@@ -25,6 +26,26 @@ private[spark] object SharedMaxByAggregateRule {
         result
       } finally context.setLocalProperty(RefreshProperty, previous)
     }
+  }
+
+  def stageCurrentEnabled(spark: SparkSession): Boolean = {
+    val conf = spark.sparkContext.getConf
+    conf.getBoolean(EnabledKey, false) && conf.getBoolean(StageCurrentSnapshotKey, false)
+  }
+
+  def canStageCurrent(spark: SparkSession, sql: String): Boolean = {
+    val timeExpressions = Set("current_date", "current_timestamp", "localtimestamp", "now")
+    var fused           = false
+    duringRefresh(spark, _ => fused = true) {
+      val query = spark.sql(sql).queryExecution
+      val stable = !query.analyzed.exists(
+        _.expressions.exists(e =>
+          !e.deterministic || SubqueryExpression.hasSubquery(e) || e.exists(x => timeExpressions(x.prettyName))
+        )
+      )
+      if (stable) query.optimizedPlan
+    }
+    fused
   }
 
   private def count(spark: SparkSession): Option[Int] =

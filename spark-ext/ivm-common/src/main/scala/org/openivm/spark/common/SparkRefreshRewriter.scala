@@ -541,32 +541,37 @@ object SparkRefreshRewriter {
 
   private[spark] final case class RecomputeSnapshot(name: String, body: String)
 
+  private def reusedRecomputeSnapshot(
+      statements: Seq[String],
+      name: String
+  ): Option[(Int, RecomputeSnapshot)] = {
+    import java.util.regex.Pattern.quote
+
+    val relation = s"(?:${quote(name)}\\b|${quote(s"`${name.replace("`", "``")}`")})"
+    val create   = s"(?is)^\\s*CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+$relation\\s+AS\\s+(.+)$$".r
+    val read     = s"(?i)\\b(?:FROM|JOIN|USING)\\s+$relation(?![\\w.])".r
+    statements.zipWithIndex.collect { case (create(body), index) => index -> RecomputeSnapshot(name, body) } match {
+      case Seq(snapshot @ (index, _)) if statements.drop(index + 1).count(read.findFirstIn(_).isDefined) >= 2 =>
+        Some(snapshot)
+      case _ => None
+    }
+  }
+
+  private[spark] def reusedCurrentRecomputeSnapshot(
+      statements: Seq[String],
+      view: String
+  ): Map[Int, RecomputeSnapshot] =
+    reusedRecomputeSnapshot(statements, s"openivm_current_$view").toMap
+
   private[spark] def reusedGroupRecomputeSnapshots(
       statements: Seq[String],
       view: String
   ): Map[Int, RecomputeSnapshot] = {
-    import java.util.regex.Pattern.quote
-
-    def relation(name: String): String =
-      s"(?:${quote(name)}\\b|${quote(s"`${name.replace("`", "``")}`")})"
-
-    def reusedSnapshot(name: String): Option[(Int, RecomputeSnapshot)] = {
-      val create = (
-        s"(?is)^\\s*CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+${relation(name)}\\s+AS\\s+(.+)$$"
-      ).r
-      val read = s"(?i)\\b(?:FROM|JOIN|USING)\\s+${relation(name)}(?![\\w.])".r
-      statements.zipWithIndex.collect { case (create(body), index) => index -> RecomputeSnapshot(name, body) } match {
-        case Seq(snapshot @ (index, _)) if statements.drop(index + 1).count(read.findFirstIn(_).isDefined) >= 2 =>
-          Some(snapshot)
-        case _ => None
-      }
-    }
-
     val union = "(?i)\\bUNION\\b".r
     // A fan-in with at least three arms can repay the two staging writes.
     (for {
-      affected <- reusedSnapshot(s"openivm_affected_$view")
-      updated  <- reusedSnapshot(s"openivm_new_$view")
+      affected <- reusedRecomputeSnapshot(statements, s"openivm_affected_$view")
+      updated  <- reusedRecomputeSnapshot(statements, s"openivm_new_$view")
       if affected._1 < updated._1
       if Seq(affected._2.body, updated._2.body).exists(body => union.findAllIn(body).take(2).size == 2)
     } yield Map(affected, updated)).getOrElse(Map.empty)
