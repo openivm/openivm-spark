@@ -55,8 +55,11 @@ private[optimizer] object StoredMaxByAppend {
     val rows        = Filter(Or(savedExists, winners.head.present), joined)
 
     val decision = winners.map { winner =>
-      val previousRank       = bind(winner.rank, previous)
-      val newWins            = GreaterThan(winner.rank, previousRank)
+      val previousRank = bind(winner.rank, previous)
+      val newWins = And(
+        IsNotNull(winner.rank),
+        Or(IsNull(previousRank), GreaterThan(winner.rank, previousRank))
+      )
       val equalRank          = EqualNullSafe(winner.rank, previousRank)
       val different          = winner.outputs.map(a => Not(EqualNullSafe(a, previous(a)))).reduceLeft(Or)
       val savedMightBeAbsent = winner.directOutputs.map(a => IsNull(previous(a))).reduceLeft(And)

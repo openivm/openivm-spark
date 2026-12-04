@@ -79,22 +79,25 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     sql(
       "INSERT INTO max_by_events VALUES ('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8)"
     )
-    var repaired = Option.empty[Boolean]
-    val (appendKeys, appendRows) = SharedMaxByAggregateRule
-      .keyedRecompute(
-        spark,
-        differentFilters,
-        spark.table("max_by_events"),
-        appended,
-        saved = Some(spark.table("saved_max_by")),
-        onStoredWinners = ambiguous => repaired = Some(ambiguous),
-        allowKeyedRecompute = false
-      )
-      .getOrElse(fail("expected stored-winner MAX_BY repair"))
-    repaired shouldBe Some(true)
-    appendKeys.collect().map(_.getString(0)).toSet shouldBe Set("a", "b", "x", "w", null)
-    val expectedAppend = sql(differentFilters).filter("key IN ('a', 'b', 'x', 'w') OR key IS NULL").collect().toSeq
-    appendRows.collect().toSeq should contain theSameElementsAs expectedAppend
+    val scalarRank = differentFilters.replace("named_struct('seq', sequence)", "sequence")
+    for (appendQuery <- Seq(differentFilters, scalarRank)) {
+      var repaired = Option.empty[Boolean]
+      val (appendKeys, appendRows) = SharedMaxByAggregateRule
+        .keyedRecompute(
+          spark,
+          appendQuery,
+          spark.table("max_by_events"),
+          appended,
+          saved = Some(spark.table("saved_max_by")),
+          onStoredWinners = ambiguous => repaired = Some(ambiguous),
+          allowKeyedRecompute = false
+        )
+        .getOrElse(fail("expected stored-winner MAX_BY repair"))
+      repaired shouldBe Some(true)
+      appendKeys.collect().map(_.getString(0)).toSet shouldBe Set("a", "b", "x", "w", null)
+      val expectedAppend = sql(appendQuery).filter("key IN ('a', 'b', 'x', 'w') OR key IS NULL").collect().toSeq
+      appendRows.collect().toSeq should contain theSameElementsAs expectedAppend
+    }
 
     sql("DELETE FROM max_by_events WHERE sequence = 2")
     sql("INSERT INTO max_by_events VALUES ('a', 4, 32, NULL), ('b', 2, NULL, 16), (NULL, 2, 9, 9)")
