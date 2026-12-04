@@ -113,6 +113,29 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
     }
   }
 
+  describe("guarded refresh profile") {
+    it("uses a fresh direct Delta resolution only when enabled in the calling session") {
+      val hash = "0123456789abcdef0123456789abcdef"
+      val flag = FeatureGate.GuardResolutionReuseEnabledKey
+      sql("CREATE TABLE profile_guard_src (id INT) USING DELTA")
+      sql(
+        s"CREATE MATERIALIZED VIEW profile_guard_mv TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash' = '$hash') " +
+          "AS SELECT id FROM profile_guard_src"
+      )
+      def resolution(): Seq[String] = {
+        val rid = sql(s"REFRESH MATERIALIZED VIEW profile_guard_mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
+        detailsForStep(showProfile().filter(_.getString(0) == rid), "guard_query_hash")
+      }
+      resolution().map(_.split(";").last) shouldBe Seq("resolution=catalog")
+      spark.conf.set(flag, "true")
+      try {
+        resolution().map(_.split(";").last) shouldBe Seq("resolution=direct_delta")
+      } finally spark.conf.unset(flag)
+      resolution().map(_.split(";").last) shouldBe Seq("resolution=catalog")
+      assertMvCorrect("profile_guard_mv", "SELECT id FROM profile_guard_src")
+    }
+  }
+
   describe("RefreshProfile — REFRESH with deltas") {
     it("records enqueue time rather than remote upload time in asynchronous mode") {
       sql("CREATE TABLE profile_async_src (id INT) USING DELTA")
