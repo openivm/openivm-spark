@@ -163,6 +163,22 @@ without publishing partial cache state. Identity and integrity failures still
 fail the refresh.
 The cache is published only after the target write succeeds.
 
+## Opt-in refresh projection-candidate limit
+
+Set `spark.openivm.refresh.projectionCandidateLimit.enabled=true` to cap
+`spark.sql.optimizer.expressionProjectionCandidateLimit` to `1` while a REFRESH
+plans its compiled program. The setting is disabled by default, and the inherited
+Spark value is then used unchanged. It is applied only to the REFRESH's isolated
+session: CREATE, the calling session, sibling refreshes and ordinary SQL keep
+their own value. It tunes planning cost only, so it does not change refresh
+types or rows. Persisted-state fingerprints (the FULL no-op source snapshot and
+the grouped-state identity) are computed from the value the refresh inherited,
+so toggling the gate never invalidates existing state.
+
+With `spark.openivm.profile.refresh=true`, `SHOW OPENIVM REFRESH PROFILE` records
+one `projection_candidate_limit` step per refresh whose detail reports the gate,
+whether it was applied, and the inherited and effective values.
+
 ## CDF window net-change detection
 
 For a downstream-fed window MV that has selected bounded single-pass
