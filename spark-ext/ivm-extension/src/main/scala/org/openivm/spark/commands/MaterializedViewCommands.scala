@@ -6529,13 +6529,20 @@ case class RefreshMaterializedViewCommand(
       lazy val constraintFacts = WorkloadFactsRegistry
         .forRefresh()
         .discover(spark, meta.sourceTables, resolvedSourceSchemas = currentSourceSchemas)
-      // GROUP_RECOMPUTE refreshes its target by affected-key DELETE + INSERT; its signed
-      // view delta only feeds downstream MVs, so a terminal one skips that snapshot too.
-      // A source-version advance still requires a signed-delta program, so it keeps the cascade.
-      lazy val unconsumedCascade =
-        (meta.refreshType == RefreshTypeCode.AggregateGroup || meta.refreshType == RefreshTypeCode.AggregateHaving ||
-          (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)) &&
+      lazy val terminalWindowCascadeSkip =
+        FeatureGate.windowTerminalCascadeSkipEnabled(spark) &&
+          propagation.requiresDmlInterception &&
+          meta.refreshType == RefreshTypeCode.WindowPartition &&
+          preparedSourceAdvance.isEmpty &&
+          stateLag.isEmpty &&
           provenTerminal
+
+      // The signed snapshot is only needed by a consumer or a source-version advance.
+      lazy val unconsumedCascade =
+        terminalWindowCascadeSkip || (
+          (meta.refreshType == RefreshTypeCode.AggregateGroup || meta.refreshType == RefreshTypeCode.AggregateHaving ||
+            (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)) && provenTerminal
+        )
       lazy val cacheTierFacts = WorkloadFacts(
         // Delta CDF supplies pre/post images to downstream consumers of these grouped aggregates.
         forceViewDeltaCascade = !insertOnlyAggregate && !unconsumedCascade,
@@ -7835,9 +7842,9 @@ case class RefreshMaterializedViewCommand(
                       }
                       result -> rows
                     }
-                    sqlLog.recordExecutedStatement(sql)
                     recordPlanMetrics(df, kind)
                     val ms = (System.nanoTime() - t0) / 1000000L
+                    sqlLog.recordExecutedStatement(sql, Some(kind -> ms))
                     sqlLog.record("rewritten_stmt", qOrder, 0, kind, sql, ms)
                     if (sqlLog.isActive && FeatureGate.explainCaptureEnabled(spark)) {
                       try

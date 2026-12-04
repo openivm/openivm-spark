@@ -442,6 +442,9 @@ object FeatureGate {
     */
   val WindowCascadeMergeEnabledKey: String = "spark.openivm.refresh.windowCascadeMerge.enabled"
 
+  /** Skip the signed snapshot for a WINDOW_PARTITION view with no current consumers. */
+  val WindowTerminalCascadeSkipEnabledKey: String = "spark.openivm.refresh.windowTerminalCascadeSkip.enabled"
+
   /** Cache WINDOW_PARTITION's post-refresh snapshot when the single-pass
     * `REPLACE WHERE` fallback will consume it twice. Default OFF: eligible raw
     * signed-cascade programs instead materialize the cascade first and reuse
@@ -806,6 +809,12 @@ object FeatureGate {
 
   def windowCascadeMergeEnabled(spark: SparkSession): Boolean =
     windowCascadeMergeEnabled(spark.sparkContext.getConf)
+
+  def windowTerminalCascadeSkipEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(WindowTerminalCascadeSkipEnabledKey)
+      .map(_.toBoolean)
+      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTerminalCascadeSkipEnabledKey, default = false))
 
   def windowSnapshotCacheEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowSnapshotCacheEnabledKey, default = false)

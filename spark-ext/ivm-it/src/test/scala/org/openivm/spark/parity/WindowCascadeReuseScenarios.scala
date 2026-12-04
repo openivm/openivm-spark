@@ -141,6 +141,43 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
   }
 
   describe("joined WINDOW_PARTITION cascade reuse") {
+    itIntercept("skips a terminal window snapshot until a downstream consumer is created") {
+      val flag = FeatureGate.WindowTerminalCascadeSkipEnabledKey
+      spark.conf.set(flag, "true")
+      try {
+        sql("CREATE TABLE wtcs_events (id STRING, seq INT, payload STRING) USING DELTA")
+        sql("CREATE TABLE wtcs_deletes (id STRING, seq INT, payload STRING) USING DELTA")
+        sql("INSERT INTO wtcs_events VALUES ('a', 1, 'initial'), ('b', 1, 'unaffected')")
+        val query =
+          """WITH inputs AS (
+            |  SELECT * FROM wtcs_events UNION ALL SELECT * FROM wtcs_deletes
+            |), keyed AS (
+            |  SELECT sha2(id, 256) AS observation_id, seq, payload FROM inputs
+            |), ranked AS (
+            |  SELECT *, ROW_NUMBER() OVER (PARTITION BY observation_id ORDER BY seq DESC NULLS LAST) AS rn
+            |  FROM keyed
+            |)
+            |SELECT observation_id, seq, payload FROM ranked WHERE rn = 1""".stripMargin
+        sql(s"CREATE MATERIALIZED VIEW wtcs_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+        sql("INSERT INTO wtcs_events VALUES ('a', 2, 'new')")
+        sql("INSERT INTO wtcs_deletes VALUES ('c', 1, 'deleted')")
+        refreshMv("wtcs_mv")
+        assertMvCorrect("wtcs_mv", query)
+        val terminalSql = rewrittenRows("wtcs_mv").map(_.getString(ColSqlText)).mkString("\n")
+        terminalSql should include("openivm_affected_wtcs_mv")
+        terminalSql should not include "/_ivm/view_deltas/"
+
+        val consumer = "SELECT observation_id, seq, payload FROM wtcs_mv"
+        sql(s"CREATE MATERIALIZED VIEW wtcs_consumer REFRESH POLICY INCREMENTAL STRICT AS $consumer")
+        sql("INSERT INTO wtcs_events VALUES ('a', 3, 'newest'), ('d', NULL, 'null-order')")
+        refreshMv("wtcs_mv")
+        refreshMv("wtcs_consumer")
+        assertMvCorrect("wtcs_mv", query)
+        assertMvCorrect("wtcs_consumer", consumer)
+        cascadeLog("wtcs_mv")
+      } finally spark.conf.unset(flag)
+    }
+
     it("registers typed empty deltas locally without losing nested types, nullability or metadata") {
       val metadata = new MetadataBuilder().putString("comment", "source identity").build()
       val schema = StructType(
