@@ -327,7 +327,7 @@ object FeatureGate {
     * view body with `EXISTS (SELECT 1 FROM openivm_affected_<view> ...)`.
     * Plan-time broadcast is disabled for those statements, so Spark plans the
     * probe as a sort-merge semi join that shuffles and sorts the whole base
-    * relation. When this gate is ON (default) the executor caches the affected
+    * relation. When enabled, the executor caches the affected
     * view as soon as it is created, measures its actual row count and size,
     * and, when both are within [[AffectedKeyBroadcastMaxRowsKey]] and the
     * adaptive broadcast budget, adds `BROADCAST` hints for it to every later
@@ -710,7 +710,7 @@ object FeatureGate {
     selectiveBroadcastEnabled(spark.sparkContext.getConf)
 
   def affectedKeyBroadcastEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, AffectedKeyBroadcastEnabledKey, default = true)
+    boolConf(conf, AffectedKeyBroadcastEnabledKey, default = false)
 
   def affectedKeyBroadcastEnabled(spark: SparkSession): Boolean =
     affectedKeyBroadcastEnabled(spark.sparkContext.getConf)
