@@ -7835,9 +7835,9 @@ case class RefreshMaterializedViewCommand(
                       }
                       result -> rows
                     }
-                    sqlLog.recordExecutedStatement(sql)
                     recordPlanMetrics(df, kind)
                     val ms = (System.nanoTime() - t0) / 1000000L
+                    sqlLog.recordExecutedStatement(sql, Some(kind -> ms))
                     sqlLog.record("rewritten_stmt", qOrder, 0, kind, sql, ms)
                     if (sqlLog.isActive && FeatureGate.explainCaptureEnabled(spark)) {
                       try
@@ -8352,9 +8352,17 @@ case class RefreshMaterializedViewCommand(
               // Recompute-only optimizations cannot replace just their fallback half.
               val optimizeWindowRecompute = meta.refreshType == RefreshTypeCode.WindowPartition &&
                 !rewritten.hasRunningWindowProgram
+              val rewrittenSql = rewritten.statements.map(SparkRefreshRewriter.stripExecutionMarker)
+              val keyedWindowMerge =
+                if (
+                  FeatureGate.windowKeyedMergeEnabled(spark) && optimizeWindowRecompute &&
+                  propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
+                  provenTerminal
+                ) buildWindowKeyedMerge(spark, meta, mergeTargetId, rewrittenSql, viewDeltaPath)
+                else None
               val windowSuffixSql: Option[WindowSuffixSql] =
                 if (
-                  FeatureGate.windowSuffixSkipEnabled(spark) &&
+                  keyedWindowMerge.isEmpty && FeatureGate.windowSuffixSkipEnabled(spark) &&
                   optimizeWindowRecompute &&
                   batchInsertOnly
                 )
@@ -8373,7 +8381,6 @@ case class RefreshMaterializedViewCommand(
                   optimizeWindowRecompute
                 ) buildBoundedRankInsertSql(spark, meta, mergeTargetId)
                 else None
-              val rewrittenSql = rewritten.statements.map(SparkRefreshRewriter.stripExecutionMarker)
               val recomputeSnapshots =
                 if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
@@ -8381,7 +8388,7 @@ case class RefreshMaterializedViewCommand(
 
               val windowCascadeMergeShape: Option[WindowCascadeMergeShape] =
                 if (
-                  FeatureGate.windowCascadeMergeEnabled(spark) &&
+                  keyedWindowMerge.isEmpty && FeatureGate.windowCascadeMergeEnabled(spark) &&
                   optimizeWindowRecompute &&
                   !windowSuffixSafe &&
                   boundedRankInsertSql.isEmpty
@@ -8394,7 +8401,7 @@ case class RefreshMaterializedViewCommand(
                 else None
               var windowSinglePassPlan: Option[WindowSinglePassPlan] =
                 if (
-                  windowCascadeMergeShape.isEmpty &&
+                  keyedWindowMerge.isEmpty && windowCascadeMergeShape.isEmpty &&
                   FeatureGate.windowSinglePassReplaceEnabled(spark) &&
                   optimizeWindowRecompute &&
                   !windowSuffixSafe &&
@@ -8551,7 +8558,16 @@ case class RefreshMaterializedViewCommand(
                     !useCascadeFirstWindowPlan &&
                     FeatureGate.windowSnapshotCacheEnabled(spark)
 
-                if (skipCdfWindowRefresh) {
+                if (keyedWindowMerge.exists(_.skippedStatements.contains(idx))) {
+                  logSkippedStmt(idx, "window_keyed_merge_replaces_write")
+                } else if (keyedWindowMerge.exists(_.insertIdx == idx)) {
+                  val plan = keyedWindowMerge.get
+                  withPlanTimeBroadcastDisabled {
+                    executeSqlAt(plan.sql, idx)
+                  }
+                  cascadeProducedChanges = false
+                  RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_keyed_merge'")
+                } else if (skipCdfWindowRefresh) {
                   logSkippedStmt(idx, "window_cdf_net_zero_skipped")
                 } else if (materializeWindowAffectedKeys) {
                   executeSqlAt(refinedWindowAffectedSql.getOrElse(sql), idx)
@@ -10096,6 +10112,27 @@ case class RefreshMaterializedViewCommand(
           |WHEN NOT MATCHED AND NOT d.$deleteName THEN
           |  INSERT (${columns.mkString(", ")}) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin
     Some(WindowSinglePassWrite(sql, sql))
+  }
+
+  private case class WindowKeyedMerge(insertIdx: Int, skippedStatements: Set[Int], sql: String)
+
+  private def buildWindowKeyedMerge(
+      spark: SparkSession,
+      meta: MvMetadata,
+      targetId: TableIdentifier,
+      statements: Seq[String],
+      viewDeltaPath: String
+  ): Option[WindowKeyedMerge] = {
+    val insertIdx   = statements.indexWhere(isWindowNewSnapshotInsertSql(_, targetId))
+    val snapshotIdx = statements.indexWhere(isRawWindowSnapshotCtas(_, viewDeltaPath))
+    val deletes = statements.take(insertIdx).indices.filter(i => isWindowPartitionDeleteSql(statements(i), targetId))
+    if (insertIdx < 0 || snapshotIdx <= insertIdx || deletes.size != 1) return None
+    val target = MvCommandHelper.sqlIdent(targetId)
+    WindowRankOne.recognize(spark, meta.querySql).flatMap { shape =>
+      WindowRankOne
+        .mergeSql(target, spark.table(target).schema, shape, s"openivm_old_${name.table}", s"openivm_new_${name.table}")
+        .map(sql => WindowKeyedMerge(insertIdx, Set(deletes.head, snapshotIdx), sql))
+    }
   }
 
   private def isWindowNewSnapshotInsertSql(sql: String, targetId: TableIdentifier): Boolean = {

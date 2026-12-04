@@ -50,8 +50,8 @@ final class RefreshSqlLog private (
 
   def isActive: Boolean = active
 
-  private[commands] def recordExecutedStatement(sql: String): Unit =
-    if (privateCapture.isDefined) privateCapture.get.record(sql)
+  private[commands] def recordExecutedStatement(sql: String, timing: Option[(String, Long)] = None): Unit =
+    if (privateCapture.isDefined) privateCapture.get.record(sql, timing)
 
   /** Append one row. Hot path is ~200 ns when active, zero-cost when
     * inactive. NEVER throws — telemetry must not fail the refresh.
