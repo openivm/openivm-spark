@@ -1908,6 +1908,13 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       rewritten.statements(2) should include("WHEN MATCHED THEN DELETE")
       rewritten.statements(3) should startWith("INSERT INTO `mydb`.`mv_r`")
       rewritten.statements(3) should include("FROM openivm_current_mv_r")
+      val reusableCurrent = SparkRefreshRewriter.reusedCurrentRecomputeSnapshot(rewritten.statements, viewLogicalName)
+      reusableCurrent.keys.toSeq shouldBe Seq(0)
+      reusableCurrent(0).body should include("FROM `sales`")
+      SparkRefreshRewriter.reusedCurrentRecomputeSnapshot(
+        rewritten.statements.patch(3, Nil, 1),
+        viewLogicalName
+      ) shouldBe empty
       rewritten.statements.takeRight(2) shouldBe Seq(
         "DROP VIEW IF EXISTS `openivm_affected_mv_r`",
         "DROP VIEW IF EXISTS `openivm_current_mv_r`"
