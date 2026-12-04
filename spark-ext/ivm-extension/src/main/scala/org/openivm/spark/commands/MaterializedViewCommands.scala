@@ -86,7 +86,7 @@ import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
 import java.sql.Timestamp
 import java.util.{Collections, LinkedHashMap, UUID}
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, TimeUnit}
 import java.util.concurrent.locks.{Condition, ReentrantLock}
 import scala.util.control.NonFatal
 
@@ -831,18 +831,34 @@ private[commands] object CommandLocalState {
   * views that consume the same upstream feed read it once instead of once per view.
   */
 private[commands] object CdfNetChangeMemo {
+  private type Key = (String, Long, Long)
+
   private val MaxEntries = 4096
-  private val verdicts   = new java.util.concurrent.ConcurrentHashMap[(String, Long, Long), java.lang.Boolean]()
+  private val verdicts   = new ConcurrentHashMap[Key, java.lang.Boolean]()
+  private val inFlight   = new ConcurrentHashMap[Key, CompletableFuture[java.lang.Boolean]]()
 
   def getOrCompute(tableId: String, startExclusive: Long, endInclusive: Long)(compute: => Boolean): Boolean = {
     val key    = (tableId, startExclusive, endInclusive)
     val cached = verdicts.get(key)
-    if (cached != null) cached.booleanValue()
-    else {
-      val verdict = compute
+    if (cached != null) return cached.booleanValue()
+
+    val result = new CompletableFuture[java.lang.Boolean]()
+    val owner  = inFlight.putIfAbsent(key, result)
+    if (owner != null) return owner.get().booleanValue()
+
+    try {
+      // A prior owner may have completed between the initial lookup and putIfAbsent.
+      val verdict = Option(verdicts.get(key)).fold(compute)(_.booleanValue())
       if (verdicts.size >= MaxEntries) verdicts.clear()
       verdicts.put(key, verdict)
+      result.complete(verdict)
       verdict
+    } catch {
+      case error: Throwable =>
+        result.completeExceptionally(error)
+        throw error
+    } finally {
+      inFlight.remove(key, result)
     }
   }
 }
