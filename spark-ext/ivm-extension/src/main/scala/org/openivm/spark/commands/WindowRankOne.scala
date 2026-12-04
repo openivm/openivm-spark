@@ -1,24 +1,41 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
+  Cast,
+  DenseRank,
   EqualTo,
+  Expression,
   Literal,
+  NamedExpression,
   RowNumber,
   SubqueryExpression,
   WindowExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Window}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types._
 
 import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 private[commands] object WindowRankOne {
-  final case class Shape(key: String, orderBy: Seq[String])
+  final case class Shape(key: String, orderBy: Seq[String], stableInput: Boolean)
+
+  private val sessionExpressions = Set(
+    "current_date",
+    "current_timestamp",
+    "localtimestamp",
+    "now",
+    "current_timezone",
+    "current_user",
+    "session_user",
+    "current_database",
+    "current_catalog"
+  )
 
   def recognize(spark: SparkSession, query: String): Option[Shape] =
     try recognize(InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed))
@@ -36,11 +53,13 @@ private[commands] object WindowRankOne {
       case _                         => return None
     }
     prefix.zipWithIndex.collect { case (filter: Filter, index) => (filter, index) } match {
-      case Seq((filter, index)) =>
-        val rankRef = filter.condition match {
-          case EqualTo(attr: Attribute, Literal(1, IntegerType)) => attr
-          case EqualTo(Literal(1, IntegerType), attr: Attribute) => attr
-          case _                                                 => return None
+      case Seq((Filter(EqualTo(left, right), _), index)) =>
+        val rankRef = (withoutRankWidening(left), withoutRankWidening(right)) match {
+          case (attr: Attribute, Literal(1, IntegerType)) => attr
+          case (Literal(1, IntegerType), attr: Attribute) => attr
+          case (attr: Attribute, Literal(1L, LongType))   => attr
+          case (Literal(1L, LongType), attr: Attribute)   => attr
+          case _                                          => return None
         }
         if (!atWindow(rankRef, prefix.drop(index + 1)).exists(_.exprId == rank.exprId)) return None
       case _ => return None
@@ -58,8 +77,83 @@ private[commands] object WindowRankOne {
         case _ => None
       }
     }
+    val stableInput = !plan.exists(
+      _.expressions.exists(expr =>
+        !expr.deterministic || expr.exists(child =>
+          child.isInstanceOf[SubqueryExpression] || sessionExpressions.contains(child.prettyName)
+        )
+      )
+    )
     if (orders.isEmpty || orders.size != window.orderSpec.size) None
-    else Some(Shape(outputKey, orders))
+    else Some(Shape(outputKey, orders, stableInput))
+  }
+
+  // The compiler renders ROW_NUMBER bounds as BIGINT. Spark widens its INT rank
+  // for that comparison, which preserves equality to one.
+  private def withoutRankWidening(expression: Expression): Expression = expression match {
+    case cast: Cast if cast.child.dataType == IntegerType && cast.dataType == LongType => cast.child
+    case other                                                                         => other
+  }
+
+  /** Keep every tied first row from the signed delta query. The caller has proved
+    * the source batches contain only insertions. */
+  def deltaWinners(spark: SparkSession, query: String, expected: Shape): Option[DataFrame] =
+    try {
+      val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      if (!expected.stableInput || !recognize(plan).contains(expected)) return None
+      val (_, window) = findWindow(plan, Nil).getOrElse(return None)
+      val aliases = window.windowExpressions.map {
+        case alias @ Alias(expression: WindowExpression, _) =>
+          alias
+            .withNewChildren(
+              Seq(
+                expression.copy(
+                  windowFunction = DenseRank(window.orderSpec.map(_.child))
+                )
+              )
+            )
+            .asInstanceOf[NamedExpression]
+        case other => other
+      }
+      val withTies = plan.transformUp {
+        case node: Window if node eq window =>
+          node.copy(windowExpressions = aliases)
+      }
+      Some(StreamingDatasetAccess.ofRows(spark, withTies))
+    } catch { case NonFatal(_) => None }
+
+  def bestCandidatesSql(
+      shape: Shape,
+      columns: Seq[String],
+      stored: String,
+      changes: String,
+      storedColumn: String
+  ): String = {
+    val projection = columns.map(quote).mkString(", ")
+    val rankName = quote(
+      Iterator
+        .iterate("__openivm_tied_rank")(_ + "_")
+        .find(name => !columns.exists(_.equalsIgnoreCase(name)))
+        .get
+    )
+    s"""|SELECT $projection, MAX($storedColumn) AS $storedColumn FROM (
+        |  SELECT $projection, $storedColumn, DENSE_RANK() OVER (
+        |    PARTITION BY ${quote(shape.key)} ORDER BY ${shape.orderBy.mkString(", ")}
+        |  ) AS $rankName
+        |  FROM (
+        |    SELECT $projection, true AS $storedColumn FROM ${quote(stored)}
+        |    UNION ALL SELECT $projection, false AS $storedColumn FROM ${quote(changes)}
+        |  ) AS candidates
+        |) AS ranked WHERE $rankName = 1
+        |GROUP BY $projection""".stripMargin
+  }
+
+  def appendMergeSql(target: String, cols: Seq[String], shape: Shape, incoming: String): String = {
+    val key     = quote(shape.key)
+    val columns = cols.map(quote)
+    s"""|MERGE INTO $target AS v
+        |USING ${quote(incoming)} AS d ON v.$key <=> d.$key
+        |${upsertActions(columns, "")}""".stripMargin
   }
 
   @tailrec
@@ -110,10 +204,13 @@ private[commands] object WindowRankOne {
              |  WHERE n.$present IS NULL OR o.$present IS NULL OR NOT ($same)
              |) AS d ON v.$key <=> d.$mergeKey
              |WHEN MATCHED AND NOT d.$present THEN DELETE
-             |WHEN MATCHED THEN UPDATE SET ${columns.map(c => s"$c = d.$c").mkString(", ")}
-             |WHEN NOT MATCHED AND d.$present THEN INSERT (${columns.mkString(", ")})
-             |  VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin)
+             |${upsertActions(columns, s" AND d.$present")}""".stripMargin)
   }
+
+  private def upsertActions(columns: Seq[String], insertCondition: String): String =
+    s"""|WHEN MATCHED THEN UPDATE SET ${columns.map(c => s"$c = d.$c").mkString(", ")}
+        |WHEN NOT MATCHED$insertCondition THEN INSERT (${columns.mkString(", ")})
+        |  VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin
 
   private def exactEquality(dataType: DataType): Boolean =
     dataType match {
