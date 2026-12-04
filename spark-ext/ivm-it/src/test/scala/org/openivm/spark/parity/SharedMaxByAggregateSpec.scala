@@ -38,6 +38,15 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
       }
     }
     compare()
+    val signed = sql("""SELECT * FROM VALUES
+      |(' a ', 2, 0, 16, -1), ('z', 1, 3, 5, -1), (NULL, 1, 2, 4, 1)
+      |AS delta(id, sequence, physical, logical, openivm_multiplicity)""".stripMargin)
+    val (keys, current) = SharedMaxByAggregateRule
+      .keyedRecompute(spark, query, spark.table("max_by_events"), signed)
+      .getOrElse(fail("expected single-source keyed MAX_BY repair"))
+    keys.collect().map(_.getString(0)).toSet shouldBe Set("a", "z", null)
+    val expectedCurrent = sql(query).filter("key = 'a' OR key IS NULL").collect().toSeq
+    current.collect().toSeq should contain theSameElementsAs expectedCurrent
     sql("DELETE FROM max_by_events WHERE sequence = 2")
     sql("INSERT INTO max_by_events VALUES ('a', 4, 32, NULL), ('b', 2, NULL, 16), (NULL, 2, 9, 9)")
     compare()

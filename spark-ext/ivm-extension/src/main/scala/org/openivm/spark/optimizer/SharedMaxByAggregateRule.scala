@@ -1,18 +1,23 @@
 package org.openivm.spark.optimizer
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, MaxBy}
-import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.JOIN
 import org.openivm.spark.common.FeatureGate
 
-private[spark] object SharedMaxByAggregateRule {
-  val EnabledKey              = "spark.openivm.refresh.sharedMaxByAggregate.enabled"
-  val StageCurrentSnapshotKey = "spark.openivm.refresh.sharedMaxByAggregateStageCurrent.enabled"
-  private val RefreshProperty = "openivm.refresh.sharedMaxByAggregate"
+import scala.util.control.NonFatal
+
+private[spark] object SharedMaxByAggregateRule extends Logging {
+  val KeyedRecomputeEnabledKey = "spark.openivm.refresh.maxByKeyedRecompute.enabled"
+  val EnabledKey               = "spark.openivm.refresh.sharedMaxByAggregate.enabled"
+  val StageCurrentSnapshotKey  = "spark.openivm.refresh.sharedMaxByAggregateStageCurrent.enabled"
+  private val RefreshProperty  = "openivm.refresh.sharedMaxByAggregate"
 
   def duringRefresh[A](spark: SparkSession, onFused: Int => Unit = _ => ())(run: => A): A = {
     val context = spark.sparkContext
@@ -34,18 +39,34 @@ private[spark] object SharedMaxByAggregateRule {
   }
 
   def canStageCurrent(spark: SparkSession, sql: String): Boolean = {
-    val timeExpressions = Set("current_date", "current_timestamp", "localtimestamp", "now")
-    var fused           = false
+    var fused = false
     duringRefresh(spark, _ => fused = true) {
       val query = spark.sql(sql).queryExecution
-      val stable = !query.analyzed.exists(
-        _.expressions.exists(e =>
-          !e.deterministic || SubqueryExpression.hasSubquery(e) || e.exists(x => timeExpressions(x.prettyName))
-        )
-      )
-      if (stable) query.optimizedPlan
+      if (stableQuery(query.analyzed)) query.optimizedPlan
     }
     fused
+  }
+
+  def keyedRecompute(
+      spark: SparkSession,
+      sql: String,
+      source: DataFrame,
+      delta: DataFrame
+  ): Option[(DataFrame, DataFrame)] = try {
+    new SharedMaxByAggregateRule(spark).keyedRecompute(spark.sql(sql), source, delta)
+  } catch {
+    case NonFatal(error) =>
+      logDebug("Retaining current-result diff for an unsupported keyed MAX_BY plan", error)
+      None
+  }
+
+  private def stableQuery(plan: LogicalPlan): Boolean = {
+    val clockFunctions = Set("current_date", "current_timestamp", "localtimestamp", "now")
+    !plan.exists(
+      _.expressions.exists(e =>
+        !e.deterministic || SubqueryExpression.hasSubquery(e) || e.exists(x => clockFunctions(x.prettyName))
+      )
+    )
   }
 
   private def count(spark: SparkSession): Option[Int] =
@@ -183,6 +204,53 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
     )
     if project.references.subsetOf(combined.outputSet)
   } yield project.copy(child = combined)
+
+  private def keyedRecompute(query: DataFrame, source: DataFrame, delta: DataFrame): Option[(DataFrame, DataFrame)] = {
+    if (!SharedMaxByAggregateRule.stableQuery(query.queryExecution.analyzed)) return None
+
+    query.queryExecution.optimizedPlan match {
+      case project: Project =>
+        for {
+          pair <- chain(project.child)
+          (base, others) = pair
+          leaf           = base.input.scan
+          if others.nonEmpty && others.forall(filteredWinner(base, _).isDefined)
+          if leaf.sameResult(source.queryExecution.optimizedPlan)
+          exposedKey <- project.projectList.find(valueOf(_).semanticEquals(base.key.toAttribute))
+          key = base.input.expand(base.group)
+          if key.references.subsetOf(leaf.outputSet)
+          deltaPlan = delta.queryExecution.analyzed
+          deltaColumns <- keyColumns(leaf.output, deltaPlan.output)
+          affected = Distinct(Project(Seq(Alias(rebindKey(key, deltaColumns), exposedKey.name)()), deltaPlan))
+          restricted = project.transformUp {
+            case scan: LeafNode if scan.sameResult(leaf) =>
+              val columns = AttributeMap(leaf.output.zip(scan.output))
+              Join(
+                scan,
+                affected,
+                LeftSemi,
+                Some(EqualNullSafe(rebindKey(key, columns), affected.output.head)),
+                JoinHint.NONE
+              )
+          }
+        } yield (StreamingDatasetAccess.ofRows(spark, affected), StreamingDatasetAccess.ofRows(spark, restricted))
+      case _ => None
+    }
+  }
+
+  private def rebindKey(key: Expression, attributes: AttributeMap[Attribute]): Expression =
+    key.transform { case attribute: Attribute => attributes(attribute) }
+
+  private def keyColumns(source: Seq[Attribute], destination: Seq[Attribute]): Option[AttributeMap[Attribute]] = {
+    val resolver = spark.sessionState.conf.resolver
+    val pairs = source.map { column =>
+      destination.filter(a => resolver(column.name, a.name) && column.dataType == a.dataType) match {
+        case Seq(found) => Some(column -> found)
+        case _          => None
+      }
+    }
+    if (pairs.forall(_.isDefined)) Some(AttributeMap(pairs.flatten)) else None
+  }
 
   override def apply(plan: LogicalPlan): LogicalPlan =
     if (!SharedMaxByAggregateRule.active(spark) || plan.isStreaming) plan
