@@ -10,6 +10,8 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
+  private val markerId = """'(__openivm_(?:row_local_)?expr_[0-9a-f]+_[0-9]+__)'""".r
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
@@ -50,7 +52,7 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       |GROUP BY g""".stripMargin
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
     CatalystSqlParser.parsePlan(prepared.sql)
-    val id       = """'(__openivm_expr_[0-9a-f]+_[0-9]+__)'""".r.findFirstMatchIn(prepared.sql).get.group(1)
+    val id       = markerId.findFirstMatchIn(prepared.sql).get.group(1)
     val restored = prepared.markers.restore(s"__openivm_spark_expression('$id', {'a': NULL, 'b': NULL}, ts, v)")
     restored shouldBe "named_struct('a', CAST(ts AS TIMESTAMP), 'b', coalesce(v, ''))"
     prepared.markers.requireAllSeen()
@@ -94,7 +96,7 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       |(SELECT g, v, named_struct('a', CAST(ts AS TIMESTAMP), 'b', CAST(ts AS TIMESTAMP),
       |'c', coalesce(v, ''), 'd', coalesce(v, '')) AS k FROM src) s GROUP BY g""".stripMargin
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
-    val id       = """'(__openivm_expr_[0-9a-f]+_[0-9]+__)'""".r.findFirstMatchIn(prepared.sql).get.group(1)
+    val id       = markerId.findFirstMatchIn(prepared.sql).get.group(1)
     val restored = prepared.markers.restore(
       s"__openivm_spark_expression('$id', {'a': NULL, 'b': NULL, 'c': NULL, 'd': NULL}, src.ts, src.v)"
     )
@@ -105,9 +107,8 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
   }
 
   "Spark expression prepass" should "share marker identity only for equivalent expressions in the same scope" in {
-    val marker = """'(__openivm_(?:row_local_)?expr_[0-9a-f]+_[0-9]+__)'""".r
     def ids(sql: String): Seq[String] =
-      marker.findAllMatchIn(SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql).map(_.group(1)).toSeq
+      markerId.findAllMatchIn(SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql).map(_.group(1)).toSeq
 
     val grouped = ids("SELECT regexp_replace(s, 'a', 'b'), count(*) FROM t GROUP BY regexp_replace(s, 'a', 'b')")
     grouped.size shouldBe 2
