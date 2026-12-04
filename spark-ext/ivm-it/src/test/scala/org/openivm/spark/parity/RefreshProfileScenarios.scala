@@ -123,7 +123,8 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
           "AS SELECT id FROM profile_guard_src"
       )
       def resolution(): Seq[String] = {
-        val rid = sql(s"REFRESH MATERIALIZED VIEW profile_guard_mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
+        val rid =
+          sql(s"REFRESH MATERIALIZED VIEW profile_guard_mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
         detailsForStep(showProfile().filter(_.getString(0) == rid), "guard_query_hash")
       }
       resolution().map(_.split(";").last) shouldBe Seq("resolution=catalog")

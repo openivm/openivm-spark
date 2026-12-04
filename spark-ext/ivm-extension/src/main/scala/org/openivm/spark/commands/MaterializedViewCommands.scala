@@ -4694,7 +4694,12 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
           if (!lockKeys.contains(metaName(meta.name)))
             throw new IllegalStateException(s"Materialized view $target changed while acquiring locks")
           val ownership =
-            MaterializedViewLifecycle.liveOwnership(spark, name, meta, reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark))
+            MaterializedViewLifecycle.liveOwnership(
+              spark,
+              name,
+              meta,
+              reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark)
+            )
           if (!ownership.dataOwned)
             throw new IllegalStateException(s"Materialized view $target has unsafe backing: ${ownership.reason}")
           val tableId = ownership.dataTableId.getOrElse {
@@ -5493,12 +5498,17 @@ case class RefreshMaterializedViewCommand(
       expectedQueryHash.foreach { hash =>
         profile.timeObservedStep("ensure_refresh_validation") {
           val ownership =
-            MaterializedViewLifecycle.liveOwnership(spark, name, loadedMeta, reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark))
+            MaterializedViewLifecycle.liveOwnership(
+              spark,
+              name,
+              loadedMeta,
+              reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark)
+            )
           if (!ownership.owned)
             throw new IllegalStateException(
               s"Materialized view ${sqlIdent(name)} is not the registered live target: ${ownership.reason}"
             )
-          val key = MaterializedViewLifecycle.QueryHashKey
+          val key  = MaterializedViewLifecycle.QueryHashKey
           val path = if (ownership.resolvedDelta.isDefined) "direct_delta" else "catalog"
           val liveHash = profile.timeObservedStep("guard_query_hash", s"resolution=$path") {
             MaterializedViewLifecycle.liveQueryHash(spark, name, ownership)
@@ -10808,7 +10818,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
         try {
           spark.sessionState.executePlan(UnresolvedTableOrView(parts, "Catalog.tableExists", true)).analyzed match {
             case ResolvedTable(_, _, table: DeltaTableV2, _) => Some(table)
-            case _                                          => None
+            case _                                           => None
           }
         } catch {
           case e: AnalysisException if SparkCommandCompat.errorCondition(e).contains("TABLE_OR_VIEW_NOT_FOUND") =>
@@ -10842,7 +10852,15 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       else if (!publicOwned) s"relation $ident is not $expectedObject"
       else ""
     val dataTableId = if (dataPresent) Option(snapshot.metadata.id).filter(_.nonEmpty) else None
-    LiveOwnership(publicOwned, dataOwned, dataPresent, dataTableId, reason, publicExists, directDelta.filter(_ => publicOwned))
+    LiveOwnership(
+      publicOwned,
+      dataOwned,
+      dataPresent,
+      dataTableId,
+      reason,
+      publicExists,
+      directDelta.filter(_ => publicOwned)
+    )
   }
 
   val QueryHashKey = "dbt.fabricspark.materialized_view.query_hash"
