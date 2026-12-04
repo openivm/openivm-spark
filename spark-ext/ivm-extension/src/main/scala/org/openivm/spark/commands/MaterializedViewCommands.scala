@@ -7591,6 +7591,7 @@ case class RefreshMaterializedViewCommand(
               if (fs.exists(hadoopPath)) fs.delete(hadoopPath, /* recursive = */ true)
             } catch { case _: Throwable => () }
 
+          val recomputeSnapshotPaths = scala.collection.mutable.ArrayBuffer.empty[String]
           preparedSourceAdvance.foreach(_.begin(spark, meta.copy(properties = refreshProperties)))
 
           val fuseEligible =
@@ -8311,6 +8312,11 @@ case class RefreshMaterializedViewCommand(
                 ) buildBoundedRankInsertSql(spark, meta, mergeTargetId)
                 else None
               val rewrittenSql = rewritten.statements.map(SparkRefreshRewriter.stripExecutionMarker)
+              val recomputeSnapshots =
+                if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
+                  SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
+                else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
+
               val windowCascadeMergeShape: Option[WindowCascadeMergeShape] =
                 if (
                   FeatureGate.windowCascadeMergeEnabled(spark) &&
@@ -8581,6 +8587,24 @@ case class RefreshMaterializedViewCommand(
                       "outcome='window_target_cdf_cascade_skip' reason='target_cdf_is_downstream_feed'"
                   )
                   logSkippedStmt(idx, "window_target_cdf_cascade_skipped")
+                } else if (recomputeSnapshots.contains(idx)) {
+                  val snapshot = recomputeSnapshots(idx)
+                  val path     = s"$viewDeltaPath-recompute-$idx"
+                  val relation = s"delta.${quoteCol(path)}"
+                  recomputeSnapshotPaths += path
+                  withPlanTimeBroadcastDisabled {
+                    executeSqlAt(
+                      s"CREATE TABLE $relation USING DELTA AS ${snapshot.body}",
+                      idx,
+                      sourceIndex = Some(idx),
+                      sourceDispatchRule = "stage-group-recompute-snapshot@1"
+                    )
+                  }
+                  executeSqlAt(
+                    s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(snapshot.name)} AS SELECT * FROM $relation",
+                    idx
+                  )
+                  sourceSnapshotTempViews += snapshot.name
                 } else {
                   // Apply the per-statement plan-time broadcast disable to BOTH
                   // statement shapes that wrap the full MV body, matching the
@@ -9028,6 +9052,7 @@ case class RefreshMaterializedViewCommand(
               )
           } finally {
             rewritten.aggregateInputPath.foreach(deletePathIfExists)
+            recomputeSnapshotPaths.foreach(deletePathIfExists)
           }
 
           if (preparedSourceAdvance.nonEmpty)
