@@ -47,14 +47,25 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
   }
 
   it should "accept string concatenation inside a marked expression" in {
-    val queries = Seq(
-      "SELECT lower(regexp_replace(s || '_' || t, '[^A-Za-z0-9_]+', '_')) FROM src",
-      "SELECT lower(regexp_replace('unknown' || '_' || 'Unknown', '[^A-Za-z0-9_]+', '_')) FROM src"
+    val query    = "SELECT lower(regexp_replace(s || '_' || t, '[^A-Za-z0-9_]+', '_')) FROM src"
+    val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
+    prepared.sql should include("__openivm_spark_expression")
+    CatalystSqlParser.parsePlan(prepared.sql)
+  }
+
+  it should "fold constant marked expressions with Spark semantics instead of marking them" in {
+    // DuckDB folds constant calls at bind time and cannot evaluate a marker.
+    val cases = Seq(
+      "SELECT lower(regexp_replace('unknown' || '_' || 'Unknown', '[^A-Za-z0-9_]+', '_')) AS n FROM src" ->
+        "'unknown_unknown'",
+      // Spark replaces every match; DuckDB's default replaces only the first.
+      "SELECT regexp_replace('a-b-c', '-', '_') AS n FROM src" -> "'a_b_c'",
+      "SELECT lower('It' || chr(39) || 's') AS n FROM src" -> "'it''s'"
     )
-    queries.foreach { query =>
+    cases.foreach { case (query, literal) =>
       val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
-      prepared.sql should include("__openivm_spark_expression")
-      CatalystSqlParser.parsePlan(prepared.sql)
+      prepared.sql should not include "__openivm_spark_expression"
+      prepared.sql should include(literal)
     }
   }
 
