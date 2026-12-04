@@ -9339,19 +9339,6 @@ case class RefreshMaterializedViewCommand(
         false
     }
 
-  private def windowNetChangeGroupingIsLossless(dataType: org.apache.spark.sql.types.DataType): Boolean = {
-    import org.apache.spark.sql.types._
-
-    // Grouping may normalize signed zero or collation-equivalent strings, even inside containers.
-    dataType match {
-      case BooleanType | ByteType | ShortType | IntegerType | LongType | BinaryType | DateType | TimestampType |
-          TimestampNTZType =>
-        true
-      case _: DecimalType => true
-      case other          => other == StringType
-    }
-  }
-
   /** Whether the signed change feed of the given source batches nets to any row change. */
   private def cdfSourceBatchesHaveNetChanges(spark: SparkSession, batches: Seq[CdfChangeBatch]): Boolean =
     try {
@@ -9359,20 +9346,22 @@ case class RefreshMaterializedViewCommand(
         .groupBy(_.baseTable)
         .exists { case (source, sourceBatches) =>
           val sourceSchema = spark.table(source).schema
-          if (sourceSchema.isEmpty || !sourceSchema.forall(field => RowOrdering.isOrderable(field.dataType))) true
+          if (sourceSchema.isEmpty || !sourceSchema.forall(field => CdfNetChangeGrouping.supports(field.dataType))) true
           else {
             def probe(): Boolean = {
-              val sourceColumns = sourceSchema.fieldNames.toSeq.map(col)
+              val keys = sourceSchema.fields.toSeq.map(CdfNetChangeGrouping.key)
+              val net = Iterator
+                .from(0)
+                .map(i => s"openivm_cdf_net_multiplicity_$i")
+                .find(alias => !sourceSchema.fieldNames.exists(_.equalsIgnoreCase(alias)))
+                .get
+              val changeType = col("_change_type")
+              val sign       = when(changeType.isin("insert", "update_postimage"), lit(1L)).otherwise(lit(-1L))
               cdfRows(spark, source, sourceBatches)
-                .filter(col("_change_type").isin("insert", "delete", "update_preimage", "update_postimage"))
-                .select(
-                  sourceColumns :+ when(col("_change_type").isin("insert", "update_postimage"), lit(1L))
-                    .otherwise(lit(-1L))
-                    .as("openivm_cdf_multiplicity"): _*
-                )
-                .groupBy(sourceColumns: _*)
-                .agg(sum(col("openivm_cdf_multiplicity")).as("openivm_cdf_net_multiplicity"))
-                .filter(col("openivm_cdf_net_multiplicity") =!= lit(0L))
+                .filter(changeType.isin("insert", "delete", "update_preimage", "update_postimage"))
+                .groupBy(keys: _*)
+                .agg(sum(sign).as(net))
+                .filter(col(net) =!= lit(0L))
                 .head(1)
                 .nonEmpty
             }
@@ -9430,7 +9419,7 @@ case class RefreshMaterializedViewCommand(
         val names  = projection.map(_._1)
         val signed = spark.table(quoteCol(view.name))
         if (
-          rowFields.isEmpty || !rowFields.forall(field => windowNetChangeGroupingIsLossless(field.dataType)) ||
+          rowFields.isEmpty || !rowFields.forall(field => CdfNetChangeGrouping.lossless(field.dataType)) ||
           names.exists(name => names.count(_.equalsIgnoreCase(name)) != 1) ||
           signed.schema.fields.map(field => field.name -> field.dataType).toSeq != projection
         ) true
