@@ -18,6 +18,7 @@ import org.openivm.spark.common.FeatureGate
 import scala.util.control.NonFatal
 
 private[spark] object SharedMaxByAggregateRule extends Logging {
+  val StoredWinnersEnabledKey  = "spark.openivm.refresh.maxByStoredWinners.enabled"
   val KeyedRecomputeEnabledKey = "spark.openivm.refresh.maxByKeyedRecompute.enabled"
   val EnabledKey               = "spark.openivm.refresh.sharedMaxByAggregate.enabled"
   val StageCurrentSnapshotKey  = "spark.openivm.refresh.sharedMaxByAggregateStageCurrent.enabled"
@@ -56,9 +57,19 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       sql: String,
       source: DataFrame,
       delta: DataFrame,
-      report: String => Unit = _ => ()
+      report: String => Unit = _ => (),
+      saved: => Option[DataFrame] = None,
+      onStoredWinners: Boolean => Unit = _ => (),
+      allowKeyedRecompute: Boolean = true
   ): Option[(DataFrame, DataFrame)] = try {
-    new SharedMaxByAggregateRule(spark).keyedRecompute(spark.sql(sql), source, delta) match {
+    new SharedMaxByAggregateRule(spark).keyedRecompute(
+      spark.sql(sql),
+      source,
+      delta,
+      saved,
+      onStoredWinners,
+      allowKeyedRecompute
+    ) match {
       case scala.util.Right(plan) =>
         report("applied")
         Some(plan)
@@ -96,7 +107,10 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
   * Each right input must be a subset of the base input, and only its aggregate
   * result may be observed. Its WHERE predicates become an aggregate FILTER.
   */
-private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[LogicalPlan] with PredicateHelper {
+private[spark] class SharedMaxByAggregateRule(spark: SparkSession)
+    extends Rule[LogicalPlan]
+    with PredicateHelper
+    with Logging {
   private case class Input(scan: LeafNode, columns: AttributeMap[Expression], filters: Seq[Expression]) {
     def expand(expression: Expression): Expression =
       expression.transform { case attribute: Attribute => columns.getOrElse(attribute, attribute) }
@@ -247,7 +261,10 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
   private def keyedRecompute(
       query: DataFrame,
       source: DataFrame,
-      delta: DataFrame
+      delta: DataFrame,
+      saved: => Option[DataFrame],
+      onStoredWinners: Boolean => Unit,
+      allowKeyedRecompute: Boolean
   ): Either[String, (DataFrame, DataFrame)] = {
     if (!SharedMaxByAggregateRule.stableQuery(query.queryExecution.analyzed)) return scala.util.Left("unstable_query")
 
@@ -270,21 +287,140 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Rule[
           deltaPlan = delta.queryExecution.analyzed
           deltaColumns <- keyColumns(leaf.output, deltaPlan.output).toRight("delta_schema")
           affected = Distinct(Project(Seq(Alias(rebindKey(key, deltaColumns), exposedKey.name)()), deltaPlan))
-          scans    = (base +: others).map(_.input.scan).toSet
-          restricted = project.transformUp {
-            case scan: LeafNode if scans(scan) =>
-              val columns = AttributeMap(leaf.output.zip(scan.output))
-              Join(
-                scan,
-                affected,
-                LeftSemi,
-                Some(EqualNullSafe(rebindKey(key, columns), affected.output.head)),
-                JoinHint.NONE
-              )
+          branches = base +: others
+          scans    = branches.map(_.input.scan).toSet
+          result <- {
+            def restrict(keys: LogicalPlan): LogicalPlan = project.transformUp {
+              case scan: LeafNode if scans(scan) =>
+                val columns = AttributeMap(leaf.output.zip(scan.output))
+                Join(
+                  scan,
+                  keys,
+                  LeftSemi,
+                  Some(EqualNullSafe(rebindKey(key, columns), keys.output.head)),
+                  JoinHint.NONE
+                )
+            }
+            val append =
+              try {
+                saved.flatMap(
+                  storedRecompute(project, branches, exposedKey.toAttribute, deltaPlan, affected, _, restrict)
+                )
+              } catch {
+                case NonFatal(error) =>
+                  logDebug("Retaining existing MAX_BY repair after stored-winner proof failed", error)
+                  None
+              }
+            append match {
+              case Some((keys, current, repaired)) =>
+                onStoredWinners(repaired)
+                scala.util.Right(keys -> current)
+              case None if allowKeyedRecompute =>
+                scala.util.Right(
+                  StreamingDatasetAccess.ofRows(spark, affected) -> StreamingDatasetAccess.ofRows(
+                    spark,
+                    restrict(affected)
+                  )
+                )
+              case None => scala.util.Left("stored_winners_unavailable")
+            }
           }
-        } yield (StreamingDatasetAccess.ofRows(spark, affected), StreamingDatasetAccess.ofRows(spark, restricted))
+        } yield result
       case _ => scala.util.Left("output_projection")
     }
+  }
+
+  private def preservesScanFilters(input: Input): Boolean = input.scan match {
+    case leaf: LogicalRelation =>
+      leaf.relation match {
+        case relation: HadoopFsRelation =>
+          relation.location match {
+            case read: TahoeLogFileIndex =>
+              read.partitionFilters.forall(p => input.filters.exists(_.semanticEquals(p)))
+            case read: PreparedDeltaFileIndex =>
+              read.preparedScan.partitionFilters.forall(p => input.filters.exists(_.semanticEquals(p)))
+            case _ => true
+          }
+        case _ => true
+      }
+    case _ => true
+  }
+
+  private def storedRecompute(
+      project: Project,
+      branches: Seq[Winner],
+      exposedKey: Attribute,
+      delta: LogicalPlan,
+      affected: LogicalPlan,
+      saved: DataFrame,
+      restrict: LogicalPlan => LogicalPlan
+  ): Option[(DataFrame, DataFrame, Boolean)] = {
+    val outputs = AttributeSet(branches.head.key.toAttribute +: branches.map(_.result.toAttribute))
+    if (!project.references.subsetOf(outputs)) return None
+
+    val base = branches.head
+    val definitions = branches.zipWithIndex.map { case (branch, i) =>
+      val winner  = branch.result.toAttribute
+      val maxBy   = branch.value.aggregateFunction.asInstanceOf[MaxBy]
+      val outputs = project.projectList.filter(_.references.contains(winner))
+      if (outputs.isEmpty || outputs.exists(p => !p.references.subsetOf(AttributeSet(winner)))) return None
+      val payload = branch.input.expand(maxBy.left) match {
+        case struct: CreateNamedStruct => struct.valExprs
+        case _                         => return None
+      }
+      val visible = outputs.flatMap { output =>
+        valueOf(output) match {
+          case field: GetStructField if field.child.semanticEquals(winner) =>
+            Some(payload(field.ordinal) -> output.toAttribute)
+          case _ => None
+        }
+      }
+      val sourceRank = branch.input.expand(maxBy.right)
+      val rank = sourceRank.transformDown {
+        case expr if visible.exists(_._1.semanticEquals(expr)) =>
+          visible.find(_._1.semanticEquals(expr)).get._2
+      }
+      if (visible.isEmpty || rank.references.isEmpty || !rank.references.subsetOf(project.outputSet)) return None
+      val scan = branch.input.scan
+      if (!preservesScanFilters(branch.input)) return None
+      val columns     = keyColumns(scan.output, delta.output).getOrElse(return None)
+      val incomingKey = rebindKey(branch.input.expand(branch.group), columns)
+      val incomingFilters = branch.input.filters.map(rebindKey(_, columns)) ++
+        branch.value.filter.map(p => rebindKey(branch.input.expand(p), columns)) ++
+        (if (i == 0) Nil else Seq(IsNotNull(incomingKey)))
+      val aggregate = branch.value.copy(
+        aggregateFunction = rebindKey(branch.input.expand(maxBy), columns).asInstanceOf[MaxBy],
+        filter = incomingFilters.reduceLeftOption(And)
+      )
+      val incomingWinner = branch.result.withNewChildren(Seq(aggregate)).asInstanceOf[Alias]
+      val present        = Alias(IsNotNull(winner), s"__openivm_incoming_max_by_$i")()
+      val definition = StoredMaxByAppend.Winner(
+        rank,
+        outputs.map(_.toAttribute),
+        visible.map(_._2),
+        incomingKey,
+        rebindKey(sourceRank, columns),
+        incomingFilters,
+        present.toAttribute
+      )
+      (incomingWinner, present, definition)
+    }
+    // Group every changed key. An append can supply an optional winner without a base candidate.
+    val group    = definitions.head._3.incomingKey
+    val key      = Alias(group, base.key.name)(exprId = base.key.exprId, qualifier = base.key.qualifier)
+    val grouped  = Aggregate(Seq(group), key +: definitions.map(_._1), delta)
+    val incoming = project.copy(projectList = project.projectList ++ definitions.map(_._2), child = grouped)
+    StoredMaxByAppend.repair(
+      spark,
+      StreamingDatasetAccess.ofRows(spark, incoming),
+      project.output,
+      exposedKey,
+      saved,
+      affected,
+      delta,
+      definitions.map(_._3),
+      restrict
+    )
   }
 
   private def rebindKey(key: Expression, attributes: AttributeMap[Attribute]): Expression =

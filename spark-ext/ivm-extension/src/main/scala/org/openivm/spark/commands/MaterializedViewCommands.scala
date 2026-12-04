@@ -8408,12 +8408,17 @@ case class RefreshMaterializedViewCommand(
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
 
+              val allowKeyedMaxBy = spark.sparkContext.getConf
+                .getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, false)
+              val allowStoredMaxBy = spark.sparkContext.getConf
+                .getBoolean(SharedMaxByAggregateRule.StoredWinnersEnabledKey, false)
               val keyedMaxBy =
-                if (spark.sparkContext.getConf.getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, false)) {
+                if (allowKeyedMaxBy || allowStoredMaxBy) {
                   def report(reason: String): Unit = profile.appendStep("max_by_keyed_eligibility", reason, 0L)
                   val rejection =
                     if (meta.refreshType != RefreshTypeCode.GroupRecompute) Some("refresh_type")
                     else if (!provenTerminal) Some("terminal_unproven")
+                    else if (!allowKeyedMaxBy && !batchInsertOnly) Some("not_insert_only")
                     else if (!propagation.requiresDmlInterception) Some("change_feed")
                     else if (preparedSourceAdvance.nonEmpty) Some("source_advance")
                     else if (stateLag.nonEmpty) Some("state_lag")
@@ -8441,13 +8446,30 @@ case class RefreshMaterializedViewCommand(
                           report("affected_snapshot")
                           None
                         case Some((currentIndex, snapshot)) =>
+                          def saved =
+                            if (allowStoredMaxBy && batchInsertOnly)
+                              Some(
+                                spark.read
+                                  .format("delta")
+                                  .option("versionAsOf", meta.lastVersion.toString)
+                                  .load(meta.location)
+                              )
+                            else None
                           SharedMaxByAggregateRule
                             .keyedRecompute(
                               spark,
                               snapshot.body,
                               spark.table(source),
                               spark.table(s"openivm_delta_${source.split("\\.").last}"),
-                              report
+                              report,
+                              saved,
+                              repaired =>
+                                profile.appendStep(
+                                  "max_by_stored_winners",
+                                  if (repaired) "stored_winners_with_repair" else "stored_winners",
+                                  0L
+                                ),
+                              allowKeyedMaxBy
                             )
                             .map { case (keys, current) =>
                               KeyedMaxByRefresh(currentIndex, snapshot.name, affectedIndex, affectedName, keys, current)
