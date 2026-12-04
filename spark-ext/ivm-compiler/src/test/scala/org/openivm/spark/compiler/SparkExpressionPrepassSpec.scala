@@ -105,7 +105,7 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
   }
 
   "Spark expression prepass" should "share marker identity only for equivalent expressions in the same scope" in {
-    val marker = """'(__openivm_expr_[0-9a-f]+_[0-9]+__)'""".r
+    val marker = """'(__openivm_(?:row_local_)?expr_[0-9a-f]+_[0-9]+__)'""".r
     def ids(sql: String): Seq[String] =
       marker.findAllMatchIn(SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql).map(_.group(1)).toSeq
 
@@ -123,6 +123,13 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     )
     scopes.size shouldBe 2
     scopes.distinct.size shouldBe 2
+  }
+
+  it should "mark row-local expressions without marking calls that can read the clock" in {
+    val sql      = "SELECT lower(s), s RLIKE '^p', date_format(ts, 'yyyyMMdd'), unix_timestamp() FROM src"
+    val prepared = SparkExpressionPrepass.prepare(sql, caseSensitive = false)
+    "__openivm_row_local_expr_".r.findAllIn(prepared.sql).length shouldBe 3
+    "__openivm_expr_".r.findAllIn(prepared.sql).length shouldBe 1
   }
 
   "Spark expression prepass" should "reject nondeterministic and unsupported marker expressions" in {
