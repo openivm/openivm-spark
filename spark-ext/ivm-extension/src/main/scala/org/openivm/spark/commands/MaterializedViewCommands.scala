@@ -9365,20 +9365,22 @@ case class RefreshMaterializedViewCommand(
                 .head(1)
                 .nonEmpty
             }
-            scala.util.Try(
-              DeltaLog
-                .forTable(
-                  spark,
-                  new Path(
-                    spark.sessionState.catalog
-                      .getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(source))
-                      .location
+            scala.util
+              .Try(
+                DeltaLog
+                  .forTable(
+                    spark,
+                    new Path(
+                      spark.sessionState.catalog
+                        .getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(source))
+                        .location
+                    )
                   )
-                )
-                .update()
-                .metadata
-                .id
-            ).toOption match {
+                  .update()
+                  .metadata
+                  .id
+              )
+              .toOption match {
               case Some(tableId) =>
                 CdfNetChangeMemo.getOrCompute(
                   tableId,

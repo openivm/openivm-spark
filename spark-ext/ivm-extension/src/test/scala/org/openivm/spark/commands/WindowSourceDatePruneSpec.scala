@@ -1,13 +1,18 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.expressions.Literal
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Window}
+import org.apache.spark.sql.types.DateType
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
+import java.time.LocalDate
+
 class WindowSourceDatePruneSpec extends AnyFunSpec with Matchers {
   it("pushes the affected date beneath a composite rank and preserves the winners") {
-    val spark = SparkSession.builder()
+    val spark = SparkSession
+      .builder()
       .master("local[1]")
       .appName("WindowSourceDatePruneSpec")
       .config("spark.ui.enabled", "false")
@@ -27,15 +32,24 @@ class WindowSourceDatePruneSpec extends AnyFunSpec with Matchers {
                     |FROM ranked LEFT JOIN VALUES (0L, 'zero'), (1L, 'one') AS labels(k, label)
                     |  ON ranked.entity_key = labels.k
                     |WHERE rn = 1""".stripMargin
-      val scoped = spark.sql(s"SELECT * FROM ($query) snapshot WHERE report_date IN (DATE '2020-01-02')")
-      val window = scoped.queryExecution.optimizedPlan.collectFirst { case w: Window => w }.get
+      val scoped      = spark.sql(s"SELECT * FROM ($query) snapshot WHERE report_date IN (DATE '2020-01-02')")
+      val window      = scoped.queryExecution.optimizedPlan.collectFirst { case w: Window => w }.get
+      val affectedDay = LocalDate.parse("2020-01-02").toEpochDay.toInt
       window.child.exists {
-        case Filter(condition, _) => condition.references.exists(_.name == "report_date")
-        case _                    => false
+        case Filter(condition, _) =>
+          condition.exists {
+            case Literal(value: Int, DateType) => value == affectedDay
+            case _                             => false
+          }
+        case _ => false
       } shouldBe true
-      scoped.collect().toSeq should contain theSameElementsAs spark.sql(query).collect().filter { row =>
-        row.getDate(0).toString == "2020-01-02"
-      }.toSeq
+      scoped.collect().toSeq should contain theSameElementsAs spark
+        .sql(query)
+        .collect()
+        .filter { row =>
+          row.getDate(0).toString == "2020-01-02"
+        }
+        .toSeq
     } finally {
       spark.stop()
       SparkSession.clearActiveSession()
