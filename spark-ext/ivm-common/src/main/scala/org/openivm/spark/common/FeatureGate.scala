@@ -442,9 +442,6 @@ object FeatureGate {
     */
   val WindowCascadeMergeEnabledKey: String = "spark.openivm.refresh.windowCascadeMerge.enabled"
 
-  /** Write changed winners with one keyed MERGE for a terminal rank-one window. */
-  val WindowKeyedMergeEnabledKey: String = "spark.openivm.refresh.windowKeyedMerge.enabled"
-
   /** Reuse stored winners for insert-only terminal rank-one refreshes. */
   val WindowTopOneAppendEnabledKey: String = "spark.openivm.refresh.windowTopOneAppend.enabled"
 
@@ -801,12 +798,6 @@ object FeatureGate {
 
   def windowCascadeMergeEnabled(spark: SparkSession): Boolean =
     windowCascadeMergeEnabled(spark.sparkContext.getConf)
-
-  def windowKeyedMergeEnabled(spark: SparkSession): Boolean =
-    spark.conf
-      .getOption(WindowKeyedMergeEnabledKey)
-      .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, WindowKeyedMergeEnabledKey, default = false))
 
   def windowTopOneAppendEnabled(spark: SparkSession): Boolean =
     spark.conf

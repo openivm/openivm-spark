@@ -8369,21 +8369,17 @@ case class RefreshMaterializedViewCommand(
               // Recompute-only optimizations cannot replace just their fallback half.
               val optimizeWindowRecompute = meta.refreshType == RefreshTypeCode.WindowPartition &&
                 !rewritten.hasRunningWindowProgram
-              val rewrittenSql          = rewritten.statements.map(SparkRefreshRewriter.stripExecutionMarker)
-              val allowKeyedWindowMerge = FeatureGate.windowKeyedMergeEnabled(spark)
-              val tryAppendWinners =
-                FeatureGate.windowTopOneAppendEnabled(spark) && batchInsertOnly && layoutBatches.isEmpty
+              val rewrittenSql = rewritten.statements.map(SparkRefreshRewriter.stripExecutionMarker)
               val rankedWindowMerge =
                 if (
-                  (allowKeyedWindowMerge || tryAppendWinners) && optimizeWindowRecompute &&
+                  optimizeWindowRecompute && FeatureGate.windowTopOneAppendEnabled(spark) &&
+                  batchInsertOnly && layoutBatches.isEmpty &&
                   propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
                   provenTerminal
                 ) buildWindowKeyedMerge(spark, meta, mergeTargetId, rewrittenSql, viewDeltaPath)
                 else None
-              val appendWinners =
-                if (tryAppendWinners) rankedWindowMerge.flatMap(buildWindowAppendWinner(spark, rewrittenSql, _))
-                else None
-              val keyedWindowMerge = rankedWindowMerge.filter(_ => allowKeyedWindowMerge || appendWinners.isDefined)
+              val appendWinners    = rankedWindowMerge.flatMap(buildWindowAppendWinner(spark, rewrittenSql, _))
+              val keyedWindowMerge = rankedWindowMerge.filter(_ => appendWinners.isDefined)
               var appendWinnerMerge: Option[String] = None
               val windowSuffixSql: Option[WindowSuffixSql] =
                 if (
