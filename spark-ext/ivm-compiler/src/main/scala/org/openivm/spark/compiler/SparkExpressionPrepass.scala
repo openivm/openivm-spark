@@ -545,6 +545,10 @@ private[spark] object SparkExpressionPrepass {
     }
 
     def encode(span: Span, expr: Expression, result: ResultType, scope: Int): String = {
+      foldSparkConstant(expr) match {
+        case Some(literal) => return literal
+        case None          =>
+      }
       val arguments = mutable.ArrayBuffer.empty[String]
       val body      = template(sql, expr, span, arguments, caseSensitive, nativeInput)
       val inputs    = if (arguments.isEmpty) Seq("0") else arguments.toSeq
@@ -732,13 +736,35 @@ private[spark] object SparkExpressionPrepass {
     }
   }
 
-  private def isSparkConstant(expr: Expression): Boolean = {
+  private def isSparkConstant(expr: Expression): Boolean = bindSparkConstant(expr).isDefined
+
+  /** A constant marker reaches DuckDB as a constant call, which DuckDB folds at bind time and
+    * cannot evaluate. Fold it with Spark's own semantics instead and emit the literal. Only
+    * types whose Spark literal syntax DuckDB reads identically are folded.
+    */
+  private def foldSparkConstant(expr: Expression): Option[String] =
+    for {
+      bound <- bindSparkConstant(expr)
+      value <- scala.util.Try(bound.eval()).toOption if value != null
+      sql <- (bound.dataType, value) match {
+        case (org.apache.spark.sql.types.StringType, s) =>
+          Some("'" + s.toString.replace("'", "''") + "'")
+        case (org.apache.spark.sql.types.BooleanType, b: Boolean) => Some(if (b) "TRUE" else "FALSE")
+        case (org.apache.spark.sql.types.IntegerType, i: Int)     => Some(s"CAST($i AS INTEGER)")
+        case (org.apache.spark.sql.types.LongType, l: Long)       => Some(s"CAST($l AS BIGINT)")
+        case (org.apache.spark.sql.types.DateType, d: Int) =>
+          Some(s"DATE '${java.time.LocalDate.ofEpochDay(d.toLong)}'")
+        case _ => None
+      }
+    } yield sql
+
+  private def bindSparkConstant(expr: Expression): Option[Expression] = {
     if (
       expr.exists {
         case _: UnresolvedAttribute | _: SubqueryExpression => true
         case _                                              => false
       }
-    ) return false
+    ) return None
     val bound = expr.transformUp {
       case f: UnresolvedFunction
           if f.nameParts.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls &&
@@ -749,6 +775,6 @@ private[spark] object SparkExpressionPrepass {
           f.arguments
         )
     }
-    bound.resolved && bound.deterministic && bound.foldable
+    Some(bound).filter(b => b.resolved && b.deterministic && b.foldable)
   }
 }
