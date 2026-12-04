@@ -58,7 +58,7 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
         "'unknown_unknown'",
       // Spark replaces every match; DuckDB's default replaces only the first.
       "SELECT regexp_replace('a-b-c', '-', '_') AS n FROM src" -> "'a_b_c'",
-      "SELECT lower('It' || chr(39) || 's') AS n FROM src" -> "'it''s'"
+      "SELECT lower('It' || chr(39) || 's') AS n FROM src"     -> "'it''s'"
     )
     cases.foreach { case (query, literal) =>
       val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
