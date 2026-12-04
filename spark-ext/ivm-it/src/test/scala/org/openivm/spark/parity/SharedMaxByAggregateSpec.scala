@@ -51,6 +51,19 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     keys.collect().map(_.getString(0)).toSet shouldBe Set("a", "z", null)
     val expectedCurrent = sql(query).filter("key = 'a' OR key IS NULL").collect().toSeq
     current.collect().toSeq should contain theSameElementsAs expectedCurrent
+    val differentFilters = query.replace(
+      "AS winner FROM candidates GROUP BY key",
+      "AS winner FROM candidates WHERE sequence >= 2 GROUP BY key"
+    )
+    SharedMaxByAggregateRule.duringRefresh(spark) {
+      sql(differentFilters).queryExecution.optimizedPlan.treeString should include("Join LeftOuter")
+    }
+    val (_, filteredCurrent) = SharedMaxByAggregateRule
+      .keyedRecompute(spark, differentFilters, spark.table("max_by_events"), signed, reason => eligibility = reason)
+      .getOrElse(fail(s"expected keyed MAX_BY repair with independent filters, got $eligibility"))
+    eligibility shouldBe "applied"
+    val expectedFiltered = sql(differentFilters).filter("key = 'a' OR key IS NULL").collect().toSeq
+    filteredCurrent.collect().toSeq should contain theSameElementsAs expectedFiltered
     sql("DELETE FROM max_by_events WHERE sequence = 2")
     sql("INSERT INTO max_by_events VALUES ('a', 4, 32, NULL), ('b', 2, NULL, 16), (NULL, 2, 9, 9)")
     compare()
