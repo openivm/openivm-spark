@@ -837,6 +837,23 @@ private[commands] object CdfNetChangeMemo {
   private val verdicts   = new ConcurrentHashMap[Key, java.lang.Boolean]()
   private val inFlight   = new ConcurrentHashMap[Key, CompletableFuture[java.lang.Boolean]]()
 
+  /** Delta table id of the log whose change feed `source` exposes. A public MV is a Spark VIEW
+    * with no catalog location, so its backing log comes from the projection's child plan, the
+    * same relation [[MvProjectionSource.read]] reads. Any other view gets no id, so its probe
+    * runs unmemoized rather than under the id of whichever Delta relation it happens to scan.
+    */
+  def tableId(spark: SparkSession, source: String): Option[String] =
+    scala.util
+      .Try {
+        MvProjectionSource
+          .projectionView(spark, source)
+          .flatMap(view => DeltaTableVersion.deltaLogFromPlan(view.child))
+          .orElse(DeltaTableVersion.registeredDeltaLogOption(spark, source))
+          .map(_.update().metadata.id)
+      }
+      .toOption
+      .flatten
+
   def getOrCompute(tableId: String, startExclusive: Long, endInclusive: Long)(compute: => Boolean): Boolean = {
     val key    = (tableId, startExclusive, endInclusive)
     val cached = verdicts.get(key)
@@ -9365,22 +9382,7 @@ case class RefreshMaterializedViewCommand(
                 .head(1)
                 .nonEmpty
             }
-            scala.util
-              .Try(
-                DeltaLog
-                  .forTable(
-                    spark,
-                    new Path(
-                      spark.sessionState.catalog
-                        .getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(source))
-                        .location
-                    )
-                  )
-                  .update()
-                  .metadata
-                  .id
-              )
-              .toOption match {
+            CdfNetChangeMemo.tableId(spark, source) match {
               case Some(tableId) =>
                 CdfNetChangeMemo.getOrCompute(
                   tableId,
@@ -9846,11 +9848,7 @@ case class RefreshMaterializedViewCommand(
     val predicate = predicates.mkString("(", " OR ", ")")
     if (predicate.length > WindowReplaceMaxPredicateBytes) return None
 
-    val scopeDate = keySets.map(_.targetCol).distinct match {
-      case Seq(column) if FeatureGate.windowSourceDatePruneEnabled(spark) => Some(stripSqlIdent(column))
-      case _                                                              => None
-    }
-    Some(windowSinglePassWrite(spark, meta, targetId, predicate, viewDeltaPath, scopeDate))
+    Some(windowSinglePassWrite(spark, meta, targetId, predicate, viewDeltaPath))
   }
 
   private def globalWindowCdfMerge(
@@ -9874,32 +9872,17 @@ case class RefreshMaterializedViewCommand(
       meta: MvMetadata,
       targetId: TableIdentifier,
       predicate: String,
-      viewDeltaPath: String,
-      scopeDate: Option[String] = None
+      viewDeltaPath: String
   ): WindowSinglePassWrite = {
     val escapedLocation = meta.location.replace("`", "``")
     // Native snapshot names use the public MV name, including for backing-table layouts.
     val view          = name.table.replace("`", "``")
     val targetRef     = MvCommandHelper.sqlIdent(targetId)
-    val targetSchema  = spark.table(targetRef).schema
-    val targetColumns = targetSchema.fieldNames.toSeq.map(quoteCol).mkString(", ")
-    val diffWritable =
-      FeatureGate.windowDiffWriteEnabled(spark) && targetSchema.nonEmpty &&
-        targetSchema.forall(field => RowOrdering.isOrderable(field.dataType)) &&
-        !targetSchema.fieldNames.exists(_.toLowerCase(java.util.Locale.ROOT).startsWith("__openivm_diff_"))
-    val scopeSource = scopeDate.exists { key =>
-      targetSchema.fields.exists(field => field.name == key && field.dataType == DateType)
-    }
+    val targetColumns = spark.table(targetRef).columns.toSeq.map(quoteCol).mkString(", ")
     val directSql =
-      if (diffWritable) windowDiffMergeSql(escapedLocation, view, targetSchema.fieldNames.toSeq, predicate)
-      else {
-        // REPLACE WHERE scopes the target. An explicit source predicate lets Catalyst push the
-        // same restriction through joins and windows when it is on a partition column.
-        val sourceFilter = if (scopeSource) s" WHERE $predicate" else ""
-        s"""|INSERT INTO delta.`$escapedLocation`
-            |REPLACE WHERE $predicate
-            |SELECT * FROM `openivm_new_$view`$sourceFilter""".stripMargin
-      }
+      s"""|INSERT INTO delta.`$escapedLocation`
+          |REPLACE WHERE $predicate
+          |SELECT * FROM `openivm_new_$view`""".stripMargin
     val escapedDeltaPath = viewDeltaPath.replace("`", "``")
     val cascadeSql =
       s"""|INSERT INTO delta.`$escapedLocation`
@@ -9908,46 +9891,6 @@ case class RefreshMaterializedViewCommand(
           |FROM delta.`$escapedDeltaPath`
           |WHERE `openivm_multiplicity` > 0""".stripMargin
     WindowSinglePassWrite(directSql, cascadeSql)
-  }
-
-  /** MERGE only the rows whose multiplicity differs between the affected
-    * partitions' current rows and their recomputed snapshot. Every copy of a
-    * changed row is deleted and its new copies are inserted, so duplicates stay
-    * exact. Rows carry their partition columns, so a changed row can only match
-    * target rows inside the affected partitions. The recomputed snapshot is read
-    * once: each changed row explodes into one delete marker (ordinal 0) plus one
-    * insert per new copy.
-    */
-  private def windowDiffMergeSql(
-      escapedLocation: String,
-      view: String,
-      columns: Seq[String],
-      predicate: String
-  ): String = {
-    val cols    = columns.map(quoteCol)
-    val colList = cols.mkString(", ")
-    val ord     = "__openivm_diff_ord"
-    val sign    = "__openivm_diff_sign"
-    val newCnt  = "__openivm_diff_new"
-    s"""|MERGE INTO delta.`$escapedLocation` AS v
-        |USING (
-        |  SELECT $colList, $ord = 0 AS __openivm_diff_delete
-        |  FROM (
-        |    SELECT $colList, CAST(SUM(CASE WHEN $sign > 0 THEN 1 ELSE 0 END) AS BIGINT) AS $newCnt
-        |    FROM (
-        |      SELECT $colList, 1 AS $sign FROM `openivm_new_$view`
-        |      UNION ALL
-        |      SELECT $colList, -1 AS $sign FROM delta.`$escapedLocation` WHERE $predicate
-        |    ) AS s
-        |    GROUP BY $colList
-        |    HAVING SUM($sign) <> 0
-        |  ) AS c
-        |  LATERAL VIEW explode(sequence(CAST(0 AS BIGINT), $newCnt)) e AS $ord
-        |) AS d
-        |ON d.__openivm_diff_delete AND ${cols.map(c => s"v.$c <=> d.$c").mkString(" AND ")}
-        |WHEN MATCHED THEN DELETE
-        |WHEN NOT MATCHED AND NOT d.__openivm_diff_delete THEN
-        |  INSERT ($colList) VALUES (${cols.map(c => s"d.$c").mkString(", ")})""".stripMargin
   }
 
   private def buildWindowCascadeMergeShape(
