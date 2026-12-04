@@ -1878,6 +1878,13 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |  UNION ALL
           |  (SELECT * FROM openivm_data_mv_r EXCEPT ALL SELECT * FROM openivm_current_mv_r)
           |) openivm_changed;
+          |DELETE FROM openivm_data_mv_r AS openivm_tgt
+          |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff
+          |  WHERE openivm_aff.region IS NOT DISTINCT FROM openivm_tgt.region);
+          |INSERT INTO openivm_data_mv_r
+          |SELECT * FROM (SELECT * FROM openivm_current_mv_r) openivm_recompute
+          |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff
+          |  WHERE openivm_aff.region IS NOT DISTINCT FROM openivm_recompute.region);
           |DROP TABLE IF EXISTS openivm_affected_mv_r;
           |DROP TABLE IF EXISTS openivm_current_mv_r;
           |UPDATE openivm_views SET refresh_in_progress = false WHERE view_name = 'mv_r';
@@ -1893,11 +1900,14 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         mvVersionBeforeRefresh = Some(7L)
       )
 
-      rewritten.statements should have size 4
+      rewritten.statements should have size 6
       rewritten.statements.head should startWith("CREATE OR REPLACE TEMPORARY VIEW openivm_current_mv_r")
       rewritten.statements.head should include("`sales`")
       rewritten.statements(1) should include(s"delta.`$mvLocation` VERSION AS OF 7")
       rewritten.statements(1) should not include "openivm_data_mv_r"
+      rewritten.statements(2) should include("WHEN MATCHED THEN DELETE")
+      rewritten.statements(3) should startWith("INSERT INTO `mydb`.`mv_r`")
+      rewritten.statements(3) should include("FROM openivm_current_mv_r")
       rewritten.statements.takeRight(2) shouldBe Seq(
         "DROP VIEW IF EXISTS `openivm_affected_mv_r`",
         "DROP VIEW IF EXISTS `openivm_current_mv_r`"
