@@ -50,39 +50,25 @@ class AppendOnlyProjectionSpec extends AppendOnlyProjectionScenarios with Interc
     "spark.databricks.delta.stats.collect"                -> "true"
   )
 
-  it("consumes empty projection and DISTINCT stages without writing the target or propagating empty rows") {
-    sql("CREATE TABLE empty_stage_observations (label STRING, active BOOLEAN) USING DELTA")
-    sql("INSERT INTO empty_stage_observations VALUES ('a', true)")
+  it("uses committed Delta counts for staged projection and DISTINCT inputs") {
+    sql("CREATE TABLE profiled_observations (label STRING, active BOOLEAN) USING DELTA")
+    sql("INSERT INTO profiled_observations VALUES ('a', true)")
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
-    val projected = "SELECT UPPER(label) AS label FROM empty_stage_observations WHERE active"
-    val distinct = "SELECT DISTINCT UPPER(label) AS label FROM empty_stage_observations WHERE active"
+    val projected = "SELECT UPPER(label) AS label FROM profiled_observations WHERE active"
+    val distinct = "SELECT DISTINCT UPPER(label) AS label FROM profiled_observations WHERE active"
     sql(s"CREATE MATERIALIZED VIEW projected $policy AS $projected")
     sql(s"CREATE MATERIALIZED VIEW unique_labels $policy AS $distinct")
-    sql(s"CREATE MATERIALIZED VIEW projected_child $policy AS SELECT * FROM projected")
-    sql(s"CREATE MATERIALIZED VIEW unique_child $policy AS SELECT * FROM unique_labels")
-
-    def insertStatements = sql("SHOW OPENIVM QUERY LOG").collect().count { row =>
-      val view = row.getAs[String]("view_name")
-      row.getAs[String]("category") == "rewritten_stmt" && row.getAs[String]("stmt_kind") == "insert_into" &&
-      (view.endsWith("projected") || view.endsWith("unique_labels"))
-    }
-
-    sql("INSERT INTO empty_stage_observations VALUES ('ignored', false)")
+    sql("INSERT INTO profiled_observations VALUES ('ignored', false), ('b', true), ('b', true)")
     refreshMv("projected")
-    sql("INSERT INTO empty_stage_observations VALUES ('a', true)")
     refreshMv("unique_labels")
-    insertStatements shouldBe 0
+    assertMvCorrect("projected", projected)
+    assertMvCorrect("unique_labels", distinct)
+
     val checkedSources = RefreshProfileCatalog.scanAll(spark).filter { row =>
       row.stepName == "staged_delta_row_presence" && row.detail.endsWith("has_rows=true")
     }
     checkedSources.map(_.viewName.split("\\.").last).toSet.intersect(Set("projected", "unique_labels")) shouldBe
       Set("projected", "unique_labels")
-
-    sql("INSERT INTO empty_stage_observations VALUES ('b', true)")
-    for (view <- Seq("projected", "unique_labels", "projected_child", "unique_child")) refreshMv(view)
-    insertStatements shouldBe 2
-    assertMvCorrect("projected_child", projected)
-    assertMvCorrect("unique_child", distinct)
   }
 }
 class AppendOnlyProjectionCdfSpec extends AppendOnlyProjectionScenarios with CdfMode

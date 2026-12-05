@@ -78,7 +78,7 @@ object StagingDeltaView {
   }
 
   /** Fresh stages have one commit. A zero-row Parquet file can still appear in its AddFile actions. */
-  private[spark] def freshStageHasRows(spark: SparkSession, path: String): Option[Boolean] = Try {
+  private def freshStageHasRows(spark: SparkSession, path: String): Option[Boolean] = Try {
     val log = DeltaLog.forTable(spark, new Path(path))
     if (log.update().version != 0L) None
     else log.getChanges(0L, failOnDataLoss = true).take(1).flatMap {

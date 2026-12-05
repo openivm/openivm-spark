@@ -7934,16 +7934,6 @@ case class RefreshMaterializedViewCommand(
               )
             }
 
-            def skipEmptyProjectionStage(staged: Boolean): Boolean = {
-              val emptyStage = staged && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) &&
-                StagingDeltaView.freshStageHasRows(spark, viewDeltaPath).contains(false)
-              if (emptyStage) {
-                cascadeProducedChanges = false
-                logSkippedStmt(1, "empty_projection_stage_skipped")
-              }
-              emptyStage
-            }
-
             val appendOnlyProjection =
               if (
                 spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false) &&
@@ -8091,7 +8081,7 @@ case class RefreshMaterializedViewCommand(
                    |WHEN MATCHED AND d.$sign < 0 THEN DELETE
                    |WHEN NOT MATCHED AND d.$sign > 0 THEN INSERT ($targetColumns) VALUES ($values)""".stripMargin
               }
-              if (!skipEmptyProjectionStage(staged)) executeSqlAt(write, if (staged) 1 else 0)
+              executeSqlAt(write, if (staged) 1 else 0)
               profile.appendStep("distinct_presence", s"append_only=$batchInsertOnly;staged=$staged", 0L)
             } else if (groupedWindowRefresh.nonEmpty) {
               val update = groupedWindowRefresh.get
@@ -8166,13 +8156,11 @@ case class RefreshMaterializedViewCommand(
                   cascadeProducedChanges = false
                   projectedRows
                 }
-              if (!skipEmptyProjectionStage(stagedInsertOnly)) {
-                executeSqlAt(
-                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
-                  if (stagedInsertOnly) 1 else 0,
-                  sourceDispatchRule = "append-only-projection@1"
-                )
-              }
+              executeSqlAt(
+                s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
+                if (stagedInsertOnly) 1 else 0,
+                sourceDispatchRule = "append-only-projection@1"
+              )
               profile.appendStep("append_only_projection", s"staged=$stagedInsertOnly", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get
