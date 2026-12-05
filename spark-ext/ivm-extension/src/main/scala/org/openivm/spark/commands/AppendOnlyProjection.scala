@@ -7,7 +7,8 @@ import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeMap
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Filter, LogicalPlan, Project, SubqueryAlias, Union, UnresolvedWith, View}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
-import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.functions.{col, count, lit, sum}
+import org.apache.spark.sql.types.DecimalType
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{MvProjectionSource, StagingDeltaView}
 import org.openivm.spark.parser.SparkParserCompat
@@ -17,6 +18,7 @@ import scala.util.control.NonFatal
 private[commands] object AppendOnlyProjection {
   val EnabledKey = "spark.openivm.refresh.appendOnlyProjection.enabled"
   val DistinctUnionEnabledKey = "spark.openivm.refresh.appendDistinctUnion.enabled"
+  val UnionNetZeroEnabledKey = "spark.openivm.refresh.unionProjectedNetZero.enabled"
 
   private val ContextExpressions = Set(
     "current_date", "current_timestamp", "localtimestamp", "now", "current_user", "session_user",
@@ -140,6 +142,55 @@ private[commands] object AppendOnlyProjection {
     case NonFatal(_) => None
   }
 
+  /** A zero signed bag below DISTINCT leaves its result and deterministic wrappers unchanged. */
+  def projectedUnionIsUnchanged(spark: SparkSession, query: String, sources: Seq[String]): Option[Boolean] = {
+    val signed = try {
+      val analyzed = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      @scala.annotation.tailrec
+      def stripWrapper(plan: LogicalPlan): LogicalPlan = plan match {
+        case p: Project if p.projectList.forall(rowLocal) => stripWrapper(p.child)
+        case f: Filter if rowLocal(f.condition)          => stripWrapper(f.child)
+        case alias: SubqueryAlias                       => stripWrapper(alias.child)
+        case other                                      => other
+      }
+      val union = stripWrapper(analyzed) match {
+        case Distinct(union: Union) if !union.byName => union
+        case _                                     => return None
+      }
+      val weightName = "openivm_multiplicity"
+      val keys = union.output.map(_.name)
+      val resolve = spark.sessionState.conf.resolver
+      if (keys.isEmpty || keys.exists(n => keys.count(resolve(n, _)) != 1) ||
+          keys.exists(resolve(_, weightName)) || union.output.exists(a => !CdfNetChangeGrouping.lossless(a.dataType)))
+        return None
+      val branches = union.children.map { branch =>
+        sources.iterator.map { source =>
+          replaceSource(spark, branch, source) { leaf =>
+            // Focus the extra probe on projections where changes to unused columns can cancel.
+            if (leaf.output.size <= branch.output.size) None
+            else {
+              val delta = changeRows(spark, source)
+              val selected = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
+                delta.col(quoteIdent(weightName)).cast(DecimalType(38, 0)).as(weightName)
+              val plan = delta.select(selected: _*).queryExecution.analyzed
+              if (plan.output.dropRight(1).map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
+            }
+          }
+        }.collectFirst { case Some(plan) => plan }
+      }
+      if (branches.exists(_.isEmpty)) return None
+      val rows = StreamingDatasetAccess.ofRows(spark, union.copy(children = branches.flatten))
+      val weight = col(weightName)
+      val grouped = rows.groupBy(keys.map(key => col(quoteIdent(key))): _*)
+        .agg(sum(weight).as("openivm_net_weight"), count(weight).as("openivm_weight_count"),
+          count(lit(1)).as("openivm_row_count"))
+      // Reject missing weights or a weight sum that cannot be represented exactly.
+      grouped.filter(col("openivm_net_weight").isNull || col("openivm_net_weight") =!= 0 ||
+        col("openivm_weight_count") =!= col("openivm_row_count"))
+    } catch { case NonFatal(_) => return None }
+    Some(signed.head(1).isEmpty)
+  }
+
   private def changeRows(spark: SparkSession, source: String): DataFrame =
     spark.table(quoteIdent(StagingDeltaView.deltaViewName(source)))
 
@@ -172,7 +223,8 @@ private[commands] object AppendOnlyProjection {
         replace(p.child).map { child =>
           val bindings = AttributeMap(p.child.output.zip(child.output))
           val project = p.projectList.map(expression => rebind(expression, bindings).asInstanceOf[NamedExpression])
-          Project(project, child)
+          // A rebound signed input carries its weight after the original columns.
+          Project(project ++ child.output.drop(p.child.output.size), child)
         }
       case f: Filter if rowLocal(f.condition) =>
         replace(f.child).map { child =>
