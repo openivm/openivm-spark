@@ -8053,10 +8053,14 @@ case class RefreshMaterializedViewCommand(
               else None
             val countedProjection =
               if (
-                propagation.requiresDmlInterception && !filteredBackingCascade && preparedSourceAdvance.isEmpty &&
+                !filteredBackingCascade && preparedSourceAdvance.isEmpty &&
                 stateLag.isEmpty && layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
-                spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) &&
-                changeBatches.forall(_.isInstanceOf[StagingChangeBatch])
+                spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) && (
+                  (propagation.requiresDmlInterception && changeBatches.forall(_.isInstanceOf[StagingChangeBatch])) ||
+                  (propagation.requiresMvCdf && meta.refreshType == RefreshTypeCode.GroupRecompute &&
+                    cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
+                    CdfChangePropagation.tableHasCdf(spark, sqlIdent(mergeTargetId)))
+                )
               ) {
                 val recomputeSnapshot =
                   if (meta.refreshType == RefreshTypeCode.GroupRecompute)
@@ -8308,23 +8312,25 @@ case class RefreshMaterializedViewCommand(
               rows.createOrReplaceTempView(temporary)
               sourceSnapshotTempViews += temporary
               val target  = sqlIdent(mergeTargetId)
-              val stage   = s"delta.${quoteCol(viewDeltaPath)}"
+              val staged  = propagation.requiresDmlInterception
+              val stage   = if (staged) s"delta.${quoteCol(viewDeltaPath)}" else quoteCol(temporary)
               val count   = quoteCol(DistinctPresence.CountColumn)
               val columns = rows.columns.filterNot(_ == DistinctPresence.SignColumn).map(quoteCol).toSeq
               val keys    = columns.filterNot(_ == count)
               val on      = keys.map(c => s"v.$c <=> d.$c").mkString(" AND ")
               val values  = columns.map(c => s"d.$c").mkString(", ")
               withPlanTimeBroadcastDisabled {
-                executeSqlAt(s"CREATE OR REPLACE TABLE $stage USING DELTA AS SELECT * FROM ${quoteCol(temporary)}", 0)
+                if (staged)
+                  executeSqlAt(s"CREATE OR REPLACE TABLE $stage USING DELTA AS SELECT * FROM ${quoteCol(temporary)}", 0)
                 executeSqlAt(
                   s"""MERGE INTO $target v USING $stage d ON $on
                      |WHEN MATCHED AND d.$count = 0 THEN DELETE
                      |WHEN MATCHED THEN UPDATE SET $count = d.$count
                      |WHEN NOT MATCHED AND d.$count > 0 THEN INSERT (${columns.mkString(", ")}) VALUES ($values)""".stripMargin,
-                  2
+                  if (staged) 2 else 0
                 )
               }
-              exactStagedPublicCascade = true
+              exactStagedPublicCascade = staged
               profile.appendStep("counted_distinct_projection", "", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get
