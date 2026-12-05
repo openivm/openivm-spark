@@ -125,4 +125,42 @@ abstract class DateFormatGroupRecomputeScenarios extends IvmParitySpecBase("date
 }
 
 class DateFormatGroupRecomputeCdfIntegrationSpec       extends DateFormatGroupRecomputeScenarios with CdfMode
-class DateFormatGroupRecomputeInterceptIntegrationSpec extends DateFormatGroupRecomputeScenarios with InterceptMode
+class DateFormatGroupRecomputeInterceptIntegrationSpec extends DateFormatGroupRecomputeScenarios with InterceptMode {
+  override protected def extraSparkConf: Map[String, String] = super.extraSparkConf ++ Map(
+    "spark.openivm.refresh.terminalCurrentDiffMerge.enabled" -> "true",
+    "spark.openivm.stateSync.async.enabled"                  -> "false"
+  )
+
+  it("merges a terminal grouped snapshot once and keeps the cascade for a consumed view") {
+    sql("CREATE TABLE group_deliveries (id INT, region STRING, meter STRING, amount DOUBLE) USING DELTA")
+    sql("CREATE TABLE group_meters (meter STRING) USING DELTA")
+    sql("INSERT INTO group_meters VALUES (' Meter-A '), ('meter-a')")
+    sql("INSERT INTO group_deliveries VALUES (1, 'west', 'meter-a', 1D), (2, NULL, 'none', 2D), (3, 'east', 'none', 3D)")
+    val query = """WITH governed AS (SELECT DISTINCT LOWER(TRIM(meter)) AS meter FROM group_meters),
+      |summary AS (
+      |  SELECT f.region, g.meter IS NOT NULL AS governed, SUM(f.amount) AS quantity,
+      |  MIN(TO_JSON(NAMED_STRUCT('id', f.id))) AS example
+      |  FROM group_deliveries f LEFT JOIN governed g ON f.meter = g.meter
+      |  GROUP BY f.region, g.meter IS NOT NULL
+      |)
+      |SELECT region, governed, quantity + CAST(1 AS DOUBLE) AS adjusted_quantity, example FROM summary WHERE quantity IS NOT NULL""".stripMargin
+    val hash = "0123456789abcdef0123456789abcdef"
+    val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
+    for (name <- Seq("terminal_groups", "consumed_groups")) {
+      sql(s"CREATE MATERIALIZED VIEW $name $props REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    sql("CREATE MATERIALIZED VIEW copied_groups REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM consumed_groups")
+    sql("UPDATE group_deliveries SET amount = 5D WHERE id = 2")
+    sql("DELETE FROM group_deliveries WHERE id = 3")
+    sql("INSERT INTO group_deliveries VALUES (4, 'north', 'meter-a', 4D)")
+    for (name <- Seq("terminal_groups", "consumed_groups")) {
+      val outcome = sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      outcome.getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(name, query)
+    }
+    refreshMv("copied_groups")
+    assertMvCorrect("copied_groups", query)
+    val merged = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "terminal_current_diff_merge")
+    merged.map(_.viewName.split("\\.").last).toSeq shouldBe Seq("terminal_groups")
+  }
+}
