@@ -77,4 +77,33 @@ class TerminalUnionRepairSpec extends IvmParitySpecBase("terminal-union-repair")
     mvDataVersion("repaired") shouldBe before + 1L
     sql("SELECT * FROM repaired WHERE repair_id = 'a'").count() shouldBe 3L
   }
+
+  it("replaces only matching composite UNION keys in one commit") {
+    sql("CREATE TABLE union_pair_left (tenant BIGINT, code STRING) USING DELTA")
+    sql("CREATE TABLE union_pair_right (tenant BIGINT, code STRING) USING DELTA")
+    sql("INSERT INTO union_pair_left VALUES (42, 'remove'), (42, 'keep'), (NULL, ' X '), (NULL, 'untouched')")
+    sql("INSERT INTO union_pair_right VALUES (42, 'keep'), (43, 'remove'), (NULL, 'x')")
+    val query = """WITH combined AS (
+                  |  SELECT tenant, code FROM union_pair_left UNION SELECT tenant, code FROM union_pair_right
+                  |)
+                  |SELECT tenant, lower(trim(code)) AS code FROM combined""".stripMargin
+    val view = "repaired_pairs"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val before = mvDataVersion(view)
+
+    sql("DELETE FROM union_pair_left WHERE code IN ('remove', ' X ')")
+    sql("INSERT INTO union_pair_right VALUES (42, 'new'), (NULL, 'Y')")
+    RefreshSqlLogCatalog.removeAll(spark)
+    refreshMv(view)
+    assertMvCorrect(view, query)
+
+    val writes = sql("SHOW OPENIVM QUERY LOG").collect().filter(row =>
+      row.getAs[String]("category") == "rewritten_stmt" && row.getAs[String]("view_name").endsWith(view)
+    ).map(_.getAs[String]("sql_text"))
+    withClue(writes.mkString("\n")) {
+      writes.count(_.startsWith("MERGE INTO")) shouldBe 1
+      writes.exists(_.contains("__openivm_replace_key_1")) shouldBe true
+    }
+    mvDataVersion(view) shouldBe before + 1L
+  }
 }

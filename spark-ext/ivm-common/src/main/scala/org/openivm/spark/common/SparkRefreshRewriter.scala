@@ -941,13 +941,18 @@ object SparkRefreshRewriter {
 
     val identifier = """(?:`(?:``|[^`])+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val target     = backtickMvName(targetName)
-    val remove = (s"(?i)^MERGE INTO ${quote(target)} AS v USING $relation AS d ON " +
-      s"(?:\\( )?d\\.($identifier)\\s*(?:<=>|IS NOT DISTINCT FROM)\\s*v\\.($identifier)(?: \\))? " +
-      "WHEN MATCHED THEN DELETE$").r
-    val (sourceKey, targetKey) = normalized(delete) match {
-      case remove(source, key) => normalizeColumnRef(source) -> normalizeColumnRef(key)
-      case _                   => return None
+    val remove = s"(?i)^MERGE INTO ${quote(target)} AS v USING $relation AS d ON (.+) WHEN MATCHED THEN DELETE$$".r
+    val comparison =
+      s"(?i)^(?:\\( )?d\\.($identifier)\\s*(?:<=>|IS NOT DISTINCT FROM)\\s*v\\.($identifier)(?: \\))?$$".r
+    val keys = normalized(delete) match {
+      case remove(on) =>
+        splitTopLevelAnd(on).toVector.map {
+          case comparison(source, key) => normalizeColumnRef(source) -> normalizeColumnRef(key)
+          case _                       => return None
+        }
+      case _ => return None
     }
+    if (keys.isEmpty) return None
 
     val location = s"delta.`${targetLocation.replace("`", "``")}`"
     val prefix   = s"(?i)^MERGE INTO ${quote(location)} AS v\\s+USING\\s*\\(".r
@@ -964,22 +969,28 @@ object SparkRefreshRewriter {
         names
       case _ => return None
     }
-    val keyFlag    = "`__openivm_replace_key`"
     val deleteFlag = "`__openivm_replace_delete`"
-    if (columns.exists(c => c.equalsIgnoreCase(keyFlag) || c.equalsIgnoreCase(deleteFlag))) return None
+    val keyFlags =
+      if (keys.size == 1) Vector("`__openivm_replace_key`")
+      else keys.indices.map(i => s"`__openivm_replace_key_$i`").toVector
+    if (columns.exists(c => (keyFlags :+ deleteFlag).exists(c.equalsIgnoreCase))) return None
     val replacement = append.substring(open + 1, close)
-    val names = columns.mkString(", ")
-    val nulls = columns.map(c => s"NULL AS $c").mkString(", ")
+    val names       = columns.mkString(", ")
+    val nulls       = columns.map(c => s"NULL AS $c").mkString(", ")
+    val emptyKeys   = keyFlags.map(c => s"NULL AS $c").mkString(", ")
+    val deletedKeys = keys.zip(keyFlags).map { case ((source, _), flag) => s"a.$source AS $flag" }.mkString(", ")
+    val present     = keys.map { case (source, key) => s"a.$source <=> t.$key" }.mkString(" AND ")
+    val matched     = keys.zip(keyFlags).map { case ((_, key), flag) => s"v.$key <=> d.$flag" }.mkString(" AND ")
     // Delta can reject an unmatched source row when no INSERT clause applies.
     // Only keys with a row to delete need a marker.
     Some(s"""|MERGE INTO $location AS v
              |USING (
-             |  SELECT $names, NULL AS $keyFlag, false AS $deleteFlag FROM ($replacement) openivm_replacement
+             |  SELECT $names, $emptyKeys, false AS $deleteFlag FROM ($replacement) openivm_replacement
              |  UNION ALL
-             |  SELECT DISTINCT $nulls, a.$sourceKey AS $keyFlag, true AS $deleteFlag
-             |  FROM $affectedRef a LEFT SEMI JOIN $location t ON a.$sourceKey <=> t.$targetKey
+             |  SELECT DISTINCT $nulls, $deletedKeys, true AS $deleteFlag
+             |  FROM $affectedRef a LEFT SEMI JOIN $location t ON $present
              |) AS d
-             |ON d.$deleteFlag AND v.$targetKey <=> d.$keyFlag
+             |ON d.$deleteFlag AND $matched
              |WHEN MATCHED THEN DELETE
              |WHEN NOT MATCHED AND NOT d.$deleteFlag THEN
              |  INSERT ($names) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin)
