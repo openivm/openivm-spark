@@ -541,35 +541,380 @@ object SparkRefreshRewriter {
 
   private[spark] final case class RecomputeSnapshot(name: String, body: String)
 
+  private[spark] final case class LeftJoinRepairSource(body: String, relation: String, column: String)
+
+  /** Fold the counted DISTINCT companion into the initial stage without changing its signed bag.
+    * Apply the count update and zero cleanup in one target transaction.
+    */
+  private[spark] def countedDistinctWrites(
+      statements: Seq[String],
+      targetName: TableIdentifier,
+      viewDeltaPath: String
+  ): Option[(String, String)] = {
+    val (create, companion, merge, delete) = statements.map(stripExecutionMarker) match {
+      case Seq(create, companion, merge, delete) => (create, companion, merge, delete)
+      case _                                     => return None
+    }
+    val body   = extractViewDeltaCtasBody(create, viewDeltaPath).getOrElse(return None)
+    val target = backtickMvName(targetName)
+    val stage  = s"delta.`${viewDeltaPath.replace("`", "``")}`"
+    val count  = "openivm_distinct_count"
+    val mult   = "openivm_multiplicity"
+    val ident  = "[a-zA-Z_][a-zA-Z_0-9]*"
+
+    def normalized(sql: String): String = sql.trim.stripSuffix(";").replaceAll("\\s+", " ")
+    val insertHeader                    = s"INSERT INTO $stage ("
+    val append                          = normalized(companion)
+    if (!append.startsWith(insertHeader)) return None
+    val listEnd = append.indexOf(')', insertHeader.length)
+    if (listEnd < 0) return None
+    val keys = append.substring(insertHeader.length, listEnd).split(", ").toVector.dropRight(2)
+    if (
+      keys.isEmpty || keys.distinct != keys ||
+      keys.exists(k => !k.matches(ident) || k.toLowerCase(java.util.Locale.ROOT).startsWith("openivm_"))
+    )
+      return None
+
+    val keyList    = keys.mkString(", ")
+    val sourceKeys = keys.map(k => s"d.$k").mkString(", ")
+    val columns    = (keys :+ count).mkString(", ")
+    val membership = keys.map(k => s"d.$k <=> m.$k").mkString(" AND ")
+    val matchKeys  = keys.map(k => s"v.$k <=> d.$k").mkString(" AND ")
+    val exists     = s"EXISTS (SELECT 1 FROM $target m WHERE $membership)"
+    val oldAppend =
+      s"$insertHeader$columns, $mult) SELECT $sourceKeys, NULL, -1 FROM $stage d WHERE d.$mult > 0 AND $exists"
+    val projected = keys.map(k => s"$ident AS $k").mkString(", ")
+    val output    = s"(?is).*\\) SELECT $projected, $count AS $count, $ident AS $mult FROM t[0-9]+_projection"
+    val oldDelete = s"DELETE FROM $target WHERE COALESCE($count, 0) = 0"
+    if (
+      append.replaceAll("\\s*<=>\\s*", " <=> ") != oldAppend ||
+      !normalized(body).matches(output) || !normalized(delete).equalsIgnoreCase(oldDelete)
+    ) return None
+
+    val newCount  = s"COALESCE(v.$count + d.$count, v.$count, d.$count)"
+    val update    = s"WHEN MATCHED THEN UPDATE SET $count = $newCount"
+    val valueList = s"INSERT ($columns) VALUES ($sourceKeys, d.$count)"
+    val mergePrefix = s"""WITH refresh_cte AS (
+                        |SELECT $keyList, SUM($mult * $count) AS $count
+                        |FROM $stage GROUP BY $keyList)
+                        |MERGE INTO $target v USING refresh_cte d ON $matchKeys""".stripMargin
+    val expected = s"$mergePrefix $update WHEN NOT MATCHED THEN $valueList"
+    if (!normalized(merge).replaceAll("\\s*<=>\\s*", " <=> ").equalsIgnoreCase(normalized(expected))) return None
+
+    val fold = s"""CREATE OR REPLACE TABLE $stage USING DELTA AS
+                  |WITH openivm_counted AS ($body),
+                  |openivm_existing AS (SELECT DISTINCT $keyList, TRUE AS openivm_already_present FROM $target)
+                  |SELECT $sourceKeys, CASE WHEN openivm_counted_copy = 0 THEN d.$count END AS $count,
+                  |  CASE WHEN openivm_counted_copy = 0 THEN d.$mult ELSE -1 END AS $mult
+                  |FROM openivm_counted d LEFT JOIN openivm_existing m ON d.$mult > 0 AND $membership
+                  |LATERAL VIEW EXPLODE(IF(m.openivm_already_present, array(0, 1), array(0))) copies AS openivm_counted_copy""".stripMargin
+    val apply = s"""$mergePrefix
+                   |WHEN MATCHED AND COALESCE($newCount, 0) = 0 THEN DELETE
+                   |$update
+                   |WHEN NOT MATCHED AND COALESCE(d.$count, 0) != 0 THEN $valueList
+                   |WHEN NOT MATCHED BY SOURCE AND COALESCE(v.$count, 0) = 0 THEN DELETE""".stripMargin
+    Some(fold -> apply)
+  }
+
+  private[spark] final case class AtomicGroupApply(
+      sql: String,
+      recompute: String,
+      keys: Seq[String]
+  )
+
+  /** Match the native min/max group's delete and upsert on the same affected key set. */
+  private[spark] def atomicGroupApply(
+      recompute: String,
+      delete: String,
+      upsert: String,
+      targetName: TableIdentifier,
+      deltaPath: String
+  ): Option[AtomicGroupApply] = {
+    def normalized(sql: String): String = stripExecutionMarker(sql).trim.replaceAll("\\s+", " ")
+    val target                          = backtickMvName(targetName)
+    val targetPattern                   = java.util.regex.Pattern.quote(target)
+    val delta                           = s"delta.`${deltaPath.replace("`", "``")}`"
+    val deltaPattern                    = java.util.regex.Pattern.quote(delta)
+    val id                              = "[A-Za-z_][A-Za-z0-9_]*"
+    val deletePattern = (
+      s"(?i)^MERGE INTO $targetPattern AS v USING \\( select distinct ($id(?:, $id)*) from $deltaPattern \\) " +
+        "AS d ON (.+) WHEN MATCHED THEN DELETE$"
+    ).r
+    val (keys, deleteOn) = normalized(delete) match {
+      case deletePattern(keys, on) => keys.split(", ").toSeq -> on
+      case _                       => return None
+    }
+    val upsertPattern = (
+      s"(?i)^MERGE INTO $targetPattern v USING (openivm_recompute_$id) d ON (.+?) " +
+        s"WHEN MATCHED THEN UPDATE SET (.+?) WHEN NOT MATCHED THEN INSERT \\(($id(?:, $id)*)\\) VALUES \\((.+)\\)$$"
+    ).r
+    val (name, upsertOn, updates, columns, values) = normalized(upsert) match {
+      case upsertPattern(name, on, updates, cols, values) => (name, on, updates, cols.split(", ").toSeq, values)
+      case _                                              => return None
+    }
+    val upsertMatch = keys.map(k => s"v.$k <=> d.$k").mkString(" AND ")
+    val deleteMatch = keys.map(k => s"d.$k <=> v.$k").mkString(" AND ")
+    if (
+      deleteOn != deleteMatch || upsertOn != upsertMatch || keys.distinct != keys ||
+      columns.distinct != columns || !keys.forall(columns.contains) ||
+      updates != columns.filterNot(keys.contains).map(c => s"$c = d.$c").mkString(", ") ||
+      values != columns.map(c => s"d.$c").mkString(", ")
+    ) return None
+    val keyNames      = keys.mkString(", ")
+    val affected      = s"select distinct $keyNames from $delta"
+    val prefix        = s"CREATE OR REPLACE TEMPORARY VIEW $name AS "
+    val scope         = keys.map(k => s"openivm_aff.$k <=> openivm_recompute.$k").mkString(" AND ")
+    val expectedScope = s"WHERE EXISTS ( SELECT 1 FROM ( $affected ) AS openivm_aff WHERE $scope )"
+    val snapshot      = normalized(recompute)
+    if (!snapshot.startsWith(prefix) || !snapshot.endsWith(expectedScope)) return None
+
+    val marker = "__openivm_aggregate_present"
+    if (columns.exists(_.equalsIgnoreCase(marker))) return None
+    val sourceColumns = columns.map(c => if (keys.contains(c)) s"a.$c" else s"n.$c").mkString(", ")
+    val scopeJoin     = keys.map(k => s"a.$k <=> n.$k").mkString(" AND ")
+    val sql = s"""MERGE INTO $target v USING (
+                 |  SELECT $sourceColumns, n.$marker
+                 |  FROM ($affected) a
+                 |  LEFT JOIN (SELECT r.*, TRUE AS $marker FROM `$name` r) n ON $scopeJoin
+                 |) d ON $upsertMatch
+                 |WHEN MATCHED AND d.$marker IS NULL THEN DELETE
+                 |WHEN MATCHED THEN UPDATE SET $updates
+                 |WHEN NOT MATCHED AND d.$marker IS NOT NULL THEN INSERT (${columns.mkString(", ")}) VALUES ($values)
+                 |""".stripMargin
+    Some(AtomicGroupApply(sql, name, keys))
+  }
+
+  /** Recognize the native three-statement left-join replacement program. */
+  private[spark] def leftJoinRepairSource(
+      statements: Seq[String],
+      viewDeltaPath: String
+  ): Option[LeftJoinRepairSource] = {
+    val (ctas, delete, insert) = statements.map(stripExecutionMarker) match {
+      case Seq(ctas, delete, insert) => (ctas, delete, insert)
+      case _                         => return None
+    }
+    if (extractViewDeltaCtasBody(ctas, viewDeltaPath).isEmpty) return None
+    val path = java.util.regex.Pattern.quote(s"delta.`${viewDeltaPath.replace("`", "``")}`")
+    val affected = (
+      "(?is)^\\s*WITH\\s+openivm_affected\\s+AS\\s*\\(\\s*" +
+        s"SELECT\\s+DISTINCT\\s+openivm_left_key\\s+FROM\\s+$path\\s*\\)\\s*"
+    ).r
+    val deleteUsing = findMergeUsingOpenParen(delete, 0).getOrElse(return None)
+    val deleteClose = findMatchingCloseParen(delete, deleteUsing)
+    if (deleteClose < 0) return None
+    val deleteBody  = delete.substring(deleteUsing + 1, deleteClose)
+    val deleteShape = "(?is)^SELECT\\s+\\*\\s+FROM\\s+openivm_affected\\s*$".r
+    val deleteTail = (
+      "(?is)^\\s*AS d\\s+ON\\s+d\\.openivm_left_key\\s*<=>\\s*" +
+        "v\\.openivm_left_key\\s+WHEN MATCHED THEN DELETE\\s*$"
+    ).r
+    val knownDelete = affected
+      .findPrefixMatchOf(deleteBody)
+      .exists(m => deleteShape.pattern.matcher(deleteBody.substring(m.end)).matches())
+    if (!knownDelete || !deleteTail.pattern.matcher(delete.substring(deleteClose + 1)).matches()) return None
+    val insertUsing = findMergeUsingOpenParen(insert, 0).getOrElse(return None)
+    val insertClose = findMatchingCloseParen(insert, insertUsing)
+    if (insertClose < 0) return None
+    val insertTail = "(?is)^\\s*AS d\\s+ON\\s+false\\s+WHEN NOT MATCHED THEN INSERT\\s*\\(".r
+    if (insertTail.findPrefixMatchOf(insert.substring(insertClose + 1)).isEmpty) return None
+    val source     = insert.substring(insertUsing + 1, insertClose)
+    val prefix     = affected.findPrefixMatchOf(source).getOrElse(return None)
+    val body       = source.substring(prefix.end)
+    val identifier = "(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"
+    val qualified  = s"$identifier(?:\\.$identifier)*"
+    val lineage = (
+      s"(?is)\\bFROM\\s+($qualified)\\s+openivm_lj_src\\s+INNER JOIN\\s+openivm_affected\\s+openivm_lj_aff\\s+ON\\s+" +
+        s"openivm_lj_src\\.($identifier)\\s*<=>\\s*openivm_lj_aff\\.openivm_left_key\\b"
+    ).r
+    lineage.findAllMatchIn(body).toSeq match {
+      case Seq(m) => Some(LeftJoinRepairSource(body, m.group(1), m.group(2)))
+      case _      => None
+    }
+  }
+
+  private def reusedRecomputeSnapshot(
+      statements: Seq[String],
+      name: String
+  ): Option[(Int, RecomputeSnapshot)] = {
+    import java.util.regex.Pattern.quote
+
+    val relation = s"(?:${quote(name)}\\b|${quote(s"`${name.replace("`", "``")}`")})"
+    val create   = s"(?is)^\\s*CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+$relation\\s+AS\\s+(.+)$$".r
+    val read     = s"(?i)\\b(?:FROM|JOIN|USING)\\s+$relation(?![\\w.])".r
+    statements.zipWithIndex.collect { case (create(body), index) => index -> RecomputeSnapshot(name, body) } match {
+      case Seq(snapshot @ (index, _)) if statements.drop(index + 1).count(read.findFirstIn(_).isDefined) >= 2 =>
+        Some(snapshot)
+      case _ => None
+    }
+  }
+
+  private[spark] def reusedCurrentRecomputeSnapshot(
+      statements: Seq[String],
+      view: String
+  ): Map[Int, RecomputeSnapshot] =
+    reusedRecomputeSnapshot(statements, s"openivm_current_$view").toMap
+
+  /** Recognize the terminal program that diffs two complete grouped snapshots. */
+  private[spark] def terminalCurrentDiff(
+      statements: Seq[String],
+      target: TableIdentifier,
+      view: String,
+      path: String,
+      version: Long
+  ): Option[(RecomputeSnapshot, Seq[String])] = {
+    import java.util.regex.Pattern.quote
+    def ref(name: String): String = s"(?:${quote(name)}|${quote(s"`${name.replace("`", "``")}`")})"
+    def normalize(sql: String): String = stripExecutionMarker(sql).trim
+      .replaceAll("\\s+", " ")
+      .replaceAll("\\s*<=>\\s*", " <=> ")
+    val clean      = statements.map(normalize)
+    val current    = s"openivm_current_$view"
+    val affected   = s"openivm_affected_$view"
+    val previous   = quote(deltaSnapshotRef(path, Some(version)))
+    val targetName = quote(backtickMvName(target))
+    val delete = (s"(?i)^MERGE INTO $targetName AS v USING ${ref(affected)} AS d ON " +
+      "(.+) WHEN MATCHED THEN DELETE$").r
+    val identifier = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
+    val compare    = s"(?i)^d\\.($identifier) <=> v\\.($identifier)$$".r
+    val scope = (s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(affected)} AS SELECT DISTINCT (.+) FROM " +
+      s"\\( \\(SELECT \\* FROM ${ref(current)} EXCEPT ALL SELECT \\* FROM $previous\\) UNION ALL " +
+      s"\\(SELECT \\* FROM $previous EXCEPT ALL SELECT \\* FROM ${ref(current)}\\) \\) openivm_changed$$").r
+    val dropAffected                  = s"(?i)^DROP VIEW IF EXISTS ${ref(affected)}$$".r
+    val dropCurrent                   = s"(?i)^DROP VIEW IF EXISTS ${ref(current)}$$".r
+    def unquote(name: String): String = name.stripPrefix("`").stripSuffix("`").replace("``", "`")
+    clean match {
+      case Seq(_, scope(csv), delete(on), insert, dropAffected(), dropCurrent()) =>
+        val terms  = on.split("(?i) AND ").toVector
+        val keys   = terms.collect { case compare(a, b) if unquote(a) == unquote(b) => unquote(b) }
+        val filter = keys.map(k => s"openivm_aff\\.${ref(k)} <=> openivm_recompute\\.${ref(k)}").mkString(" AND ")
+        val insertShape = (s"(?i)^INSERT INTO $targetName SELECT \\* FROM \\(SELECT \\* FROM ${ref(current)}\\) " +
+          s"openivm_recompute WHERE EXISTS \\( SELECT 1 FROM ${ref(affected)} AS openivm_aff WHERE $filter \\)$$").r
+        if (
+          keys.isEmpty || keys.size != terms.size || keys.distinct != keys ||
+          csv.split(",").map(k => unquote(k.trim)).toSeq != keys ||
+          !insertShape.pattern.matcher(insert).matches()
+        ) None
+        else reusedCurrentRecomputeSnapshot(statements, view).get(0).map(_ -> keys)
+      case _ => None
+    }
+  }
+
   private[spark] def reusedGroupRecomputeSnapshots(
       statements: Seq[String],
       view: String
   ): Map[Int, RecomputeSnapshot] = {
-    import java.util.regex.Pattern.quote
-
-    def relation(name: String): String =
-      s"(?:${quote(name)}\\b|${quote(s"`${name.replace("`", "``")}`")})"
-
-    def reusedSnapshot(name: String): Option[(Int, RecomputeSnapshot)] = {
-      val create = (
-        s"(?is)^\\s*CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+${relation(name)}\\s+AS\\s+(.+)$$"
-      ).r
-      val read = s"(?i)\\b(?:FROM|JOIN|USING)\\s+${relation(name)}(?![\\w.])".r
-      statements.zipWithIndex.collect { case (create(body), index) => index -> RecomputeSnapshot(name, body) } match {
-        case Seq(snapshot @ (index, _)) if statements.drop(index + 1).count(read.findFirstIn(_).isDefined) >= 2 =>
-          Some(snapshot)
-        case _ => None
-      }
-    }
-
     val union = "(?i)\\bUNION\\b".r
     // A fan-in with at least three arms can repay the two staging writes.
     (for {
-      affected <- reusedSnapshot(s"openivm_affected_$view")
-      updated  <- reusedSnapshot(s"openivm_new_$view")
+      affected <- reusedRecomputeSnapshot(statements, s"openivm_affected_$view")
+      updated  <- reusedRecomputeSnapshot(statements, s"openivm_new_$view")
       if affected._1 < updated._1
       if Seq(affected._2.body, updated._2.body).exists(body => union.findAllIn(body).take(2).size == 2)
     } yield Map(affected, updated)).getOrElse(Map.empty)
+  }
+
+  private[spark] final case class SignedGroupApply(writeIndex: Int, stage: String, merge: String)
+
+  /** Reuse the signed cascade as the source for both target writes. */
+  private[spark] def signedGroupRecomputeApply(
+      statements: Seq[String],
+      targetName: TableIdentifier,
+      view: String,
+      targetPath: String,
+      oldVersion: Long,
+      stagePath: String,
+      targetColumns: => Seq[String]
+  ): Option[SignedGroupApply] = {
+    import java.util.regex.Pattern.quote
+
+    def identifier(name: String): String = s"`${name.replace("`", "``")}`"
+    def ref(name: String): String        = s"(?:${quote(name)}|${quote(identifier(name))})"
+    def normalized(sql: String): String = stripExecutionMarker(sql).trim
+      .replaceAll("\\s+", " ")
+      .replaceAll("\\s*<=>\\s*", " <=> ")
+
+    val target   = backtickMvName(targetName)
+    val affected = s"openivm_affected_$view"
+    val old      = s"openivm_old_$view"
+    val updated  = s"openivm_new_$view"
+    val stage    = s"delta.${identifier(stagePath)}"
+    val delete = (s"(?i)^MERGE INTO ${quote(target)} AS v USING ${ref(affected)} AS d ON " +
+      "(.+) WHEN MATCHED THEN DELETE$").r
+    val insert     = s"(?i)^INSERT INTO ${quote(target)} SELECT \\* FROM ${ref(updated)}$$".r
+    val column     = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
+    val comparison = s"(?i)^d\\.($column) <=> v\\.($column)$$".r
+    val signed = (s"(?i)^SELECT \\*, CAST\\(-1 AS (?:INT|INTEGER)\\) AS openivm_multiplicity, " +
+      s"current_timestamp\\(\\) AS openivm_timestamp FROM ${ref(old)} UNION ALL " +
+      s"SELECT \\*, CAST\\(1 AS (?:INT|INTEGER)\\) AS openivm_multiplicity, " +
+      s"current_timestamp\\(\\) AS openivm_timestamp FROM ${ref(updated)}$$").r
+    val updatedRows = s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(updated)} AS .+$$".r
+    val program     = statements.map(normalized)
+
+    program
+      .sliding(3)
+      .zipWithIndex
+      .collectFirst { case (Seq(delete(on), insert(), cascade), index) =>
+        (on, cascade, index)
+      }
+      .flatMap { case (on, cascade, index) =>
+        val terms = on.split("(?i) AND ").toVector
+        val keys  = terms.collect { case comparison(a, v) => a -> v }
+        val scope = keys.map { case (a, v) => s"openivm_aff.$a <=> openivm_target.$v" }.mkString(" AND ")
+        val oldRows = (s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(old)} AS SELECT \\* " +
+          s"FROM ${quote(deltaSnapshotRef(targetPath, Some(oldVersion)))} (?:AS )?openivm_target " +
+          s"WHERE EXISTS \\(\\s*SELECT 1 FROM ${ref(affected)} (?:AS )?openivm_aff WHERE ${quote(scope)}\\s*\\)$$").r
+        val exactStage =
+          extractViewDeltaCtasBody(cascade, stagePath).exists(body => signed.pattern.matcher(body).matches())
+        val beforeWrite = program.take(index)
+        if (
+          keys.isEmpty || keys.size != terms.size || !exactStage ||
+          !beforeWrite.exists(sql => oldRows.pattern.matcher(sql).matches()) ||
+          !beforeWrite.exists(sql => updatedRows.pattern.matcher(sql).matches())
+        ) None
+        else {
+          // Negative rows are the old delete's matches. Collapse only those keys
+          // to prevent ambiguous MERGE matches and keep every positive row.
+          val columns  = targetColumns.map(identifier)
+          val names    = columns.mkString(", ")
+          val deleted  = keys.zipWithIndex.map { case ((_, k), i) => s"'k$i', $k" }.mkString(", ")
+          val matches  = keys.zipWithIndex.map { case ((_, k), i) => s"d.deleted.k$i <=> t.$k" }.mkString(" AND ")
+          val inserted = columns.map(c => s"d.added.$c").mkString(", ")
+          val merge = s"""MERGE INTO $target t USING (
+                       |  SELECT DISTINCT named_struct($deleted) AS deleted, NULL AS added
+                       |  FROM $stage WHERE openivm_multiplicity = -1
+                       |  UNION ALL SELECT NULL, struct($names) FROM $stage WHERE openivm_multiplicity = 1
+                       |) d ON d.added IS NULL AND $matches
+                       |WHEN MATCHED THEN DELETE
+                       |WHEN NOT MATCHED AND d.added IS NOT NULL THEN INSERT ($names) VALUES ($inserted)""".stripMargin
+          Some(SignedGroupApply(index, statements(index + 2), merge))
+        }
+      }
+  }
+
+  /** Read the compiler's physical projection without its outer affected-key filter. */
+  private[spark] def distinctGroupSnapshot(statements: Seq[String], view: String): Option[String] = {
+    import java.util.regex.Pattern.quote
+    def ref(name: String): String = s"(?:${quote(name)}|${quote(s"`${name.replace("`", "``")}`")})"
+    val tail = (s"(?is)^\\s*(?:AS\\s+)?openivm_target\\s+WHERE\\s+EXISTS\\s*\\(\\s*SELECT\\s+1" +
+      s"\\s+FROM\\s+${ref(s"openivm_affected_$view")}\\s+(?:AS\\s+)?openivm_aff\\s+WHERE\\s+.+\\)\\s*$$").r
+    val prefix = ("(?is)^CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+" +
+      s"${ref(s"openivm_new_$view")}\\s+AS\\s+SELECT\\s+\\*\\s+FROM\\s*\\(").r
+    statements.iterator
+      .flatMap { sql =>
+        val statement = stripExecutionMarker(sql).trim
+        prefix.findPrefixMatchOf(statement).flatMap { prefixMatch =>
+          val open  = prefixMatch.end - 1
+          val close = findMatchingCloseParen(statement, open)
+          if (close >= 0 && tail.pattern.matcher(statement.substring(close + 1)).matches())
+            Some(statement.substring(open + 1, close))
+          else None
+        }
+      }
+      .take(2)
+      .toList match {
+      case List(body) => Some(body)
+      case _          => None
+    }
   }
 
   /** Inline a view-delta CTAS body into its single aggregate MERGE consumer.
@@ -1342,7 +1687,7 @@ object SparkRefreshRewriter {
       StatementKind.ScalarDeleteMv
     } else if (
       upper.contains(s"INSERT INTO OPENIVM_DATA_${viewLogicalName.toUpperCase}") &&
-      upper.contains(s"FROM $newSnapshotName")
+      (upper.contains(s"FROM $newSnapshotName") || upper.contains(s"FROM $currentName)"))
     ) {
       StatementKind.SnapshotDataInsert
     } else if (
@@ -4178,8 +4523,9 @@ object SparkRefreshRewriter {
     s
   }
 
-  /** Rewrites `INSERT INTO openivm_data_<view> SELECT * FROM openivm_new_<view>`
-    * to target the actual MV identifier.
+  /** Retargets a snapshot INSERT into the actual MV. Terminal current-diff
+    * refreshes read openivm_current_<view> directly through the affected-key
+    * filter instead of staging openivm_new_<view> for cascade.
     */
   private def rewriteSnapshotDataInsert(
       stmt: String,

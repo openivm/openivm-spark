@@ -12,6 +12,25 @@ import org.scalatest.matchers.should.Matchers
   */
 class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
 
+  describe("native CTE materialization hints") {
+    it("drops both hints while preserving the CTEs, literals, and comments") {
+      val sql =
+        """WITH first_cte(n) AS MATERIALIZED (SELECT 1),
+          |second_cte(text) AS NOT MATERIALIZED (SELECT 'AS MATERIALIZED ('),
+          |third_cte(m) AS MATERIALIZED (WITH inner_cte(k) AS (SELECT 2) SELECT k FROM inner_cte)
+          |SELECT n, text, m AS `AS MATERIALIZED (` FROM first_cte CROSS JOIN second_cte CROSS JOIN third_cte
+          |-- AS NOT MATERIALIZED (""".stripMargin
+      val translated = LptsSparkDialect.translate(sql)
+      translated should include("first_cte(n) AS (SELECT 1)")
+      translated should include("second_cte(text) AS (SELECT 'AS MATERIALIZED (')")
+      translated should include("third_cte(m) AS (WITH inner_cte(k)")
+      translated should include("AS `AS MATERIALIZED (`")
+      translated should endWith("-- AS NOT MATERIALIZED (")
+      LptsSparkDialect.translate(translated) shouldBe translated
+      noException should be thrownBy CatalystSqlParser.parsePlan(translated)
+    }
+  }
+
   describe("native extrema argument aliases") {
     it("restores positional arguments without interpreting nested labels or protected text") {
       val sql = """SELECT greatest(l.lo, lo := r.lo), least("end" := l.hi, least(x, y := y)),
@@ -87,6 +106,21 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       translated should include("make_interval(0, 0, 0, 3, 0, 0, 0)")
       translated should include("other. `system`.main.add(1, 2)")
       translated should include("`system.main.add`(1, 2)")
+      LptsSparkDialect.translate(translated) shouldBe translated
+    }
+
+    it("restores unqualified native interval add calls as infix arithmetic") {
+      val sql =
+        """SELECT * FROM t WHERE ((event_time) >= ((CAST('2002-12-31' AS DATE) + "add"("add"(to_months(0),
+          |to_days(-365)), to_microseconds(CAST(0 AS BIGINT))))))
+          |AND 'add(1, 2)' <> x.add(1, 2)""".stripMargin
+      val translated = LptsSparkDialect.translate(sql)
+      translated should not include "`add`"
+      translated should not include " add("
+      translated should include("make_interval(0, 0, 0, -365, 0, 0, 0)")
+      translated should include("'add(1, 2)'")
+      translated should include("x.add(1, 2)")
+      noException should be thrownBy CatalystSqlParser.parsePlan(translated)
       LptsSparkDialect.translate(translated) shouldBe translated
     }
 
