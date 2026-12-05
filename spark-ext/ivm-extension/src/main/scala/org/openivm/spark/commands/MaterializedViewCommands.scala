@@ -7989,6 +7989,46 @@ case class RefreshMaterializedViewCommand(
               ) SparkRefreshRewriter.countedDistinctWrites(rewritten.statements, mergeTargetId, viewDeltaPath)
               else None
 
+            val terminalCurrentDiffMerge =
+              if (
+                spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.terminalCurrentDiffMerge.enabled", false) &&
+                meta.refreshType == RefreshTypeCode.GroupRecompute && unconsumedCascade && appendRows.isEmpty &&
+                propagation.requiresDmlInterception && stateLag.isEmpty && layoutBatches.isEmpty &&
+                executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
+              ) {
+                SparkRefreshRewriter.terminalCurrentDiff(rewritten.statements, mergeTargetId, name.table,
+                  meta.location, meta.lastVersion).flatMap { case (snapshot, keys) =>
+                  val current = spark.sql(snapshot.body).queryExecution.optimizedPlan
+                  val target = spark.table(sqlIdent(mergeTargetId)).schema.fields.toSeq
+                  val fields = current.output.map(a => a.name -> a.dataType)
+                  val keySet = current.output.filter(a => keys.contains(a.name))
+                  val unique = current.distinctKeys.exists(_.forall(k => keySet.exists(_.semanticEquals(k))))
+                  if (
+                    !unique || keySet.size != keys.size || !keySet.forall(a => CdfNetChangeGrouping.lossless(a.dataType)) ||
+                    fields != target.map(f => f.name -> f.dataType) ||
+                    !target.forall(f => CdfNetChangeGrouping.supports(f.dataType)) ||
+                    DeltaTableVersion.requireLatest(spark, meta.location) != meta.lastVersion
+                  ) None
+                  else {
+                    val condition = keys.map { key =>
+                      val name = quoteCol(key)
+                      s"v.$name <=> d.$name"
+                    }.mkString(" AND ")
+                    val changed = target.filterNot(f => keys.contains(f.name)).map { field =>
+                      val name = quoteCol(field.name)
+                      val same = s"NOT (v.$name <=> d.$name)"
+                      if (field.dataType == DoubleType || field.dataType == FloatType)
+                        // Equality hides NaN payloads and signed zeros. Refresh these values too.
+                        s"$same OR (v.$name = 0 AND d.$name = 0) OR (isnan(v.$name) AND isnan(d.$name))"
+                      else same
+                    }.mkString(" OR ")
+                    val update = if (changed.isEmpty) "" else s"WHEN MATCHED AND ($changed) THEN UPDATE SET *\n"
+                    Some(s"MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (${snapshot.body}) AS d ON $condition\n" +
+                      update + "WHEN NOT MATCHED THEN INSERT *\nWHEN NOT MATCHED BY SOURCE THEN DELETE")
+                  }
+                }
+              } else None
+
             val leftJoinRepair =
               if (appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
@@ -8156,6 +8196,13 @@ case class RefreshMaterializedViewCommand(
               if (union) withPlanTimeBroadcastDisabled { appendProjectedRows() }
               else appendProjectedRows()
               profile.appendStep(if (union) "append_distinct_union" else "append_only_projection", s"staged=$stagedInsertOnly", 0L)
+            } else if (terminalCurrentDiffMerge.isDefined) {
+              withPlanTimeBroadcastDisabled {
+                executeSqlAt(terminalCurrentDiffMerge.get, 2, sourceIndex = Some(2),
+                  sourceDispatchRule = "terminal-current-diff-merge@1")
+              }
+              cascadeProducedChanges = false
+              profile.appendStep("terminal_current_diff_merge", "", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get
               withPlanTimeBroadcastDisabled {
