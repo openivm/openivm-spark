@@ -8752,12 +8752,18 @@ case class RefreshMaterializedViewCommand(
                 profile.isActive && optimizeWindowRecompute && rewrittenSql.exists(isWholeWindowDeleteSql(_, mergeTargetId))
               )
                 profile.appendStep("window_recompute_scope", "compiled_scope=whole_target", 0L)
+              lazy val cdfRankedWindowAppend =
+                !propagation.requiresDmlInterception && propagation.requiresMvCdf && meta.sourceTables.size > 1 &&
+                  cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
+                  cdfChangeBatches.map(_.baseTable.toLowerCase(java.util.Locale.ROOT)).distinct.size == cdfChangeBatches.size &&
+                  sourceDeltaShape.values.forall(_ == DeltaShape.InsertOnly) && refreshResolvedPins.isEmpty &&
+                  CdfChangePropagation.tableHasCdf(spark, sqlIdent(mergeTargetId))
               val rankedWindowMerge =
                 if (
                   optimizeWindowRecompute && FeatureGate.windowTopOneAppendEnabled(spark) &&
                   batchInsertOnly && layoutBatches.isEmpty &&
-                  propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
-                  provenTerminal
+                  preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
+                  ((propagation.requiresDmlInterception && provenTerminal) || cdfRankedWindowAppend)
                 ) buildWindowKeyedMerge(spark, meta, mergeTargetId, rewrittenSql, viewDeltaPath)
                 else None
               val appendWinners    = rankedWindowMerge.flatMap(buildWindowAppendWinner(spark, rewrittenSql, _))
@@ -9305,6 +9311,7 @@ case class RefreshMaterializedViewCommand(
                     executeSqlAt(sql, idx, sourceIndex = Some(idx))
                   } else {
                     RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_append_winners'")
+                    if (cdfRankedWindowAppend) profile.appendStep("window_cdf_multi_source_append", "", 0L)
                     val projection = plan.columns.map(quoteCol).mkString(", ")
                     executeSqlAt(
                       s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(newView)} AS " +
