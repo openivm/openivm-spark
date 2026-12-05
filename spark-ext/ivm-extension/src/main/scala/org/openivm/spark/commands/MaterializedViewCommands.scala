@@ -8010,20 +8010,32 @@ case class RefreshMaterializedViewCommand(
               if (
                 meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
                 spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.DistinctUnionEnabledKey, false) &&
-                propagation.requiresDmlInterception && batchInsertOnly && preparedSourceAdvance.isEmpty &&
+                propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
                 stateLag.isEmpty && layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty
-              )
-                for {
-                  query <- SparkRefreshRewriter.distinctGroupSnapshot(rewritten.statements, name.table)
-                  rows <- AppendOnlyProjection.distinctUnion(
-                    spark,
-                    meta.querySql,
-                    query,
-                    meta.sourceTables,
-                    spark.table(sqlIdent(mergeTargetId))
+              ) {
+                val signedInputs =
+                  if (
+                    !batchInsertOnly &&
+                    spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.SignedUnionEnabledKey, false)
                   )
-                } yield rows
-              else None
+                    AppendOnlyProjection.signedUnionInputs(changeBatches)
+                  else Seq.empty
+                if (!batchInsertOnly && signedInputs.isEmpty) None
+                else
+                  for {
+                    query <- SparkRefreshRewriter.distinctGroupSnapshot(rewritten.statements, name.table)
+                    rows <- AppendOnlyProjection.distinctUnion(
+                      spark,
+                      meta.querySql,
+                      query,
+                      meta.sourceTables,
+                      spark.table(sqlIdent(mergeTargetId))
+                    )
+                    if batchInsertOnly || profile.timeStep("append_signed_distinct_union_probe") {
+                      AppendOnlyProjection.signedUnionIsAppendOnly(spark, signedInputs)
+                    }
+                  } yield rows
+              } else None
             val appendRows       = appendOnlyProjection.orElse(appendDistinctUnion)
             var stagedInsertOnly = false
 

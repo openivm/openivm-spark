@@ -1,14 +1,16 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.RefreshTypeCode
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{MvCatalog, RefreshTypeCode, StagingCatalog, StagingDelta}
 import org.openivm.spark.parity.base.InterceptMode
 
 /** Intercept-mode entry point for [[ChainedGroupRecomputeCascadeScenarios]]. */
 class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScenarios with InterceptMode {
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf ++ Map(
-      "spark.openivm.refresh.signedGroupApply.enabled"    -> "true",
-      "spark.openivm.refresh.appendDistinctUnion.enabled" -> "true"
+      "spark.openivm.refresh.signedGroupApply.enabled"          -> "true",
+      "spark.openivm.refresh.appendDistinctUnion.enabled"       -> "true",
+      "spark.openivm.refresh.appendSignedDistinctUnion.enabled" -> "true"
     )
 
   it("reuses the signed group cascade for one target write across successive strict refreshes") {
@@ -83,6 +85,54 @@ class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScena
     refreshAndCheck(append = true)
 
     sql("DELETE FROM cgrc_union_right WHERE region IN ('persist', 'removed')")
+    refreshAndCheck(append = false)
+  }
+
+  it("appends from a positive signed UNION input and repairs the same input after a retraction") {
+    sql("CREATE TABLE cgrc_signed_union_events (region STRING, amount INT) USING DELTA")
+    sql("CREATE TABLE cgrc_signed_union_reference (region STRING, amount INT) USING DELTA")
+    sql("INSERT INTO cgrc_signed_union_events VALUES ('persist', 10), (NULL, 20)")
+    sql("INSERT INTO cgrc_signed_union_reference VALUES ('PERSIST', 10)")
+    val sourceQuery = "SELECT DISTINCT region, amount FROM cgrc_signed_union_events"
+    sql(s"CREATE MATERIALIZED VIEW cgrc_signed_union_input REFRESH POLICY INCREMENTAL STRICT AS $sourceQuery")
+    val view     = "cgrc_signed_union"
+    val consumer = "cgrc_signed_union_consumer"
+    val query = "WITH candidates AS (SELECT region, amount FROM cgrc_signed_union_input UNION ALL " +
+      "SELECT region, amount FROM cgrc_signed_union_reference), unique_rows AS " +
+      "(SELECT DISTINCT upper(region) AS region, amount FROM candidates) SELECT * FROM unique_rows"
+    val hash  = "0123456789abcdef0123456789abcdef"
+    val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
+    sql(s"CREATE MATERIALIZED VIEW $view $props REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"CREATE MATERIALIZED VIEW $consumer REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $view")
+    val sources = MvCatalog.lookup(spark, TableIdentifier(view)).getOrElse(fail(s"missing $view")).sourceTables
+
+    def refreshAndCheck(append: Boolean): Unit = {
+      refreshMv("cgrc_signed_union_input")
+      val staged = StagingCatalog.collectFor(spark, view, sources)
+      val signed = staged.filter(_.opType == StagingDelta.OpTypes.MvViewDelta)
+      signed should have size 1
+      val retractions = spark.read
+        .format("delta")
+        .load(signed.head.stagingPath)
+        .where("openivm_multiplicity < 0")
+        .take(1)
+      retractions.isEmpty shouldBe append
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      val id         = receipt.getAs[String]("refresh_id")
+      val statements = sql("SHOW OPENIVM QUERY LOG").collect().filter(_.getString(0) == id).map(_.getString(9))
+      withClue(statements.mkString("\n")) {
+        statements.exists(_.contains("openivm_append_union_")) shouldBe append
+      }
+      refreshMv(consumer)
+      assertMvCorrect(view, query)
+      assertMvCorrect(consumer, query)
+    }
+
+    sql("INSERT INTO cgrc_signed_union_events VALUES ('new', 30), ('NEW', 30), (NULL, 30)")
+    sql("INSERT INTO cgrc_signed_union_reference VALUES ('extra', 40)")
+    refreshAndCheck(append = true)
+    sql("DELETE FROM cgrc_signed_union_events WHERE amount = 30")
     refreshAndCheck(append = false)
   }
 }

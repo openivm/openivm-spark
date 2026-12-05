@@ -26,7 +26,7 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.{col, count, lit, sum}
 import org.apache.spark.sql.types.DecimalType
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{MvProjectionSource, StagingDeltaView}
+import org.openivm.spark.common.{ChangeBatch, MvProjectionSource, StagingChangeBatch, StagingDelta, StagingDeltaView}
 import org.openivm.spark.parser.SparkParserCompat
 
 import scala.util.control.NonFatal
@@ -35,6 +35,7 @@ private[commands] object AppendOnlyProjection {
   val EnabledKey              = "spark.openivm.refresh.appendOnlyProjection.enabled"
   val DistinctUnionEnabledKey = "spark.openivm.refresh.appendDistinctUnion.enabled"
   val UnionNetZeroEnabledKey  = "spark.openivm.refresh.unionProjectedNetZero.enabled"
+  val SignedUnionEnabledKey   = "spark.openivm.refresh.appendSignedDistinctUnion.enabled"
 
   private val ContextExpressions = Set(
     "current_date",
@@ -78,6 +79,26 @@ private[commands] object AppendOnlyProjection {
       case Distinct(child) => replaceSource(spark, child, source)(Some(_)).isDefined
       case _               => false
     }
+
+  def signedUnionInputs(batches: Seq[ChangeBatch]): Seq[String] = {
+    import StagingDelta.OpTypes.{Insert, MvViewDelta}
+
+    val staged = batches.collect { case batch: StagingChangeBatch => batch }
+    if (staged.size == batches.size && staged.forall(_.deltas.forall(d => d.opType == Insert || d.opType == MvViewDelta)))
+      staged.collect { case batch if batch.deltas.exists(_.opType == MvViewDelta) => batch.baseTable }
+    else Seq.empty
+  }
+
+  /** A durable signed stage is additive only when every registered weight is positive. */
+  def signedUnionIsAppendOnly(spark: SparkSession, sources: Seq[String]): Boolean = try {
+    val checks = sources.map { source =>
+      val delta = quoteIdent(StagingDeltaView.deltaViewName(source))
+      s"SELECT 1 FROM $delta WHERE openivm_multiplicity IS NULL OR openivm_multiplicity <= 0"
+    }
+    checks.nonEmpty && spark.sql(checks.mkString(" UNION ALL ")).take(1).isEmpty
+  } catch {
+    case NonFatal(_) => false
+  }
 
   /** DISTINCT over row-local UNION ALL can read only append rows. Reuse the
     * compiler's physical projection so the hidden group keys stay consistent.
