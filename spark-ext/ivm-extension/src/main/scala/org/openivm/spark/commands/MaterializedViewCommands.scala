@@ -8638,9 +8638,30 @@ case class RefreshMaterializedViewCommand(
               val appendWinners    = rankedWindowMerge.flatMap(buildWindowAppendWinner(spark, rewrittenSql, _))
               val keyedWindowMerge = rankedWindowMerge.filter(_ => appendWinners.isDefined)
               var appendWinnerMerge: Option[String] = None
+              // Change-feed refreshes have no intercepted append rows, but an insert-only CDF batch
+              // over the MV's single source proves the same monotonicity. Downstream MVs read this
+              // target's CDF, so a MERGE that touches only changed winners also serves them.
+              // CDF registers `openivm_delta_<source>` for the first change range only, so a
+              // fast path that reads it as the complete batch needs exactly one CDF batch.
+              lazy val cdfSingleSourceBatch =
+                meta.sourceTables.size == 1 && changeBatches.size == 1 && cdfChangeBatches.size == 1 &&
+                  cdfChangeBatches.head.baseTable.equalsIgnoreCase(meta.sourceTables.head)
+              val cdfAppendWinners: Option[WindowCdfAppendWinner] =
+                if (
+                  keyedWindowMerge.isEmpty && optimizeWindowRecompute &&
+                  FeatureGate.windowTopOneAppendEnabled(spark) &&
+                  !propagation.requiresDmlInterception && propagation.requiresMvCdf &&
+                  batchInsertOnly && sourceDeltaShape.values.forall(_ == DeltaShape.InsertOnly) &&
+                  layoutBatches.isEmpty && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
+                  refreshResolvedPins.isEmpty && cdfSingleSourceBatch
+                )
+                  buildWindowCdfAppendWinner(spark, meta, mergeTargetId, rewrittenSql, viewDeltaPath)
+                else None
+              val deferredCdfAppendDeletes = scala.collection.mutable.ArrayBuffer.empty[(Int, String)]
+              val windowStatementFastPath  = keyedWindowMerge.isDefined || cdfAppendWinners.isDefined
               val windowSuffixSql: Option[WindowSuffixSql] =
                 if (
-                  keyedWindowMerge.isEmpty && FeatureGate.windowSuffixSkipEnabled(spark) &&
+                  !windowStatementFastPath && FeatureGate.windowSuffixSkipEnabled(spark) &&
                   optimizeWindowRecompute &&
                   batchInsertOnly
                 )
@@ -8653,7 +8674,7 @@ case class RefreshMaterializedViewCommand(
               var windowSuffixCascadeWritten = false
               val boundedRankInsertSql: Option[String] =
                 if (
-                  !windowSuffixSafe &&
+                  !windowSuffixSafe && cdfAppendWinners.isEmpty &&
                   !propagation.requiresDmlInterception &&
                   FeatureGate.boundedRankEnabled(spark) &&
                   optimizeWindowRecompute
@@ -8693,7 +8714,8 @@ case class RefreshMaterializedViewCommand(
                     if (meta.refreshType != RefreshTypeCode.GroupRecompute) Some("refresh_type")
                     else if (!provenTerminal) Some("terminal_unproven")
                     else if (!allowKeyedMaxBy && !batchInsertOnly) Some("not_insert_only")
-                    else if (!propagation.requiresDmlInterception) Some("change_feed")
+                    else if (!propagation.requiresDmlInterception && !cdfSingleSourceBatch)
+                      Some("change_feed_coverage")
                     else if (preparedSourceAdvance.nonEmpty) Some("source_advance")
                     else if (stateLag.nonEmpty) Some("state_lag")
                     else if (layoutBatches.nonEmpty) Some("layout_batch")
@@ -8761,7 +8783,7 @@ case class RefreshMaterializedViewCommand(
 
               val windowCascadeMergeShape: Option[WindowCascadeMergeShape] =
                 if (
-                  keyedWindowMerge.isEmpty && FeatureGate.windowCascadeMergeEnabled(spark) &&
+                  !windowStatementFastPath && FeatureGate.windowCascadeMergeEnabled(spark) &&
                   optimizeWindowRecompute &&
                   !windowSuffixSafe &&
                   boundedRankInsertSql.isEmpty
@@ -8774,7 +8796,7 @@ case class RefreshMaterializedViewCommand(
                 else None
               var windowSinglePassPlan: Option[WindowSinglePassPlan] =
                 if (
-                  keyedWindowMerge.isEmpty && windowCascadeMergeShape.isEmpty &&
+                  !windowStatementFastPath && windowCascadeMergeShape.isEmpty &&
                   FeatureGate.windowSinglePassReplaceEnabled(spark) &&
                   optimizeWindowRecompute &&
                   !windowSuffixSafe &&
@@ -8928,9 +8950,16 @@ case class RefreshMaterializedViewCommand(
                   isWindowPartitionInsertSql(sql, mergeTargetId) && windowSinglePassPlan.isDefined
                 val materializeWindowAffectedKeys =
                   windowCascadeMergeShape.exists(_.affectedStmtIdx.contains(idx))
+                // Under CDF propagation downstream MVs read the target's own change feed, and the
+                // signed snapshot is recorded for them only under DML interception. The plain
+                // delete+insert program reads it nowhere after the target write either.
+                val plainCdfWindowProgram =
+                  propagation.requiresMvCdf && windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty &&
+                    windowCascadeMergePlan.isEmpty && deferredWindowTargetSql.isEmpty && !windowSuffixSafe &&
+                    keyedWindowMerge.isEmpty
                 val skipRedundantCdfWindowCascade =
                   !propagation.requiresDmlInterception &&
-                    windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) &&
+                    (windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) || plainCdfWindowProgram) &&
                     idx == windowCascadeCtasIdx &&
                     isRawWindowSnapshotCtas(sql, viewDeltaPath, globalWindowSnapshotTarget)
 
@@ -8955,7 +8984,89 @@ case class RefreshMaterializedViewCommand(
                   rejection.isEmpty
                 }
 
-                if (atomicAggregateApplied.contains(idx)) {
+                if (cdfAppendWinners.exists(_.deleteIdxs.contains(idx))) {
+                  // Deferred: the stored winners are read before any target write, and a
+                  // fallback replays these deletes ahead of the original insert.
+                  deferredCdfAppendDeletes += idx -> sql
+                  logSkippedStmt(idx, "window_cdf_append_delete_deferred")
+                } else if (cdfAppendWinners.exists(_.insertIdx == idx)) {
+                  val plan   = cdfAppendWinners.get
+                  val target = MvCommandHelper.sqlIdent(mergeTargetId)
+                  def replayOriginalProgram(reason: String): Unit = {
+                    RefreshPerf.emit(
+                      refreshId,
+                      viewLabel,
+                      "fast_path",
+                      s"outcome='window_cdf_append_fallback' reason='$reason'"
+                    )
+                    deferredCdfAppendDeletes.sortBy(_._1).foreach { case (deleteIdx, deleteSql) =>
+                      withPlanTimeBroadcastDisabled {
+                        executeSqlAt(deleteSql, deleteIdx, sourceIndex = Some(deleteIdx))
+                      }
+                    }
+                    executeSqlAt(sql, idx, sourceIndex = Some(idx))
+                  }
+                  val retracted = executeSqlRowsAt(
+                    s"SELECT 1 FROM ${quoteCol(plan.sourceDeltaView)} " +
+                      s"WHERE ${quoteCol(CdfChangePropagation.SignColumn)} < 0 LIMIT 1",
+                    idx
+                  ).nonEmpty
+                  if (retracted) replayOriginalProgram("retraction")
+                  else {
+                    plan.deltaRows.createOrReplaceTempView(plan.deltaName)
+                    sourceSnapshotTempViews += plan.deltaName
+                    executeSqlAt(s"CACHE TABLE ${quoteCol(plan.deltaName)}", idx)
+                    val keys     = plan.shape.keys.map(quoteCol)
+                    val keyMatch = keys.map(key => s"t.$key <=> d.$key").mkString(" AND ")
+                    executeSqlAt(
+                      s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.storedName)} AS SELECT t.* FROM $target t " +
+                        s"WHERE EXISTS (SELECT 1 FROM ${quoteCol(plan.deltaName)} d WHERE $keyMatch)",
+                      idx
+                    )
+                    sourceSnapshotTempViews += plan.storedName
+                    val storedColumn = quoteCol(plan.storedFlag)
+                    val bestBody = WindowRankOne.bestCandidatesSql(
+                      plan.shape,
+                      plan.columns,
+                      plan.storedName,
+                      plan.deltaName,
+                      storedColumn
+                    )
+                    executeSqlAt(s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.bestName)} AS $bestBody", idx)
+                    sourceSnapshotTempViews += plan.bestName
+                    executeSqlAt(s"CACHE TABLE ${quoteCol(plan.bestName)}", idx)
+                    val tiedKeys = executeSqlRowsAt(
+                      s"SELECT count(*) FROM (SELECT ${keys.mkString(", ")} FROM ${quoteCol(plan.bestName)} " +
+                        s"GROUP BY ${keys.mkString(", ")} HAVING count(*) > 1) openivm_tied_keys",
+                      idx
+                    ).head.getLong(0)
+                    if (tiedKeys > 0) replayOriginalProgram(s"tied_keys=$tiedKeys")
+                    else {
+                      val projection = plan.columns.map(quoteCol).mkString(", ")
+                      executeSqlAt(
+                        s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.changedName)} AS " +
+                          s"SELECT $projection FROM ${quoteCol(plan.bestName)} WHERE NOT $storedColumn",
+                        idx
+                      )
+                      sourceSnapshotTempViews += plan.changedName
+                      val changed = executeSqlRowsAt(s"SELECT 1 FROM ${quoteCol(plan.changedName)} LIMIT 1", idx)
+                      if (changed.nonEmpty) {
+                        withPlanTimeBroadcastDisabled {
+                          executeSqlAt(
+                            WindowRankOne.appendMergeSql(target, plan.columns, plan.shape, plan.changedName),
+                            idx
+                          )
+                        }
+                      }
+                      RefreshPerf.emit(
+                        refreshId,
+                        viewLabel,
+                        "fast_path",
+                        s"outcome='window_cdf_append_winners' changed=${changed.nonEmpty}"
+                      )
+                    }
+                  }
+                } else if (atomicAggregateApplied.contains(idx)) {
                   logSkippedStmt(idx, "atomic_group_recompute_upsert_skipped")
                 } else if (atomicApply.isDefined) {
                   withPlanTimeBroadcastDisabled {
@@ -8978,7 +9089,7 @@ case class RefreshMaterializedViewCommand(
                   executeSqlAt(s"CACHE TABLE ${quoteCol(plan.deltaName)}", idx)
                   executeSqlAt(
                     s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.affectedView)} AS " +
-                      s"SELECT DISTINCT ${quoteCol(plan.shape.key)} FROM ${quoteCol(plan.deltaName)}",
+                      s"SELECT DISTINCT ${quoteCol(plan.shape.keys.head)} FROM ${quoteCol(plan.deltaName)}",
                     idx
                   )
                 } else if (appendWinners.exists(_.newIdx == idx)) {
@@ -8994,7 +9105,7 @@ case class RefreshMaterializedViewCommand(
                   )
                   sourceSnapshotTempViews += plan.bestName
                   executeSqlAt(s"CACHE TABLE ${quoteCol(plan.bestName)}", idx)
-                  val key = quoteCol(plan.shape.key)
+                  val key = quoteCol(plan.shape.keys.head)
                   val tiedKeyCount = executeSqlRowsAt(
                     s"SELECT count(*) FROM (SELECT $key FROM ${quoteCol(plan.bestName)} " +
                       s"GROUP BY $key HAVING count(*) > 1) openivm_tied_keys",
@@ -10556,11 +10667,81 @@ case class RefreshMaterializedViewCommand(
     if (insertIdx < 0 || snapshotIdx <= insertIdx || deletes.size != 1) return None
     val target = MvCommandHelper.sqlIdent(targetId)
     val schema = spark.table(target).schema
-    WindowRankOne.recognize(spark, meta.querySql).flatMap { shape =>
+    WindowRankOne.recognize(spark, meta.querySql).filter(_.keys.size == 1).flatMap { shape =>
       WindowRankOne
         .mergeSql(target, schema, shape, s"openivm_old_${name.table}", s"openivm_new_${name.table}")
         .map(sql => WindowKeyedMerge(insertIdx, Set(deletes.head, snapshotIdx), sql, shape, schema))
     }
+  }
+
+  private case class WindowCdfAppendWinner(
+      deleteIdxs: Set[Int],
+      insertIdx: Int,
+      sourceDeltaView: String,
+      deltaName: String,
+      storedName: String,
+      bestName: String,
+      changedName: String,
+      storedFlag: String,
+      shape: WindowRankOne.Shape,
+      columns: Seq[String],
+      deltaRows: org.apache.spark.sql.DataFrame
+  )
+
+  /** Stored rank-one winners for a CDF refresh whose single source received only insertions.
+    * Matches the plain delete+insert window program; anything else keeps its usual path.
+    */
+  private def buildWindowCdfAppendWinner(
+      spark: SparkSession,
+      meta: MvMetadata,
+      targetId: TableIdentifier,
+      statements: Seq[String],
+      viewDeltaPath: String
+  ): Option[WindowCdfAppendWinner] = {
+    val insertIdx = statements.indexWhere(isWindowNewSnapshotInsertSql(_, targetId))
+    if (insertIdx < 0) return None
+    val deletes = statements.indices.filter(i => isWindowPartitionDeleteSql(statements(i), targetId))
+    if (deletes.isEmpty || deletes.exists(_ > insertIdx)) return None
+    val recognized = statements.indices.forall { i =>
+      val upper = statements(i).trim.toUpperCase(java.util.Locale.ROOT)
+      i == insertIdx || deletes.contains(i) || upper.startsWith("CREATE OR REPLACE TEMPORARY VIEW ") ||
+      upper.startsWith("DROP ") || isRawWindowSnapshotCtas(statements(i), viewDeltaPath)
+    }
+    if (!recognized) return None
+    val sourceDeltaView = s"openivm_delta_${meta.sourceTables.head.split("\\.").last}"
+    if (!spark.catalog.tableExists(sourceDeltaView)) return None
+    val target = MvCommandHelper.sqlIdent(targetId)
+    val schema = spark.table(target).schema
+    val appended = spark
+      .table(quoteCol(sourceDeltaView))
+      .where(col(CdfChangePropagation.SignColumn) > 0)
+      .drop(CdfChangePropagation.SignColumn, CdfChangePropagation.TimestampColumn)
+    WindowRankOne
+      .recognize(spark, meta.querySql)
+      .filter(WindowRankOne.mergeableSchema(schema, _))
+      .flatMap { shape =>
+        WindowRankOne.appendedWinners(spark, meta.querySql, shape, appended).flatMap { deltaRows =>
+          if (deltaRows.schema.map(f => f.name -> f.dataType) != schema.map(f => f.name -> f.dataType)) None
+          else {
+            val suffix = UUID.randomUUID().toString.replace("-", "")
+            Some(
+              WindowCdfAppendWinner(
+                deletes.toSet,
+                insertIdx,
+                sourceDeltaView,
+                s"openivm_append_delta_$suffix",
+                s"openivm_append_stored_$suffix",
+                s"openivm_append_best_$suffix",
+                s"openivm_append_changed_$suffix",
+                s"openivm_append_flag_$suffix",
+                shape,
+                schema.fieldNames.toSeq,
+                deltaRows
+              )
+            )
+          }
+        }
+      }
   }
 
   private def buildWindowAppendWinner(
