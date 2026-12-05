@@ -17,7 +17,7 @@ class DistinctUnionSpec extends DistinctUnionScenarios with InterceptMode {
     sql("INSERT INTO issue_right VALUES ('def', 1)")
     val query = """WITH issues AS (SELECT UPPER(code) AS code FROM issue_left UNION
                   |SELECT UPPER(code) AS code FROM issue_right) SELECT code FROM issues""".stripMargin
-    val hash = "0123456789abcdef0123456789abcdef"
+    val hash  = "0123456789abcdef0123456789abcdef"
     val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
     sql(s"CREATE MATERIALIZED VIEW codes $props REFRESH POLICY INCREMENTAL STRICT AS $query")
     sql("CREATE MATERIALIZED VIEW code_copies REFRESH POLICY INCREMENTAL STRICT AS SELECT code FROM codes")
@@ -26,7 +26,8 @@ class DistinctUnionSpec extends DistinctUnionScenarios with InterceptMode {
     sql("DELETE FROM issue_left WHERE revision = 2")
     sql("INSERT INTO issue_right VALUES ('ABC', 2)")
     def outcome = sql(s"REFRESH MATERIALIZED VIEW codes EXPECT QUERY HASH '$hash' IF EXISTS")
-      .head().getAs[String]("outcome")
+      .head()
+      .getAs[String]("outcome")
     outcome shouldBe "runtime_empty_delta_skip"
     outcome shouldBe "no_pending_deltas"
     assertMvCorrect("codes", query)

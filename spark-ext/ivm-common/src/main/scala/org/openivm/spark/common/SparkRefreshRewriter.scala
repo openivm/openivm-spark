@@ -563,8 +563,8 @@ object SparkRefreshRewriter {
     val ident  = "[a-zA-Z_][a-zA-Z_0-9]*"
 
     def normalized(sql: String): String = sql.trim.stripSuffix(";").replaceAll("\\s+", " ")
-    val insertHeader = s"INSERT INTO $stage ("
-    val append       = normalized(companion)
+    val insertHeader                    = s"INSERT INTO $stage ("
+    val append                          = normalized(companion)
     if (!append.startsWith(insertHeader)) return None
     val listEnd = append.indexOf(')', insertHeader.length)
     if (listEnd < 0) return None
@@ -581,17 +581,18 @@ object SparkRefreshRewriter {
     val membership = keys.map(k => s"d.$k <=> m.$k").mkString(" AND ")
     val matchKeys  = keys.map(k => s"v.$k <=> d.$k").mkString(" AND ")
     val exists     = s"EXISTS (SELECT 1 FROM $target m WHERE $membership)"
-    val oldAppend  = s"$insertHeader$columns, $mult) SELECT $sourceKeys, NULL, -1 FROM $stage d WHERE d.$mult > 0 AND $exists"
-    val projected  = keys.map(k => s"$ident AS $k").mkString(", ")
-    val output = s"(?is).*\\) SELECT $projected, $count AS $count, $ident AS $mult FROM t[0-9]+_projection"
+    val oldAppend =
+      s"$insertHeader$columns, $mult) SELECT $sourceKeys, NULL, -1 FROM $stage d WHERE d.$mult > 0 AND $exists"
+    val projected = keys.map(k => s"$ident AS $k").mkString(", ")
+    val output    = s"(?is).*\\) SELECT $projected, $count AS $count, $ident AS $mult FROM t[0-9]+_projection"
     val oldDelete = s"DELETE FROM $target WHERE COALESCE($count, 0) = 0"
     if (
       append.replaceAll("\\s*<=>\\s*", " <=> ") != oldAppend ||
       !normalized(body).matches(output) || !normalized(delete).equalsIgnoreCase(oldDelete)
     ) return None
 
-    val newCount = s"COALESCE(v.$count + d.$count, v.$count, d.$count)"
-    val update   = s"WHEN MATCHED THEN UPDATE SET $count = $newCount"
+    val newCount  = s"COALESCE(v.$count + d.$count, v.$count, d.$count)"
+    val update    = s"WHEN MATCHED THEN UPDATE SET $count = $newCount"
     val valueList = s"INSERT ($columns) VALUES ($sourceKeys, d.$count)"
     val mergePrefix = s"""WITH refresh_cte AS (
                         |SELECT $keyList, SUM($mult * $count) AS $count
@@ -782,61 +783,67 @@ object SparkRefreshRewriter {
     import java.util.regex.Pattern.quote
 
     def identifier(name: String): String = s"`${name.replace("`", "``")}`"
-    def ref(name: String): String = s"(?:${quote(name)}|${quote(identifier(name))})"
-    def normalized(sql: String): String = stripExecutionMarker(sql).trim.replaceAll("\\s+", " ")
+    def ref(name: String): String        = s"(?:${quote(name)}|${quote(identifier(name))})"
+    def normalized(sql: String): String = stripExecutionMarker(sql).trim
+      .replaceAll("\\s+", " ")
       .replaceAll("\\s*<=>\\s*", " <=> ")
 
-    val target = backtickMvName(targetName)
+    val target   = backtickMvName(targetName)
     val affected = s"openivm_affected_$view"
-    val old = s"openivm_old_$view"
-    val updated = s"openivm_new_$view"
-    val stage = s"delta.${identifier(stagePath)}"
+    val old      = s"openivm_old_$view"
+    val updated  = s"openivm_new_$view"
+    val stage    = s"delta.${identifier(stagePath)}"
     val delete = (s"(?i)^MERGE INTO ${quote(target)} AS v USING ${ref(affected)} AS d ON " +
       "(.+) WHEN MATCHED THEN DELETE$").r
-    val insert = s"(?i)^INSERT INTO ${quote(target)} SELECT \\* FROM ${ref(updated)}$$".r
-    val column = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
+    val insert     = s"(?i)^INSERT INTO ${quote(target)} SELECT \\* FROM ${ref(updated)}$$".r
+    val column     = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val comparison = s"(?i)^d\\.($column) <=> v\\.($column)$$".r
     val signed = (s"(?i)^SELECT \\*, CAST\\(-1 AS (?:INT|INTEGER)\\) AS openivm_multiplicity, " +
       s"current_timestamp\\(\\) AS openivm_timestamp FROM ${ref(old)} UNION ALL " +
       s"SELECT \\*, CAST\\(1 AS (?:INT|INTEGER)\\) AS openivm_multiplicity, " +
       s"current_timestamp\\(\\) AS openivm_timestamp FROM ${ref(updated)}$$").r
     val updatedRows = s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(updated)} AS .+$$".r
-    val program = statements.map(normalized)
+    val program     = statements.map(normalized)
 
-    program.sliding(3).zipWithIndex.collectFirst {
-      case (Seq(delete(on), insert(), cascade), index) => (on, cascade, index)
-    }.flatMap { case (on, cascade, index) =>
-      val terms = on.split("(?i) AND ").toVector
-      val keys = terms.collect { case comparison(a, v) => a -> v }
-      val scope = keys.map { case (a, v) => s"openivm_aff.$a <=> openivm_target.$v" }.mkString(" AND ")
-      val oldRows = (s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(old)} AS SELECT \\* " +
-        s"FROM ${quote(deltaSnapshotRef(targetPath, Some(oldVersion)))} (?:AS )?openivm_target " +
-        s"WHERE EXISTS \\(\\s*SELECT 1 FROM ${ref(affected)} (?:AS )?openivm_aff WHERE ${quote(scope)}\\s*\\)$$").r
-      val exactStage = extractViewDeltaCtasBody(cascade, stagePath).exists(body => signed.pattern.matcher(body).matches())
-      val beforeWrite = program.take(index)
-      if (
-        keys.isEmpty || keys.size != terms.size || !exactStage ||
-        !beforeWrite.exists(sql => oldRows.pattern.matcher(sql).matches()) ||
-        !beforeWrite.exists(sql => updatedRows.pattern.matcher(sql).matches())
-      ) None
-      else {
-        // Negative rows are the old delete's matches. Collapse only those keys
-        // to prevent ambiguous MERGE matches and keep every positive row.
-        val columns = targetColumns.map(identifier)
-        val names = columns.mkString(", ")
-        val deleted = keys.zipWithIndex.map { case ((_, k), i) => s"'k$i', $k" }.mkString(", ")
-        val matches = keys.zipWithIndex.map { case ((_, k), i) => s"d.deleted.k$i <=> t.$k" }.mkString(" AND ")
-        val inserted = columns.map(c => s"d.added.$c").mkString(", ")
-        val merge = s"""MERGE INTO $target t USING (
+    program
+      .sliding(3)
+      .zipWithIndex
+      .collectFirst { case (Seq(delete(on), insert(), cascade), index) =>
+        (on, cascade, index)
+      }
+      .flatMap { case (on, cascade, index) =>
+        val terms = on.split("(?i) AND ").toVector
+        val keys  = terms.collect { case comparison(a, v) => a -> v }
+        val scope = keys.map { case (a, v) => s"openivm_aff.$a <=> openivm_target.$v" }.mkString(" AND ")
+        val oldRows = (s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(old)} AS SELECT \\* " +
+          s"FROM ${quote(deltaSnapshotRef(targetPath, Some(oldVersion)))} (?:AS )?openivm_target " +
+          s"WHERE EXISTS \\(\\s*SELECT 1 FROM ${ref(affected)} (?:AS )?openivm_aff WHERE ${quote(scope)}\\s*\\)$$").r
+        val exactStage =
+          extractViewDeltaCtasBody(cascade, stagePath).exists(body => signed.pattern.matcher(body).matches())
+        val beforeWrite = program.take(index)
+        if (
+          keys.isEmpty || keys.size != terms.size || !exactStage ||
+          !beforeWrite.exists(sql => oldRows.pattern.matcher(sql).matches()) ||
+          !beforeWrite.exists(sql => updatedRows.pattern.matcher(sql).matches())
+        ) None
+        else {
+          // Negative rows are the old delete's matches. Collapse only those keys
+          // to prevent ambiguous MERGE matches and keep every positive row.
+          val columns  = targetColumns.map(identifier)
+          val names    = columns.mkString(", ")
+          val deleted  = keys.zipWithIndex.map { case ((_, k), i) => s"'k$i', $k" }.mkString(", ")
+          val matches  = keys.zipWithIndex.map { case ((_, k), i) => s"d.deleted.k$i <=> t.$k" }.mkString(" AND ")
+          val inserted = columns.map(c => s"d.added.$c").mkString(", ")
+          val merge = s"""MERGE INTO $target t USING (
                        |  SELECT DISTINCT named_struct($deleted) AS deleted, NULL AS added
                        |  FROM $stage WHERE openivm_multiplicity = -1
                        |  UNION ALL SELECT NULL, struct($names) FROM $stage WHERE openivm_multiplicity = 1
                        |) d ON d.added IS NULL AND $matches
                        |WHEN MATCHED THEN DELETE
                        |WHEN NOT MATCHED AND d.added IS NOT NULL THEN INSERT ($names) VALUES ($inserted)""".stripMargin
-        Some(SignedGroupApply(index, statements(index + 2), merge))
+          Some(SignedGroupApply(index, statements(index + 2), merge))
+        }
       }
-    }
   }
 
   /** Read the compiler's physical projection without its outer affected-key filter. */
@@ -847,16 +854,19 @@ object SparkRefreshRewriter {
       s"\\s+FROM\\s+${ref(s"openivm_affected_$view")}\\s+(?:AS\\s+)?openivm_aff\\s+WHERE\\s+.+\\)\\s*$$").r
     val prefix = ("(?is)^CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+" +
       s"${ref(s"openivm_new_$view")}\\s+AS\\s+SELECT\\s+\\*\\s+FROM\\s*\\(").r
-    statements.iterator.flatMap { sql =>
-      val statement = stripExecutionMarker(sql).trim
-      prefix.findPrefixMatchOf(statement).flatMap { prefixMatch =>
-        val open = prefixMatch.end - 1
-        val close = findMatchingCloseParen(statement, open)
-        if (close >= 0 && tail.pattern.matcher(statement.substring(close + 1)).matches())
-          Some(statement.substring(open + 1, close))
-        else None
+    statements.iterator
+      .flatMap { sql =>
+        val statement = stripExecutionMarker(sql).trim
+        prefix.findPrefixMatchOf(statement).flatMap { prefixMatch =>
+          val open  = prefixMatch.end - 1
+          val close = findMatchingCloseParen(statement, open)
+          if (close >= 0 && tail.pattern.matcher(statement.substring(close + 1)).matches())
+            Some(statement.substring(open + 1, close))
+          else None
+        }
       }
-    }.take(2).toList match {
+      .take(2)
+      .toList match {
       case List(body) => Some(body)
       case _          => None
     }

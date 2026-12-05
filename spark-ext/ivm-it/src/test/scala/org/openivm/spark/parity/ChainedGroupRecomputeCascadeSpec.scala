@@ -7,7 +7,7 @@ import org.openivm.spark.parity.base.InterceptMode
 class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScenarios with InterceptMode {
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf ++ Map(
-      "spark.openivm.refresh.signedGroupApply.enabled" -> "true",
+      "spark.openivm.refresh.signedGroupApply.enabled"    -> "true",
       "spark.openivm.refresh.appendDistinctUnion.enabled" -> "true"
     )
 
@@ -15,17 +15,19 @@ class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScena
     sql("CREATE TABLE cgrc_signed_src (region STRING, amount INT) USING DELTA")
     sql("INSERT INTO cgrc_signed_src VALUES (NULL, 10), ('removed', 20), ('untouched', 40), ('unchanged', 50)")
     val query = "SELECT region, SUM(DISTINCT amount) AS amount FROM cgrc_signed_src GROUP BY region"
-    val hash = "0123456789abcdef0123456789abcdef"
+    val hash  = "0123456789abcdef0123456789abcdef"
     val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
     sql(s"CREATE MATERIALIZED VIEW cgrc_signed $props REFRESH POLICY INCREMENTAL STRICT AS $query")
-    sql(s"CREATE MATERIALIZED VIEW cgrc_signed_leaf $props REFRESH POLICY INCREMENTAL STRICT AS " +
-      "SELECT region, amount FROM cgrc_signed")
+    sql(
+      s"CREATE MATERIALIZED VIEW cgrc_signed_leaf $props REFRESH POLICY INCREMENTAL STRICT AS " +
+        "SELECT region, amount FROM cgrc_signed"
+    )
     mvRefreshType("cgrc_signed") shouldBe RefreshTypeCode.GroupRecompute
 
     def refreshAndCheck(): Unit = {
       val receipt = sql(s"REFRESH MATERIALIZED VIEW cgrc_signed EXPECT QUERY HASH '$hash' IF EXISTS").head()
       receipt.getAs[String]("outcome") shouldBe "incremental_executed"
-      val id = receipt.getAs[String]("refresh_id")
+      val id         = receipt.getAs[String]("refresh_id")
       val statements = sql("SHOW OPENIVM QUERY LOG").collect().filter(_.getString(0) == id).map(_.getString(9))
       withClue(statements.mkString("\n")) {
         statements.count(s => s.startsWith("MERGE INTO") && s.contains("d.added IS NULL")) shouldBe 1
@@ -53,17 +55,19 @@ class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScena
     val query = "WITH candidates AS (SELECT region, amount FROM cgrc_union_left UNION ALL " +
       "SELECT region, amount FROM cgrc_union_right), unique_rows AS " +
       "(SELECT DISTINCT upper(region) AS region, amount FROM candidates) SELECT * FROM unique_rows"
-    val hash = "0123456789abcdef0123456789abcdef"
+    val hash  = "0123456789abcdef0123456789abcdef"
     val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
     sql(s"CREATE MATERIALIZED VIEW cgrc_union $props REFRESH POLICY INCREMENTAL STRICT AS $query")
-    sql(s"CREATE MATERIALIZED VIEW cgrc_union_leaf $props REFRESH POLICY INCREMENTAL STRICT AS " +
-      "SELECT region, amount FROM cgrc_union")
+    sql(
+      s"CREATE MATERIALIZED VIEW cgrc_union_leaf $props REFRESH POLICY INCREMENTAL STRICT AS " +
+        "SELECT region, amount FROM cgrc_union"
+    )
     mvRefreshType("cgrc_union") shouldBe RefreshTypeCode.GroupRecompute
 
     def refreshAndCheck(append: Boolean): Unit = {
       val receipt = sql(s"REFRESH MATERIALIZED VIEW cgrc_union EXPECT QUERY HASH '$hash' IF EXISTS").head()
       receipt.getAs[String]("outcome") shouldBe "incremental_executed"
-      val id = receipt.getAs[String]("refresh_id")
+      val id         = receipt.getAs[String]("refresh_id")
       val statements = sql("SHOW OPENIVM QUERY LOG").collect().filter(_.getString(0) == id).map(_.getString(9))
       withClue(statements.mkString("\n")) {
         statements.exists(_.contains("openivm_append_union_")) shouldBe append
