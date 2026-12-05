@@ -8696,6 +8696,10 @@ case class RefreshMaterializedViewCommand(
               val optimizeWindowRecompute = meta.refreshType == RefreshTypeCode.WindowPartition &&
                 !rewritten.hasRunningWindowProgram
               val rewrittenSql = rewritten.statements.map(SparkRefreshRewriter.stripExecutionMarker)
+              if (
+                profile.isActive && optimizeWindowRecompute && rewrittenSql.exists(isWholeWindowDeleteSql(_, mergeTargetId))
+              )
+                profile.appendStep("window_recompute_scope", "compiled_scope=whole_target", 0L)
               val rankedWindowMerge =
                 if (
                   optimizeWindowRecompute && FeatureGate.windowTopOneAppendEnabled(spark) &&
