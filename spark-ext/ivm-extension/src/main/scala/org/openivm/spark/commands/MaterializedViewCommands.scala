@@ -7943,6 +7943,15 @@ case class RefreshMaterializedViewCommand(
               else None
             var stagedProjectionAppend = false
 
+            val countedDistinctWrites =
+              if (
+                meta.refreshType == RefreshTypeCode.AggregateGroup &&
+                spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.countedDistinctWrites.enabled", false) &&
+                preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+                executionSnapshotPinsByQualified.isEmpty
+              ) SparkRefreshRewriter.countedDistinctWrites(rewritten.statements, mergeTargetId, viewDeltaPath)
+              else None
+
             val leftJoinRepair =
               if (
                 appendOnlyProjection.isEmpty &&
@@ -8071,6 +8080,15 @@ case class RefreshMaterializedViewCommand(
                 sourceDispatchRule = "append-only-projection@1"
               )
               profile.appendStep("append_only_projection", s"staged=$stagedProjectionAppend", 0L)
+            } else if (countedDistinctWrites.isDefined) {
+              val (stage, apply) = countedDistinctWrites.get
+              withPlanTimeBroadcastDisabled {
+                executeSqlAt(stage, 0)
+                logSkippedStmt(1, "counted_distinct_companion_folded")
+                executeSqlAt(apply, 2)
+                logSkippedStmt(3, "counted_distinct_cleanup_folded")
+              }
+              profile.appendStep("counted_distinct_writes", "", 0L)
             } else if (leftJoinRepair.isDefined) {
               val (stage, insert) = leftJoinRepair.get
               withPlanTimeBroadcastDisabled {
