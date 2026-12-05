@@ -7386,22 +7386,37 @@ case class RefreshMaterializedViewCommand(
                 AppendOnlyProjection.projectedUnionIsUnchanged(spark, meta.querySql, meta.sourceTables)
               }
               else None
-            lazy val nonEmptySources = runtimeDeltaSizeForDecision match {
-              case Some(size) => size.rowsBySource.collect { case (source, rows) if rows > 0L => source }.toSeq
+            def anyDeltaRows: Boolean = runtimeDeltaSizeForDecision match {
+              case Some(size) => size.rowsBySource.valuesIterator.exists(_ > 0L)
               case None =>
-                meta.sourceTables.flatMap { qualTable =>
-                  val deltaView = StagingDeltaView.deltaViewName(qualTable)
-                  val hasRows = spark
-                    .sql(s"SELECT 1 FROM `${deltaView.replace("`", "``")}` LIMIT 1")
-                    .head(1)
-                    .nonEmpty
-                  if (hasRows) Some(qualTable) else None
+                val useStageStats = propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
+                  layoutBatches.isEmpty && spark.sparkContext.getConf.getBoolean(
+                    "spark.openivm.refresh.stagedRowPresence.enabled", false
+                  )
+                val unresolved = Vector.newBuilder[String]
+                val knownPresent = useStageStats && meta.sourceTables.exists { qualTable =>
+                  StagingDeltaView.sourceHasRowsFromStats(spark, byTable.getOrElse(qualTable, Seq.empty)) match {
+                    case Some(hasRows) =>
+                      profile.appendStep("staged_delta_row_presence", s"source=$qualTable;has_rows=$hasRows", 0L)
+                      hasRows
+                    case None =>
+                      unresolved += qualTable
+                      false
+                  }
+                }
+                knownPresent || (if (useStageStats) unresolved.result() else meta.sourceTables).exists { qualTable =>
+                  profile.timeStep("source_delta_presence_scan", s"source=$qualTable") {
+                    val deltaView = StagingDeltaView.deltaViewName(qualTable)
+                    spark.sql(s"SELECT 1 FROM ${quoteCol(deltaView)} LIMIT 1").head(1).nonEmpty
+                  }
                 }
             }
             val skipSignal = projectedUnionUnchanged match {
               case Some(true)  => Some("projected_union_net_zero")
               case Some(false) => None
-              case None        => if (nonEmptySources.isEmpty) Some("limit1_empty") else None
+              case None =>
+                val hasRows = profile.timeStep("metadata_pre_sql", "phase=source_delta_presence") { anyDeltaRows }
+                if (hasRows) None else Some("limit1_empty")
             }
             if (skipSignal.isDefined) {
               val signal = skipSignal.get
