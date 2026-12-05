@@ -36,10 +36,7 @@ abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("sim
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =
-    Map(
-      FeatureGate.QueryLogEnabledKey -> "true",
-      "spark.openivm.refresh.reusePositiveProjection.enabled" -> "true"
-    )
+    Map(FeatureGate.QueryLogEnabledKey -> "true")
 
   // ─────────────────────────────────────────────────────────────────────────
   // (1) Partial retract of value-equal duplicates — the SF=10 fact_holdings
@@ -58,13 +55,6 @@ abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("sim
       sql("INSERT INTO spbd_src1 VALUES (1, 'a'), (1, 'b'), (1, 'c')")
       sql("REFRESH MATERIALIZED VIEW spbd_mv1").collect()
       assertMvCorrect("spbd_mv1", "SELECT k FROM spbd_src1")
-      val appendSql = sql("SHOW OPENIVM QUERY LOG").collect()
-        .filter(row => row.getAs[String]("view_name").endsWith("spbd_mv1"))
-        .map(_.getAs[String]("sql_text"))
-        .find(_.startsWith("INSERT INTO `spbd_mv1`"))
-        .getOrElse(fail("missing the positive bag insert"))
-      appendSql should include("LATERAL VIEW EXPLODE")
-      appendSql should not include "openivm_sp_net"
 
       // Batch 2: retract ONE source row. View-delta should carry mult=-1 for `k=1`.
       // Pre-fix bug: MERGE-DELETE drops ALL 3 MV copies of `k=1` → MV ends up

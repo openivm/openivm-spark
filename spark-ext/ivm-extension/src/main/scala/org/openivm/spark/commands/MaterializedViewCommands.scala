@@ -7345,27 +7345,7 @@ case class RefreshMaterializedViewCommand(
           }
 
           if (FeatureGate.runtimeEmptyDeltaSkipEnabled(spark)) {
-            val projectedUnionUnchanged =
-              if (
-                spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.UnionNetZeroEnabledKey, false) &&
-                meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin && !batchInsertOnly &&
-                propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
-                layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && cdfRebaselineReasons.isEmpty &&
-                changeBatches.forall {
-                  case batch: StagingChangeBatch => batch.deltas.forall { delta =>
-                    import StagingDelta.OpTypes._
-                    delta.opType match {
-                      case Insert | Delete | UpdateBefore | UpdateAfter | MvViewDelta => true
-                      case _                                                        => false
-                    }
-                  }
-                  case _ => false
-                }
-              ) profile.timeStep("union_projected_net_zero_probe") {
-                AppendOnlyProjection.projectedUnionIsUnchanged(spark, meta.querySql, meta.sourceTables)
-              }
-              else None
-            lazy val nonEmptySources = runtimeDeltaSizeForDecision match {
+            val nonEmptySources = runtimeDeltaSizeForDecision match {
               case Some(size) => size.rowsBySource.collect { case (source, rows) if rows > 0L => source }.toSeq
               case None =>
                 meta.sourceTables.flatMap { qualTable =>
@@ -7377,22 +7357,21 @@ case class RefreshMaterializedViewCommand(
                   if (hasRows) Some(qualTable) else None
                 }
             }
-            val skipSignal = projectedUnionUnchanged match {
-              case Some(true)  => Some("projected_union_net_zero")
-              case Some(false) => None
-              case None        => if (nonEmptySources.isEmpty) Some("limit1_empty") else None
-            }
-            if (skipSignal.isDefined) {
-              val signal = skipSignal.get
+            if (nonEmptySources.isEmpty) {
               profile.appendStep(
                 "runtime_empty_delta_skip",
-                s"sources=${meta.sourceTables.mkString(",")};signal=$signal",
+                s"sources=${meta.sourceTables.mkString(",")};signal=limit1_empty",
                 0L
               )
-              RefreshPerf.emit(refreshId, viewLabel, "fast_path", s"outcome='runtime_empty_delta_skip' signal='$signal'")
-              val reason = if (signal == "limit1_empty") "all_source_delta_views_empty" else signal
+              RefreshPerf.emit(
+                refreshId,
+                viewLabel,
+                "fast_path",
+                "outcome='runtime_empty_delta_skip' signal='limit1_empty'"
+              )
               logInfo(
-                s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='runtime_empty_delta_skip' reason='$reason'"
+                s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='runtime_empty_delta_skip' " +
+                  "reason='all_source_delta_views_empty'"
               )
               // Gate on pinned identity before consuming changes or publishing
               // any (source-advance) metadata for this no-MV-write skip.
@@ -7965,21 +7944,6 @@ case class RefreshMaterializedViewCommand(
                     target.fields.map(f => f.name -> f.dataType).toSeq
                 }
               else None
-            val appendDistinctUnion =
-              if (
-                meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
-                spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.DistinctUnionEnabledKey, false) &&
-                propagation.requiresDmlInterception && batchInsertOnly && preparedSourceAdvance.isEmpty &&
-                stateLag.isEmpty && layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty
-              )
-                for {
-                  query <- SparkRefreshRewriter.distinctGroupSnapshot(rewritten.statements, name.table)
-                  rows <- AppendOnlyProjection.distinctUnion(
-                    spark, meta.querySql, query, meta.sourceTables, spark.table(sqlIdent(mergeTargetId))
-                  )
-                } yield rows
-              else None
-            val appendRows = appendOnlyProjection.orElse(appendDistinctUnion)
             var stagedInsertOnly = false
 
             val countedDistinctWrites =
@@ -8170,35 +8134,29 @@ case class RefreshMaterializedViewCommand(
                 }
               }
               if (appendPublicAggregate) profile.appendStep("public_aggregate_append_merge", "", 0L)
-            } else if (appendRows.isDefined) {
-              val projection = appendRows.get
-              val union = appendDistinctUnion.isDefined
-              val prefix = if (union) "openivm_append_union" else "openivm_append"
-              val temporary = s"${prefix}_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
+            } else if (appendOnlyProjection.isDefined) {
+              val projection = appendOnlyProjection.get
+              val temporary = s"openivm_append_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
               projection.createOrReplaceTempView(temporary)
               sourceSnapshotTempViews += temporary
               val columns = projection.columns.map(quoteCol).mkString(", ")
               val projectedRows = s"SELECT $columns FROM ${quoteCol(temporary)}"
               stagedInsertOnly = propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && !provenTerminal
-              def appendProjectedRows(): Unit = {
-                val targetRows =
-                  if (stagedInsertOnly) {
-                    val delta = s"delta.${quoteCol(viewDeltaPath)}"
-                    executeSqlAt(s"CREATE OR REPLACE TABLE $delta USING DELTA AS $projectedRows", 0)
-                    s"SELECT $columns FROM $delta"
-                  } else {
-                    cascadeProducedChanges = false
-                    projectedRows
-                  }
-                executeSqlAt(
-                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
-                  if (stagedInsertOnly) 1 else 0,
-                  sourceDispatchRule = if (union) "append-distinct-union@1" else "append-only-projection@1"
-                )
-              }
-              if (union) withPlanTimeBroadcastDisabled { appendProjectedRows() }
-              else appendProjectedRows()
-              profile.appendStep(if (union) "append_distinct_union" else "append_only_projection", s"staged=$stagedInsertOnly", 0L)
+              val targetRows =
+                if (stagedInsertOnly) {
+                  val delta = s"delta.${quoteCol(viewDeltaPath)}"
+                  executeSqlAt(s"CREATE OR REPLACE TABLE $delta USING DELTA AS $projectedRows", 0)
+                  s"SELECT $columns FROM $delta"
+                } else {
+                  cascadeProducedChanges = false
+                  projectedRows
+                }
+              executeSqlAt(
+                s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
+                if (stagedInsertOnly) 1 else 0,
+                sourceDispatchRule = "append-only-projection@1"
+              )
+              profile.appendStep("append_only_projection", s"staged=$stagedInsertOnly", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get
               withPlanTimeBroadcastDisabled {
@@ -8370,15 +8328,14 @@ case class RefreshMaterializedViewCommand(
               // to INSERT them (multiplicity-expanded) and skip the DELETE +
               // company-recompute. `None` (e.g. schema mismatch) falls back to the
               // general program. stmt[0] still runs, so cascade view-deltas are intact.
-              val bagProjection = rewritten.statements.exists(SparkRefreshRewriter.isSimpleProjectionDeleteMerge)
-              val reusePositiveBag = bagProjection && spark.sparkContext.getConf.getBoolean(
-                "spark.openivm.refresh.reusePositiveProjection.enabled",
-                false
-              )
               val insertOnlyInsertSql: Option[String] =
                 if (
                   batchHasReplace || batchTouchesOuterNullableSource || hasNonAppendRowsHere ||
-                  (bagProjection && !reusePositiveBag)
+                  // Only the recompute path (openivm_left_key DELETE + recompute) needs
+                  // this. Value-equality SIMPLE_PROJECTION MVs already handle insert-only
+                  // optimally via their no-negative-rows DELETE-skip + EXPLODE INSERT, so
+                  // leave them (and their telemetry) untouched.
+                  rewritten.statements.exists(SparkRefreshRewriter.isSimpleProjectionDeleteMerge)
                 ) None
                 else
                   try {
@@ -8396,19 +8353,17 @@ case class RefreshMaterializedViewCommand(
                     if (
                       deltaCols
                         .contains("openivm_multiplicity") && mvCols.nonEmpty && mvCols.forall(deltaCols.contains) &&
-                      // The bag marker and the signed-row probe above prove that the
-                      // stage contains complete nonnegative rows. Ignore zero weights.
-                      // Other programs still require the stronger positive-row check.
-                      (reusePositiveBag || fusedScratch.fold(
+                      // Partial-recompute deltas may carry keys with unknown weights.
+                      // They cannot be expanded as an exact bag of appended rows.
+                      fusedScratch.fold(
                         deltaRows.filter("openivm_multiplicity IS NULL OR openivm_multiplicity <= 0").head(1).isEmpty
-                      )(_.allPositive))
+                      )(_.allPositive)
                     ) {
                       val colList = mvCols.map(c => s"`$c`").mkString(", ")
                       val hint    = fusedScratch.flatMap(_.appendPartitions).fold("")(n => s"/*+ COALESCE($n) */ ")
-                      val marker  = if (reusePositiveBag) "/* openivm_positive_projection */ " else ""
                       Some(
                         s"""|INSERT INTO ${sqlIdent(mergeTargetId)} ($colList)
-                        |SELECT $hint$marker$colList FROM $src
+                        |SELECT $hint$colList FROM $src
                         |LATERAL VIEW EXPLODE(SEQUENCE(CAST(1 AS BIGINT), CAST(`openivm_multiplicity` AS BIGINT)))
                         |  _ivm_lv AS _ivm_i
                         |WHERE `openivm_multiplicity` > 0""".stripMargin
@@ -8651,17 +8606,6 @@ case class RefreshMaterializedViewCommand(
                 if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
-              val signedGroupApply =
-                if (
-                  spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.signedGroupApply.enabled", false) &&
-                  meta.refreshType == RefreshTypeCode.GroupRecompute && propagation.requiresDmlInterception &&
-                  recomputeSnapshots.isEmpty && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
-                  layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
-                ) SparkRefreshRewriter.signedGroupRecomputeApply(
-                  rewrittenSql, mergeTargetId, name.table, meta.location, meta.lastVersion, viewDeltaPath,
-                  spark.table(sqlIdent(mergeTargetId)).columns.toSeq
-                )
-                else None
               val atomicAggregateApply =
                 if (
                   meta.refreshType == RefreshTypeCode.AggregateGroup && propagation.requiresDmlInterception &&
@@ -8950,24 +8894,6 @@ case class RefreshMaterializedViewCommand(
 
                 if (atomicAggregateApplied.contains(idx)) {
                   logSkippedStmt(idx, "atomic_group_recompute_upsert_skipped")
-                } else if (signedGroupApply.exists(_.writeIndex == idx)) {
-                  val plan = signedGroupApply.get
-                  withPlanTimeBroadcastDisabled {
-                    executeSqlAt(plan.stage, idx + 2, sourceIndex = Some(idx + 2))
-                    executeSqlAt(
-                      plan.merge,
-                      idx,
-                      sourceIndex = Some(idx),
-                      sourceDispatchRule = "signed-group-recompute-apply@1"
-                    )
-                  }
-                  if (diagnosticsEnabled) logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx + 2)
-                  profile.appendStep("signed_group_apply", "", 0L)
-                } else if (signedGroupApply.exists(_.writeIndex + 1 == idx)) {
-                  logSkippedStmt(idx, "signed_group_insert_fused")
-                } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {
-                  // The signed stage was written before the target MERGE.
-                  ()
                 } else if (atomicApply.isDefined) {
                   withPlanTimeBroadcastDisabled {
                     executeSqlAt(atomicApply.get.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
