@@ -39,6 +39,7 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -7929,6 +7930,25 @@ case class RefreshMaterializedViewCommand(
               )
             }
 
+            def skipEmptyProjectionStage(staged: Boolean): Boolean = {
+              val emptyStage = staged && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) && scala.util.Try {
+                val log = DeltaLog.forTable(spark, new Path(viewDeltaPath))
+                // A fresh CTAS can commit empty Parquet files. Read their counts from the commit on the driver.
+                log.update().version == 0L && log.getChanges(0L, failOnDataLoss = true).take(1).exists {
+                  case (0L, actions) => actions.forall {
+                    case file: AddFile => file.numPhysicalRecords.contains(0L)
+                    case _             => true
+                  }
+                  case _ => false
+                }
+              }.getOrElse(false)
+              if (emptyStage) {
+                cascadeProducedChanges = false
+                logSkippedStmt(1, "empty_projection_stage_skipped")
+              }
+              emptyStage
+            }
+
             val appendOnlyProjection =
               if (
                 spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false) &&
@@ -8076,7 +8096,7 @@ case class RefreshMaterializedViewCommand(
                    |WHEN MATCHED AND d.$sign < 0 THEN DELETE
                    |WHEN NOT MATCHED AND d.$sign > 0 THEN INSERT ($targetColumns) VALUES ($values)""".stripMargin
               }
-              executeSqlAt(write, if (staged) 1 else 0)
+              if (!skipEmptyProjectionStage(staged)) executeSqlAt(write, if (staged) 1 else 0)
               profile.appendStep("distinct_presence", s"append_only=$batchInsertOnly;staged=$staged", 0L)
             } else if (groupedWindowRefresh.nonEmpty) {
               val update = groupedWindowRefresh.get
@@ -8151,11 +8171,13 @@ case class RefreshMaterializedViewCommand(
                   cascadeProducedChanges = false
                   projectedRows
                 }
-              executeSqlAt(
-                s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
-                if (stagedInsertOnly) 1 else 0,
-                sourceDispatchRule = "append-only-projection@1"
-              )
+              if (!skipEmptyProjectionStage(stagedInsertOnly)) {
+                executeSqlAt(
+                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
+                  if (stagedInsertOnly) 1 else 0,
+                  sourceDispatchRule = "append-only-projection@1"
+                )
+              }
               profile.appendStep("append_only_projection", s"staged=$stagedInsertOnly", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get

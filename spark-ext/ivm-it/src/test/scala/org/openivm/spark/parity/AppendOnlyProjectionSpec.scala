@@ -41,5 +41,41 @@ abstract class AppendOnlyProjectionScenarios extends IvmParitySpecBase("append-o
   }
 }
 
-class AppendOnlyProjectionSpec extends AppendOnlyProjectionScenarios with InterceptMode
+class AppendOnlyProjectionSpec extends AppendOnlyProjectionScenarios with InterceptMode {
+  override protected def extraSparkConf: Map[String, String] = super.extraSparkConf ++ Map(
+    "spark.openivm.refresh.distinctPresence.enabled"      -> "true",
+    "spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled" -> "true",
+    "spark.databricks.delta.stats.collect"                -> "true"
+  )
+
+  it("consumes empty projection and DISTINCT stages without writing the target or propagating empty rows") {
+    sql("CREATE TABLE empty_stage_observations (label STRING, active BOOLEAN) USING DELTA")
+    sql("INSERT INTO empty_stage_observations VALUES ('a', true)")
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    val projected = "SELECT UPPER(label) AS label FROM empty_stage_observations WHERE active"
+    val distinct = "SELECT DISTINCT UPPER(label) AS label FROM empty_stage_observations WHERE active"
+    sql(s"CREATE MATERIALIZED VIEW projected $policy AS $projected")
+    sql(s"CREATE MATERIALIZED VIEW unique_labels $policy AS $distinct")
+    sql(s"CREATE MATERIALIZED VIEW projected_child $policy AS SELECT * FROM projected")
+    sql(s"CREATE MATERIALIZED VIEW unique_child $policy AS SELECT * FROM unique_labels")
+
+    def insertStatements = sql("SHOW OPENIVM QUERY LOG").collect().count { row =>
+      val view = row.getAs[String]("view_name")
+      row.getAs[String]("category") == "rewritten_stmt" && row.getAs[String]("stmt_kind") == "insert_into" &&
+      (view.endsWith("projected") || view.endsWith("unique_labels"))
+    }
+
+    sql("INSERT INTO empty_stage_observations VALUES ('ignored', false)")
+    refreshMv("projected")
+    sql("INSERT INTO empty_stage_observations VALUES ('a', true)")
+    refreshMv("unique_labels")
+    insertStatements shouldBe 0
+
+    sql("INSERT INTO empty_stage_observations VALUES ('b', true)")
+    for (view <- Seq("projected", "unique_labels", "projected_child", "unique_child")) refreshMv(view)
+    insertStatements shouldBe 2
+    assertMvCorrect("projected_child", projected)
+    assertMvCorrect("unique_child", distinct)
+  }
+}
 class AppendOnlyProjectionCdfSpec extends AppendOnlyProjectionScenarios with CdfMode
