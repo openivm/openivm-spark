@@ -7944,7 +7944,8 @@ case class RefreshMaterializedViewCommand(
             var stagedProjectionAppend = false
 
             val leftJoinRepair =
-              if (appendOnlyProjection.isEmpty &&
+              if (
+                appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
                 spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
                 propagation.requiresDmlInterception &&
@@ -8048,12 +8049,13 @@ case class RefreshMaterializedViewCommand(
               }
             } else if (appendOnlyProjection.isDefined) {
               val projection = appendOnlyProjection.get
-              val temporary = s"openivm_append_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
+              val temporary  = s"openivm_append_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
               projection.createOrReplaceTempView(temporary)
               sourceSnapshotTempViews += temporary
-              val columns = projection.columns.map(quoteCol).mkString(", ")
+              val columns       = projection.columns.map(quoteCol).mkString(", ")
               val projectedRows = s"SELECT $columns FROM ${quoteCol(temporary)}"
-              stagedProjectionAppend = propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && !provenTerminal
+              stagedProjectionAppend =
+                propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && !provenTerminal
               val targetRows =
                 if (stagedProjectionAppend) {
                   val delta = s"delta.${quoteCol(viewDeltaPath)}"
@@ -9420,7 +9422,8 @@ case class RefreshMaterializedViewCommand(
                       spark,
                       StagingDelta(
                         baseTable = triggerKey,
-                        opType = if (stagedProjectionAppend) StagingDelta.OpTypes.Insert else StagingDelta.OpTypes.MvViewDelta,
+                        opType =
+                          if (stagedProjectionAppend) StagingDelta.OpTypes.Insert else StagingDelta.OpTypes.MvViewDelta,
                         stagingPath = stagingPathForCascade,
                         txnTs = txnTs,
                         consumedBy = Seq.empty
