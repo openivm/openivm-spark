@@ -452,17 +452,6 @@ object FeatureGate {
     */
   val WindowSnapshotCacheEnabledKey: String = "spark.openivm.refresh.windowSnapshotCache.enabled"
 
-  /** Apply WINDOW_PARTITION's literal-key single-pass write as a MERGE of the
-    * rows that actually changed in the affected partitions, instead of
-    * `REPLACE WHERE` rewriting every affected row. Unchanged rows keep their
-    * files and stay out of the change feed. Default OFF.
-    */
-  val WindowDiffWriteEnabledKey: String = "spark.openivm.refresh.windowDiffWrite.enabled"
-
-  /** Expose bounded date keys to the snapshot query so Catalyst can prune
-    * its input before evaluating the window. Default OFF. */
-  val WindowSourceDatePruneEnabledKey: String = "spark.openivm.refresh.windowSourceDatePrune.enabled"
-
   /** Emit the running-window suffix-extend refresh for cumulative
     * `SUM/MIN/MAX/COUNT/AVG OVER (PARTITION BY k ORDER BY d)` WINDOW MVs on a
     * proven insert-only batch: affected partitions whose new rows sort strictly
@@ -821,15 +810,6 @@ object FeatureGate {
 
   def windowSnapshotCacheEnabled(spark: SparkSession): Boolean =
     windowSnapshotCacheEnabled(spark.sparkContext.getConf)
-
-  def windowDiffWriteEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, WindowDiffWriteEnabledKey, default = false)
-
-  def windowDiffWriteEnabled(spark: SparkSession): Boolean =
-    windowDiffWriteEnabled(spark.sparkContext.getConf)
-
-  def windowSourceDatePruneEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, WindowSourceDatePruneEnabledKey, default = false)
 
   def windowRunningIncrementalEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowRunningIncrementalEnabledKey, default = false)

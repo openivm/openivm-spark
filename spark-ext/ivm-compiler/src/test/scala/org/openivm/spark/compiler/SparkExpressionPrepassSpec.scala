@@ -46,6 +46,41 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "accept string concatenation inside a marked expression" in {
+    val query    = "SELECT lower(regexp_replace(s || '_' || t, '[^A-Za-z0-9_]+', '_')) FROM src"
+    val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
+    prepared.sql should include("__openivm_spark_expression")
+    CatalystSqlParser.parsePlan(prepared.sql)
+  }
+
+  it should "fold constant marked expressions with Spark semantics instead of marking them" in {
+    // DuckDB folds constant calls at bind time and cannot evaluate a marker.
+    val cases = Seq(
+      "SELECT lower(regexp_replace('unknown' || '_' || 'Unknown', '[^A-Za-z0-9_]+', '_')) AS n FROM src" ->
+        "'unknown_unknown'",
+      // Spark replaces every match; DuckDB's default replaces only the first.
+      "SELECT regexp_replace('a-b-c', '-', '_') AS n FROM src" -> "'a_b_c'",
+      "SELECT lower('It' || chr(39) || 's') AS n FROM src"     -> "'it''s'"
+    )
+    cases.foreach { case (query, literal) =>
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
+      prepared.sql should not include "__openivm_spark_expression"
+      prepared.sql should include(literal)
+    }
+  }
+
+  it should "not fold constant expressions that read the clock or the session" in {
+    // Spark reports these as foldable, but a folded literal would freeze the MV's definition time.
+    Seq(
+      "SELECT date_format(current_date(), 'yyyyMMdd') AS n FROM src",
+      "SELECT date_format(now(), 'yyyy') AS n FROM src",
+      "SELECT lower(current_user()) AS n FROM src",
+      "SELECT unix_timestamp() AS n FROM src"
+    ).foreach { query =>
+      SparkExpressionPrepass.prepare(query, caseSensitive = false).sql should include("__openivm_spark_expression")
+    }
+  }
+
   it should "protect projected struct keys used only by max_by" in {
     val query = """SELECT g, max_by(named_struct('value', v), k) FROM
       |(SELECT g, v, named_struct('a', CAST(ts AS TIMESTAMP), 'b', coalesce(v, '')) AS k FROM src) s

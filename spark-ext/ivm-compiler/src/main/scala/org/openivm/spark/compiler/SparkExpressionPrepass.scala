@@ -8,6 +8,7 @@ import scala.collection.mutable
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{
   FunctionRegistry,
+  SimpleAnalyzer,
   UnresolvedAttribute,
   UnresolvedFunction,
   UnresolvedGenerator,
@@ -33,6 +34,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Generate,
   Join,
   LogicalPlan,
+  OneRowRelation,
   Project,
   SubqueryAlias,
   UnresolvedWith
@@ -111,7 +113,9 @@ private[spark] object SparkExpressionPrepass {
     "UnaryMinus",
     "UnaryPositive",
     "In",
-    "InSet"
+    "InSet",
+    // `a || b` parses to Concat. Spark and DuckDB both return NULL when any operand is NULL.
+    "Concat"
   )
 
   def prepare(
@@ -543,6 +547,10 @@ private[spark] object SparkExpressionPrepass {
     }
 
     def encode(span: Span, expr: Expression, result: ResultType, scope: Int): String = {
+      foldSparkConstant(expr) match {
+        case Some(literal) => return literal
+        case None          =>
+      }
       val arguments = mutable.ArrayBuffer.empty[String]
       val body      = template(sql, expr, span, arguments, caseSensitive, nativeInput)
       val inputs    = if (arguments.isEmpty) Seq("0") else arguments.toSeq
@@ -736,23 +744,69 @@ private[spark] object SparkExpressionPrepass {
     }
   }
 
-  private def isSparkConstant(expr: Expression): Boolean = {
+  private def isSparkConstant(expr: Expression): Boolean = bindSparkConstant(expr).isDefined
+
+  /** A constant marker reaches DuckDB as a constant call, which DuckDB folds at bind time and
+    * cannot evaluate. Fold it with Spark's own semantics instead and emit the literal. Only
+    * types whose Spark literal syntax DuckDB reads identically are folded.
+    */
+  private def foldSparkConstant(expr: Expression): Option[String] =
+    for {
+      bound <- bindSparkConstant(expr)
+      value <- scala.util.Try(bound.eval()).toOption if value != null
+      sql <- (bound.dataType, value) match {
+        case (org.apache.spark.sql.types.StringType, s) =>
+          Some("'" + s.toString.replace("'", "''") + "'")
+        case (org.apache.spark.sql.types.BooleanType, b: Boolean) => Some(if (b) "TRUE" else "FALSE")
+        case (org.apache.spark.sql.types.IntegerType, i: Int)     => Some(s"CAST($i AS INTEGER)")
+        case (org.apache.spark.sql.types.LongType, l: Long)       => Some(s"CAST($l AS BIGINT)")
+        case (org.apache.spark.sql.types.DateType, d: Int) =>
+          Some(s"DATE '${java.time.LocalDate.ofEpochDay(d.toLong)}'")
+        case _ => None
+      }
+    } yield sql
+
+  /** Calls Spark reports as foldable that read the clock or the session. Spark fixes them once per
+    * query; folding them here would fix them once per MV definition instead.
+    */
+  private val QueryTimeFunctions = Set(
+    "current_timestamp",
+    "current_date",
+    "current_time",
+    "curdate",
+    "now",
+    "localtimestamp",
+    "current_timezone",
+    "unix_timestamp",
+    "current_user",
+    "user",
+    "session_user",
+    "current_database",
+    "current_schema",
+    "current_catalog"
+  )
+
+  private def readsQueryTime(expr: Expression): Boolean = expr.exists {
+    case function: UnresolvedFunction =>
+      QueryTimeFunctions.contains(function.nameParts.last.toLowerCase(Locale.ROOT))
+    case resolved =>
+      val name = resolved.getClass.getSimpleName
+      name.startsWith("Current") || name == "Now" || name == "LocalTimestamp"
+  }
+
+  private def bindSparkConstant(expr: Expression): Option[Expression] = {
     if (
-      expr.exists {
+      readsQueryTime(expr) || expr.exists {
         case _: UnresolvedAttribute | _: SubqueryExpression => true
         case _                                              => false
       }
-    ) return false
-    val bound = expr.transformUp {
-      case f: UnresolvedFunction
-          if f.nameParts.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls &&
-            f.arguments.forall(_.resolved) &&
-            FunctionRegistry.builtin.functionExists(FunctionIdentifier(f.nameParts.head.toLowerCase(Locale.ROOT))) =>
-        FunctionRegistry.builtin.lookupFunction(
-          FunctionIdentifier(f.nameParts.head.toLowerCase(Locale.ROOT)),
-          f.arguments
-        )
-    }
-    bound.resolved && bound.deterministic && bound.foldable
+    ) return None
+    // Resolve builtins with Spark's analyzer so implicit casts apply (e.g. `chr(39)` takes BIGINT).
+    val plan = Project(Seq(Alias(expr, "openivm_constant")()), OneRowRelation())
+    scala.util
+      .Try(SimpleAnalyzer.execute(plan))
+      .toOption
+      .collect { case Project(Seq(alias: Alias), _) => alias.child }
+      .filter(b => b.resolved && b.deterministic && b.foldable && !readsQueryTime(b))
   }
 }
