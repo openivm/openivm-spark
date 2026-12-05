@@ -7909,8 +7909,25 @@ case class RefreshMaterializedViewCommand(
               )
             }
 
-            val leftJoinRepair =
+            val appendOnlyProjection =
               if (
+                spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false) &&
+                meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.usesBackingDataTable &&
+                meta.sourceTables.size == 1 && changeBatches.size == 1 && batchInsertOnly &&
+                preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+                executionSnapshotPinsByQualified.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
+                cdfRebaselineReasons.isEmpty && cdfChangeBatches.forall(_.hasBaseline)
+              )
+                AppendOnlyProjection.project(spark, meta.querySql, meta.sourceTables.head).filter { projection =>
+                  val target = spark.table(sqlIdent(mergeTargetId)).schema
+                  projection.schema.fields.map(f => f.name -> f.dataType).toSeq ==
+                    target.fields.map(f => f.name -> f.dataType).toSeq
+                }
+              else None
+            var stagedProjectionAppend = false
+
+            val leftJoinRepair =
+              if (appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
                 spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
                 propagation.requiresDmlInterception &&
@@ -8012,6 +8029,29 @@ case class RefreshMaterializedViewCommand(
                   executeSqlAt(prunedMerge, 1, fusedAggregateSources = Seq(0, 1))
                 }
               }
+            } else if (appendOnlyProjection.isDefined) {
+              val projection = appendOnlyProjection.get
+              val temporary = s"openivm_append_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
+              projection.createOrReplaceTempView(temporary)
+              sourceSnapshotTempViews += temporary
+              val columns = projection.columns.map(quoteCol).mkString(", ")
+              val projectedRows = s"SELECT $columns FROM ${quoteCol(temporary)}"
+              stagedProjectionAppend = propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && !provenTerminal
+              val targetRows =
+                if (stagedProjectionAppend) {
+                  val delta = s"delta.${quoteCol(viewDeltaPath)}"
+                  executeSqlAt(s"CREATE OR REPLACE TABLE $delta USING DELTA AS $projectedRows", 0)
+                  s"SELECT $columns FROM $delta"
+                } else {
+                  cascadeProducedChanges = false
+                  projectedRows
+                }
+              executeSqlAt(
+                s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
+                if (stagedProjectionAppend) 1 else 0,
+                sourceDispatchRule = "append-only-projection@1"
+              )
+              profile.appendStep("append_only_projection", s"staged=$stagedProjectionAppend", 0L)
             } else if (leftJoinRepair.isDefined) {
               val (stage, insert) = leftJoinRepair.get
               withPlanTimeBroadcastDisabled {
@@ -9252,7 +9292,7 @@ case class RefreshMaterializedViewCommand(
                       spark,
                       StagingDelta(
                         baseTable = triggerKey,
-                        opType = StagingDelta.OpTypes.MvViewDelta,
+                        opType = if (stagedProjectionAppend) StagingDelta.OpTypes.Insert else StagingDelta.OpTypes.MvViewDelta,
                         stagingPath = stagingPathForCascade,
                         txnTs = txnTs,
                         consumedBy = Seq.empty
