@@ -109,6 +109,21 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       LptsSparkDialect.translate(translated) shouldBe translated
     }
 
+    it("restores unqualified native interval add calls as infix arithmetic") {
+      val sql =
+        """SELECT * FROM t WHERE ((event_time) >= ((CAST('2002-12-31' AS DATE) + "add"("add"(to_months(0),
+          |to_days(-365)), to_microseconds(CAST(0 AS BIGINT))))))
+          |AND 'add(1, 2)' <> x.add(1, 2)""".stripMargin
+      val translated = LptsSparkDialect.translate(sql)
+      translated should not include "`add`"
+      translated should not include " add("
+      translated should include("make_interval(0, 0, 0, -365, 0, 0, 0)")
+      translated should include("'add(1, 2)'")
+      translated should include("x.add(1, 2)")
+      noException should be thrownBy CatalystSqlParser.parsePlan(translated)
+      LptsSparkDialect.translate(translated) shouldBe translated
+    }
+
     it("leaves quoted identifiers, strings, and comments alone") {
       val sql = """SELECT 'system.main.add(1, 2)', "system.main.add", x
         |-- system.main.add(1, 2)

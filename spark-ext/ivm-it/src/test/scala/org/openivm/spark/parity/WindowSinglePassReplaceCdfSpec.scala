@@ -311,3 +311,41 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
     }
   }
 }
+
+class WindowMultiSourceStoredWinnerCdfSpec extends IvmParitySpecBase("window-multi-source-cdf-winner") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey            -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey     -> "false",
+    FeatureGate.WindowTopOneAppendEnabledKey -> "true"
+  )
+
+  it("retains stored winners for appends across two change feeds and repairs retractions") {
+    sql("CREATE TABLE observations_a (id INT, region STRING, amount INT) USING DELTA")
+    sql("CREATE TABLE observations_b (id INT, region STRING, amount INT) USING DELTA")
+    sql("INSERT INTO observations_a VALUES (1, 'e', 10), (2, 'e', 20), (3, 'w', 15)")
+    sql("INSERT INTO observations_b VALUES (4, 'e', 30), (5, NULL, 25)")
+    val query = "WITH candidates AS (SELECT * FROM observations_a UNION ALL SELECT * FROM observations_b) " +
+      "SELECT id, region, amount FROM (SELECT id, region, amount, " +
+      "ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount DESC, id DESC) AS rn FROM candidates) r WHERE rn = 1"
+    val hash  = "0123456789abcdef0123456789abcdef"
+    val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
+    sql(s"CREATE MATERIALIZED VIEW winners $props REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("CREATE MATERIALIZED VIEW copied_winners REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM winners")
+
+    def refreshAndCheck(stored: Boolean): Unit = {
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW winners EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
+      steps.exists(_.stepName == "window_cdf_multi_source_append") shouldBe stored
+      assertMvCorrect("winners", query)
+      refreshMv("copied_winners")
+      assertMvCorrect("copied_winners", query)
+    }
+
+    sql("INSERT INTO observations_a VALUES (6, 'e', 40), (7, 'w', 1), (8, 'n', 5)")
+    sql("INSERT INTO observations_b VALUES (9, 'e', 35), (10, 'n', 8), (11, NULL, 40)")
+    refreshAndCheck(stored = true)
+    sql("DELETE FROM observations_a WHERE id = 6")
+    refreshAndCheck(stored = false)
+  }
+}

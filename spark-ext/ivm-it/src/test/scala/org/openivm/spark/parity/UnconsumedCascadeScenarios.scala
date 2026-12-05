@@ -103,7 +103,7 @@ abstract class UnconsumedCascadeScenarios extends IvmParitySpecBase("unconsumed-
       seed("uc_gr_fact")
       val views = Seq(
         "uc_gr_distinct" -> "SELECT grp, SUM(DISTINCT val) AS total_distinct FROM uc_gr_fact GROUP BY grp",
-        "uc_gr_count"    -> "SELECT grp, COUNT(DISTINCT val) AS n_distinct, SUM(val) AS total FROM uc_gr_fact GROUP BY grp"
+        "uc_gr_count" -> "SELECT grp, COUNT(DISTINCT val) AS n_distinct, SUM(val) AS total FROM uc_gr_fact GROUP BY grp"
       )
       views.foreach { case (view, query) => sql(s"CREATE MATERIALIZED VIEW $view AS $query") }
       views.foreach { case (view, _) => mvRefreshType(view) shouldBe RefreshTypeCode.GroupRecompute }

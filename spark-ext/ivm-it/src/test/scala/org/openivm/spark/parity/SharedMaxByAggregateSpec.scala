@@ -1,12 +1,19 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.optimizer.SharedMaxByAggregateRule
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregate") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] =
-    Map(SharedMaxByAggregateRule.EnabledKey -> "true")
+    Map(
+      FeatureGate.ProfileRefreshKey                            -> "true",
+      SharedMaxByAggregateRule.EnabledKey                      -> "true",
+      SharedMaxByAggregateRule.StoredWinnersEnabledKey         -> "true",
+      "spark.openivm.refresh.terminalCurrentDiffMerge.enabled" -> "true",
+      "spark.openivm.stateSync.async.enabled"                  -> "false"
+    )
 
   it("shares the aggregate scan and preserves independent winners, missing matches, and NULL join keys") {
     sql(
@@ -112,5 +119,18 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     eligibility shouldBe "source_relation"
     compare()
     sql(query).queryExecution.optimizedPlan.treeString.linesIterator.count(_.contains("Join LeftOuter")) shouldBe 2
+
+    // Both terminal strategies can recognize this append. The keyed repair must win.
+    val hash = "0123456789abcdef0123456789abcdef"
+    sql(s"""CREATE MATERIALIZED VIEW current_max_by
+      |TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
+      |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin)
+    sql("INSERT INTO max_by_events VALUES ('a', 5, 64, 32), ('b', 1, 16, NULL)")
+    val result = sql(s"REFRESH MATERIALIZED VIEW current_max_by EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    result.getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect("current_max_by", query)
+    val steps = RefreshProfileCatalog.scanAll(spark).map(_.stepName).toSet
+    steps should contain("max_by_stored_winners")
+    steps should not contain "terminal_current_diff_merge"
   }
 }
