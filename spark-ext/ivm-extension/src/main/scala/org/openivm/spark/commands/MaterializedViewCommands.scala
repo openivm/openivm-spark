@@ -7909,6 +7909,39 @@ case class RefreshMaterializedViewCommand(
               )
             }
 
+            val leftJoinRepair =
+              if (
+                meta.refreshType == RefreshTypeCode.SimpleProjection &&
+                spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
+                propagation.requiresDmlInterception &&
+                preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+                executionSnapshotPinsByQualified.isEmpty
+              ) {
+                for {
+                  source <- SparkRefreshRewriter.leftJoinRepairSource(rewritten.statements, viewDeltaPath)
+                  keys   <- LeftJoinAffectedKeys.query(spark, meta.querySql, meta.sourceTables, byTable.keySet, source)
+                  if meta.lastVersion >= 0L
+                } yield {
+                  val columns  = spark.table(sqlIdent(mergeTargetId)).columns.map(quoteCol).toSeq
+                  val select   = columns.mkString(", ")
+                  val prior    = s"delta.${quoteCol(meta.location)} VERSION AS OF ${meta.lastVersion}"
+                  val delta    = s"delta.${quoteCol(viewDeltaPath)}"
+                  val negative = columns.map(c => s"old.$c").mkString(", ")
+                  val stage =
+                    s"""CREATE OR REPLACE TABLE $delta USING DELTA AS
+                     |WITH openivm_affected AS ($keys)
+                     |SELECT $negative, CAST(-1 AS BIGINT) AS openivm_multiplicity
+                     |FROM $prior AS old
+                     |LEFT SEMI JOIN openivm_affected AS affected ON old.openivm_left_key <=> affected.openivm_left_key
+                     |UNION ALL
+                     |SELECT $select, CAST(1 AS BIGINT) AS openivm_multiplicity
+                     |FROM (${source.body}) AS current_rows""".stripMargin
+                  val insert = s"INSERT INTO ${sqlIdent(mergeTargetId)} ($select) " +
+                    s"SELECT $select FROM $delta WHERE openivm_multiplicity > 0"
+                  stage -> insert
+                }
+              } else None
+
             val groupedWindowRefresh =
               if (
                 FeatureGate.groupedWindowStateEnabled(spark) && meta.refreshType == RefreshTypeCode.WindowPartition &&
@@ -7979,6 +8012,18 @@ case class RefreshMaterializedViewCommand(
                   executeSqlAt(prunedMerge, 1, fusedAggregateSources = Seq(0, 1))
                 }
               }
+            } else if (leftJoinRepair.isDefined) {
+              val (stage, insert) = leftJoinRepair.get
+              withPlanTimeBroadcastDisabled {
+                executeSqlAt(stage, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-affected-keys@1")
+                executeSqlAt(
+                  SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(1)),
+                  1,
+                  sourceIndex = Some(1)
+                )
+                executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
+              }
+              profile.appendStep("left_join_affected_keys", "", 0L)
             } else if (meta.refreshType == RefreshTypeCode.SimpleProjection && rewritten.statements.nonEmpty) {
               // ── Scratch-CTAS fuse fast path ────────────────────────────────────
               //
