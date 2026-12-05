@@ -8452,6 +8452,26 @@ case class RefreshMaterializedViewCommand(
                 if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
+              val atomicAggregateApply =
+                if (
+                  meta.refreshType == RefreshTypeCode.AggregateGroup && propagation.requiresDmlInterception &&
+                  preparedSourceAdvance.isEmpty &&
+                  spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.atomicGroupRecompute.enabled", false)
+                ) {
+                  rewrittenSql
+                    .sliding(3)
+                    .zipWithIndex
+                    .flatMap {
+                      case (Seq(recompute, delete, upsert), start) =>
+                        SparkRefreshRewriter
+                          .atomicGroupApply(recompute, delete, upsert, mergeTargetId, viewDeltaPath)
+                          .map(plan => (start + 1) -> plan)
+                      case _ => None
+                    }
+                    .toSeq
+                    .headOption
+                } else None
+              var atomicAggregateApplied = Option.empty[Int]
 
               val allowKeyedMaxBy = spark.sparkContext.getConf
                 .getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, false)
@@ -8702,7 +8722,21 @@ case class RefreshMaterializedViewCommand(
                     !useCascadeFirstWindowPlan &&
                     FeatureGate.windowSnapshotCacheEnabled(spark)
 
-                if (keyedMaxBy.exists(_.currentIndex == idx)) {
+                val atomicApply = atomicAggregateApply.filter(_._1 == idx).map(_._2).filter { candidate =>
+                  val current = spark.table(quoteCol(candidate.recompute)).queryExecution.optimizedPlan
+                  val keys    = current.output.filter(a => candidate.keys.contains(a.name))
+                  keys.size == candidate.keys.size && keys.forall(a => CdfNetChangeGrouping.lossless(a.dataType)) &&
+                  current.distinctKeys.exists(_.forall(key => keys.exists(_.semanticEquals(key))))
+                }
+
+                if (atomicAggregateApplied.contains(idx)) {
+                  logSkippedStmt(idx, "atomic_group_recompute_upsert_skipped")
+                } else if (atomicApply.isDefined) {
+                  withPlanTimeBroadcastDisabled {
+                    executeSqlAt(atomicApply.get.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
+                  }
+                  atomicAggregateApplied = Some(idx + 1)
+                } else if (keyedMaxBy.exists(_.currentIndex == idx)) {
                   val plan = keyedMaxBy.get
                   sourceSnapshotTempViews ++= Seq(plan.currentName, plan.affectedName)
                   plan.keys.createOrReplaceTempView(plan.affectedName)
