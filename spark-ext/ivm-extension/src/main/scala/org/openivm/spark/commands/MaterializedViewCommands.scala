@@ -8498,13 +8498,24 @@ case class RefreshMaterializedViewCommand(
                 if (
                   keyedWindowMerge.isEmpty && optimizeWindowRecompute &&
                   FeatureGate.windowTopOneAppendEnabled(spark) &&
-                  !propagation.requiresDmlInterception && propagation.requiresMvCdf &&
-                  batchInsertOnly && sourceDeltaShape.values.forall(_ == DeltaShape.InsertOnly) &&
-                  layoutBatches.isEmpty && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
-                  refreshResolvedPins.isEmpty && cdfSingleSourceBatch
-                )
-                  buildWindowCdfAppendWinner(spark, meta, mergeTargetId, rewrittenSql, viewDeltaPath)
-                else None
+                  !propagation.requiresDmlInterception && propagation.requiresMvCdf
+                ) {
+                  val rejection =
+                    if (!batchInsertOnly || !sourceDeltaShape.values.forall(_ == DeltaShape.InsertOnly))
+                      Left("not_insert_only")
+                    else if (layoutBatches.nonEmpty) Left("layout_batches")
+                    else if (preparedSourceAdvance.nonEmpty) Left("prepared_source_advance")
+                    else if (stateLag.nonEmpty) Left("state_lag")
+                    else if (refreshResolvedPins.nonEmpty) Left("resolved_pins")
+                    else if (!cdfSingleSourceBatch) Left("not_single_source_batch")
+                    else buildWindowCdfAppendWinner(spark, meta, mergeTargetId, rewrittenSql, viewDeltaPath)
+                  profile.appendStep(
+                    "window_cdf_append_eligibility",
+                    rejection.fold(reason => s"rejected=$reason", _ => "eligible"),
+                    0L
+                  )
+                  rejection.toOption
+                } else None
               val deferredCdfAppendDeletes = scala.collection.mutable.ArrayBuffer.empty[(Int, String)]
               val windowStatementFastPath  = keyedWindowMerge.isDefined || cdfAppendWinners.isDefined
               val windowSuffixSql: Option[WindowSuffixSql] =
@@ -10522,51 +10533,50 @@ case class RefreshMaterializedViewCommand(
       targetId: TableIdentifier,
       statements: Seq[String],
       viewDeltaPath: String
-  ): Option[WindowCdfAppendWinner] = {
+  ): Either[String, WindowCdfAppendWinner] = {
     val insertIdx = statements.indexWhere(isWindowNewSnapshotInsertSql(_, targetId))
-    if (insertIdx < 0) return None
+    if (insertIdx < 0) return Left("no_snapshot_insert")
     val deletes = statements.indices.filter(i => isWindowPartitionDeleteSql(statements(i), targetId))
-    if (deletes.isEmpty || deletes.exists(_ > insertIdx)) return None
-    val recognized = statements.indices.forall { i =>
+    if (deletes.isEmpty) return Left("no_partition_delete")
+    if (deletes.exists(_ > insertIdx)) return Left("delete_after_insert")
+    val unrecognized = statements.indices.find { i =>
       val upper = statements(i).trim.toUpperCase(java.util.Locale.ROOT)
-      i == insertIdx || deletes.contains(i) || upper.startsWith("CREATE OR REPLACE TEMPORARY VIEW ") ||
-      upper.startsWith("DROP ") || isRawWindowSnapshotCtas(statements(i), viewDeltaPath)
+      !(i == insertIdx || deletes.contains(i) || upper.startsWith("CREATE OR REPLACE TEMPORARY VIEW ") ||
+        upper.startsWith("DROP ") || isRawWindowSnapshotCtas(statements(i), viewDeltaPath))
     }
-    if (!recognized) return None
-    val sourceDeltaView = s"openivm_delta_${meta.sourceTables.head.split("\\.").last}"
-    if (!spark.catalog.tableExists(sourceDeltaView)) return None
+    if (unrecognized.isDefined) return Left(s"unrecognized_statement=${unrecognized.get + 1}")
+    val sourceDeltaView = StagingDeltaView.deltaViewName(meta.sourceTables.head)
+    if (!spark.catalog.tableExists(sourceDeltaView)) return Left("no_source_delta_view")
     val target = MvCommandHelper.sqlIdent(targetId)
     val schema = spark.table(target).schema
     val appended = spark
       .table(quoteCol(sourceDeltaView))
       .where(col(CdfChangePropagation.SignColumn) > 0)
       .drop(CdfChangePropagation.SignColumn, CdfChangePropagation.TimestampColumn)
-    WindowRankOne
-      .recognize(spark, meta.querySql)
-      .filter(WindowRankOne.mergeableSchema(schema, _))
-      .flatMap { shape =>
-        WindowRankOne.appendedWinners(spark, meta.querySql, shape, appended).flatMap { deltaRows =>
-          if (deltaRows.schema.map(f => f.name -> f.dataType) != schema.map(f => f.name -> f.dataType)) None
-          else {
-            val suffix = UUID.randomUUID().toString.replace("-", "")
-            Some(
-              WindowCdfAppendWinner(
-                deletes.toSet,
-                insertIdx,
-                sourceDeltaView,
-                s"openivm_append_delta_$suffix",
-                s"openivm_append_stored_$suffix",
-                s"openivm_append_best_$suffix",
-                s"openivm_append_changed_$suffix",
-                s"openivm_append_flag_$suffix",
-                shape,
-                schema.fieldNames.toSeq,
-                deltaRows
-              )
-            )
-          }
-        }
+    val shape = WindowRankOne.recognize(spark, meta.querySql).getOrElse(return Left("not_rank_one"))
+    if (!WindowRankOne.mergeableSchema(schema, shape)) return Left("schema_not_mergeable")
+    WindowRankOne.explainAppendedWinners(spark, meta.querySql, shape, appended).flatMap { deltaRows =>
+      if (deltaRows.schema.map(f => f.name -> f.dataType) != schema.map(f => f.name -> f.dataType))
+        Left("winner_schema_mismatch")
+      else {
+        val suffix = UUID.randomUUID().toString.replace("-", "")
+        Right(
+          WindowCdfAppendWinner(
+            deletes.toSet,
+            insertIdx,
+            sourceDeltaView,
+            s"openivm_append_delta_$suffix",
+            s"openivm_append_stored_$suffix",
+            s"openivm_append_best_$suffix",
+            s"openivm_append_changed_$suffix",
+            s"openivm_append_flag_$suffix",
+            shape,
+            schema.fieldNames.toSeq,
+            deltaRows
+          )
+        )
       }
+    }
   }
 
   private def buildWindowAppendWinner(
