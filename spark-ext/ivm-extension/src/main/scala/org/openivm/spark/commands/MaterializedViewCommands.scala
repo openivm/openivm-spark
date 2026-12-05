@@ -8324,14 +8324,15 @@ case class RefreshMaterializedViewCommand(
               // to INSERT them (multiplicity-expanded) and skip the DELETE +
               // company-recompute. `None` (e.g. schema mismatch) falls back to the
               // general program. stmt[0] still runs, so cascade view-deltas are intact.
+              val bagProjection = rewritten.statements.exists(SparkRefreshRewriter.isSimpleProjectionDeleteMerge)
+              val reusePositiveBag = bagProjection && spark.sparkContext.getConf.getBoolean(
+                "spark.openivm.refresh.reusePositiveProjection.enabled",
+                false
+              )
               val insertOnlyInsertSql: Option[String] =
                 if (
                   batchHasReplace || batchTouchesOuterNullableSource || hasNonAppendRowsHere ||
-                  // Only the recompute path (openivm_left_key DELETE + recompute) needs
-                  // this. Value-equality SIMPLE_PROJECTION MVs already handle insert-only
-                  // optimally via their no-negative-rows DELETE-skip + EXPLODE INSERT, so
-                  // leave them (and their telemetry) untouched.
-                  rewritten.statements.exists(SparkRefreshRewriter.isSimpleProjectionDeleteMerge)
+                  (bagProjection && !reusePositiveBag)
                 ) None
                 else
                   try {
@@ -8349,17 +8350,19 @@ case class RefreshMaterializedViewCommand(
                     if (
                       deltaCols
                         .contains("openivm_multiplicity") && mvCols.nonEmpty && mvCols.forall(deltaCols.contains) &&
-                      // Partial-recompute deltas may carry keys with unknown weights.
-                      // They cannot be expanded as an exact bag of appended rows.
-                      fusedScratch.fold(
+                      // The bag marker and the signed-row probe above prove that the
+                      // stage contains complete nonnegative rows. Ignore zero weights.
+                      // Other programs still require the stronger positive-row check.
+                      (reusePositiveBag || fusedScratch.fold(
                         deltaRows.filter("openivm_multiplicity IS NULL OR openivm_multiplicity <= 0").head(1).isEmpty
-                      )(_.allPositive)
+                      )(_.allPositive))
                     ) {
                       val colList = mvCols.map(c => s"`$c`").mkString(", ")
                       val hint    = fusedScratch.flatMap(_.appendPartitions).fold("")(n => s"/*+ COALESCE($n) */ ")
+                      val marker  = if (reusePositiveBag) "/* openivm_positive_projection */ " else ""
                       Some(
                         s"""|INSERT INTO ${sqlIdent(mergeTargetId)} ($colList)
-                        |SELECT $hint$colList FROM $src
+                        |SELECT $hint$marker$colList FROM $src
                         |LATERAL VIEW EXPLODE(SEQUENCE(CAST(1 AS BIGINT), CAST(`openivm_multiplicity` AS BIGINT)))
                         |  _ivm_lv AS _ivm_i
                         |WHERE `openivm_multiplicity` > 0""".stripMargin
