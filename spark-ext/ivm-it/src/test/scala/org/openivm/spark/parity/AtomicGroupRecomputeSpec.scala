@@ -4,9 +4,9 @@ import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.openivm.refresh.atomicGroupRecompute.enabled" -> "true",
+    "spark.openivm.refresh.atomicGroupRecompute.enabled"  -> "true",
     "spark.openivm.refresh.appendPublicAggregate.enabled" -> "true",
-    "spark.openivm.queryLog.enabled"                     -> "true"
+    "spark.openivm.queryLog.enabled"                      -> "true"
   )
 
   it("deletes missing groups, updates surviving groups, and inserts new groups in one write") {
@@ -38,7 +38,7 @@ class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute
     sql("INSERT INTO group_measurements VALUES (NULL, 5), (NULL, 7), ('wet', 4)")
     val query = "SELECT region, MIN(value) AS lowest, MAX(value) AS highest, SUM(value) AS total " +
       "FROM group_measurements GROUP BY region"
-    val child = "SELECT SUM(lowest) AS total_minimum FROM measure_groups"
+    val child         = "SELECT SUM(lowest) AS total_minimum FROM measure_groups"
     val expectedChild = s"SELECT SUM(lowest) AS total_minimum FROM ($query) q"
     sql(s"CREATE MATERIALIZED VIEW measure_groups REFRESH POLICY INCREMENTAL STRICT AS $query")
     sql(s"CREATE MATERIALIZED VIEW measure_minimum REFRESH POLICY INCREMENTAL STRICT AS $child")

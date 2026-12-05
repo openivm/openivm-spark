@@ -764,33 +764,36 @@ object SparkRefreshRewriter {
   ): Option[(RecomputeSnapshot, Seq[String])] = {
     import java.util.regex.Pattern.quote
     def ref(name: String): String = s"(?:${quote(name)}|${quote(s"`${name.replace("`", "``")}`")})"
-    def normalize(sql: String): String = stripExecutionMarker(sql).trim.replaceAll("\\s+", " ")
+    def normalize(sql: String): String = stripExecutionMarker(sql).trim
+      .replaceAll("\\s+", " ")
       .replaceAll("\\s*<=>\\s*", " <=> ")
-    val clean = statements.map(normalize)
-    val current = s"openivm_current_$view"
-    val affected = s"openivm_affected_$view"
-    val previous = quote(deltaSnapshotRef(path, Some(version)))
+    val clean      = statements.map(normalize)
+    val current    = s"openivm_current_$view"
+    val affected   = s"openivm_affected_$view"
+    val previous   = quote(deltaSnapshotRef(path, Some(version)))
     val targetName = quote(backtickMvName(target))
     val delete = (s"(?i)^MERGE INTO $targetName AS v USING ${ref(affected)} AS d ON " +
       "(.+) WHEN MATCHED THEN DELETE$").r
     val identifier = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
-    val compare = s"(?i)^d\\.($identifier) <=> v\\.($identifier)$$".r
+    val compare    = s"(?i)^d\\.($identifier) <=> v\\.($identifier)$$".r
     val scope = (s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(affected)} AS SELECT DISTINCT (.+) FROM " +
       s"\\( \\(SELECT \\* FROM ${ref(current)} EXCEPT ALL SELECT \\* FROM $previous\\) UNION ALL " +
       s"\\(SELECT \\* FROM $previous EXCEPT ALL SELECT \\* FROM ${ref(current)}\\) \\) openivm_changed$$").r
-    val dropAffected = s"(?i)^DROP VIEW IF EXISTS ${ref(affected)}$$".r
-    val dropCurrent = s"(?i)^DROP VIEW IF EXISTS ${ref(current)}$$".r
+    val dropAffected                  = s"(?i)^DROP VIEW IF EXISTS ${ref(affected)}$$".r
+    val dropCurrent                   = s"(?i)^DROP VIEW IF EXISTS ${ref(current)}$$".r
     def unquote(name: String): String = name.stripPrefix("`").stripSuffix("`").replace("``", "`")
     clean match {
       case Seq(_, scope(csv), delete(on), insert, dropAffected(), dropCurrent()) =>
-        val terms = on.split("(?i) AND ").toVector
-        val keys = terms.collect { case compare(a, b) if unquote(a) == unquote(b) => unquote(b) }
+        val terms  = on.split("(?i) AND ").toVector
+        val keys   = terms.collect { case compare(a, b) if unquote(a) == unquote(b) => unquote(b) }
         val filter = keys.map(k => s"openivm_aff\\.${ref(k)} <=> openivm_recompute\\.${ref(k)}").mkString(" AND ")
         val insertShape = (s"(?i)^INSERT INTO $targetName SELECT \\* FROM \\(SELECT \\* FROM ${ref(current)}\\) " +
           s"openivm_recompute WHERE EXISTS \\( SELECT 1 FROM ${ref(affected)} AS openivm_aff WHERE $filter \\)$$").r
-        if (keys.isEmpty || keys.size != terms.size || keys.distinct != keys ||
-            csv.split(",").map(k => unquote(k.trim)).toSeq != keys ||
-            !insertShape.pattern.matcher(insert).matches()) None
+        if (
+          keys.isEmpty || keys.size != terms.size || keys.distinct != keys ||
+          csv.split(",").map(k => unquote(k.trim)).toSeq != keys ||
+          !insertShape.pattern.matcher(insert).matches()
+        ) None
         else reusedCurrentRecomputeSnapshot(statements, view).get(0).map(_ -> keys)
       case _ => None
     }

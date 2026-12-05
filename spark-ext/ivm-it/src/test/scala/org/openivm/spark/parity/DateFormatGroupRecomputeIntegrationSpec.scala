@@ -124,7 +124,7 @@ abstract class DateFormatGroupRecomputeScenarios extends IvmParitySpecBase("date
   }
 }
 
-class DateFormatGroupRecomputeCdfIntegrationSpec       extends DateFormatGroupRecomputeScenarios with CdfMode
+class DateFormatGroupRecomputeCdfIntegrationSpec extends DateFormatGroupRecomputeScenarios with CdfMode
 class DateFormatGroupRecomputeInterceptIntegrationSpec extends DateFormatGroupRecomputeScenarios with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = super.extraSparkConf ++ Map(
     "spark.openivm.refresh.terminalCurrentDiffMerge.enabled" -> "true",
@@ -135,7 +135,9 @@ class DateFormatGroupRecomputeInterceptIntegrationSpec extends DateFormatGroupRe
     sql("CREATE TABLE group_deliveries (id INT, region STRING, meter STRING, amount DOUBLE) USING DELTA")
     sql("CREATE TABLE group_meters (meter STRING) USING DELTA")
     sql("INSERT INTO group_meters VALUES (' Meter-A '), ('meter-a')")
-    sql("INSERT INTO group_deliveries VALUES (1, 'west', 'meter-a', 1D), (2, NULL, 'none', 2D), (3, 'east', 'none', 3D)")
+    sql(
+      "INSERT INTO group_deliveries VALUES (1, 'west', 'meter-a', 1D), (2, NULL, 'none', 2D), (3, 'east', 'none', 3D)"
+    )
     val query = """WITH governed AS (SELECT DISTINCT LOWER(TRIM(meter)) AS meter FROM group_meters),
       |summary AS (
       |  SELECT f.region, g.meter IS NOT NULL AS governed, SUM(f.amount) AS quantity,
@@ -144,7 +146,7 @@ class DateFormatGroupRecomputeInterceptIntegrationSpec extends DateFormatGroupRe
       |  GROUP BY f.region, g.meter IS NOT NULL
       |)
       |SELECT region, governed, quantity + CAST(1 AS DOUBLE) AS adjusted_quantity, example FROM summary WHERE quantity IS NOT NULL""".stripMargin
-    val hash = "0123456789abcdef0123456789abcdef"
+    val hash  = "0123456789abcdef0123456789abcdef"
     val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
     for (name <- Seq("terminal_groups", "consumed_groups")) {
       sql(s"CREATE MATERIALIZED VIEW $name $props REFRESH POLICY INCREMENTAL STRICT AS $query")
