@@ -8021,13 +8021,13 @@ case class RefreshMaterializedViewCommand(
               ) SparkRefreshRewriter.countedDistinctWrites(rewritten.statements, mergeTargetId, viewDeltaPath)
               else None
 
-            val terminalCurrentDiffMerge =
+            def terminalCurrentDiffMerge(): Option[String] =
               if (
                 spark.sparkContext.getConf.getBoolean(
                   "spark.openivm.refresh.terminalCurrentDiffMerge.enabled",
                   false
                 ) &&
-                meta.refreshType == RefreshTypeCode.GroupRecompute && unconsumedCascade && appendRows.isEmpty &&
+                meta.refreshType == RefreshTypeCode.GroupRecompute && unconsumedCascade &&
                 propagation.requiresDmlInterception && stateLag.isEmpty && layoutBatches.isEmpty &&
                 executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
               ) {
@@ -8250,17 +8250,6 @@ case class RefreshMaterializedViewCommand(
                 s"staged=$stagedInsertOnly",
                 0L
               )
-            } else if (terminalCurrentDiffMerge.isDefined) {
-              withPlanTimeBroadcastDisabled {
-                executeSqlAt(
-                  terminalCurrentDiffMerge.get,
-                  2,
-                  sourceIndex = Some(2),
-                  sourceDispatchRule = "terminal-current-diff-merge@1"
-                )
-              }
-              cascadeProducedChanges = false
-              profile.appendStep("terminal_current_diff_merge", "", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get
               withPlanTimeBroadcastDisabled {
@@ -8994,7 +8983,16 @@ case class RefreshMaterializedViewCommand(
               }
               detectNetZeroDirectCdfWindow()
 
-              rewritten.statements.zipWithIndex.foreach { case (stmt, idx) =>
+              // A keyed MAX_BY refresh avoids the full current snapshot used by the terminal MERGE.
+              val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else None
+              if (terminalMerge.isDefined) {
+                withPlanTimeBroadcastDisabled {
+                  executeSqlAt(terminalMerge.get, 2, sourceIndex = Some(2),
+                    sourceDispatchRule = "terminal-current-diff-merge@1")
+                }
+                cascadeProducedChanges = false
+                profile.appendStep("terminal_current_diff_merge", "", 0L)
+              } else rewritten.statements.zipWithIndex.foreach { case (stmt, idx) =>
                 val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
                 val skipDeleteMerge =
                   SparkRefreshRewriter.isSimpleProjectionDeleteMerge(stmt) && !hasNonAppendRows
