@@ -327,7 +327,7 @@ class WindowMultiSourceStoredWinnerCdfSpec extends IvmParitySpecBase("window-mul
     val query = "WITH candidates AS (SELECT * FROM observations_a UNION ALL SELECT * FROM observations_b) " +
       "SELECT id, region, amount FROM (SELECT id, region, amount, " +
       "ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount DESC, id DESC) AS rn FROM candidates) r WHERE rn = 1"
-    val hash = "0123456789abcdef0123456789abcdef"
+    val hash  = "0123456789abcdef0123456789abcdef"
     val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
     sql(s"CREATE MATERIALIZED VIEW winners $props REFRESH POLICY INCREMENTAL STRICT AS $query")
     sql("CREATE MATERIALIZED VIEW copied_winners REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM winners")

@@ -67,9 +67,9 @@ private[commands] object DistinctPresence {
       countedSnapshot: Option[String]
   ): Option[DataFrame] = {
     AppendOnlyProjection.signedDistinctProjection(spark, query, sources, countedSnapshot).flatMap { signed =>
-      val fields = signed.schema.fields.dropRight(1).toSeq
-      val names  = fields.map(_.name.toLowerCase(java.util.Locale.ROOT))
-      val change = "openivm_signed_count_change"
+      val fields  = signed.schema.fields.dropRight(1).toSeq
+      val names   = fields.map(_.name.toLowerCase(java.util.Locale.ROOT))
+      val change  = "openivm_signed_count_change"
       val invalid = "openivm_signed_count_invalid"
       if (
         fields.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
@@ -80,7 +80,8 @@ private[commands] object DistinctPresence {
         val keys   = fields.map(f => quote(f.name))
         val weight = col(SignColumn)
         val prev   = target.alias("old_counts")
-        val deltas = signed.groupBy(keys.map(col): _*)
+        val deltas = signed
+          .groupBy(keys.map(col): _*)
           .agg(sum(weight).as(change), (count(weight) =!= count(lit(1))).as(invalid))
           .filter(col(change).isNull || col(invalid) || col(change) =!= 0)
           .alias("changed_counts")
@@ -92,10 +93,15 @@ private[commands] object DistinctPresence {
           raise_error(lit("Invalid count in signed DISTINCT projection"))
         ).otherwise(after).cast(LongType)
         val sign = when(before === 0L && nextCount > 0L, lit(1))
-          .when(before > 0L && nextCount === 0L, lit(-1)).otherwise(lit(0))
-        Some(deltas.join(prev, matchKeys, "left_outer").select(
-          (keys.map(deltas.col) :+ nextCount.as(CountColumn) :+ sign.as(SignColumn)): _*
-        ))
+          .when(before > 0L && nextCount === 0L, lit(-1))
+          .otherwise(lit(0))
+        Some(
+          deltas
+            .join(prev, matchKeys, "left_outer")
+            .select(
+              (keys.map(deltas.col) :+ nextCount.as(CountColumn) :+ sign.as(SignColumn)): _*
+            )
+        )
       }
     }
   }

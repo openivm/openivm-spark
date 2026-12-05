@@ -7241,7 +7241,7 @@ case class RefreshMaterializedViewCommand(
       var fusedScratchRecordedForCascade: Boolean        = false
       var materializedWindowAffectedView: Option[String] = None
       var cascadeProducedChanges: Boolean                = true
-      var exactStagedPublicCascade                      = false
+      var exactStagedPublicCascade                       = false
 
       // Write-ahead guard BEFORE the incremental MERGE program (the first
       // source-consuming MV write); abort before mutation if it can't be set.
@@ -7392,7 +7392,8 @@ case class RefreshMaterializedViewCommand(
               case None =>
                 val useStageStats = propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
                   layoutBatches.isEmpty && spark.sparkContext.getConf.getBoolean(
-                    "spark.openivm.refresh.stagedRowPresence.enabled", false
+                    "spark.openivm.refresh.stagedRowPresence.enabled",
+                    false
                   )
                 val unresolved = Vector.newBuilder[String]
                 val knownPresent = useStageStats && meta.sourceTables.exists { qualTable =>
@@ -8057,9 +8058,9 @@ case class RefreshMaterializedViewCommand(
                 stateLag.isEmpty && layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
                 spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) && (
                   (propagation.requiresDmlInterception && changeBatches.forall(_.isInstanceOf[StagingChangeBatch])) ||
-                  (propagation.requiresMvCdf && meta.refreshType == RefreshTypeCode.GroupRecompute &&
-                    cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
-                    CdfChangePropagation.tableHasCdf(spark, sqlIdent(mergeTargetId)))
+                    (propagation.requiresMvCdf && meta.refreshType == RefreshTypeCode.GroupRecompute &&
+                      cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
+                      CdfChangePropagation.tableHasCdf(spark, sqlIdent(mergeTargetId)))
                 )
               ) {
                 val recomputeSnapshot =
@@ -8307,7 +8308,7 @@ case class RefreshMaterializedViewCommand(
                 0L
               )
             } else if (countedProjection.isDefined) {
-              val rows = countedProjection.get
+              val rows      = countedProjection.get
               val temporary = s"openivm_count_projection_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
               rows.createOrReplaceTempView(temporary)
               sourceSnapshotTempViews += temporary
@@ -8326,7 +8327,9 @@ case class RefreshMaterializedViewCommand(
                   s"""MERGE INTO $target v USING $stage d ON $on
                      |WHEN MATCHED AND d.$count = 0 THEN DELETE
                      |WHEN MATCHED THEN UPDATE SET $count = d.$count
-                     |WHEN NOT MATCHED AND d.$count > 0 THEN INSERT (${columns.mkString(", ")}) VALUES ($values)""".stripMargin,
+                     |WHEN NOT MATCHED AND d.$count > 0 THEN INSERT (${columns.mkString(
+                      ", "
+                    )}) VALUES ($values)""".stripMargin,
                   if (staged) 2 else 0
                 )
               }
@@ -8749,13 +8752,18 @@ case class RefreshMaterializedViewCommand(
                 !rewritten.hasRunningWindowProgram
               val rewrittenSql = rewritten.statements.map(SparkRefreshRewriter.stripExecutionMarker)
               if (
-                profile.isActive && optimizeWindowRecompute && rewrittenSql.exists(isWholeWindowDeleteSql(_, mergeTargetId))
+                profile.isActive && optimizeWindowRecompute && rewrittenSql.exists(
+                  isWholeWindowDeleteSql(_, mergeTargetId)
+                )
               )
                 profile.appendStep("window_recompute_scope", "compiled_scope=whole_target", 0L)
               lazy val cdfRankedWindowAppend =
                 !propagation.requiresDmlInterception && propagation.requiresMvCdf && meta.sourceTables.size > 1 &&
                   cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
-                  cdfChangeBatches.map(_.baseTable.toLowerCase(java.util.Locale.ROOT)).distinct.size == cdfChangeBatches.size &&
+                  cdfChangeBatches
+                    .map(_.baseTable.toLowerCase(java.util.Locale.ROOT))
+                    .distinct
+                    .size == cdfChangeBatches.size &&
                   sourceDeltaShape.values.forall(_ == DeltaShape.InsertOnly) && refreshResolvedPins.isEmpty &&
                   CdfChangePropagation.tableHasCdf(spark, sqlIdent(mergeTargetId))
               val rankedWindowMerge =
@@ -9088,508 +9096,514 @@ case class RefreshMaterializedViewCommand(
               val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else None
               if (terminalMerge.isDefined) {
                 withPlanTimeBroadcastDisabled {
-                  executeSqlAt(terminalMerge.get, 2, sourceIndex = Some(2),
-                    sourceDispatchRule = "terminal-current-diff-merge@1")
+                  executeSqlAt(
+                    terminalMerge.get,
+                    2,
+                    sourceIndex = Some(2),
+                    sourceDispatchRule = "terminal-current-diff-merge@1"
+                  )
                 }
                 cascadeProducedChanges = false
                 profile.appendStep("terminal_current_diff_merge", "", 0L)
-              } else rewritten.statements.zipWithIndex.foreach { case (stmt, idx) =>
-                val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
-                val skipDeleteMerge =
-                  SparkRefreshRewriter.isSimpleProjectionDeleteMerge(stmt) && !hasNonAppendRows
-                val skipWindowPartitionAux =
-                  windowSuffixSafe && isWindowPartitionAuxSql(sql)
-                val skipWindowPartitionDelete =
-                  windowSuffixSafe && isWindowPartitionDeleteSql(sql, mergeTargetId)
-                val skipWindowPartitionInsert =
-                  windowSuffixSafe && isWindowPartitionInsertSql(sql, mergeTargetId)
-                val replaceWithWindowSuffixCascadeCtas =
-                  windowSuffixEmitsCascade && !windowSuffixCascadeWritten &&
-                    SparkRefreshRewriter.extractViewDeltaCtasBody(sql, viewDeltaPath).isDefined
-                val skipBoundedRankAux =
-                  boundedRankInsertSql.isDefined && isWindowPartitionAuxSql(sql)
-                val replaceWithBoundedRankInsert =
-                  boundedRankInsertSql.isDefined && isWindowPartitionInsertSql(sql, mergeTargetId)
-                val skipWindowSinglePassDelete =
-                  (isWindowPartitionDeleteSql(sql, mergeTargetId) ||
-                    isWholeWindowDeleteSql(sql, mergeTargetId)) &&
-                    (windowSinglePassPlan.isDefined || windowCascadeMergePlan.isDefined)
-                val replaceWithWindowCascadeMerge =
-                  isWindowPartitionInsertSql(sql, mergeTargetId) && windowCascadeMergePlan.isDefined
-                val replaceWithWindowSinglePassInsert =
-                  isWindowPartitionInsertSql(sql, mergeTargetId) && windowSinglePassPlan.isDefined
-                val materializeWindowAffectedKeys =
-                  windowCascadeMergeShape.exists(_.affectedStmtIdx.contains(idx))
-                // Under CDF propagation downstream MVs read the target's own change feed, and the
-                // signed snapshot is recorded for them only under DML interception. The plain
-                // delete+insert program reads it nowhere after the target write either.
-                val plainCdfWindowProgram =
-                  propagation.requiresMvCdf && windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty &&
-                    windowCascadeMergePlan.isEmpty && deferredWindowTargetSql.isEmpty && !windowSuffixSafe &&
-                    keyedWindowMerge.isEmpty
-                val skipRedundantCdfWindowCascade =
-                  !propagation.requiresDmlInterception &&
-                    (windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) || plainCdfWindowProgram) &&
-                    idx == windowCascadeCtasIdx &&
-                    isRawWindowSnapshotCtas(sql, viewDeltaPath, globalWindowSnapshotTarget)
+              } else
+                rewritten.statements.zipWithIndex.foreach { case (stmt, idx) =>
+                  val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
+                  val skipDeleteMerge =
+                    SparkRefreshRewriter.isSimpleProjectionDeleteMerge(stmt) && !hasNonAppendRows
+                  val skipWindowPartitionAux =
+                    windowSuffixSafe && isWindowPartitionAuxSql(sql)
+                  val skipWindowPartitionDelete =
+                    windowSuffixSafe && isWindowPartitionDeleteSql(sql, mergeTargetId)
+                  val skipWindowPartitionInsert =
+                    windowSuffixSafe && isWindowPartitionInsertSql(sql, mergeTargetId)
+                  val replaceWithWindowSuffixCascadeCtas =
+                    windowSuffixEmitsCascade && !windowSuffixCascadeWritten &&
+                      SparkRefreshRewriter.extractViewDeltaCtasBody(sql, viewDeltaPath).isDefined
+                  val skipBoundedRankAux =
+                    boundedRankInsertSql.isDefined && isWindowPartitionAuxSql(sql)
+                  val replaceWithBoundedRankInsert =
+                    boundedRankInsertSql.isDefined && isWindowPartitionInsertSql(sql, mergeTargetId)
+                  val skipWindowSinglePassDelete =
+                    (isWindowPartitionDeleteSql(sql, mergeTargetId) ||
+                      isWholeWindowDeleteSql(sql, mergeTargetId)) &&
+                      (windowSinglePassPlan.isDefined || windowCascadeMergePlan.isDefined)
+                  val replaceWithWindowCascadeMerge =
+                    isWindowPartitionInsertSql(sql, mergeTargetId) && windowCascadeMergePlan.isDefined
+                  val replaceWithWindowSinglePassInsert =
+                    isWindowPartitionInsertSql(sql, mergeTargetId) && windowSinglePassPlan.isDefined
+                  val materializeWindowAffectedKeys =
+                    windowCascadeMergeShape.exists(_.affectedStmtIdx.contains(idx))
+                  // Under CDF propagation downstream MVs read the target's own change feed, and the
+                  // signed snapshot is recorded for them only under DML interception. The plain
+                  // delete+insert program reads it nowhere after the target write either.
+                  val plainCdfWindowProgram =
+                    propagation.requiresMvCdf && windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty &&
+                      windowCascadeMergePlan.isEmpty && deferredWindowTargetSql.isEmpty && !windowSuffixSafe &&
+                      keyedWindowMerge.isEmpty
+                  val skipRedundantCdfWindowCascade =
+                    !propagation.requiresDmlInterception &&
+                      (windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) || plainCdfWindowProgram) &&
+                      idx == windowCascadeCtasIdx &&
+                      isRawWindowSnapshotCtas(sql, viewDeltaPath, globalWindowSnapshotTarget)
 
-                val cacheWindowSinglePassSnapshot =
-                  isWindowNewSnapshotCreateSql(sql) &&
-                    windowSinglePassPlan.isDefined &&
-                    !useCascadeFirstWindowPlan &&
-                    FeatureGate.windowSnapshotCacheEnabled(spark)
+                  val cacheWindowSinglePassSnapshot =
+                    isWindowNewSnapshotCreateSql(sql) &&
+                      windowSinglePassPlan.isDefined &&
+                      !useCascadeFirstWindowPlan &&
+                      FeatureGate.windowSnapshotCacheEnabled(spark)
 
-                val atomicApply = atomicAggregateApply.filter(_._1 == idx).map(_._2).filter { candidate =>
-                  val current = spark.table(quoteCol(candidate.recompute)).queryExecution.optimizedPlan
-                  val keys    = current.output.filter(a => candidate.keys.contains(a.name))
-                  keys.size == candidate.keys.size && keys.forall(a => CdfNetChangeGrouping.lossless(a.dataType)) &&
-                  current.distinctKeys.exists(_.forall(key => keys.exists(_.semanticEquals(key))))
-                }
-
-                if (cdfAppendWinners.exists(_.deleteIdxs.contains(idx))) {
-                  // Deferred: the stored winners are read before any target write, and a
-                  // fallback replays these deletes ahead of the original insert.
-                  deferredCdfAppendDeletes += idx -> sql
-                  logSkippedStmt(idx, "window_cdf_append_delete_deferred")
-                } else if (cdfAppendWinners.exists(_.insertIdx == idx)) {
-                  val plan   = cdfAppendWinners.get
-                  val target = MvCommandHelper.sqlIdent(mergeTargetId)
-                  def replayOriginalProgram(reason: String): Unit = {
-                    RefreshPerf.emit(
-                      refreshId,
-                      viewLabel,
-                      "fast_path",
-                      s"outcome='window_cdf_append_fallback' reason='$reason'"
-                    )
-                    deferredCdfAppendDeletes.sortBy(_._1).foreach { case (deleteIdx, deleteSql) =>
-                      withPlanTimeBroadcastDisabled {
-                        executeSqlAt(deleteSql, deleteIdx, sourceIndex = Some(deleteIdx))
-                      }
-                    }
-                    executeSqlAt(sql, idx, sourceIndex = Some(idx))
+                  val atomicApply = atomicAggregateApply.filter(_._1 == idx).map(_._2).filter { candidate =>
+                    val current = spark.table(quoteCol(candidate.recompute)).queryExecution.optimizedPlan
+                    val keys    = current.output.filter(a => candidate.keys.contains(a.name))
+                    keys.size == candidate.keys.size && keys.forall(a => CdfNetChangeGrouping.lossless(a.dataType)) &&
+                    current.distinctKeys.exists(_.forall(key => keys.exists(_.semanticEquals(key))))
                   }
-                  val retracted = executeSqlRowsAt(
-                    s"SELECT 1 FROM ${quoteCol(plan.sourceDeltaView)} " +
-                      s"WHERE ${quoteCol(CdfChangePropagation.SignColumn)} < 0 LIMIT 1",
-                    idx
-                  ).nonEmpty
-                  if (retracted) replayOriginalProgram("retraction")
-                  else {
-                    plan.deltaRows.createOrReplaceTempView(plan.deltaName)
-                    sourceSnapshotTempViews += plan.deltaName
-                    executeSqlAt(s"CACHE TABLE ${quoteCol(plan.deltaName)}", idx)
-                    val keys     = plan.shape.keys.map(quoteCol)
-                    val keyMatch = keys.map(key => s"t.$key <=> d.$key").mkString(" AND ")
-                    executeSqlAt(
-                      s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.storedName)} AS SELECT t.* FROM $target t " +
-                        s"WHERE EXISTS (SELECT 1 FROM ${quoteCol(plan.deltaName)} d WHERE $keyMatch)",
-                      idx
-                    )
-                    sourceSnapshotTempViews += plan.storedName
-                    val storedColumn = quoteCol(plan.storedFlag)
-                    val bestBody = WindowRankOne.bestCandidatesSql(
-                      plan.shape,
-                      plan.columns,
-                      plan.storedName,
-                      plan.deltaName,
-                      storedColumn
-                    )
-                    executeSqlAt(s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.bestName)} AS $bestBody", idx)
-                    sourceSnapshotTempViews += plan.bestName
-                    executeSqlAt(s"CACHE TABLE ${quoteCol(plan.bestName)}", idx)
-                    val tiedKeys = executeSqlRowsAt(
-                      s"SELECT count(*) FROM (SELECT ${keys.mkString(", ")} FROM ${quoteCol(plan.bestName)} " +
-                        s"GROUP BY ${keys.mkString(", ")} HAVING count(*) > 1) openivm_tied_keys",
-                      idx
-                    ).head.getLong(0)
-                    if (tiedKeys > 0) replayOriginalProgram(s"tied_keys=$tiedKeys")
-                    else {
-                      val projection = plan.columns.map(quoteCol).mkString(", ")
-                      executeSqlAt(
-                        s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.changedName)} AS " +
-                          s"SELECT $projection FROM ${quoteCol(plan.bestName)} WHERE NOT $storedColumn",
-                        idx
-                      )
-                      sourceSnapshotTempViews += plan.changedName
-                      val changed = executeSqlRowsAt(s"SELECT 1 FROM ${quoteCol(plan.changedName)} LIMIT 1", idx)
-                      if (changed.nonEmpty) {
-                        withPlanTimeBroadcastDisabled {
-                          executeSqlAt(
-                            WindowRankOne.appendMergeSql(target, plan.columns, plan.shape, plan.changedName),
-                            idx
-                          )
-                        }
-                      }
+
+                  if (cdfAppendWinners.exists(_.deleteIdxs.contains(idx))) {
+                    // Deferred: the stored winners are read before any target write, and a
+                    // fallback replays these deletes ahead of the original insert.
+                    deferredCdfAppendDeletes += idx -> sql
+                    logSkippedStmt(idx, "window_cdf_append_delete_deferred")
+                  } else if (cdfAppendWinners.exists(_.insertIdx == idx)) {
+                    val plan   = cdfAppendWinners.get
+                    val target = MvCommandHelper.sqlIdent(mergeTargetId)
+                    def replayOriginalProgram(reason: String): Unit = {
                       RefreshPerf.emit(
                         refreshId,
                         viewLabel,
                         "fast_path",
-                        s"outcome='window_cdf_append_winners' changed=${changed.nonEmpty}"
+                        s"outcome='window_cdf_append_fallback' reason='$reason'"
+                      )
+                      deferredCdfAppendDeletes.sortBy(_._1).foreach { case (deleteIdx, deleteSql) =>
+                        withPlanTimeBroadcastDisabled {
+                          executeSqlAt(deleteSql, deleteIdx, sourceIndex = Some(deleteIdx))
+                        }
+                      }
+                      executeSqlAt(sql, idx, sourceIndex = Some(idx))
+                    }
+                    val retracted = executeSqlRowsAt(
+                      s"SELECT 1 FROM ${quoteCol(plan.sourceDeltaView)} " +
+                        s"WHERE ${quoteCol(CdfChangePropagation.SignColumn)} < 0 LIMIT 1",
+                      idx
+                    ).nonEmpty
+                    if (retracted) replayOriginalProgram("retraction")
+                    else {
+                      plan.deltaRows.createOrReplaceTempView(plan.deltaName)
+                      sourceSnapshotTempViews += plan.deltaName
+                      executeSqlAt(s"CACHE TABLE ${quoteCol(plan.deltaName)}", idx)
+                      val keys     = plan.shape.keys.map(quoteCol)
+                      val keyMatch = keys.map(key => s"t.$key <=> d.$key").mkString(" AND ")
+                      executeSqlAt(
+                        s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.storedName)} AS SELECT t.* FROM $target t " +
+                          s"WHERE EXISTS (SELECT 1 FROM ${quoteCol(plan.deltaName)} d WHERE $keyMatch)",
+                        idx
+                      )
+                      sourceSnapshotTempViews += plan.storedName
+                      val storedColumn = quoteCol(plan.storedFlag)
+                      val bestBody = WindowRankOne.bestCandidatesSql(
+                        plan.shape,
+                        plan.columns,
+                        plan.storedName,
+                        plan.deltaName,
+                        storedColumn
+                      )
+                      executeSqlAt(s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.bestName)} AS $bestBody", idx)
+                      sourceSnapshotTempViews += plan.bestName
+                      executeSqlAt(s"CACHE TABLE ${quoteCol(plan.bestName)}", idx)
+                      val tiedKeys = executeSqlRowsAt(
+                        s"SELECT count(*) FROM (SELECT ${keys.mkString(", ")} FROM ${quoteCol(plan.bestName)} " +
+                          s"GROUP BY ${keys.mkString(", ")} HAVING count(*) > 1) openivm_tied_keys",
+                        idx
+                      ).head.getLong(0)
+                      if (tiedKeys > 0) replayOriginalProgram(s"tied_keys=$tiedKeys")
+                      else {
+                        val projection = plan.columns.map(quoteCol).mkString(", ")
+                        executeSqlAt(
+                          s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.changedName)} AS " +
+                            s"SELECT $projection FROM ${quoteCol(plan.bestName)} WHERE NOT $storedColumn",
+                          idx
+                        )
+                        sourceSnapshotTempViews += plan.changedName
+                        val changed = executeSqlRowsAt(s"SELECT 1 FROM ${quoteCol(plan.changedName)} LIMIT 1", idx)
+                        if (changed.nonEmpty) {
+                          withPlanTimeBroadcastDisabled {
+                            executeSqlAt(
+                              WindowRankOne.appendMergeSql(target, plan.columns, plan.shape, plan.changedName),
+                              idx
+                            )
+                          }
+                        }
+                        RefreshPerf.emit(
+                          refreshId,
+                          viewLabel,
+                          "fast_path",
+                          s"outcome='window_cdf_append_winners' changed=${changed.nonEmpty}"
+                        )
+                      }
+                    }
+                  } else if (terminalUnionApply.isDefined && idx == 1) {
+                    withPlanTimeBroadcastDisabled {
+                      executeSqlAt(terminalUnionApply.get, idx)
+                    }
+                    profile.appendStep("terminal_union_apply", "", 0L)
+                  } else if (terminalUnionApply.isDefined && idx == 2) {
+                    logSkippedStmt(idx, "terminal_union_insert_skipped")
+                  } else if (atomicAggregateApplied.contains(idx)) {
+                    logSkippedStmt(idx, "atomic_group_recompute_upsert_skipped")
+                  } else if (signedGroupApply.exists(_.writeIndex == idx)) {
+                    val plan = signedGroupApply.get
+                    withPlanTimeBroadcastDisabled {
+                      executeSqlAt(plan.stage, idx + 2, sourceIndex = Some(idx + 2))
+                      executeSqlAt(
+                        plan.merge,
+                        idx,
+                        sourceIndex = Some(idx),
+                        sourceDispatchRule = "signed-group-recompute-apply@1"
                       )
                     }
-                  }
-                } else if (terminalUnionApply.isDefined && idx == 1) {
-                  withPlanTimeBroadcastDisabled {
-                    executeSqlAt(terminalUnionApply.get, idx)
-                  }
-                  profile.appendStep("terminal_union_apply", "", 0L)
-                } else if (terminalUnionApply.isDefined && idx == 2) {
-                  logSkippedStmt(idx, "terminal_union_insert_skipped")
-                } else if (atomicAggregateApplied.contains(idx)) {
-                  logSkippedStmt(idx, "atomic_group_recompute_upsert_skipped")
-                } else if (signedGroupApply.exists(_.writeIndex == idx)) {
-                  val plan = signedGroupApply.get
-                  withPlanTimeBroadcastDisabled {
-                    executeSqlAt(plan.stage, idx + 2, sourceIndex = Some(idx + 2))
+                    if (diagnosticsEnabled) logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx + 2)
+                    // The staged old/new rows are the exact signed replacement.
+                    // The count cleanup below can invalidate this if it deletes additional rows.
+                    exactStagedPublicCascade = publicAggregateVersionBeforeRefresh.nonEmpty &&
+                      spark.sparkContext.getConf
+                        .getBoolean("spark.openivm.refresh.reuseSignedGroupCascade.enabled", false)
+                    profile.appendStep("signed_group_apply", "", 0L)
+                  } else if (signedGroupApply.exists(_.writeIndex + 1 == idx)) {
+                    logSkippedStmt(idx, "signed_group_insert_fused")
+                  } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {
+                    // The signed stage was written before the target MERGE.
+                    ()
+                  } else if (atomicApply.isDefined) {
+                    withPlanTimeBroadcastDisabled {
+                      executeSqlAt(atomicApply.get.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
+                    }
+                    atomicAggregateApplied = Some(idx + 1)
+                  } else if (keyedMaxBy.exists(_.currentIndex == idx)) {
+                    val plan = keyedMaxBy.get
+                    sourceSnapshotTempViews ++= Seq(plan.currentName, plan.affectedName)
+                    plan.keys.createOrReplaceTempView(plan.affectedName)
+                    plan.current.createOrReplaceTempView(plan.currentName)
+                    profile.appendStep("max_by_keyed_recompute", s"statement=${idx + 1}", 0L)
+                  } else if (keyedMaxBy.exists(_.affectedIndex == idx)) {
+                    logSkippedStmt(idx, "max_by_current_diff_skipped")
+                  } else if (appendWinners.exists(_.affectedIdx == idx)) {
+                    val plan = appendWinners.get
+                    plan.deltaRows.createOrReplaceTempView(plan.deltaName)
+                    sourceSnapshotTempViews += plan.deltaName
+                    executeSqlAt(s"CACHE TABLE ${quoteCol(plan.deltaName)}", idx)
                     executeSqlAt(
-                      plan.merge,
-                      idx,
-                      sourceIndex = Some(idx),
-                      sourceDispatchRule = "signed-group-recompute-apply@1"
-                    )
-                  }
-                  if (diagnosticsEnabled) logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx + 2)
-                  // The staged old/new rows are the exact signed replacement.
-                  // The count cleanup below can invalidate this if it deletes additional rows.
-                  exactStagedPublicCascade = publicAggregateVersionBeforeRefresh.nonEmpty &&
-                    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.reuseSignedGroupCascade.enabled", false)
-                  profile.appendStep("signed_group_apply", "", 0L)
-                } else if (signedGroupApply.exists(_.writeIndex + 1 == idx)) {
-                  logSkippedStmt(idx, "signed_group_insert_fused")
-                } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {
-                  // The signed stage was written before the target MERGE.
-                  ()
-                } else if (atomicApply.isDefined) {
-                  withPlanTimeBroadcastDisabled {
-                    executeSqlAt(atomicApply.get.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
-                  }
-                  atomicAggregateApplied = Some(idx + 1)
-                } else if (keyedMaxBy.exists(_.currentIndex == idx)) {
-                  val plan = keyedMaxBy.get
-                  sourceSnapshotTempViews ++= Seq(plan.currentName, plan.affectedName)
-                  plan.keys.createOrReplaceTempView(plan.affectedName)
-                  plan.current.createOrReplaceTempView(plan.currentName)
-                  profile.appendStep("max_by_keyed_recompute", s"statement=${idx + 1}", 0L)
-                } else if (keyedMaxBy.exists(_.affectedIndex == idx)) {
-                  logSkippedStmt(idx, "max_by_current_diff_skipped")
-                } else if (appendWinners.exists(_.affectedIdx == idx)) {
-                  val plan = appendWinners.get
-                  plan.deltaRows.createOrReplaceTempView(plan.deltaName)
-                  sourceSnapshotTempViews += plan.deltaName
-                  executeSqlAt(s"CACHE TABLE ${quoteCol(plan.deltaName)}", idx)
-                  executeSqlAt(
-                    s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.affectedView)} AS " +
-                      s"SELECT DISTINCT ${quoteCol(plan.shape.keys.head)} FROM ${quoteCol(plan.deltaName)}",
-                    idx
-                  )
-                } else if (appendWinners.exists(_.newIdx == idx)) {
-                  val plan         = appendWinners.get
-                  val oldView      = s"openivm_old_${name.table}"
-                  val newView      = s"openivm_new_${name.table}"
-                  val storedColumn = quoteCol(plan.storedFlag)
-                  val bestBody =
-                    WindowRankOne.bestCandidatesSql(plan.shape, plan.columns, oldView, plan.deltaName, storedColumn)
-                  executeSqlAt(
-                    s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.bestName)} AS $bestBody",
-                    idx
-                  )
-                  sourceSnapshotTempViews += plan.bestName
-                  executeSqlAt(s"CACHE TABLE ${quoteCol(plan.bestName)}", idx)
-                  val key = quoteCol(plan.shape.keys.head)
-                  val tiedKeyCount = executeSqlRowsAt(
-                    s"SELECT count(*) FROM (SELECT $key FROM ${quoteCol(plan.bestName)} " +
-                      s"GROUP BY $key HAVING count(*) > 1) openivm_tied_keys",
-                    idx
-                  ).head.getLong(0)
-                  if (tiedKeyCount > 0) {
-                    RefreshPerf.emit(
-                      refreshId,
-                      viewLabel,
-                      "fast_path",
-                      s"outcome='window_append_tie_fallback' tied_keys=$tiedKeyCount"
-                    )
-                    executeSqlAt(sql, idx, sourceIndex = Some(idx))
-                  } else {
-                    RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_append_winners'")
-                    if (cdfRankedWindowAppend) profile.appendStep("window_cdf_multi_source_append", "", 0L)
-                    val projection = plan.columns.map(quoteCol).mkString(", ")
-                    executeSqlAt(
-                      s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(newView)} AS " +
-                        s"SELECT $projection FROM ${quoteCol(plan.bestName)} WHERE NOT $storedColumn",
+                      s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.affectedView)} AS " +
+                        s"SELECT DISTINCT ${quoteCol(plan.shape.keys.head)} FROM ${quoteCol(plan.deltaName)}",
                       idx
                     )
-                    appendWinnerMerge = Some(
-                      WindowRankOne.appendMergeSql(
-                        MvCommandHelper.sqlIdent(mergeTargetId),
-                        plan.columns,
-                        plan.shape,
-                        newView
-                      )
+                  } else if (appendWinners.exists(_.newIdx == idx)) {
+                    val plan         = appendWinners.get
+                    val oldView      = s"openivm_old_${name.table}"
+                    val newView      = s"openivm_new_${name.table}"
+                    val storedColumn = quoteCol(plan.storedFlag)
+                    val bestBody =
+                      WindowRankOne.bestCandidatesSql(plan.shape, plan.columns, oldView, plan.deltaName, storedColumn)
+                    executeSqlAt(
+                      s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.bestName)} AS $bestBody",
+                      idx
                     )
-                  }
-                } else if (keyedWindowMerge.exists(_.skippedStatements.contains(idx))) {
-                  logSkippedStmt(idx, "window_keyed_merge_replaces_write")
-                } else if (keyedWindowMerge.exists(_.insertIdx == idx)) {
-                  val plan = keyedWindowMerge.get
-                  withPlanTimeBroadcastDisabled {
-                    executeSqlAt(appendWinnerMerge.getOrElse(plan.sql), idx)
-                  }
-                  cascadeProducedChanges = false
-                  RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_keyed_merge'")
-                } else if (skipCdfWindowRefresh) {
-                  logSkippedStmt(idx, "window_cdf_net_zero_skipped")
-                } else if (materializeWindowAffectedKeys) {
-                  executeSqlAt(refinedWindowAffectedSql.getOrElse(sql), idx)
-                  val shape = windowCascadeMergeShape.get
-                  activateMaterializedWindowKeys(shape, idx)
-                } else if (skipDeleteMerge) {
-                  logInfo(
-                    s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                      "outcome='skip_simple_projection_delete_merge' reason='no_negative_rows'"
-                  )
-                  logSkippedStmt(idx, "merge_skipped")
-                } else if (replaceWithWindowSuffixCascadeCtas) {
-                  withPlanTimeBroadcastDisabled {
-                    executeSqlAt(windowSuffixSql.get.viewDeltaCtasSql, idx)
-                  }
-                  windowSuffixCascadeWritten = true
-                  logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx)
-                } else if (skipWindowPartitionAux) {
-                  logSkippedStmt(idx, "window_suffix_aux_skipped")
-                } else if (skipWindowPartitionDelete) {
-                  logSkippedStmt(idx, "window_suffix_delete_skipped")
-                } else if (skipWindowPartitionInsert) {
-                  RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_suffix_skip'")
-                  logInfo(
-                    s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                      "outcome='window_suffix_skip' reason='append_only_strict_suffix' " +
-                      s"emits_cascade_view_delta='$windowSuffixEmitsCascade'"
-                  )
-                  if (windowSuffixEmitsCascade && !windowSuffixCascadeWritten) {
+                    sourceSnapshotTempViews += plan.bestName
+                    executeSqlAt(s"CACHE TABLE ${quoteCol(plan.bestName)}", idx)
+                    val key = quoteCol(plan.shape.keys.head)
+                    val tiedKeyCount = executeSqlRowsAt(
+                      s"SELECT count(*) FROM (SELECT $key FROM ${quoteCol(plan.bestName)} " +
+                        s"GROUP BY $key HAVING count(*) > 1) openivm_tied_keys",
+                      idx
+                    ).head.getLong(0)
+                    if (tiedKeyCount > 0) {
+                      RefreshPerf.emit(
+                        refreshId,
+                        viewLabel,
+                        "fast_path",
+                        s"outcome='window_append_tie_fallback' tied_keys=$tiedKeyCount"
+                      )
+                      executeSqlAt(sql, idx, sourceIndex = Some(idx))
+                    } else {
+                      RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_append_winners'")
+                      if (cdfRankedWindowAppend) profile.appendStep("window_cdf_multi_source_append", "", 0L)
+                      val projection = plan.columns.map(quoteCol).mkString(", ")
+                      executeSqlAt(
+                        s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(newView)} AS " +
+                          s"SELECT $projection FROM ${quoteCol(plan.bestName)} WHERE NOT $storedColumn",
+                        idx
+                      )
+                      appendWinnerMerge = Some(
+                        WindowRankOne.appendMergeSql(
+                          MvCommandHelper.sqlIdent(mergeTargetId),
+                          plan.columns,
+                          plan.shape,
+                          newView
+                        )
+                      )
+                    }
+                  } else if (keyedWindowMerge.exists(_.skippedStatements.contains(idx))) {
+                    logSkippedStmt(idx, "window_keyed_merge_replaces_write")
+                  } else if (keyedWindowMerge.exists(_.insertIdx == idx)) {
+                    val plan = keyedWindowMerge.get
                     withPlanTimeBroadcastDisabled {
-                      executeSql(windowSuffixSql.get.viewDeltaCtasSql)
+                      executeSqlAt(appendWinnerMerge.getOrElse(plan.sql), idx)
+                    }
+                    cascadeProducedChanges = false
+                    RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_keyed_merge'")
+                  } else if (skipCdfWindowRefresh) {
+                    logSkippedStmt(idx, "window_cdf_net_zero_skipped")
+                  } else if (materializeWindowAffectedKeys) {
+                    executeSqlAt(refinedWindowAffectedSql.getOrElse(sql), idx)
+                    val shape = windowCascadeMergeShape.get
+                    activateMaterializedWindowKeys(shape, idx)
+                  } else if (skipDeleteMerge) {
+                    logInfo(
+                      s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                        "outcome='skip_simple_projection_delete_merge' reason='no_negative_rows'"
+                    )
+                    logSkippedStmt(idx, "merge_skipped")
+                  } else if (replaceWithWindowSuffixCascadeCtas) {
+                    withPlanTimeBroadcastDisabled {
+                      executeSqlAt(windowSuffixSql.get.viewDeltaCtasSql, idx)
                     }
                     windowSuffixCascadeWritten = true
                     logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx)
-                  }
-                  withPlanTimeBroadcastDisabled {
-                    executeSqlAt(
-                      if (windowSuffixEmitsCascade) windowSuffixSql.get.insertFromViewDeltaSql
-                      else windowSuffixSql.get.insertSql,
-                      idx
+                  } else if (skipWindowPartitionAux) {
+                    logSkippedStmt(idx, "window_suffix_aux_skipped")
+                  } else if (skipWindowPartitionDelete) {
+                    logSkippedStmt(idx, "window_suffix_delete_skipped")
+                  } else if (skipWindowPartitionInsert) {
+                    RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_suffix_skip'")
+                    logInfo(
+                      s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                        "outcome='window_suffix_skip' reason='append_only_strict_suffix' " +
+                        s"emits_cascade_view_delta='$windowSuffixEmitsCascade'"
                     )
-                  }
-                } else if (skipBoundedRankAux) {
-                  logSkippedStmt(idx, "bounded_rank_aux_skipped")
-                } else if (replaceWithBoundedRankInsert) {
-                  RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='bounded_rank_topk'")
-                  logInfo(
-                    s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                      "outcome='bounded_rank_topk' reason='topk_rank_partition_recompute'"
-                  )
-                  withPlanTimeBroadcastDisabled {
-                    executeSqlAt(boundedRankInsertSql.get, idx)
-                  }
-                } else if (skipWindowSinglePassDelete) {
-                  windowCascadeMergePlan match {
-                    case Some(_) =>
-                      logInfo(
-                        s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                          "outcome='window_target_delete_deferred' reason='reuse_materialized_cascade'"
-                      )
-                    case None =>
-                      logSkippedStmt(idx, "window_replace_delete_skipped")
-                  }
-                } else if (replaceWithWindowCascadeMerge) {
-                  logInfo(
-                    s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                      "outcome='window_target_insert_deferred' reason='reuse_materialized_cascade'"
-                  )
-                } else if (replaceWithWindowSinglePassInsert) {
-                  windowSinglePassPlan.get match {
-                    case WindowSinglePassNoAffectedPartitions =>
-                      logSkippedStmt(idx, "window_replace_empty_skipped")
-                    case plan: WindowSinglePassWrite if useCascadeFirstWindowPlan =>
-                      deferredWindowTargetSql = Some(idx -> plan.cascadeSql)
-                      logInfo(
-                        s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                          "outcome='window_target_write_deferred' reason='reuse_cascade_snapshot'"
-                      )
-                    case plan: WindowSinglePassWrite =>
-                      RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_single_pass_replace'")
-                      logInfo(
-                        s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                          "outcome='window_single_pass_replace'"
-                      )
+                    if (windowSuffixEmitsCascade && !windowSuffixCascadeWritten) {
                       withPlanTimeBroadcastDisabled {
-                        if (propagation.requiresMvCdf)
-                          executeCdfWindowWrite(plan.directSql, idx, fullDomainCdfMerge = plan.fullDomainCdfMerge)
-                        else executeSqlAt(plan.directSql, idx, fullDomainCdfMerge = plan.fullDomainCdfMerge)
+                        executeSql(windowSuffixSql.get.viewDeltaCtasSql)
                       }
-                  }
-                } else if (skipRedundantCdfWindowCascade) {
-                  RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_target_cdf_cascade_skip'")
-                  logInfo(
-                    s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                      "outcome='window_target_cdf_cascade_skip' reason='target_cdf_is_downstream_feed'"
-                  )
-                  logSkippedStmt(idx, "window_target_cdf_cascade_skipped")
-                } else if (
-                  recomputeSnapshots.contains(idx) ||
-                  sharedMaxBySnapshots
-                    .get(idx)
-                    .exists(snapshot => SharedMaxByAggregateRule.canStageCurrent(spark, snapshot.body))
-                ) {
-                  val snapshot = recomputeSnapshots.getOrElse(idx, sharedMaxBySnapshots(idx))
-                  val dispatchRule =
-                    if (sharedMaxBySnapshots.contains(idx)) "stage-shared-max-by-current@1"
-                    else "stage-group-recompute-snapshot@1"
-                  val path     = s"$viewDeltaPath-recompute-$idx"
-                  val relation = s"delta.${quoteCol(path)}"
-                  recomputeSnapshotPaths += path
-                  withPlanTimeBroadcastDisabled {
-                    executeSqlAt(
-                      s"CREATE TABLE $relation USING DELTA AS ${snapshot.body}",
-                      idx,
-                      sourceIndex = Some(idx),
-                      sourceDispatchRule = dispatchRule
-                    )
-                  }
-                  executeSqlAt(
-                    s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(snapshot.name)} AS SELECT * FROM $relation",
-                    idx
-                  )
-                  sourceSnapshotTempViews += snapshot.name
-                } else {
-                  // Apply the per-statement plan-time broadcast disable to BOTH
-                  // statement shapes that wrap the full MV body, matching the
-                  // intent documented at `withPlanTimeBroadcastDisabled` above:
-                  //   (a) the view-delta CTAS (refresh stmt[0]) emitted by openivm
-                  //       under `force_view_delta_cascade=true` for
-                  //       JOIN_DELTA / AGGREGATE_GROUP / WINDOW_PARTITION / GROUP_RECOMPUTE
-                  //       cascade producers — this is the on-disk
-                  //       `CREATE OR REPLACE TABLE delta.`<viewDeltaPath>` USING
-                  //       DELTA AS WITH … <multi-source view-delta join> …` shape;
-                  //   (b) every openivm-emitted MERGE (recompute INSERT MERGE,
-                  //       value-equality DELETE MERGE, aggregate UPSERT MERGE).
-                  //
-                  // Without (a), a JOIN_DELTA MV over a SCD2-shaped join (e.g.
-                  // `gold.fact_market_history` joining `daily_market` × `dim_security`
-                  // on `CAST(dm_date AS TIMESTAMP) BETWEEN effective_timestamp
-                  // AND end_timestamp`) explodes through SCD2 multiplicity at
-                  // execution and trips Spark's 8 GiB BroadcastExchangeExec cap —
-                  // a deterministic failure that `dbt-spark-livy`'s `retry_all`
-                  // then loops on for hours.
-                  //
-                  // Without (b), Delta's MERGE rewrite (specifically its
-                  // "find affected target files" subquery) can broadcast the
-                  // outer view body even when the USING source itself is tiny.
-                  val isViewDeltaCtas =
-                    SparkRefreshRewriter.extractViewDeltaCtasBody(stmt, viewDeltaPath).isDefined
-                  if (SparkRefreshRewriter.isMergeStatement(sql) || isViewDeltaCtas) {
-                    withPlanTimeBroadcastDisabled {
-                      executeSqlAt(sql, idx, sourceIndex = Some(idx))
+                      windowSuffixCascadeWritten = true
+                      logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx)
                     }
-                  } else {
-                    executeSqlAt(sql, idx, sourceIndex = Some(idx))
-                  }
-                  if (isViewDeltaCtas && idx == windowCascadeCtasIdx) {
-                    val targetWritePending = windowCascadeMergePlan.nonEmpty || deferredWindowTargetSql.nonEmpty
-                    val hasNetChanges =
-                      !targetWritePending || buildWindowNetChangeProbeSql(spark, mergeTargetId, viewDeltaPath).forall {
-                        probeSql =>
-                          withPlanTimeBroadcastDisabled {
-                            val probeIdx = stmtCounter.getAndIncrement()
-                            executeSqlRowsAt(probeSql, probeIdx).nonEmpty
-                          }
-                      }
-                    if (hasNetChanges) {
-                      windowCascadeMergePlan.foreach { plan =>
-                        RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_cascade_merge'")
+                    withPlanTimeBroadcastDisabled {
+                      executeSqlAt(
+                        if (windowSuffixEmitsCascade) windowSuffixSql.get.insertFromViewDeltaSql
+                        else windowSuffixSql.get.insertSql,
+                        idx
+                      )
+                    }
+                  } else if (skipBoundedRankAux) {
+                    logSkippedStmt(idx, "bounded_rank_aux_skipped")
+                  } else if (replaceWithBoundedRankInsert) {
+                    RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='bounded_rank_topk'")
+                    logInfo(
+                      s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                        "outcome='bounded_rank_topk' reason='topk_rank_partition_recompute'"
+                    )
+                    withPlanTimeBroadcastDisabled {
+                      executeSqlAt(boundedRankInsertSql.get, idx)
+                    }
+                  } else if (skipWindowSinglePassDelete) {
+                    windowCascadeMergePlan match {
+                      case Some(_) =>
                         logInfo(
                           s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                            "outcome='window_cascade_merge' reason='reuse_materialized_cascade'"
+                            "outcome='window_target_delete_deferred' reason='reuse_materialized_cascade'"
                         )
-                        try {
-                          withPlanTimeBroadcastDisabled {
-                            executeSqlAt(plan.deleteSql, plan.deleteStmtIdx)
-                          }
-                          RefreshFailureInjection.maybeFailWindowCascadeInsert(spark)
-                          withPlanTimeBroadcastDisabled {
-                            executeSqlAt(plan.insertSql, plan.insertStmtIdx)
-                          }
-                        } catch {
-                          case targetError: Throwable =>
-                            try {
-                              withPlanTimeBroadcastDisabled {
-                                executeSqlAt(plan.deleteSql, plan.deleteStmtIdx)
-                                executeSqlAt(plan.restoreSql, plan.insertStmtIdx)
-                              }
-                              // The compensation restores the recorded rows at a new version;
-                              // record it so the next refresh does not mistake it for a state lag.
-                              MvCatalog.advance(spark, name, DeltaTableVersion.requireLatest(spark, meta.location))
-                              logInfo(
-                                s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                                  "outcome='window_cascade_compensated' reason='target_write_failed'"
-                              )
-                            } catch {
-                              case compensationError: Throwable =>
-                                preserveViewDeltaOnFailure = true
-                                targetError.addSuppressed(compensationError)
-                                logError(
-                                  s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                                    s"outcome='window_cascade_compensation_failed' cascade_path='$viewDeltaPath'",
-                                  compensationError
-                                )
-                            }
-                            throw targetError
-                        }
-                      }
-                      deferredWindowTargetSql.foreach { case (targetIdx, targetSql) =>
-                        RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_cascade_first_replace'")
+                      case None =>
+                        logSkippedStmt(idx, "window_replace_delete_skipped")
+                    }
+                  } else if (replaceWithWindowCascadeMerge) {
+                    logInfo(
+                      s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                        "outcome='window_target_insert_deferred' reason='reuse_materialized_cascade'"
+                    )
+                  } else if (replaceWithWindowSinglePassInsert) {
+                    windowSinglePassPlan.get match {
+                      case WindowSinglePassNoAffectedPartitions =>
+                        logSkippedStmt(idx, "window_replace_empty_skipped")
+                      case plan: WindowSinglePassWrite if useCascadeFirstWindowPlan =>
+                        deferredWindowTargetSql = Some(idx -> plan.cascadeSql)
                         logInfo(
                           s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                            "outcome='window_cascade_first_replace' reason='reuse_materialized_cascade_snapshot'"
+                            "outcome='window_target_write_deferred' reason='reuse_cascade_snapshot'"
+                        )
+                      case plan: WindowSinglePassWrite =>
+                        RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_single_pass_replace'")
+                        logInfo(
+                          s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                            "outcome='window_single_pass_replace'"
                         )
                         withPlanTimeBroadcastDisabled {
-                          executeSqlAt(targetSql, targetIdx)
+                          if (propagation.requiresMvCdf)
+                            executeCdfWindowWrite(plan.directSql, idx, fullDomainCdfMerge = plan.fullDomainCdfMerge)
+                          else executeSqlAt(plan.directSql, idx, fullDomainCdfMerge = plan.fullDomainCdfMerge)
                         }
-                      }
-                    } else {
-                      cascadeProducedChanges = false
-                      windowCascadeMergePlan.foreach { plan =>
-                        logSkippedStmt(plan.deleteStmtIdx, "window_cascade_noop_skipped")
-                        logSkippedStmt(plan.insertStmtIdx, "window_cascade_noop_skipped")
-                      }
-                      deferredWindowTargetSql.foreach { case (targetIdx, _) =>
-                        logSkippedStmt(targetIdx, "window_replace_noop_skipped")
-                      }
-                      RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_cascade_noop'")
-                      logInfo(
-                        s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                          "outcome='window_cascade_noop' reason='old_new_bags_equal'"
+                    }
+                  } else if (skipRedundantCdfWindowCascade) {
+                    RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_target_cdf_cascade_skip'")
+                    logInfo(
+                      s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                        "outcome='window_target_cdf_cascade_skip' reason='target_cdf_is_downstream_feed'"
+                    )
+                    logSkippedStmt(idx, "window_target_cdf_cascade_skipped")
+                  } else if (
+                    recomputeSnapshots.contains(idx) ||
+                    sharedMaxBySnapshots
+                      .get(idx)
+                      .exists(snapshot => SharedMaxByAggregateRule.canStageCurrent(spark, snapshot.body))
+                  ) {
+                    val snapshot = recomputeSnapshots.getOrElse(idx, sharedMaxBySnapshots(idx))
+                    val dispatchRule =
+                      if (sharedMaxBySnapshots.contains(idx)) "stage-shared-max-by-current@1"
+                      else "stage-group-recompute-snapshot@1"
+                    val path     = s"$viewDeltaPath-recompute-$idx"
+                    val relation = s"delta.${quoteCol(path)}"
+                    recomputeSnapshotPaths += path
+                    withPlanTimeBroadcastDisabled {
+                      executeSqlAt(
+                        s"CREATE TABLE $relation USING DELTA AS ${snapshot.body}",
+                        idx,
+                        sourceIndex = Some(idx),
+                        sourceDispatchRule = dispatchRule
                       )
                     }
-                    deferredWindowTargetSql = None
-                    materializedWindowAffectedView.foreach { affectedView =>
-                      try spark.catalog.uncacheTable(affectedView)
-                      catch { case _: Throwable => () }
-                      try spark.catalog.dropTempView(affectedView)
-                      catch { case _: Throwable => () }
+                    executeSqlAt(
+                      s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(snapshot.name)} AS SELECT * FROM $relation",
+                      idx
+                    )
+                    sourceSnapshotTempViews += snapshot.name
+                  } else {
+                    // Apply the per-statement plan-time broadcast disable to BOTH
+                    // statement shapes that wrap the full MV body, matching the
+                    // intent documented at `withPlanTimeBroadcastDisabled` above:
+                    //   (a) the view-delta CTAS (refresh stmt[0]) emitted by openivm
+                    //       under `force_view_delta_cascade=true` for
+                    //       JOIN_DELTA / AGGREGATE_GROUP / WINDOW_PARTITION / GROUP_RECOMPUTE
+                    //       cascade producers — this is the on-disk
+                    //       `CREATE OR REPLACE TABLE delta.`<viewDeltaPath>` USING
+                    //       DELTA AS WITH … <multi-source view-delta join> …` shape;
+                    //   (b) every openivm-emitted MERGE (recompute INSERT MERGE,
+                    //       value-equality DELETE MERGE, aggregate UPSERT MERGE).
+                    //
+                    // Without (a), a JOIN_DELTA MV over a SCD2-shaped join (e.g.
+                    // `gold.fact_market_history` joining `daily_market` × `dim_security`
+                    // on `CAST(dm_date AS TIMESTAMP) BETWEEN effective_timestamp
+                    // AND end_timestamp`) explodes through SCD2 multiplicity at
+                    // execution and trips Spark's 8 GiB BroadcastExchangeExec cap —
+                    // a deterministic failure that `dbt-spark-livy`'s `retry_all`
+                    // then loops on for hours.
+                    //
+                    // Without (b), Delta's MERGE rewrite (specifically its
+                    // "find affected target files" subquery) can broadcast the
+                    // outer view body even when the USING source itself is tiny.
+                    val isViewDeltaCtas =
+                      SparkRefreshRewriter.extractViewDeltaCtasBody(stmt, viewDeltaPath).isDefined
+                    if (SparkRefreshRewriter.isMergeStatement(sql) || isViewDeltaCtas) {
+                      withPlanTimeBroadcastDisabled {
+                        executeSqlAt(sql, idx, sourceIndex = Some(idx))
+                      }
+                    } else {
+                      executeSqlAt(sql, idx, sourceIndex = Some(idx))
                     }
-                    materializedWindowAffectedView = None
-                  }
-                  if (cacheWindowSinglePassSnapshot) {
-                    executeSqlAt(s"CACHE TABLE `openivm_new_${name.table.replace("`", "``")}`", idx)
-                  }
-                  // After any CTAS that wrote to the view-delta path, log a diagnostic
-                  // (multiplicity-sign counts + small JSON sample). Cheap: bounded to 8
-                  // rows. Gated by OPENIVM_REFRESH_DIAGNOSTICS=1.
-                  if (diagnosticsEnabled && sql.contains(s"`$viewDeltaPath`")) {
-                    logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx)
+                    if (isViewDeltaCtas && idx == windowCascadeCtasIdx) {
+                      val targetWritePending = windowCascadeMergePlan.nonEmpty || deferredWindowTargetSql.nonEmpty
+                      val hasNetChanges =
+                        !targetWritePending || buildWindowNetChangeProbeSql(spark, mergeTargetId, viewDeltaPath)
+                          .forall { probeSql =>
+                            withPlanTimeBroadcastDisabled {
+                              val probeIdx = stmtCounter.getAndIncrement()
+                              executeSqlRowsAt(probeSql, probeIdx).nonEmpty
+                            }
+                          }
+                      if (hasNetChanges) {
+                        windowCascadeMergePlan.foreach { plan =>
+                          RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_cascade_merge'")
+                          logInfo(
+                            s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                              "outcome='window_cascade_merge' reason='reuse_materialized_cascade'"
+                          )
+                          try {
+                            withPlanTimeBroadcastDisabled {
+                              executeSqlAt(plan.deleteSql, plan.deleteStmtIdx)
+                            }
+                            RefreshFailureInjection.maybeFailWindowCascadeInsert(spark)
+                            withPlanTimeBroadcastDisabled {
+                              executeSqlAt(plan.insertSql, plan.insertStmtIdx)
+                            }
+                          } catch {
+                            case targetError: Throwable =>
+                              try {
+                                withPlanTimeBroadcastDisabled {
+                                  executeSqlAt(plan.deleteSql, plan.deleteStmtIdx)
+                                  executeSqlAt(plan.restoreSql, plan.insertStmtIdx)
+                                }
+                                // The compensation restores the recorded rows at a new version;
+                                // record it so the next refresh does not mistake it for a state lag.
+                                MvCatalog.advance(spark, name, DeltaTableVersion.requireLatest(spark, meta.location))
+                                logInfo(
+                                  s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                                    "outcome='window_cascade_compensated' reason='target_write_failed'"
+                                )
+                              } catch {
+                                case compensationError: Throwable =>
+                                  preserveViewDeltaOnFailure = true
+                                  targetError.addSuppressed(compensationError)
+                                  logError(
+                                    s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                                      s"outcome='window_cascade_compensation_failed' cascade_path='$viewDeltaPath'",
+                                    compensationError
+                                  )
+                              }
+                              throw targetError
+                          }
+                        }
+                        deferredWindowTargetSql.foreach { case (targetIdx, targetSql) =>
+                          RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_cascade_first_replace'")
+                          logInfo(
+                            s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                              "outcome='window_cascade_first_replace' reason='reuse_materialized_cascade_snapshot'"
+                          )
+                          withPlanTimeBroadcastDisabled {
+                            executeSqlAt(targetSql, targetIdx)
+                          }
+                        }
+                      } else {
+                        cascadeProducedChanges = false
+                        windowCascadeMergePlan.foreach { plan =>
+                          logSkippedStmt(plan.deleteStmtIdx, "window_cascade_noop_skipped")
+                          logSkippedStmt(plan.insertStmtIdx, "window_cascade_noop_skipped")
+                        }
+                        deferredWindowTargetSql.foreach { case (targetIdx, _) =>
+                          logSkippedStmt(targetIdx, "window_replace_noop_skipped")
+                        }
+                        RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_cascade_noop'")
+                        logInfo(
+                          s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
+                            "outcome='window_cascade_noop' reason='old_new_bags_equal'"
+                        )
+                      }
+                      deferredWindowTargetSql = None
+                      materializedWindowAffectedView.foreach { affectedView =>
+                        try spark.catalog.uncacheTable(affectedView)
+                        catch { case _: Throwable => () }
+                        try spark.catalog.dropTempView(affectedView)
+                        catch { case _: Throwable => () }
+                      }
+                      materializedWindowAffectedView = None
+                    }
+                    if (cacheWindowSinglePassSnapshot) {
+                      executeSqlAt(s"CACHE TABLE `openivm_new_${name.table.replace("`", "``")}`", idx)
+                    }
+                    // After any CTAS that wrote to the view-delta path, log a diagnostic
+                    // (multiplicity-sign counts + small JSON sample). Cheap: bounded to 8
+                    // rows. Gated by OPENIVM_REFRESH_DIAGNOSTICS=1.
+                    if (diagnosticsEnabled && sql.contains(s"`$viewDeltaPath`")) {
+                      logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx)
+                    }
                   }
                 }
-              }
             }
 
             // For count-monoid refresh types, the openivm-emitted MERGE leaves
@@ -9640,8 +9654,10 @@ case class RefreshMaterializedViewCommand(
                             deleteSql,
                             ms
                           )
-                          if (exactStagedPublicCascade &&
-                            !(r.length == 1 && r.head.length == 1 && r.head.get(0) == 0L)) {
+                          if (
+                            exactStagedPublicCascade &&
+                            !(r.length == 1 && r.head.length == 1 && r.head.get(0) == 0L)
+                          ) {
                             exactStagedPublicCascade = false
                           }
                           r

@@ -43,7 +43,7 @@ class DistinctUnionSpec extends DistinctUnionScenarios with InterceptMode {
 
 class TerminalUnionRepairSpec extends IvmParitySpecBase("terminal-union-repair") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.QueryLogEnabledKey                      -> "true",
+    FeatureGate.QueryLogEnabledKey                     -> "true",
     "spark.openivm.refresh.terminalUnionApply.enabled" -> "true"
   )
 
@@ -67,9 +67,12 @@ class TerminalUnionRepairSpec extends IvmParitySpecBase("terminal-union-repair")
     refreshMv("repaired")
     assertMvCorrect("repaired", query)
 
-    val writes = sql("SHOW OPENIVM QUERY LOG").collect().filter(row =>
-      row.getAs[String]("category") == "rewritten_stmt" && row.getAs[String]("view_name").endsWith("repaired")
-    ).map(_.getAs[String]("sql_text"))
+    val writes = sql("SHOW OPENIVM QUERY LOG")
+      .collect()
+      .filter(row =>
+        row.getAs[String]("category") == "rewritten_stmt" && row.getAs[String]("view_name").endsWith("repaired")
+      )
+      .map(_.getAs[String]("sql_text"))
     withClue(writes.mkString("\n")) {
       writes.count(_.startsWith("MERGE INTO")) shouldBe 1
       writes.exists(_.contains("__openivm_replace_delete")) shouldBe true
@@ -97,9 +100,10 @@ class TerminalUnionRepairSpec extends IvmParitySpecBase("terminal-union-repair")
     refreshMv(view)
     assertMvCorrect(view, query)
 
-    val writes = sql("SHOW OPENIVM QUERY LOG").collect().filter(row =>
-      row.getAs[String]("category") == "rewritten_stmt" && row.getAs[String]("view_name").endsWith(view)
-    ).map(_.getAs[String]("sql_text"))
+    val writes = sql("SHOW OPENIVM QUERY LOG")
+      .collect()
+      .filter(row => row.getAs[String]("category") == "rewritten_stmt" && row.getAs[String]("view_name").endsWith(view))
+      .map(_.getAs[String]("sql_text"))
     withClue(writes.mkString("\n")) {
       writes.count(_.startsWith("MERGE INTO")) shouldBe 1
       writes.exists(_.contains("__openivm_replace_key_1")) shouldBe true

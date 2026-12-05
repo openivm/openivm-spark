@@ -935,13 +935,15 @@ object SparkRefreshRewriter {
     val affectedRef  = s"`${affectedName.replace("`", "``")}`"
     val relation     = s"(?:${quote(affectedName)}|${quote(affectedRef)})"
     val create       = s"(?is)^CREATE OR REPLACE TEMPORARY VIEW $relation AS\\s+SELECT DISTINCT\\b".r
-    if (create.findFirstIn(affected).isEmpty ||
-        !affected.trim.toLowerCase(java.util.Locale.ROOT).endsWith(" openivm_union_delta_keys") ||
-        !s"(?i)^DROP VIEW IF EXISTS $relation$$".r.pattern.matcher(normalized(drop)).matches()) return None
+    if (
+      create.findFirstIn(affected).isEmpty ||
+      !affected.trim.toLowerCase(java.util.Locale.ROOT).endsWith(" openivm_union_delta_keys") ||
+      !s"(?i)^DROP VIEW IF EXISTS $relation$$".r.pattern.matcher(normalized(drop)).matches()
+    ) return None
 
     val identifier = """(?:`(?:``|[^`])+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val target     = backtickMvName(targetName)
-    val remove = s"(?i)^MERGE INTO ${quote(target)} AS v USING $relation AS d ON (.+) WHEN MATCHED THEN DELETE$$".r
+    val remove     = s"(?i)^MERGE INTO ${quote(target)} AS v USING $relation AS d ON (.+) WHEN MATCHED THEN DELETE$$".r
     val comparison =
       s"(?i)^(?:\\( )?d\\.($identifier)\\s*(?:<=>|IS NOT DISTINCT FROM)\\s*v\\.($identifier)(?: \\))?$$".r
     val keys = normalized(delete) match {

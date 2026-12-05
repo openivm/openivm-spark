@@ -98,12 +98,15 @@ private[commands] object AppendOnlyProjection {
     val parser   = spark.sessionState.sqlParser
     val refs     = sources.map(source => parser.parseTableIdentifier(source) -> source)
     val weight   = "openivm_multiplicity"
-    if (countedSnapshot.exists { sql =>
+    if (
+      countedSnapshot.exists { sql =>
         // A recompute program can instead maintain counts when its physical snapshot
         // counts the same projected input bag. Do not infer this from column names.
         val keys = input.output.map(a => col(quoteIdent(a.name)))
-        val counted = StreamingDatasetAccess.ofRows(spark, input)
-          .groupBy(keys: _*).agg(count(lit(1)).as(DistinctPresence.CountColumn))
+        val counted = StreamingDatasetAccess
+          .ofRows(spark, input)
+          .groupBy(keys: _*)
+          .agg(count(lit(1)).as(DistinctPresence.CountColumn))
         def stripAliases(plan: LogicalPlan): LogicalPlan = {
           def attributes(expressions: Seq[NamedExpression]): Seq[NamedExpression] = expressions.map {
             case Alias(attribute: Attribute, _) => attribute
@@ -120,17 +123,22 @@ private[commands] object AppendOnlyProjection {
         }
         !stripAliases(counted.queryExecution.optimizedPlan)
           .sameResult(stripAliases(spark.sql(sql).queryExecution.optimizedPlan))
-      }) return None
-    rewriteInputs(input, allowUnion = true) { leaf =>
-      physicalTable(leaf).flatMap { id =>
-        refs.collectFirst { case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source }
-      }.flatMap { source =>
-        val delta = changeRows(spark, source)
-        val columns = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
-          delta.col(quoteIdent(weight)).cast(DecimalType(38, 0)).as(weight)
-        val plan = delta.select(columns: _*).queryExecution.analyzed
-        if (plan.output.dropRight(1).map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
       }
+    ) return None
+    rewriteInputs(input, allowUnion = true) { leaf =>
+      physicalTable(leaf)
+        .flatMap { id =>
+          refs.collectFirst {
+            case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source
+          }
+        }
+        .flatMap { source =>
+          val delta = changeRows(spark, source)
+          val columns = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
+            delta.col(quoteIdent(weight)).cast(DecimalType(38, 0)).as(weight)
+          val plan = delta.select(columns: _*).queryExecution.analyzed
+          if (plan.output.dropRight(1).map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
+        }
     }.map(StreamingDatasetAccess.ofRows(spark, _))
   } catch { case NonFatal(_) => None }
 
@@ -138,7 +146,9 @@ private[commands] object AppendOnlyProjection {
     import StagingDelta.OpTypes.{Insert, MvViewDelta}
 
     val staged = batches.collect { case batch: StagingChangeBatch => batch }
-    if (staged.size == batches.size && staged.forall(_.deltas.forall(d => d.opType == Insert || d.opType == MvViewDelta)))
+    if (
+      staged.size == batches.size && staged.forall(_.deltas.forall(d => d.opType == Insert || d.opType == MvViewDelta))
+    )
       staged.collect { case batch if batch.deltas.exists(_.opType == MvViewDelta) => batch.baseTable }
     else Seq.empty
   }

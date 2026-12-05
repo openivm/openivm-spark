@@ -20,10 +20,10 @@ class RuntimeEmptyDeltaSkipSpec extends IvmParitySpecBase("runtime-empty-delta-s
 
   override protected def extraSparkConf: Map[String, String] =
     Map(
-      FeatureGate.RuntimeEmptyDeltaSkipEnabledKey         -> "true",
-      FeatureGate.ProfileRefreshKey                       -> "true",
+      FeatureGate.RuntimeEmptyDeltaSkipEnabledKey       -> "true",
+      FeatureGate.ProfileRefreshKey                     -> "true",
       "spark.openivm.refresh.stagedRowPresence.enabled" -> "true",
-      "spark.databricks.delta.stats.collect"             -> "true"
+      "spark.databricks.delta.stats.collect"            -> "true"
     )
 
   describe("runtime empty-delta refresh skip") {
@@ -68,8 +68,10 @@ class RuntimeEmptyDeltaSkipSpec extends IvmParitySpecBase("runtime-empty-delta-s
       sql("INSERT INTO rteds_right VALUES (2)")
       val query = "SELECT id FROM rteds_left UNION ALL SELECT id FROM rteds_right"
       sql(s"CREATE MATERIALIZED VIEW rteds_union REFRESH POLICY INCREMENTAL STRICT AS $query")
-      val sources = MvCatalog.lookup(spark, TableIdentifier("rteds_union"))
-        .getOrElse(fail("rteds_union metadata missing")).sourceTables
+      val sources = MvCatalog
+        .lookup(spark, TableIdentifier("rteds_union"))
+        .getOrElse(fail("rteds_union metadata missing"))
+        .sourceTables
       sources.size shouldBe 2
       recordEmptyStage(sources.head, evolved = true)
       sql(s"INSERT INTO ${sources.last} VALUES (3)")
@@ -97,11 +99,15 @@ class RuntimeEmptyDeltaSkipSpec extends IvmParitySpecBase("runtime-empty-delta-s
   }
 
   private def presenceSteps(view: String): Seq[String] =
-    RefreshProfileCatalog.scanAll(spark).collect {
-      case row if row.viewName.split("\\.").last == view &&
-            Set("staged_delta_row_presence", "source_delta_presence_scan").contains(row.stepName) =>
-        row.stepName
-    }.toSeq
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .collect {
+        case row
+            if row.viewName.split("\\.").last == view &&
+              Set("staged_delta_row_presence", "source_delta_presence_scan").contains(row.stepName) =>
+          row.stepName
+      }
+      .toSeq
 
   private def mvRows(): Seq[Row] =
     spark.table("rteds_mv").select("id", "name").orderBy("id").collect().toSeq

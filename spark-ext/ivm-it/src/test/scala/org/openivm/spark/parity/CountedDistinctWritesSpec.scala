@@ -52,10 +52,10 @@ class CountedDistinctWritesCdfSpec extends CountedDistinctWritesScenarios with C
 abstract class CountedDistinctProjectionScenarios extends IvmParitySpecBase("counted-distinct-projection") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey                              -> "true",
-    FeatureGate.RuntimeEmptyDeltaSkipEnabledKey                -> "true",
-    FeatureGate.StateSyncAsyncEnabledKey                        -> "false",
-    "spark.openivm.refresh.countedDistinctWrites.enabled"       -> "true",
+    FeatureGate.ProfileRefreshKey                             -> "true",
+    FeatureGate.RuntimeEmptyDeltaSkipEnabledKey               -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                      -> "false",
+    "spark.openivm.refresh.countedDistinctWrites.enabled"     -> "true",
     "spark.openivm.refresh.countedDistinctProjection.enabled" -> "true"
   )
 
@@ -65,8 +65,8 @@ abstract class CountedDistinctProjectionScenarios extends IvmParitySpecBase("cou
     sql("INSERT INTO issue_first VALUES (1, 'keep'), (2, 'also keep'), (3, 'also keep')")
     sql("INSERT INTO issue_second VALUES (1, 'keep')")
     val query = "SELECT code FROM issue_first UNION SELECT code FROM issue_second"
-    val view = "union_issues"
-    val hash = "0123456789abcdef0123456789abcdef"
+    val view  = "union_issues"
+    val hash  = "0123456789abcdef0123456789abcdef"
     val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
     sql(s"CREATE MATERIALIZED VIEW $view $props REFRESH POLICY INCREMENTAL STRICT AS $query")
     val consumer = "union_issue_consumer"
@@ -75,16 +75,20 @@ abstract class CountedDistinctProjectionScenarios extends IvmParitySpecBase("cou
     sql("DELETE FROM issue_first WHERE id = 2")
     sql("INSERT INTO issue_second VALUES (2, 'keep'), (3, 'keep')")
     val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
-    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
+    val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
     steps.exists(s => s.stepName == "total_refresh" && s.detail.contains("refresh_type=GROUP_RECOMPUTE")) shouldBe true
     steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
     val statements = steps.filter(_.stepName == "execute_refresh_sql_stmt")
     statements.count(_.detail.contains("stmt_kind=merge")) shouldBe 1
     statements.exists(_.detail.contains("stmt_kind=view_delta_ctas")) shouldBe (modeLabel != "cdf")
     val backing = spark.read.format("delta").load(mvDataLocation(view))
-    val actual = backing.select("code", "openivm_distinct_count").collect().map { row =>
-      row.getString(0) -> row.getLong(1)
-    }.toMap
+    val actual = backing
+      .select("code", "openivm_distinct_count")
+      .collect()
+      .map { row =>
+        row.getString(0) -> row.getLong(1)
+      }
+      .toMap
     actual shouldBe Map("keep" -> 4L, "also keep" -> 1L)
     refreshMv(consumer)
     mvDataVersion(consumer) shouldBe consumerVersion
@@ -102,8 +106,8 @@ class CountedDistinctProjectionSpec extends CountedDistinctProjectionScenarios w
                   |  SELECT site, pool FROM profiles_a UNION ALL SELECT site, pool FROM profiles_b
                   |) SELECT DISTINCT upper(site) AS site, pool, 'current' AS category
                   |FROM profiles WHERE site IS NOT NULL""".stripMargin
-    val view = "union_profiles"
-    val hash = "0123456789abcdef0123456789abcdef"
+    val view  = "union_profiles"
+    val hash  = "0123456789abcdef0123456789abcdef"
     val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
     sql(s"CREATE MATERIALIZED VIEW $view $props REFRESH POLICY INCREMENTAL STRICT AS $query")
     val child = "union_profile_counts"
