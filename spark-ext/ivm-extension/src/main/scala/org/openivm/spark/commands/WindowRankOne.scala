@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Cast,
   DenseRank,
   EqualTo,
+  ExprId,
   Expression,
   Literal,
   NamedExpression,
@@ -67,8 +68,19 @@ private[commands] object WindowRankOne {
       case _ => return None
     }
 
+    // Spark places a select-list rename such as `k AS k` below the window, which then
+    // partitions and orders on the source attribute while the query exposes the alias.
+    val inputAliases = window.child match {
+      case project: Project =>
+        project.projectList.collect { case alias @ Alias(ref: Attribute, _) => alias.exprId -> ref }.toMap
+      case _ => Map.empty[ExprId, Attribute]
+    }
     def exposed(attribute: Attribute): Option[String] = {
-      val matches = plan.output.filter(output => atWindow(output, prefix).exists(_.exprId == attribute.exprId))
+      val matches = plan.output.filter { output =>
+        atWindow(output, prefix).exists { atRank =>
+          atRank.exprId == attribute.exprId || inputAliases.get(atRank.exprId).exists(_.exprId == attribute.exprId)
+        }
+      }
       if (matches.size == 1) Some(matches.head.name) else None
     }
     val outputKeys = partitionKeys.map(key => exposed(key).getOrElse(return None))

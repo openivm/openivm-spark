@@ -96,6 +96,55 @@ class WindowRankOneAppendedWinnersSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("recognizes keys renamed in the ranked select list and maintains them from appended rows") {
+    withSpark { spark =>
+      val suffix = UUID.randomUUID().toString.replace("-", "").take(8)
+      val src    = s"rank_alias_src_$suffix"
+      val target = s"rank_alias_target_$suffix"
+      // Spark plans `engagement_path AS engagement_path` below the window, so the window
+      // partitions on the source attribute while the query exposes the alias.
+      val query =
+        s"""SELECT receipt_time, engagement_path, customer_path, units FROM (
+           |  SELECT receipt_time, engagement_path AS engagement_path, customer_path, units,
+           |         ROW_NUMBER() OVER (PARTITION BY engagement_path, customer_path
+           |                            ORDER BY receipt_time DESC, units DESC NULLS LAST) AS rn
+           |  FROM $src
+           |) AS ranked WHERE rn = 1""".stripMargin
+      spark.sql(
+        s"CREATE TABLE $src (receipt_time INT, engagement_path STRING, customer_path STRING, units INT) USING DELTA"
+      )
+      spark.sql(
+        s"INSERT INTO $src VALUES (1, 'e1', 'c1', 5), (2, 'e1', 'c1', 3), (1, 'e2', 'c1', 1), (4, 'e1', 'c2', NULL)"
+      )
+      spark.sql(s"CREATE TABLE $target USING DELTA AS $query")
+      val appendedSql =
+        """SELECT * FROM VALUES (3, 'e1', 'c1', 1), (0, 'e2', 'c1', 9), (5, 'e3', 'c3', 2), (4, 'e1', 'c2', 7)
+          |AS t(receipt_time, engagement_path, customer_path, units)""".stripMargin
+      spark.sql(s"INSERT INTO $src $appendedSql")
+
+      val shape = WindowRankOne.recognize(spark, query).get
+      shape.keys shouldBe Seq("engagement_path", "customer_path")
+      val schema = spark.table(target).schema
+      WindowRankOne.mergeableSchema(schema, shape) shouldBe true
+      val deltaRows = WindowRankOne.appendedWinners(spark, query, shape, spark.sql(appendedSql)).get
+      deltaRows.createOrReplaceTempView("alias_delta")
+      spark.sql(
+        s"CREATE OR REPLACE TEMPORARY VIEW alias_stored AS SELECT t.* FROM $target t WHERE EXISTS " +
+          "(SELECT 1 FROM alias_delta d WHERE t.engagement_path <=> d.engagement_path AND t.customer_path <=> d.customer_path)"
+      )
+      val columns = schema.fieldNames.toSeq
+      val best    = WindowRankOne.bestCandidatesSql(shape, columns, "alias_stored", "alias_delta", "`is_stored`")
+      spark.sql(s"CREATE OR REPLACE TEMPORARY VIEW alias_best AS $best")
+      spark.sql(
+        "CREATE OR REPLACE TEMPORARY VIEW alias_changed AS " +
+          "SELECT receipt_time, engagement_path, customer_path, units FROM alias_best WHERE NOT `is_stored`"
+      )
+      spark.sql(WindowRankOne.appendMergeSql(target, columns, shape, "alias_changed"))
+
+      rows(spark, s"SELECT * FROM $target") shouldBe rows(spark, query)
+    }
+  }
+
   it("rejects shapes whose window input is not row-local over one source") {
     withSpark { spark =>
       val suffix = UUID.randomUUID().toString.replace("-", "").take(8)
