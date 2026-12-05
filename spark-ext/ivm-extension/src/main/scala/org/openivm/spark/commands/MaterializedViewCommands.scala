@@ -7942,31 +7942,17 @@ case class RefreshMaterializedViewCommand(
                     target.fields.map(f => f.name -> f.dataType).toSeq
                 }
               else None
-            lazy val signedGroupCandidate =
-              if (
-                meta.refreshType == RefreshTypeCode.GroupRecompute && propagation.requiresDmlInterception &&
-                preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
-                executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
-              ) SparkRefreshRewriter.signedGroupRecomputeApply(
-                rewritten.statements,
-                mergeTargetId,
-                name.table,
-                meta.location,
-                meta.lastVersion,
-                viewDeltaPath,
-                spark.table(sqlIdent(mergeTargetId)).columns.toSeq
-              )
-              else None
             val appendDistinctUnion =
               if (
                 meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
-                spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.DistinctUnionEnabledKey, false) && batchInsertOnly
+                spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.DistinctUnionEnabledKey, false) &&
+                propagation.requiresDmlInterception && batchInsertOnly && preparedSourceAdvance.isEmpty &&
+                stateLag.isEmpty && layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty
               )
                 for {
-                  plan <- signedGroupCandidate
-                  query <- SparkRefreshRewriter.distinctGroupSnapshot(rewritten.statements(plan.newIndex), name.table, plan.scope)
+                  query <- SparkRefreshRewriter.distinctGroupSnapshot(rewritten.statements, name.table)
                   rows <- AppendOnlyProjection.distinctUnion(
-                    spark, meta.querySql, query, meta.sourceTables, plan.keys, spark.table(sqlIdent(mergeTargetId))
+                    spark, meta.querySql, query, meta.sourceTables, spark.table(sqlIdent(mergeTargetId))
                   )
                 } yield rows
               else None
@@ -8601,8 +8587,13 @@ case class RefreshMaterializedViewCommand(
               val signedGroupApply =
                 if (
                   spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.signedGroupApply.enabled", false) &&
-                  recomputeSnapshots.isEmpty
-                ) signedGroupCandidate
+                  meta.refreshType == RefreshTypeCode.GroupRecompute && propagation.requiresDmlInterception &&
+                  recomputeSnapshots.isEmpty && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
+                  layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
+                ) SparkRefreshRewriter.signedGroupRecomputeApply(
+                  rewrittenSql, mergeTargetId, name.table, meta.location, meta.lastVersion, viewDeltaPath,
+                  spark.table(sqlIdent(mergeTargetId)).columns.toSeq
+                )
                 else None
               val atomicAggregateApply =
                 if (
