@@ -8613,6 +8613,17 @@ case class RefreshMaterializedViewCommand(
                 if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
+              val signedGroupApply =
+                if (
+                  spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.signedGroupApply.enabled", false) &&
+                  meta.refreshType == RefreshTypeCode.GroupRecompute && propagation.requiresDmlInterception &&
+                  recomputeSnapshots.isEmpty && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
+                  layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
+                ) SparkRefreshRewriter.signedGroupRecomputeApply(
+                  rewrittenSql, mergeTargetId, name.table, meta.location, meta.lastVersion, viewDeltaPath,
+                  spark.table(sqlIdent(mergeTargetId)).columns.toSeq
+                )
+                else None
               val atomicAggregateApply =
                 if (
                   meta.refreshType == RefreshTypeCode.AggregateGroup && propagation.requiresDmlInterception &&
@@ -8982,6 +8993,24 @@ case class RefreshMaterializedViewCommand(
                   }
                 } else if (atomicAggregateApplied.contains(idx)) {
                   logSkippedStmt(idx, "atomic_group_recompute_upsert_skipped")
+                } else if (signedGroupApply.exists(_.writeIndex == idx)) {
+                  val plan = signedGroupApply.get
+                  withPlanTimeBroadcastDisabled {
+                    executeSqlAt(plan.stage, idx + 2, sourceIndex = Some(idx + 2))
+                    executeSqlAt(
+                      plan.merge,
+                      idx,
+                      sourceIndex = Some(idx),
+                      sourceDispatchRule = "signed-group-recompute-apply@1"
+                    )
+                  }
+                  if (diagnosticsEnabled) logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx + 2)
+                  profile.appendStep("signed_group_apply", "", 0L)
+                } else if (signedGroupApply.exists(_.writeIndex + 1 == idx)) {
+                  logSkippedStmt(idx, "signed_group_insert_fused")
+                } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {
+                  // The signed stage was written before the target MERGE.
+                  ()
                 } else if (atomicApply.isDefined) {
                   withPlanTimeBroadcastDisabled {
                     executeSqlAt(atomicApply.get.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
