@@ -8001,18 +8001,44 @@ case class RefreshMaterializedViewCommand(
               } else None
 
             val leftJoinRepair =
-              if (appendOnlyProjection.isEmpty &&
-                meta.refreshType == RefreshTypeCode.SimpleProjection &&
-                spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
-                propagation.requiresDmlInterception &&
-                preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
-                executionSnapshotPinsByQualified.isEmpty
-              ) {
-                for {
-                  source <- SparkRefreshRewriter.leftJoinRepairSource(rewritten.statements, viewDeltaPath)
-                  keys   <- LeftJoinAffectedKeys.query(spark, meta.querySql, meta.sourceTables, byTable.keySet, source)
-                  if meta.lastVersion >= 0L
-                } yield {
+              if (spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false)) {
+                val rejection =
+                  if (meta.refreshType != RefreshTypeCode.SimpleProjection) Some("refresh_type")
+                  else if (appendOnlyProjection.nonEmpty) Some("append_only_projection")
+                  else if (!propagation.requiresDmlInterception) Some("change_feed")
+                  else if (preparedSourceAdvance.nonEmpty) Some("source_advance")
+                  else if (stateLag.nonEmpty) Some("state_lag")
+                  else if (layoutBatches.nonEmpty) Some("layout_batch")
+                  else if (executionSnapshotPinsByQualified.nonEmpty) Some("snapshot_pin")
+                  else if (meta.lastVersion < 0L) Some("target_version")
+                  else None
+                val repair = for {
+                  _ <- rejection.toLeft(())
+                  source <- SparkRefreshRewriter
+                    .leftJoinRepairSource(rewritten.statements, viewDeltaPath)
+                    .toRight("compiled_shape")
+                  keys <- LeftJoinAffectedKeys
+                    .query(spark, meta.querySql, meta.sourceTables, byTable.keySet, source)
+                    .toRight("join_shape")
+                } yield source -> keys
+
+                profile.appendStep(
+                  "left_join_affected_keys_eligibility",
+                  repair.fold(r => s"rejected=$r", _ => "eligible"),
+                  0L
+                )
+                val sharedLookups = repair.fold(
+                  reason => s"rejected=$reason",
+                  { case (_, keys) =>
+                    val outcome =
+                      if (keys.changedLookups > keys.lookupScans) "eligible"
+                      else if (keys.changedLookups < 2) "rejected=fewer_than_two_changed_lookups"
+                      else "rejected=no_shared_lookup_key"
+                    s"$outcome;lookups=${keys.changedLookups};scans=${keys.lookupScans}"
+                  }
+                )
+                profile.appendStep("left_join_shared_lookup_scans_eligibility", sharedLookups, 0L)
+                repair.toOption.map { case (source, keys) =>
                   val columns  = spark.table(sqlIdent(mergeTargetId)).columns.map(quoteCol).toSeq
                   val select   = columns.mkString(", ")
                   val prior    = s"delta.${quoteCol(meta.location)} VERSION AS OF ${meta.lastVersion}"
@@ -8020,7 +8046,7 @@ case class RefreshMaterializedViewCommand(
                   val negative = columns.map(c => s"old.$c").mkString(", ")
                   val stage =
                     s"""CREATE OR REPLACE TABLE $delta USING DELTA AS
-                     |WITH openivm_affected AS ($keys)
+                     |WITH openivm_affected AS (${keys.sql})
                      |SELECT $negative, CAST(-1 AS BIGINT) AS openivm_multiplicity
                      |FROM $prior AS old
                      |LEFT SEMI JOIN openivm_affected AS affected ON old.openivm_left_key <=> affected.openivm_left_key
@@ -8032,6 +8058,15 @@ case class RefreshMaterializedViewCommand(
                   stage -> insert
                 }
               } else None
+
+            val atomicGroupEnabled =
+              spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.atomicGroupRecompute.enabled", false)
+            var atomicGroupDecision =
+              if (!atomicGroupEnabled) Some("rejected=disabled")
+              else if (meta.refreshType != RefreshTypeCode.AggregateGroup) Some("rejected=refresh_type")
+              else if (!propagation.requiresDmlInterception) Some("rejected=change_feed")
+              else if (preparedSourceAdvance.nonEmpty) Some("rejected=source_advance")
+              else None
 
             val groupedWindowRefresh =
               if (
@@ -8612,12 +8647,8 @@ case class RefreshMaterializedViewCommand(
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
               val atomicAggregateApply =
-                if (
-                  meta.refreshType == RefreshTypeCode.AggregateGroup && propagation.requiresDmlInterception &&
-                  preparedSourceAdvance.isEmpty &&
-                  spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.atomicGroupRecompute.enabled", false)
-                ) {
-                  rewrittenSql
+                if (atomicGroupDecision.isEmpty) {
+                  val plan = rewrittenSql
                     .sliding(3)
                     .zipWithIndex
                     .flatMap {
@@ -8629,6 +8660,8 @@ case class RefreshMaterializedViewCommand(
                     }
                     .toSeq
                     .headOption
+                  if (plan.isEmpty) atomicGroupDecision = Some("rejected=compiled_shape")
+                  plan
                 } else None
               var atomicAggregateApplied = Option.empty[Int]
 
@@ -8893,8 +8926,16 @@ case class RefreshMaterializedViewCommand(
                 val atomicApply = atomicAggregateApply.filter(_._1 == idx).map(_._2).filter { candidate =>
                   val current = spark.table(quoteCol(candidate.recompute)).queryExecution.optimizedPlan
                   val keys    = current.output.filter(a => candidate.keys.contains(a.name))
-                  keys.size == candidate.keys.size && keys.forall(a => CdfNetChangeGrouping.lossless(a.dataType)) &&
-                  current.distinctKeys.exists(_.forall(key => keys.exists(_.semanticEquals(key))))
+                  val rejection =
+                    if (
+                      keys.size != candidate.keys.size || !keys.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
+                    )
+                      Some("rejected=group_key_schema")
+                    else if (!current.distinctKeys.exists(_.forall(key => keys.exists(_.semanticEquals(key)))))
+                      Some("rejected=group_key_not_unique")
+                    else None
+                  rejection.foreach(reason => atomicGroupDecision = Some(reason))
+                  rejection.isEmpty
                 }
 
                 if (atomicAggregateApplied.contains(idx)) {
@@ -8904,6 +8945,7 @@ case class RefreshMaterializedViewCommand(
                     executeSqlAt(atomicApply.get.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
                   }
                   atomicAggregateApplied = Some(idx + 1)
+                  atomicGroupDecision = Some("eligible")
                 } else if (keyedMaxBy.exists(_.currentIndex == idx)) {
                   val plan = keyedMaxBy.get
                   sourceSnapshotTempViews ++= Seq(plan.currentName, plan.affectedName)
@@ -9229,6 +9271,14 @@ case class RefreshMaterializedViewCommand(
                   }
                 }
               }
+            }
+
+            if (atomicGroupEnabled) {
+              profile.appendStep(
+                "atomic_group_recompute_eligibility",
+                atomicGroupDecision.getOrElse("rejected=other_refresh_path"),
+                0L
+              )
             }
 
             // For count-monoid refresh types, the openivm-emitted MERGE leaves

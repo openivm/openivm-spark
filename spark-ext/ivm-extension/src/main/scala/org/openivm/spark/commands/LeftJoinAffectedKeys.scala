@@ -16,6 +16,8 @@ import scala.util.control.NonFatal
 private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Logging {
   val EnabledKey = "spark.openivm.refresh.leftJoinAffectedKeys.enabled"
 
+  final case class AffectedKeys(sql: String, changedLookups: Int, lookupScans: Int)
+
   /** A left-deep chain of lookups independent of one another can change only
     * when the preserved row changes or a signed lookup row joins it.
     */
@@ -25,7 +27,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       sources: Seq[String],
       active: Set[String],
       compiled: SparkRefreshRewriter.LeftJoinRepairSource
-  ): Option[String] = try {
+  ): Option[AffectedKeys] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
     val ids      = sources.map(source => source -> parser.parseTableIdentifier(source))
@@ -124,7 +126,8 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
         Seq(s"SELECT ${quote(key)} AS openivm_left_key FROM ${delta(base.source)}")
       else Seq.empty
     // Lookups with the same preserved key tuple share one scan of the preserved source.
-    val byKey = right.filter(lookup => active(lookup._1)).groupBy { case (_, terms) =>
+    val changedLookups = right.filter(lookup => active(lookup._1))
+    val byKey = changedLookups.groupBy { case (_, terms) =>
       terms.map(term => (term.left.name, term.right.dataType, term.nullSafe))
     }
     val dependent = byKey.values.toSeq.sortBy(_.head._1).map { matching =>
@@ -149,7 +152,14 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
     }
     val arms = direct ++ dependent
     if (arms.isEmpty) None
-    else Some(s"SELECT DISTINCT openivm_left_key FROM (${arms.mkString("\nUNION ALL\n")}) openivm_affected_rows")
+    else
+      Some(
+        AffectedKeys(
+          s"SELECT DISTINCT openivm_left_key FROM (${arms.mkString("\nUNION ALL\n")}) openivm_affected_rows",
+          changedLookups.size,
+          byKey.size
+        )
+      )
   } catch {
     case NonFatal(error) =>
       logDebug("Retaining native delta calculation for an unsupported outer join", error)

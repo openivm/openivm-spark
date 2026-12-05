@@ -4,10 +4,19 @@ import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.openivm.refresh.atomicGroupRecompute.enabled" -> "true",
+    "spark.openivm.refresh.atomicGroupRecompute.enabled"  -> "true",
     "spark.openivm.refresh.appendPublicAggregate.enabled" -> "true",
-    "spark.openivm.queryLog.enabled"                     -> "true"
+    "spark.openivm.queryLog.enabled"                      -> "true",
+    "spark.openivm.profile.refresh"                       -> "true"
   )
+
+  private def atomicEligibility(view: String): Seq[String] =
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().toSeq.collect {
+      case row
+          if row.getAs[String]("view_name").endsWith(view) &&
+            row.getAs[String]("step_name") == "atomic_group_recompute_eligibility" =>
+        row.getAs[String]("detail")
+    }
 
   it("deletes missing groups, updates surviving groups, and inserts new groups in one write") {
     sql("CREATE TABLE issue_events (assessment INT, code STRING, score INT) USING DELTA")
@@ -31,6 +40,7 @@ class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute
     }
     merges should have size 1
     merges.head.getAs[String]("sql_text") should include("__openivm_aggregate_present")
+    atomicEligibility("current_issues") shouldBe Seq("eligible")
   }
 
   it("appends to a consumed aggregate and publishes exact changes through its backing table") {
@@ -38,7 +48,7 @@ class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute
     sql("INSERT INTO group_measurements VALUES (NULL, 5), (NULL, 7), ('wet', 4)")
     val query = "SELECT region, MIN(value) AS lowest, MAX(value) AS highest, SUM(value) AS total " +
       "FROM group_measurements GROUP BY region"
-    val child = "SELECT SUM(lowest) AS total_minimum FROM measure_groups"
+    val child         = "SELECT SUM(lowest) AS total_minimum FROM measure_groups"
     val expectedChild = s"SELECT SUM(lowest) AS total_minimum FROM ($query) q"
     sql(s"CREATE MATERIALIZED VIEW measure_groups REFRESH POLICY INCREMENTAL STRICT AS $query")
     sql(s"CREATE MATERIALIZED VIEW measure_minimum REFRESH POLICY INCREMENTAL STRICT AS $child")
@@ -53,6 +63,7 @@ class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute
     }
     writes should have size 1
     writes.head.getAs[String]("sql_text").toLowerCase(java.util.Locale.ROOT) should include("least(")
+    atomicEligibility("measure_groups") shouldBe Seq("rejected=other_refresh_path")
 
     sql("DELETE FROM group_measurements WHERE region IS NULL AND value = 2")
     sql("UPDATE group_measurements SET value = 3 WHERE region = 'wet'")
