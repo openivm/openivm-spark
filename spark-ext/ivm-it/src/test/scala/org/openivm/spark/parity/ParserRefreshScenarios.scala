@@ -366,7 +366,25 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
           .head()
           .getLong(0) shouldBe changedPropertyVersion
         assertMvCorrect("ensure_mv_p15", "SELECT id FROM ensure_src_p15 WHERE id <= 2")
+        sql(s"ALTER TABLE ensure_mv_p15 UNSET TBLPROPERTIES ('$key')")
+        decline(target, "query_hash_policy")
+        intercept[Exception](pinned(target, meta.properties(MvMetadata.TargetDeltaTableIdKey)))
+        assertMvCorrect("ensure_mv_p15", "SELECT id FROM ensure_src_p15 WHERE id <= 2")
         sql(s"ALTER TABLE ensure_mv_p15 SET TBLPROPERTIES ('$key' = '$hash')")
+        val redactionSetting = "spark.sql.redaction.options.regex"
+        val priorRedaction   = spark.conf.getOption(redactionSetting)
+        spark.conf.set(redactionSetting, java.util.regex.Pattern.quote(key))
+        try {
+          sql(s"SHOW TBLPROPERTIES $target ('$key')").collect().head.getString(1) should not be hash
+          decline(target, "query_hash_policy")
+          intercept[Exception](pinned(target, meta.properties(MvMetadata.TargetDeltaTableIdKey)))
+          assertMvCorrect("ensure_mv_p15", "SELECT id FROM ensure_src_p15 WHERE id <= 2")
+        } finally {
+          priorRedaction match {
+            case Some(value) => spark.conf.set(redactionSetting, value)
+            case None        => spark.conf.unset(redactionSetting)
+          }
+        }
         sql("REFRESH MATERIALIZED VIEW default.ensure_mv_p15")
         assertMvCorrect("ensure_mv_p15", "SELECT id FROM ensure_src_p15")
         sql("INSERT INTO ensure_src_p15 VALUES (4)")
