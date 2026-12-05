@@ -5424,6 +5424,7 @@ case class RefreshMaterializedViewCommand(
     // post-cleanup, and drop-cleanup get clean sequential row ids.
     val qlogOrder = new java.util.concurrent.atomic.AtomicInteger(0)
     profile.appendStep("acquire_locks", s"thread=$threadName", lockAcqMs)
+    RefreshProjectionCandidateLimit.record(profile, RefreshProjectionCandidateLimit(spark))
     RefreshPerf.emit(refreshId, viewLabel, "start", s"thread='$threadName'")
     var endEmitted                                                  = false
     var queryLogOutcome                                             = "refresh_failed"
