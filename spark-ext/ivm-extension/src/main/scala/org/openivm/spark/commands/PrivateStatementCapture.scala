@@ -84,7 +84,7 @@ private[commands] object PrivateStatementCapture {
   final class Invocation private[PrivateStatementCapture] (out: Sink, requestId: String, refreshId: String) {
     private var sequence = 0
 
-    def record(sql: String): Unit = {
+    def record(sql: String, timing: Option[(String, Long)] = None): Unit = {
       val order = sequence
       sequence += 1
       bestEffort {
@@ -94,6 +94,10 @@ private[commands] object PrivateStatementCapture {
         row.put("request_id", requestId)
         row.put("refresh_id", refreshId)
         row.put("sequence", order)
+        timing.foreach { case (kind, elapsedMs) =>
+          row.put("stmt_kind", kind)
+          row.put("elapsed_ms", elapsedMs)
+        }
         if (sql.length > MaxTextBytes || sql.getBytes(UTF_8).length > MaxTextBytes) {
           row.putNull("sql")
           row.put("text_status", "truncated")

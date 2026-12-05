@@ -1,0 +1,136 @@
+package org.openivm.spark.parity
+
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.optimizer.SharedMaxByAggregateRule
+import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+
+class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregate") with InterceptMode {
+  override protected def extraSparkConf: Map[String, String] =
+    Map(
+      FeatureGate.ProfileRefreshKey                            -> "true",
+      SharedMaxByAggregateRule.EnabledKey                      -> "true",
+      SharedMaxByAggregateRule.StoredWinnersEnabledKey         -> "true",
+      "spark.openivm.refresh.terminalCurrentDiffMerge.enabled" -> "true",
+      "spark.openivm.stateSync.async.enabled"                  -> "false"
+    )
+
+  it("shares the aggregate scan and preserves independent winners, missing matches, and NULL join keys") {
+    sql(
+      "CREATE TABLE max_by_events (id STRING, sequence INT, physical INT, logical INT) USING DELTA PARTITIONED BY (physical)"
+    )
+    sql("""INSERT INTO max_by_events VALUES
+          |(' a ', 1, 4, 8), ('a', 2, 0, 16), ('a', 3, 0, NULL), ('b', 4, 0, 0),
+          |(NULL, 1, 2, 4), ('c', 1, NULL, 0)""".stripMargin)
+    val query =
+      """WITH candidates AS (
+        |  SELECT trim(id) AS key, sequence, physical, logical FROM max_by_events
+        |), base AS (
+        |  SELECT key, max_by(named_struct('sequence', sequence, 'latest_physical', physical, 'latest_logical', logical),
+        |    named_struct('seq', sequence)) AS winner FROM candidates GROUP BY key
+        |), physical AS (
+        |  SELECT key, max_by(named_struct('physical', physical, 'sequence', sequence), named_struct('seq', sequence)) AS winner FROM candidates
+        |  WHERE physical > 0 GROUP BY key
+        |), logical AS (
+        |  SELECT key, max_by(named_struct('logical', logical, 'sequence', sequence), named_struct('seq', sequence)) AS winner FROM candidates
+        |  WHERE coalesce(logical, 0) > 0 GROUP BY key
+        |)
+        |SELECT b.key, b.winner.sequence, b.winner.latest_physical, b.winner.latest_logical,
+        |       p.winner.physical AS physical, p.winner.sequence AS physical_sequence,
+        |       l.winner.logical AS logical, l.winner.sequence AS logical_sequence
+        |FROM base b LEFT JOIN physical p ON b.key = p.key LEFT JOIN logical l ON b.key = l.key""".stripMargin
+    val fullPlan = sql(query).queryExecution.optimizedPlan
+    fullPlan.treeString.linesIterator.count(_.contains("Join LeftOuter")) shouldBe 2
+    val scans = fullPlan.collect { case scan: LogicalRelation => scan }
+    scans.size shouldBe 3
+    scans.tail.exists(scan => !scan.sameResult(scans.head)) shouldBe true
+    def compare(): Unit = {
+      val expected = sql(query).collect().toSeq
+      SharedMaxByAggregateRule.duringRefresh(spark) {
+        val fused = sql(query)
+        fused.queryExecution.optimizedPlan.treeString should not include "Join LeftOuter"
+        fused.collect().toSeq should contain theSameElementsAs expected
+      }
+    }
+    compare()
+    val signed = sql("""SELECT * FROM VALUES
+      |(' a ', 2, 0, 16, -1), ('z', 1, 3, 5, -1), (NULL, 1, 2, 4, 1)
+      |AS delta(id, sequence, physical, logical, openivm_multiplicity)""".stripMargin)
+    var eligibility = ""
+    val (keys, current) = SharedMaxByAggregateRule
+      .keyedRecompute(spark, query, spark.table("max_by_events"), signed, reason => eligibility = reason)
+      .getOrElse(fail("expected single-source keyed MAX_BY repair"))
+    eligibility shouldBe "applied"
+    SharedMaxByAggregateRule.keyedRecompute(spark, query, signed, signed, reason => eligibility = reason) shouldBe empty
+    eligibility shouldBe "source_relation"
+    keys.collect().map(_.getString(0)).toSet shouldBe Set("a", "z", null)
+    val expectedCurrent = sql(query).filter("key = 'a' OR key IS NULL").collect().toSeq
+    current.collect().toSeq should contain theSameElementsAs expectedCurrent
+    val differentFilters = query.replace(
+      "AS winner FROM candidates GROUP BY key",
+      "AS winner FROM candidates WHERE sequence >= 2 GROUP BY key"
+    )
+    SharedMaxByAggregateRule.duringRefresh(spark) {
+      sql(differentFilters).queryExecution.optimizedPlan.treeString should include("Join LeftOuter")
+    }
+    val (_, filteredCurrent) = SharedMaxByAggregateRule
+      .keyedRecompute(spark, differentFilters, spark.table("max_by_events"), signed, reason => eligibility = reason)
+      .getOrElse(fail(s"expected keyed MAX_BY repair with independent filters, got $eligibility"))
+    eligibility shouldBe "applied"
+    val expectedFiltered = sql(differentFilters).filter("key = 'a' OR key IS NULL").collect().toSeq
+    filteredCurrent.collect().toSeq should contain theSameElementsAs expectedFiltered
+    sql(s"CREATE TABLE saved_max_by USING DELTA AS $differentFilters")
+    val appended = sql("""SELECT * FROM VALUES
+      |('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8)
+      |AS delta(id, sequence, physical, logical)""".stripMargin)
+    sql(
+      "INSERT INTO max_by_events VALUES ('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8)"
+    )
+    val scalarRank = differentFilters.replace("named_struct('seq', sequence)", "sequence")
+    for (appendQuery <- Seq(differentFilters, scalarRank)) {
+      var repaired = Option.empty[Boolean]
+      val (appendKeys, appendRows) = SharedMaxByAggregateRule
+        .keyedRecompute(
+          spark,
+          appendQuery,
+          spark.table("max_by_events"),
+          appended,
+          saved = Some(spark.table("saved_max_by")),
+          onStoredWinners = ambiguous => repaired = Some(ambiguous),
+          allowKeyedRecompute = false
+        )
+        .getOrElse(fail("expected stored-winner MAX_BY repair"))
+      repaired shouldBe Some(true)
+      appendKeys.collect().map(_.getString(0)).toSet shouldBe Set("a", "b", "x", "w", null)
+      val expectedAppend = sql(appendQuery).filter("key IN ('a', 'b', 'x', 'w') OR key IS NULL").collect().toSeq
+      appendRows.collect().toSeq should contain theSameElementsAs expectedAppend
+    }
+
+    sql("DELETE FROM max_by_events WHERE sequence = 2")
+    sql("INSERT INTO max_by_events VALUES ('a', 4, 32, NULL), ('b', 2, NULL, 16), (NULL, 2, 9, 9)")
+    val previousSource = sql("SELECT * FROM max_by_events VERSION AS OF 1")
+    SharedMaxByAggregateRule.keyedRecompute(
+      spark,
+      query,
+      previousSource,
+      signed,
+      reason => eligibility = reason
+    ) shouldBe empty
+    eligibility shouldBe "source_relation"
+    compare()
+    sql(query).queryExecution.optimizedPlan.treeString.linesIterator.count(_.contains("Join LeftOuter")) shouldBe 2
+
+    // Both terminal strategies can recognize this append. The keyed repair must win.
+    val hash = "0123456789abcdef0123456789abcdef"
+    sql(s"""CREATE MATERIALIZED VIEW current_max_by
+      |TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
+      |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin)
+    sql("INSERT INTO max_by_events VALUES ('a', 5, 64, 32), ('b', 1, 16, NULL)")
+    val result = sql(s"REFRESH MATERIALIZED VIEW current_max_by EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    result.getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect("current_max_by", query)
+    val steps = RefreshProfileCatalog.scanAll(spark).map(_.stepName).toSet
+    steps should contain("max_by_stored_winners")
+    steps should not contain "terminal_current_diff_merge"
+  }
+}

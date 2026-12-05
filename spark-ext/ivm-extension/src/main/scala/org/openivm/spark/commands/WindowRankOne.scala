@@ -1,0 +1,313 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  Attribute,
+  Cast,
+  DenseRank,
+  EqualTo,
+  ExprId,
+  Expression,
+  Literal,
+  NamedExpression,
+  RowNumber,
+  SubqueryExpression,
+  WindowExpression
+}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LeafNode, LogicalPlan, Project, SubqueryAlias, View, Window}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types._
+
+import java.util.Locale
+
+import scala.annotation.tailrec
+import scala.util.control.NonFatal
+
+private[commands] object WindowRankOne {
+  final case class Shape(keys: Seq[String], orderBy: Seq[String], stableInput: Boolean)
+
+  private val sessionExpressions = Set(
+    "current_date",
+    "current_timestamp",
+    "localtimestamp",
+    "now",
+    "current_timezone",
+    "current_user",
+    "session_user",
+    "current_database",
+    "current_catalog"
+  )
+
+  def recognize(spark: SparkSession, query: String): Option[Shape] =
+    try recognize(InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed))
+    catch { case NonFatal(_) => None }
+
+  private def recognize(plan: LogicalPlan): Option[Shape] = {
+    val (prefix, window) = findWindow(plan, Nil).getOrElse(return None)
+    if (window.child.exists(_.isInstanceOf[Window])) return None
+    val rank = window.windowExpressions match {
+      case Seq(alias @ Alias(WindowExpression(_: RowNumber, _), _)) => alias
+      case _                                                        => return None
+    }
+    val partitionKeys = window.partitionSpec match {
+      case spec if spec.nonEmpty && spec.forall(_.isInstanceOf[Attribute]) => spec.map(_.asInstanceOf[Attribute])
+      case _                                                               => return None
+    }
+    prefix.zipWithIndex.collect { case (filter: Filter, index) => (filter, index) } match {
+      case Seq((Filter(EqualTo(left, right), _), index)) =>
+        val rankRef = (withoutRankWidening(left), withoutRankWidening(right)) match {
+          case (attr: Attribute, Literal(1, IntegerType)) => attr
+          case (Literal(1, IntegerType), attr: Attribute) => attr
+          case (attr: Attribute, Literal(1L, LongType))   => attr
+          case (Literal(1L, LongType), attr: Attribute)   => attr
+          case _                                          => return None
+        }
+        if (!atWindow(rankRef, prefix.drop(index + 1)).exists(_.exprId == rank.exprId)) return None
+      case _ => return None
+    }
+
+    // Spark places a select-list rename such as `k AS k` below the window, which then
+    // partitions and orders on the source attribute while the query exposes the alias.
+    val inputAliases = window.child match {
+      case project: Project =>
+        project.projectList.collect { case alias @ Alias(ref: Attribute, _) => alias.exprId -> ref }.toMap
+      case _ => Map.empty[ExprId, Attribute]
+    }
+    def exposed(attribute: Attribute): Option[String] = {
+      val matches = plan.output.filter { output =>
+        atWindow(output, prefix).exists { atRank =>
+          atRank.exprId == attribute.exprId || inputAliases.get(atRank.exprId).exists(_.exprId == attribute.exprId)
+        }
+      }
+      if (matches.size == 1) Some(matches.head.name) else None
+    }
+    val outputKeys = partitionKeys.map(key => exposed(key).getOrElse(return None))
+    if (outputKeys.map(_.toLowerCase(Locale.ROOT)).distinct.size != outputKeys.size) return None
+    val orders = window.orderSpec.flatMap { sort =>
+      sort.child match {
+        case attribute: Attribute =>
+          exposed(attribute).map(column => s"${quote(column)} ${sort.direction.sql} ${sort.nullOrdering.sql}")
+        case _ => None
+      }
+    }
+    val stableInput = !plan.exists(
+      _.expressions.exists(expr =>
+        !expr.deterministic || expr.exists(child =>
+          child.isInstanceOf[SubqueryExpression] || sessionExpressions.contains(child.prettyName)
+        )
+      )
+    )
+    if (orders.isEmpty || orders.size != window.orderSpec.size) None
+    else Some(Shape(outputKeys, orders, stableInput))
+  }
+
+  // The compiler renders ROW_NUMBER bounds as BIGINT. Spark widens its INT rank
+  // for that comparison, which preserves equality to one.
+  private def withoutRankWidening(expression: Expression): Expression = expression match {
+    case cast: Cast if cast.child.dataType == IntegerType && cast.dataType == LongType => cast.child
+    case other                                                                         => other
+  }
+
+  /** Keep every tied first row from the signed delta query. The caller has proved
+    * the source batches contain only insertions. */
+  def deltaWinners(spark: SparkSession, query: String, expected: Shape): Option[DataFrame] =
+    try {
+      val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      if (!expected.stableInput || !recognize(plan).contains(expected)) return None
+      val (_, window) = findWindow(plan, Nil).getOrElse(return None)
+      Some(StreamingDatasetAccess.ofRows(spark, keepTies(plan, window)))
+    } catch { case NonFatal(_) => None }
+
+  /** Every tied first row of the MV query evaluated over `appended` alone, which holds the
+    * rows a change feed proved were only inserted into the MV's single source. Rank-one
+    * winners are monotone under insertion: a key's new winner is either its stored winner
+    * or one of these rows. Only row-local projections and filters may sit between the
+    * source and the window, so evaluating them over the appended rows is exact. */
+  def appendedWinners(spark: SparkSession, query: String, expected: Shape, appended: DataFrame): Option[DataFrame] =
+    explainAppendedWinners(spark, query, expected, appended).toOption
+
+  /** [[appendedWinners]] with the reason a query is rejected, for refresh profiles. */
+  def explainAppendedWinners(
+      spark: SparkSession,
+      query: String,
+      expected: Shape,
+      appended: DataFrame
+  ): Either[String, DataFrame] =
+    try {
+      val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      if (!expected.stableInput) return Left("unstable_input")
+      if (!recognize(plan).contains(expected)) return Left("shape_changed")
+      val leaves = plan.collectLeaves().size
+      if (leaves != 1) return Left(s"leaves=$leaves")
+      val (_, window) = findWindow(plan, Nil).getOrElse(return Left("no_window"))
+      val source =
+        rowLocalSource(window.child).getOrElse(return Left(s"not_row_local=${window.child.nodeName}"))
+      val rows   = appended.queryExecution.analyzed
+      val byName = rows.output.map(attribute => attribute.name.toLowerCase(Locale.ROOT) -> attribute).toMap
+      if (byName.size != rows.output.size) return Left("duplicate_delta_columns")
+      val projections = source.output.map { attribute =>
+        val replacement =
+          byName.getOrElse(attribute.name.toLowerCase(Locale.ROOT), return Left(s"missing_column=${attribute.name}"))
+        if (replacement.dataType != attribute.dataType)
+          return Left(
+            s"column_type=${attribute.name}:${replacement.dataType.simpleString}!=${attribute.dataType.simpleString}"
+          )
+        Alias(replacement, attribute.name)(exprId = attribute.exprId, qualifier = attribute.qualifier)
+      }
+      val withTies = keepTies(plan, window)
+      val substituted = withTies.transformUp {
+        case node if node eq source => Project(projections, rows)
+      }
+      if (substituted eq withTies) return Left("source_not_substituted")
+      Right(StreamingDatasetAccess.ofRows(spark, substituted))
+    } catch { case NonFatal(e) => Left(s"error=${e.getClass.getSimpleName}") }
+
+  @tailrec
+  private def rowLocalSource(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+    case alias @ SubqueryAlias(_, _: View | _: LeafNode) => Some(alias)
+    case view: View                                      => Some(view)
+    case leaf: LeafNode                                  => Some(leaf)
+    case project: Project
+        if project.projectList.forall(expr => expr.deterministic && !expr.exists(_.isInstanceOf[SubqueryExpression])) =>
+      rowLocalSource(project.child)
+    case filter: Filter
+        if filter.condition.deterministic && !filter.condition.exists(_.isInstanceOf[SubqueryExpression]) =>
+      rowLocalSource(filter.child)
+    case alias: SubqueryAlias => rowLocalSource(alias.child)
+    case _                    => None
+  }
+
+  /** Replace the rank-one ROW_NUMBER with DENSE_RANK so every tied first row survives. */
+  private def keepTies(plan: LogicalPlan, window: Window): LogicalPlan = {
+    val aliases = window.windowExpressions.map {
+      case alias @ Alias(expression: WindowExpression, _) =>
+        alias
+          .withNewChildren(
+            Seq(
+              expression.copy(
+                windowFunction = DenseRank(window.orderSpec.map(_.child))
+              )
+            )
+          )
+          .asInstanceOf[NamedExpression]
+      case other => other
+    }
+    plan.transformUp {
+      case node: Window if node eq window =>
+        node.copy(windowExpressions = aliases)
+    }
+  }
+
+  def bestCandidatesSql(
+      shape: Shape,
+      columns: Seq[String],
+      stored: String,
+      changes: String,
+      storedColumn: String
+  ): String = {
+    val projection = columns.map(quote).mkString(", ")
+    val rankName = quote(
+      Iterator
+        .iterate("__openivm_tied_rank")(_ + "_")
+        .find(name => !columns.exists(_.equalsIgnoreCase(name)))
+        .get
+    )
+    s"""|SELECT $projection, MAX($storedColumn) AS $storedColumn FROM (
+        |  SELECT $projection, $storedColumn, DENSE_RANK() OVER (
+        |    PARTITION BY ${shape.keys.map(quote).mkString(", ")} ORDER BY ${shape.orderBy.mkString(", ")}
+        |  ) AS $rankName
+        |  FROM (
+        |    SELECT $projection, true AS $storedColumn FROM ${quote(stored)}
+        |    UNION ALL SELECT $projection, false AS $storedColumn FROM ${quote(changes)}
+        |  ) AS candidates
+        |) AS ranked WHERE $rankName = 1
+        |GROUP BY $projection""".stripMargin
+  }
+
+  def appendMergeSql(target: String, cols: Seq[String], shape: Shape, incoming: String): String = {
+    val columns = cols.map(quote)
+    val on      = shape.keys.map(quote).map(key => s"v.$key <=> d.$key").mkString(" AND ")
+    s"""|MERGE INTO $target AS v
+        |USING ${quote(incoming)} AS d ON $on
+        |${upsertActions(columns, "")}""".stripMargin
+  }
+
+  @tailrec
+  private def findWindow(plan: LogicalPlan, path: List[LogicalPlan]): Option[(List[LogicalPlan], Window)] =
+    plan match {
+      case window: Window => Some(path.reverse -> window)
+      case project: Project
+          if project.projectList
+            .forall(expr => expr.deterministic && !expr.exists(_.isInstanceOf[SubqueryExpression])) =>
+        findWindow(project.child, project :: path)
+      case filter: Filter       => findWindow(filter.child, filter :: path)
+      case alias: SubqueryAlias => findWindow(alias.child, alias :: path)
+      case _                    => None
+    }
+
+  private def atWindow(attribute: Attribute, path: List[LogicalPlan]): Option[Attribute] =
+    path.foldLeft(Option(attribute)) {
+      case (current, project: Project) =>
+        current.flatMap { attr =>
+          project.projectList.find(_.exprId == attr.exprId).flatMap {
+            case ref: Attribute           => Some(ref)
+            case Alias(ref: Attribute, _) => Some(ref)
+            case _                        => None
+          }
+        }
+      case (current, _) => current
+    }
+
+  def mergeSql(target: String, schema: StructType, shape: Shape, older: String, newer: String): Option[String] = {
+    val present   = "__openivm_rank_one_present"
+    val mergeKeys = shape.keys.indices.map(i => s"__openivm_rank_one_key_$i")
+    if (
+      schema.isEmpty || !shape.keys.forall(schema.fieldNames.contains) ||
+      schema.fieldNames
+        .exists(column => column.equalsIgnoreCase(present) || mergeKeys.exists(_.equalsIgnoreCase(column))) ||
+      !schema.forall(field => exactEquality(field.dataType))
+    ) return None
+    val keys         = shape.keys.map(quote)
+    val columns      = schema.fieldNames.toSeq.map(quote)
+    val joinedValues = columns.map(column => s"n.$column")
+    val same         = columns.map(column => s"n.$column <=> o.$column").mkString(" AND ")
+    val coalesced    = keys.zip(mergeKeys).map { case (key, alias) => s"COALESCE(n.$key, o.$key) AS $alias" }
+    val joined       = keys.map(key => s"n.$key <=> o.$key").mkString(" AND ")
+    val on           = keys.zip(mergeKeys).map { case (key, alias) => s"v.$key <=> d.$alias" }.mkString(" AND ")
+    Some(s"""|MERGE INTO $target AS v
+             |USING (
+             |  SELECT ${joinedValues.mkString(", ")},
+             |         n.$present IS NOT NULL AS $present, ${coalesced.mkString(", ")}
+             |  FROM (SELECT *, true AS $present FROM ${quote(newer)}) AS n
+             |  FULL OUTER JOIN (SELECT *, true AS $present FROM ${quote(older)}) AS o
+             |    ON $joined
+             |  WHERE n.$present IS NULL OR o.$present IS NULL OR NOT ($same)
+             |) AS d ON $on
+             |WHEN MATCHED AND NOT d.$present THEN DELETE
+             |${upsertActions(columns, s" AND d.$present")}""".stripMargin)
+  }
+
+  /** Whether a keyed MERGE on `shape`'s partition keys reproduces the target exactly. */
+  def mergeableSchema(schema: StructType, shape: Shape): Boolean =
+    schema.nonEmpty && shape.keys.forall(schema.fieldNames.contains) && schema.forall(field =>
+      exactEquality(field.dataType)
+    )
+
+  private def upsertActions(columns: Seq[String], insertCondition: String): String =
+    s"""|WHEN MATCHED THEN UPDATE SET ${columns.map(c => s"$c = d.$c").mkString(", ")}
+        |WHEN NOT MATCHED$insertCondition THEN INSERT (${columns.mkString(", ")})
+        |  VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin
+
+  private def exactEquality(dataType: DataType): Boolean =
+    dataType match {
+      case BooleanType | ByteType | ShortType | IntegerType | LongType | DateType | TimestampType | TimestampNTZType |
+          StringType =>
+        true
+      case _: DecimalType => true
+      case _              => false
+    }
+
+  private def quote(name: String): String = "`" + name.replace("`", "``") + "`"
+}
