@@ -917,6 +917,74 @@ object SparkRefreshRewriter {
     }
   }
 
+  /** Fuse the two terminal target writes of the compiler's UNION key-repair program. */
+  private[spark] def fuseTerminalUnionApply(
+      statements: Seq[String],
+      targetName: TableIdentifier,
+      view: String,
+      targetLocation: String
+  ): Option[String] = {
+    import java.util.regex.Pattern.quote
+
+    def normalized(sql: String): String = sql.trim.replaceAll("\\s+", " ")
+    val (affected, delete, insert, drop) = statements.map(stripExecutionMarker) match {
+      case Seq(affected, delete, insert, drop) => (affected, delete, insert, drop)
+      case _                                   => return None
+    }
+    val affectedName = s"openivm_affected_$view"
+    val affectedRef  = s"`${affectedName.replace("`", "``")}`"
+    val relation     = s"(?:${quote(affectedName)}|${quote(affectedRef)})"
+    val create       = s"(?is)^CREATE OR REPLACE TEMPORARY VIEW $relation AS\\s+SELECT DISTINCT\\b".r
+    if (create.findFirstIn(affected).isEmpty ||
+        !affected.trim.toLowerCase(java.util.Locale.ROOT).endsWith(" openivm_union_delta_keys") ||
+        !s"(?i)^DROP VIEW IF EXISTS $relation$$".r.pattern.matcher(normalized(drop)).matches()) return None
+
+    val identifier = """(?:`(?:``|[^`])+`|[A-Za-z_][A-Za-z0-9_]*)"""
+    val target     = backtickMvName(targetName)
+    val remove = (s"(?i)^MERGE INTO ${quote(target)} AS v USING $relation AS d ON " +
+      s"(?:\\( )?d\\.($identifier)\\s*(?:<=>|IS NOT DISTINCT FROM)\\s*v\\.($identifier)(?: \\))? " +
+      "WHEN MATCHED THEN DELETE$").r
+    val (sourceKey, targetKey) = normalized(delete) match {
+      case remove(source, key) => normalizeColumnRef(source) -> normalizeColumnRef(key)
+      case _                   => return None
+    }
+
+    val location = s"delta.`${targetLocation.replace("`", "``")}`"
+    val prefix   = s"(?i)^MERGE INTO ${quote(location)} AS v\\s+USING\\s*\\(".r
+    val append   = insert.trim
+    val open     = prefix.findPrefixMatchOf(append).map(_.end - 1).getOrElse(return None)
+    val close    = findMatchingCloseParen(append, open)
+    if (close < 0) return None
+    val insertTail = ("(?i)^AS d ON false WHEN NOT MATCHED THEN INSERT " +
+      s"\\(($identifier(?:, $identifier)*)\\) VALUES \\((.+)\\)$$").r
+    val columns = normalized(append.substring(close + 1)) match {
+      case insertTail(columnList, values) =>
+        val names = columnList.split(", ").toVector.map(normalizeColumnRef)
+        if (values != names.map(c => s"d.$c").mkString(", ")) return None
+        names
+      case _ => return None
+    }
+    val keyFlag    = "`__openivm_replace_key`"
+    val deleteFlag = "`__openivm_replace_delete`"
+    if (columns.exists(c => c.equalsIgnoreCase(keyFlag) || c.equalsIgnoreCase(deleteFlag))) return None
+    val replacement = append.substring(open + 1, close)
+    val names = columns.mkString(", ")
+    val nulls = columns.map(c => s"NULL AS $c").mkString(", ")
+    // Delta can reject an unmatched source row when no INSERT clause applies.
+    // Only keys with a row to delete need a marker.
+    Some(s"""|MERGE INTO $location AS v
+             |USING (
+             |  SELECT $names, NULL AS $keyFlag, false AS $deleteFlag FROM ($replacement) openivm_replacement
+             |  UNION ALL
+             |  SELECT DISTINCT $nulls, a.$sourceKey AS $keyFlag, true AS $deleteFlag
+             |  FROM $affectedRef a LEFT SEMI JOIN $location t ON a.$sourceKey <=> t.$targetKey
+             |) AS d
+             |ON d.$deleteFlag AND v.$targetKey <=> d.$keyFlag
+             |WHEN MATCHED THEN DELETE
+             |WHEN NOT MATCHED AND NOT d.$deleteFlag THEN
+             |  INSERT ($names) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin)
+  }
+
   /** Inline a view-delta CTAS body into its single aggregate MERGE consumer.
     *
     * Eligible insert-only aggregates do not need a durable cascade
