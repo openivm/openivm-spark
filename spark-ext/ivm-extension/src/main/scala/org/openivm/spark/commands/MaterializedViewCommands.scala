@@ -8764,7 +8764,8 @@ case class RefreshMaterializedViewCommand(
               val signedGroupApply =
                 if (
                   spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.signedGroupApply.enabled", false) &&
-                  meta.refreshType == RefreshTypeCode.GroupRecompute && propagation.requiresDmlInterception &&
+                  (meta.refreshType == RefreshTypeCode.GroupRecompute || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
+                  propagation.requiresDmlInterception &&
                   recomputeSnapshots.isEmpty && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
                   layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
                 )

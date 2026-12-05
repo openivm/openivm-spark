@@ -49,6 +49,35 @@ class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScena
     refreshAndCheck()
   }
 
+  it("fuses signed group replacement for a joined MAX and COUNT aggregate") {
+    sql("CREATE TABLE cgrc_aggregate_events (id INT, region STRING, severity STRING) USING DELTA")
+    sql("CREATE TABLE cgrc_aggregate_lookup (id INT) USING DELTA")
+    sql("INSERT INTO cgrc_aggregate_events VALUES (1, NULL, 'Warning'), (2, 'old', 'Blocker'), (3, 'new', 'Info')")
+    sql("INSERT INTO cgrc_aggregate_lookup VALUES (1), (2)")
+    val query = "SELECT e.region, MAX(e.severity) AS severity, CAST(COUNT(*) AS INT) AS issue_count " +
+      "FROM cgrc_aggregate_events e JOIN cgrc_aggregate_lookup l ON e.id = l.id GROUP BY e.region"
+    val hash  = "0123456789abcdef0123456789abcdef"
+    val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
+    sql(s"CREATE MATERIALIZED VIEW cgrc_aggregate $props REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("CREATE MATERIALIZED VIEW cgrc_aggregate_leaf REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM cgrc_aggregate")
+    mvRefreshType("cgrc_aggregate") shouldBe RefreshTypeCode.AggregateGroup
+
+    sql("DELETE FROM cgrc_aggregate_lookup WHERE id = 2")
+    sql("INSERT INTO cgrc_aggregate_lookup VALUES (3)")
+    sql("INSERT INTO cgrc_aggregate_events VALUES (1, NULL, 'Blocker')")
+    val receipt = sql(s"REFRESH MATERIALIZED VIEW cgrc_aggregate EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+    val id         = receipt.getAs[String]("refresh_id")
+    val statements = sql("SHOW OPENIVM QUERY LOG").collect().filter(_.getString(0) == id).map(_.getString(9))
+    withClue(statements.mkString("\n")) {
+      statements.count(s => s.startsWith("MERGE INTO") && s.contains("d.added IS NULL")) shouldBe 1
+      statements.exists(s => s.startsWith("INSERT INTO") && s.contains("FROM openivm_new_cgrc_aggregate")) shouldBe false
+    }
+    refreshMv("cgrc_aggregate_leaf")
+    assertMvCorrect("cgrc_aggregate", query)
+    assertMvCorrect("cgrc_aggregate_leaf", query)
+  }
+
   it("maintains DISTINCT over UNION ALL from append rows and repairs later retractions") {
     sql("CREATE TABLE cgrc_union_left (region STRING, amount INT) USING DELTA")
     sql("CREATE TABLE cgrc_union_right (region STRING, amount INT) USING DELTA")
