@@ -7942,6 +7942,35 @@ case class RefreshMaterializedViewCommand(
                     target.fields.map(f => f.name -> f.dataType).toSeq
                 }
               else None
+            lazy val signedGroupCandidate =
+              if (
+                meta.refreshType == RefreshTypeCode.GroupRecompute && propagation.requiresDmlInterception &&
+                preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+                executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
+              ) SparkRefreshRewriter.signedGroupRecomputeApply(
+                rewritten.statements,
+                mergeTargetId,
+                name.table,
+                meta.location,
+                meta.lastVersion,
+                viewDeltaPath,
+                spark.table(sqlIdent(mergeTargetId)).columns.toSeq
+              )
+              else None
+            val appendDistinctUnion =
+              if (
+                meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
+                spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.DistinctUnionEnabledKey, false) && batchInsertOnly
+              )
+                for {
+                  plan <- signedGroupCandidate
+                  query <- SparkRefreshRewriter.distinctGroupSnapshot(rewritten.statements(plan.newIndex), name.table, plan.scope)
+                  rows <- AppendOnlyProjection.distinctUnion(
+                    spark, meta.querySql, query, meta.sourceTables, plan.keys, spark.table(sqlIdent(mergeTargetId))
+                  )
+                } yield rows
+              else None
+            val appendRows = appendOnlyProjection.orElse(appendDistinctUnion)
             var stagedInsertOnly = false
 
             val countedDistinctWrites =
@@ -8091,29 +8120,35 @@ case class RefreshMaterializedViewCommand(
                   executeSqlAt(prunedMerge, 1, fusedAggregateSources = Seq(0, 1))
                 }
               }
-            } else if (appendOnlyProjection.isDefined) {
-              val projection = appendOnlyProjection.get
-              val temporary = s"openivm_append_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
+            } else if (appendRows.isDefined) {
+              val projection = appendRows.get
+              val union = appendDistinctUnion.isDefined
+              val prefix = if (union) "openivm_append_union" else "openivm_append"
+              val temporary = s"${prefix}_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
               projection.createOrReplaceTempView(temporary)
               sourceSnapshotTempViews += temporary
               val columns = projection.columns.map(quoteCol).mkString(", ")
               val projectedRows = s"SELECT $columns FROM ${quoteCol(temporary)}"
               stagedInsertOnly = propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && !provenTerminal
-              val targetRows =
-                if (stagedInsertOnly) {
-                  val delta = s"delta.${quoteCol(viewDeltaPath)}"
-                  executeSqlAt(s"CREATE OR REPLACE TABLE $delta USING DELTA AS $projectedRows", 0)
-                  s"SELECT $columns FROM $delta"
-                } else {
-                  cascadeProducedChanges = false
-                  projectedRows
-                }
-              executeSqlAt(
-                s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
-                if (stagedInsertOnly) 1 else 0,
-                sourceDispatchRule = "append-only-projection@1"
-              )
-              profile.appendStep("append_only_projection", s"staged=$stagedInsertOnly", 0L)
+              def appendProjectedRows(): Unit = {
+                val targetRows =
+                  if (stagedInsertOnly) {
+                    val delta = s"delta.${quoteCol(viewDeltaPath)}"
+                    executeSqlAt(s"CREATE OR REPLACE TABLE $delta USING DELTA AS $projectedRows", 0)
+                    s"SELECT $columns FROM $delta"
+                  } else {
+                    cascadeProducedChanges = false
+                    projectedRows
+                  }
+                executeSqlAt(
+                  s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
+                  if (stagedInsertOnly) 1 else 0,
+                  sourceDispatchRule = if (union) "append-distinct-union@1" else "append-only-projection@1"
+                )
+              }
+              if (union) withPlanTimeBroadcastDisabled { appendProjectedRows() }
+              else appendProjectedRows()
+              profile.appendStep(if (union) "append_distinct_union" else "append_only_projection", s"staged=$stagedInsertOnly", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get
               withPlanTimeBroadcastDisabled {
@@ -8566,13 +8601,8 @@ case class RefreshMaterializedViewCommand(
               val signedGroupApply =
                 if (
                   spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.signedGroupApply.enabled", false) &&
-                  meta.refreshType == RefreshTypeCode.GroupRecompute && propagation.requiresDmlInterception &&
-                  recomputeSnapshots.isEmpty && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
-                  layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
-                ) SparkRefreshRewriter.signedGroupRecomputeApply(
-                  rewrittenSql, mergeTargetId, name.table, meta.location, meta.lastVersion, viewDeltaPath,
-                  spark.table(sqlIdent(mergeTargetId)).columns.toSeq
-                )
+                  recomputeSnapshots.isEmpty
+                ) signedGroupCandidate
                 else None
               val atomicAggregateApply =
                 if (
