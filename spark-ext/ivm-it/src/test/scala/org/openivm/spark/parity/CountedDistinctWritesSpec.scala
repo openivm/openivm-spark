@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted-distinct-writes") {
@@ -47,3 +48,51 @@ abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted
 }
 class CountedDistinctWritesSpec    extends CountedDistinctWritesScenarios with InterceptMode
 class CountedDistinctWritesCdfSpec extends CountedDistinctWritesScenarios with CdfMode
+
+class CountedDistinctProjectionSpec extends IvmParitySpecBase("counted-distinct-projection") with InterceptMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey                              -> "true",
+    FeatureGate.RuntimeEmptyDeltaSkipEnabledKey                -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey                        -> "false",
+    "spark.openivm.refresh.countedDistinctWrites.enabled"       -> "true",
+    "spark.openivm.refresh.countedDistinctProjection.enabled" -> "true"
+  )
+
+  it("keeps projected counts across UNION ALL and cascades only membership changes") {
+    sql("CREATE TABLE profiles_a (id INT, site STRING, pool INT) USING DELTA")
+    sql("CREATE TABLE profiles_b (id INT, site STRING, pool INT) USING DELTA")
+    sql("INSERT INTO profiles_a VALUES (1, 'a', NULL), (2, 'removed', 1)")
+    sql("INSERT INTO profiles_b VALUES (1, 'a', NULL), (2, 'b', 9)")
+    val query = """WITH profiles AS (
+                  |  SELECT site, pool FROM profiles_a UNION ALL SELECT site, pool FROM profiles_b
+                  |) SELECT DISTINCT upper(site) AS site, pool, 'current' AS category
+                  |FROM profiles WHERE site IS NOT NULL""".stripMargin
+    val view = "union_profiles"
+    val hash = "0123456789abcdef0123456789abcdef"
+    val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
+    sql(s"CREATE MATERIALIZED VIEW $view $props REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val child = "union_profile_counts"
+    sql(s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS SELECT COUNT(*) AS n FROM $view")
+
+    def refreshAndCheck(): Unit = {
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
+      steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
+      refreshMv(child)
+      assertMvCorrect(view, query)
+      assertMvCorrect(child, s"SELECT COUNT(*) AS n FROM ($query)")
+    }
+
+    val unchangedChild = mvDataVersion(child)
+    sql("INSERT INTO profiles_b VALUES (3, 'a', NULL), (4, NULL, 0)")
+    refreshAndCheck()
+    mvDataVersion(child) shouldBe unchangedChild
+    sql("DELETE FROM profiles_a WHERE id = 2")
+    sql("INSERT INTO profiles_a VALUES (3, 'new', 1), (4, 'new', 1)")
+    refreshAndCheck()
+    sql("DELETE FROM profiles_a WHERE id IN (1, 3)")
+    sql("DELETE FROM profiles_b WHERE id IN (1, 3)")
+    refreshAndCheck()
+  }
+}

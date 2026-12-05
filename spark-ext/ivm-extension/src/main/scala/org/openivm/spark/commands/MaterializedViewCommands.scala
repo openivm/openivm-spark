@@ -7241,6 +7241,7 @@ case class RefreshMaterializedViewCommand(
       var fusedScratchRecordedForCascade: Boolean        = false
       var materializedWindowAffectedView: Option[String] = None
       var cascadeProducedChanges: Boolean                = true
+      var exactCountedProjectionCascade                 = false
 
       // Write-ahead guard BEFORE the incremental MERGE program (the first
       // source-consuming MV write); abort before mutation if it can't be set.
@@ -8050,6 +8051,13 @@ case class RefreshMaterializedViewCommand(
                 executionSnapshotPinsByQualified.isEmpty
               ) SparkRefreshRewriter.countedDistinctWrites(rewritten.statements, mergeTargetId, viewDeltaPath)
               else None
+            val countedProjection =
+              if (
+                countedDistinctWrites.isDefined && propagation.requiresDmlInterception && !filteredBackingCascade &&
+                spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) &&
+                changeBatches.forall(_.isInstanceOf[StagingChangeBatch])
+              ) DistinctPresence.countChanges(spark, meta.querySql, meta.sourceTables, spark.table(sqlIdent(mergeTargetId)))
+              else None
 
             def terminalCurrentDiffMerge(): Option[String] =
               if (
@@ -8280,6 +8288,30 @@ case class RefreshMaterializedViewCommand(
                 s"staged=$stagedInsertOnly",
                 0L
               )
+            } else if (countedProjection.isDefined) {
+              val rows = countedProjection.get
+              val temporary = s"openivm_count_projection_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
+              rows.createOrReplaceTempView(temporary)
+              sourceSnapshotTempViews += temporary
+              val target  = sqlIdent(mergeTargetId)
+              val stage   = s"delta.${quoteCol(viewDeltaPath)}"
+              val count   = quoteCol(DistinctPresence.CountColumn)
+              val columns = rows.columns.filterNot(_ == DistinctPresence.SignColumn).map(quoteCol).toSeq
+              val keys    = columns.filterNot(_ == count)
+              val on      = keys.map(c => s"v.$c <=> d.$c").mkString(" AND ")
+              val values  = columns.map(c => s"d.$c").mkString(", ")
+              withPlanTimeBroadcastDisabled {
+                executeSqlAt(s"CREATE OR REPLACE TABLE $stage USING DELTA AS SELECT * FROM ${quoteCol(temporary)}", 0)
+                executeSqlAt(
+                  s"""MERGE INTO $target v USING $stage d ON $on
+                     |WHEN MATCHED AND d.$count = 0 THEN DELETE
+                     |WHEN MATCHED THEN UPDATE SET $count = d.$count
+                     |WHEN NOT MATCHED AND d.$count > 0 THEN INSERT (${columns.mkString(", ")}) VALUES ($values)""".stripMargin,
+                  2
+                )
+              }
+              exactCountedProjectionCascade = true
+              profile.appendStep("counted_distinct_projection", "", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get
               withPlanTimeBroadcastDisabled {
@@ -9664,11 +9696,13 @@ case class RefreshMaterializedViewCommand(
             // Only matters for the intercept mode: under CDF the downstream MV
             // discovers our update via the MV data table's own change feed, so
             // there is no need to write an MV_VIEW_DELTA staging row.
+            val publicProjectionCascadeVersion =
+              publicAggregateVersionBeforeRefresh.filterNot(_ => exactCountedProjectionCascade)
             if (
               propagation.requiresDmlInterception &&
               meta.emitsCascadeViewDelta &&
               cascadeProducedChanges &&
-              publicAggregateVersionBeforeRefresh.isEmpty && publicWrapperVersionBeforeRefresh.isEmpty &&
+              publicProjectionCascadeVersion.isEmpty && publicWrapperVersionBeforeRefresh.isEmpty &&
               (preparedSourceAdvance.isEmpty || filteredBackingCascade)
             ) {
               profile.timeStep("metadata_post_sql", "phase=record_cascade") {
@@ -9732,7 +9766,7 @@ case class RefreshMaterializedViewCommand(
             }
 
             val exactCascadeOldVersion =
-              publicAggregateVersionBeforeRefresh.orElse(publicWrapperVersionBeforeRefresh).orElse {
+              publicProjectionCascadeVersion.orElse(publicWrapperVersionBeforeRefresh).orElse {
                 preparedSourceAdvance.filter(_ => !filteredBackingCascade).map(_.preRefreshMvVersion)
               }
             exactCascadeOldVersion.foreach { oldVersion =>

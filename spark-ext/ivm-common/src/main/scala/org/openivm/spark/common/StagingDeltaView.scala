@@ -154,6 +154,8 @@ object StagingDeltaView {
         // view's schema contract — synthesize one from the staging row's
         // wall-clock txn_ts so the schema is uniform across mv-delta and
         // base-table delta entries in a multi-source UNION ALL.
+        // A counted DISTINCT stage can also store backing count updates with zero
+        // sign. These rows change no public membership and carry no cascade weight.
         case StagingDelta.OpTypes.MvViewDelta =>
           val ts = d.txnTs.toString
           val sourceRef = CachedViewDeltaRef
@@ -162,7 +164,7 @@ object StagingDeltaView {
             .getOrElse(s"delta.`$escapedPath`")
           Some(
             s"""SELECT $cols, openivm_multiplicity, CAST('$ts' AS TIMESTAMP) AS openivm_timestamp
-               |FROM $sourceRef""".stripMargin
+               |FROM $sourceRef WHERE openivm_multiplicity <> 0 OR openivm_multiplicity IS NULL""".stripMargin
           )
 
         case StagingDelta.OpTypes.Insert | StagingDelta.OpTypes.Overwrite | StagingDelta.OpTypes.UpdateAfter =>

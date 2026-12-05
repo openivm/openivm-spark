@@ -2,16 +2,17 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.functions.{coalesce, col, count, lit, raise_error, sum, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 
 import scala.util.control.NonFatal
 
 private[commands] object DistinctPresence {
-  val EnabledKey  = "spark.openivm.refresh.distinctPresence.enabled"
-  val Property    = "_ivm_distinct_presence"
-  val CountColumn = "openivm_distinct_count"
-  val SignColumn  = "openivm_multiplicity"
+  val EnabledKey                 = "spark.openivm.refresh.distinctPresence.enabled"
+  val SignedProjectionEnabledKey = "spark.openivm.refresh.countedDistinctProjection.enabled"
+  val Property                   = "_ivm_distinct_presence"
+  val CountColumn                = "openivm_distinct_count"
+  val SignColumn                 = "openivm_multiplicity"
 
   def matchesBackingSchema(visible: StructType, backing: StructType): Boolean = {
     val columns = visible.fields.map(field => field.name -> field.dataType).toSeq
@@ -52,6 +53,44 @@ private[commands] object DistinctPresence {
         throw new IllegalStateException("Cannot bind DISTINCT projection to its recorded source snapshot")
       }
       RefreshPolicyTransition.signedRows(scope(old, keys, "left_semi"), scope(current, keys, "left_semi"))
+    }
+  }
+
+  /** Count the projected input changes once, then publish only actual changes
+    * to membership. The stage also carries the absolute backing count for MERGE.
+    */
+  def countChanges(spark: SparkSession, query: String, sources: Seq[String], target: DataFrame): Option[DataFrame] = {
+    AppendOnlyProjection.signedDistinctProjection(spark, query, sources).flatMap { signed =>
+      val fields = signed.schema.fields.dropRight(1).toSeq
+      val names  = fields.map(_.name.toLowerCase(java.util.Locale.ROOT))
+      val change = "openivm_signed_count_change"
+      val invalid = "openivm_signed_count_invalid"
+      if (
+        fields.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
+        !fields.forall(f => CdfNetChangeGrouping.lossless(f.dataType)) ||
+        !matchesBackingSchema(StructType(fields), target.schema)
+      ) None
+      else {
+        val keys   = fields.map(f => quote(f.name))
+        val weight = col(SignColumn)
+        val prev   = target.alias("old_counts")
+        val deltas = signed.groupBy(keys.map(col): _*)
+          .agg(sum(weight).as(change), (count(weight) =!= count(lit(1))).as(invalid))
+          .filter(col(change).isNull || col(invalid) || col(change) =!= 0)
+          .alias("changed_counts")
+        val matchKeys = keys.map(k => deltas.col(k).eqNullSafe(prev.col(k))).reduce(_ && _)
+        val before    = coalesce(prev.col(CountColumn), lit(0L))
+        val after     = before + deltas.col(change)
+        val nextCount = when(
+          deltas.col(invalid) || after.isNull || after < 0L || after > Long.MaxValue,
+          raise_error(lit("Invalid count in signed DISTINCT projection"))
+        ).otherwise(after).cast(LongType)
+        val sign = when(before === 0L && nextCount > 0L, lit(1))
+          .when(before > 0L && nextCount === 0L, lit(-1)).otherwise(lit(0))
+        Some(deltas.join(prev, matchKeys, "left_outer").select(
+          (keys.map(deltas.col) :+ nextCount.as(CountColumn) :+ sign.as(SignColumn)): _*
+        ))
+      }
     }
   }
 

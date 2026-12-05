@@ -80,6 +80,31 @@ private[commands] object AppendOnlyProjection {
       case _               => false
     }
 
+  /** Rebind the input of an exposed DISTINCT to signed rows. A single final
+    * aggregation can count the projected tuples across all UNION ALL arms.
+    */
+  def signedDistinctProjection(spark: SparkSession, query: String, sources: Seq[String]): Option[DataFrame] = try {
+    val input = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed) match {
+      case Distinct(child) => child
+      case _               => return None
+    }
+    val resolver = spark.sessionState.conf.resolver
+    val parser   = spark.sessionState.sqlParser
+    val refs     = sources.map(source => parser.parseTableIdentifier(source) -> source)
+    val weight   = "openivm_multiplicity"
+    rewriteInputs(input, allowUnion = true) { leaf =>
+      physicalTable(leaf).flatMap { id =>
+        refs.collectFirst { case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source }
+      }.flatMap { source =>
+        val delta = changeRows(spark, source)
+        val columns = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
+          delta.col(quoteIdent(weight)).cast(DecimalType(38, 0)).as(weight)
+        val plan = delta.select(columns: _*).queryExecution.analyzed
+        if (plan.output.dropRight(1).map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
+      }
+    }.map(StreamingDatasetAccess.ofRows(spark, _))
+  } catch { case NonFatal(_) => None }
+
   def signedUnionInputs(batches: Seq[ChangeBatch]): Seq[String] = {
     import StagingDelta.OpTypes.{Insert, MvViewDelta}
 
@@ -290,7 +315,16 @@ private[commands] object AppendOnlyProjection {
   ): Option[LogicalPlan] = {
     val sourceId = spark.sessionState.sqlParser.parseTableIdentifier(source)
     val resolve  = spark.sessionState.conf.resolver
+    rewriteInputs(plan, allowUnion = false) { leaf =>
+      physicalTable(leaf)
+        .filter(id => id.database == sourceId.database && resolve(id.table, sourceId.table))
+        .flatMap(_ => replacement(leaf))
+    }
+  }
 
+  private def rewriteInputs(plan: LogicalPlan, allowUnion: Boolean)(
+      replacement: LogicalPlan => Option[LogicalPlan]
+  ): Option[LogicalPlan] = {
     def replace(node: LogicalPlan): Option[LogicalPlan] = node match {
       case p: Project if p.projectList.forall(rowLocal) =>
         replace(p.child).map { child =>
@@ -304,10 +338,10 @@ private[commands] object AppendOnlyProjection {
           Filter(rebind(f.condition, AttributeMap(f.child.output.zip(child.output))), child)
         }
       case alias: SubqueryAlias => replace(alias.child).map(child => alias.copy(child = child))
-      case leaf =>
-        physicalTable(leaf)
-          .filter(id => id.database == sourceId.database && resolve(id.table, sourceId.table))
-          .flatMap(_ => replacement(leaf))
+      case union: Union if allowUnion && !union.byName && !union.allowMissingCol =>
+        val children = union.children.map(replace)
+        if (children.forall(_.isDefined)) Some(union.copy(children = children.flatten)) else None
+      case leaf => replacement(leaf)
     }
     replace(plan)
   }
