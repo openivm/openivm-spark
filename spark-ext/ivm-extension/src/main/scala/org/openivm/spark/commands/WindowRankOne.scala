@@ -114,26 +114,43 @@ private[commands] object WindowRankOne {
     * or one of these rows. Only row-local projections and filters may sit between the
     * source and the window, so evaluating them over the appended rows is exact. */
   def appendedWinners(spark: SparkSession, query: String, expected: Shape, appended: DataFrame): Option[DataFrame] =
+    explainAppendedWinners(spark, query, expected, appended).toOption
+
+  /** [[appendedWinners]] with the reason a query is rejected, for refresh profiles. */
+  def explainAppendedWinners(
+      spark: SparkSession,
+      query: String,
+      expected: Shape,
+      appended: DataFrame
+  ): Either[String, DataFrame] =
     try {
       val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
-      if (!expected.stableInput || !recognize(plan).contains(expected) || plan.collectLeaves().size != 1) return None
-      val (_, window) = findWindow(plan, Nil).getOrElse(return None)
-      val source      = rowLocalSource(window.child).getOrElse(return None)
-      val rows        = appended.queryExecution.analyzed
-      val byName      = rows.output.map(attribute => attribute.name.toLowerCase(Locale.ROOT) -> attribute).toMap
-      if (byName.size != rows.output.size) return None
+      if (!expected.stableInput) return Left("unstable_input")
+      if (!recognize(plan).contains(expected)) return Left("shape_changed")
+      val leaves = plan.collectLeaves().size
+      if (leaves != 1) return Left(s"leaves=$leaves")
+      val (_, window) = findWindow(plan, Nil).getOrElse(return Left("no_window"))
+      val source =
+        rowLocalSource(window.child).getOrElse(return Left(s"not_row_local=${window.child.nodeName}"))
+      val rows   = appended.queryExecution.analyzed
+      val byName = rows.output.map(attribute => attribute.name.toLowerCase(Locale.ROOT) -> attribute).toMap
+      if (byName.size != rows.output.size) return Left("duplicate_delta_columns")
       val projections = source.output.map { attribute =>
-        val replacement = byName.getOrElse(attribute.name.toLowerCase(Locale.ROOT), return None)
-        if (replacement.dataType != attribute.dataType) return None
+        val replacement =
+          byName.getOrElse(attribute.name.toLowerCase(Locale.ROOT), return Left(s"missing_column=${attribute.name}"))
+        if (replacement.dataType != attribute.dataType)
+          return Left(
+            s"column_type=${attribute.name}:${replacement.dataType.simpleString}!=${attribute.dataType.simpleString}"
+          )
         Alias(replacement, attribute.name)(exprId = attribute.exprId, qualifier = attribute.qualifier)
       }
       val withTies = keepTies(plan, window)
       val substituted = withTies.transformUp {
         case node if node eq source => Project(projections, rows)
       }
-      if (substituted eq withTies) return None
-      Some(StreamingDatasetAccess.ofRows(spark, substituted))
-    } catch { case NonFatal(_) => None }
+      if (substituted eq withTies) return Left("source_not_substituted")
+      Right(StreamingDatasetAccess.ofRows(spark, substituted))
+    } catch { case NonFatal(e) => Left(s"error=${e.getClass.getSimpleName}") }
 
   @tailrec
   private def rowLocalSource(plan: LogicalPlan): Option[LogicalPlan] = plan match {
