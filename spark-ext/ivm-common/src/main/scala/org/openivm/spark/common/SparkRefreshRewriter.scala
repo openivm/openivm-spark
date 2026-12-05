@@ -541,6 +541,56 @@ object SparkRefreshRewriter {
 
   private[spark] final case class RecomputeSnapshot(name: String, body: String)
 
+  private[spark] final case class LeftJoinRepairSource(body: String, relation: String, column: String)
+
+  /** Recognize the native three-statement left-join replacement program. */
+  private[spark] def leftJoinRepairSource(
+      statements: Seq[String],
+      viewDeltaPath: String
+  ): Option[LeftJoinRepairSource] = {
+    val (ctas, delete, insert) = statements.map(stripExecutionMarker) match {
+      case Seq(ctas, delete, insert) => (ctas, delete, insert)
+      case _                         => return None
+    }
+    if (extractViewDeltaCtasBody(ctas, viewDeltaPath).isEmpty) return None
+    val path = java.util.regex.Pattern.quote(s"delta.`${viewDeltaPath.replace("`", "``")}`")
+    val affected = (
+      "(?is)^\\s*WITH\\s+openivm_affected\\s+AS\\s*\\(\\s*" +
+        s"SELECT\\s+DISTINCT\\s+openivm_left_key\\s+FROM\\s+$path\\s*\\)\\s*"
+    ).r
+    val deleteUsing = findMergeUsingOpenParen(delete, 0).getOrElse(return None)
+    val deleteClose = findMatchingCloseParen(delete, deleteUsing)
+    if (deleteClose < 0) return None
+    val deleteBody  = delete.substring(deleteUsing + 1, deleteClose)
+    val deleteShape = "(?is)^SELECT\\s+\\*\\s+FROM\\s+openivm_affected\\s*$".r
+    val deleteTail = (
+      "(?is)^\\s*AS d\\s+ON\\s+d\\.openivm_left_key\\s*<=>\\s*" +
+        "v\\.openivm_left_key\\s+WHEN MATCHED THEN DELETE\\s*$"
+    ).r
+    val knownDelete = affected
+      .findPrefixMatchOf(deleteBody)
+      .exists(m => deleteShape.pattern.matcher(deleteBody.substring(m.end)).matches())
+    if (!knownDelete || !deleteTail.pattern.matcher(delete.substring(deleteClose + 1)).matches()) return None
+    val insertUsing = findMergeUsingOpenParen(insert, 0).getOrElse(return None)
+    val insertClose = findMatchingCloseParen(insert, insertUsing)
+    if (insertClose < 0) return None
+    val insertTail = "(?is)^\\s*AS d\\s+ON\\s+false\\s+WHEN NOT MATCHED THEN INSERT\\s*\\(".r
+    if (insertTail.findPrefixMatchOf(insert.substring(insertClose + 1)).isEmpty) return None
+    val source     = insert.substring(insertUsing + 1, insertClose)
+    val prefix     = affected.findPrefixMatchOf(source).getOrElse(return None)
+    val body       = source.substring(prefix.end)
+    val identifier = "(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"
+    val qualified  = s"$identifier(?:\\.$identifier)*"
+    val lineage = (
+      s"(?is)\\bFROM\\s+($qualified)\\s+openivm_lj_src\\s+INNER JOIN\\s+openivm_affected\\s+openivm_lj_aff\\s+ON\\s+" +
+        s"openivm_lj_src\\.($identifier)\\s*<=>\\s*openivm_lj_aff\\.openivm_left_key\\b"
+    ).r
+    lineage.findAllMatchIn(body).toSeq match {
+      case Seq(m) => Some(LeftJoinRepairSource(body, m.group(1), m.group(2)))
+      case _      => None
+    }
+  }
+
   private def reusedRecomputeSnapshot(
       statements: Seq[String],
       name: String
