@@ -95,31 +95,24 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       case _                                                     => return None
     }
     if (!base.columns.values.exists(a => resolver(a.name, key))) return None
+    final case class Key(left: Attribute, right: Attribute, nullSafe: Boolean)
     val right = lookups.map { join =>
       if (join.joinType != LeftOuter || join.hint != JoinHint.NONE || !safe(join)) return None
       val lookup = input(join.right).getOrElse(return None)
-      def qualify(a: Attribute, b: Attribute): Option[(Expression, Expression)] =
+      def qualify(a: Attribute, b: Attribute, nullSafe: Boolean): Option[Key] =
         for {
           leftColumn  <- base.columns.get(a)
           rightColumn <- lookup.columns.get(b)
-        } yield (
-          UnresolvedAttribute(Seq("openivm_key_base", leftColumn.name)),
-          UnresolvedAttribute(Seq("openivm_key_delta", rightColumn.name))
-        )
+        } yield Key(leftColumn, rightColumn, nullSafe)
+
       val terms = splitConjunctivePredicates(join.condition.getOrElse(return None)).map {
-        case equal: BinaryComparison =>
-          val pair = (equal.left, equal.right) match {
-            case (a: Attribute, b: Attribute) => qualify(a, b).orElse(qualify(b, a))
-            case _                            => None
-          }
-          (equal, pair) match {
-            case (_: EqualTo, Some((a, b)))       => EqualTo(a, b).sql
-            case (_: EqualNullSafe, Some((a, b))) => EqualNullSafe(a, b).sql
-            case _                                => return None
-          }
+        case EqualTo(a: Attribute, b: Attribute) =>
+          qualify(a, b, nullSafe = false).orElse(qualify(b, a, nullSafe = false)).getOrElse(return None)
+        case EqualNullSafe(a: Attribute, b: Attribute) =>
+          qualify(a, b, nullSafe = true).orElse(qualify(b, a, nullSafe = true)).getOrElse(return None)
         case _ => return None
       }
-      lookup.source -> terms.mkString(" AND ")
+      lookup.source -> terms.sortBy(term => (term.left.name, term.nullSafe))
     }
     val observed = base.source +: right.map(_._1)
     if (observed.distinct.size != observed.size || observed.toSet != sources.toSet) return None
@@ -130,11 +123,29 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       if (active(base.source))
         Seq(s"SELECT ${quote(key)} AS openivm_left_key FROM ${delta(base.source)}")
       else Seq.empty
-    val dependent = right.collect {
-      case (source, predicate) if active(source) =>
-        s"""SELECT openivm_key_base.${quote(key)} AS openivm_left_key
-           |FROM ${compiled.relation} AS openivm_key_base
-           |LEFT SEMI JOIN ${delta(source)} AS openivm_key_delta ON $predicate""".stripMargin
+    // Lookups with the same preserved key tuple share one scan of the preserved source.
+    val byKey = right.filter(lookup => active(lookup._1)).groupBy { case (_, terms) =>
+      terms.map(term => (term.left.name, term.right.dataType, term.nullSafe))
+    }
+    val dependent = byKey.values.toSeq.sortBy(_.head._1).map { matching =>
+      val terms = matching.head._2
+      val deltaKeys = matching
+        .map { case (source, branch) =>
+          val projected = branch.zipWithIndex
+            .map { case (term, i) => s"${quote(term.right.name)} AS openivm_join_key_$i" }
+            .mkString(", ")
+          s"SELECT $projected FROM ${delta(source)}"
+        }
+        .mkString("\nUNION ALL\n")
+      val predicate = terms.zipWithIndex
+        .map { case (term, i) =>
+          val operator = if (term.nullSafe) "<=>" else "="
+          s"openivm_key_base.${quote(term.left.name)} $operator openivm_key_delta.openivm_join_key_$i"
+        }
+        .mkString(" AND ")
+      s"""SELECT openivm_key_base.${quote(key)} AS openivm_left_key
+         |FROM ${compiled.relation} AS openivm_key_base
+         |LEFT SEMI JOIN ($deltaKeys) AS openivm_key_delta ON $predicate""".stripMargin
     }
     val arms = direct ++ dependent
     if (arms.isEmpty) None
