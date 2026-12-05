@@ -13,6 +13,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
   Distinct,
   Filter,
   LogicalPlan,
@@ -83,7 +84,12 @@ private[commands] object AppendOnlyProjection {
   /** Rebind the input of an exposed DISTINCT to signed rows. A single final
     * aggregation can count the projected tuples across all UNION ALL arms.
     */
-  def signedDistinctProjection(spark: SparkSession, query: String, sources: Seq[String]): Option[DataFrame] = try {
+  def signedDistinctProjection(
+      spark: SparkSession,
+      query: String,
+      sources: Seq[String],
+      countedSnapshot: Option[String]
+  ): Option[DataFrame] = try {
     val input = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed) match {
       case Distinct(child) => child
       case _               => return None
@@ -92,6 +98,29 @@ private[commands] object AppendOnlyProjection {
     val parser   = spark.sessionState.sqlParser
     val refs     = sources.map(source => parser.parseTableIdentifier(source) -> source)
     val weight   = "openivm_multiplicity"
+    if (countedSnapshot.exists { sql =>
+        // A recompute program can instead maintain counts when its physical snapshot
+        // counts the same projected input bag. Do not infer this from column names.
+        val keys = input.output.map(a => col(quoteIdent(a.name)))
+        val counted = StreamingDatasetAccess.ofRows(spark, input)
+          .groupBy(keys: _*).agg(count(lit(1)).as(DistinctPresence.CountColumn))
+        def stripAliases(plan: LogicalPlan): LogicalPlan = {
+          def attributes(expressions: Seq[NamedExpression]): Seq[NamedExpression] = expressions.map {
+            case Alias(attribute: Attribute, _) => attribute
+            case other                          => other
+          }
+          plan.transformUpWithNewOutput {
+            case p: Project =>
+              val projected = p.copy(projectList = attributes(p.projectList))
+              projected -> p.output.zip(projected.output)
+            case a: Aggregate =>
+              val grouped = a.copy(aggregateExpressions = attributes(a.aggregateExpressions))
+              grouped -> a.output.zip(grouped.output)
+          }
+        }
+        !stripAliases(counted.queryExecution.optimizedPlan)
+          .sameResult(stripAliases(spark.sql(sql).queryExecution.optimizedPlan))
+      }) return None
     rewriteInputs(input, allowUnion = true) { leaf =>
       physicalTable(leaf).flatMap { id =>
         refs.collectFirst { case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source }

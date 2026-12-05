@@ -59,8 +59,14 @@ private[commands] object DistinctPresence {
   /** Count the projected input changes once, then publish only actual changes
     * to membership. The stage also carries the absolute backing count for MERGE.
     */
-  def countChanges(spark: SparkSession, query: String, sources: Seq[String], target: DataFrame): Option[DataFrame] = {
-    AppendOnlyProjection.signedDistinctProjection(spark, query, sources).flatMap { signed =>
+  def countChanges(
+      spark: SparkSession,
+      query: String,
+      sources: Seq[String],
+      target: DataFrame,
+      countedSnapshot: Option[String]
+  ): Option[DataFrame] = {
+    AppendOnlyProjection.signedDistinctProjection(spark, query, sources, countedSnapshot).flatMap { signed =>
       val fields = signed.schema.fields.dropRight(1).toSeq
       val names  = fields.map(_.name.toLowerCase(java.util.Locale.ROOT))
       val change = "openivm_signed_count_change"

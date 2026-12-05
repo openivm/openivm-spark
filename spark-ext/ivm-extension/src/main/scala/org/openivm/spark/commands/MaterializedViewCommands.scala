@@ -8053,11 +8053,25 @@ case class RefreshMaterializedViewCommand(
               else None
             val countedProjection =
               if (
-                countedDistinctWrites.isDefined && propagation.requiresDmlInterception && !filteredBackingCascade &&
+                propagation.requiresDmlInterception && !filteredBackingCascade && preparedSourceAdvance.isEmpty &&
+                stateLag.isEmpty && layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
                 spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) &&
                 changeBatches.forall(_.isInstanceOf[StagingChangeBatch])
-              ) DistinctPresence.countChanges(spark, meta.querySql, meta.sourceTables, spark.table(sqlIdent(mergeTargetId)))
-              else None
+              ) {
+                val recomputeSnapshot =
+                  if (meta.refreshType == RefreshTypeCode.GroupRecompute)
+                    SparkRefreshRewriter.distinctGroupSnapshot(rewritten.statements, name.table)
+                  else None
+                if (countedDistinctWrites.isDefined || recomputeSnapshot.isDefined)
+                  DistinctPresence.countChanges(
+                    spark,
+                    meta.querySql,
+                    meta.sourceTables,
+                    spark.table(sqlIdent(mergeTargetId)),
+                    recomputeSnapshot
+                  )
+                else None
+              } else None
 
             def terminalCurrentDiffMerge(): Option[String] =
               if (
