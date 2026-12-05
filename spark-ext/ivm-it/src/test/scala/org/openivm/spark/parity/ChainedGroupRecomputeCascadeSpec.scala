@@ -1,14 +1,16 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode, StagingCatalog, StagingDelta}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode, StagingCatalog, StagingDelta}
 import org.openivm.spark.parity.base.InterceptMode
 
 /** Intercept-mode entry point for [[ChainedGroupRecomputeCascadeScenarios]]. */
 class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScenarios with InterceptMode {
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf ++ Map(
+      FeatureGate.ProfileRefreshKey                              -> "true",
       "spark.openivm.refresh.signedGroupApply.enabled"          -> "true",
+      "spark.openivm.refresh.reuseSignedGroupCascade.enabled"   -> "true",
       "spark.openivm.refresh.appendDistinctUnion.enabled"       -> "true",
       "spark.openivm.refresh.appendSignedDistinctUnion.enabled" -> "true"
     )
@@ -73,6 +75,9 @@ class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScena
       statements.count(s => s.startsWith("MERGE INTO") && s.contains("d.added IS NULL")) shouldBe 1
       statements.exists(s => s.startsWith("INSERT INTO") && s.contains("FROM openivm_new_cgrc_aggregate")) shouldBe false
     }
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id)
+    steps.exists(_.stepName == "public_signed_stage_reused") shouldBe true
+    steps.exists(_.stepName == "public_projection_cascade") shouldBe false
     refreshMv("cgrc_aggregate_leaf")
     assertMvCorrect("cgrc_aggregate", query)
     assertMvCorrect("cgrc_aggregate_leaf", query)

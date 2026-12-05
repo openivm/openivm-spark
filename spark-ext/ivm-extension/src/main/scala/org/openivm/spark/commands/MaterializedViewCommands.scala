@@ -7241,7 +7241,7 @@ case class RefreshMaterializedViewCommand(
       var fusedScratchRecordedForCascade: Boolean        = false
       var materializedWindowAffectedView: Option[String] = None
       var cascadeProducedChanges: Boolean                = true
-      var exactCountedProjectionCascade                 = false
+      var exactStagedPublicCascade                      = false
 
       // Write-ahead guard BEFORE the incremental MERGE program (the first
       // source-consuming MV write); abort before mutation if it can't be set.
@@ -8310,7 +8310,7 @@ case class RefreshMaterializedViewCommand(
                   2
                 )
               }
-              exactCountedProjectionCascade = true
+              exactStagedPublicCascade = true
               profile.appendStep("counted_distinct_projection", "", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get
@@ -9223,6 +9223,10 @@ case class RefreshMaterializedViewCommand(
                     )
                   }
                   if (diagnosticsEnabled) logViewDeltaDiagnostics(spark, name, viewDeltaPath, idx + 2)
+                  // The staged old/new rows are the exact signed replacement.
+                  // The count cleanup below can invalidate this if it deletes additional rows.
+                  exactStagedPublicCascade = publicAggregateVersionBeforeRefresh.nonEmpty &&
+                    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.reuseSignedGroupCascade.enabled", false)
                   profile.appendStep("signed_group_apply", "", 0L)
                 } else if (signedGroupApply.exists(_.writeIndex + 1 == idx)) {
                   logSkippedStmt(idx, "signed_group_insert_fused")
@@ -9609,6 +9613,10 @@ case class RefreshMaterializedViewCommand(
                             deleteSql,
                             ms
                           )
+                          if (exactStagedPublicCascade &&
+                            !(r.length == 1 && r.head.length == 1 && r.head.get(0) == 0L)) {
+                            exactStagedPublicCascade = false
+                          }
                           r
                         } catch {
                           case t: Throwable =>
@@ -9696,8 +9704,10 @@ case class RefreshMaterializedViewCommand(
             // Only matters for the intercept mode: under CDF the downstream MV
             // discovers our update via the MV data table's own change feed, so
             // there is no need to write an MV_VIEW_DELTA staging row.
+            if (exactStagedPublicCascade && publicAggregateVersionBeforeRefresh.nonEmpty)
+              profile.appendStep("public_signed_stage_reused", "", 0L)
             val publicProjectionCascadeVersion =
-              publicAggregateVersionBeforeRefresh.filterNot(_ => exactCountedProjectionCascade)
+              publicAggregateVersionBeforeRefresh.filterNot(_ => exactStagedPublicCascade)
             if (
               propagation.requiresDmlInterception &&
               meta.emitsCascadeViewDelta &&
