@@ -767,6 +767,78 @@ object SparkRefreshRewriter {
     } yield Map(affected, updated)).getOrElse(Map.empty)
   }
 
+  private[spark] final case class SignedGroupApply(writeIndex: Int, stage: String, merge: String)
+
+  /** Reuse the signed cascade as the source for both target writes. */
+  private[spark] def signedGroupRecomputeApply(
+      statements: Seq[String],
+      targetName: TableIdentifier,
+      view: String,
+      targetPath: String,
+      oldVersion: Long,
+      stagePath: String,
+      targetColumns: => Seq[String]
+  ): Option[SignedGroupApply] = {
+    import java.util.regex.Pattern.quote
+
+    def identifier(name: String): String = s"`${name.replace("`", "``")}`"
+    def ref(name: String): String = s"(?:${quote(name)}|${quote(identifier(name))})"
+    def normalized(sql: String): String = stripExecutionMarker(sql).trim.replaceAll("\\s+", " ")
+      .replaceAll("\\s*<=>\\s*", " <=> ")
+
+    val target = backtickMvName(targetName)
+    val affected = s"openivm_affected_$view"
+    val old = s"openivm_old_$view"
+    val updated = s"openivm_new_$view"
+    val stage = s"delta.${identifier(stagePath)}"
+    val delete = (s"(?i)^MERGE INTO ${quote(target)} AS v USING ${ref(affected)} AS d ON " +
+      "(.+) WHEN MATCHED THEN DELETE$").r
+    val insert = s"(?i)^INSERT INTO ${quote(target)} SELECT \\* FROM ${ref(updated)}$$".r
+    val column = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
+    val comparison = s"(?i)^d\\.($column) <=> v\\.($column)$$".r
+    val signed = (s"(?i)^SELECT \\*, CAST\\(-1 AS (?:INT|INTEGER)\\) AS openivm_multiplicity, " +
+      s"current_timestamp\\(\\) AS openivm_timestamp FROM ${ref(old)} UNION ALL " +
+      s"SELECT \\*, CAST\\(1 AS (?:INT|INTEGER)\\) AS openivm_multiplicity, " +
+      s"current_timestamp\\(\\) AS openivm_timestamp FROM ${ref(updated)}$$").r
+    val updatedRows = s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(updated)} AS .+$$".r
+    val program = statements.map(normalized)
+
+    program.sliding(3).zipWithIndex.collectFirst {
+      case (Seq(delete(on), insert(), cascade), index) => (on, cascade, index)
+    }.flatMap { case (on, cascade, index) =>
+      val terms = on.split("(?i) AND ").toVector
+      val keys = terms.collect { case comparison(a, v) => a -> v }
+      val scope = keys.map { case (a, v) => s"openivm_aff.$a <=> openivm_target.$v" }.mkString(" AND ")
+      val oldRows = (s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(old)} AS SELECT \\* " +
+        s"FROM ${quote(deltaSnapshotRef(targetPath, Some(oldVersion)))} (?:AS )?openivm_target " +
+        s"WHERE EXISTS \\(\\s*SELECT 1 FROM ${ref(affected)} (?:AS )?openivm_aff WHERE ${quote(scope)}\\s*\\)$$").r
+      val exactStage = extractViewDeltaCtasBody(cascade, stagePath).exists(body => signed.pattern.matcher(body).matches())
+      val beforeWrite = program.take(index)
+      if (
+        keys.isEmpty || keys.size != terms.size || !exactStage ||
+        !beforeWrite.exists(sql => oldRows.pattern.matcher(sql).matches()) ||
+        !beforeWrite.exists(sql => updatedRows.pattern.matcher(sql).matches())
+      ) None
+      else {
+        // Negative rows are the old delete's matches. Collapse only those keys
+        // to prevent ambiguous MERGE matches and keep every positive row.
+        val columns = targetColumns.map(identifier)
+        val names = columns.mkString(", ")
+        val deleted = keys.zipWithIndex.map { case ((_, k), i) => s"'k$i', $k" }.mkString(", ")
+        val matches = keys.zipWithIndex.map { case ((_, k), i) => s"d.deleted.k$i <=> t.$k" }.mkString(" AND ")
+        val inserted = columns.map(c => s"d.added.$c").mkString(", ")
+        val merge = s"""MERGE INTO $target t USING (
+                       |  SELECT DISTINCT named_struct($deleted) AS deleted, NULL AS added
+                       |  FROM $stage WHERE openivm_multiplicity = -1
+                       |  UNION ALL SELECT NULL, struct($names) FROM $stage WHERE openivm_multiplicity = 1
+                       |) d ON d.added IS NULL AND $matches
+                       |WHEN MATCHED THEN DELETE
+                       |WHEN NOT MATCHED AND d.added IS NOT NULL THEN INSERT ($names) VALUES ($inserted)""".stripMargin
+        Some(SignedGroupApply(index, statements(index + 2), merge))
+      }
+    }
+  }
+
   /** Inline a view-delta CTAS body into its single aggregate MERGE consumer.
     *
     * Eligible insert-only aggregates do not need a durable cascade
