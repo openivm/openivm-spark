@@ -7353,7 +7353,27 @@ case class RefreshMaterializedViewCommand(
           }
 
           if (FeatureGate.runtimeEmptyDeltaSkipEnabled(spark)) {
-            val nonEmptySources = runtimeDeltaSizeForDecision match {
+            val projectedUnionUnchanged =
+              if (
+                spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.UnionNetZeroEnabledKey, false) &&
+                meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin && !batchInsertOnly &&
+                propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
+                layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && cdfRebaselineReasons.isEmpty &&
+                changeBatches.forall {
+                  case batch: StagingChangeBatch => batch.deltas.forall { delta =>
+                    import StagingDelta.OpTypes._
+                    delta.opType match {
+                      case Insert | Delete | UpdateBefore | UpdateAfter | MvViewDelta => true
+                      case _                                                        => false
+                    }
+                  }
+                  case _ => false
+                }
+              ) profile.timeStep("union_projected_net_zero_probe") {
+                AppendOnlyProjection.projectedUnionIsUnchanged(spark, meta.querySql, meta.sourceTables)
+              }
+              else None
+            lazy val nonEmptySources = runtimeDeltaSizeForDecision match {
               case Some(size) => size.rowsBySource.collect { case (source, rows) if rows > 0L => source }.toSeq
               case None =>
                 meta.sourceTables.flatMap { qualTable =>
@@ -7365,21 +7385,22 @@ case class RefreshMaterializedViewCommand(
                   if (hasRows) Some(qualTable) else None
                 }
             }
-            if (nonEmptySources.isEmpty) {
+            val skipSignal = projectedUnionUnchanged match {
+              case Some(true)  => Some("projected_union_net_zero")
+              case Some(false) => None
+              case None        => if (nonEmptySources.isEmpty) Some("limit1_empty") else None
+            }
+            if (skipSignal.isDefined) {
+              val signal = skipSignal.get
               profile.appendStep(
                 "runtime_empty_delta_skip",
-                s"sources=${meta.sourceTables.mkString(",")};signal=limit1_empty",
+                s"sources=${meta.sourceTables.mkString(",")};signal=$signal",
                 0L
               )
-              RefreshPerf.emit(
-                refreshId,
-                viewLabel,
-                "fast_path",
-                "outcome='runtime_empty_delta_skip' signal='limit1_empty'"
-              )
+              RefreshPerf.emit(refreshId, viewLabel, "fast_path", s"outcome='runtime_empty_delta_skip' signal='$signal'")
+              val reason = if (signal == "limit1_empty") "all_source_delta_views_empty" else signal
               logInfo(
-                s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='runtime_empty_delta_skip' " +
-                  "reason='all_source_delta_views_empty'"
+                s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='runtime_empty_delta_skip' reason='$reason'"
               )
               // Gate on pinned identity before consuming changes or publishing
               // any (source-advance) metadata for this no-MV-write skip.
