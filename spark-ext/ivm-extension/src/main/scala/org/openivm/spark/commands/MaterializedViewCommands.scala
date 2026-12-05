@@ -8695,6 +8695,14 @@ case class RefreshMaterializedViewCommand(
                 if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
+              val terminalUnionApply =
+                if (
+                  spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.terminalUnionApply.enabled", false) &&
+                  meta.refreshType == RefreshTypeCode.GroupRecompute && provenTerminal &&
+                  preparedSourceAdvance.isEmpty && layoutBatches.isEmpty && stateLag.isEmpty
+                )
+                  SparkRefreshRewriter.fuseTerminalUnionApply(rewrittenSql, mergeTargetId, name.table, meta.location)
+                else None
               val atomicAggregateApply =
                 if (atomicGroupDecision.isEmpty) {
                   val plan = rewrittenSql
@@ -9077,6 +9085,13 @@ case class RefreshMaterializedViewCommand(
                       )
                     }
                   }
+                } else if (terminalUnionApply.isDefined && idx == 1) {
+                  withPlanTimeBroadcastDisabled {
+                    executeSqlAt(terminalUnionApply.get, idx)
+                  }
+                  profile.appendStep("terminal_union_apply", "", 0L)
+                } else if (terminalUnionApply.isDefined && idx == 2) {
+                  logSkippedStmt(idx, "terminal_union_insert_skipped")
                 } else if (atomicAggregateApplied.contains(idx)) {
                   logSkippedStmt(idx, "atomic_group_recompute_upsert_skipped")
                 } else if (atomicApply.isDefined) {
