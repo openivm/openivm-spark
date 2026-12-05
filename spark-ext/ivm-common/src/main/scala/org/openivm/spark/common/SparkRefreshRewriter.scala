@@ -543,6 +543,78 @@ object SparkRefreshRewriter {
 
   private[spark] final case class LeftJoinRepairSource(body: String, relation: String, column: String)
 
+  /** Fold the counted DISTINCT companion into the initial stage without changing its signed bag.
+    * Apply the count update and zero cleanup in one target transaction.
+    */
+  private[spark] def countedDistinctWrites(
+      statements: Seq[String],
+      targetName: TableIdentifier,
+      viewDeltaPath: String
+  ): Option[(String, String)] = {
+    val (create, companion, merge, delete) = statements.map(stripExecutionMarker) match {
+      case Seq(create, companion, merge, delete) => (create, companion, merge, delete)
+      case _                                     => return None
+    }
+    val body   = extractViewDeltaCtasBody(create, viewDeltaPath).getOrElse(return None)
+    val target = backtickMvName(targetName)
+    val stage  = s"delta.`${viewDeltaPath.replace("`", "``")}`"
+    val count  = "openivm_distinct_count"
+    val mult   = "openivm_multiplicity"
+    val ident  = "[a-zA-Z_][a-zA-Z_0-9]*"
+
+    def normalized(sql: String): String = sql.trim.stripSuffix(";").replaceAll("\\s+", " ")
+    val insertHeader = s"INSERT INTO $stage ("
+    val append       = normalized(companion)
+    if (!append.startsWith(insertHeader)) return None
+    val listEnd = append.indexOf(')', insertHeader.length)
+    if (listEnd < 0) return None
+    val keys = append.substring(insertHeader.length, listEnd).split(", ").toVector.dropRight(2)
+    if (
+      keys.isEmpty || keys.distinct != keys ||
+      keys.exists(k => !k.matches(ident) || k.toLowerCase(java.util.Locale.ROOT).startsWith("openivm_"))
+    )
+      return None
+
+    val keyList    = keys.mkString(", ")
+    val sourceKeys = keys.map(k => s"d.$k").mkString(", ")
+    val columns    = (keys :+ count).mkString(", ")
+    val membership = keys.map(k => s"d.$k <=> m.$k").mkString(" AND ")
+    val matchKeys  = keys.map(k => s"v.$k <=> d.$k").mkString(" AND ")
+    val exists     = s"EXISTS (SELECT 1 FROM $target m WHERE $membership)"
+    val oldAppend  = s"$insertHeader$columns, $mult) SELECT $sourceKeys, NULL, -1 FROM $stage d WHERE d.$mult > 0 AND $exists"
+    val projected  = keys.map(k => s"$ident AS $k").mkString(", ")
+    val output = s"(?is).*\\) SELECT $projected, $count AS $count, $ident AS $mult FROM t[0-9]+_projection"
+    val oldDelete = s"DELETE FROM $target WHERE COALESCE($count, 0) = 0"
+    if (
+      append.replaceAll("\\s*<=>\\s*", " <=> ") != oldAppend ||
+      !normalized(body).matches(output) || !normalized(delete).equalsIgnoreCase(oldDelete)
+    ) return None
+
+    val newCount = s"COALESCE(v.$count + d.$count, v.$count, d.$count)"
+    val update   = s"WHEN MATCHED THEN UPDATE SET $count = $newCount"
+    val valueList = s"INSERT ($columns) VALUES ($sourceKeys, d.$count)"
+    val mergePrefix = s"""WITH refresh_cte AS (
+                        |SELECT $keyList, SUM($mult * $count) AS $count
+                        |FROM $stage GROUP BY $keyList)
+                        |MERGE INTO $target v USING refresh_cte d ON $matchKeys""".stripMargin
+    val expected = s"$mergePrefix $update WHEN NOT MATCHED THEN $valueList"
+    if (!normalized(merge).replaceAll("\\s*<=>\\s*", " <=> ").equalsIgnoreCase(normalized(expected))) return None
+
+    val fold = s"""CREATE OR REPLACE TABLE $stage USING DELTA AS
+                  |WITH openivm_counted AS ($body),
+                  |openivm_existing AS (SELECT DISTINCT $keyList, TRUE AS openivm_already_present FROM $target)
+                  |SELECT $sourceKeys, CASE WHEN openivm_counted_copy = 0 THEN d.$count END AS $count,
+                  |  CASE WHEN openivm_counted_copy = 0 THEN d.$mult ELSE -1 END AS $mult
+                  |FROM openivm_counted d LEFT JOIN openivm_existing m ON d.$mult > 0 AND $membership
+                  |LATERAL VIEW EXPLODE(IF(m.openivm_already_present, array(0, 1), array(0))) copies AS openivm_counted_copy""".stripMargin
+    val apply = s"""$mergePrefix
+                   |WHEN MATCHED AND COALESCE($newCount, 0) = 0 THEN DELETE
+                   |$update
+                   |WHEN NOT MATCHED AND COALESCE(d.$count, 0) != 0 THEN $valueList
+                   |WHEN NOT MATCHED BY SOURCE AND COALESCE(v.$count, 0) = 0 THEN DELETE""".stripMargin
+    Some(fold -> apply)
+  }
+
   private[spark] final case class AtomicGroupApply(
       sql: String,
       recompute: String,
