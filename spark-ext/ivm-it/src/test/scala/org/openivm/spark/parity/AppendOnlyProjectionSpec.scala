@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 abstract class AppendOnlyProjectionScenarios extends IvmParitySpecBase("append-only-projection") {
@@ -43,6 +44,7 @@ abstract class AppendOnlyProjectionScenarios extends IvmParitySpecBase("append-o
 
 class AppendOnlyProjectionSpec extends AppendOnlyProjectionScenarios with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = super.extraSparkConf ++ Map(
+    FeatureGate.ProfileRefreshKey                         -> "true",
     "spark.openivm.refresh.distinctPresence.enabled"      -> "true",
     "spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled" -> "true",
     "spark.databricks.delta.stats.collect"                -> "true"
@@ -70,6 +72,11 @@ class AppendOnlyProjectionSpec extends AppendOnlyProjectionScenarios with Interc
     sql("INSERT INTO empty_stage_observations VALUES ('a', true)")
     refreshMv("unique_labels")
     insertStatements shouldBe 0
+    val checkedSources = RefreshProfileCatalog.scanAll(spark).filter { row =>
+      row.stepName == "staged_delta_row_presence" && row.detail.endsWith("has_rows=true")
+    }
+    checkedSources.map(_.viewName.split("\\.").last).toSet.intersect(Set("projected", "unique_labels")) shouldBe
+      Set("projected", "unique_labels")
 
     sql("INSERT INTO empty_stage_observations VALUES ('b', true)")
     for (view <- Seq("projected", "unique_labels", "projected_child", "unique_child")) refreshMv(view)

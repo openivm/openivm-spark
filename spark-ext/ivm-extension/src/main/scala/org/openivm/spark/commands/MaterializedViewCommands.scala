@@ -39,7 +39,6 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -7349,13 +7348,18 @@ case class RefreshMaterializedViewCommand(
             val nonEmptySources = runtimeDeltaSizeForDecision match {
               case Some(size) => size.rowsBySource.collect { case (source, rows) if rows > 0L => source }.toSeq
               case None =>
-                meta.sourceTables.flatMap { qualTable =>
-                  val deltaView = StagingDeltaView.deltaViewName(qualTable)
-                  val hasRows = spark
-                    .sql(s"SELECT 1 FROM `${deltaView.replace("`", "``")}` LIMIT 1")
-                    .head(1)
-                    .nonEmpty
-                  if (hasRows) Some(qualTable) else None
+                meta.sourceTables.filter { qualTable =>
+                  val stagedPresence = if (propagation.requiresDmlInterception) {
+                    StagingDeltaView.sourceHasRowsFromStats(spark, byTable.getOrElse(qualTable, Seq.empty))
+                  } else None
+                  stagedPresence match {
+                    case Some(hasRows) =>
+                      profile.appendStep("staged_delta_row_presence", s"source=$qualTable;has_rows=$hasRows", 0L)
+                      hasRows
+                    case None =>
+                      val deltaView = StagingDeltaView.deltaViewName(qualTable)
+                      spark.sql(s"SELECT 1 FROM `${deltaView.replace("`", "``")}` LIMIT 1").head(1).nonEmpty
+                  }
                 }
             }
             if (nonEmptySources.isEmpty) {
@@ -7931,17 +7935,8 @@ case class RefreshMaterializedViewCommand(
             }
 
             def skipEmptyProjectionStage(staged: Boolean): Boolean = {
-              val emptyStage = staged && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) && scala.util.Try {
-                val log = DeltaLog.forTable(spark, new Path(viewDeltaPath))
-                // A fresh CTAS can commit empty Parquet files. Read their counts from the commit on the driver.
-                log.update().version == 0L && log.getChanges(0L, failOnDataLoss = true).take(1).exists {
-                  case (0L, actions) => actions.forall {
-                    case file: AddFile => file.numPhysicalRecords.contains(0L)
-                    case _             => true
-                  }
-                  case _ => false
-                }
-              }.getOrElse(false)
+              val emptyStage = staged && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) &&
+                StagingDeltaView.freshStageHasRows(spark, viewDeltaPath).contains(false)
               if (emptyStage) {
                 cascadeProducedChanges = false
                 logSkippedStmt(1, "empty_projection_stage_skipped")

@@ -1,6 +1,12 @@
 package org.openivm.spark.common
 
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.types.StructType
+
+import scala.util.Try
 
 /** Helpers that translate one source table's pending [[StagingDelta]] entries
   * into the `openivm_delta_<source>` TEMP VIEW expected by openivm-emitted
@@ -69,6 +75,37 @@ object StagingDeltaView {
       }
       locations.toSet
     }
+  }
+
+  /** Fresh stages have one commit. A zero-row Parquet file can still appear in its AddFile actions. */
+  private[spark] def freshStageHasRows(spark: SparkSession, path: String): Option[Boolean] = Try {
+    val log = DeltaLog.forTable(spark, new Path(path))
+    if (log.update().version != 0L) None
+    else log.getChanges(0L, failOnDataLoss = true).take(1).flatMap {
+      case (0L, actions) =>
+        val counts = actions.collect { case file: AddFile => file.numLogicalRecords }
+        if (counts.exists(_.exists(_ > 0L))) Some(true)
+        else if (counts.forall(_.contains(0L))) Some(false)
+        else None
+      case _ => None
+    }.toList.headOption
+  }.toOption.flatten
+
+  /** The registered staging view forwards these file rows without a filter. */
+  private[spark] def sourceHasRowsFromStats(spark: SparkSession, batches: Seq[ChangeBatch]): Option[Boolean] = {
+    if (!batches.forall(_.isInstanceOf[StagingChangeBatch])) return None
+    import StagingDelta.OpTypes._
+    val facts = batches.collect { case batch: StagingChangeBatch => batch.deltas }.flatten.map { delta =>
+      delta.opType match {
+        case Insert | Overwrite | UpdateAfter | Delete | UpdateBefore | MvViewDelta
+            if CachedViewDeltaRef.decode(delta.stagingPath).isEmpty => freshStageHasRows(spark, delta.stagingPath)
+        case MergeSrc => Some(false)
+        case _        => None
+      }
+    }
+    if (facts.contains(Some(true))) Some(true)
+    else if (facts.forall(_.contains(false))) Some(false)
+    else None
   }
 
   /** The openivm-internal TEMP VIEW name for a source table's delta. */
