@@ -5,6 +5,7 @@ import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.refresh.atomicGroupRecompute.enabled" -> "true",
+    "spark.openivm.refresh.appendPublicAggregate.enabled" -> "true",
     "spark.openivm.queryLog.enabled"                     -> "true"
   )
 
@@ -30,5 +31,35 @@ class AtomicGroupRecomputeSpec extends IvmParitySpecBase("atomic-group-recompute
     }
     merges should have size 1
     merges.head.getAs[String]("sql_text") should include("__openivm_aggregate_present")
+  }
+
+  it("appends to a consumed aggregate and publishes exact changes through its backing table") {
+    sql("CREATE TABLE group_measurements (region STRING, value BIGINT) USING DELTA")
+    sql("INSERT INTO group_measurements VALUES (NULL, 5), (NULL, 7), ('wet', 4)")
+    val query = "SELECT region, MIN(value) AS lowest, MAX(value) AS highest, SUM(value) AS total " +
+      "FROM group_measurements GROUP BY region"
+    val child = "SELECT SUM(lowest) AS total_minimum FROM measure_groups"
+    val expectedChild = s"SELECT SUM(lowest) AS total_minimum FROM ($query) q"
+    sql(s"CREATE MATERIALIZED VIEW measure_groups REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"CREATE MATERIALIZED VIEW measure_minimum REFRESH POLICY INCREMENTAL STRICT AS $child")
+    sql("INSERT INTO group_measurements VALUES (NULL, 2), ('wet', 8), ('new', NULL)")
+    refreshMv("measure_groups")
+    refreshMv("measure_minimum")
+    assertMvCorrect("measure_groups", query)
+    assertMvCorrect("measure_minimum", expectedChild)
+    val writes = sql("SHOW OPENIVM QUERY LOG").collect().filter { row =>
+      row.getAs[String]("view_name").endsWith("measure_groups") &&
+      row.getAs[String]("category") == "rewritten_stmt" && row.getAs[String]("stmt_kind") == "merge"
+    }
+    writes should have size 1
+    writes.head.getAs[String]("sql_text").toLowerCase(java.util.Locale.ROOT) should include("least(")
+
+    sql("DELETE FROM group_measurements WHERE region IS NULL AND value = 2")
+    sql("UPDATE group_measurements SET value = 3 WHERE region = 'wet'")
+    sql("INSERT INTO group_measurements VALUES ('wet', 6)")
+    refreshMv("measure_groups")
+    refreshMv("measure_minimum")
+    assertMvCorrect("measure_groups", query)
+    assertMvCorrect("measure_minimum", expectedChild)
   }
 }

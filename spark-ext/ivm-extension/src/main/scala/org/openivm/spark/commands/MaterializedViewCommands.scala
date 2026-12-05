@@ -6520,10 +6520,21 @@ case class RefreshMaterializedViewCommand(
       lazy val provenTerminal: Boolean =
         provenTerminalMv(allMvsListing, Set(metaName(name), metaName(meta.name)), name.identifier)
 
+      lazy val filteredBackingCascade: Boolean =
+        meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, sqlIdent(name))
+      lazy val publicAggregateCascade: Boolean =
+        !distinctPresence && propagation.requiresDmlInterception && meta.refreshType == RefreshTypeCode.AggregateGroup &&
+          meta.emitsCascadeViewDelta && meta.usesBackingDataTable && !filteredBackingCascade &&
+          downstreamSourceKeysForThisMv.nonEmpty
+      lazy val appendPublicAggregate: Boolean =
+        spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.appendPublicAggregate.enabled", false) &&
+          publicAggregateCascade && preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+          executionSnapshotPinsByQualified.isEmpty && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+
       // Restrict insert-only aggregation to a single source without joins.
       // Appends to one side of an outer join can retract NULL-padded input rows.
       lazy val insertOnlyAggregateShapeCandidate: Boolean =
-        (!propagation.requiresDmlInterception || provenTerminal) &&
+        (!propagation.requiresDmlInterception || provenTerminal || appendPublicAggregate) &&
           meta.refreshType == RefreshTypeCode.AggregateGroup &&
           meta.sourceTables.size == 1 &&
           !meta.queryHasJoin
@@ -7230,8 +7241,6 @@ case class RefreshMaterializedViewCommand(
       var fusedScratchRecordedForCascade: Boolean        = false
       var materializedWindowAffectedView: Option[String] = None
       var cascadeProducedChanges: Boolean                = true
-      lazy val filteredBackingCascade: Boolean =
-        meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, sqlIdent(name))
 
       // Write-ahead guard BEFORE the incremental MERGE program (the first
       // source-consuming MV write); abort before mutation if it can't be set.
@@ -7480,14 +7489,7 @@ case class RefreshMaterializedViewCommand(
           // old/new public rows. A logical projection boundary needs actual row
           // changes from the backing table, just as CDF consumers receive.
           val publicAggregateVersionBeforeRefresh: Option[Long] =
-            if (
-              !distinctPresence && propagation.requiresDmlInterception &&
-              meta.refreshType == RefreshTypeCode.AggregateGroup &&
-              meta.emitsCascadeViewDelta &&
-              meta.usesBackingDataTable && !filteredBackingCascade &&
-              downstreamSourceKeysForThisMv.nonEmpty
-            )
-              Some(DeltaTableVersion.requireLatest(spark, meta.location))
+            if (publicAggregateCascade) Some(DeltaTableVersion.requireLatest(spark, meta.location))
             else None
           // A consumer of a filtered or limited public view sees only the rows the wrapper keeps, so
           // it needs the public diff instead of the backing table's maintenance delta.
@@ -8202,6 +8204,7 @@ case class RefreshMaterializedViewCommand(
                   executeSqlAt(prunedMerge, 1, fusedAggregateSources = Seq(0, 1))
                 }
               }
+              if (appendPublicAggregate) profile.appendStep("public_aggregate_append_merge", "", 0L)
             } else if (appendRows.isDefined) {
               val projection = appendRows.get
               val union      = appendDistinctUnion.isDefined
