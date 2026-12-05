@@ -59,7 +59,7 @@ import org.apache.spark.sql.types.{
   TimestampNTZType,
   TimestampType
 }
-import org.openivm.spark.analyzer.{IvmDmlInterceptorRule, SourceChangeLedger}
+import org.openivm.spark.analyzer.{IvmDmlInterceptorRule, PolicyBaselineLocks, SourceChangeLedger}
 import org.openivm.spark.common._
 import org.openivm.spark.common.rocksdb.{OpenIvmStateBarrier, OpenIvmStateSync}
 import org.openivm.spark.compiler.{
@@ -4091,7 +4091,7 @@ case class CreateMaterializedViewCommand(
         telemetrySourceVersions(spark, qualNames, watermarksBySource)
       )
     }
-    val userProps = properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey
+    val userProps = properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey - DistinctPresence.Property
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
     // persist a strict, versioned map so REFRESH/ADVANCE can take the upstream
@@ -4113,11 +4113,19 @@ case class CreateMaterializedViewCommand(
       else None
     if (replaced.isDefined && groupedWindowPlan.nonEmpty)
       MaterializedViewReplacement.reject(name, "the new definition maintains grouped-window state")
+    val distinctPresenceProps =
+      if (
+        spark.sparkContext.getConf.getBoolean(DistinctPresence.EnabledKey, false) &&
+        effectiveRefreshType == RefreshTypeCode.AggregateGroup && topKViewSuffix.isEmpty && !publicOutputs.nonEmpty &&
+        qualNames.size == 1 && pinBinding.resolvedPins.isEmpty && readMvDependencyMap(mvDependencyMapProps).exists(_.isEmpty) &&
+        DistinctPresence.supports(spark, analyzed, physicalInitialPlan.schema, qualNames.head)
+      ) Map(DistinctPresence.Property -> "true")
+      else Map.empty[String, String]
     val allProps =
       userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++ clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
-        publicOutputs.properties ++ MvMetadata.refreshPolicyProperties(refreshPolicy)
+        publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy)
     val now = new Timestamp(System.currentTimeMillis())
 
     val meta = MvMetadata(
@@ -5882,7 +5890,9 @@ case class RefreshMaterializedViewCommand(
       }
       // Capture base-table commits no staging record describes (native streaming appends, writes
       // without the extension, records lost to a state restore) before collecting changes.
-      if (!forcedFull && propagation.requiresDmlInterception)
+      val distinctPresence = meta.properties.get(DistinctPresence.Property).contains("true")
+      var distinctPresenceStagedVersion = Option.empty[Long]
+      if (!forcedFull && propagation.requiresDmlInterception && !distinctPresence)
         profile.timeStep("metadata_pre_sql", "phase=reconcile_sources") {
           SourceChangeLedger.reconcile(spark, changeFeedSources)
         }
@@ -5899,7 +5909,15 @@ case class RefreshMaterializedViewCommand(
 
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
-          if (initializingPolicy && !propagation.requiresDmlInterception) Seq.empty[ChangeBatch]
+          if (distinctPresence && !forcedFull && propagation.requiresDmlInterception) {
+            require(changeFeedSources.size == 1, "DISTINCT presence state requires one source")
+            // Capture the source snapshot and its staged changes under the same mutation lock.
+            PolicyBaselineLocks.withLocks(changeFeedSources) {
+              distinctPresenceStagedVersion =
+                SourceChangeLedger.reconcileLocked(spark, changeFeedSources.head).map(_.version)
+              propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
+            }
+          } else if (initializingPolicy && !propagation.requiresDmlInterception) Seq.empty[ChangeBatch]
           else
             preparedSourceAdvance match {
               case Some(advance) =>
@@ -7433,7 +7451,7 @@ case class RefreshMaterializedViewCommand(
           // changes from the backing table, just as CDF consumers receive.
           val publicAggregateVersionBeforeRefresh: Option[Long] =
             if (
-              propagation.requiresDmlInterception &&
+              !distinctPresence && propagation.requiresDmlInterception &&
               meta.refreshType == RefreshTypeCode.AggregateGroup &&
               meta.emitsCascadeViewDelta &&
               meta.usesBackingDataTable && !filteredBackingCascade &&
@@ -7445,7 +7463,7 @@ case class RefreshMaterializedViewCommand(
           // it needs the public diff instead of the backing table's maintenance delta.
           val publicWrapperVersionBeforeRefresh: Option[Long] =
             if (
-              propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && filteredBackingCascade &&
+              !distinctPresence && propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && filteredBackingCascade &&
               downstreamSourceKeysForThisMv.nonEmpty
             )
               Some(DeltaTableVersion.requireLatest(spark, meta.location))
@@ -7941,11 +7959,11 @@ case class RefreshMaterializedViewCommand(
                     target.fields.map(f => f.name -> f.dataType).toSeq
                 }
               else None
-            var stagedProjectionAppend = false
+            var stagedInsertOnly = false
 
             val countedDistinctWrites =
               if (
-                meta.refreshType == RefreshTypeCode.AggregateGroup &&
+                !distinctPresence && meta.refreshType == RefreshTypeCode.AggregateGroup &&
                 spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.countedDistinctWrites.enabled", false) &&
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
                 executionSnapshotPinsByQualified.isEmpty
@@ -8001,7 +8019,42 @@ case class RefreshMaterializedViewCommand(
                   }
                 }
               else None
-            if (groupedWindowRefresh.nonEmpty) {
+            if (distinctPresence) {
+              require(preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty && layoutBatches.isEmpty,
+                "DISTINCT presence state requires an unpinned source with a stable layout")
+              val source = meta.sourceTables.head
+              val version = distinctPresenceStagedVersion.orElse(cdfChangeBatches.headOption.map(_.endVersionInclusive))
+                .getOrElse(throw new IllegalStateException("No source snapshot for DISTINCT presence state"))
+              val target = sqlIdent(mergeTargetId)
+              val rows = DistinctPresence.changes(spark, meta.querySql, source, spark.table(target), batchInsertOnly, version)
+              val temporary = s"openivm_distinct_rows_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
+              rows.createOrReplaceTempView(temporary)
+              sourceSnapshotTempViews += temporary
+              val staged = propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && !provenTerminal
+              val delta = if (staged) {
+                val path = s"delta.${quoteCol(viewDeltaPath)}"
+                executeSqlAt(s"CREATE OR REPLACE TABLE $path USING DELTA AS SELECT * FROM ${quoteCol(temporary)}", 0)
+                stagedInsertOnly = batchInsertOnly
+                path
+              } else {
+                cascadeProducedChanges = false
+                quoteCol(temporary)
+              }
+              val columns = rows.columns.filterNot(_ == DistinctPresence.SignColumn).map(quoteCol).toSeq
+              val targetColumns = (columns :+ quoteCol(DistinctPresence.CountColumn)).mkString(", ")
+              val values = (columns.map(c => s"d.$c") :+ "CAST(1 AS BIGINT)").mkString(", ")
+              val write = if (batchInsertOnly) {
+                s"INSERT INTO $target ($targetColumns) SELECT $values FROM $delta d"
+              } else {
+                val matchKeys = columns.map(c => s"t.$c <=> d.$c").mkString(" AND ")
+                val sign = quoteCol(DistinctPresence.SignColumn)
+                s"""MERGE INTO $target t USING $delta d ON $matchKeys
+                   |WHEN MATCHED AND d.$sign < 0 THEN DELETE
+                   |WHEN NOT MATCHED AND d.$sign > 0 THEN INSERT ($targetColumns) VALUES ($values)""".stripMargin
+              }
+              executeSqlAt(write, if (staged) 1 else 0)
+              profile.appendStep("distinct_presence", s"append_only=$batchInsertOnly;staged=$staged", 0L)
+            } else if (groupedWindowRefresh.nonEmpty) {
               val update = groupedWindowRefresh.get
               val select = update.register(); sourceSnapshotTempViews += update.temporaryView
               val targetSql =
@@ -8063,10 +8116,9 @@ case class RefreshMaterializedViewCommand(
               sourceSnapshotTempViews += temporary
               val columns       = projection.columns.map(quoteCol).mkString(", ")
               val projectedRows = s"SELECT $columns FROM ${quoteCol(temporary)}"
-              stagedProjectionAppend =
-                propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && !provenTerminal
+              stagedInsertOnly = propagation.requiresDmlInterception && meta.emitsCascadeViewDelta && !provenTerminal
               val targetRows =
-                if (stagedProjectionAppend) {
+                if (stagedInsertOnly) {
                   val delta = s"delta.${quoteCol(viewDeltaPath)}"
                   executeSqlAt(s"CREATE OR REPLACE TABLE $delta USING DELTA AS $projectedRows", 0)
                   s"SELECT $columns FROM $delta"
@@ -8076,10 +8128,10 @@ case class RefreshMaterializedViewCommand(
                 }
               executeSqlAt(
                 s"INSERT INTO ${sqlIdent(mergeTargetId)} ($columns) $targetRows",
-                if (stagedProjectionAppend) 1 else 0,
+                if (stagedInsertOnly) 1 else 0,
                 sourceDispatchRule = "append-only-projection@1"
               )
-              profile.appendStep("append_only_projection", s"staged=$stagedProjectionAppend", 0L)
+              profile.appendStep("append_only_projection", s"staged=$stagedInsertOnly", 0L)
             } else if (countedDistinctWrites.isDefined) {
               val (stage, apply) = countedDistinctWrites.get
               withPlanTimeBroadcastDisabled {
@@ -9268,7 +9320,7 @@ case class RefreshMaterializedViewCommand(
             // used as the bookkeeping count is either openivm_count_star
             // (added by openivm when the user query has no COUNT(*)) or the
             // user's COUNT(*) alias (extracted at CREATE time).
-            if (isCountMonoid(meta.refreshType) && !insertOnlyAggregate) {
+            if (!distinctPresence && isCountMonoid(meta.refreshType) && !insertOnlyAggregate) {
               // Keep the cleanup when the compiled program has no equivalent delete.
               val programDeleted = (col: String) =>
                 EmptyGroupDelete.programDeletesEmptyGroups(rewritten.statements, mergeTargetId.table, col)
@@ -9451,8 +9503,7 @@ case class RefreshMaterializedViewCommand(
                       spark,
                       StagingDelta(
                         baseTable = triggerKey,
-                        opType =
-                          if (stagedProjectionAppend) StagingDelta.OpTypes.Insert else StagingDelta.OpTypes.MvViewDelta,
+                        opType = if (stagedInsertOnly) StagingDelta.OpTypes.Insert else StagingDelta.OpTypes.MvViewDelta,
                         stagingPath = stagingPathForCascade,
                         txnTs = txnTs,
                         consumedBy = Seq.empty
