@@ -543,6 +543,74 @@ object SparkRefreshRewriter {
 
   private[spark] final case class LeftJoinRepairSource(body: String, relation: String, column: String)
 
+  private[spark] final case class AtomicGroupApply(
+      sql: String,
+      recompute: String,
+      keys: Seq[String]
+  )
+
+  /** Match the native min/max group's delete and upsert on the same affected key set. */
+  private[spark] def atomicGroupApply(
+      recompute: String,
+      delete: String,
+      upsert: String,
+      targetName: TableIdentifier,
+      deltaPath: String
+  ): Option[AtomicGroupApply] = {
+    def normalized(sql: String): String = stripExecutionMarker(sql).trim.replaceAll("\\s+", " ")
+    val target                          = backtickMvName(targetName)
+    val targetPattern                   = java.util.regex.Pattern.quote(target)
+    val delta                           = s"delta.`${deltaPath.replace("`", "``")}`"
+    val deltaPattern                    = java.util.regex.Pattern.quote(delta)
+    val id                              = "[A-Za-z_][A-Za-z0-9_]*"
+    val deletePattern = (
+      s"(?i)^MERGE INTO $targetPattern AS v USING \\( select distinct ($id(?:, $id)*) from $deltaPattern \\) " +
+        "AS d ON (.+) WHEN MATCHED THEN DELETE$"
+    ).r
+    val (keys, deleteOn) = normalized(delete) match {
+      case deletePattern(keys, on) => keys.split(", ").toSeq -> on
+      case _                       => return None
+    }
+    val upsertPattern = (
+      s"(?i)^MERGE INTO $targetPattern v USING (openivm_recompute_$id) d ON (.+?) " +
+        s"WHEN MATCHED THEN UPDATE SET (.+?) WHEN NOT MATCHED THEN INSERT \\(($id(?:, $id)*)\\) VALUES \\((.+)\\)$$"
+    ).r
+    val (name, upsertOn, updates, columns, values) = normalized(upsert) match {
+      case upsertPattern(name, on, updates, cols, values) => (name, on, updates, cols.split(", ").toSeq, values)
+      case _                                              => return None
+    }
+    val upsertMatch = keys.map(k => s"v.$k <=> d.$k").mkString(" AND ")
+    val deleteMatch = keys.map(k => s"d.$k <=> v.$k").mkString(" AND ")
+    if (
+      deleteOn != deleteMatch || upsertOn != upsertMatch || keys.distinct != keys ||
+      columns.distinct != columns || !keys.forall(columns.contains) ||
+      updates != columns.filterNot(keys.contains).map(c => s"$c = d.$c").mkString(", ") ||
+      values != columns.map(c => s"d.$c").mkString(", ")
+    ) return None
+    val keyNames      = keys.mkString(", ")
+    val affected      = s"select distinct $keyNames from $delta"
+    val prefix        = s"CREATE OR REPLACE TEMPORARY VIEW $name AS "
+    val scope         = keys.map(k => s"openivm_aff.$k <=> openivm_recompute.$k").mkString(" AND ")
+    val expectedScope = s"WHERE EXISTS ( SELECT 1 FROM ( $affected ) AS openivm_aff WHERE $scope )"
+    val snapshot      = normalized(recompute)
+    if (!snapshot.startsWith(prefix) || !snapshot.endsWith(expectedScope)) return None
+
+    val marker = "__openivm_aggregate_present"
+    if (columns.exists(_.equalsIgnoreCase(marker))) return None
+    val sourceColumns = columns.map(c => if (keys.contains(c)) s"a.$c" else s"n.$c").mkString(", ")
+    val scopeJoin     = keys.map(k => s"a.$k <=> n.$k").mkString(" AND ")
+    val sql = s"""MERGE INTO $target v USING (
+                 |  SELECT $sourceColumns, n.$marker
+                 |  FROM ($affected) a
+                 |  LEFT JOIN (SELECT r.*, TRUE AS $marker FROM `$name` r) n ON $scopeJoin
+                 |) d ON $upsertMatch
+                 |WHEN MATCHED AND d.$marker IS NULL THEN DELETE
+                 |WHEN MATCHED THEN UPDATE SET $updates
+                 |WHEN NOT MATCHED AND d.$marker IS NOT NULL THEN INSERT (${columns.mkString(", ")}) VALUES ($values)
+                 |""".stripMargin
+    Some(AtomicGroupApply(sql, name, keys))
+  }
+
   /** Recognize the native three-statement left-join replacement program. */
   private[spark] def leftJoinRepairSource(
       statements: Seq[String],
