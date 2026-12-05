@@ -7749,10 +7749,13 @@ case class RefreshMaterializedViewCommand(
           preparedSourceAdvance.foreach(_.begin(spark, meta.copy(properties = refreshProperties)))
 
           val fuseEligible =
-            (FeatureGate.fuseScratchEnabled(spark) || !propagation.requiresDmlInterception) &&
-              meta.refreshType == RefreshTypeCode.SimpleProjection &&
-              preparedSourceAdvance.isEmpty &&
-              rewritten.statements.nonEmpty
+            meta.refreshType == RefreshTypeCode.SimpleProjection && preparedSourceAdvance.isEmpty &&
+              rewritten.statements.nonEmpty &&
+              (!propagation.requiresDmlInterception || FeatureGate.fuseScratchEnabled(spark) ||
+                (!meta.queryHasJoin && spark.sparkContext.getConf.getBoolean(
+                  "spark.openivm.refresh.terminalProjectionScratch.enabled",
+                  false
+                ) && provenTerminal))
 
           try {
             lazy val hasNonAppendRows = hasNonAppendSimpleProjectionRows(spark, viewDeltaPath)
