@@ -64,7 +64,6 @@ private[commands] object AppendOnlyProjection {
       query: String,
       physicalQuery: String,
       sources: Seq[String],
-      keys: Seq[String],
       target: DataFrame
   ): Option[DataFrame] = try {
     val parser   = spark.sessionState.sqlParser
@@ -103,8 +102,8 @@ private[commands] object AppendOnlyProjection {
     }
     val reserved = Set("openivm_multiplicity", "openivm_timestamp")
     if (
-      !supported || visible.isEmpty || visible.distinct != visible || keys.size != visible.size ||
-      keys.toSet != visible.toSet || visible.exists(name => reserved.contains(name.toLowerCase(java.util.Locale.ROOT))) ||
+      !supported || visible.isEmpty || visible.distinct != visible ||
+      visible.exists(name => reserved.contains(name.toLowerCase(java.util.Locale.ROOT))) ||
       fields.exists(f => !CdfNetChangeGrouping.lossless(f.dataType)) ||
       fields.exists(f => !visible.contains(f.name) && !f.name.matches("openivm_group_key_[0-9]+"))
     ) return None
@@ -141,7 +140,7 @@ private[commands] object AppendOnlyProjection {
     if (reboundSources.toSet != appends.keySet) return None
     val rows = StreamingDatasetAccess.ofRows(spark, bound)
     if (rows.schema.fields.map(f => f.name -> f.dataType).toSeq != fields.map(f => f.name -> f.dataType)) return None
-    val matches = keys.map { key =>
+    val matches = visible.map { key =>
       col(s"openivm_new.${quoteIdent(key)}").eqNullSafe(col(s"openivm_existing.${quoteIdent(key)}"))
     }.reduce(_ && _)
     Some(rows.alias("openivm_new").join(target.alias("openivm_existing"), matches, "left_anti"))

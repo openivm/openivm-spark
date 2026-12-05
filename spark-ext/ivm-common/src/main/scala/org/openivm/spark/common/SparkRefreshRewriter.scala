@@ -767,14 +767,7 @@ object SparkRefreshRewriter {
     } yield Map(affected, updated)).getOrElse(Map.empty)
   }
 
-  private[spark] final case class SignedGroupApply(
-      writeIndex: Int,
-      stage: String,
-      merge: String,
-      newIndex: Int,
-      keys: Seq[String],
-      scope: String
-  )
+  private[spark] final case class SignedGroupApply(writeIndex: Int, stage: String, merge: String)
 
   /** Reuse the signed cascade as the source for both target writes. */
   private[spark] def signedGroupRecomputeApply(
@@ -821,10 +814,10 @@ object SparkRefreshRewriter {
         s"WHERE EXISTS \\(\\s*SELECT 1 FROM ${ref(affected)} (?:AS )?openivm_aff WHERE ${quote(scope)}\\s*\\)$$").r
       val exactStage = extractViewDeltaCtasBody(cascade, stagePath).exists(body => signed.pattern.matcher(body).matches())
       val beforeWrite = program.take(index)
-      val newIndex = beforeWrite.lastIndexWhere(sql => updatedRows.pattern.matcher(sql).matches())
       if (
-        keys.isEmpty || keys.size != terms.size || !exactStage || newIndex < 0 ||
-        !beforeWrite.exists(sql => oldRows.pattern.matcher(sql).matches())
+        keys.isEmpty || keys.size != terms.size || !exactStage ||
+        !beforeWrite.exists(sql => oldRows.pattern.matcher(sql).matches()) ||
+        !beforeWrite.exists(sql => updatedRows.pattern.matcher(sql).matches())
       ) None
       else {
         // Negative rows are the old delete's matches. Collapse only those keys
@@ -841,30 +834,31 @@ object SparkRefreshRewriter {
                        |) d ON d.added IS NULL AND $matches
                        |WHEN MATCHED THEN DELETE
                        |WHEN NOT MATCHED AND d.added IS NOT NULL THEN INSERT ($names) VALUES ($inserted)""".stripMargin
-        val rawKeys = keys.map { case (_, name) => name.stripPrefix("`").stripSuffix("`").replace("``", "`") }
-        Some(SignedGroupApply(index, statements(index + 2), merge, newIndex, rawKeys, scope))
+        Some(SignedGroupApply(index, statements(index + 2), merge))
       }
     }
   }
 
-  /** Read the compiler's physical projection without its already recognized affected-key filter. */
-  private[spark] def distinctGroupSnapshot(sql: String, view: String, scope: String): Option[String] = {
+  /** Read the compiler's physical projection without its outer affected-key filter. */
+  private[spark] def distinctGroupSnapshot(statements: Seq[String], view: String): Option[String] = {
     import java.util.regex.Pattern.quote
-    val suffix = quote(s"openivm_affected_$view")
-    val tail = (s"(?i)^openivm_target WHERE EXISTS \\(\\s*SELECT 1 FROM $suffix " +
-      s"(?:AS )?openivm_aff WHERE ${quote(scope)}\\s*\\)$$").r
-    val name = s"openivm_new_$view"
-    val viewRef = s"(?:${quote(name)}|${quote(s"`${name.replace("`", "``")}`")})"
-    val prefix = s"(?is)^CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+$viewRef\\s+AS\\s+SELECT\\s+\\*\\s+FROM\\s*\\(".r
-    val statement = stripExecutionMarker(sql).trim
-    prefix.findPrefixMatchOf(statement).flatMap { prefixMatch =>
-      val open = prefixMatch.end - 1
-      val close = findMatchingCloseParen(statement, open)
-      if (close < 0) None
-      else {
-        val filter = statement.substring(close + 1).trim.replaceAll("\\s+", " ").replaceAll("\\s*<=>\\s*", " <=> ")
-        if (tail.pattern.matcher(filter).matches()) Some(statement.substring(open + 1, close)) else None
+    def ref(name: String): String = s"(?:${quote(name)}|${quote(s"`${name.replace("`", "``")}`")})"
+    val tail = (s"(?is)^\\s*(?:AS\\s+)?openivm_target\\s+WHERE\\s+EXISTS\\s*\\(\\s*SELECT\\s+1" +
+      s"\\s+FROM\\s+${ref(s"openivm_affected_$view")}\\s+(?:AS\\s+)?openivm_aff\\s+WHERE\\s+.+\\)\\s*$$").r
+    val prefix = ("(?is)^CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+" +
+      s"${ref(s"openivm_new_$view")}\\s+AS\\s+SELECT\\s+\\*\\s+FROM\\s*\\(").r
+    statements.iterator.flatMap { sql =>
+      val statement = stripExecutionMarker(sql).trim
+      prefix.findPrefixMatchOf(statement).flatMap { prefixMatch =>
+        val open = prefixMatch.end - 1
+        val close = findMatchingCloseParen(statement, open)
+        if (close >= 0 && tail.pattern.matcher(statement.substring(close + 1)).matches())
+          Some(statement.substring(open + 1, close))
+        else None
       }
+    }.take(2).toList match {
+      case List(body) => Some(body)
+      case _          => None
     }
   }
 
