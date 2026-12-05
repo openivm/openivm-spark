@@ -11,6 +11,7 @@ import org.openivm.spark.common._
 import org.openivm.spark.common.rocksdb.OpenIvmRocksDB.PrefixReadLimitExceeded
 import org.openivm.spark.compiler.{CompileRequest, OpenIvmCompileException, OpenIvmCompiler}
 import org.openivm.spark.parser.GroupedWindowStagePlan
+import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
 /** Optional grouped state before ranking. The command still owns target writes,
   * admission, pinned-operation guards, cascade and source-watermark publication.
@@ -42,14 +43,26 @@ private[commands] object GroupedWindowStatePlan extends Logging {
     )
     entries.toMap
   }
-  private def rejected(t: Throwable): None.type = {
-    logDebug(s"Grouped-window state unavailable: ${t.getMessage}"); None
+  private val RefreshSite = "refresh.grouped_window"
+  private def reject(site: String, reason: String): None.type = {
+    OpenIvmMetrics.increment(s"$site.rejected.$reason")
+    None
   }
-  private def unsupported[A](body: => A): Option[A] = try { Some(body) }
-  catch {
-    case t: IllegalArgumentException => rejected(t)
-    case t: AnalysisException        => rejected(t)
-    case t: OpenIvmCompileException  => rejected(t)
+  private def reject(site: String, reason: String, t: Throwable): None.type = {
+    logDebug(s"Grouped-window state unavailable: ${t.getMessage}")
+    reject(site, reason)
+  }
+  private def unsupported[A](site: String)(body: => A): Option[A] = {
+    OpenIvmMetrics.increment(s"$site.entered")
+    val result =
+      try Some(body)
+      catch {
+        case t: IllegalArgumentException => return reject(site, "argument", t)
+        case t: AnalysisException        => return reject(site, "analysis", t)
+        case t: OpenIvmCompileException  => return reject(site, "compile", t)
+      }
+    OpenIvmMetrics.increment(s"$site.ok")
+    result
   }
   private def capture(
       spark: SparkSession,
@@ -157,64 +170,72 @@ private[commands] object GroupedWindowStatePlan extends Logging {
         contract.channels.map(c => c.input -> c.output)
       )
     }
-    def initial(versions: Map[String, Long], targetSchema: StructType): Option[Initial] = unsupported {
-      val pins = capture(spark, names, schemas, versions); val current = frames(spark, pins)
-      encode(Checkpoint(pins, Target("", "", 0L, targetSchema)))
-      val summary = contract.summary(current).persist(StorageLevel.MEMORY_AND_DISK)
-      try {
-        val cache = state(current); val seed = cache.prepareBootstrap(summary, "0")
-        val rows  = align(contract.post(current, summary), targetSchema)
-        new Initial(
-          rows,
-          () => { summary.unpersist(blocking = true); () },
-          pins,
-          (path, version) => {
-            verify(spark, pins)
-            val after = target(spark, path);
-            require(after.version == version, "target changed before grouped-state publication")
-            // An extra target commit (e.g. compaction) leaves this derived cache
-            // cold, as the existing running-window cache does on version gaps.
-            if (version == 0L) seed.publish(encode(Checkpoint(pins, after)))
-          }
-        )
-      } catch { case t: Throwable => summary.unpersist(blocking = true); throw t }
-    }
+    def initial(versions: Map[String, Long], targetSchema: StructType): Option[Initial] =
+      unsupported("create.grouped_window.initial") {
+        val pins = capture(spark, names, schemas, versions); val current = frames(spark, pins)
+        encode(Checkpoint(pins, Target("", "", 0L, targetSchema)))
+        val summary = contract.summary(current).persist(StorageLevel.MEMORY_AND_DISK)
+        try {
+          val cache = state(current); val seed = cache.prepareBootstrap(summary, "0")
+          val rows  = align(contract.post(current, summary), targetSchema)
+          new Initial(
+            rows,
+            () => { summary.unpersist(blocking = true); () },
+            pins,
+            (path, version) => {
+              verify(spark, pins)
+              val after = target(spark, path);
+              require(after.version == version, "target changed before grouped-state publication")
+              // An extra target commit (e.g. compaction) leaves this derived cache
+              // cold, as the existing running-window cache does on version gaps.
+              if (version == 0L) seed.publish(encode(Checkpoint(pins, after)))
+            }
+          )
+        } catch { case t: Throwable => summary.unpersist(blocking = true); throw t }
+      }
     def refresh(
         meta: MvMetadata,
         batches: Seq[CdfChangeBatch],
         deltaFrames: Map[String, DataFrame]
     ): Option[Refresh] = {
+      OpenIvmMetrics.increment(s"$RefreshSite.entered")
       try {
         val before = target(spark, meta.location)
-        val cached = unsupported { GroupedDistinctState.checkpoint(spark, view).map(decode) }.flatten
+        val cached = unsupported(s"$RefreshSite.cache_read") {
+          GroupedDistinctState.checkpoint(spark, view).map(decode)
+        }.flatten
         logDebug(
           s"Grouped-window cache view=$view checkpoint=${cached.nonEmpty} target=${cached.exists(_.target == before)} " +
             s"version=${before.version}/${meta.lastVersion} sources=${cached
                 .exists(_.sources.map(_.name) == names.sorted.toVector)} " +
             s"schemas=${cached.exists(_.sources.forall(s => schemas.get(s.name).contains(s.schema)))}"
         )
-        cached
+        if (cached.isEmpty) return reject(RefreshSite, "no_checkpoint")
+        val result = cached
           .filter(c =>
             c.target == before && before.version == meta.lastVersion &&
               c.sources.map(_.name) == names.sorted.toVector && c.sources.forall(s =>
                 schemas.get(s.name).contains(s.schema)
               )
           )
+          .orElse(reject(RefreshSite, "cache_mismatch"))
           .flatMap { c =>
             val changed = batches.groupBy(_.baseTable)
             if (
               changed.values.exists(_.size != 1) || !changed.keySet.subsetOf(names.toSet) ||
               c.sources.exists(s => changed.get(s.name).exists(_.head.startVersionExclusive != s.version))
-            ) None
+            ) reject(RefreshSite, "batch_mismatch")
             else {
               val versions = c.sources.map { s =>
                 s.name -> changed.get(s.name).map(_.head.endVersionInclusive).getOrElse(s.version)
               }.toMap
               val pins = capture(spark, names, schemas, versions)
-              if (pins.zip(c.sources).exists { case (a, b) => a.path != b.path || a.id != b.id }) None
+              if (pins.zip(c.sources).exists { case (a, b) => a.path != b.path || a.id != b.id })
+                reject(RefreshSite, "source_changed")
               else {
                 val current = frames(spark, pins); val cache = state(current)
-                unsupported { cache.cachedSize(before.version.toString) }.flatMap { _ =>
+                val size    = unsupported(s"$RefreshSite.cache_size") { cache.cachedSize(before.version.toString) }
+                size.orElse(reject(RefreshSite, "cache_size")).flatMap { _ =>
                   val bases = names.flatMap { name =>
                     val short = spark.sessionState.sqlParser.parseMultipartIdentifier(name).last
                     Vector(
@@ -252,12 +273,17 @@ private[commands] object GroupedWindowStatePlan extends Logging {
                 }
               }
             }
+            if (result.nonEmpty) OpenIvmMetrics.increment(s"$RefreshSite.selected")
+            result
           }
       } catch {
         // Preparation has not written the target or published derived state.
         // Capacity is an optimization limit; identity and integrity failures remain fatal.
-        case e: GroupedDistinctState.CapacityExceeded => rejected(e)
-        case e: PrefixReadLimitExceeded               => rejected(e)
+        case e: GroupedDistinctState.CapacityExceeded => reject(RefreshSite, "capacity", e)
+        case e: PrefixReadLimitExceeded               => reject(RefreshSite, "prefix_limit", e)
+        case t: Throwable =>
+          OpenIvmMetrics.increment(s"$RefreshSite.failed")
+          throw t
       }
     }
   }
@@ -291,7 +317,7 @@ private[commands] object GroupedWindowStatePlan extends Logging {
       sources: Seq[String],
       schemas: Map[String, StructType],
       compiler: OpenIvmCompiler
-  ): Option[Plan] = unsupported {
+  ): Option[Plan] = unsupported("create.grouped_window.plan") {
     require(sources.nonEmpty && sources.size <= 64, "bounded grouped-window source vector required")
     val sourceAliases = aliases(spark, sources)
     val contract      = GroupedWindowStagePlan.extract(spark, query, sources.toVector, sourceAliases)
@@ -307,11 +333,15 @@ private[commands] object GroupedWindowStatePlan extends Logging {
     new Plan(spark, view, sources, schemas, compiled.sql, contract)
   }
   def load(spark: SparkSession, view: String, meta: MvMetadata, schemas: Map[String, StructType]): Option[Plan] =
-    meta.properties.get(ProgramKey).flatMap { program =>
-      unsupported {
-        val contract = GroupedWindowStagePlan
-          .extract(spark, meta.querySql, meta.sourceTables.toVector, aliases(spark, meta.sourceTables))
-        new Plan(spark, view, meta.sourceTables, schemas, program, contract)
-      }
+    meta.properties.get(ProgramKey) match {
+      case None =>
+        OpenIvmMetrics.increment(s"$RefreshSite.load.no_program")
+        None
+      case Some(program) =>
+        unsupported(s"$RefreshSite.load") {
+          val contract = GroupedWindowStagePlan
+            .extract(spark, meta.querySql, meta.sourceTables.toVector, aliases(spark, meta.sourceTables))
+          new Plan(spark, view, meta.sourceTables, schemas, program, contract)
+        }
     }
 }
