@@ -167,7 +167,8 @@ abstract class ArnWindowFinalitySpec(mode: ChangeFeedMode) extends AnyFunSpec wi
     analyzed.collect {
       case filter: Filter
           if filter.condition.references.exists(_.name == "resource_type") &&
-            filter.child.exists(_.isInstanceOf[EventTimeWatermark]) => filter
+            filter.child.exists(_.isInstanceOf[EventTimeWatermark]) =>
+        filter
     }.size shouldBe 1
     val watermarks = spark.sessionState.optimizer.execute(analyzed).collect { case mark: EventTimeWatermark => mark }
     watermarks.size shouldBe 2
@@ -184,14 +185,20 @@ abstract class ArnWindowFinalitySpec(mode: ChangeFeedMode) extends AnyFunSpec wi
     val second = run()
     second.status.queryId shouldBe first.status.queryId
     assertPinned(second, groups = 3L, latestEvent = "2024-01-08T12:00:00.000Z")
-    second.progress.flatMap(_.sources).groupBy(_.description).values.map(_.map(_.numInputRows).sum).toSeq.sorted shouldBe
+    second.progress
+      .flatMap(_.sources)
+      .groupBy(_.description)
+      .values
+      .map(_.map(_.numInputRows).sum)
+      .toSeq
+      .sorted shouldBe
       Seq(2L, 2L)
     spark.table(delete).count() shouldBe 4L
     spark.table(delete).where("resource_type = 'wanted'").count() shouldBe 0L
 
-    val empty = run()
-    empty.status.queryId shouldBe first.status.queryId
-    empty.inputRows shouldBe 0L
+    val retry = run()
+    retry.status.queryId shouldBe first.status.queryId
+    retry.inputRows shouldBe 0L
     assertFramesBagEqual(rootRows, batch.limit(0))
     assertFramesBagEqual(batch.exceptAll(rootRows), batch)
   }
