@@ -1,6 +1,7 @@
 package org.openivm.spark.streaming
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter}
 import org.openivm.spark.common.{ChangeFeedMode, FeatureGate}
 import org.scalatest.funspec.AnyFunSpec
 
@@ -101,5 +102,97 @@ abstract class ArnWindowFinalitySpec(mode: ChangeFeedMode) extends AnyFunSpec wi
     advanced.progress.flatMap(_.stateOperators).map(_.numRowsDroppedByWatermark).sum shouldBe 2L
     assertFramesBagEqual(rootRows, batch.where("payload NOT IN ('advance', 'late')"))
     controlRun()
+  }
+
+  it(s"pins the min watermark at epoch when a UNION branch filters out every row in ${mode.value} mode") {
+    val prefix  = s"arn_filter_${mode.value}"
+    val upsert  = s"${prefix}_upsert"
+    val delete  = s"${prefix}_delete"
+    val root    = s"${prefix}_root"
+    val sources = Seq(upsert, delete)
+    spark.conf.get("spark.sql.streaming.multipleWatermarkPolicy") shouldBe "min"
+    sources.foreach { source =>
+      spark.sql(
+        s"CREATE TABLE $source (entity_id INT, event_time TIMESTAMP, payload STRING, resource_type STRING) " +
+          "USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+      )
+    }
+
+    def candidates(streaming: Boolean): String =
+      sources
+        .map { source =>
+          val relation =
+            if (streaming)
+              s"STREAM($source) WITH ('ignoreChanges'='true', 'ignoreDeletes'='true', " +
+                "'maxFilesPerTrigger'='1000000') WATERMARK event_time DELAY OF INTERVAL 1 DAY"
+            else source
+          val filter = if (source == delete) " WHERE resource_type = 'wanted'" else ""
+          s"SELECT entity_id, ${source == delete} AS is_delete, event_time, payload FROM $relation AS s$filter"
+        }
+        .mkString(" UNION ALL ")
+    def winners(streaming: Boolean): String =
+      s"""WITH change_candidates AS (${candidates(streaming)})
+         |SELECT entity_id, is_delete, window(event_time, '1 day').end AS day_end,
+         |       max_by(payload, event_time) AS payload
+         |FROM change_candidates GROUP BY entity_id, is_delete, window(event_time, '1 day')""".stripMargin
+    def run(): SqlCompletedRun =
+      createStreamingSqlToCompletion(
+        s"CREATE STREAMING TABLE $root " +
+          "TBLPROPERTIES ('trigger'='availableNow', 'outputMode'='append', 'delta.enableChangeDataFeed'='true') AS " +
+          winners(streaming = true)
+      )
+    def append(day: Int, hour: Int, payload: String): Unit =
+      sources.foreach { source =>
+        val resourceType = if (source == delete) "unrelated" else "wanted"
+        insertRows(source, f"(1, TIMESTAMP '2024-01-$day%02d $hour%02d:00:00', '$payload', '$resourceType')")
+      }
+    def batch: DataFrame    = spark.sql(winners(streaming = false))
+    def rootRows: DataFrame = spark.table(root)
+    def assertPinned(completed: SqlCompletedRun, groups: Long, latestEvent: String): Unit = {
+      completed.progress should not be empty
+      completed.progress.flatMap(p => Option(p.eventTime.get("watermark"))).distinct shouldBe
+        Seq("1970-01-01T00:00:00.000Z")
+      completed.progress.flatMap(p => Option(p.eventTime.get("max"))) should contain(latestEvent)
+      completed.progress.flatMap(_.stateOperators).map(_.numRowsDroppedByWatermark).sum shouldBe 0L
+      completed.progress.last.stateOperators.map(_.numRowsTotal).sum shouldBe groups
+      completed.progress.last.stateOperators.map(_.numRowsRemoved).sum shouldBe 0L
+      batch.count() shouldBe groups
+      assertFramesBagEqual(rootRows, batch.limit(0))
+      assertFramesBagEqual(batch.exceptAll(rootRows), batch)
+    }
+
+    append(1, 12, "first")
+    append(3, 12, "pending")
+    val analyzed = spark.sql(winners(streaming = true)).queryExecution.analyzed
+    analyzed.collect {
+      case filter: Filter
+          if filter.condition.references.exists(_.name == "resource_type") &&
+            filter.child.exists(_.isInstanceOf[EventTimeWatermark]) => filter
+    }.size shouldBe 1
+    val watermarks = spark.sessionState.optimizer.execute(analyzed).collect { case mark: EventTimeWatermark => mark }
+    watermarks.size shouldBe 2
+    watermarks.count(_.child.exists {
+      case filter: Filter => filter.condition.references.exists(_.name == "resource_type")
+      case _              => false
+    }) shouldBe 1
+
+    val first = run()
+    assertPinned(first, groups = 2L, latestEvent = "2024-01-03T12:00:00.000Z")
+
+    append(3, 14, "revised")
+    append(8, 12, "advance")
+    val second = run()
+    second.status.queryId shouldBe first.status.queryId
+    assertPinned(second, groups = 3L, latestEvent = "2024-01-08T12:00:00.000Z")
+    second.progress.flatMap(_.sources).groupBy(_.description).values.map(_.map(_.numInputRows).sum).toSeq.sorted shouldBe
+      Seq(2L, 2L)
+    spark.table(delete).count() shouldBe 4L
+    spark.table(delete).where("resource_type = 'wanted'").count() shouldBe 0L
+
+    val empty = run()
+    empty.status.queryId shouldBe first.status.queryId
+    empty.inputRows shouldBe 0L
+    assertFramesBagEqual(rootRows, batch.limit(0))
+    assertFramesBagEqual(batch.exceptAll(rootRows), batch)
   }
 }
