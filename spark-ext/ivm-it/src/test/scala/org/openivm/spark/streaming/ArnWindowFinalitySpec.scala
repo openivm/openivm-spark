@@ -2,6 +2,8 @@ package org.openivm.spark.streaming
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.plans.logical.{EventTimeWatermark, Filter}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.commands.CreateStreamingTableCommand
 import org.openivm.spark.common.{ChangeFeedMode, FeatureGate}
 import org.scalatest.funspec.AnyFunSpec
 
@@ -135,12 +137,11 @@ abstract class ArnWindowFinalitySpec(mode: ChangeFeedMode) extends AnyFunSpec wi
          |SELECT entity_id, is_delete, window(event_time, '1 day').end AS day_end,
          |       max_by(payload, event_time) AS payload
          |FROM change_candidates GROUP BY entity_id, is_delete, window(event_time, '1 day')""".stripMargin
-    def run(): SqlCompletedRun =
-      createStreamingSqlToCompletion(
-        s"CREATE STREAMING TABLE $root " +
-          "TBLPROPERTIES ('trigger'='availableNow', 'outputMode'='append', 'delta.enableChangeDataFeed'='true') AS " +
-          winners(streaming = true)
-      )
+    def createSql: String =
+      s"CREATE STREAMING TABLE $root " +
+        "TBLPROPERTIES ('trigger'='availableNow', 'outputMode'='append', 'delta.enableChangeDataFeed'='true') AS " +
+        winners(streaming = true)
+    def run(): SqlCompletedRun = createStreamingSqlToCompletion(createSql)
     def append(day: Int, hour: Int, payload: String): Unit =
       sources.foreach { source =>
         val resourceType = if (source == delete) "unrelated" else "wanted"
@@ -163,7 +164,12 @@ abstract class ArnWindowFinalitySpec(mode: ChangeFeedMode) extends AnyFunSpec wi
 
     append(1, 12, "first")
     append(3, 12, "pending")
-    val analyzed = spark.sql(winners(streaming = true)).queryExecution.analyzed
+    val query = spark.sessionState.sqlParser.parsePlan(createSql) match {
+      case command: CreateStreamingTableCommand => command.spec.query
+      case other                                => fail(s"Expected a streaming CREATE, got ${other.nodeName}")
+    }
+    val analyzed =
+      StreamingDatasetAccess.ofRows(spark, StreamingViewResolver.expand(spark, query)).queryExecution.analyzed
     analyzed.collect {
       case filter: Filter
           if filter.condition.references.exists(_.name == "resource_type") &&
