@@ -128,7 +128,7 @@ abstract class ArnWindowFinalitySpec(mode: ChangeFeedMode) extends AnyFunSpec wi
               s"STREAM($source) WITH ('ignoreChanges'='true', 'ignoreDeletes'='true', " +
                 "'maxFilesPerTrigger'='1000000') WATERMARK event_time DELAY OF INTERVAL 1 DAY"
             else source
-          val filter = if (source == delete) " WHERE resource_type = 'wanted'" else ""
+          val filter = if (source == delete) " WHERE LOWER(CAST(resource_type AS STRING)) = 'wanted'" else ""
           s"SELECT entity_id, ${source == delete} AS is_delete, event_time, payload FROM $relation AS s$filter"
         }
         .mkString(" UNION ALL ")
@@ -200,7 +200,7 @@ abstract class ArnWindowFinalitySpec(mode: ChangeFeedMode) extends AnyFunSpec wi
       .sorted shouldBe
       Seq(2L, 2L)
     spark.table(delete).count() shouldBe 4L
-    spark.table(delete).where("resource_type = 'wanted'").count() shouldBe 0L
+    spark.table(delete).where("LOWER(CAST(resource_type AS STRING)) = 'wanted'").count() shouldBe 0L
 
     val retry = run()
     retry.status.queryId shouldBe first.status.queryId
