@@ -8998,10 +8998,11 @@ case class RefreshMaterializedViewCommand(
               // not, lacks a window partition column. Replace only the partitions the changed
               // sources can reach, and among those only the keys whose rows differ.
               def tryWindowActiveKeys(idx: Int): Boolean = {
-                if (
-                  !spark.sparkContext.getConf.getBoolean(WindowActiveKeysEnabledKey, false) ||
-                  globalWindowSnapshotTarget.isEmpty
-                ) return false
+                val activeKeysEnabled = spark.sparkContext.getConf.getBoolean(WindowActiveKeysEnabledKey, false)
+                val duplicateInsertsEnabled =
+                  spark.sparkContext.getConf.getBoolean(WindowDuplicateInsertsKey, false)
+                if ((!activeKeysEnabled && !duplicateInsertsEnabled) || globalWindowSnapshotTarget.isEmpty)
+                  return false
                 def reject(reason: String): Boolean = {
                   profile.appendStep("window_active_keys", s"rejected=$reason", 0L)
                   false
@@ -9032,6 +9033,56 @@ case class RefreshMaterializedViewCommand(
                       source
                   }
                 }
+                // Insertions that only repeat rows their sources already hold cannot change a
+                // result that reads those sources through a dedupe: skip the whole program.
+                if (
+                  duplicateInsertsEnabled && changedSources.nonEmpty &&
+                  changedSources.forall(source => cdfBatchVerdicts.get(source).contains(BatchVerdict.InsertOnly))
+                ) {
+                  val outcome = profile.timeStep("window_duplicate_inserts_check") {
+                    WindowDuplicateInserts
+                      .plan(spark, meta.querySql, meta.sourceTables, changedSources)
+                      .map { arms =>
+                        arms.map { arm =>
+                          // The source as of the batch end: later commits must not count as held rows.
+                          val end = bySource(arm.source).head.endVersionInclusive
+                          val current = MvProjectionSource
+                            .readProjection(spark, spark.table(arm.source), Map("versionAsOf" -> end.toString))
+                            .getOrElse(spark.sql(s"SELECT * FROM ${arm.source} VERSION AS OF $end"))
+                          arm -> WindowDuplicateInserts.check(
+                            spark,
+                            current,
+                            deltaViews(arm.source).get,
+                            arm.columns,
+                            CdfChangePropagation.SignColumn
+                          )
+                        }
+                      }
+                  }
+                  outcome match {
+                    case Right(checks) if checks.forall(_._2.proven) =>
+                      profile.appendStep(
+                        "window_duplicate_inserts",
+                        s"proven;sources=${checks.size};inserted=${checks.map(_._2.insertedRows).sum};" +
+                          s"columns=${checks.map(_._1.columns.size).sum}",
+                        0L
+                      )
+                      logSkippedStmt(idx, "window_duplicate_inserts_unchanged")
+                      cascadeProducedChanges = false
+                      RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_duplicate_inserts'")
+                      return true
+                    case Right(checks) =>
+                      val failed = checks.find(!_._2.proven).get
+                      profile.appendStep(
+                        "window_duplicate_inserts",
+                        s"rejected=${failed._2.reason};source=${failed._1.source}",
+                        0L
+                      )
+                    case Left(reason) =>
+                      profile.appendStep("window_duplicate_inserts", s"rejected=$reason", 0L)
+                  }
+                }
+                if (!activeKeysEnabled) return false
                 val plan = profile.timeStep("window_active_keys_plan") {
                   WindowActiveKeys.plan(spark, meta.querySql, meta.sourceTables, changedSources)
                 } match {
@@ -10550,6 +10601,7 @@ case class RefreshMaterializedViewCommand(
   private val WindowReplaceMaxLiteralKeys    = 1000
   private val CdfWindowReplaceMaxLiteralKeys = 10000
   private val WindowActiveKeysEnabledKey     = "spark.openivm.refresh.windowActiveKeys.enabled"
+  private val WindowDuplicateInsertsKey      = "spark.openivm.refresh.windowDuplicateInserts.enabled"
   private val WindowActiveKeysMaxFraction    = 0.5
   private val RegularNtermMaxLiteralKeys     = 10000
   private val WindowReplaceMaxPredicateBytes = 1024 * 1024
