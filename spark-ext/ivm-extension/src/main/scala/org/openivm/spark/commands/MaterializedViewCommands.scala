@@ -9003,6 +9003,182 @@ case class RefreshMaterializedViewCommand(
                 if (windowSinglePassPlan.isDefined && rewrittenSql.exists(isWholeWindowDeleteSql(_, mergeTargetId)))
                   Some(mergeTargetId)
                 else None
+
+              // The native program recomputes the whole target when any source, changed or
+              // not, lacks a window partition column. Replace only the partitions the changed
+              // sources can reach, and among those only the keys whose rows differ.
+              def tryWindowActiveKeys(idx: Int): Boolean = {
+                if (
+                  !spark.sparkContext.getConf.getBoolean(WindowActiveKeysEnabledKey, false) ||
+                  globalWindowSnapshotTarget.isEmpty
+                ) return false
+                def reject(reason: String): Boolean = {
+                  profile.appendStep("window_active_keys", s"rejected=$reason", 0L)
+                  false
+                }
+                if (propagation.requiresDmlInterception) return reject("dml_interception")
+                if (cdfChangeBatches.isEmpty || cdfChangeBatches.size != changeBatches.size)
+                  return reject("change_feed_coverage")
+                if (
+                  layoutBatches.nonEmpty || preparedSourceAdvance.nonEmpty || stateLag.nonEmpty ||
+                  refreshResolvedPins.nonEmpty || cdfRebaselineReasons.nonEmpty
+                ) return reject("pinned_or_rebaselined")
+                val bySource = cdfChangeBatches.groupBy(_.baseTable)
+                if (bySource.values.exists(_.size != 1)) return reject("multiple_batches_per_source")
+                // The signed delta view of each source covers its whole batch only when its
+                // short name is unique among the registered views.
+                val deltaViews = bySource.map { case (source, batches) =>
+                  source -> registeredCdfDeltaViews.get(batches.head).map(_.name).filter { view =>
+                    tempViewShortNames.count(short => view.equalsIgnoreCase(s"openivm_delta_$short")) == 1
+                  }
+                }
+                if (deltaViews.values.exists(_.isEmpty)) return reject("delta_view_coverage")
+                val changedSources = profile.timeStep("window_active_keys_sources") {
+                  bySource.toSeq.collect {
+                    case (source, batches)
+                        if !cdfBatchVerdicts.get(source).contains(BatchVerdict.Noop) &&
+                          (cdfBatchVerdicts.get(source).contains(BatchVerdict.InsertOnly) ||
+                            cdfSourceBatchesHaveNetChanges(spark, batches)) =>
+                      source
+                  }
+                }
+                val plan = profile.timeStep("window_active_keys_plan") {
+                  WindowActiveKeys.plan(spark, meta.querySql, meta.sourceTables, changedSources)
+                } match {
+                  case Left(reason) => return reject(reason)
+                  case Right(p)     => p
+                }
+                val targetRef = MvCommandHelper.sqlIdent(mergeTargetId)
+                val newView   = s"openivm_new_${name.table}"
+                if (!spark.catalog.tableExists(newView)) return reject("missing_new_snapshot")
+                val targetSchema = spark.table(targetRef).schema
+                if (
+                  !WindowActiveKeys.comparable(targetSchema, plan.keys) ||
+                  spark.table(quoteCol(newView)).schema.fieldNames.toSeq != targetSchema.fieldNames.toSeq
+                ) return reject("schema")
+
+                val keysView    = s"openivm_active_keys_${name.table}"
+                val scopedView  = s"openivm_active_new_${name.table}"
+                val changedView = s"openivm_active_changed_${name.table}"
+                sourceSnapshotTempViews ++= Seq(keysView, scopedView, changedView)
+                def uncache(view: String): Unit =
+                  try spark.catalog.uncacheTable(view)
+                  catch { case NonFatal(_) => () }
+                try {
+                  WindowActiveKeys
+                    .keysFrame(
+                      spark,
+                      plan,
+                      source => deltaViews(source).get,
+                      netSources = changedSources.filterNot { source =>
+                        cdfBatchVerdicts.get(source).contains(BatchVerdict.InsertOnly)
+                      }.toSet,
+                      signColumn = CdfChangePropagation.SignColumn,
+                      timestampColumn = CdfChangePropagation.TimestampColumn
+                    )
+                    .createOrReplaceTempView(keysView)
+                  executeSqlAt(s"CACHE TABLE ${quoteCol(keysView)}", idx)
+                  val affected = executeSqlRowsAt(s"SELECT count(*) FROM ${quoteCol(keysView)}", idx).head.getLong(0)
+                  // Broadcast only the cached key relation, and only when its measured size is
+                  // under the configured threshold; every other join keeps the refresh policy.
+                  val threshold = FeatureGate.adaptiveBroadcastThresholdBytes(
+                    spark.sparkContext.getConf,
+                    spark.conf
+                      .getOption("spark.sql.autoBroadcastJoinThreshold")
+                      .flatMap(v => scala.util.Try(v.toLong).toOption)
+                  )
+                  val broadcast =
+                    spark.table(quoteCol(keysView)).queryExecution.optimizedPlan.stats.sizeInBytes <= BigInt(threshold)
+                  // Keys that cover most of the target cost more than the whole-target rewrite
+                  // they replace (a scoped recompute plus a diff of nearly every row).
+                  val storedAffected = withPlanTimeBroadcastDisabled {
+                    executeSqlRowsAt(
+                      s"SELECT count(*) FROM (${WindowActiveKeys.semiJoinSql(targetRef, keysView, plan.keys, broadcast)})",
+                      idx
+                    ).head.getLong(0)
+                  }
+                  val targetRows =
+                    scala.util
+                      .Try(
+                        SparkDeltaStatsService
+                          .forRefresh()
+                          .statsFor(spark, mergeTargetId.unquotedString)
+                          .tableStats
+                          .rowCount
+                      )
+                      .getOrElse(-1L)
+                  if (targetRows > 0 && storedAffected.toDouble > WindowActiveKeysMaxFraction * targetRows) {
+                    profile.appendStep(
+                      "window_active_keys",
+                      s"rejected=affected_fraction;affected=$affected;stored_rows=$storedAffected;target_rows=$targetRows",
+                      0L
+                    )
+                    return false
+                  }
+                  var underWindow = false
+                  withPlanTimeBroadcastDisabled {
+                    val (scoped, placed) =
+                      WindowActiveKeys.scoped(spark, quoteCol(newView), keysView, plan.keys, broadcast)
+                    underWindow = placed
+                    scoped.createOrReplaceTempView(scopedView)
+                    executeSqlAt(s"CACHE TABLE ${quoteCol(scopedView)}", idx)
+                    val stored = spark.sql(WindowActiveKeys.semiJoinSql(targetRef, keysView, plan.keys, broadcast))
+                    WindowActiveKeys
+                      .changedKeys(spark.table(quoteCol(scopedView)), stored, plan.keys)
+                      .createOrReplaceTempView(changedView)
+                    executeSqlAt(s"CACHE TABLE ${quoteCol(changedView)}", idx)
+                  }
+                  val changedCount =
+                    executeSqlRowsAt(s"SELECT count(*) FROM ${quoteCol(changedView)}", idx).head.getLong(0)
+                  val write =
+                    if (changedCount == 0) {
+                      logSkippedStmt(idx, "window_active_keys_unchanged")
+                      cascadeProducedChanges = false
+                      "none"
+                    } else {
+                      val replacement =
+                        WindowActiveKeys.semiJoinSql(quoteCol(scopedView), changedView, plan.keys, broadcast = true)
+                      val literal = WindowActiveKeys.literalPredicate(
+                        spark.table(quoteCol(changedView)),
+                        plan.keys,
+                        CdfWindowReplaceMaxLiteralKeys,
+                        WindowReplaceMaxPredicateBytes
+                      )
+                      val (sql, kind) = literal match {
+                        case Some(predicate) =>
+                          s"""|INSERT INTO delta.`${meta.location.replace("`", "``")}`
+                              |REPLACE WHERE $predicate
+                              |$replacement""".stripMargin -> "replace_where"
+                        case None =>
+                          WindowActiveKeys.keyedReplaceMerge(
+                            targetRef,
+                            targetSchema,
+                            spark.table(quoteCol(changedView)).schema,
+                            replacement,
+                            changedView,
+                            plan.keys
+                          ) -> "merge"
+                      }
+                      withPlanTimeBroadcastDisabled {
+                        if (propagation.requiresMvCdf) executeCdfWindowWrite(sql, idx, fullDomainCdfMerge = false)
+                        else executeSqlAt(sql, idx)
+                      }
+                      kind
+                    }
+                  profile.appendStep(
+                    "window_active_keys",
+                    s"eligible;keys=${plan.keys.mkString("+")};changed_sources=${changedSources.size};" +
+                      s"arms=${plan.arms.size};affected=$affected;stored_rows=$storedAffected;target_rows=$targetRows;" +
+                      s"changed=$changedCount;broadcast=$broadcast;" +
+                      s"under_window=$underWindow;" +
+                      s"write=$write",
+                    0L
+                  )
+                  RefreshPerf.emit(refreshId, viewLabel, "fast_path", s"outcome='window_active_keys_$write'")
+                  true
+                } finally Seq(changedView, scopedView, keysView).foreach(uncache)
+              }
+
               val windowCascadeCtasIdx =
                 rewrittenSql.indexWhere(isRawWindowSnapshotCtas(_, viewDeltaPath, globalWindowSnapshotTarget))
               val windowInsertIdx = rewrittenSql.indexWhere(isWindowNewSnapshotInsertSql(_, mergeTargetId))
@@ -9429,6 +9605,7 @@ case class RefreshMaterializedViewCommand(
                           s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
                             "outcome='window_target_write_deferred' reason='reuse_cascade_snapshot'"
                         )
+                      case _: WindowSinglePassWrite if tryWindowActiveKeys(idx) => ()
                       case plan: WindowSinglePassWrite =>
                         RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_single_pass_replace'")
                         logInfo(
@@ -10386,6 +10563,8 @@ case class RefreshMaterializedViewCommand(
 
   private val WindowReplaceMaxLiteralKeys    = 1000
   private val CdfWindowReplaceMaxLiteralKeys = 10000
+  private val WindowActiveKeysEnabledKey     = "spark.openivm.refresh.windowActiveKeys.enabled"
+  private val WindowActiveKeysMaxFraction    = 0.5
   private val RegularNtermMaxLiteralKeys     = 10000
   private val WindowReplaceMaxPredicateBytes = 1024 * 1024
 
