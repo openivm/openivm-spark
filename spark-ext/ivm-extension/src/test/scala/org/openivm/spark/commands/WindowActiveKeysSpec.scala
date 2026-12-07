@@ -62,6 +62,23 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
         Set(Row("a"), Row("b"), Row("z"), Row(null), Row("new"))
       val unkeyed = query.replace("PARTITION BY raw_key", "PARTITION BY score")
       WindowActiveKeys.deriveFromStagedRows(spark, unkeyed, sources, "k") shouldBe None
+
+      val lookup =
+        """WITH ranked_lookup AS (
+          |  SELECT raw_key, score, ROW_NUMBER() OVER (PARTITION BY raw_key ORDER BY score DESC) AS rn
+          |  FROM wz_extra
+          |), candidates AS (
+          |  SELECT base.raw_key, lookup.score,
+          |         ROW_NUMBER() OVER (PARTITION BY base.raw_key ORDER BY base.score DESC) AS rn
+          |  FROM wz_inner base
+          |  LEFT JOIN (SELECT raw_key, score FROM ranked_lookup WHERE rn = 1) lookup
+          |    ON base.raw_key <=> lookup.raw_key
+          |)
+          |SELECT raw_key AS k, score FROM candidates WHERE rn = 1""".stripMargin
+      WindowActiveKeys.deriveFromStagedRows(spark, lookup, sources, "k").get.collect().toSet shouldBe
+        Set(Row(" A "), Row(" B "), Row("z"), Row(null), Row("new"))
+      val nonKeyJoin = lookup.replace("base.raw_key <=> lookup.raw_key", "base.score <=> lookup.score")
+      WindowActiveKeys.deriveFromStagedRows(spark, nonKeyJoin, sources, "k") shouldBe None
     }
   }
 
