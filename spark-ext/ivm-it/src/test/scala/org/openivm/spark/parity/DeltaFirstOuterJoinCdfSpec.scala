@@ -10,9 +10,9 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-join") with CdfMode {
   private val RuleName = "org.openivm.spark.optimizer.DeltaFirstOuterJoinRule"
 
-  // Deletion-vector MERGE writes are covered elsewhere; this spec checks join order and bags.
+  // The benchmark writes refresh deletes through deletion vectors.
   override protected def extraSparkConf: Map[String, String] =
-    Map("spark.openivm.delta.enableDeletionVectors" -> "false")
+    Map("spark.openivm.delta.enableDeletionVectors" -> "true")
   private val Excluded = "spark.sql.optimizer.excludedRules"
 
   private def register(name: String, schema: StructType, rows: Seq[Row]): Unit =

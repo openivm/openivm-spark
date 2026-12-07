@@ -5640,7 +5640,9 @@ case class RefreshMaterializedViewCommand(
         emitEnd("policy_unchanged", previous.refreshTypeName, 0)
         return Seq.empty
       }
-      val meta               = policyChange.map(RefreshPolicyTransition.prepare(spark, previous, _)).getOrElse(previous)
+      val meta = policyChange.map(RefreshPolicyTransition.prepare(spark, previous, _)).getOrElse(previous)
+      // `spark` is the per-refresh clone, so this only covers this refresh's writes.
+      deletionVectorColumnConflictConf(spark, meta.location).foreach { case (k, v) => spark.conf.set(k, v) }
       val forcedFull         = meta.refreshPolicy == RefreshPolicy.Full
       val initializingPolicy = policyChange.nonEmpty && previous.refreshPolicy == RefreshPolicy.Full
       if (policyChange.nonEmpty && !forcedFull && !initializingPolicy) {
@@ -10730,6 +10732,28 @@ case class RefreshMaterializedViewCommand(
             |LIMIT 1""".stripMargin
       )
     }
+  }
+
+  /** Delta (3.2 to 4.2) writes deletion vectors from a frame that holds the target and source
+    * columns, then renames its own `path` column to `filePath`. `withColumnRenamed` renames every
+    * column the resolver matches, so a target column named `path` makes `filePath` ambiguous and
+    * the MERGE, DELETE or UPDATE fails. Such a target is rewritten copy-on-write instead.
+    */
+  private[commands] def deletionVectorColumnConflictConf(
+      spark: SparkSession,
+      targetLocation: String
+  ): Map[String, String] = {
+    val resolver = spark.sessionState.conf.resolver
+    val conflicts =
+      try {
+        val snapshot = DeltaLog.forTable(spark, new Path(targetLocation)).unsafeVolatileSnapshot
+        snapshot.version >= 0 && snapshot.schema.fieldNames.exists(resolver(_, "path"))
+      } catch { case NonFatal(_) => false }
+    if (!conflicts) Map.empty
+    else
+      Seq("merge", "delete", "update")
+        .map(command => s"spark.databricks.delta.$command.deletionVectors.persistent" -> "false")
+        .toMap
   }
 
   private val DirectAggregateCopyOnWriteMaxBytes = 16L * 1024 * 1024
