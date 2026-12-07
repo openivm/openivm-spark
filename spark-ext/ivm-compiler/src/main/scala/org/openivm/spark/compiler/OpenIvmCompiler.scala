@@ -472,8 +472,23 @@ class OpenIvmCompiler private (
       ("""--[^\r\n]*|(?s:/\*.*?\*/)|'(?:\\[\s\S]|''|[^'\\])*+'|""" + chain + "|" + segment + """|\S""").r
         .findAllMatchIn(sql)
         .buffered
-    val endFrom = Set("WHERE", "GROUP", "HAVING", "WINDOW", "QUALIFY", "ORDER", "SORT", "CLUSTER", "DISTRIBUTE",
-      "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "MINUS")
+    val endFrom = Set(
+      "WHERE",
+      "GROUP",
+      "HAVING",
+      "WINDOW",
+      "QUALIFY",
+      "ORDER",
+      "SORT",
+      "CLUSTER",
+      "DISTRIBUTE",
+      "LIMIT",
+      "OFFSET",
+      "UNION",
+      "INTERSECT",
+      "EXCEPT",
+      "MINUS"
+    )
     final class Scope(var expectRelation: Boolean) {
       var inFrom: Boolean = expectRelation
       var seenSelect      = false
@@ -500,7 +515,8 @@ class OpenIvmCompiler private (
             scope.seenSelect = true
             scope.inFrom = false
             scope.expectRelation = false
-          case "FROM" if !scope.inFrom && scope.previous != "DISTINCT" && (scope.seenSelect || scope.previous.isEmpty) =>
+          case "FROM"
+              if !scope.inFrom && scope.previous != "DISTINCT" && (scope.seenSelect || scope.previous.isEmpty) =>
             scope.inFrom = true
             scope.expectRelation = true
           case "JOIN" | "," if scope.inFrom =>
