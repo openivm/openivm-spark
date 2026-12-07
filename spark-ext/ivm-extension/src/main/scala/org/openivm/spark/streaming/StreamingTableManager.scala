@@ -732,23 +732,23 @@ object StreamingTableManager {
         }
         .orElse {
           known.flatMap { target =>
-            val transient = resolutionFailure.exists(transientCatalogFailure)
+            val transient   = resolutionFailure.exists(transientCatalogFailure)
+            lazy val active = activeRunStatus(spark, target)
             if (resolutionFailure.exists(missingFromCatalog) && !catalogObjectMayExist(spark, target.name))
               uncommittedStatus(spark, target)
+            else if (transient && active.nonEmpty) active
             else
-              (if (transient) activeRunStatus(spark, target) else None).orElse {
-                Some(
-                  metadataErrorStatus(
-                    spark,
-                    target,
-                    "The known owned target could not be resolved; ownership could not be verified. " +
-                      resolutionFailure
-                        .map(resolutionFailureDetails)
-                        .getOrElse("No readable Delta relation was returned"),
-                    fallbackStatus = if (transient) "metadata_unavailable" else "metadata_error"
-                  )
+              Some(
+                metadataErrorStatus(
+                  spark,
+                  target,
+                  "The known owned target could not be resolved; ownership could not be verified. " +
+                    resolutionFailure
+                      .map(resolutionFailureDetails)
+                      .getOrElse("No readable Delta relation was returned"),
+                  fallbackStatus = if (transient) "metadata_unavailable" else "metadata_error"
                 )
-              }
+              )
           }
         }
     }
