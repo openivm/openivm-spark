@@ -8809,6 +8809,21 @@ case class RefreshMaterializedViewCommand(
                 else None
               val appendWinners =
                 rankedWindowMerge.flatMap(buildWindowAppendWinner(spark, meta, rewrittenSql, _))
+              if (
+                profile.isActive && meta.refreshType == RefreshTypeCode.WindowPartition &&
+                propagation.requiresDmlInterception && FeatureGate.windowTopOneAppendEnabled(spark)
+              ) {
+                val eligibility =
+                  if (appendWinners.isDefined) "eligible"
+                  else if (!optimizeWindowRecompute) "native_program"
+                  else if (!batchInsertOnly) "not_insert_only"
+                  else if (!provenTerminal) "terminal_unproven"
+                  else if (layoutBatches.nonEmpty || preparedSourceAdvance.nonEmpty || stateLag.nonEmpty)
+                    "nonstandard_batch"
+                  else if (rankedWindowMerge.isEmpty) "snapshot_program"
+                  else "append_input"
+                profile.appendStep("window_append_eligibility", eligibility, 0L)
+              }
               val keyedWindowMerge                  = rankedWindowMerge.filter(_ => appendWinners.isDefined)
               var appendWinnerMerge: Option[String] = None
               // Change-feed refreshes have no intercepted append rows, but an insert-only CDF batch
@@ -9569,6 +9584,7 @@ case class RefreshMaterializedViewCommand(
                       idx
                     ).head.getLong(0)
                     if (tiedKeyCount > 0) {
+                      profile.appendStep("window_append_eligibility", "tie_fallback", 0L)
                       RefreshPerf.emit(
                         refreshId,
                         viewLabel,
@@ -10982,8 +10998,8 @@ case class RefreshMaterializedViewCommand(
           .toUpperCase(java.util.Locale.ROOT)
           .contains(viewName.toUpperCase(java.util.Locale.ROOT))
       }
-    // An affected-key view the parser does not recognize (a result-diff `AS WITH` body) is
-    // created by the native program itself; re-deriving it here would read it before it exists.
+    // An unrecognized affected-key view is created by the native program itself.
+    // Re-deriving it here would read it before it exists.
     if (
       existingAffectedView.isEmpty &&
       parsedDelete.subquery.toUpperCase(java.util.Locale.ROOT).contains("OPENIVM_AFFECTED_")
@@ -11371,7 +11387,7 @@ case class RefreshMaterializedViewCommand(
     val ident = """(?:`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val createRe =
       ("""(?is)^\s*CREATE\s+OR\s+REPLACE\s+TEMPORARY\s+VIEW\s+(""" + ident +
-        """)\s+AS\s+SELECT\s+DISTINCT\b""").r
+        """)\s+AS\s+(?:SELECT\s+DISTINCT\b|WITH\s+openivm_window_current\s+AS\s*\()""").r
     createRe
       .findFirstMatchIn(sql)
       .map(m => stripSqlIdent(m.group(1)))
