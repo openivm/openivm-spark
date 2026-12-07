@@ -104,7 +104,7 @@ object FeatureGate {
   val StreamingLifecycleAdmissionTimeoutDefault: String = "60s"
   val StreamingStopTimeoutDefault: String               = "60s"
   val StreamingFirstProgressTimeoutDefault: String      = "5m"
-  val StreamingCatalogRetryTimeoutDefault: String       = "60s"
+  val StreamingCatalogRetryTimeoutDefault: String       = "5m"
 
   /** Optional campaign-scoped Hadoop filesystem URI for completed execution
     * span objects. Unset preserves the historical log-only behavior.
