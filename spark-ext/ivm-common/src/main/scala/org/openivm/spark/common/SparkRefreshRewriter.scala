@@ -660,13 +660,14 @@ object SparkRefreshRewriter {
       updates != columns.filterNot(keys.contains).map(c => s"$c = d.$c").mkString(", ") ||
       values != columns.map(c => s"d.$c").mkString(", ")
     ) return None
-    val keyNames      = keys.mkString(", ")
-    val affected      = s"select distinct $keyNames from $delta"
-    val prefix        = s"CREATE OR REPLACE TEMPORARY VIEW $name AS "
+    val keyNames = keys.mkString(", ")
+    val affected = s"select distinct $keyNames from $delta"
+    // Native refresh stages arrive as backticked temp views; older compilers emit a bare name.
+    val prefixes      = Seq(name, s"`$name`").map(n => s"CREATE OR REPLACE TEMPORARY VIEW $n AS ")
     val scope         = keys.map(k => s"openivm_aff.$k <=> openivm_recompute.$k").mkString(" AND ")
     val expectedScope = s"WHERE EXISTS ( SELECT 1 FROM ( $affected ) AS openivm_aff WHERE $scope )"
     val snapshot      = normalized(recompute)
-    if (!snapshot.startsWith(prefix) || !snapshot.endsWith(expectedScope)) return None
+    if (!prefixes.exists(snapshot.startsWith) || !snapshot.endsWith(expectedScope)) return None
 
     val marker = "__openivm_aggregate_present"
     if (columns.exists(_.equalsIgnoreCase(marker))) return None
@@ -738,6 +739,12 @@ object SparkRefreshRewriter {
   private val NativeRefreshStageDrop = s"(?is)^\\s*DROP\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?$NativeRefreshStageRef\\s*$$".r
   private val NativeRefreshStageView =
     s"(?is)^\\s*CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+`?($NativeRefreshStageName)`?\\s+AS\\s+(.+)$$".r
+
+  private val NativeRefreshStageUse = NativeRefreshStageRef.r
+
+  /** Points a native stage reference at the Spark temp view of the same name. */
+  private def unqualifyNativeRefreshStages(sql: String): String =
+    NativeRefreshStageUse.replaceAllIn(sql, m => java.util.regex.Matcher.quoteReplacement(s"`${m.group(1)}`"))
 
   private[spark] def nativeRefreshSnapshots(statements: Seq[String]): Map[Int, RecomputeSnapshot] =
     statements.zipWithIndex.collect { case (NativeRefreshStageView(name, body), index) =>
@@ -1291,6 +1298,12 @@ object SparkRefreshRewriter {
           case StatementKind.NativeRefreshStageDrop =>
             val NativeRefreshStageDrop(stage) = stmt: @unchecked
             Seq(s"DROP VIEW IF EXISTS `$stage`")
+          case StatementKind.NativeRefreshStageInsert =>
+            Seq(
+              rewriteMemoryMainPrefix(
+                unqualifyNativeRefreshStages(rewriteSnapshotDataInsert(stmt, viewLogicalName, mvName))
+              )
+            )
           case StatementKind.GroupRecomputeRowsCreate =>
             Seq(rewriteGroupRecomputeRowsCreate(stmt, viewLogicalName, viewDeltaPath))
           case StatementKind.GroupRecomputeRowsInsert =>
@@ -1326,9 +1339,9 @@ object SparkRefreshRewriter {
                     ) =>
                 RunningWindowSuffixMarker
               case StatementKind.ViewDeltaInsert | StatementKind.SnapshotDataInsert |
-                  StatementKind.PartitionScopedDelete | StatementKind.PartitionScopedInsert |
-                  StatementKind.ScalarDeleteMv | StatementKind.ScalarFullRecomputeInsert |
-                  StatementKind.SimpleProjectionDataInsert =>
+                  StatementKind.NativeRefreshStageInsert | StatementKind.PartitionScopedDelete |
+                  StatementKind.PartitionScopedInsert | StatementKind.ScalarDeleteMv |
+                  StatementKind.ScalarFullRecomputeInsert | StatementKind.SimpleProjectionDataInsert =>
                 RunningWindowFallbackMarker
               case _ => ""
             }
@@ -1457,6 +1470,7 @@ object SparkRefreshRewriter {
       case StatementKind.GroupRecomputeAffectedDrop   => "group-recompute-affected-drop"
       case StatementKind.NativeRefreshStageCreate     => "native-refresh-stage-create"
       case StatementKind.NativeRefreshStageDrop       => "native-refresh-stage-drop"
+      case StatementKind.NativeRefreshStageInsert     => "native-refresh-stage-insert"
       case StatementKind.GroupRecomputeRowsCreate     => "group-recompute-rows-create"
       case StatementKind.GroupRecomputeRowsInsert     => "group-recompute-rows-insert"
       case StatementKind.GroupRecomputeRowsDrop       => "group-recompute-rows-drop"
@@ -1622,6 +1636,11 @@ object SparkRefreshRewriter {
     case object GroupRecomputeRowsDrop   extends StatementKind
     case object NativeRefreshStageCreate extends StatementKind
     case object NativeRefreshStageDrop   extends StatementKind
+
+    /** `INSERT INTO openivm_data_<view>` that reads a named native refresh stage,
+      * e.g. GROUP_RECOMPUTE re-inserting the current rows of its affected groups.
+      */
+    case object NativeRefreshStageInsert extends StatementKind
 
     /** Current-diff recompute snapshot of the full post-refresh query result.
       *
@@ -1805,6 +1824,13 @@ object SparkRefreshRewriter {
       (upper.contains(s"FROM $newSnapshotName") || upper.contains(s"FROM $currentName)"))
     ) {
       StatementKind.SnapshotDataInsert
+    } else if (
+      upper.contains(s"INSERT INTO OPENIVM_DATA_${viewLogicalName.toUpperCase}") &&
+      NativeRefreshStageUse.findFirstIn(stmt).isDefined
+    ) {
+      // The SIMPLE_PROJECTION fallback below drops statements without a delta-fed
+      // column list, which would silently lose these rows.
+      StatementKind.NativeRefreshStageInsert
     } else if (
       upper.contains(s"INSERT INTO OPENIVM_DATA_${viewLogicalName.toUpperCase}") &&
       (upper.contains(" OPENIVM_RUN_FAST_") || upper.contains(s"FROM $runResultName"))

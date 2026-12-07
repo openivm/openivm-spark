@@ -1518,6 +1518,68 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       ) shouldBe empty
     }
 
+    it("fuses a GROUP_RECOMPUTE replacement that reads a backticked native stage") {
+      val stage = "openivm_recompute___openivm_mv_6d656d6f7279_6d61696e_6d765f72__13"
+      val delta = s"delta.`$viewDeltaPath`"
+      val recompute =
+        s"""CREATE OR REPLACE TEMPORARY VIEW `$stage` AS SELECT * FROM (SELECT region, MAX(amount) AS top
+           |FROM `sales` GROUP BY region) openivm_recompute
+           |WHERE EXISTS (
+           |  SELECT 1 FROM (
+           |  select distinct region from $delta
+           |) AS openivm_aff WHERE openivm_aff.region  <=>  openivm_recompute.region
+           |)""".stripMargin
+      val delete =
+        s"""MERGE INTO `mydb`.`mv_r` AS v
+           |USING (
+           |select distinct region from $delta
+           |) AS d
+           |ON d.region  <=>  v.region
+           |WHEN MATCHED THEN DELETE""".stripMargin
+      val upsert =
+        s"""MERGE INTO `mydb`.`mv_r` v USING $stage d ON v.region  <=>  d.region
+           |WHEN MATCHED THEN UPDATE SET top = d.top
+           |WHEN NOT MATCHED THEN INSERT (region, top) VALUES (d.region, d.top)""".stripMargin
+      val apply = SparkRefreshRewriter
+        .atomicGroupApply(recompute, delete, upsert, mvName, viewDeltaPath)
+        .getOrElse(fail("expected the native stage replacement to fuse"))
+      apply.sql should include(s"FROM `$stage` r")
+      apply.sql should include("WHEN MATCHED AND d.__openivm_aggregate_present IS NULL THEN DELETE")
+    }
+
+    it("keeps the GROUP_RECOMPUTE re-insert that reads a native refresh stage") {
+      val current  = "openivm_current___openivm_mv_6d656d6f7279_6d61696e_6d765f72__11"
+      val affected = "openivm_affected___openivm_mv_6d656d6f7279_6d61696e_6d765f72__12"
+      val input =
+        s"""CREATE TABLE $current AS
+           |SELECT region, SUM(amount) AS total FROM memory.main.sales GROUP BY region;
+           |CREATE TABLE `memory`.`main`.`$affected` AS
+           |SELECT DISTINCT region FROM $current;
+           |DELETE FROM openivm_data_mv_r AS openivm_tgt
+           |WHERE EXISTS (SELECT 1 FROM $affected AS openivm_aff WHERE openivm_aff.region <=> openivm_tgt.region);
+           |INSERT INTO openivm_data_mv_r
+           |SELECT * FROM (SELECT * FROM $current) AS openivm_tgt
+           |WHERE EXISTS (SELECT 1 FROM memory.main.$affected AS openivm_aff WHERE openivm_aff.region <=> openivm_tgt.region);
+           |DROP TABLE IF EXISTS $affected;
+           |DROP TABLE IF EXISTS $current;""".stripMargin
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = input,
+        mvName = mvName,
+        mvLocation = mvLocation,
+        viewLogicalName = viewLogicalName,
+        sourceTempViews = Map.empty,
+        viewDeltaPath = viewDeltaPath
+      )
+      val inserts = rewritten.statements.filter(_.startsWith("INSERT INTO"))
+      inserts should have size 1
+      inserts.head should startWith("INSERT INTO `mydb`.`mv_r`")
+      inserts.head should include(s"FROM `$current`")
+      inserts.head should include(s"FROM `$affected` AS openivm_aff")
+      inserts.head should not include "memory.main"
+      rewritten.statements.indexWhere(_.startsWith("INSERT INTO")) should be >
+        rewritten.statements.indexWhere(_.startsWith("MERGE INTO"))
+    }
+
     it("preserves a named Spark-native refresh stage through its merge and cleanup") {
       val stage          = "openivm_recompute___openivm_mv_6d61696e_6d765f72__1234"
       val qualifiedStage = s"`memory`.`main`.`$stage`"

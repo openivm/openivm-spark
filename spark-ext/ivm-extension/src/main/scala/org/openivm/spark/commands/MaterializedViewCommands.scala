@@ -9689,7 +9689,12 @@ case class RefreshMaterializedViewCommand(
                         "outcome='window_target_cdf_cascade_skip' reason='target_cdf_is_downstream_feed'"
                     )
                     logSkippedStmt(idx, "window_target_cdf_cascade_skipped")
-                  } else if (recomputeSnapshots.contains(idx)) {
+                  } else if (
+                    recomputeSnapshots.contains(idx) &&
+                    // The one-MERGE group apply reads this stage once and proves its keys
+                    // from the stage's own plan, which a materialized copy would hide.
+                    !atomicAggregateApply.exists(_._1 == idx + 1)
+                  ) {
                     val snapshot = recomputeSnapshots(idx)
                     val path     = s"$viewDeltaPath-recompute-$idx"
                     val relation = s"delta.${quoteCol(path)}"
