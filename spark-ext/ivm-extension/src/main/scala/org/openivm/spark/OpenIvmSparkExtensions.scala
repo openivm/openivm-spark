@@ -48,6 +48,7 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
     }
     ext.injectOptimizerRule(session => new optimizer.RuntimeDeltaSizeRule(session))
     ext.injectOptimizerRule(session => new optimizer.DistinctJoinReductionRule(session))
+    ext.injectOptimizerRule(session => new optimizer.DeltaFirstOuterJoinRule(session))
     ext.injectPlannerStrategy { session =>
       if (ChangePropagationFactory.forSession(session).requiresDmlInterception)
         new analyzer.IvmStrategy(session)
