@@ -735,19 +735,20 @@ object StreamingTableManager {
             val transient = resolutionFailure.exists(transientCatalogFailure)
             if (resolutionFailure.exists(missingFromCatalog) && !catalogObjectMayExist(spark, target.name))
               uncommittedStatus(spark, target)
-            else (if (transient) activeRunStatus(spark, target) else None).orElse {
-              Some(
-                metadataErrorStatus(
-                  spark,
-                  target,
-                  "The known owned target could not be resolved; ownership could not be verified. " +
-                    resolutionFailure
-                      .map(resolutionFailureDetails)
-                      .getOrElse("No readable Delta relation was returned"),
-                  fallbackStatus = if (transient) "metadata_unavailable" else "metadata_error"
+            else
+              (if (transient) activeRunStatus(spark, target) else None).orElse {
+                Some(
+                  metadataErrorStatus(
+                    spark,
+                    target,
+                    "The known owned target could not be resolved; ownership could not be verified. " +
+                      resolutionFailure
+                        .map(resolutionFailureDetails)
+                        .getOrElse("No readable Delta relation was returned"),
+                    fallbackStatus = if (transient) "metadata_unavailable" else "metadata_error"
+                  )
                 )
-              )
-            }
+              }
           }
         }
     }
