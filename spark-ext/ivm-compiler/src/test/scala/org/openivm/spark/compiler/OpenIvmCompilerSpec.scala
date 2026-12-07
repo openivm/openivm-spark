@@ -2053,6 +2053,35 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     ) shouldBe "SELECT region FROM machine_infrastructure_dim WHERE is_row_effective = TRUE"
   }
 
+  it should "strip exact two- and three-part qualifiers with digit-leading schemas" in {
+    val sql = "SELECT a.id FROM `1_lake`.`src_a` a JOIN `CAT`.`10_LAKE`.`src_b` b ON a.id = b.id"
+    sharedCompiler.stripDbQualifiers(
+      sharedCompiler.stripSparkBacktickIdentifiers(sql),
+      Map("src_a" -> "1_lake.src_a", "src_b" -> "cat.10_lake.src_b")
+    ) shouldBe "SELECT a.id FROM src_a a JOIN src_b b ON a.id = b.id"
+  }
+
+  it should "strip fallback qualifiers only in relation positions" in {
+    val sql =
+      """SELECT a.src, 10.100, 'FROM "100_lake".src'
+        |FROM `cat`.`100_lake`.`SRC` a, `10_lake`.`other` b WHERE a.src = b.id""".stripMargin
+    sharedCompiler.stripDbQualifiers(
+      sharedCompiler.stripSparkBacktickIdentifiers(sql),
+      Map("src" -> "encoded.src"),
+      Set("src", "other", "100")
+    ) shouldBe
+      """SELECT a.src, 10.100, 'FROM "100_lake".src'
+        |FROM src a, other b WHERE a.src = b.id""".stripMargin
+  }
+
+  it should "unescape quoted qualifier segments before matching the complete chain" in {
+    val sql = "SELECT * FROM `cat.with.dot`.`10_lake\"qa`.`src`"
+    sharedCompiler.stripDbQualifiers(
+      sharedCompiler.stripSparkBacktickIdentifiers(sql),
+      Map("src" -> """`cat.with.dot`.`10_lake"qa`.src""")
+    ) shouldBe "SELECT * FROM src"
+  }
+
   // ── Test 13: compile-failure diagnostics ──────────────────────────────────
 
   "classifyCompileFailureStage" should

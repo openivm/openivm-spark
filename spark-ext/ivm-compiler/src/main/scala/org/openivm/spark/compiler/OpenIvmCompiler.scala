@@ -443,53 +443,92 @@ class OpenIvmCompiler private (
     * name "<db>.<table>" does not exist because schema "<db>" does not
     * exist.`
     *
-    * Implementation: word-boundary regex, longest qualified name first so a
-    * 3-part `catalog.db.table` substring doesn't get half-rewritten. The
-    * `memory.main.<short>` references that openivm emits in the compiled
+    * Match complete, case-insensitive identifier chains in relation positions,
+    * preferring the exact qualified name over a registered short-name match.
+    * The `memory.main.<short>` references that openivm emits in the compiled
     * output are unaffected — they go through the inverse rewrite in
     * `parseInitialLoadSql` and `SparkRefreshRewriter`.
     *
     * @param sql              caller-supplied view SELECT body
     * @param shortToQualified `req.sourceQualifiedNames` (short → qualified)
-    * @return                 SQL with qualified names replaced by their short
-    *                         counterparts. Unchanged if the map is empty or
-    *                         no qualified names contain a dot.
+    * @return                 SQL with tracked qualified relations replaced by
+    *                         their registered short names.
     */
   private[compiler] def stripDbQualifiers(
       sql: String,
       shortToQualified: Map[String, String],
       registeredShortNames: Set[String] = Set.empty
   ): String = {
-    val pairs = shortToQualified.toSeq.collect {
-      case (short, qual) if qual.contains(".") && qual != short => (qual, short)
+    val exact = shortToQualified.iterator
+      .map { case (short, qualified) => SparkTimeTravelSql.identifierSegments(qualified) -> short }
+      .filter(_._1.size > 1)
+      .toMap
+    val byShort = registeredShortNames.iterator.map(short => short.toLowerCase(Locale.ROOT) -> short).toMap
+    if (exact.isEmpty && byShort.isEmpty) return sql
+
+    val segment = """(?:"(?:[^"]|"")+"|[A-Za-z0-9_]+)"""
+    val chain   = s"$segment(?:\\s*\\.\\s*$segment)+"
+    val tokens =
+      ("""--[^\r\n]*|(?s:/\*.*?\*/)|'(?:\\[\s\S]|''|[^'\\])*+'|""" + chain + "|" + segment + """|\S""").r
+        .findAllMatchIn(sql)
+        .buffered
+    val endFrom = Set("WHERE", "GROUP", "HAVING", "WINDOW", "QUALIFY", "ORDER", "SORT", "CLUSTER", "DISTRIBUTE",
+      "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "MINUS")
+    final class Scope(var expectRelation: Boolean) {
+      var inFrom: Boolean = expectRelation
+      var seenSelect      = false
+      var previous        = ""
     }
-    // Longest first to ensure `catalog.db.table` is matched before `db.table`.
-    val sorted = pairs.sortBy(-_._1.length)
-    val afterExact = sorted.foldLeft(sql) { case (acc, (qual, short)) =>
-      val pattern = "(?i)\\b" + java.util.regex.Pattern.quote(qual) + "\\b"
-      acc.replaceAll(pattern, java.util.regex.Matcher.quoteReplacement(short))
+    def isComment(text: String): Boolean = text.startsWith("--") || text.startsWith("/*")
+
+    val out    = new StringBuilder(sql.length)
+    var scopes = List(new Scope(false))
+    var copied = 0
+    while (tokens.hasNext) {
+      val token = tokens.next()
+      val text  = token.matched
+      val scope = scopes.head
+      if (!isComment(text)) {
+        val upper = text.toUpperCase(Locale.ROOT)
+        upper match {
+          case "(" =>
+            scopes = new Scope(scope.expectRelation) :: scopes
+            scope.expectRelation = false
+          case ")" if scopes.tail.nonEmpty =>
+            scopes = scopes.tail
+          case "SELECT" =>
+            scope.seenSelect = true
+            scope.inFrom = false
+            scope.expectRelation = false
+          case "FROM" if !scope.inFrom && scope.previous != "DISTINCT" && (scope.seenSelect || scope.previous.isEmpty) =>
+            scope.inFrom = true
+            scope.expectRelation = true
+          case "JOIN" | "," if scope.inFrom =>
+            scope.expectRelation = true
+          case keyword if endFrom.contains(keyword) =>
+            scope.inFrom = false
+            scope.expectRelation = false
+          case "LATERAL" if scope.expectRelation =>
+          case _ if scope.expectRelation =>
+            scope.expectRelation = false
+            if (!text.startsWith("'") && text.contains('.')) {
+              val parts = SparkTimeTravelSql.identifierSegments(text)
+              while (tokens.hasNext && isComment(tokens.head.matched)) tokens.next()
+              if (parts.size > 1 && (!tokens.hasNext || tokens.head.matched != "(")) {
+                exact.get(parts).orElse(byShort.get(parts.last)).foreach { short =>
+                  out ++= sql.substring(copied, token.start)
+                  out ++= short
+                  copied = token.end
+                }
+              }
+            }
+          case _ =>
+        }
+        scope.previous = upper
+      }
     }
-    // Fallback: reduce ANY remaining multi-part qualifier whose final segment is
-    // a registered source to that bare short name.
-    //
-    // The exact-qualifier pass above can only match a qualifier the caller knew
-    // about. On a managed lakehouse the body qualifies a dependency as
-    // `<catalog>.<schema>.<table>` while the analyzer reports the SAME relation
-    // under an encoded namespace, so `shortToQualified` never contains the text
-    // that is actually in the SQL. The reference then reached DuckDB unqualified
-    // -> Binder Error -> the compile silently demoted EVERY such view to
-    // COMPILE_FAILED / FULL_REFRESH, defeating incremental maintenance for every
-    // model that reads another materialized view.
-    //
-    // Only names registered as DuckDB tables (`CREATE TABLE <short> (...)`) are
-    // reduced, and only when they appear as the last segment of a dotted path,
-    // so column references and aliases are untouched.
-    registeredShortNames.toSeq.sortBy(-_.length).foldLeft(afterExact) { (acc, short) =>
-      val pattern =
-        "(?i)(?<![A-Za-z0-9_.])(?:[A-Za-z_][A-Za-z0-9_]*\\.)+" +
-          java.util.regex.Pattern.quote(short) + "\\b"
-      acc.replaceAll(pattern, java.util.regex.Matcher.quoteReplacement(short))
-    }
+    out ++= sql.substring(copied)
+    out.toString
   }
 
   /** Rewrites Spark backtick-quoted identifiers into a form DuckDB's parser
@@ -500,13 +539,11 @@ class OpenIvmCompiler private (
     * and rejects backticks outright with `Parser Error: syntax error at or near
     * "`"`, which silently demotes every affected view to
     * COMPILE_FAILED -> FULL_REFRESH — defeating incremental maintenance. The
-    * backtick also hides the `db.` prefix from [[stripDbQualifiers]] (its
-    * pattern matches the unquoted qualified name), so the source is never
-    * reduced to the short table registered in DuckDB.
+    * backtick quoting must be normalized before [[stripDbQualifiers]] can
+    * reduce the relation to the short table registered in DuckDB.
     *
     * A simple bare identifier (`[A-Za-z_][A-Za-z0-9_]*`) is emitted unquoted so
-    * the downstream [[stripDbQualifiers]] rewrite still matches the now-plain
-    * `db.table` reference; anything else is emitted double-quoted (with internal
+    * `db.table` needs no quotes; anything else is emitted double-quoted (with internal
     * double-quotes escaped). Backticks inside single-quoted string literals are
     * left untouched. `` `` `` (a doubled backtick) is the Spark escape for a
     * literal backtick within an identifier.
