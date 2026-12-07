@@ -7753,11 +7753,7 @@ case class RefreshMaterializedViewCommand(
           val fuseEligible =
             meta.refreshType == RefreshTypeCode.SimpleProjection && preparedSourceAdvance.isEmpty &&
               rewritten.statements.nonEmpty &&
-              (!propagation.requiresDmlInterception || FeatureGate.fuseScratchEnabled(spark) ||
-                (!meta.queryHasJoin && spark.sparkContext.getConf.getBoolean(
-                  "spark.openivm.refresh.terminalProjectionScratch.enabled",
-                  false
-                ) && provenTerminal))
+              (!propagation.requiresDmlInterception || FeatureGate.fuseScratchEnabled(spark))
 
           try {
             lazy val hasNonAppendRows = hasNonAppendSimpleProjectionRows(spark, viewDeltaPath)
