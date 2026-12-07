@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, Row, SparkSession}
-import org.apache.spark.sql.catalyst.plans.LeftSemi
+import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, Window}
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -233,6 +233,63 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
       val (changed, maintained) = maintain(spark, f, Seq(f.cand, f.ei))
       changed should be > 0L
       maintained shouldBe multiset(spark.sql(f.query))
+    }
+  }
+
+  it("keys a NOT EXISTS-filtered window when only the window source changes") {
+    withSpark { spark =>
+      val f = fixture(spark)
+      // Same shape as Fabric-DS int_engagement_observation_latest.
+      val query =
+        s"""SELECT k, a FROM (
+           |  SELECT k AS k, a, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, a DESC) AS rn FROM ${f.cand}
+           |) silver
+           |WHERE rn = 1 AND NOT EXISTS (SELECT 1 FROM ${f.ei} gold WHERE silver.k = gold.k AND gold.mode = 'x')""".stripMargin
+      def plan(changed: String*) = WindowActiveKeys.plan(spark, query, f.sources, changed)
+      plan(f.cand).map(_.keys) shouldBe Right(Seq("k"))
+      // The subquery reads a changed source, so the filter is no longer the same predicate.
+      plan(f.cand, f.ei) shouldBe Left("subquery_expression")
+      plan(f.ei) shouldBe Left("subquery_expression")
+      WindowActiveKeys.plan(
+        spark,
+        s"SELECT k, a, (SELECT MAX(hh) FROM ${f.ei}) AS m, ROW_NUMBER() OVER (PARTITION BY k ORDER BY a) AS rn FROM ${f.cand}",
+        f.sources,
+        Seq(f.cand)
+      ) shouldBe Left("subquery_expression")
+
+      spark.sql(s"UPDATE ${f.ei} SET mode = 'x' WHERE k = 11")
+      spark.sql(s"CREATE OR REPLACE TABLE ${f.target} USING DELTA AS $query")
+      val candBefore = spark.table(f.cand).localCheckpoint()
+      spark.sql(s"INSERT INTO ${f.cand} VALUES (1, 10, 8, 200), (4, NULL, 1, 201), (2, 11, 50, 202), (9, 13, 1, 203)")
+      spark.sql(s"DELETE FROM ${f.cand} WHERE a = 104")
+      registerDelta(spark, f.cand, candBefore)
+      val keyed = plan(f.cand).toOption.get
+      keys(spark, keyed).createOrReplaceTempView("keys")
+      // The native program: the NOT EXISTS as an ANTI JOIN against a DISTINCT, null-safe.
+      spark.sql(
+        s"""CREATE OR REPLACE TEMPORARY VIEW openivm_new_v AS
+                   |WITH ranked AS (
+                   |  SELECT k, a, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, a DESC) AS rn FROM ${f.cand}
+                   |), blockers AS (SELECT DISTINCT 1 AS one, k AS gk FROM ${f.ei} WHERE mode = 'x' AND k IS NOT NULL)
+                   |SELECT k, a FROM (SELECT * FROM ranked WHERE rn = 1) r ANTI JOIN blockers ON r.k <=> blockers.gk""".stripMargin
+      )
+      val (scoped, underWindow) = WindowActiveKeys.scoped(spark, "openivm_new_v", "keys", keyed.keys, broadcast = true)
+      underWindow shouldBe true
+      // The lookup side of the anti join is restricted to the keys as well.
+      scoped.queryExecution.optimizedPlan.collect {
+        case j: Join if j.joinType == LeftAnti => j.right.collectFirst { case s: Join if s.joinType == LeftSemi => s }
+      }.flatten should have size 1
+      multiset(scoped) shouldBe
+        multiset(spark.sql(WindowActiveKeys.semiJoinSql("openivm_new_v", "keys", keyed.keys, broadcast = true)))
+      val stored  = spark.sql(WindowActiveKeys.semiJoinSql(f.target, "keys", keyed.keys, broadcast = true))
+      val changed = WindowActiveKeys.changedKeys(scoped, stored, keyed.keys).cache()
+      changed.createOrReplaceTempView("changed_keys")
+      // k=10 and k=12 change and k=13 is new; k=11's new winner is blocked; k=NULL keeps its winner.
+      changed.collect().toSet shouldBe Set(Row(10), Row(12), Row(13))
+      val kept = spark.sql(s"SELECT t.* FROM ${f.target} t LEFT ANTI JOIN changed_keys c ON t.k <=> c.k")
+      val replaced =
+        spark.sql(WindowActiveKeys.semiJoinSql("openivm_new_v", "changed_keys", keyed.keys, broadcast = true))
+      multiset(kept.unionByName(replaced)) shouldBe multiset(spark.sql(query))
     }
   }
 

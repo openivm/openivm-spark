@@ -118,6 +118,62 @@ class WindowActiveKeysCdfSpec extends IvmParitySpecBase("window-active-keys") wi
     }
   }
 
+  describe("NOT EXISTS-filtered rank-one window") {
+    // Same shape as Fabric-DS int_engagement_observation_latest.
+    val latestSql =
+      """SELECT silver.path, silver.cust, silver.units FROM (
+        |  SELECT path AS path, COALESCE(cust, 'n/a') AS cust, units,
+        |         ROW_NUMBER() OVER (PARTITION BY path ORDER BY observed DESC, units DESC) AS rn
+        |  FROM wak_obs
+        |) AS silver
+        |WHERE silver.rn = 1
+        |  AND NOT EXISTS (SELECT 1 FROM wak_primary AS gold WHERE silver.path = gold.path)""".stripMargin
+
+    def latestSteps(): Seq[String] =
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .filter(r => r.viewName.split("\\.").last == "wak_latest" && r.stepName == "window_active_keys")
+        .map(_.detail)
+
+    def refreshLatest(): Seq[String] = {
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv("wak_latest")
+      assertMvCorrect("wak_latest", latestSql)
+      latestSteps()
+    }
+
+    it("replaces only the paths whose events changed while the lookup is unchanged") {
+      sql("CREATE TABLE wak_obs(observed INT, path STRING, cust STRING, units INT) USING DELTA")
+      sql("CREATE TABLE wak_primary(path STRING, cust STRING) USING DELTA")
+      sql(
+        "INSERT INTO wak_obs VALUES (1, 'p1', 'c1', 3), (2, 'p1', 'c1', 4), (1, 'p2', NULL, 1), " +
+          "(1, 'p3', 'c3', 5), (1, NULL, 'c0', 2)"
+      )
+      sql("INSERT INTO wak_obs SELECT 1, CONCAT('q', id), 'c', CAST(id AS INT) FROM range(0, 20)")
+      sql("INSERT INTO wak_primary VALUES ('p3', 'c3'), ('q0', 'c')")
+      sql(s"CREATE MATERIALIZED VIEW wak_latest AS $latestSql")
+
+      // A new winner, a new winner on a blocked path, a new path and a NULL path.
+      sql("INSERT INTO wak_obs VALUES (3, 'p1', 'c9', 7), (9, 'p3', 'c3', 1), (1, 'p4', 'c4', 2), (5, NULL, NULL, 1)")
+      refreshLatest() match {
+        case Seq(detail) =>
+          detail should startWith("eligible;keys=path;changed_sources=1;")
+          detail should include("under_window=true")
+          detail should include("changed=3;")
+        case other => fail(s"unexpected window_active_keys steps: $other")
+      }
+
+      // Deleting a path's winner exposes its runner-up; deleting all of p2 removes it.
+      sql("DELETE FROM wak_obs WHERE (path = 'p1' AND observed = 3) OR path = 'p2'")
+      refreshLatest().head should startWith("eligible;keys=path;")
+
+      // The NOT EXISTS lookup changed: the predicate moved, so the view recomputes in full.
+      sql("INSERT INTO wak_primary VALUES ('p1', 'c1')")
+      sql("DELETE FROM wak_primary WHERE path = 'p3'")
+      refreshLatest() shouldBe Seq("rejected=subquery_expression")
+    }
+  }
+
   private def qualified(table: String): String =
     MvCatalog
       .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("wak_mv"))
