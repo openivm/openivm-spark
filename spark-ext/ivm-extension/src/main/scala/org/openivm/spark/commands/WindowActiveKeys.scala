@@ -25,7 +25,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Filter,
   Join,
   JoinHint,
+  LocalRelation,
   LogicalPlan,
+  OneRowRelation,
   Project,
   Sort,
   SubqueryAlias,
@@ -53,8 +55,9 @@ import scala.util.control.NonFatal
   *
   *   - the query has one window whose PARTITION BY attributes reach the output unchanged;
   *   - every other operator is row-local (projection, filter, alias, sort, inner or left
-  *     outer join, UNION ALL), so a changed input row only affects output rows that
-  *     share its partition key;
+  *     outer join, UNION ALL; a filter may use subqueries that read only unchanged
+  *     sources), so a changed input row only affects output rows that share its
+  *     partition key;
   *   - each occurrence of a changed source reaches a partition attribute through
   *     attribute pass-through, a top-level equality of an inner join or a UNION ALL
   *     column, or from the nullable side of a left outer join equality.
@@ -262,7 +265,23 @@ private[commands] object WindowActiveKeys {
     }
     val unsupported = internal.find(node => !allowed(node)).map(_.nodeName)
     if (unsupported.isDefined) return Left(s"operator:${unsupported.get}")
-    if (internal.exists(_.expressions.exists(_.exists(_.isInstanceOf[SubqueryExpression]))))
+    val changed = changedSources.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
+    // A subquery over unchanged sources is the same predicate before and after the refresh,
+    // so a filter that uses it (e.g. NOT EXISTS against a lookup) is still row-local.
+    def fixed(plan: LogicalPlan): Boolean = sourceOf(plan) match {
+      case Some(source) => !changed.contains(source.toLowerCase(java.util.Locale.ROOT))
+      case None =>
+        (plan.children.nonEmpty || plan.isInstanceOf[OneRowRelation] || plan.isInstanceOf[LocalRelation]) &&
+        plan.expressions.forall(e => e.deterministic && fixedSubqueries(e)) && plan.children.forall(fixed)
+    }
+    def fixedSubqueries(e: Expression): Boolean =
+      e.collect { case s: SubqueryExpression => s }.forall(s => fixed(s.plan))
+    if (
+      internal.exists {
+        case f: Filter => !fixedSubqueries(f.condition)
+        case node      => node.expressions.exists(SubqueryExpression.hasSubquery)
+      }
+    )
       return Left("subquery_expression")
     if (internal.exists(_.expressions.exists(e => !e.deterministic))) return Left("nondeterministic")
     if (internal.exists { case u: Union => u.byName || u.allowMissingCol; case _ => false })
@@ -370,7 +389,6 @@ private[commands] object WindowActiveKeys {
       attr.exprId -> roots.toSet
     }.toMap
 
-    val changed = changedSources.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
     val arms = leaves.toSeq.collect {
       case (source, leaf) if changed.contains(source.toLowerCase(java.util.Locale.ROOT)) =>
         val columns = partitionAttrs.flatMap { attr =>
@@ -397,7 +415,18 @@ private[commands] object WindowActiveKeys {
 
   /** The window-input attribute an output attribute passes through unchanged, if any. */
   private def toWindow(window: Window, node: LogicalPlan, id: ExprId): Option[ExprId] =
-    if (node eq window) Some(id).filter(i => window.child.output.exists(_.exprId == i))
+    if (node eq window) Some(id).filter(i => window.child.output.exists(_.exprId == i)).map { i =>
+      // `SELECT k AS k, ... OVER (PARTITION BY k)` aliases the key beside the partition column
+      // in the projection under the window; both carry the same value on every row.
+      window.child match {
+        case p: Project =>
+          p.projectList
+            .collectFirst { case a @ Alias(c: Attribute, _) if a.exprId == i => c.exprId }
+            .filter(c => p.projectList.exists(_.exprId == c))
+            .getOrElse(i)
+        case _ => i
+      }
+    }
     else
       node match {
         case p: Project =>
@@ -455,9 +484,36 @@ private[commands] object WindowActiveKeys {
     val keyOutput = keys.map { key =>
       keysPlan.output.find(_.name.equalsIgnoreCase(key)).getOrElse(return None)
     }
-    val condition = keyAttrs.zip(keyOutput).map { case (l, r) => EqualNullSafe(l, r): Expression }.reduce(And(_, _))
-    val scoped    = Join(window.child, keysPlan, LeftSemi, Some(condition), JoinHint.NONE)
-    Some(root.transformUp { case w: Window if w eq window => w.withNewChildren(Seq(scoped)) })
+    def semi(plan: LogicalPlan, pairs: Seq[(Attribute, Attribute)]): LogicalPlan = {
+      val condition = pairs.map { case (l, r) => EqualNullSafe(l, r): Expression }.reduce(And(_, _))
+      Join(plan, keysPlan, LeftSemi, Some(condition), JoinHint.NONE)
+    }
+    // Every row above the window carries one of the keys, so a LEFT ANTI or LEFT SEMI join that
+    // equates a key with a right column can only match right rows holding one of the keys.
+    val keyIds = keyAttrs.map(_.exprId).zip(keyOutput).toMap
+    def prunedRight(j: Join): Option[LogicalPlan] =
+      if (!j.left.exists(_ eq window)) None
+      else {
+        val pairs = j.condition.toSeq
+          .flatMap(conjuncts)
+          .flatMap {
+            case EqualTo(a: Attribute, b: Attribute)       => Seq(a -> b, b -> a)
+            case EqualNullSafe(a: Attribute, b: Attribute) => Seq(a -> b, b -> a)
+            case _                                         => Seq.empty
+          }
+          .collect {
+            case (l, r) if j.left.outputSet.contains(l) && j.right.outputSet.contains(r) && l.dataType == r.dataType =>
+              toWindow(window, j.left, l.exprId).flatMap(keyIds.get).map(r -> _)
+          }
+          .flatten
+        val byKey = pairs.groupBy(_._2.exprId).values.map(_.head).toSeq
+        if (byKey.isEmpty) None else Some(semi(j.right, byKey))
+      }
+    // Top-down, so each join is still matched against the original window instance.
+    Some(root.transformDown {
+      case w: Window if w eq window => w.withNewChildren(Seq(semi(window.child, keyAttrs.zip(keyOutput))))
+      case j @ Join(_, _, LeftAnti | LeftSemi, Some(_), _) => prunedRight(j).map(r => j.copy(right = r)).getOrElse(j)
+    })
   }
 
   /** The relation restricted to the keys; true when the restriction sits under the window. */
