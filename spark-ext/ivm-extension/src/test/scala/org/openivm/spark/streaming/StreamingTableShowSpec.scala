@@ -124,7 +124,7 @@ class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture w
       (System.nanoTime() - started) / 1000000L should be < 5000L
     }
 
-    it("retries a known target's metastore timeout before reporting metadata_error") {
+    it("reports metadata_unavailable after retrying a known target's catalog Future timeout") {
       val session = spark.newSession()
       session.conf.set("spark.sql.catalog.direct_status", classOf[DirectStatusCatalog].getName)
       session.conf.set(org.openivm.spark.common.FeatureGate.StreamingCatalogRetryTimeoutKey, "300ms")
@@ -139,14 +139,13 @@ class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture w
       )
       StreamingTableRegistry.entry(session, StreamingTableRegistry.targetKey(target), target)
       try {
-        DirectStatusCatalog.failure = Some(
-          new RuntimeException("Failed to get database metadata", new java.net.SocketTimeoutException("Read timed out"))
-        )
+        val timeout = new java.util.concurrent.TimeoutException("Future timed out after [60 seconds]")
+        DirectStatusCatalog.failure = Some(timeout)
         DirectStatusCatalog.loads.set(0)
         val status = StreamingTableManager.show(session, Some(name.dropRight(1)), Some(name.last)).head
         DirectStatusCatalog.loads.get() should be > 1
-        status.status shouldBe "metadata_error"
-        status.lastFailure.get should include("Read timed out")
+        status.status shouldBe "metadata_unavailable"
+        status.lastFailure.get should include(s"ownership could not be verified. $timeout")
       } finally {
         DirectStatusCatalog.failure = None
         StreamingTableRegistry.forget(session, StreamingTableRegistry.targetKey(target))

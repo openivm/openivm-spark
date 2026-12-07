@@ -37,7 +37,7 @@ class StreamingLifecycleSettingsSpec extends AnyFunSpec with Matchers {
       settings.lifecycleAdmissionTimeout shouldBe 60.seconds
       settings.stopTimeout shouldBe 60.seconds
       settings.firstProgressTimeout shouldBe 5.minutes
-      settings.catalogRetryTimeout shouldBe 60.seconds
+      settings.catalogRetryTimeout shouldBe 5.minutes
       settings.lifecycleAdmissionTimeout shouldBe Duration(FeatureGate.StreamingLifecycleAdmissionTimeoutDefault)
       settings.stopTimeout shouldBe Duration(FeatureGate.StreamingStopTimeoutDefault)
       settings.firstProgressTimeout shouldBe Duration(FeatureGate.StreamingFirstProgressTimeoutDefault)

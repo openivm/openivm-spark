@@ -732,11 +732,10 @@ object StreamingTableManager {
         }
         .orElse {
           known.flatMap { target =>
+            val transient = resolutionFailure.exists(transientCatalogFailure)
             if (resolutionFailure.exists(missingFromCatalog) && !catalogObjectMayExist(spark, target.name))
               uncommittedStatus(spark, target)
-            else if (resolutionFailure.exists(transientCatalogFailure) && activeRunStatus(spark, target).nonEmpty)
-              activeRunStatus(spark, target)
-            else
+            else (if (transient) activeRunStatus(spark, target) else None).orElse {
               Some(
                 metadataErrorStatus(
                   spark,
@@ -744,9 +743,11 @@ object StreamingTableManager {
                   "The known owned target could not be resolved; ownership could not be verified. " +
                     resolutionFailure
                       .map(resolutionFailureDetails)
-                      .getOrElse("No readable Delta relation was returned")
+                      .getOrElse("No readable Delta relation was returned"),
+                  fallbackStatus = if (transient) "metadata_unavailable" else "metadata_error"
                 )
               )
+            }
           }
         }
     }
@@ -797,6 +798,7 @@ object StreamingTableManager {
       val className = cause.getClass.getName
       val message   = Option(cause.getMessage).getOrElse("")
       cause.isInstanceOf[java.net.SocketTimeoutException] ||
+      cause.isInstanceOf[java.util.concurrent.TimeoutException] ||
       className.endsWith(".ConnectionPoolTimeoutException") ||
       className.endsWith(".ConnectTimeoutException") ||
       message.contains("Failed to get database metadata") ||
@@ -904,7 +906,8 @@ object StreamingTableManager {
   private def metadataErrorStatus(
       spark: SparkSession,
       target: StreamingTableTarget,
-      message: String
+      message: String,
+      fallbackStatus: String = "metadata_error"
   ): StreamingTableStatus = {
     val entry    = StreamingTableRegistry.entry(spark, StreamingTableRegistry.targetKey(target), target)
     val snapshot = entry.snapshot
@@ -912,7 +915,7 @@ object StreamingTableManager {
       tableName = target.sqlIdentifier,
       queryId = snapshot.queryId,
       runId = snapshot.runId,
-      status = snapshot.diagnosticStatus.getOrElse("metadata_error"),
+      status = snapshot.diagnosticStatus.getOrElse(fallbackStatus),
       checkpointLocation = Some(target.checkpointLocation),
       definitionHash = Option(entry.definitionHash),
       isActive = entry.currentQuery.exists(_.isActive),
