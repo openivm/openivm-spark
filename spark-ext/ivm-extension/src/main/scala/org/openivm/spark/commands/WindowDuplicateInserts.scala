@@ -5,10 +5,6 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
-  Cast,
-  EqualTo,
-  Expression,
-  Literal,
   NamedExpression,
   RowNumber,
   SubqueryExpression,
@@ -31,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.apache.spark.sql.functions.{col, count, lit, udf, xxhash64}
+import org.apache.spark.sql.functions.{col, count, lit, min, udf, when, xxhash64}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common.MvProjectionSource
 import org.openivm.spark.compiler.SparkTimeTravelSql
@@ -104,6 +100,7 @@ private[commands] object WindowDuplicateInserts {
     val root = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
     if (root.exists(_.expressions.exists(_.exists(_.isInstanceOf[SubqueryExpression]))))
       return Left("subquery_expression")
+    if (MvDeterminism.varyingExpressions(root).nonEmpty) return Left("nondeterministic")
 
     // Every changed source occurrence with its ancestors, nearest first.
     val occurrences = mutable.ArrayBuffer.empty[(String, LogicalPlan, List[LogicalPlan])]
@@ -195,27 +192,11 @@ private[commands] object WindowDuplicateInserts {
           case None       => return false
         }
       case _: SubqueryAlias | _: View => ()
-      case filter: Filter             => return isRankOne(filter.condition, current)
-      case _                          => return false
+      case filter: Filter =>
+        return WindowRankOne.oneRankAttribute(filter.condition).exists(_.exprId == current.exprId)
+      case _ => return false
     }
     false
-  }
-
-  private def isRankOne(condition: Expression, rank: Attribute): Boolean = {
-    def isRank(expression: Expression): Boolean = expression match {
-      case attribute: Attribute => attribute.exprId == rank.exprId
-      case cast: Cast           => isRank(cast.child)
-      case _                    => false
-    }
-    def isOne(expression: Expression): Boolean = expression match {
-      case Literal(value, _) => value != null && value.toString == "1"
-      case cast: Cast        => isOne(cast.child)
-      case _                 => false
-    }
-    condition match {
-      case EqualTo(left, right) => (isRank(left) && isOne(right)) || (isOne(left) && isRank(right))
-      case _                    => false
-    }
   }
 
   /** Result of checking one source's inserted rows against the rows it already held. */
@@ -249,19 +230,24 @@ private[commands] object WindowDuplicateInserts {
     ) return Check(proven = false, 0L, "column_types")
 
     val keyNames = columns.indices.map(i => s"openivm_dup_k$i")
-    def keyed(frame: DataFrame, frameFields: Seq[Option[org.apache.spark.sql.types.StructField]]): DataFrame =
-      frame.select(frameFields.flatten.zip(keyNames).map { case (field, key) =>
-        CdfNetChangeGrouping.key(field).as(key)
-      }: _*)
+    def keyColumns(fields: Seq[Option[org.apache.spark.sql.types.StructField]]): Seq[Column] =
+      fields.flatten.zip(keyNames).map { case (field, key) => CdfNetChangeGrouping.key(field).as(key) }
     val hash: Column = xxhash64(keyNames.map(k => col(k)): _*)
 
-    val signed         = delta.schema.fields.exists(_.name.equalsIgnoreCase(signColumn))
-    val inserted       = keyed(if (signed) delta.filter(col(quote(signColumn)) > 0) else delta, deltaFields)
-    val insertedCounts = inserted.groupBy(keyNames.map(col): _*).agg(count(lit(1)).as("openivm_dup_inserted"))
+    // Count the exact signed frame used for the proof, and reject any non-insert image.
+    if (!delta.schema.fields.exists(_.name.equalsIgnoreCase(signColumn)))
+      return Check(proven = false, 0L, "missing_sign")
+    val sign = when(col(quote(signColumn)) === 1, 1).otherwise(0)
+    val insertedCounts = delta
+      .select((keyColumns(deltaFields) :+ sign.as("openivm_dup_sign")): _*)
+      .groupBy(keyNames.map(col): _*)
+      .agg(count(lit(1)).as("openivm_dup_inserted"), min("openivm_dup_sign").as("openivm_dup_min_sign"))
     insertedCounts.persist()
     try {
-      val insertedRows = insertedCounts.count()
+      val summary      = insertedCounts.agg(count(lit(1)), min("openivm_dup_min_sign")).head()
+      val insertedRows = summary.getLong(0)
       if (insertedRows == 0L) return Check(proven = true, 0L, "")
+      if (summary.getInt(1) != 1) return Check(proven = false, insertedRows, "mutating_delta")
       val bloom = insertedCounts
         .select(hash.as("openivm_dup_hash"))
         .stat
@@ -269,7 +255,7 @@ private[commands] object WindowDuplicateInserts {
       val admitted  = spark.sparkContext.broadcast(bloom)
       val mightHold = udf((value: Long) => admitted.value.mightContainLong(value))
       try {
-        val candidates = keyed(current, currentFields).filter(mightHold(hash))
+        val candidates = current.select(keyColumns(currentFields): _*).filter(mightHold(hash))
         val held       = candidates.groupBy(keyNames.map(col): _*).agg(count(lit(1)).as("openivm_dup_held"))
         val on         = keyNames.map(k => insertedCounts(k) <=> held(k)).reduce(_ && _)
         val unmatched = insertedCounts

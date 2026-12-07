@@ -110,12 +110,9 @@ class DistinctPerInputCdfProgressSpec extends IvmParitySpecBase("distinct-per-in
       (total.detail, registrations)
     }
     val (result, registrations) = refreshEvidence()
+    result should include("outcome=cdf_net_zero_skip")
     result should endWith("pending_deltas=1")
-    result should not include "outcome=full_refresh_executed"
-    registrations.size shouldBe 2
-    registrations.filter(_.contains("table_changes(")) should have size 1
-    registrations.count(_.contains(s"table_changes('${links(changed)}', 1, 1)")) shouldBe 1
-    registrations.count(text => text.contains(s"openivm_delta_$stable") && text.contains("WHERE 1=0")) shouldBe 1
+    registrations shouldBe empty
     assertMvCorrect(consumer, query)
     OpenIvmRocksDBRegistry.closeAll()
     offsets shouldBe Map(links(changed) -> 1L)

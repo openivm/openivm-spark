@@ -3088,7 +3088,8 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       spark.sql(s"CREATE MATERIALIZED VIEW anti_mv_t10 AS $query")
       val refreshSql = MvDryCompile.dryCompile(spark, TableIdentifier("anti_mv_dry_t10"), query).compiled.sql
       val translated = LptsSparkDialect.translate(refreshSql)
-      translated.toUpperCase(java.util.Locale.ROOT) should include("ANTI JOIN")
+      val program    = translated.toUpperCase(java.util.Locale.ROOT)
+      (program.contains("ANTI JOIN") || program.contains("OPENIVM_SAJ_DLEFT")) shouldBe true
       val initialSql = MvCatalog
         .lookup(spark, TableIdentifier("anti_mv_t10"))
         .get

@@ -228,9 +228,9 @@ object DeltaCommitClassifier {
       parameters: Map[String, String]
   ): Boolean = {
     val hasDataChangeAdd = actions.exists { case add: AddFile => add.dataChange; case _ => false }
-    val mode             = parameters.get("mode").orElse(parameters.get("Mode")).map(_.trim.toUpperCase)
-    val writeAppend      = operation == "WRITE" && mode.forall(_ == "APPEND")
-    val blindAppend      = commitInfo.exists(_.isBlindAppend.contains(true))
+    val mode        = parameters.get("mode").orElse(parameters.get("Mode")).map(normalizeParameter).map(_.toUpperCase)
+    val writeAppend = operation == "WRITE" && mode.forall(_ == "APPEND")
+    val blindAppend = commitInfo.exists(_.isBlindAppend.contains(true))
 
     hasDataChangeAdd && !hasDataChangeRemove(actions) && (blindAppend || writeAppend)
   }

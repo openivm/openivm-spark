@@ -135,6 +135,10 @@ class WindowDuplicateInsertsSpec extends AnyFunSpec with Matchers {
         reason(
           s"SELECT path, r FROM (SELECT path, ROW_NUMBER() OVER (PARTITION BY path ORDER BY t) AS r FROM $tx)"
         ) shouldBe "window_not_rank_one"
+        reason(
+          s"SELECT path FROM (SELECT path, ROW_NUMBER() OVER (ORDER BY t) AS r FROM $tx) " +
+            "WHERE CAST(r AS BOOLEAN) = CAST(1 AS BOOLEAN)"
+        ) shouldBe "window_not_rank_one"
         reason(s"SELECT DISTINCT path FROM $tx WHERE rand() < 2") shouldBe "nondeterministic"
         // The lookup is read without a dedupe above it.
         reason(joinedQuery(tx, ei), Seq(ei)) shouldBe "no_dedupe"
@@ -180,6 +184,20 @@ class WindowDuplicateInsertsSpec extends AnyFunSpec with Matchers {
           "SELECT 'a' AS path, 12 AS t, 2 AS hh, CAST('-0.0' AS DOUBLE) AS u, 'x' AS note"
         ).proven shouldBe false
         insertAndCheck(spark, tx, joinedQuery(tx, ei), s"SELECT * FROM $tx WHERE path = 'a'").proven shouldBe true
+      }
+    }
+
+    it("rejects a signed batch containing a retraction") {
+      withSpark { spark =>
+        val (tx, _) = create(spark)
+        val held    = spark.table(tx)
+        held
+          .where("t = 3")
+          .withColumn("sign", lit(1))
+          .union(held.where("t = 5").withColumn("sign", lit(-1)))
+          .createOrReplaceTempView("signed_batch")
+        WindowDuplicateInserts.check(spark, held, "signed_batch", Seq("path", "t"), "sign").reason shouldBe
+          "mutating_delta"
       }
     }
   }

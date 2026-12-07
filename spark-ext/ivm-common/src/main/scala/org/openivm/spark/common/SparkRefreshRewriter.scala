@@ -773,6 +773,37 @@ object SparkRefreshRewriter {
   ): Map[Int, RecomputeSnapshot] =
     reusedRecomputeSnapshot(statements, s"openivm_current_$view").toMap
 
+  /** A current snapshot followed by the affected-key diff that reads it. */
+  private[spark] def currentDiffStages(
+      statements: Seq[String],
+      view: String,
+      nativeStages: Map[Int, RecomputeSnapshot]
+  ): Option[(Int, RecomputeSnapshot, String)] = {
+    val current = nativeStages.filter { case (_, stage) => stage.name.startsWith("openivm_current_") } ++
+      reusedCurrentRecomputeSnapshot(statements, view)
+    current.toSeq match {
+      case Seq((index, snapshot)) =>
+        val legacy = s"openivm_affected_$view"
+        val affected = nativeStages
+          .get(index + 1)
+          .filter(_.name.startsWith("openivm_affected_"))
+          .map(_.name)
+          .orElse(
+            statements
+              .lift(index + 1)
+              .filter(_.startsWith(s"CREATE OR REPLACE TEMPORARY VIEW $legacy AS"))
+              .map(_ => legacy)
+          )
+        affected
+          .filter { _ =>
+            val sql = statements(index + 1)
+            sql.contains(snapshot.name) && sql.toUpperCase(java.util.Locale.ROOT).contains("EXCEPT ALL")
+          }
+          .map(name => (index, snapshot, name))
+      case _ => None
+    }
+  }
+
   /** Recognize the terminal program that diffs two complete grouped snapshots. */
   private[spark] def terminalCurrentDiff(
       statements: Seq[String],
@@ -786,34 +817,43 @@ object SparkRefreshRewriter {
     def normalize(sql: String): String = stripExecutionMarker(sql).trim
       .replaceAll("\\s+", " ")
       .replaceAll("\\s*<=>\\s*", " <=> ")
-    val clean      = statements.map(normalize)
-    val current    = s"openivm_current_$view"
-    val affected   = s"openivm_affected_$view"
+    val raw = statements.map(stripExecutionMarker)
+    val (currentIndex, snapshot, affected) =
+      currentDiffStages(raw, view, nativeRefreshSnapshots(raw)).getOrElse(return None)
+    if (currentIndex != 0) return None
+    val current    = snapshot.name
+    val clean      = raw.map(normalize)
     val previous   = quote(deltaSnapshotRef(path, Some(version)))
     val targetName = quote(backtickMvName(target))
     val delete = (s"(?i)^MERGE INTO $targetName AS v USING ${ref(affected)} AS d ON " +
       "(.+) WHEN MATCHED THEN DELETE$").r
     val identifier = """(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val compare    = s"(?i)^d\\.($identifier) <=> v\\.($identifier)$$".r
+    // The native diff can carry extra predicates to distinguish -0.0 from
+    // +0.0. The fused MERGE compares the float bits directly.
+    val signedZero  = s"CASE WHEN \\($identifier\\) = 0 THEN concat\\($identifier, ''\\) LIKE '-%' ELSE FALSE END"
+    val payload     = s"(?<payload>\\*(?:, $signedZero)*)"
+    val samePayload = "\\k<payload>"
     val scope = (s"(?i)^CREATE OR REPLACE TEMPORARY VIEW ${ref(affected)} AS SELECT DISTINCT (.+) FROM " +
-      s"\\( \\(SELECT \\* FROM ${ref(current)} EXCEPT ALL SELECT \\* FROM $previous\\) UNION ALL " +
-      s"\\(SELECT \\* FROM $previous EXCEPT ALL SELECT \\* FROM ${ref(current)}\\) \\) openivm_changed$$").r
+      s"\\( \\(SELECT $payload FROM ${ref(current)} EXCEPT ALL SELECT $samePayload FROM $previous\\) UNION ALL " +
+      s"\\(SELECT $samePayload FROM $previous EXCEPT ALL SELECT $samePayload FROM ${ref(current)}\\) \\) openivm_changed$$").r
     val dropAffected                  = s"(?i)^DROP VIEW IF EXISTS ${ref(affected)}$$".r
     val dropCurrent                   = s"(?i)^DROP VIEW IF EXISTS ${ref(current)}$$".r
     def unquote(name: String): String = name.stripPrefix("`").stripSuffix("`").replace("``", "`")
     clean match {
-      case Seq(_, scope(csv), delete(on), insert, dropAffected(), dropCurrent()) =>
+      case Seq(_, scope(csv, _), delete(on), insert, dropAffected(), dropCurrent()) =>
         val terms  = on.split("(?i) AND ").toVector
         val keys   = terms.collect { case compare(a, b) if unquote(a) == unquote(b) => unquote(b) }
-        val filter = keys.map(k => s"openivm_aff\\.${ref(k)} <=> openivm_recompute\\.${ref(k)}").mkString(" AND ")
+        val filter = keys.map(k => s"openivm_aff\\.${ref(k)} <=> \\k<row>\\.${ref(k)}").mkString(" AND ")
         val insertShape = (s"(?i)^INSERT INTO $targetName SELECT \\* FROM \\(SELECT \\* FROM ${ref(current)}\\) " +
-          s"openivm_recompute WHERE EXISTS \\( SELECT 1 FROM ${ref(affected)} AS openivm_aff WHERE $filter \\)$$").r
+          s"(?:AS )?(?<row>openivm_recompute|openivm_tgt) WHERE EXISTS " +
+          s"\\( SELECT 1 FROM ${ref(affected)} AS openivm_aff WHERE $filter \\)$$").r
         if (
           keys.isEmpty || keys.size != terms.size || keys.distinct != keys ||
           csv.split(",").map(k => unquote(k.trim)).toSeq != keys ||
           !insertShape.pattern.matcher(insert).matches()
         ) None
-        else reusedCurrentRecomputeSnapshot(statements, view).get(0).map(_ -> keys)
+        else Some(snapshot -> keys)
       case _ => None
     }
   }
