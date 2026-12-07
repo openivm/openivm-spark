@@ -1518,6 +1518,32 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       ) shouldBe empty
     }
 
+    it("preserves a named Spark-native refresh stage through its merge and cleanup") {
+      val stage          = "openivm_recompute___openivm_mv_6d61696e_6d765f72__1234"
+      val qualifiedStage = s"`memory`.`main`.`$stage`"
+      val input =
+        s"""CREATE TABLE $qualifiedStage AS
+           |SELECT region, MAX(amount) AS total FROM memory.main.sales GROUP BY region;
+           |MERGE INTO memory.main.openivm_data_mv_r v USING $qualifiedStage d
+           |ON v.region IS NOT DISTINCT FROM d.region
+           |WHEN MATCHED THEN UPDATE SET total = d.total;
+           |DROP TABLE IF EXISTS $qualifiedStage;""".stripMargin
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = input,
+        mvName = mvName,
+        mvLocation = mvLocation,
+        viewLogicalName = viewLogicalName,
+        sourceTempViews = Map.empty,
+        viewDeltaPath = viewDeltaPath
+      )
+      val snapshots = SparkRefreshRewriter.nativeRefreshSnapshots(rewritten.statements)
+      snapshots.keySet shouldBe Set(0)
+      snapshots(0).name shouldBe stage
+      snapshots(0).body should include("FROM `sales`")
+      rewritten.statements(1) should include(stage)
+      rewritten.statements.last shouldBe s"DROP VIEW IF EXISTS `$stage`"
+    }
+
     it("materializes recomputed rows and replaces DuckDB's guarded upsert with delete plus insert") {
       val input =
         """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';

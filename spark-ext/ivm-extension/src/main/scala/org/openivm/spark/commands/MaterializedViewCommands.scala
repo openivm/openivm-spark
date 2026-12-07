@@ -8827,10 +8827,10 @@ case class RefreshMaterializedViewCommand(
                   optimizeWindowRecompute
                 ) buildBoundedRankInsertSql(spark, meta, mergeTargetId)
                 else None
-              val recomputeSnapshots =
-                if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
-                  SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
-                else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
+              val recomputeSnapshots = SparkRefreshRewriter.nativeRefreshSnapshots(rewrittenSql) ++
+                (if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
+                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
+                 else Map.empty)
               val signedGroupApply =
                 if (
                   spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.signedGroupApply.enabled", false) &&

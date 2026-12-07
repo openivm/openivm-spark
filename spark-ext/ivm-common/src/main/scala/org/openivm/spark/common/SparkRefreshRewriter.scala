@@ -732,6 +732,18 @@ object SparkRefreshRewriter {
     }
   }
 
+  private val NativeRefreshStageName   = "openivm_(?:affected|current|recompute)___openivm_mv_[0-9a-f_]+"
+  private val NativeRefreshStageRef    = s"(?:`?memory`?\\.`?main`?\\.)?`?($NativeRefreshStageName)`?"
+  private val NativeRefreshStageCreate = s"(?is)^\\s*CREATE\\s+TABLE\\s+$NativeRefreshStageRef\\s+AS\\s+(.+)$$".r
+  private val NativeRefreshStageDrop = s"(?is)^\\s*DROP\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?$NativeRefreshStageRef\\s*$$".r
+  private val NativeRefreshStageView =
+    s"(?is)^\\s*CREATE\\s+OR\\s+REPLACE\\s+TEMPORARY\\s+VIEW\\s+`?($NativeRefreshStageName)`?\\s+AS\\s+(.+)$$".r
+
+  private[spark] def nativeRefreshSnapshots(statements: Seq[String]): Map[Int, RecomputeSnapshot] =
+    statements.zipWithIndex.collect { case (NativeRefreshStageView(name, body), index) =>
+      index -> RecomputeSnapshot(name, body)
+    }.toMap
+
   private def reusedRecomputeSnapshot(
       statements: Seq[String],
       name: String
@@ -1266,6 +1278,19 @@ object SparkRefreshRewriter {
             Seq(rewriteGroupRecomputeAffectedCreate(stmt, viewLogicalName, mvLocation, mvVersionBeforeRefresh))
           case StatementKind.GroupRecomputeAffectedDrop =>
             Seq(s"DROP VIEW IF EXISTS `openivm_affected_$viewLogicalName`")
+          case StatementKind.NativeRefreshStageCreate =>
+            val NativeRefreshStageCreate(stage, body) = stmt: @unchecked
+            val view                                  = s"CREATE OR REPLACE TEMPORARY VIEW `$stage` AS $body"
+            Seq(
+              replaceMvDataRef(
+                rewriteGroupRecomputeRowsCreate(view, viewLogicalName, inputPath),
+                viewLogicalName,
+                deltaSnapshotRef(mvLocation, mvVersionBeforeRefresh)
+              )
+            )
+          case StatementKind.NativeRefreshStageDrop =>
+            val NativeRefreshStageDrop(stage) = stmt: @unchecked
+            Seq(s"DROP VIEW IF EXISTS `$stage`")
           case StatementKind.GroupRecomputeRowsCreate =>
             Seq(rewriteGroupRecomputeRowsCreate(stmt, viewLogicalName, viewDeltaPath))
           case StatementKind.GroupRecomputeRowsInsert =>
@@ -1430,6 +1455,8 @@ object SparkRefreshRewriter {
       case StatementKind.ScalarFullRecomputeInsert    => "scalar-full-recompute-insert"
       case StatementKind.GroupRecomputeAffectedCreate => "group-recompute-affected-create"
       case StatementKind.GroupRecomputeAffectedDrop   => "group-recompute-affected-drop"
+      case StatementKind.NativeRefreshStageCreate     => "native-refresh-stage-create"
+      case StatementKind.NativeRefreshStageDrop       => "native-refresh-stage-drop"
       case StatementKind.GroupRecomputeRowsCreate     => "group-recompute-rows-create"
       case StatementKind.GroupRecomputeRowsInsert     => "group-recompute-rows-insert"
       case StatementKind.GroupRecomputeRowsDrop       => "group-recompute-rows-drop"
@@ -1451,6 +1478,7 @@ object SparkRefreshRewriter {
     val classification = kind match {
       case StatementKind.GroupRecomputeAffectedCreate | StatementKind.GroupRecomputeAffectedDrop |
           StatementKind.GroupRecomputeRowsCreate | StatementKind.GroupRecomputeRowsDrop |
+          StatementKind.NativeRefreshStageCreate | StatementKind.NativeRefreshStageDrop |
           StatementKind.CurrentSnapshotCreate | StatementKind.CurrentSnapshotDrop | StatementKind.OldSnapshotCreate |
           StatementKind.NewSnapshotCreate | StatementKind.SnapshotDrop | StatementKind.RunningWindowTempCreate |
           StatementKind.RunningWindowTempDrop =>
@@ -1592,6 +1620,8 @@ object SparkRefreshRewriter {
     case object GroupRecomputeRowsCreate extends StatementKind
     case object GroupRecomputeRowsInsert extends StatementKind
     case object GroupRecomputeRowsDrop   extends StatementKind
+    case object NativeRefreshStageCreate extends StatementKind
+    case object NativeRefreshStageDrop   extends StatementKind
 
     /** Current-diff recompute snapshot of the full post-refresh query result.
       *
@@ -1693,6 +1723,10 @@ object SparkRefreshRewriter {
       upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $runTempPrefix") && upper.contains(s"$runTempViewSuffix AS")
     ) {
       StatementKind.RunningWindowTempCreate
+    } else if (NativeRefreshStageCreate.pattern.matcher(stmt).matches()) {
+      StatementKind.NativeRefreshStageCreate
+    } else if (NativeRefreshStageDrop.pattern.matcher(stmt).matches()) {
+      StatementKind.NativeRefreshStageDrop
     } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $affectedKeysName")) {
       // GROUP_RECOMPUTE Statement B: TEMP TABLE materialising affected group keys.
       StatementKind.GroupRecomputeAffectedCreate
