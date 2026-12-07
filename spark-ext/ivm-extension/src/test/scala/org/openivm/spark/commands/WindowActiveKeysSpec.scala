@@ -34,6 +34,37 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("derives normalized keys from both signed images below compatible nested windows") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE wz_inner(raw_key STRING, score INT) USING DELTA")
+      spark.sql("CREATE TABLE wz_extra(raw_key STRING, score INT) USING DELTA")
+      spark.sql("""CREATE TEMP VIEW openivm_delta_wz_inner AS
+        |SELECT * FROM VALUES (' A ', 2, -1), (' B ', 7, 1), ('z', 3, -1)
+        |AS staged(raw_key, score, openivm_multiplicity)""".stripMargin)
+      spark.sql("""CREATE TEMP VIEW openivm_delta_wz_extra AS
+        |SELECT * FROM VALUES (NULL, 6, 1), ('new', 10, 1)
+        |AS staged(raw_key, score, openivm_multiplicity)""".stripMargin)
+      val query =
+        """WITH initial_winners AS (
+          |  SELECT raw_key, score FROM (
+          |    SELECT raw_key, score, ROW_NUMBER() OVER (PARTITION BY raw_key ORDER BY score DESC) AS rn
+          |    FROM wz_inner
+          |  ) WHERE rn = 1
+          |), candidates AS (
+          |  SELECT LOWER(TRIM(raw_key)) AS k, score FROM initial_winners
+          |  UNION ALL SELECT LOWER(TRIM(raw_key)) AS k, score FROM wz_extra
+          |)
+          |SELECT k, score FROM (
+          |  SELECT k, score, ROW_NUMBER() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM candidates
+          |) WHERE rn = 1""".stripMargin
+      val sources = Seq("default.wz_inner", "default.wz_extra")
+      WindowActiveKeys.deriveFromStagedRows(spark, query, sources, "k").get.collect().toSet shouldBe
+        Set(Row("a"), Row("b"), Row("z"), Row(null), Row("new"))
+      val unkeyed = query.replace("PARTITION BY raw_key", "PARTITION BY score")
+      WindowActiveKeys.deriveFromStagedRows(spark, unkeyed, sources, "k") shouldBe None
+    }
+  }
+
   private def multiset(df: DataFrame): Map[Row, Int] =
     df.collect().toSeq.groupBy(identity).map { case (row, rows) => row -> rows.size }
 

@@ -9038,6 +9038,28 @@ case class RefreshMaterializedViewCommand(
                       .map(body => s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(shape.affectedViewName)} AS\n$body")
                   }
                 }
+              lazy val derivedWindowKeys =
+                if (
+                  propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
+                  layoutBatches.isEmpty && stateLag.isEmpty && executionSnapshotPinsByQualified.isEmpty
+                )
+                  windowCascadeMergeShape.flatMap { shape =>
+                    shape.affectedStmtIdx
+                      .filter { idx =>
+                        """(?is)\bAS\s+WITH\s+openivm_window_current\s+AS\s*\(""".r
+                          .findFirstIn(rewrittenSql(idx))
+                          .isDefined
+                      }
+                      .flatMap { _ =>
+                        WindowActiveKeys.deriveFromStagedRows(
+                          spark,
+                          meta.querySql,
+                          meta.sourceTables,
+                          stripSqlIdent(shape.affectedCol)
+                        )
+                      }
+                  }
+                else None
               var windowCascadeMergePlan: Option[WindowCascadeMergePlan] = None
               val globalWindowSnapshotTarget =
                 if (windowSinglePassPlan.isDefined && rewrittenSql.exists(isWholeWindowDeleteSql(_, mergeTargetId)))
@@ -9632,8 +9654,13 @@ case class RefreshMaterializedViewCommand(
                   } else if (skipCdfWindowRefresh) {
                     logSkippedStmt(idx, "window_cdf_net_zero_skipped")
                   } else if (materializeWindowAffectedKeys) {
-                    executeSqlAt(refinedWindowAffectedSql.getOrElse(sql), idx)
                     val shape = windowCascadeMergeShape.get
+                    derivedWindowKeys match {
+                      case Some(keys) =>
+                        keys.createOrReplaceTempView(shape.affectedViewName)
+                        profile.appendStep("window_derived_affected_keys", "", 0L)
+                      case None => executeSqlAt(refinedWindowAffectedSql.getOrElse(sql), idx)
+                    }
                     activateMaterializedWindowKeys(shape, idx)
                   } else if (skipDeleteMerge) {
                     logInfo(

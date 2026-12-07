@@ -6,6 +6,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   And,
   Attribute,
+  AttributeMap,
+  AttributeSet,
   Cast,
   EqualNullSafe,
   EqualTo,
@@ -73,6 +75,61 @@ private[commands] object WindowActiveKeys {
   ): Either[String, Plan] =
     try analyze(spark, querySql, sources, changedSources)
     catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
+
+  /** A key-preserving union of windows can derive affected keys from the signed inputs alone.
+    * Every inner window partition determines the outer repair key, even when the key is a
+    * deterministic normalization of that partition. Filters can then only remove keys.
+    */
+  def deriveFromStagedRows(
+      spark: SparkSession,
+      querySql: String,
+      sources: Seq[String],
+      keyName: String
+  ): Option[DataFrame] = try {
+    val query   = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val resolve = spark.sessionState.analyzer.resolver
+    val keys    = query.output.filter(a => resolve(a.name, keyName))
+    if (
+      keys.size != 1 || !CdfNetChangeGrouping.lossless(keys.head.dataType) ||
+      MvDeterminism.varyingExpressions(query).nonEmpty
+    ) return None
+
+    def rebind(expression: Expression, attributes: AttributeMap[Expression]): Expression =
+      expression.transform { case attribute: Attribute => attributes.getOrElse(attribute, attribute) }
+
+    def projectKey(plan: LogicalPlan, key: Expression): Option[LogicalPlan] = plan match {
+      case project: Project =>
+        val inputs = AttributeMap(project.projectList.zip(project.output).map {
+          case (alias: Alias, output) => output -> alias.child
+          case (input, output)        => output -> input
+        })
+        projectKey(project.child, rebind(key, inputs))
+      case filter: Filter if !SubqueryExpression.hasSubquery(filter.condition) => projectKey(filter.child, key)
+      case alias: SubqueryAlias                                                => projectKey(alias.child, key)
+      case sort: Sort                                                          => projectKey(sort.child, key)
+      case window: Window
+          if window.partitionSpec.nonEmpty && key.references.subsetOf(
+            AttributeSet(window.partitionSpec.collect { case attr: Attribute => attr })
+          ) =>
+        projectKey(window.child, key)
+      case union: Union if !union.byName && !union.allowMissingCol =>
+        val children = union.children.map { child =>
+          projectKey(child, rebind(key, AttributeMap(union.output.zip(child.output))))
+        }
+        if (children.forall(_.isDefined)) Some(union.copy(children = children.flatten)) else None
+      case source
+          if (source.isInstanceOf[View] || source.children.isEmpty) &&
+            key.deterministic && !SubqueryExpression.hasSubquery(key) && key.references.subsetOf(source.outputSet) =>
+        Some(Project(Seq(Alias(key, keyName)()), source))
+      case _ => None
+    }
+
+    projectKey(query, keys.head)
+      .flatMap { plan =>
+        AppendOnlyProjection.stagedInput(spark, plan, sources, appendOnly = false)
+      }
+      .map(plan => StreamingDatasetAccess.ofRows(spark, plan).distinct())
+  } catch { case NonFatal(_) => None }
 
   private def analyze(
       spark: SparkSession,

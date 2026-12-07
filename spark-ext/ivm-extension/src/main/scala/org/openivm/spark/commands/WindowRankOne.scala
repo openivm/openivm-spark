@@ -138,7 +138,7 @@ private[commands] object WindowRankOne {
       val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
       if (!expected.stableInput || !recognize(plan).contains(expected)) return None
       val (_, window) = findWindow(plan, Nil).getOrElse(return None)
-      AppendOnlyProjection.appendInput(spark, window.child, sources).map { input =>
+      AppendOnlyProjection.stagedInput(spark, window.child, sources, appendOnly = true).map { input =>
         val ranked = keepTies(plan, window).transformUp {
           case node if node eq window.child => input
         }
