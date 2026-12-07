@@ -11,8 +11,9 @@ class WindowActiveKeysCdfSpec extends IvmParitySpecBase("window-active-keys") wi
 
   override protected def extraSparkConf: Map[String, String] =
     Map(
-      "spark.openivm.refresh.windowActiveKeys.enabled" -> "true",
-      FeatureGate.ProfileRefreshKey                    -> "true"
+      "spark.openivm.refresh.windowActiveKeys.enabled"            -> "true",
+      "spark.openivm.refresh.windowResultDiffWholeTarget.enabled" -> "true",
+      FeatureGate.ProfileRefreshKey                               -> "true"
     )
 
   private val viewSql =
@@ -34,18 +35,17 @@ class WindowActiveKeysCdfSpec extends IvmParitySpecBase("window-active-keys") wi
       .filter(r => r.viewName.split("\\.").last == "wak_mv" && r.stepName == "window_active_keys")
       .map(_.detail)
 
-  // Native programs that scope the window by its composite partition key keep their own
-  // program; only whole-target programs reach the active-key rewrite.
-  private def wholeTarget(): Boolean =
+  // The result-diff scope native main compiles for this shape runs as a whole-target
+  // program, which is what the active-key rewrite replaces.
+  private def expectSteps(check: Seq[String] => Unit): Unit = {
     RefreshProfileCatalog
       .scanAll(spark)
       .exists(r =>
         r.viewName.split("\\.").last == "wak_mv" && r.stepName == "window_recompute_scope" &&
           r.detail == "compiled_scope=whole_target"
-      )
-
-  private def expectSteps(check: Seq[String] => Unit): Unit =
-    if (wholeTarget()) check(activeKeysSteps()) else activeKeysSteps() shouldBe empty
+      ) shouldBe true
+    check(activeKeysSteps())
+  }
 
   private def refreshBoth(): Unit = {
     refreshMv("wak_mv")

@@ -7746,7 +7746,7 @@ case class RefreshMaterializedViewCommand(
           }
           expressionBridge.markers.requireAllSeen()
           var literalPruneApplied = false
-          val rewritten =
+          val rewrittenLiteral =
             if (FeatureGate.regularNtermLiteralPruneEnabled(spark)) {
               val pruning  = rewrittenBase.statements.map(SparkRefreshRewriter.planRegularNtermPruning)
               val requests = pruning.flatMap(_.requests).distinct
@@ -7760,6 +7760,21 @@ case class RefreshMaterializedViewCommand(
                 rewrittenBase.copy(statements = pruning.map(_.withLiteralKeys(literals)))
               } else rewrittenBase
             } else rewrittenBase
+          // A native result-diff window scope re-evaluates the whole query in each statement and
+          // diffs the whole target; on Spark the whole-target program is strictly cheaper.
+          val rewritten =
+            if (
+              meta.refreshType == RefreshTypeCode.WindowPartition && !rewrittenLiteral.hasRunningWindowProgram &&
+              spark.sparkContext.getConf.getBoolean(WindowResultDiffWholeTargetKey, false)
+            )
+              WindowResultDiffProgram
+                .wholeTarget(rewrittenLiteral.statements, name.table, MvCommandHelper.sqlIdent(mergeTargetId))
+                .map { statements =>
+                  profile.appendStep("window_result_diff_whole_target", s"statements=${statements.size}", 0L)
+                  rewrittenLiteral.copy(statements = statements)
+                }
+                .getOrElse(rewrittenLiteral)
+            else rewrittenLiteral
 
           var preserveViewDeltaOnFailure = false
           def deletePathIfExists(pathStr: String): Unit =
@@ -10629,6 +10644,7 @@ case class RefreshMaterializedViewCommand(
   private val CdfWindowReplaceMaxLiteralKeys = 10000
   private val WindowActiveKeysEnabledKey     = "spark.openivm.refresh.windowActiveKeys.enabled"
   private val WindowDuplicateInsertsKey      = "spark.openivm.refresh.windowDuplicateInserts.enabled"
+  private val WindowResultDiffWholeTargetKey = "spark.openivm.refresh.windowResultDiffWholeTarget.enabled"
   private val WindowActiveKeysMaxFraction    = 0.5
   private val RegularNtermMaxLiteralKeys     = 10000
   private val WindowReplaceMaxPredicateBytes = 1024 * 1024

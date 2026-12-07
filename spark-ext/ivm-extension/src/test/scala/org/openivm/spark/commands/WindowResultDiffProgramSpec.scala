@@ -1,0 +1,63 @@
+package org.openivm.spark.commands
+
+import org.scalatest.funspec.AnyFunSpec
+import org.scalatest.matchers.should.Matchers
+
+class WindowResultDiffProgramSpec extends AnyFunSpec with Matchers {
+  private val query =
+    "WITH t0_scan (d, k) AS (SELECT d, k FROM `default`.`c` WHERE note = ')'), " +
+      "t1 (d, k, w) AS (SELECT d, k, row_number() OVER (PARTITION BY d, k ORDER BY d) FROM t0_scan) " +
+      "SELECT d, k FROM t1 WHERE ((w) = (CAST(1 AS BIGINT)))"
+  private val target   = "`v__ivm_data`"
+  private val previous = "delta.`file:/w/_ivm/views/v__ivm_data` VERSION AS OF 3"
+  private val exists =
+    "EXISTS (SELECT 1 FROM openivm_affected_v openivm_aff WHERE openivm_aff.d  <=>  openivm_target.d " +
+      "AND openivm_aff.k  <=>  openivm_target.k)"
+
+  private val program = Seq(
+    s"CREATE OR REPLACE TEMPORARY VIEW openivm_affected_v AS WITH openivm_window_current AS ($query), " +
+      s"openivm_window_previous AS (SELECT * FROM $previous openivm_old_rows) SELECT DISTINCT d, k FROM " +
+      "((SELECT * FROM openivm_window_current EXCEPT ALL SELECT * FROM openivm_window_previous) UNION ALL " +
+      "(SELECT * FROM openivm_window_previous EXCEPT ALL SELECT * FROM openivm_window_current)) openivm_changed_rows",
+    s"CREATE OR REPLACE TEMPORARY VIEW openivm_old_v AS SELECT * FROM $previous openivm_target WHERE $exists",
+    s"CREATE OR REPLACE TEMPORARY VIEW openivm_new_v AS SELECT * FROM ($query) openivm_target WHERE $exists",
+    s"MERGE INTO $target AS v USING openivm_affected_v AS d ON d.d  <=>  v.d AND d.k  <=>  v.k WHEN MATCHED THEN DELETE",
+    s"INSERT INTO $target SELECT * FROM openivm_new_v",
+    "CREATE OR REPLACE TABLE delta.`file:/w/_ivm/view_deltas/v/x` USING DELTA AS SELECT *, CAST(-1 AS INTEGER) AS " +
+      "openivm_multiplicity FROM openivm_old_v UNION ALL SELECT *, CAST(1 AS INTEGER) AS openivm_multiplicity " +
+      "FROM openivm_new_v",
+    "DROP VIEW IF EXISTS `openivm_old_v`",
+    "DROP VIEW IF EXISTS `openivm_new_v`",
+    "DROP VIEW IF EXISTS `openivm_affected_v`"
+  )
+
+  describe("WindowResultDiffProgram.wholeTarget") {
+    it("drops the key scope from a composite result-diff program") {
+      WindowResultDiffProgram.wholeTarget(program, "v", target) shouldBe Some(
+        Seq(
+          s"CREATE OR REPLACE TEMPORARY VIEW openivm_old_v AS\nSELECT * FROM $previous openivm_target",
+          s"CREATE OR REPLACE TEMPORARY VIEW openivm_new_v AS\nSELECT * FROM ($query) openivm_target",
+          s"DELETE FROM $target"
+        ) ++ program.drop(4)
+      )
+    }
+
+    it("keeps any other program") {
+      def rejects(statements: Seq[String]): Unit =
+        WindowResultDiffProgram.wholeTarget(statements, "v", target) shouldBe None
+      // A lineage-scoped key view, not a result diff.
+      rejects(program.updated(0, "CREATE OR REPLACE TEMPORARY VIEW openivm_affected_v AS SELECT DISTINCT k FROM d"))
+      // Another statement reads the key view.
+      rejects(program :+ "INSERT INTO log SELECT * FROM openivm_affected_v")
+      // The new snapshot carries a predicate besides the key scope.
+      rejects(program.updated(2, program(2).replace(s"WHERE $exists", s"WHERE $exists AND openivm_target.k > 0")))
+      // The delete targets another table or is not a whole-match delete.
+      rejects(program.updated(3, program(3).replace(target, "`other`")))
+      rejects(program.updated(3, program(3).replace("THEN DELETE", "THEN UPDATE SET k = d.k")))
+      // A second scoped program.
+      rejects(program ++ program.take(1))
+      // Another view's program.
+      WindowResultDiffProgram.wholeTarget(program, "w", target) shouldBe None
+    }
+  }
+}
