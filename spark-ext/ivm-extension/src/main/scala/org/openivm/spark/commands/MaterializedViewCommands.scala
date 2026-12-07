@@ -11295,13 +11295,14 @@ case class RefreshMaterializedViewCommand(
   }
 
   private def rawWindowAffectedKeySql(subquery: String): Option[String] = {
-    val hasRecognizedSource =
-      "(?is)\\bFROM\\s+`?OPENIVM_(?:DELTA|AFFECTED)_[A-Za-z0-9_]+`?".r.findFirstIn(subquery).isDefined
+    val hasDeltaSource = "(?is)\\bFROM\\s+`?OPENIVM_DELTA_[A-Za-z0-9_]+`?".r.findFirstIn(subquery).isDefined
+    // The early literal-key probe runs before the refresh program creates its affected-key views.
+    val hasDeferredKeys = "(?is)\\bFROM\\s+`?OPENIVM_AFFECTED_[A-Za-z0-9_]+`?".r.findFirstIn(subquery).isDefined
     val hasExpensiveOperator =
       "(?is)\\b(?:UNION|INTERSECT|EXCEPT|JOIN)\\b|\\b(?:GROUP|ORDER)\\s+BY\\b|\\bOVER\\s*\\(".r
         .findFirstIn(subquery)
         .isDefined
-    if (!hasRecognizedSource || hasExpensiveOperator) return None
+    if (!hasDeltaSource || hasDeferredKeys || hasExpensiveOperator) return None
 
     val distinctSelect = "(?is)^\\s*SELECT\\s+DISTINCT\\s+".r
     distinctSelect.findPrefixMatchOf(subquery).map(m => "SELECT " + subquery.substring(m.end))
