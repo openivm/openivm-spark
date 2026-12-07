@@ -9252,9 +9252,17 @@ case class RefreshMaterializedViewCommand(
               val windowCascadeCtasIdx =
                 rewrittenSql.indexWhere(isRawWindowSnapshotCtas(_, viewDeltaPath, globalWindowSnapshotTarget))
               val windowInsertIdx = rewrittenSql.indexWhere(isWindowNewSnapshotInsertSql(_, mergeTargetId))
+              // A direct target write can read the recomputed rows without writing a signed
+              // snapshot first when no downstream view or statement consumes that snapshot.
+              lazy val unconsumedWindowCascade =
+                propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
+                  windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx >= 0 && provenTerminal &&
+                  !rewrittenSql.zipWithIndex.exists { case (sql, idx) =>
+                    idx != windowCascadeCtasIdx && sql.contains(viewDeltaPath)
+                  }
               def useCascadeFirstWindowPlan: Boolean =
                 windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) &&
-                  propagation.requiresDmlInterception &&
+                  propagation.requiresDmlInterception && !unconsumedWindowCascade &&
                   !FeatureGate.windowSnapshotCacheEnabled(spark) &&
                   windowCascadeCtasIdx > windowInsertIdx &&
                   windowInsertIdx >= 0
@@ -9316,8 +9324,8 @@ case class RefreshMaterializedViewCommand(
                         shape.partitionCol,
                         viewDeltaPath
                       ).orElse {
-                        if (!propagation.requiresDmlInterception)
-                          buildWindowCdfPartitionMerge(spark, mergeTargetId, shape, rewrittenSql(shape.deleteStmtIdx))
+                        if (!propagation.requiresDmlInterception || unconsumedWindowCascade)
+                          buildWindowPartitionMerge(spark, mergeTargetId, shape, rewrittenSql(shape.deleteStmtIdx))
                         else None
                       }
                     }
@@ -9691,6 +9699,12 @@ case class RefreshMaterializedViewCommand(
                           else executeSqlAt(plan.directSql, idx, fullDomainCdfMerge = plan.fullDomainCdfMerge)
                         }
                     }
+                  } else if (
+                    idx == windowCascadeCtasIdx && unconsumedWindowCascade &&
+                    windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite])
+                  ) {
+                    logSkippedStmt(idx, "window_unconsumed_cascade_skipped")
+                    cascadeProducedChanges = false
                   } else if (skipRedundantCdfWindowCascade) {
                     RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_target_cdf_cascade_skip'")
                     logInfo(
@@ -11044,11 +11058,11 @@ case class RefreshMaterializedViewCommand(
     )
   }
 
-  /** A large affected-key set cannot use a bounded REPLACE WHERE predicate.
-    * Under CDF, one MERGE can replace those partitions atomically and supply
-    * the downstream feed without writing an old/new cascade table first.
+  /** Replace the affected partitions atomically using the keys as a relation.
+    * This write does not need a signed cascade snapshot when the MV is terminal
+    * or downstream MVs consume the target's change feed.
     */
-  private def buildWindowCdfPartitionMerge(
+  private def buildWindowPartitionMerge(
       spark: SparkSession,
       targetId: TableIdentifier,
       shape: WindowCascadeMergeShape,
