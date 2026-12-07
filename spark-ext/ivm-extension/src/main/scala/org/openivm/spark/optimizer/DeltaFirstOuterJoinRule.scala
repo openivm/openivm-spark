@@ -25,8 +25,10 @@ import org.openivm.spark.common.FeatureGate
   *
   * The rewrite applies only when the delta side carries native multiplicity,
   * the outer-join tree carries none, and Spark does not estimate the delta side
-  * larger than `X`. Hinted joins, non-deterministic expressions and subqueries
-  * keep their original plan.
+  * larger than `X`. A change-feed scan has no size estimate (Spark assumes the
+  * default, larger than any table), so a delta read from one always qualifies.
+  * Hinted joins, non-deterministic expressions and subqueries keep their
+  * original plan.
   */
 final class DeltaFirstOuterJoinRule(session: SparkSession) extends Rule[LogicalPlan] {
   private val Multiplicity = "openivm_multiplicity"
@@ -36,6 +38,10 @@ final class DeltaFirstOuterJoinRule(session: SparkSession) extends Rule[LogicalP
 
   private def carriesDelta(plan: LogicalPlan): Boolean =
     plan.exists(_.output.exists(isMultiplicity))
+
+  /** False when some input of `plan` has no size estimate and Spark assumed the default. */
+  private def sizeKnown(plan: LogicalPlan): Boolean =
+    plan.collectLeaves().forall(_.stats.sizeInBytes < conf.defaultSizeInBytes)
 
   private def safe(e: Expression): Boolean =
     e.deterministic && !e.exists(_.isInstanceOf[SubqueryExpression])
@@ -66,8 +72,9 @@ final class DeltaFirstOuterJoinRule(session: SparkSession) extends Rule[LogicalP
       }
       x = tree.preserved
       if condition.references.subsetOf(delta.outputSet ++ x.outputSet)
-      if delta.stats.sizeInBytes <= x.stats.sizeInBytes
+      if !sizeKnown(delta) || delta.stats.sizeInBytes <= x.stats.sizeInBytes
     } yield {
+      logInfo(s"[openivm] DeltaFirstOuterJoinRule: delta joined before the unchanged ${tree.join.joinType} join")
       val inner =
         if (deltaLeft) Join(delta, x, Inner, Some(condition), JoinHint.NONE)
         else Join(x, delta, Inner, Some(condition), JoinHint.NONE)

@@ -113,6 +113,32 @@ class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-jo
       )
     }
 
+    it("joins a delta without a size estimate first, as a change-feed scan is") {
+      setup()
+      // Benchmark shape: the delta is a change-feed scan (no size estimate) and the
+      // outer-join inputs are Delta tables with real statistics.
+      sql(
+        "CREATE TABLE df_cdf_src(k BIGINT, v STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+      )
+      sql("INSERT INTO df_cdf_src VALUES (1, 'a'), (2, 'b')")
+      sql("INSERT INTO df_cdf_src VALUES (1, 'a'), (5, 'e'), (NULL, 'n')")
+      sql("DELETE FROM df_cdf_src WHERE k = 2")
+      spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", "2")
+        .table("df_cdf_src")
+        .selectExpr("k", "v", "CASE WHEN _change_type = 'delete' THEN -1 ELSE 1 END AS t1_openivm_multiplicity")
+        .createOrReplaceTempView("df_delta_cdf")
+      Seq("df_reg", "df_prof", "df_flags").foreach(t => spark.table(t).write.format("delta").saveAsTable(s"${t}_tbl"))
+      val tree = unchangedTree
+        .replace("df_reg r", "df_reg_tbl r")
+        .replace("df_prof p", "df_prof_tbl p")
+        .replace("df_flags f", "df_flags_tbl f")
+      compare(s"SELECT d.*, j.* FROM df_delta_cdf d INNER JOIN ($tree) j ON d.k = j.registry_key", rewrites = true)
+      compare(s"SELECT d.*, j.* FROM df_delta_rdd d INNER JOIN ($tree) j ON d.k = j.registry_key", rewrites = true)
+    }
+
     it("keeps the plan when the condition reads the NULL-extended side, a hint is set or no delta is joined") {
       setup()
       // NULL-safe, so Spark keeps both outer joins and the condition reads the NULL-extended side.
@@ -130,7 +156,7 @@ class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-jo
       )
       // A delta Spark estimates larger than the preserved input stays above the outer joins.
       compare(
-        s"SELECT d.*, j.* FROM df_delta_rdd d INNER JOIN (" +
+        s"SELECT d.*, j.* FROM df_delta d INNER JOIN (" +
           "SELECT r.registry_key, p.plat FROM VALUES (1L, 'p1'), (5L, 'p5') AS r(registry_key, path) " +
           "LEFT JOIN df_prof p ON r.path = p.path) j ON d.k = j.registry_key",
         rewrites = false
