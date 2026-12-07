@@ -3748,17 +3748,21 @@ object SparkRefreshRewriter {
     // Rewrite memory.main.<source> for the null-reset NOT EXISTS subquery
     s = rewriteMemoryMainPrefix(s)
 
-    if (s.trim.toUpperCase.startsWith("WITH")) {
+    val deltaViewRe = ("(?i)\\bopenivm_delta_" +
+      java.util.regex.Pattern.quote(viewLogicalName) + "\\b").r
+    val hasCte = s.trim.toUpperCase.startsWith("WITH")
+    if (hasCte || deltaViewRe.findFirstIn(s).isDefined) {
+      s = stripTimestampPredicate(deltaViewRe.replaceAllIn(s, java.util.regex.Matcher.quoteReplacement(deltaRef)))
+    }
+    if (hasCte) {
       // CTE form (Statement C): Spark SQL doesn't support WITH before UPDATE; inline the CTE
-      s = stripTimestampPredicate(s)
-      val deltaViewRe = ("(?i)\\bopenivm_delta_" +
-        java.util.regex.Pattern.quote(viewLogicalName) + "\\b").r
-      s = deltaViewRe.replaceAllIn(s, java.util.regex.Matcher.quoteReplacement(deltaRef))
       s = inlineOpeniVmDeltaCte(s, deltaRef)
     } else if (s.toUpperCase.contains("WHERE NOT EXISTS")) {
       // Null-reset form (Statement E): Delta doesn't support subqueries in UPDATE WHERE;
       // rewrite as MERGE using the source table count in the USING clause.
       s = rewriteNullResetAsMerge(s, mvRef)
+    } else if (s.contains("openivm_touched")) {
+      s = rewriteGroupSignFixupAsMerge(s, mvRef, deltaRef)
     }
     // Recompute form (Statement D) needs no special handling beyond name replacement.
     s
@@ -4922,6 +4926,40 @@ object SparkRefreshRewriter {
     }
   }
 
+  /** Delta disallows a correlated EXISTS in the signed-zero UPDATE. Match the same touched groups
+    * with a deduplicated MERGE source. Rename source keys so unqualified SET expressions still
+    * resolve to the original target row.
+    */
+  private def rewriteGroupSignFixupAsMerge(stmt: String, mvRef: String, deltaRef: String): String = {
+    val target = java.util.regex.Pattern.quote(mvRef)
+    val stage  = java.util.regex.Pattern.quote(deltaRef)
+    val update = (s"(?is)^\\s*UPDATE\\s+$target\\s+AS\\s+openivm_target\\s+SET\\s+(.+?)\\s+WHERE\\s+(.+?)" +
+      s"\\s+AND\\s+EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+$stage\\s+openivm_touched\\s+WHERE\\s+(.+)\\)\\s*$$").r
+    val ident = """(?:`(?:``|[^`])+`|"(?:""|[^"])+"|[A-Za-z_][A-Za-z0-9_]*)"""
+    val equality =
+      s"(?is)^openivm_target\\.($ident)\\s*(?:<=>|IS\\s+NOT\\s+DISTINCT\\s+FROM)\\s*openivm_touched\\.($ident)$$".r
+    stmt match {
+      case update(assignments, flips, predicates) =>
+        val terms  = splitTopLevelAnd(predicates).map(_.trim).filterNot(_.equalsIgnoreCase("TRUE"))
+        val keys   = terms.collect { case equality(targetKey, sourceKey) => targetKey -> sourceKey }
+        val prefix = "__openivm_touched_key_"
+        if (keys.isEmpty || keys.size != terms.size || stmt.toLowerCase(java.util.Locale.ROOT).contains(prefix))
+          return stmt
+        val pairs      = keys.zipWithIndex
+        val projection = pairs.map { case ((_, sourceKey), index) => s"$sourceKey AS $prefix$index" }.mkString(", ")
+        val on = pairs
+          .map { case ((targetKey, _), index) =>
+            s"openivm_target.$targetKey <=> openivm_touched.$prefix$index"
+          }
+          .mkString(" AND ")
+        s"""MERGE INTO $mvRef AS openivm_target
+           |USING (SELECT DISTINCT $projection FROM $deltaRef) AS openivm_touched
+           |ON $on
+           |WHEN MATCHED AND $flips THEN UPDATE SET $assignments""".stripMargin
+      case _ => stmt
+    }
+  }
+
   // Native scalar programs prefix the already-quoted output name: d_`days`,
   // not `d_days`. Treat that compiler token as one alias until it is inlined.
   private val ScalarDeltaAliasToken = """(?:d_)?(?:`(?:``|[^`])*`|"(?:[^"]|"")*"|\w+)"""
@@ -5585,6 +5623,7 @@ object SparkRefreshRewriter {
     while (i < text.length) {
       text.charAt(i) match {
         case '\'' => i = consumeSqlSingleQuoted(text, i)
+        case '"'  => i = consumeSqlDoubleQuoted(text, i)
         case '`' =>
           i += 1
           while (i < text.length && text.charAt(i) != '`') i += 1
