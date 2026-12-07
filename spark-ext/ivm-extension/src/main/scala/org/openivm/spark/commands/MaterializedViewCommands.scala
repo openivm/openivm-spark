@@ -8746,6 +8746,14 @@ case class RefreshMaterializedViewCommand(
                 )
               )
                 profile.appendStep("window_recompute_scope", "compiled_scope=whole_target", 0L)
+              // Composite partition deletes keep the native program: the single-column
+              // replace and cascade-merge rewrites below reject them.
+              if (
+                profile.isActive && optimizeWindowRecompute && rewrittenSql.exists(sql =>
+                  isWindowPartitionDeleteSql(sql, mergeTargetId) && parseWindowDeleteMerge(sql).exists(!_.singleKey)
+                )
+              )
+                profile.appendStep("window_recompute_scope", "compiled_scope=composite_key", 0L)
               lazy val cdfRankedWindowAppend =
                 !propagation.requiresDmlInterception && propagation.requiresMvCdf && meta.sourceTables.size > 1 &&
                   cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
@@ -9061,15 +9069,16 @@ case class RefreshMaterializedViewCommand(
                     .createOrReplaceTempView(keysView)
                   executeSqlAt(s"CACHE TABLE ${quoteCol(keysView)}", idx)
                   val affected = executeSqlRowsAt(s"SELECT count(*) FROM ${quoteCol(keysView)}", idx).head.getLong(0)
-                  // Broadcast only the cached key relation, and only when its measured size is
-                  // under the configured threshold; every other join keeps the refresh policy.
+                  // Broadcast only the cached key relation, only when refresh broadcasts are
+                  // enabled and its measured size is under the configured threshold; every
+                  // other join keeps the refresh policy.
                   val threshold = FeatureGate.adaptiveBroadcastThresholdBytes(
                     spark.sparkContext.getConf,
                     spark.conf
                       .getOption("spark.sql.autoBroadcastJoinThreshold")
                       .flatMap(v => scala.util.Try(v.toLong).toOption)
                   )
-                  val broadcast =
+                  val broadcast = FeatureGate.adaptiveBroadcastEnabled(spark) &&
                     spark.table(quoteCol(keysView)).queryExecution.optimizedPlan.stats.sizeInBytes <= BigInt(threshold)
                   // Keys that cover most of the target cost more than the whole-target rewrite
                   // they replace (a scoped recompute plus a diff of nearly every row).
@@ -9119,7 +9128,7 @@ case class RefreshMaterializedViewCommand(
                       "none"
                     } else {
                       val replacement =
-                        WindowActiveKeys.semiJoinSql(quoteCol(scopedView), changedView, plan.keys, broadcast = true)
+                        WindowActiveKeys.semiJoinSql(quoteCol(scopedView), changedView, plan.keys, broadcast)
                       val literal = WindowActiveKeys.literalPredicate(
                         spark.table(quoteCol(changedView)),
                         plan.keys,
@@ -10506,7 +10515,10 @@ case class RefreshMaterializedViewCommand(
       fullDomainCdfMerge: Boolean = false
   ) extends WindowSinglePassPlan
 
-  private case class WindowDeleteMerge(targetCol: String, sourceCol: String, subquery: String)
+  /** `singleKey` is false when the ON clause has more than the parsed comparison, so the
+    * delete scopes by a composite key that the single-column rewrites cannot reproduce.
+    */
+  private case class WindowDeleteMerge(targetCol: String, sourceCol: String, subquery: String, singleKey: Boolean)
 
   private case class WindowCascadeMergeShape(
       affectedViewName: String,
@@ -10862,7 +10874,9 @@ case class RefreshMaterializedViewCommand(
       .filter { case (sql, _) => isWindowPartitionDeleteSql(sql, targetId) }
     if (deleteStatements.size != 1) return None
     val (deleteSql, deleteIdx) = deleteStatements.head
-    val parsedDelete           = parseWindowDeleteMerge(deleteSql).getOrElse(return None)
+    // A composite delete scopes by more than one column; rewriting it as a single-column
+    // MERGE would replace whole groups with rows recomputed for the composite scope.
+    val parsedDelete = parseWindowDeleteMerge(deleteSql).filter(_.singleKey).getOrElse(return None)
     val existingAffectedView = rewrittenStatements.zipWithIndex
       .take(deleteIdx)
       .flatMap { case (sql, idx) =>
@@ -10873,6 +10887,12 @@ case class RefreshMaterializedViewCommand(
           .toUpperCase(java.util.Locale.ROOT)
           .contains(viewName.toUpperCase(java.util.Locale.ROOT))
       }
+    // An affected-key view the parser does not recognize (a result-diff `AS WITH` body) is
+    // created by the native program itself; re-deriving it here would read it before it exists.
+    if (
+      existingAffectedView.isEmpty &&
+      parsedDelete.subquery.toUpperCase(java.util.Locale.ROOT).contains("OPENIVM_AFFECTED_")
+    ) return None
     val affectedViewName =
       existingAffectedView.map(_._1).getOrElse(s"openivm_affected_${name.table}")
     val affectedCreateSql =
@@ -11157,7 +11177,7 @@ case class RefreshMaterializedViewCommand(
   }
 
   private def collectWindowReplaceKeySet(spark: SparkSession, deleteMergeSql: String): Option[WindowReplaceKeySet] = {
-    val parsed    = parseWindowDeleteMerge(deleteMergeSql).getOrElse(return None)
+    val parsed    = parseWindowDeleteMerge(deleteMergeSql).filter(_.singleKey).getOrElse(return None)
     val rawKeySql = rawWindowAffectedKeySql(parsed.subquery).getOrElse(return None)
     val probeSql =
       s"""SELECT * FROM (
@@ -11268,6 +11288,11 @@ case class RefreshMaterializedViewCommand(
     val comparisonRe =
       ("(?is)(" + ident + ")\\.\\s*(" + ident + ")\\s*(?:<=>|IS\\s+NOT\\s+DISTINCT\\s+FROM)\\s*(" +
         ident + ")\\.\\s*(" + ident + ")").r
+    val singleComparisonOn =
+      ("(?is)\\bON\\s+" + comparisonRe.regex.stripPrefix(
+        "(?is)"
+      ) + "\\s+WHEN\\s+MATCHED\\s+THEN\\s+DELETE\\s*;?\\s*$").r
+    val singleKey = singleComparisonOn.findFirstMatchIn(tail).isDefined
     comparisonRe.findFirstMatchIn(tail).flatMap { m =>
       val leftAlias  = stripSqlIdent(m.group(1))
       val rightAlias = stripSqlIdent(m.group(3))
@@ -11277,7 +11302,7 @@ case class RefreshMaterializedViewCommand(
         else None
       columns.map { case (targetCol, sourceCol) =>
         val affectedSql = directSource.map(source => s"SELECT DISTINCT $sourceCol FROM $source").getOrElse(subquery)
-        WindowDeleteMerge(targetCol, sourceCol, affectedSql)
+        WindowDeleteMerge(targetCol, sourceCol, affectedSql, singleKey)
       }
     }
   }

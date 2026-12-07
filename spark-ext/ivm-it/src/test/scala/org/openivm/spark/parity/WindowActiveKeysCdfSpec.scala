@@ -34,6 +34,19 @@ class WindowActiveKeysCdfSpec extends IvmParitySpecBase("window-active-keys") wi
       .filter(r => r.viewName.split("\\.").last == "wak_mv" && r.stepName == "window_active_keys")
       .map(_.detail)
 
+  // Native programs that scope the window by its composite partition key keep their own
+  // program; only whole-target programs reach the active-key rewrite.
+  private def wholeTarget(): Boolean =
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r =>
+        r.viewName.split("\\.").last == "wak_mv" && r.stepName == "window_recompute_scope" &&
+          r.detail == "compiled_scope=whole_target"
+      )
+
+  private def expectSteps(check: Seq[String] => Unit): Unit =
+    if (wholeTarget()) check(activeKeysSteps()) else activeKeysSteps() shouldBe empty
+
   private def refreshBoth(): Unit = {
     refreshMv("wak_mv")
     assertMvCorrect("wak_mv", viewSql)
@@ -70,7 +83,7 @@ class WindowActiveKeysCdfSpec extends IvmParitySpecBase("window-active-keys") wi
       sql("UPDATE wak_ei SET mode = 'observed' WHERE k = 10")
       RefreshProfileCatalog.removeAll(spark)
       refreshBoth()
-      activeKeysSteps() match {
+      expectSteps {
         case Seq(detail) =>
           detail should startWith("eligible;keys=d+k;changed_sources=1;")
           detail should include("under_window=true")
@@ -83,9 +96,11 @@ class WindowActiveKeysCdfSpec extends IvmParitySpecBase("window-active-keys") wi
       sql("INSERT INTO wak_cand SELECT * FROM wak_cand WHERE a IN (101, 104)")
       RefreshProfileCatalog.removeAll(spark)
       refreshBoth()
-      mvDataVersion("wak_mv") shouldBe version
-      activeKeysSteps().head should include("changed=0;")
-      activeKeysSteps().head should include("write=none")
+      expectSteps { steps =>
+        mvDataVersion("wak_mv") shouldBe version
+        steps.head should include("changed=0;")
+        steps.head should include("write=none")
+      }
 
       // Deletes on the window source and a real lookup change narrow the keys to `k`.
       sql("DELETE FROM wak_cand WHERE d = 1 AND k = 11")
@@ -93,13 +108,13 @@ class WindowActiveKeysCdfSpec extends IvmParitySpecBase("window-active-keys") wi
       sql("DELETE FROM wak_ei WHERE k = 11")
       RefreshProfileCatalog.removeAll(spark)
       refreshBoth()
-      activeKeysSteps().head should startWith("eligible;keys=k;changed_sources=2;")
+      expectSteps(_.head should startWith("eligible;keys=k;changed_sources=2;"))
 
       // The dimension joins through a COALESCE of a lookup column: whole-target fallback.
       sql("UPDATE wak_dim SET name = 'uno' WHERE hh = 1")
       RefreshProfileCatalog.removeAll(spark)
       refreshBoth()
-      activeKeysSteps() shouldBe Seq("rejected=unkeyed_source:" + qualified("wak_dim"))
+      expectSteps(_ shouldBe Seq("rejected=unkeyed_source:" + qualified("wak_dim")))
     }
   }
 
