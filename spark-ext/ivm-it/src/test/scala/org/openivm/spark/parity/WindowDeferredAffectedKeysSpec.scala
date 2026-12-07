@@ -1,11 +1,15 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class WindowDeferredAffectedKeysSpec extends IvmParitySpecBase("window-deferred-affected-keys") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] =
-    Map(FeatureGate.WindowSinglePassReplaceEnabledKey -> "true", FeatureGate.WindowCascadeMergeEnabledKey -> "false")
+    Map(
+      FeatureGate.WindowSinglePassReplaceEnabledKey -> "true",
+      FeatureGate.WindowCascadeMergeEnabledKey      -> "true",
+      FeatureGate.ProfileRefreshKey                 -> "true"
+    )
 
   it("keeps affected keys in the staged window program until they have been created") {
     sql("CREATE TABLE wspri_events(id INT, region STRING, amount INT) USING DELTA")
@@ -24,6 +28,15 @@ class WindowDeferredAffectedKeysSpec extends IvmParitySpecBase("window-deferred-
     sql("INSERT INTO wspri_events VALUES (4, 'east', 40)")
     sql("UPDATE wspri_labels SET label = 'updated' WHERE id = 3")
     refreshMv("wspri_join")
+    val statements = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(step =>
+        step.viewName.split("\\.").last == "wspri_join" &&
+          step.stepName == "execute_refresh_sql_stmt"
+      )
+      .map(_.detail)
+    statements.count(_.contains("stmt_kind=replace_where_overwrite")) shouldBe 1
+    statements.exists(_.contains("stmt_kind=window_replace_delete_skipped")) shouldBe true
     assertMvCorrect("wspri_join", query)
     refreshMv("wspri_join_consumer")
     assertMvCorrect("wspri_join_consumer", query)
