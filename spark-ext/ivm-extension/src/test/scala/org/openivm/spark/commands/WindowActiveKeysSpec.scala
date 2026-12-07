@@ -79,6 +79,19 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
         Set(Row(" A "), Row(" B "), Row("z"), Row(null), Row("new"))
       val nonKeyJoin = lookup.replace("base.raw_key <=> lookup.raw_key", "base.score <=> lookup.score")
       WindowActiveKeys.deriveFromStagedRows(spark, nonKeyJoin, sources, "k") shouldBe None
+
+      spark.sql("INSERT INTO wz_inner VALUES ('NeW', 1), ('new', 2), ('a', 3)")
+      val anti =
+        """WITH blockers AS (SELECT DISTINCT LOWER(raw_key) AS lookup_key FROM wz_extra)
+          |SELECT raw_key AS k, score FROM (
+          |  SELECT raw_key, score, ROW_NUMBER() OVER (PARTITION BY raw_key ORDER BY score DESC) AS rn
+          |  FROM wz_inner base
+          |  WHERE NOT EXISTS (SELECT 1 FROM blockers WHERE lookup_key = LOWER(base.raw_key))
+          |) WHERE rn = 1""".stripMargin
+      WindowActiveKeys.deriveFromStagedRows(spark, anti, sources, "k").get.collect().toSet shouldBe
+        Set(Row(" A "), Row(" B "), Row("z"), Row("NeW"), Row("new"))
+      val inequality = anti.replace("lookup_key = LOWER", "lookup_key > LOWER")
+      WindowActiveKeys.deriveFromStagedRows(spark, inequality, sources, "k") shouldBe None
     }
   }
 

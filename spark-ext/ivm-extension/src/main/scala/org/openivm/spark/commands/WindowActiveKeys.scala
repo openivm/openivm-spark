@@ -11,14 +11,17 @@ import org.apache.spark.sql.catalyst.expressions.{
   Cast,
   EqualNullSafe,
   EqualTo,
+  Exists,
   ExprId,
   Expression,
   Literal,
+  Not,
   SubqueryExpression
 }
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{
+  Distinct,
   Filter,
   Join,
   JoinHint,
@@ -97,6 +100,37 @@ private[commands] object WindowActiveKeys {
     def rebind(expression: Expression, attributes: AttributeMap[Expression]): Expression =
       expression.transform { case attribute: Attribute => attributes.getOrElse(attribute, attribute) }
 
+    // A changed lookup value can affect several differently spelled keys on the left.
+    // Map the signed lookup keys through current left rows. The separate left-delta arm
+    // also covers partitions of deleted left rows that no longer appear in this join.
+    def antiJoinKeys(join: Join, key: Expression): Option[LogicalPlan] = {
+      val operands = join.condition.collect { case EqualTo(a, b) => a -> b }.flatMap { case (a, b) =>
+        def leftRight(x: Expression, y: Expression): Boolean =
+          x.references.nonEmpty && x.references.subsetOf(join.left.outputSet) &&
+            y.references.nonEmpty && y.references.subsetOf(join.right.outputSet) && x.dataType == y.dataType
+        if (leftRight(a, b)) Some(a -> b)
+        else if (leftRight(b, a)) Some(b -> a)
+        else None
+      }
+      if (!key.references.subsetOf(join.left.outputSet)) return None
+      operands.flatMap { case (leftKey, rightKey) =>
+        for {
+          changedLeft   <- projectKey(join.left, key)
+          changedLookup <- projectKey(join.right, rightKey)
+        } yield {
+          val current = Project(Seq(Alias(key, keyName)(), Alias(leftKey, "openivm_lookup_key")()), join.left)
+          val matches = Join(
+            current,
+            changedLookup,
+            LeftSemi,
+            Some(EqualTo(current.output.last, changedLookup.output.head)),
+            JoinHint.NONE
+          )
+          Union(Seq(changedLeft, Project(Seq(current.output.head), matches)))
+        }
+      }
+    }
+
     def projectKey(plan: LogicalPlan, key: Expression): Option[LogicalPlan] = plan match {
       case project: Project =>
         val inputs = AttributeMap(project.projectList.zip(project.output).map {
@@ -107,6 +141,7 @@ private[commands] object WindowActiveKeys {
       case filter: Filter if !SubqueryExpression.hasSubquery(filter.condition) => projectKey(filter.child, key)
       case alias: SubqueryAlias                                                => projectKey(alias.child, key)
       case sort: Sort                                                          => projectKey(sort.child, key)
+      case distinct: Distinct                                                  => projectKey(distinct.child, key)
       case window: Window
           if window.partitionSpec.nonEmpty && key.references.subsetOf(
             AttributeSet(window.partitionSpec.collect { case attr: Attribute => attr })
@@ -142,18 +177,29 @@ private[commands] object WindowActiveKeys {
           left     <- projectKey(join.left, leftKey)
           right    <- projectKey(join.right, otherKey)
         } yield Union(Seq(left, right))
+      case join: Join if join.joinType == LeftAnti => antiJoinKeys(join, key)
       case source
           if (source.isInstanceOf[View] || source.children.isEmpty) &&
             key.deterministic && !SubqueryExpression.hasSubquery(key) && key.references.subsetOf(source.outputSet) =>
-        Some(Project(Seq(Alias(key, keyName)()), source))
+        AppendOnlyProjection.stagedInput(
+          spark,
+          Project(Seq(Alias(key, keyName)()), source),
+          sources,
+          appendOnly = false
+        )
       case _ => None
     }
 
-    projectKey(query, keys.head)
-      .flatMap { plan =>
-        AppendOnlyProjection.stagedInput(spark, plan, sources, appendOnly = false)
-      }
-      .map(plan => StreamingDatasetAccess.ofRows(spark, plan).distinct())
+    val hasNotExists = query.exists {
+      case filter: Filter =>
+        filter.condition.exists {
+          case Not(_: Exists) => true
+          case _              => false
+        }
+      case _ => false
+    }
+    val decorrelated = if (hasNotExists) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
+    projectKey(decorrelated, keys.head).map(plan => StreamingDatasetAccess.ofRows(spark, plan).distinct())
   } catch { case NonFatal(_) => None }
 
   private def conjuncts(e: Expression): Seq[Expression] = e match {
