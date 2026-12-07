@@ -7914,7 +7914,7 @@ case class RefreshMaterializedViewCommand(
                 RefreshPerf.timeStmt(refreshId, viewLabel, stmtIdx, kind) {
                   val t0 = System.nanoTime()
                   try {
-                    def runStatement() = profile.timeObservedStep(
+                    val (df, r) = profile.timeObservedStep(
                       "execute_refresh_sql_attempt",
                       s"statement=${stmtIdx + 1};query_log_order=$qOrder;attempt=0;stmt_kind=$kind;" +
                         s"work_class=incremental_sql;segment=statement;action_id=$qOrder:0:statement;" +
@@ -7932,14 +7932,6 @@ case class RefreshMaterializedViewCommand(
                       }
                       result -> rows
                     }
-                    val (df, r) =
-                      if (meta.refreshType == RefreshTypeCode.GroupRecompute)
-                        SharedMaxByAggregateRule.duringRefresh(
-                          spark,
-                          count =>
-                            profile.appendStep("shared_max_by_aggregate", s"statement=${stmtIdx + 1};plans=$count", 0L)
-                        )(runStatement())
-                      else runStatement()
                     recordPlanMetrics(df, kind)
                     val ms = (System.nanoTime() - t0) / 1000000L
                     sqlLog.recordExecutedStatement(sql, Some(kind -> ms))
@@ -8949,13 +8941,6 @@ case class RefreshMaterializedViewCommand(
                   }
                 } else None
 
-              val sharedMaxBySnapshots =
-                if (
-                  meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty &&
-                  SharedMaxByAggregateRule.stageCurrentEnabled(spark)
-                ) SparkRefreshRewriter.reusedCurrentRecomputeSnapshot(rewrittenSql, name.table)
-                else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
-
               val windowCascadeMergeShape: Option[WindowCascadeMergeShape] =
                 if (
                   !windowStatementFastPath && FeatureGate.windowCascadeMergeEnabled(spark) &&
@@ -9622,16 +9607,8 @@ case class RefreshMaterializedViewCommand(
                         "outcome='window_target_cdf_cascade_skip' reason='target_cdf_is_downstream_feed'"
                     )
                     logSkippedStmt(idx, "window_target_cdf_cascade_skipped")
-                  } else if (
-                    recomputeSnapshots.contains(idx) ||
-                    sharedMaxBySnapshots
-                      .get(idx)
-                      .exists(snapshot => SharedMaxByAggregateRule.canStageCurrent(spark, snapshot.body))
-                  ) {
-                    val snapshot = recomputeSnapshots.getOrElse(idx, sharedMaxBySnapshots(idx))
-                    val dispatchRule =
-                      if (sharedMaxBySnapshots.contains(idx)) "stage-shared-max-by-current@1"
-                      else "stage-group-recompute-snapshot@1"
+                  } else if (recomputeSnapshots.contains(idx)) {
+                    val snapshot = recomputeSnapshots(idx)
                     val path     = s"$viewDeltaPath-recompute-$idx"
                     val relation = s"delta.${quoteCol(path)}"
                     recomputeSnapshotPaths += path
@@ -9640,7 +9617,7 @@ case class RefreshMaterializedViewCommand(
                         s"CREATE TABLE $relation USING DELTA AS ${snapshot.body}",
                         idx,
                         sourceIndex = Some(idx),
-                        sourceDispatchRule = dispatchRule
+                        sourceDispatchRule = "stage-group-recompute-snapshot@1"
                       )
                     }
                     executeSqlAt(

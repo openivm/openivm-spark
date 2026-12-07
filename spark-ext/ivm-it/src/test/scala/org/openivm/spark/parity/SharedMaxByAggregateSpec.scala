@@ -9,13 +9,12 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
   override protected def extraSparkConf: Map[String, String] =
     Map(
       FeatureGate.ProfileRefreshKey                            -> "true",
-      SharedMaxByAggregateRule.EnabledKey                      -> "true",
       SharedMaxByAggregateRule.StoredWinnersEnabledKey         -> "true",
       "spark.openivm.refresh.terminalCurrentDiffMerge.enabled" -> "true",
       "spark.openivm.stateSync.async.enabled"                  -> "false"
     )
 
-  it("shares the aggregate scan and preserves independent winners, missing matches, and NULL join keys") {
+  it("repairs keyed MAX_BY winners and preserves independent filters, missing matches, and NULL join keys") {
     sql(
       "CREATE TABLE max_by_events (id STRING, sequence INT, physical INT, logical INT) USING DELTA PARTITIONED BY (physical)"
     )
@@ -44,15 +43,6 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     val scans = fullPlan.collect { case scan: LogicalRelation => scan }
     scans.size shouldBe 3
     scans.tail.exists(scan => !scan.sameResult(scans.head)) shouldBe true
-    def compare(): Unit = {
-      val expected = sql(query).collect().toSeq
-      SharedMaxByAggregateRule.duringRefresh(spark) {
-        val fused = sql(query)
-        fused.queryExecution.optimizedPlan.treeString should not include "Join LeftOuter"
-        fused.collect().toSeq should contain theSameElementsAs expected
-      }
-    }
-    compare()
     val signed = sql("""SELECT * FROM VALUES
       |(' a ', 2, 0, 16, -1), ('z', 1, 3, 5, -1), (NULL, 1, 2, 4, 1)
       |AS delta(id, sequence, physical, logical, openivm_multiplicity)""".stripMargin)
@@ -70,9 +60,6 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
       "AS winner FROM candidates GROUP BY key",
       "AS winner FROM candidates WHERE sequence >= 2 GROUP BY key"
     )
-    SharedMaxByAggregateRule.duringRefresh(spark) {
-      sql(differentFilters).queryExecution.optimizedPlan.treeString should include("Join LeftOuter")
-    }
     val (_, filteredCurrent) = SharedMaxByAggregateRule
       .keyedRecompute(spark, differentFilters, spark.table("max_by_events"), signed, reason => eligibility = reason)
       .getOrElse(fail(s"expected keyed MAX_BY repair with independent filters, got $eligibility"))
@@ -117,7 +104,6 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
       reason => eligibility = reason
     ) shouldBe empty
     eligibility shouldBe "source_relation"
-    compare()
     sql(query).queryExecution.optimizedPlan.treeString.linesIterator.count(_.contains("Join LeftOuter")) shouldBe 2
 
     // Both terminal strategies can recognize this append. The keyed repair must win.

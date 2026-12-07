@@ -8,49 +8,15 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, MaxBy}
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.trees.TreePattern.JOIN
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.delta.stats.PreparedDeltaFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.openivm.spark.common.FeatureGate
 
 import scala.util.control.NonFatal
 
 private[spark] object SharedMaxByAggregateRule extends Logging {
   val StoredWinnersEnabledKey  = "spark.openivm.refresh.maxByStoredWinners.enabled"
   val KeyedRecomputeEnabledKey = "spark.openivm.refresh.maxByKeyedRecompute.enabled"
-  val EnabledKey               = "spark.openivm.refresh.sharedMaxByAggregate.enabled"
-  val StageCurrentSnapshotKey  = "spark.openivm.refresh.sharedMaxByAggregateStageCurrent.enabled"
-  private val RefreshProperty  = "openivm.refresh.sharedMaxByAggregate"
-
-  def duringRefresh[A](spark: SparkSession, onFused: Int => Unit = _ => ())(run: => A): A = {
-    val context = spark.sparkContext
-    if (!context.getConf.getBoolean(EnabledKey, false)) run
-    else {
-      val previous = context.getLocalProperty(RefreshProperty)
-      context.setLocalProperty(RefreshProperty, "0")
-      try {
-        val result = run
-        count(spark).filter(_ > 0).foreach(onFused)
-        result
-      } finally context.setLocalProperty(RefreshProperty, previous)
-    }
-  }
-
-  def stageCurrentEnabled(spark: SparkSession): Boolean = {
-    val conf = spark.sparkContext.getConf
-    conf.getBoolean(EnabledKey, false) && conf.getBoolean(StageCurrentSnapshotKey, false)
-  }
-
-  def canStageCurrent(spark: SparkSession, sql: String): Boolean = {
-    var fused = false
-    duringRefresh(spark, _ => fused = true) {
-      val query = spark.sql(sql).queryExecution
-      if (stableQuery(query.analyzed)) query.optimizedPlan
-    }
-    fused
-  }
 
   def keyedRecompute(
       spark: SparkSession,
@@ -92,25 +58,12 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       )
     )
   }
-
-  private def count(spark: SparkSession): Option[Int] =
-    Option(spark.sparkContext.getLocalProperty(RefreshProperty)).map(_.toInt)
-
-  private def active(spark: SparkSession): Boolean =
-    spark.sparkContext.getLocalProperty(RefreshProperty) != null && FeatureGate.enabled(spark)
-
-  private def recordFusion(spark: SparkSession): Unit =
-    count(spark).foreach(n => spark.sparkContext.setLocalProperty(RefreshProperty, (n + 1).toString))
 }
 
-/** Merge keyed MAX_BY aggregates over the same source into one scan and grouping.
-  * Each right input must be a subset of the base input, and only its aggregate
-  * result may be observed. Its WHERE predicates become an aggregate FILTER.
+/** Repair keyed MAX_BY aggregates joined on their group key from signed source keys,
+  * or from stored winners when the batch only appends.
   */
-private[spark] class SharedMaxByAggregateRule(spark: SparkSession)
-    extends Rule[LogicalPlan]
-    with PredicateHelper
-    with Logging {
+private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends PredicateHelper with Logging {
   private case class Input(scan: LeafNode, columns: AttributeMap[Expression], filters: Seq[Expression]) {
     def expand(expression: Expression): Expression =
       expression.transform { case attribute: Attribute => columns.getOrElse(attribute, attribute) }
@@ -219,44 +172,6 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession)
       Either.cond(baseKey.semanticEquals(rightKey), replacements, "winner_key")
     }
   }
-
-  private def filteredWinner(base: Winner, right: Winner): Option[Alias] =
-    partitionRebinding(base, right).toOption.flatMap { replacements =>
-      def onBase(expression: Expression): Expression = rebindKey(right.input.expand(expression), replacements)
-      val baseKey                                    = base.input.expand(base.group)
-      val filters                                    = right.input.filters.map(rebindKey(_, replacements))
-      def inBase(predicate: Expression): Boolean     = base.input.filters.exists(_.semanticEquals(predicate))
-      if (!base.input.filters.forall(p => filters.exists(_.semanticEquals(p)))) None
-      else {
-        // A NULL key still has a base group, but an ordinary equality join cannot match it.
-        val keyPresent = IsNotNull(baseKey)
-        val additional = filters.filterNot(p => inBase(p) || p.semanticEquals(keyPresent))
-        val conditions = additional ++ right.value.filter.map(onBase) :+ keyPresent
-        val filtered = right.value.copy(
-          aggregateFunction = onBase(right.value.aggregateFunction).asInstanceOf[MaxBy],
-          filter = Some(conditions.reduceLeft(And))
-        )
-        Some(right.result.withNewChildren(Seq(filtered)).asInstanceOf[Alias])
-      }
-    }
-
-  private def combine(project: Project): Option[Project] = for {
-    pair <- chain(project.child)
-    (base, others) = pair
-    if others.nonEmpty
-    rightOutputs = others.map(filteredWinner(base, _))
-    if rightOutputs.forall(_.isDefined)
-    group      = base.input.expand(base.group)
-    key        = Alias(group, base.key.name)(exprId = base.key.exprId, qualifier = base.key.qualifier)
-    baseOutput = base.result.withNewChildren(Seq(base.input.expand(base.value))).asInstanceOf[Alias]
-    scan       = base.input.filters.reduceLeftOption(And).fold[LogicalPlan](base.input.scan)(Filter(_, base.input.scan))
-    combined = base.plan.copy(
-      groupingExpressions = Seq(group),
-      aggregateExpressions = Seq(key, baseOutput) ++ rightOutputs.flatten,
-      child = scan
-    )
-    if project.references.subsetOf(combined.outputSet)
-  } yield project.copy(child = combined)
 
   private def keyedRecompute(
       query: DataFrame,
@@ -436,15 +351,4 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession)
     }
     if (pairs.forall(_.isDefined)) Some(AttributeMap(pairs.flatten)) else None
   }
-
-  override def apply(plan: LogicalPlan): LogicalPlan =
-    if (!SharedMaxByAggregateRule.active(spark) || plan.isStreaming) plan
-    else
-      plan.transformDownWithPruning(_.containsPattern(JOIN)) {
-        case project: Project if project.resolved =>
-          combine(project).fold(project) { fused =>
-            SharedMaxByAggregateRule.recordFusion(spark)
-            fused
-          }
-      }
 }
