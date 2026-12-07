@@ -20,7 +20,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.openivm.spark.common.{DeltaTableVersion, MvMetadata}
+import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, SqlSettingsDigestInput}
 
 import java.security.MessageDigest
 import scala.util.control.NonFatal
@@ -45,9 +45,7 @@ private[commands] object FullSourceSnapshot {
     * forces a recompute.
     */
   private def settings(spark: SparkSession): String = {
-    val conf    = spark.sessionState.conf
-    val defined = conf.getAllDefinedConfs.map(entry => entry._1 -> entry._2).toMap
-    val sql = (defined ++ conf.getAllConfs).toVector
+    val sql = SqlSettingsDigestInput(spark).toVector
       .filter { case (key, _) =>
         key.startsWith("spark.sql.") && !tuningPrefixes.exists(key.startsWith)
       }

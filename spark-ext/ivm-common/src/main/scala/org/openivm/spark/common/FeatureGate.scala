@@ -104,7 +104,7 @@ object FeatureGate {
   val StreamingLifecycleAdmissionTimeoutDefault: String = "60s"
   val StreamingStopTimeoutDefault: String               = "60s"
   val StreamingFirstProgressTimeoutDefault: String      = "5m"
-  val StreamingCatalogRetryTimeoutDefault: String       = "60s"
+  val StreamingCatalogRetryTimeoutDefault: String       = "5m"
 
   /** Optional campaign-scoped Hadoop filesystem URI for completed execution
     * span objects. Unset preserves the historical log-only behavior.
@@ -434,6 +434,8 @@ object FeatureGate {
 
   val GlobalWindowCdfMergeEnabledKey: String = "spark.openivm.refresh.globalWindowCdfMerge.enabled"
 
+  val GuardResolutionReuseEnabledKey: String = "spark.openivm.refresh.guardResolutionReuse.enabled"
+
   /** Reuse a materialized affected-partition key set plus the persisted signed
     * WINDOW_PARTITION cascade for target DELETE+INSERT when the literal-key
     * `REPLACE WHERE` path is unavailable. Default ON; flip OFF to disable key
@@ -465,6 +467,23 @@ object FeatureGate {
     * shapes retain the native incremental program; CDF mode only.
     */
   val GroupedWindowStateEnabledKey: String = "spark.openivm.refresh.groupedWindowState.enabled"
+
+  /** Cap [[ProjectionCandidateLimitSparkKey]] to 1 on the isolated REFRESH session only, so the
+    * optimizer stops searching expression-projection candidates while planning long openivm
+    * recompute programs. Default OFF: the inherited Spark value is used unchanged. CREATE, the
+    * caller session, sibling refreshes and ordinary SQL are never affected.
+    */
+  val ProjectionCandidateLimitEnabledKey: String = "spark.openivm.refresh.projectionCandidateLimit.enabled"
+
+  /** Spark optimizer setting capped by [[ProjectionCandidateLimitEnabledKey]]. It tunes planning
+    * cost only and cannot change a query's rows.
+    */
+  val ProjectionCandidateLimitSparkKey: String = "spark.sql.optimizer.expressionProjectionCandidateLimit"
+
+  /** Set only on a REFRESH clone whose cap is applied: the value [[ProjectionCandidateLimitSparkKey]]
+    * had before the cap. Persisted-state digests read it so the cap never changes their input.
+    */
+  val ProjectionCandidateLimitInheritedKey: String = "spark.openivm.internal.projectionCandidateLimit.inherited"
 
   /** Fast-exit a CDF refresh when every source-table Delta commit since the
     * last consumed version is metadata-only / dataChange=false NOOP. Default
@@ -793,6 +812,9 @@ object FeatureGate {
       .map(_.toBoolean)
       .getOrElse(boolConf(spark.sparkContext.getConf, GlobalWindowCdfMergeEnabledKey, default = false))
 
+  def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
+    spark.conf.get(GuardResolutionReuseEnabledKey, "false").toBoolean
+
   def windowCascadeMergeEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowCascadeMergeEnabledKey, default = true)
 
@@ -822,6 +844,12 @@ object FeatureGate {
       .getOption(GroupedWindowStateEnabledKey)
       .map(_.toBoolean)
       .getOrElse(boolConf(spark.sparkContext.getConf, GroupedWindowStateEnabledKey, default = false))
+
+  def projectionCandidateLimitEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(ProjectionCandidateLimitEnabledKey)
+      .map(_.toBoolean)
+      .getOrElse(boolConf(spark.sparkContext.getConf, ProjectionCandidateLimitEnabledKey, default = false))
 
   def noopFastExitEnabled(conf: SparkConf): Boolean =
     boolConf(conf, NoopFastExitEnabledKey, default = false)
