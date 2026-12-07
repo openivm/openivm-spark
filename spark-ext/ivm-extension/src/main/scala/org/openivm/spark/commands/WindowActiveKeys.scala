@@ -76,9 +76,9 @@ private[commands] object WindowActiveKeys {
     try analyze(spark, querySql, sources, changedSources)
     catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
 
-  /** A key-preserving union of windows can derive affected keys from the signed inputs alone.
-    * Every inner window partition determines the outer repair key, even when the key is a
-    * deterministic normalization of that partition. Filters can then only remove keys.
+  /** Derive repair keys from signed inputs when each window partition determines the key.
+    * The key can be a deterministic normalization of a partition. Equality on a preserved
+    * join key also bounds changes from a lookup, including one with its own window.
     */
   def deriveFromStagedRows(
       spark: SparkSession,
@@ -117,6 +117,31 @@ private[commands] object WindowActiveKeys {
           projectKey(child, rebind(key, AttributeMap(union.output.zip(child.output))))
         }
         if (children.forall(_.isDefined)) Some(union.copy(children = children.flatten)) else None
+      case join: Join
+          if (join.joinType == Inner || join.joinType == LeftOuter) && key.isInstanceOf[Attribute] &&
+            join.left.outputSet.contains(key.asInstanceOf[Attribute]) =>
+        val leftKey = key.asInstanceOf[Attribute]
+        def matchingRight(a: Attribute, b: Attribute): Option[Attribute] =
+          if (a.exprId == leftKey.exprId && join.right.outputSet.contains(b) && a.dataType == b.dataType) Some(b)
+          else None
+        val rightKey = join.condition
+          .filterNot(SubqueryExpression.hasSubquery)
+          .toSeq
+          .flatMap(conjuncts)
+          .iterator
+          .flatMap {
+            case EqualTo(a: Attribute, b: Attribute)       => matchingRight(a, b).orElse(matchingRight(b, a))
+            case EqualNullSafe(a: Attribute, b: Attribute) => matchingRight(a, b).orElse(matchingRight(b, a))
+            case _                                         => None
+          }
+          .take(1)
+          .toSeq
+          .headOption
+        for {
+          otherKey <- rightKey
+          left     <- projectKey(join.left, leftKey)
+          right    <- projectKey(join.right, otherKey)
+        } yield Union(Seq(left, right))
       case source
           if (source.isInstanceOf[View] || source.children.isEmpty) &&
             key.deterministic && !SubqueryExpression.hasSubquery(key) && key.references.subsetOf(source.outputSet) =>
@@ -130,6 +155,11 @@ private[commands] object WindowActiveKeys {
       }
       .map(plan => StreamingDatasetAccess.ofRows(spark, plan).distinct())
   } catch { case NonFatal(_) => None }
+
+  private def conjuncts(e: Expression): Seq[Expression] = e match {
+    case And(l, r) => conjuncts(l) ++ conjuncts(r)
+    case other     => Seq(other)
+  }
 
   private def analyze(
       spark: SparkSession,
@@ -250,10 +280,6 @@ private[commands] object WindowActiveKeys {
     }
     // nullable-side attribute -> preserved-side attribute of a left outer equality
     val lookupEdges = mutable.ArrayBuffer.empty[(ExprId, ExprId)]
-    def conjuncts(e: Expression): Seq[Expression] = e match {
-      case And(l, r) => conjuncts(l) ++ conjuncts(r)
-      case other     => Seq(other)
-    }
     def equality(j: Join, a: Attribute, b: Attribute): Unit =
       if (a.dataType == b.dataType) {
         if (j.joinType == Inner) union(a.exprId, b.exprId)
