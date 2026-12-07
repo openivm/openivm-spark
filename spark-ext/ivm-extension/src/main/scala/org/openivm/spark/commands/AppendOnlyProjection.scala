@@ -326,6 +326,33 @@ private[commands] object AppendOnlyProjection {
   private def changeRows(spark: SparkSession, source: String): DataFrame =
     spark.table(quoteIdent(StagingDeltaView.deltaViewName(source)))
 
+  /** Substitute every leaf of a row-local input with its registered append rows. */
+  def appendInput(spark: SparkSession, input: LogicalPlan, sources: Seq[String]): Option[LogicalPlan] = {
+    val resolve = spark.sessionState.conf.resolver
+    val refs    = sources.map(source => spark.sessionState.sqlParser.parseTableIdentifier(source) -> source)
+    if (refs.indices.exists(i => refs.take(i).exists(ref => resolve(ref._1.table, refs(i)._1.table)))) return None
+    rewriteInputs(input, allowUnion = true) { leaf =>
+      physicalTable(leaf).flatMap { id =>
+        refs
+          .collectFirst {
+            case (ref, source) if ref.database == id.database && resolve(ref.table, id.table) => source
+          }
+          .flatMap { source =>
+            val delta = changeRows(spark, source).filter(col("openivm_multiplicity") > 0)
+            val plan  = delta.select(leaf.output.map(a => delta.col(quoteIdent(a.name))): _*).queryExecution.analyzed
+            if (plan.output.map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
+          }
+      }
+    }.map { replacement =>
+      Project(
+        input.output.zip(replacement.output).map { case (original, delta) =>
+          Alias(delta, original.name)(exprId = original.exprId, qualifier = original.qualifier)
+        },
+        replacement
+      )
+    }
+  }
+
   private def rebindQuery(
       spark: SparkSession,
       query: String,

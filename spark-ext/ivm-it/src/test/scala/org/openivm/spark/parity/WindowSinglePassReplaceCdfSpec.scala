@@ -335,8 +335,11 @@ class WindowMultiSourceStoredWinnerCdfSpec extends IvmParitySpecBase("window-mul
     def refreshAndCheck(stored: Boolean): Unit = {
       val receipt = sql(s"REFRESH MATERIALIZED VIEW winners EXPECT QUERY HASH '$hash' IF EXISTS").head()
       receipt.getAs[String]("outcome") shouldBe "incremental_executed"
-      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
-      steps.exists(_.stepName == "window_cdf_multi_source_append") shouldBe stored
+      val steps       = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
+      val windowSteps = steps.filter(r => r.stepName.startsWith("window_"))
+      withClue(windowSteps.map(r => s"${r.stepName}=${r.detail}").mkString(", ") + ": ") {
+        steps.exists(_.stepName == "window_cdf_multi_source_append") shouldBe stored
+      }
       assertMvCorrect("winners", query)
       refreshMv("copied_winners")
       assertMvCorrect("copied_winners", query)

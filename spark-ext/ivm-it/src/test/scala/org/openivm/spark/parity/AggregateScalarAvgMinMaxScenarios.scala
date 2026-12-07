@@ -417,7 +417,10 @@ abstract class AggregateScalarAvgMinMaxScenarios extends IvmParitySpecBase("aggr
         .filter(_.getString(1).split("\\.").last == "aggsmm_mv_outer_minmax")
         .filter(_.getString(6) == "rewritten_stmt")
       rewrittenRows.size should be > 1
-      rewrittenRows.map(_.getString(9).toUpperCase).mkString("\n") should include("CREATE OR REPLACE TABLE")
+      val statements = rewrittenRows.map(_.getString(9).toUpperCase(java.util.Locale.ROOT))
+      statements.exists(sql =>
+        sql.startsWith("CREATE TABLE DELTA.") && sql.contains(" AS SELECT DISTINCT ")
+      ) shouldBe true
     }
   }
 

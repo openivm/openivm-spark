@@ -2,7 +2,7 @@ package org.openivm.spark.parity
 
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, RefreshSqlLogAsyncFlusher, RefreshTypeCode}
 
 import org.apache.logging.log4j.LogManager
 import org.apache.logging.log4j.core.appender.AbstractAppender
@@ -19,6 +19,18 @@ import scala.collection.mutable.ArrayBuffer
   */
 abstract class UnconsumedCascadeScenarios extends IvmParitySpecBase("unconsumed-cascade") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def extraSparkConf: Map[String, String] =
+    Map(FeatureGate.QueryLogEnabledKey -> "true")
+
+  private def wroteCascade(view: String): Boolean = {
+    RefreshSqlLogAsyncFlusher.awaitQuiescence(30000L) shouldBe true
+    val target = (s"(?is)^CREATE (?:OR REPLACE )?TABLE delta.`[^`]+/view_deltas/$view/[0-9a-f-]+` .*").r
+    sql("SHOW OPENIVM QUERY LOG").collect().exists { row =>
+      row.getAs[String]("category") == "rewritten_stmt" &&
+      target.pattern.matcher(row.getAs[String]("sql_text")).matches()
+    }
+  }
 
   private final class StmtAppender(name: String)
       extends AbstractAppender(name, null, PatternLayout.createDefaultLayout(), false, Property.EMPTY_ARRAY) {
@@ -114,7 +126,7 @@ abstract class UnconsumedCascadeScenarios extends IvmParitySpecBase("unconsumed-
           val kinds = refreshStatementKinds(view)
           assertMvCorrect(view, query)
           withClue(s"$view statements: ${kinds.mkString(", ")}") {
-            kinds should not contain "view_delta_ctas"
+            wroteCascade(view) shouldBe false
           }
         }
       }
@@ -137,7 +149,8 @@ abstract class UnconsumedCascadeScenarios extends IvmParitySpecBase("unconsumed-
         refreshMv("uc_gr_chain_down")
         assertMvCorrect("uc_gr_chain_down", downstream)
         withClue(s"uc_gr_chain_up statements: ${kinds.mkString(", ")}") {
-          kinds should contain("view_delta_ctas")
+          if (changeFeedMode == ChangeFeedMode.Cdf) kinds should contain("window_target_cdf_cascade_skipped")
+          else wroteCascade("uc_gr_chain_up") shouldBe true
         }
       }
     }

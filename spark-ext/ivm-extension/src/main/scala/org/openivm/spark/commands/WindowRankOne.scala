@@ -56,14 +56,8 @@ private[commands] object WindowRankOne {
       case _                                                               => return None
     }
     prefix.zipWithIndex.collect { case (filter: Filter, index) => (filter, index) } match {
-      case Seq((Filter(EqualTo(left, right), _), index)) =>
-        val rankRef = (withoutRankWidening(left), withoutRankWidening(right)) match {
-          case (attr: Attribute, Literal(1, IntegerType)) => attr
-          case (Literal(1, IntegerType), attr: Attribute) => attr
-          case (attr: Attribute, Literal(1L, LongType))   => attr
-          case (Literal(1L, LongType), attr: Attribute)   => attr
-          case _                                          => return None
-        }
+      case Seq((Filter(condition, _), index)) =>
+        val rankRef = oneRankAttribute(condition).getOrElse(return None)
         if (!atWindow(rankRef, prefix.drop(index + 1)).exists(_.exprId == rank.exprId)) return None
       case _ => return None
     }
@@ -103,6 +97,19 @@ private[commands] object WindowRankOne {
     else Some(Shape(outputKeys, orders, stableInput))
   }
 
+  def oneRankAttribute(condition: Expression): Option[Attribute] =
+    condition match {
+      case EqualTo(left, right) =>
+        (withoutRankWidening(left), withoutRankWidening(right)) match {
+          case (attr: Attribute, Literal(1, IntegerType)) => Some(attr)
+          case (Literal(1, IntegerType), attr: Attribute) => Some(attr)
+          case (attr: Attribute, Literal(1L, LongType))   => Some(attr)
+          case (Literal(1L, LongType), attr: Attribute)   => Some(attr)
+          case _                                          => None
+        }
+      case _ => None
+    }
+
   // The compiler renders ROW_NUMBER bounds as BIGINT. Spark widens its INT rank
   // for that comparison, which preserves equality to one.
   private def withoutRankWidening(expression: Expression): Expression = expression match {
@@ -118,6 +125,25 @@ private[commands] object WindowRankOne {
       if (!expected.stableInput || !recognize(plan).contains(expected)) return None
       val (_, window) = findWindow(plan, Nil).getOrElse(return None)
       Some(StreamingDatasetAccess.ofRows(spark, keepTies(plan, window)))
+    } catch { case NonFatal(_) => None }
+
+  /** Use Spark lineage when the compiler emits a full result diff for the affected keys. */
+  def appendedInputWinners(
+      spark: SparkSession,
+      query: String,
+      expected: Shape,
+      sources: Seq[String]
+  ): Option[DataFrame] =
+    try {
+      val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      if (!expected.stableInput || !recognize(plan).contains(expected)) return None
+      val (_, window) = findWindow(plan, Nil).getOrElse(return None)
+      AppendOnlyProjection.appendInput(spark, window.child, sources).map { input =>
+        val ranked = keepTies(plan, window).transformUp {
+          case node if node eq window.child => input
+        }
+        StreamingDatasetAccess.ofRows(spark, ranked)
+      }
     } catch { case NonFatal(_) => None }
 
   /** Every tied first row of the MV query evaluated over `appended` alone, which holds the

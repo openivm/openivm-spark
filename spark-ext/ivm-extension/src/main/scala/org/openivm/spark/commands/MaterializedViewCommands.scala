@@ -7768,11 +7768,7 @@ case class RefreshMaterializedViewCommand(
           val fuseEligible =
             meta.refreshType == RefreshTypeCode.SimpleProjection && preparedSourceAdvance.isEmpty &&
               rewritten.statements.nonEmpty &&
-              (!propagation.requiresDmlInterception || FeatureGate.fuseScratchEnabled(spark) ||
-                (!meta.queryHasJoin && spark.sparkContext.getConf.getBoolean(
-                  "spark.openivm.refresh.terminalProjectionScratch.enabled",
-                  false
-                ) && provenTerminal))
+              (!propagation.requiresDmlInterception || FeatureGate.fuseScratchEnabled(spark))
 
           try {
             lazy val hasNonAppendRows = hasNonAppendSimpleProjectionRows(spark, viewDeltaPath)
@@ -8513,14 +8509,15 @@ case class RefreshMaterializedViewCommand(
               // to INSERT them (multiplicity-expanded) and skip the DELETE +
               // company-recompute. `None` (e.g. schema mismatch) falls back to the
               // general program. stmt[0] still runs, so cascade view-deltas are intact.
+              val bagProjection = rewritten.statements.exists(SparkRefreshRewriter.isSimpleProjectionDeleteMerge)
+              val reusePositiveBag = bagProjection && spark.sparkContext.getConf.getBoolean(
+                "spark.openivm.refresh.reusePositiveProjection.enabled",
+                false
+              )
               val insertOnlyInsertSql: Option[String] =
                 if (
                   batchHasReplace || batchTouchesOuterNullableSource || hasNonAppendRowsHere ||
-                  // Only the recompute path (openivm_left_key DELETE + recompute) needs
-                  // this. Value-equality SIMPLE_PROJECTION MVs already handle insert-only
-                  // optimally via their no-negative-rows DELETE-skip + EXPLODE INSERT, so
-                  // leave them (and their telemetry) untouched.
-                  rewritten.statements.exists(SparkRefreshRewriter.isSimpleProjectionDeleteMerge)
+                  (bagProjection && !reusePositiveBag)
                 ) None
                 else
                   try {
@@ -8538,17 +8535,19 @@ case class RefreshMaterializedViewCommand(
                     if (
                       deltaCols
                         .contains("openivm_multiplicity") && mvCols.nonEmpty && mvCols.forall(deltaCols.contains) &&
-                      // Partial-recompute deltas may carry keys with unknown weights.
-                      // They cannot be expanded as an exact bag of appended rows.
-                      fusedScratch.fold(
+                      // The bag marker and the signed-row probe above prove that the
+                      // stage contains complete nonnegative rows. Ignore zero weights.
+                      // Other programs still require the stronger positive-row check.
+                      (reusePositiveBag || fusedScratch.fold(
                         deltaRows.filter("openivm_multiplicity IS NULL OR openivm_multiplicity <= 0").head(1).isEmpty
-                      )(_.allPositive)
+                      )(_.allPositive))
                     ) {
                       val colList = mvCols.map(c => s"`$c`").mkString(", ")
                       val hint    = fusedScratch.flatMap(_.appendPartitions).fold("")(n => s"/*+ COALESCE($n) */ ")
+                      val marker  = if (reusePositiveBag) "/* openivm_positive_projection */ " else ""
                       Some(
                         s"""|INSERT INTO ${sqlIdent(mergeTargetId)} ($colList)
-                        |SELECT $hint$colList FROM $src
+                        |SELECT $hint$marker$colList FROM $src
                         |LATERAL VIEW EXPLODE(SEQUENCE(CAST(1 AS BIGINT), CAST(`openivm_multiplicity` AS BIGINT)))
                         |  _ivm_lv AS _ivm_i
                         |WHERE `openivm_multiplicity` > 0""".stripMargin
@@ -8786,8 +8785,9 @@ case class RefreshMaterializedViewCommand(
                   ((propagation.requiresDmlInterception && provenTerminal) || cdfRankedWindowAppend)
                 ) buildWindowKeyedMerge(spark, meta, mergeTargetId, rewrittenSql, viewDeltaPath)
                 else None
-              val appendWinners    = rankedWindowMerge.flatMap(buildWindowAppendWinner(spark, rewrittenSql, _))
-              val keyedWindowMerge = rankedWindowMerge.filter(_ => appendWinners.isDefined)
+              val appendWinners =
+                rankedWindowMerge.flatMap(buildWindowAppendWinner(spark, meta, rewrittenSql, _))
+              val keyedWindowMerge                  = rankedWindowMerge.filter(_ => appendWinners.isDefined)
               var appendWinnerMerge: Option[String] = None
               // Change-feed refreshes have no intercepted append rows, but an insert-only CDF batch
               // over the MV's single source proves the same monotonicity. Downstream MVs read this
@@ -8917,21 +8917,12 @@ case class RefreshMaterializedViewCommand(
                       report(reason)
                       None
                     case None =>
-                      val source        = meta.sourceTables.head
-                      val affectedName  = s"openivm_affected_${name.table}"
-                      val affectedStart = s"CREATE OR REPLACE TEMPORARY VIEW $affectedName AS"
-                      val affectedIndex = rewrittenSql.indexWhere(_.startsWith(affectedStart))
-                      SparkRefreshRewriter
-                        .reusedCurrentRecomputeSnapshot(rewrittenSql, name.table)
-                        .toSeq
-                        .headOption match {
+                      val source = meta.sourceTables.head
+                      SparkRefreshRewriter.currentDiffStages(rewrittenSql, name.table, recomputeSnapshots) match {
                         case None =>
-                          report("current_snapshot")
+                          report("current_diff_stages")
                           None
-                        case Some((currentIndex, _)) if affectedIndex != currentIndex + 1 =>
-                          report("affected_snapshot")
-                          None
-                        case Some((currentIndex, snapshot)) =>
+                        case Some((currentIndex, snapshot, affectedName)) =>
                           def saved =
                             if (allowStoredMaxBy && batchInsertOnly)
                               Some(
@@ -8958,7 +8949,14 @@ case class RefreshMaterializedViewCommand(
                               allowKeyedMaxBy
                             )
                             .map { case (keys, current) =>
-                              KeyedMaxByRefresh(currentIndex, snapshot.name, affectedIndex, affectedName, keys, current)
+                              KeyedMaxByRefresh(
+                                currentIndex,
+                                snapshot.name,
+                                currentIndex + 1,
+                                affectedName,
+                                keys,
+                                current
+                              )
                             }
                       }
                   }
@@ -9558,7 +9556,9 @@ case class RefreshMaterializedViewCommand(
                       executeSqlAt(sql, idx, sourceIndex = Some(idx))
                     } else {
                       RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_append_winners'")
-                      if (cdfRankedWindowAppend) profile.appendStep("window_cdf_multi_source_append", "", 0L)
+                      val step =
+                        if (cdfRankedWindowAppend) "window_cdf_multi_source_append" else "window_append_winners"
+                      profile.appendStep(step, "", 0L)
                       val projection = plan.columns.map(quoteCol).mkString(", ")
                       executeSqlAt(
                         s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(newView)} AS " +
@@ -11121,11 +11121,19 @@ case class RefreshMaterializedViewCommand(
     if (insertIdx < 0 || snapshotIdx <= insertIdx || deletes.size != 1) return None
     val target = MvCommandHelper.sqlIdent(targetId)
     val schema = spark.table(target).schema
-    WindowRankOne.recognize(spark, meta.querySql).filter(_.keys.size == 1).flatMap { shape =>
-      WindowRankOne
-        .mergeSql(target, schema, shape, s"openivm_old_${name.table}", s"openivm_new_${name.table}")
-        .map(sql => WindowKeyedMerge(insertIdx, Set(deletes.head, snapshotIdx), sql, shape, schema))
-    }
+    val delete = parseWindowDeleteMerge(statements(deletes.head)).filter(_.singleKey).getOrElse(return None)
+    WindowRankOne
+      .recognize(spark, meta.querySql)
+      .filter { shape =>
+        shape.keys.size == 1 &&
+        shape.keys.head.equalsIgnoreCase(stripSqlIdent(delete.targetCol)) &&
+        shape.keys.head.equalsIgnoreCase(stripSqlIdent(delete.sourceCol))
+      }
+      .flatMap { shape =>
+        WindowRankOne
+          .mergeSql(target, schema, shape, s"openivm_old_${name.table}", s"openivm_new_${name.table}")
+          .map(sql => WindowKeyedMerge(insertIdx, Set(deletes.head, snapshotIdx), sql, shape, schema))
+      }
   }
 
   private case class WindowCdfAppendWinner(
@@ -11199,25 +11207,33 @@ case class RefreshMaterializedViewCommand(
 
   private def buildWindowAppendWinner(
       spark: SparkSession,
+      meta: MvMetadata,
       statements: Seq[String],
       merge: WindowKeyedMerge
   ): Option[WindowAppendWinner] = {
     val newIdx       = statements.indexWhere(isWindowNewSnapshotCreateSql)
     val affectedView = s"openivm_affected_${name.table}"
-    val affectedIdx = statements
-      .take(newIdx)
-      .indexWhere(sql => parseWindowAffectedViewCreate(sql).exists(_.equalsIgnoreCase(affectedView)))
+    val prefix =
+      s"(?is)^\\s*CREATE OR REPLACE TEMPORARY VIEW `?${java.util.regex.Pattern.quote(affectedView)}`?\\s+AS\\s+".r
+    val affectedIdx = statements.take(newIdx).indexWhere(prefix.findFirstIn(_).isDefined)
     if (!merge.shape.stableInput || affectedIdx < 0) return None
     // The compiler's linear-lineage program evaluates the original rank query on
     // signed delta scans only. Use its body to preserve Spark expression lowering.
-    val prefix =
+    val linear =
       """(?is)\bAS\s+SELECT\s+DISTINCT\s+(?:`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)\s+FROM\s*\(""".r
     val statement = statements(affectedIdx)
-    val start     = prefix.findFirstMatchIn(statement).map(_.end - 1).getOrElse(return None)
-    val end       = matchingCloseParen(statement, start)
-    if (end < 0 || !statement.substring(end + 1).trim.equalsIgnoreCase("openivm_changed_partitions")) return None
+    val linearWinners = linear.findFirstMatchIn(statement).flatMap { start =>
+      val end = matchingCloseParen(statement, start.end - 1)
+      if (end < 0 || !statement.substring(end + 1).trim.equalsIgnoreCase("openivm_changed_partitions")) None
+      else WindowRankOne.deltaWinners(spark, statement.substring(start.end, end), merge.shape)
+    }
+    // Direct-key and result-diff programs emit keys, not ranked rows. Bind the
+    // original row-local input to the append-only delta views instead.
+    val incoming = linearWinners.orElse(
+      WindowRankOne.appendedInputWinners(spark, meta.querySql, merge.shape, meta.sourceTables)
+    )
     val columns = merge.schema.fieldNames.toSeq
-    WindowRankOne.deltaWinners(spark, statement.substring(start + 1, end), merge.shape).flatMap { deltaRows =>
+    incoming.flatMap { deltaRows =>
       val deltaSchema = deltaRows.schema
       if (
         deltaSchema
