@@ -58,13 +58,20 @@ class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScena
     refreshAndCheck()
   }
 
-  it("fuses signed group replacement for a joined MAX and COUNT aggregate") {
-    sql("CREATE TABLE cgrc_aggregate_events (id INT, region STRING, severity STRING) USING DELTA")
-    sql("CREATE TABLE cgrc_aggregate_lookup (id INT) USING DELTA")
-    sql("INSERT INTO cgrc_aggregate_events VALUES (1, NULL, 'Warning'), (2, 'old', 'Blocker'), (3, 'new', 'Info')")
-    sql("INSERT INTO cgrc_aggregate_lookup VALUES (1), (2)")
-    val query = "SELECT e.region, MAX(e.severity) AS severity, CAST(COUNT(*) AS INT) AS issue_count " +
-      "FROM cgrc_aggregate_events e JOIN cgrc_aggregate_lookup l ON e.id = l.id GROUP BY e.region"
+  it("fuses signed group replacement after a native current snapshot") {
+    sql("CREATE TABLE cgrc_aggregate_events (id INT, code STRING, severity STRING) USING DELTA")
+    sql("CREATE TABLE cgrc_aggregate_lookup (id INT, region STRING) USING DELTA")
+    sql("INSERT INTO cgrc_aggregate_events VALUES (1, ' Code ', 'Warning'), (2, 'Gone', 'Blocker'), (3, 'New', 'Info')")
+    sql("INSERT INTO cgrc_aggregate_lookup VALUES (1, NULL), (2, 'old')")
+    val query =
+      """WITH latest_issues AS (
+        |  SELECT l.region, LOWER(TRIM(e.code)) AS code, e.severity
+        |  FROM cgrc_aggregate_events e JOIN cgrc_aggregate_lookup l ON e.id = l.id
+        |  WHERE e.code IS NOT NULL
+        |)
+        |SELECT region, code, MAX(CASE WHEN severity = 'Issue' THEN 'Blocker' ELSE severity END) AS severity,
+        |       CAST(COUNT(*) AS INT) AS issue_count
+        |FROM latest_issues GROUP BY region, code""".stripMargin
     val hash  = "0123456789abcdef0123456789abcdef"
     val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
     sql(s"CREATE MATERIALIZED VIEW cgrc_aggregate $props REFRESH POLICY INCREMENTAL STRICT AS $query")
@@ -74,8 +81,8 @@ class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScena
     mvRefreshType("cgrc_aggregate") shouldBe RefreshTypeCode.AggregateGroup
 
     sql("DELETE FROM cgrc_aggregate_lookup WHERE id = 2")
-    sql("INSERT INTO cgrc_aggregate_lookup VALUES (3)")
-    sql("INSERT INTO cgrc_aggregate_events VALUES (1, NULL, 'Blocker')")
+    sql("INSERT INTO cgrc_aggregate_lookup VALUES (3, 'new')")
+    sql("INSERT INTO cgrc_aggregate_events VALUES (1, 'CODE', 'Blocker')")
     val receipt = sql(s"REFRESH MATERIALIZED VIEW cgrc_aggregate EXPECT QUERY HASH '$hash' IF EXISTS").head()
     receipt.getAs[String]("outcome") shouldBe "incremental_executed"
     val id         = receipt.getAs[String]("refresh_id")
@@ -87,6 +94,9 @@ class ChainedGroupRecomputeCascadeSpec extends ChainedGroupRecomputeCascadeScena
       ) shouldBe false
     }
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id)
+    withClue(statements.mkString("\n")) {
+      steps.exists(_.stepName == "signed_group_apply_native_snapshot") shouldBe true
+    }
     steps.exists(_.stepName == "public_signed_stage_reused") shouldBe true
     steps.exists(_.stepName == "public_projection_cascade") shouldBe false
     refreshMv("cgrc_aggregate_leaf")

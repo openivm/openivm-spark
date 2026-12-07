@@ -8857,27 +8857,32 @@ case class RefreshMaterializedViewCommand(
                   optimizeWindowRecompute
                 ) buildBoundedRankInsertSql(spark, meta, mergeTargetId)
                 else None
-              val recomputeSnapshots = SparkRefreshRewriter.nativeRefreshSnapshots(rewrittenSql) ++
-                (if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
-                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
-                 else Map.empty)
+              val nativeSnapshots = SparkRefreshRewriter.nativeRefreshSnapshots(rewrittenSql)
+              val reusedSnapshots =
+                if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
+                  SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
+                else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
+              val recomputeSnapshots = nativeSnapshots ++ reusedSnapshots
               val signedGroupApply =
                 if (
                   spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.signedGroupApply.enabled", false) &&
                   (meta.refreshType == RefreshTypeCode.GroupRecompute || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
                   propagation.requiresDmlInterception &&
-                  recomputeSnapshots.isEmpty && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
+                  reusedSnapshots.isEmpty && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
                   layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
                 )
-                  SparkRefreshRewriter.signedGroupRecomputeApply(
-                    rewrittenSql,
-                    mergeTargetId,
-                    name.table,
-                    meta.location,
-                    meta.lastVersion,
-                    viewDeltaPath,
-                    spark.table(sqlIdent(mergeTargetId)).columns.toSeq
-                  )
+                  SparkRefreshRewriter
+                    .signedGroupRecomputeApply(
+                      rewrittenSql,
+                      mergeTargetId,
+                      name.table,
+                      meta.location,
+                      meta.lastVersion,
+                      viewDeltaPath,
+                      spark.table(sqlIdent(mergeTargetId)).columns.toSeq
+                    )
+                    // The signed stage may read native snapshots created before the target write.
+                    .filter(plan => nativeSnapshots.keysIterator.forall(_ < plan.writeIndex))
                 else None
               val terminalUnionApply =
                 if (
@@ -9544,6 +9549,7 @@ case class RefreshMaterializedViewCommand(
                       spark.sparkContext.getConf
                         .getBoolean("spark.openivm.refresh.reuseSignedGroupCascade.enabled", false)
                     profile.appendStep("signed_group_apply", "", 0L)
+                    if (nativeSnapshots.nonEmpty) profile.appendStep("signed_group_apply_native_snapshot", "", 0L)
                   } else if (signedGroupApply.exists(_.writeIndex + 1 == idx)) {
                     logSkippedStmt(idx, "signed_group_insert_fused")
                   } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {
