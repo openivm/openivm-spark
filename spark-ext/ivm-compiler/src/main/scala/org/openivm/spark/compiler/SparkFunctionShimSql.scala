@@ -1737,6 +1737,8 @@ private[compiler] object SparkFunctionShimSql {
             i = consumeSingleQuoted(sql, i).min(endExclusive)
           case '"' =>
             i = consumeDoubleQuoted(sql, i).min(endExclusive)
+          case '`' =>
+            i = consumeBacktickQuoted(sql, i).min(endExclusive)
           case '(' =>
             depth += 1
             i += 1

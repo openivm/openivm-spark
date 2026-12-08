@@ -12,6 +12,15 @@ import org.scalatest.matchers.should.Matchers
   */
 class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
 
+  describe("Spark integer ROWS frame bounds") {
+    it("finds the frame after a backtick-quoted ordering key containing parentheses") {
+      val sql = "SELECT sum(x) OVER (ORDER BY `key(1` ROWS BETWEEN CAST(6 AS BIGINT) PRECEDING AND CURRENT ROW) FROM t"
+      val translated = LptsSparkDialect.translate(sql)
+      translated shouldBe sql.replace("CAST(6 AS BIGINT)", "6")
+      noException should be thrownBy CatalystSqlParser.parsePlan(translated)
+    }
+  }
+
   describe("native extrema argument aliases") {
     it("restores positional arguments without interpreting nested labels or protected text") {
       val sql = """SELECT greatest(l.lo, lo := r.lo), least("end" := l.hi, least(x, y := y)),
