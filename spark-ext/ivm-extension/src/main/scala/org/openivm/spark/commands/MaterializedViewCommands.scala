@@ -2982,10 +2982,11 @@ private[commands] object MvCommandHelper {
           compiledSql = compiled.sql,
           mvName = name,
           mvLocation = location,
-          viewLogicalName = name.table,
+          viewLogicalName = compiled.maintenanceViewName(name.table),
           sourceTempViews = Map.empty,
           viewDeltaPath = probeViewDeltaPath,
-          postProcess = org.openivm.spark.compiler.LptsSparkDialect.translate,
+          postProcess = sql =>
+            org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.restoreMaintenanceViewName(sql, name.table)),
           sourceSchemas = qualSchemas.map { case (qual, schema) =>
             qual.split("\\.").last -> schema.fieldNames.toSeq
           },
@@ -3008,11 +3009,20 @@ private[commands] object MvCommandHelper {
     val all: Seq[MvMetadata] =
       try MvCatalog.list(spark)
       catch { case _: Throwable => Seq.empty[MvMetadata] }
-    val byMeta: Map[String, MvMetadata] = all.map(m => metaName(m.name) -> m).toMap
-    qualNames.flatMap { qn =>
-      val short = qn.split("\\.").last
-      byMeta.get(qn).orElse(byMeta.get(short)).map(m => qn -> m)
-    }.toMap
+    upstreamMvsByQualifiedSource(spark, qualNames, all)
+  }
+
+  private[commands] def upstreamMvsByQualifiedSource(
+      spark: SparkSession,
+      sources: Seq[String],
+      views: Seq[MvMetadata]
+  ): Map[String, MvMetadata] = {
+    def key(name: String): String = {
+      val qualified = if (name.contains(".")) name else s"${spark.catalog.currentDatabase}.$name"
+      if (spark.sessionState.conf.caseSensitiveAnalysis) qualified else qualified.toLowerCase(java.util.Locale.ROOT)
+    }
+    val byName = views.iterator.map(m => key(metaName(m.name)) -> m).toMap
+    sources.iterator.flatMap(source => byName.get(key(source)).map(source -> _)).toMap
   }
 
   /** `Some(detail)` when any upstream MV cannot feed a downstream-consumable
@@ -3090,7 +3100,7 @@ private[commands] object MvCommandHelper {
             .exists(pred => aggregateHavingDataColumns.forall(cols => !havingPredicateIsSafe(pred, cols)))
         )
           (RefreshTypeCode.FullRefresh, "having_pred_hidden_agg")
-        else if (!SparkRefreshRewriter.hasRealDelta(compiled.sql, viewShortName))
+        else if (!SparkRefreshRewriter.hasRealDelta(compiled.sql, compiled.maintenanceViewName(viewShortName)))
           (RefreshTypeCode.FullRefresh, "no_real_delta")
         else if (topKViewSpec.detected) (compiled.refreshType, "top_k_kept")
         else (compiled.refreshType, "kept")
@@ -3104,7 +3114,7 @@ private[commands] object MvCommandHelper {
       val emitsCascadeViewDelta =
         !topKViewSpec.detected &&
           RefreshTypeCode.mayEmitCascadeViewDelta(effectiveRefreshType) &&
-          SparkRefreshRewriter.hasRealDelta(compiled.sql, viewShortName)
+          SparkRefreshRewriter.hasRealDelta(compiled.sql, compiled.maintenanceViewName(viewShortName))
       // A view openivm ITSELF classified FULL_REFRESH (a `current_date()` /
       // `current_timestamp()` predicate, an unsupported set operation, …) that
       // carries the verified signed companion is not a degraded incremental
@@ -6348,12 +6358,8 @@ case class RefreshMaterializedViewCommand(
               source -> schema
             }.toMap
             val identityMap: Map[String, String] = {
-              val all                             = allMvsCached
-              val byMeta: Map[String, MvMetadata] = all.map(m => metaName(m.name) -> m).toMap
-              meta.sourceTables.flatMap { qn =>
-                val short = qn.split("\\.").last
-                byMeta.get(qn).orElse(byMeta.get(short)).map(m => qn -> MvCatalog.mvIdentity(m))
-              }.toMap
+              upstreamMvsByQualifiedSource(spark, meta.sourceTables, allMvsCached)
+                .map { case (source, upstream) => source -> MvCatalog.mvIdentity(upstream) }
             }
             val fp = MvCatalog.schemaFingerprint(schemas, identityMap)
             (schemas, fp, relations.result())
@@ -7018,7 +7024,8 @@ case class RefreshMaterializedViewCommand(
             sql = sql,
             initialLoadSql = MvMetadata
               .cachedInitialLoadSql(refreshProperties, meta.sourceSchemaFingerprint, compileCacheTier)
-              .getOrElse("")
+              .getOrElse(""),
+            planningViewAlias = compileRequest.planningViewAlias
           )
         else None
       // With the persisted cache enabled, its exact request tier is authoritative:
@@ -7112,7 +7119,7 @@ case class RefreshMaterializedViewCommand(
       if (
         preparedSourceAdvance.nonEmpty &&
         (compiled.refreshType == RefreshTypeCode.FullRefresh ||
-          !SparkRefreshRewriter.hasRealDelta(compiled.sql, name.table))
+          !SparkRefreshRewriter.hasRealDelta(compiled.sql, compiled.maintenanceViewName(name.table)))
       )
         throw new IllegalStateException(
           s"Cannot advance source versions for ${sqlIdent(name)}: the current compile does not expose an " +
@@ -7467,7 +7474,7 @@ case class RefreshMaterializedViewCommand(
             }
 
           def refreshPostProcess(sql: String): String = {
-            val translated = LptsSparkDialect.translate(sql)
+            val translated = LptsSparkDialect.translate(compiled.restoreMaintenanceViewName(sql, name.table))
             val withSelectiveBroadcast =
               SparkRefreshRewriter.injectSelectiveBroadcastHints(translated, selectiveBroadcastTables)
             val withSkewFanout =
@@ -7522,7 +7529,7 @@ case class RefreshMaterializedViewCommand(
                 compiledSql = compiled.sql,
                 mvName = mergeTargetId,
                 mvLocation = meta.location,
-                viewLogicalName = name.table,
+                viewLogicalName = compiled.maintenanceViewName(name.table),
                 sourceTempViews = tempViewShortNames.map(n => n -> s"openivm_delta_$n").toMap,
                 viewDeltaPath = viewDeltaPath,
                 postProcess = refreshPostProcess,

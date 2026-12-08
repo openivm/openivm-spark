@@ -819,6 +819,20 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     result.sql should not be empty
   }
 
+  it should "keep a case-only target collision distinct from the source delta and restore the initial-load read" in {
+    val req = CompileRequest(
+      viewName = "SALES",
+      viewSql = "SELECT * FROM deployed.sales",
+      sources = Map("sales" -> salesSchema),
+      sourceQualifiedNames = Map("sales" -> "deployed.sales")
+    )
+    val result = sharedCompiler.compile(req)
+    result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+    result.initialLoadSql should include("deployed.sales")
+    result.sql should include("openivm_delta_sales")
+    result.sql should include(s"openivm_delta_${result.maintenanceViewName(req.viewName)}")
+  }
+
   it should "compile a view that joins two sources via qualified <db>.<table> names" in {
     val depts = StructType.fromDDL("dept_id INT, dept_name STRING")
     val emps  = StructType.fromDDL("emp_id INT, dept_id INT, name STRING")

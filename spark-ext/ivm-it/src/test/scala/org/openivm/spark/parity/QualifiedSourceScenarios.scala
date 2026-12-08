@@ -158,4 +158,39 @@ abstract class QualifiedSourceScenarios extends IvmParitySpecBase("qualified-sou
     RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
     assertMvCorrect("mv_qs4", query)
   }
+
+  it("keeps a strict MV and a qualified Delta source with the same name separate") {
+    val source = "qualified_src_db.events_qs5"
+    val target = "events_qs5"
+    val query  = s"SELECT * FROM $source"
+    val create = s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS $query"
+    sql(s"CREATE TABLE $source(id INT, amount INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, 10), (2, 20)")
+    val program = sql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW $target AS $query").collect().head.getString(0)
+    program should include("openivm_delta_events_qs5")
+    program should include("`events_qs5`")
+    program should not include "__openivm_planning_mv"
+    sql(create)
+    val id = spark.sessionState.sqlParser.parseTableIdentifier(target)
+    MvCatalog.lookup(spark, id).get.sourceTables shouldBe Seq(source)
+    assertMvCorrect(target, query)
+    sql(s"DELETE FROM $source WHERE id = 1")
+    sql(s"INSERT INTO $source VALUES (3, 30)")
+    refreshMv(target)
+    assertMvCorrect(target, query)
+  }
+
+  it("refreshes a case-insensitive same-name MV over repeated references to its source") {
+    val source = "qualified_src_db.events_qs6"
+    val target = "EVENTS_QS6"
+    val query  = s"SELECT l.id, SUM(r.amount) AS total FROM $source l JOIN $source r ON l.id = r.id GROUP BY l.id"
+    sql(s"CREATE TABLE $source(id INT, amount INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, 10), (2, 20)")
+    sql(s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect(target, query)
+    sql(s"UPDATE $source SET amount = 99 WHERE id = 1")
+    sql(s"INSERT INTO $source VALUES (2, 22)")
+    refreshMv(target)
+    assertMvCorrect(target, query)
+  }
 }

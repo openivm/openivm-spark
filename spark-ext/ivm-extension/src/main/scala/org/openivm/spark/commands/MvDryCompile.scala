@@ -246,11 +246,11 @@ object MvDryCompile {
           compiledSql = compiled.sql,
           mvName = writeTarget,
           mvLocation = location,
-          viewLogicalName = name.table,
+          viewLogicalName = compiled.maintenanceViewName(name.table),
           sourceTempViews = Map.empty,
           viewDeltaPath = viewDeltaPath,
           postProcess = sql => {
-            val translated = LptsSparkDialect.translate(sql)
+            val translated = LptsSparkDialect.translate(compiled.restoreMaintenanceViewName(sql, name.table))
             expressionBridge.markers.restore(translated)
           },
           sourceSchemas = qualSchemas.map { case (qual, schema) =>
