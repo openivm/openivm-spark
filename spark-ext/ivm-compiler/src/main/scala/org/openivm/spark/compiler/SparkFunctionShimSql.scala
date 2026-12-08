@@ -14,6 +14,7 @@ private[compiler] object SparkFunctionShimSql {
 
   private[compiler] val MakeIntervalMarker: String         = "__openivm_spark_make_interval__"
   private[compiler] val GetJsonObjectMarker: String        = "__openivm_spark_get_json_object__"
+  private[compiler] val InitcapMarker: String              = "__openivm_spark_initcap__"
   private[compiler] val MarkerArgSeparator: String         = "|"
   private[compiler] val PercentileApproxCompilerSampleSize = 8193
 
@@ -409,6 +410,7 @@ private[compiler] object SparkFunctionShimSql {
         1 -> "__sparkfn_get_json_object"
       )
     ),
+    "initcap" -> RenameRule(Map(0 -> "__sparkfn_initcap")),
     "last_value" -> RenameRule(
       Map(
         1 -> "__sparkfn_last_value"
@@ -467,6 +469,7 @@ private[compiler] object SparkFunctionShimSql {
     *   - 2-arg `percentile(value, p)` / `percentile_approx(value, p)`
     *   - 7-arg `make_interval(...)`
     *   - 2-arg `get_json_object(...)`
+    *   - 1-arg `initcap(...)`
     *   - 2-arg `last_value(expr, true|false)`
     *   - 2-arg `first_value(expr, true|false)`
     *   - 2-arg `startswith` / `endswith` (DuckDB `prefix` / `suffix`, restored on emission)
@@ -843,6 +846,7 @@ private[compiler] object SparkFunctionShimSql {
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
       parseMakeIntervalShim(sql, i)
         .orElse(parseGetJsonObjectShim(sql, i))
+        .orElse(parseInitcapShim(sql, i))
         .orElse(parseCastShim(sql, i))
         .orElse(parseFunctionRewrite(sql, i, "quantile_cont", "percentile"))
         .orElse(parsePercentileApproxShim(sql, i))
@@ -1188,6 +1192,16 @@ private[compiler] object SparkFunctionShimSql {
             val pathArg = restoreSerializedStringArg(sql, path)
             Some(call.closeParen + 1 -> s"get_json_object($jsonArg, $pathArg)")
           case _ => None
+        }
+      }
+
+  private def parseInitcapShim(sql: String, start: Int): Option[(Int, String)] =
+    parseFunctionCallAt(sql, start, "concat")
+      .filter(_.topLevelCommaCount == 1)
+      .flatMap { call =>
+        splitTopLevelArgs(sql, call).collect {
+          case Seq(marker, value) if argEqualsSingleQuotedLiteral(sql, marker, s"'$InitcapMarker'") =>
+            call.closeParen + 1 -> s"initcap(${restoreSerializedStringArg(sql, value)})"
         }
       }
 

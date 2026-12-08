@@ -1474,6 +1474,8 @@ object OpenIvmCompiler {
       "CREATE OR REPLACE MACRO __sparkfn_to_timestamp(s, fmt) AS strptime(s, fmt);",
       "CREATE OR REPLACE MACRO __sparkfn_try_to_timestamp(s, fmt) AS try_strptime(s, fmt);",
       "CREATE OR REPLACE MACRO __sparkfn_date_format(d, fmt) AS strftime(d, fmt);",
+      // Native CREATE may evaluate constant seed rows before compile_only takes effect.
+      s"CREATE OR REPLACE MACRO __sparkfn_initcap(s) AS concat('${SparkFunctionShimSql.InitcapMarker}', s);",
       "CREATE OR REPLACE MACRO __sparkfn_date_add(d, days) AS CAST(d AS DATE) + CAST(days AS INTEGER);",
       "CREATE OR REPLACE MACRO __sparkfn_date_sub(d, days) AS CAST(d AS DATE) - CAST(days AS INTEGER);",
       // The INTEGER cast distinguishes the initial-load shim from native date-difference expressions.
