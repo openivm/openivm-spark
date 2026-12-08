@@ -128,7 +128,7 @@ object MvDryCompile {
         case _: Throwable => WorkloadFacts()
       }
 
-    val compiler = OpenIvmCompilers.forSession(spark)
+    lazy val compiler = OpenIvmCompilers.forSession(spark)
     lazy val expressionBridge = SparkExpressionPrepass.prepare(
       queryText,
       spark.sessionState.conf.caseSensitiveAnalysis,
