@@ -7640,30 +7640,15 @@ case class RefreshMaterializedViewCommand(
               }
             }
 
-          lazy val skewFanoutDeltaBroadcasts: Seq[SparkRefreshRewriter.SkewFanoutDeltaBroadcast] =
-            if (!FeatureGate.skewFanoutEnabled(spark)) Seq.empty
-            else {
-              val statsFacts = SparkDeltaStatsService
-                .forRefresh()
-                .workloadFactsFor(spark, meta.sourceTables, changeBatches)
-              SparkRefreshRewriter.planSkewFanoutDeltaBroadcasts(
-                statsFacts,
-                maxDeltaRows = FeatureGate.skewFanoutNarrowDeltaRows(spark.sparkContext.getConf),
-                maxOverlapRatio = FeatureGate.skewFanoutNarrowOverlapRatio(spark.sparkContext.getConf)
-              )
-            }
-
           def refreshPostProcess(sql: String): String = {
             val translated = LptsSparkDialect.translate(sql)
             val withSelectiveBroadcast =
               SparkRefreshRewriter.injectSelectiveBroadcastHints(translated, selectiveBroadcastTables)
-            val withSkewFanout =
-              SparkRefreshRewriter.injectSkewFanoutBroadcastHints(withSelectiveBroadcast, skewFanoutDeltaBroadcasts)
             val processed =
               if (FeatureGate.scd2RangeAccelEnabled(spark))
-                SparkRefreshRewriter.injectScd2RangeAcceleration(withSkewFanout)
+                SparkRefreshRewriter.injectScd2RangeAcceleration(withSelectiveBroadcast)
               else
-                withSkewFanout
+                withSelectiveBroadcast
             expressionBridge.markers.restore(processed)
           }
 
@@ -7763,8 +7748,7 @@ case class RefreshMaterializedViewCommand(
                     Some(
                       Seq(
                         RewriteLineage.RewriteRule("lpts-spark-dialect", "1", RewriteLineage.Unknown),
-                        RewriteLineage.RewriteRule("selective-broadcast-hints", "1", RewriteLineage.Unknown),
-                        RewriteLineage.RewriteRule("skew-fanout-broadcast-hints", "1", RewriteLineage.Unknown)
+                        RewriteLineage.RewriteRule("selective-broadcast-hints", "1", RewriteLineage.Unknown)
                       ) ++
                         (if (FeatureGate.scd2RangeAccelEnabled(spark))
                            Seq(RewriteLineage.RewriteRule("scd2-range-acceleration", "1", RewriteLineage.Unknown))
