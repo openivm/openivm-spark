@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.types.StructType
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 
@@ -9,13 +10,13 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class CdfNetChangeMemoSpec extends AnyFunSpec with Matchers {
   it("shares a running probe with another refresh using the same Delta versions") {
-    val id      = UUID.randomUUID().toString
+    val source  = CdfNetChangeMemo.Source("/backing", UUID.randomUUID().toString, StructType(Nil), None)
     val started = new CountDownLatch(1)
     val release = new CountDownLatch(1)
     val probes  = new AtomicInteger()
 
     def caller(): FutureTask[Boolean] = new FutureTask[Boolean](new Callable[Boolean] {
-      override def call(): Boolean = CdfNetChangeMemo.getOrCompute(id, 1, 2) {
+      override def call(): Boolean = CdfNetChangeMemo.getOrCompute(source, 1, 2) {
         probes.incrementAndGet()
         started.countDown()
         assert(release.await(10, TimeUnit.SECONDS))
@@ -43,10 +44,10 @@ class CdfNetChangeMemoSpec extends AnyFunSpec with Matchers {
   }
 
   it("allows retry after a failed probe") {
-    val id = UUID.randomUUID().toString
+    val source = CdfNetChangeMemo.Source("/backing", UUID.randomUUID().toString, StructType(Nil), None)
     intercept[IllegalStateException] {
-      CdfNetChangeMemo.getOrCompute(id, 1, 2)(throw new IllegalStateException("probe failed"))
+      CdfNetChangeMemo.getOrCompute(source, 1, 2)(throw new IllegalStateException("probe failed"))
     }
-    CdfNetChangeMemo.getOrCompute(id, 1, 2)(true) shouldBe true
+    CdfNetChangeMemo.getOrCompute(source, 1, 2)(true) shouldBe true
   }
 }

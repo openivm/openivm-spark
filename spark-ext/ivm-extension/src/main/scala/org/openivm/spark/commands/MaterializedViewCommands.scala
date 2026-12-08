@@ -833,36 +833,44 @@ private[commands] object CommandLocalState {
   }
 }
 
-/** Whether a source's change feed over a version range nets to any row change. Delta commits
-  * are immutable and the key carries the table id, so a verdict never goes stale; sibling
-  * views that consume the same upstream feed read it once instead of once per view.
+/** Whether a source's change feed over a version range nets to any row change. Sibling views
+  * that consume the same logical feed can share the probe over immutable Delta commits.
   */
 private[commands] object CdfNetChangeMemo {
-  private type Key = (String, Long, Long)
+  final case class Source(path: String, tableId: String, schema: StructType, projection: Option[PublicOutputNames])
+
+  private type Key = (Source, Long, Long)
 
   private val MaxEntries = 4096
   private val verdicts   = new ConcurrentHashMap[Key, java.lang.Boolean]()
   private val inFlight   = new ConcurrentHashMap[Key, CompletableFuture[java.lang.Boolean]]()
 
-  /** Delta table id of the log whose change feed `source` exposes. A public MV is a Spark VIEW
-    * with no catalog location, so its backing log comes from the projection's child plan, the
-    * same relation [[MvProjectionSource.read]] reads. Any other view gets no id, so its probe
-    * runs unmemoized rather than under the id of whichever Delta relation it happens to scan.
+  /** Identify the log and the output that [[MvProjectionSource.read]] reads. A public MV
+    * can hide backing columns or map them to public names, so its verdict also depends
+    * on its projection. Ordinary views do not have a memoized feed.
     */
-  def tableId(spark: SparkSession, source: String): Option[String] =
+  def source(spark: SparkSession, name: String, schema: StructType): Option[Source] =
     scala.util
       .Try {
-        MvProjectionSource
-          .projectionView(spark, source)
-          .flatMap(view => DeltaTableVersion.deltaLogFromPlan(view.child))
-          .orElse(DeltaTableVersion.registeredDeltaLogOption(spark, source))
-          .map(_.update().metadata.id)
+        val view = MvProjectionSource.projectionView(spark, name)
+        val log = view match {
+          case Some(projection) => DeltaTableVersion.deltaLogFromPlan(projection.child)
+          case None             => DeltaTableVersion.registeredDeltaLogOption(spark, name)
+        }
+        log.map { delta =>
+          Source(
+            delta.dataPath.toString,
+            delta.update().metadata.id,
+            schema,
+            view.map(v => PublicOutputNames.of(v.desc.properties))
+          )
+        }
       }
       .toOption
       .flatten
 
-  def getOrCompute(tableId: String, startExclusive: Long, endInclusive: Long)(compute: => Boolean): Boolean = {
-    val key    = (tableId, startExclusive, endInclusive)
+  def getOrCompute(source: Source, startExclusive: Long, endInclusive: Long)(compute: => Boolean): Boolean = {
+    val key    = (source, startExclusive, endInclusive)
     val cached = verdicts.get(key)
     if (cached != null) return cached.booleanValue()
 
@@ -10509,10 +10517,10 @@ case class RefreshMaterializedViewCommand(
                 .head(1)
                 .nonEmpty
             }
-            CdfNetChangeMemo.tableId(spark, source) match {
-              case Some(tableId) =>
+            CdfNetChangeMemo.source(spark, source, sourceSchema) match {
+              case Some(feed) =>
                 CdfNetChangeMemo.getOrCompute(
-                  tableId,
+                  feed,
                   sourceBatches.map(_.startVersionExclusive).min,
                   sourceBatches.map(_.endVersionInclusive).max
                 )(probe())
