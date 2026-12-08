@@ -3,6 +3,10 @@
 The bridge classifies materialized-view queries (via openivm's `PRAGMA
 compile_refresh`) and dispatches to one of several Spark-side rewrite paths:
 
+A qualified source can share the MV's unqualified name when it lives in a
+different schema. OpenIVM keeps the input and MV separate without changing the
+view definition or its Spark table names.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its
