@@ -126,12 +126,12 @@ object MvDryCompile {
       }
 
     val compiler = OpenIvmCompilers.forSession(spark)
-    val expressionBridge = SparkExpressionPrepass.prepare(
+    lazy val expressionBridge = SparkExpressionPrepass.prepare(
       queryText,
       spark.sessionState.conf.caseSensitiveAnalysis,
       analyzedPlan = Some(analyzed)
     )
-    val compileRequest = CompileRequest(
+    lazy val compileRequest = CompileRequest(
       viewName = name.table,
       viewSql = expressionBridge.sql,
       sources = compileSchemas,
@@ -139,7 +139,10 @@ object MvDryCompile {
       sourceSnapshotPinnedPaths = pinnedPathByShort(pinBinding),
       facts = workloadFacts
     )
-    val compiled = compiler.compile(compileRequest)
+    val sourceFreeGenerator = qualNames.isEmpty && hasSparkGenerator(analyzed)
+    val compiled =
+      if (sourceFreeGenerator) CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
+      else compiler.compile(compileRequest)
 
     val location = mvLocation(spark, name)
 
@@ -167,15 +170,19 @@ object MvDryCompile {
     val upstreamMvByQual              = computeUpstreamMvByQual(spark, qualNames)
     val upstreamSnapshotTriggerDetail = computeUpstreamSnapshotTriggerDetail(upstreamMvByQual)
 
-    val classification = classifyEffectiveRefreshType(
-      compiled = compiled,
-      viewShortName = name.table,
-      topKViewSpec = topKViewSpec,
-      simpleProjectionHasDataApply = simpleProjectionHasDataApply,
-      upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
-      rawHavingPred = rawHavingPred,
-      aggregateHavingDataColumns = aggregateHavingDataColumns
-    )
+    val classification =
+      if (sourceFreeGenerator)
+        authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta")
+      else
+        classifyEffectiveRefreshType(
+          compiled = compiled,
+          viewShortName = name.table,
+          topKViewSpec = topKViewSpec,
+          simpleProjectionHasDataApply = simpleProjectionHasDataApply,
+          upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
+          rawHavingPred = rawHavingPred,
+          aggregateHavingDataColumns = aggregateHavingDataColumns
+        )
 
     val rewrittenStatements =
       dryRewrite(
@@ -212,8 +219,8 @@ object MvDryCompile {
       qualSchemas: Map[String, StructType],
       shortToQual: Map[String, String],
       resolvedPins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
-      expressionBridge: SparkExpressionPrepass.Prepared,
-      compileRequest: CompileRequest
+      expressionBridge: => SparkExpressionPrepass.Prepared,
+      compileRequest: => CompileRequest
   ): Seq[String] = {
     import MvCommandHelper._
     if (classification.refreshType == RefreshTypeCode.FullRefresh) {
