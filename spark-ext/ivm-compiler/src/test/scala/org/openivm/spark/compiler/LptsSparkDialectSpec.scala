@@ -12,6 +12,16 @@ import org.scalatest.matchers.should.Matchers
   */
 class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
 
+  it("restores the COUNT_IF carrier without rewriting ordinary conditional counts") {
+    val sql = """SELECT "system".main.count(CASE WHEN CASE WHEN p THEN q ELSE r END
+      |THEN CAST('__openivm_spark_count_if__' AS VARCHAR) ELSE CAST(NULL AS VARCHAR) END) AS n,
+      |count(CASE WHEN p THEN 1 END) AS ordinary FROM t""".stripMargin
+    val translated = LptsSparkDialect.translate(sql)
+    translated should include("count_if(CASE WHEN p THEN q ELSE r END) AS n")
+    translated should include("count(CASE WHEN p THEN 1 END) AS ordinary")
+    CatalystSqlParser.parsePlan(translated)
+  }
+
   describe("native extrema argument aliases") {
     it("restores positional arguments without interpreting nested labels or protected text") {
       val sql = """SELECT greatest(l.lo, lo := r.lo), least("end" := l.hi, least(x, y := y)),

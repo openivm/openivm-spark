@@ -153,7 +153,8 @@ object LptsSparkDialect {
     val qualified   = SparkFunctionShimSql.rewriteQualifiedSystemIntervals(stripMaterializedCteHints(sql))
     val predicates  = rewriteWhereBooleanColumn(qualified)
     val unqualified = stripNativeBuiltinQualification(predicates)
-    val castTypes   = rewriteQuotedCastTypes(SparkFunctionShimSql.restorePositionalExtrema(unqualified))
+    val counts      = SparkFunctionShimSql.restoreCountIf(unqualified)
+    val castTypes   = rewriteQuotedCastTypes(SparkFunctionShimSql.restorePositionalExtrema(counts))
     val windows     = SparkFunctionShimSql.rewriteOffsetWindowFrames(castTypes)
     val operators   = rewriteNowTimestamp(rewriteLikeOperators(windows))
     val offsets =

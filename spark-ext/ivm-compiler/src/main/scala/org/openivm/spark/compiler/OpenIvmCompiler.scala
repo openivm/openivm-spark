@@ -648,9 +648,10 @@ class OpenIvmCompiler private (
     val literalsRewritten = SparkFunctionShimSql.translateSparkStringLiteralEscapes(sql)
     val tokensRewritten   = SparkFunctionShimSql.rewriteDuckdbIncompatibleTokens(literalsRewritten)
     val distinctRewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(tokensRewritten)
+    val countIfRewritten  = SparkFunctionShimSql.rewriteCountIf(distinctRewritten)
     val renamedFns =
       SparkFunctionShimSql.rewriteStructAggregateInputs(
-        SparkFunctionShimSql.rewriteStructMaxBy(OpenIvmCompiler.renameSparkFunctionShimCalls(distinctRewritten))
+        SparkFunctionShimSql.rewriteStructMaxBy(OpenIvmCompiler.renameSparkFunctionShimCalls(countIfRewritten))
       )
     leftAnti.replaceAllIn(
       leftSemi.replaceAllIn(renamedFns, "SEMI JOIN"),

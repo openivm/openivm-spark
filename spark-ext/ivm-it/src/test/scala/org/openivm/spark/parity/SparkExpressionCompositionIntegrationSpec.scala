@@ -12,6 +12,32 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
   }
 
   describe("Composed Spark expression markers") {
+    it("incrementally maintains COUNT_IF in grouped aggregates and window frames") {
+      val source = "expr_comp_count_if_source"
+      sql(s"CREATE TABLE $source (id INT, group_id INT, predicate BOOLEAN) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, 1, TRUE), (2, 1, NULL), (3, 1, FALSE), (4, 2, NULL)")
+      val grouped = s"SELECT group_id, COUNT_IF(predicate) AS n FROM $source GROUP BY group_id"
+      val windowed = s"""SELECT id, group_id, COUNT_IF(predicate) OVER (PARTITION BY group_id ORDER BY id
+        | ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING) AS n FROM $source""".stripMargin
+      val views = Seq(
+        ("expr_comp_count_if_grouped", grouped, RefreshTypeCode.AggregateGroup),
+        ("expr_comp_count_if_windowed", windowed, RefreshTypeCode.WindowPartition)
+      )
+      views.foreach { case (mv, query, strategy) =>
+        sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+        assertIncremental(mv, strategy)
+        assertMvCorrect(mv, query)
+      }
+      sql(s"UPDATE $source SET predicate = FALSE WHERE id = 1")
+      sql(s"DELETE FROM $source WHERE id = 4")
+      sql(s"INSERT INTO $source VALUES (5, 1, TRUE), (6, 1, NULL), (7, 3, FALSE)")
+      views.foreach { case (mv, query, strategy) =>
+        refreshMv(mv)
+        assertIncremental(mv, strategy)
+        assertMvCorrect(mv, query)
+      }
+    }
+
     it("incrementally maintains native scalars nested between Spark expressions") {
       sql("CREATE TABLE expr_comp_scalar_source (id INT, s STRING) USING DELTA")
       sql("INSERT INTO expr_comp_scalar_source VALUES (1, 'ÄBC'), (2, NULL), (3, 'ABC')")
