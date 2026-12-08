@@ -1122,6 +1122,15 @@ object OpenIvmCompiler {
     * OpenIVM uses a catalog-qualified encoded key in its private catalog.
     */
   private[compiler] def normalizeNativeViewObjects(sql: String, nativeKey: String, viewName: String): String = {
+    // Native Spark CTAS stages can carry a per-refresh numeric suffix. Use
+    // the same local name for their definitions, references and drops.
+    val stage =
+      if (nativeKey.isEmpty) None
+      else
+        Some(
+          ("(?i)(openivm_(?:current|affected|recompute|old)_)" +
+            java.util.regex.Pattern.quote(nativeKey) + "_[0-9]+").r
+        )
     val objects = java.util.regex.Pattern
       .compile(
         """(?i)(?<![A-Za-z0-9_.`"])(?:(?:`memory`|"memory"|memory)\.(?:`main`|"main"|main)\.)?(?:`(openivm_[A-Za-z0-9_]+)`|"(openivm_[A-Za-z0-9_]+)"|(openivm_[A-Za-z0-9_]+))(?![A-Za-z0-9_`"])|(`(?:``|[^`])*`)"""
@@ -1133,9 +1142,16 @@ object OpenIvmCompiler {
       if (objects.lookingAt()) {
         val replacement = Option(objects.group(4)).getOrElse {
           val name = Option(objects.group(1)).orElse(Option(objects.group(2))).getOrElse(objects.group(3))
-          if (nativeKey.nonEmpty && nativeKey != viewName && name.endsWith(nativeKey))
-            name.stripSuffix(nativeKey) + viewName
-          else name
+          stage
+            .flatMap(_.pattern.matcher(name) match {
+              case m if m.matches() => Some(m.group(1) + viewName)
+              case _                => None
+            })
+            .getOrElse {
+              if (nativeKey.nonEmpty && nativeKey != viewName && name.endsWith(nativeKey))
+                name.stripSuffix(nativeKey) + viewName
+              else name
+            }
         }
         Some(objects.end() -> replacement)
       } else None

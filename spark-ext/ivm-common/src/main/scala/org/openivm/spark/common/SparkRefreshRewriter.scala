@@ -1239,17 +1239,22 @@ object SparkRefreshRewriter {
     case object Unknown                    extends StatementKind
   }
 
+  private val stageCreatePrefix = """(?i)^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+)?TABLE\b""".r
+  private val stageCreate       = (stageCreatePrefix.regex + """\s+(\w+)\s+AS\b""").r
+
   private def classify(stmt: String, viewLogicalName: String): StatementKind = {
-    val upper             = stmt.toUpperCase.trim
-    val affectedKeysName  = s"OPENIVM_AFFECTED_${viewLogicalName.toUpperCase}"
-    val recomputeRowsName = s"OPENIVM_RECOMPUTE_${viewLogicalName.toUpperCase}"
-    val currentName       = s"OPENIVM_CURRENT_${viewLogicalName.toUpperCase}"
-    val oldSnapshotName   = s"OPENIVM_OLD_${viewLogicalName.toUpperCase}"
-    val newSnapshotName   = s"OPENIVM_NEW_${viewLogicalName.toUpperCase}"
-    val runTempPrefix     = "OPENIVM_RUN_"
-    val runTempViewSuffix = s"_${viewLogicalName.toUpperCase}"
-    val runResultName     = s"OPENIVM_RUN_RESULT_${viewLogicalName.toUpperCase}"
-    val compactName       = s"OPENIVM_OLD_COMPACT_${viewLogicalName.toUpperCase}"
+    val upper                               = stmt.toUpperCase.trim
+    lazy val createdStage                   = stageCreate.findFirstMatchIn(upper).map(_.group(1))
+    def createsStage(name: String): Boolean = createdStage.contains(name)
+    val affectedKeysName                    = s"OPENIVM_AFFECTED_${viewLogicalName.toUpperCase}"
+    val recomputeRowsName                   = s"OPENIVM_RECOMPUTE_${viewLogicalName.toUpperCase}"
+    val currentName                         = s"OPENIVM_CURRENT_${viewLogicalName.toUpperCase}"
+    val oldSnapshotName                     = s"OPENIVM_OLD_${viewLogicalName.toUpperCase}"
+    val newSnapshotName                     = s"OPENIVM_NEW_${viewLogicalName.toUpperCase}"
+    val runTempPrefix                       = "OPENIVM_RUN_"
+    val runTempViewSuffix                   = s"_${viewLogicalName.toUpperCase}"
+    val runResultName                       = s"OPENIVM_RUN_RESULT_${viewLogicalName.toUpperCase}"
+    val compactName                         = s"OPENIVM_OLD_COMPACT_${viewLogicalName.toUpperCase}"
     // openivm-side compact_delta_view cleanup statements:
     //   1. CREATE TEMP TABLE openivm_old_compact_<view> AS SELECT ... FROM openivm_delta_<view> GROUP BY ...
     //   2. DELETE FROM openivm_delta_<view> WHERE ...
@@ -1267,16 +1272,16 @@ object SparkRefreshRewriter {
       upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $runTempPrefix") && upper.contains(s"$runTempViewSuffix AS")
     ) {
       StatementKind.RunningWindowTempCreate
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $affectedKeysName")) {
+    } else if (createsStage(affectedKeysName)) {
       // GROUP_RECOMPUTE Statement B: TEMP TABLE materialising affected group keys.
       StatementKind.GroupRecomputeAffectedCreate
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $recomputeRowsName")) {
+    } else if (createsStage(recomputeRowsName)) {
       StatementKind.GroupRecomputeRowsCreate
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $currentName")) {
+    } else if (createsStage(currentName)) {
       StatementKind.CurrentSnapshotCreate
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $oldSnapshotName")) {
+    } else if (createsStage(oldSnapshotName)) {
       StatementKind.OldSnapshotCreate
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $newSnapshotName")) {
+    } else if (createsStage(newSnapshotName)) {
       StatementKind.NewSnapshotCreate
     } else if (upper.startsWith(s"DROP TABLE IF EXISTS $runTempPrefix") && upper.contains(runTempViewSuffix)) {
       StatementKind.RunningWindowTempDrop
@@ -4052,8 +4057,7 @@ object SparkRefreshRewriter {
   }
 
   private def rewriteCreateOrReplaceTempTableAsView(stmt: String): String =
-    """(?i)CREATE\s+OR\s+REPLACE\s+TEMP\s+TABLE""".r
-      .replaceFirstIn(stmt, "CREATE OR REPLACE TEMPORARY VIEW")
+    stageCreatePrefix.replaceFirstIn(stmt, "CREATE OR REPLACE TEMPORARY VIEW")
 
   /** Rewrite a WINDOW running-suffix `openivm_run_*` TEMP TABLE create.
     *
