@@ -3017,12 +3017,13 @@ private[commands] object MvCommandHelper {
       sources: Seq[String],
       views: Seq[MvMetadata]
   ): Map[String, MvMetadata] = {
-    def key(name: String): String = {
-      val qualified = if (name.contains(".")) name else s"${spark.catalog.currentDatabase}.$name"
-      if (spark.sessionState.conf.caseSensitiveAnalysis) qualified else qualified.toLowerCase(java.util.Locale.ROOT)
-    }
-    val byName = views.iterator.map(m => key(metaName(m.name)) -> m).toMap
-    sources.iterator.flatMap(source => byName.get(key(source)).map(source -> _)).toMap
+    val byName = views.iterator.map(m => qualifiedSourceKey(spark, metaName(m.name)) -> m).toMap
+    sources.iterator.flatMap(source => byName.get(qualifiedSourceKey(spark, source)).map(source -> _)).toMap
+  }
+
+  private[commands] def qualifiedSourceKey(spark: SparkSession, name: String): String = {
+    val qualified = if (name.contains(".")) name else s"${spark.catalog.currentDatabase}.$name"
+    if (spark.sessionState.conf.caseSensitiveAnalysis) qualified else qualified.toLowerCase(java.util.Locale.ROOT)
   }
 
   /** `Some(detail)` when any upstream MV cannot feed a downstream-consumable
@@ -6428,12 +6429,11 @@ case class RefreshMaterializedViewCommand(
 
       def downstreamSourceKeysForThisMv: Set[String] = {
         if (forcedFull || initializingPolicy) return RefreshPolicyTransition.consumers(spark, previous, allMvsCached)
-        val mvShortName = name.identifier
+        val target = qualifiedSourceKey(spark, metaName(name))
         allMvsCached
           .filterNot(_.refreshPolicy == RefreshPolicy.Full)
-          .filter(other => metaName(other.name) != metaName(name))
-          .filter(_.sourceTables.exists(_.split("\\.").last == mvShortName))
-          .flatMap(_.sourceTables.filter(_.split("\\.").last == mvShortName))
+          .filter(other => qualifiedSourceKey(spark, metaName(other.name)) != target)
+          .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
           .toSet
       }
 
@@ -10636,11 +10636,11 @@ case class RefreshMaterializedViewCommand(
       }
 
       if (!meta.emitsCascadeViewDelta && !suppressNonCascadeTrigger) {
-        val upstreamShortName = name.identifier
+        val target = qualifiedSourceKey(spark, viewNameStr)
         val downstreamSourceKeys = allMvs
           .filterNot(_.refreshPolicy == RefreshPolicy.Full)
-          .filterNot(m => metaName(m.name) == viewNameStr)
-          .flatMap(_.sourceTables.filter(_.split("\\.").last == upstreamShortName))
+          .filterNot(m => qualifiedSourceKey(spark, metaName(m.name)) == target)
+          .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
           .distinct
 
         if (downstreamSourceKeys.nonEmpty) {

@@ -161,23 +161,28 @@ abstract class QualifiedSourceScenarios extends IvmParitySpecBase("qualified-sou
 
   it("keeps a strict MV and a qualified Delta source with the same name separate") {
     val source = "qualified_src_db.events_qs5"
-    val target = "events_qs5"
+    val target = "default.events_qs5"
     val query  = s"SELECT * FROM $source"
     val create = s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS $query"
     sql(s"CREATE TABLE $source(id INT, amount INT) USING DELTA")
     sql(s"INSERT INTO $source VALUES (1, 10), (2, 20)")
     val program = sql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW $target AS $query").collect().head.getString(0)
     program should include("openivm_delta_events_qs5")
-    program should include("`events_qs5`")
+    program should include("`default`.`events_qs5`")
     program should not include "__openivm_planning_mv"
+    sql(s"DROP TABLE $target")
     sql(create)
     val id = spark.sessionState.sqlParser.parseTableIdentifier(target)
     MvCatalog.lookup(spark, id).get.sourceTables shouldBe Seq(source)
     assertMvCorrect(target, query)
+    val peer = "mv_qs5_source_reader"
+    sql(s"CREATE MATERIALIZED VIEW $peer REFRESH POLICY INCREMENTAL STRICT AS $query")
     sql(s"DELETE FROM $source WHERE id = 1")
     sql(s"INSERT INTO $source VALUES (3, 30)")
     refreshMv(target)
+    refreshMv(peer)
     assertMvCorrect(target, query)
+    assertMvCorrect(peer, query)
   }
 
   it("refreshes a case-insensitive same-name MV over repeated references to its source") {
