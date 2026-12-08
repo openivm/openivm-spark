@@ -16,6 +16,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LocalRelation,
   LogicalPlan,
   OneRowRelation,
+  Sample,
   View
 }
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
@@ -69,7 +70,7 @@ private[commands] object FullSourceSnapshot {
 
   private def hasVaryingInputs(plan: LogicalPlan): Boolean =
     MvDeterminism.varyingExpressions(plan).nonEmpty || plan.collectWithSubqueries {
-      case view: View                                                             => view
+      case node @ (_: View | _: Sample)                                           => node
       case node if node.expressions.exists(_.find(changesWithoutCommit).nonEmpty) => node
     }.nonEmpty
 
