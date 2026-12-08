@@ -683,16 +683,17 @@ private[spark] object SparkExpressionPrepass {
                 val fields = gen.elementSchema.fields.toSeq
                 val arity  = fields.size
                 Some(marker(inputs, ArrayType(gen.elementSchema)) { args =>
-                  (0 until rows)
-                    .map { row =>
-                      fields.zipWithIndex
-                        .map { case (field, col) =>
-                          val value = args.lift(row * arity + col).getOrElse(s"CAST(NULL AS ${field.dataType.sql})")
-                          s"'${field.name}', $value"
-                        }
-                        .mkString("NAMED_STRUCT(", ", ", ")")
+                  def row(values: Seq[String]): String = fields.zipWithIndex
+                    .map { case (field, col) =>
+                      val value = values.lift(col).getOrElse(s"CAST(NULL AS ${field.dataType.sql})")
+                      s"'${field.name}', $value"
                     }
-                    .mkString("ARRAY(", ", ", ")")
+                    .mkString("NAMED_STRUCT(", ", ", ")")
+                  val explicitRows = args.grouped(arity).map(row).toVector
+                  val explicit     = explicitRows.mkString("ARRAY(", ", ", ")")
+                  val padding      = rows - explicitRows.size
+                  if (padding == 0) explicit
+                  else s"CONCAT($explicit, ARRAY_REPEAT(${row(Seq.empty)}, $padding))"
                 } -> fields.map(_.name))
               case _ => None
             }
