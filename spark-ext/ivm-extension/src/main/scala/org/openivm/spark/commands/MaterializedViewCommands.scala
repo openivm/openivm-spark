@@ -3564,6 +3564,11 @@ case class CreateMaterializedViewCommand(
           .copy(emitsCascadeViewDelta = true)
       )
       CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
+    } else if (qualNames.isEmpty && expressionBridge.markers.hasGeneratorProjection) {
+      authoritativeClassification = Some(
+        authoritativeFullRefreshClassification(RefreshTypeCode.SimpleProjectionName, "no_real_delta")
+      )
+      CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
     } else
       profile.timeStep(
         "create_compile_classification",

@@ -23,7 +23,9 @@ expansions; supported array expressions such as `TRANSFORM(SEQUENCE(...), ...)`
 are evaluated by Spark. A single `LATERAL VIEW` with explicit outputs can
 also use array `EXPLODE`, `POSEXPLODE`, `INLINE`, or literal-row-count `STACK`,
 including `OUTER`. This does not extend to map generators or wildcard lateral
-projections.
+projections. Constant date and integer calendars with no tracked source have
+no delta to maintain; AUTO and SHOW use the original Spark query for a full
+refresh rather than evaluating planning placeholders in DuckDB.
 
 Struct ordering keys are bridged only for bounded `MAX_BY` shapes; this is not
 a general translation of Spark struct ordering to DuckDB.

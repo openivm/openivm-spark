@@ -22,6 +22,8 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
 
   def preserveGeneratorProjection(): Unit = generatorProjection = true
 
+  def hasGeneratorProjection: Boolean = generatorProjection
+
   def dailyDateSeries(lo: String, hi: String): String = {
     dateSeries = true
     val epoch                   = "DATE '1970-01-01'"
