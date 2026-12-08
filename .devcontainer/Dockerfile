@@ -107,7 +107,7 @@ COPY --from=openivm-builder /artifacts/ /artifacts/
 RUN glibc_version="$(getconf GNU_LIBC_VERSION | cut -d" " -f2)" \
     && test "${glibc_version}" = 2.35 \
     && grep -aq 'GLIBCXX_3.4.30' /usr/lib/x86_64-linux-gnu/libstdc++.so.6 \
-    && /artifacts/duckdb --version | grep -E '^v2\.0\.0([[:space:]]|$)' \
+    && /artifacts/duckdb --version | grep -E '^v2\.0\.1([[:space:]]|$)' \
     && mkdir -p /artifacts/runtime \
     && /artifacts/duckdb -unsigned -noheader -csv -c "LOAD '/artifacts/openivm.duckdb_extension'; \
        SET openivm_files_path='/artifacts/runtime'; CREATE TABLE openivm_runtime_source(id INTEGER); \
