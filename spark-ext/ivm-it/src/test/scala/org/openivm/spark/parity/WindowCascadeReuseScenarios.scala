@@ -21,10 +21,9 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
 
   override protected def extraSparkConf: Map[String, String] =
     Map(
-      FeatureGate.WindowPartitionSingleDeleteMergeEnabledKey -> "true",
-      FeatureGate.WindowCascadeMergeEnabledKey               -> "true",
-      FeatureGate.CompileClassificationCacheEnabledKey       -> compileCacheEnabled.toString,
-      FeatureGate.QueryLogEnabledKey                         -> "true"
+      FeatureGate.WindowCascadeMergeEnabledKey         -> "true",
+      FeatureGate.CompileClassificationCacheEnabledKey -> compileCacheEnabled.toString,
+      FeatureGate.QueryLogEnabledKey                   -> "true"
     )
 
   private val ColViewName  = 1
