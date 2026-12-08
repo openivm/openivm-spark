@@ -3249,6 +3249,27 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   }
 
   describe("stripTimestampPredicate") {
+    it("removes only aliased horizons projected from a native delta scan") {
+      val nativeCutoff    = "((t15_openivm_timestamp) >= (CAST('2026-12-08 15:31:00' AS TIMESTAMP)))"
+      val qualifiedCutoff = "n.delta_openivm_timestamp > TIMESTAMP '2026-12-08 15:31:00'"
+      val userCutoff      = "((t21_openivm_timestamp) >= (CAST('2026-12-08 15:30:00' AS TIMESTAMP)))"
+      val sql =
+        """WITH t1_scan (t15_openivm_timestamp, t15_openivm_multiplicity) AS (
+          |  SELECT openivm_timestamp, openivm_multiplicity FROM openivm_delta_source
+          |), next_delta (delta_openivm_timestamp) AS (
+          |  SELECT openivm_timestamp FROM openivm_delta_other
+          |), t2_filter AS (
+          |  SELECT * FROM t1_scan WHERE """.stripMargin +
+          s"$nativeCutoff AND t15_openivm_multiplicity < 0), " +
+          s"next_filter AS (SELECT * FROM next_delta n WHERE $qualifiedCutoff) " +
+          s"SELECT * FROM t2_filter, next_filter, user_data WHERE $userCutoff"
+      val result = SparkRefreshRewriter.stripTimestampPredicate(sql)
+      result should not include nativeCutoff
+      result should not include qualifiedCutoff
+      result should include("WHERE t15_openivm_multiplicity < 0")
+      result should include(userCutoff)
+    }
+
     it("strips standalone, leading-AND, and trailing-AND timestamp predicates") {
       SparkRefreshRewriter.stripTimestampPredicate(
         "SELECT * FROM t WHERE openivm_timestamp >= '2024-01-01'::TIMESTAMP"
