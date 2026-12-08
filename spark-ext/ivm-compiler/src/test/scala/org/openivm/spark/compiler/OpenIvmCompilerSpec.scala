@@ -194,8 +194,8 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
   }
 
   it should "restore only generated object names when a source column ends with the planning alias" in {
-    val alias = "__openivm_planning_mv_0"
-    val column = s"openivm_metric$alias"
+    val alias    = "__openivm_planning_mv_0"
+    val column   = s"openivm_metric$alias"
     val compiled = CompiledRefresh(2, "SIMPLE_PROJECTION", "", "", planningViewAlias = Some(alias))
     compiled.restoreMaintenanceViewName(s"SELECT $column FROM openivm_delta_$alias", "sales") shouldBe
       s"SELECT $column FROM openivm_delta_sales"

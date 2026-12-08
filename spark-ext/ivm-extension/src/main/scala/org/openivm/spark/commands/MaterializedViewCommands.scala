@@ -3038,13 +3038,16 @@ private[commands] object MvCommandHelper {
     val qualified = qualifiedViews.iterator.map(m => qualifiedSourceKey(spark, metaName(m.name)) -> m).toMap
     val legacy    = legacyViews.iterator.map(m => nameKey(m.name.table) -> m).toMap
     sources.iterator.flatMap { source =>
-      qualified.get(qualifiedSourceKey(spark, source)).orElse {
-        if (legacy.isEmpty) None
-        else {
-          val id = MvCatalog.qualifiedName(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
-          legacy.get(nameKey(id.table)).filter(meta => MvCatalog.legacyMatches(spark, id, meta).contains(true))
+      qualified
+        .get(qualifiedSourceKey(spark, source))
+        .orElse {
+          if (legacy.isEmpty) None
+          else {
+            val id = MvCatalog.qualifiedName(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+            legacy.get(nameKey(id.table)).filter(meta => MvCatalog.legacyMatches(spark, id, meta).contains(true))
+          }
         }
-      }.map(source -> _)
+        .map(source -> _)
     }.toMap
   }
 
@@ -6144,7 +6147,7 @@ case class RefreshMaterializedViewCommand(
       // can diverge if another refresh consumes the same rows before we collect.
       if (
         !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty &&
-          stateLag.isEmpty && !staticSettingsChanged
+        stateLag.isEmpty && !staticSettingsChanged
       ) {
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
