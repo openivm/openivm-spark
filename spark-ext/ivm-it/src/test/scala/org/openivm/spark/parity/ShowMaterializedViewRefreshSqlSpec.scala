@@ -1,7 +1,7 @@
 package org.openivm.spark.parity
 
 import io.delta.tables.DeltaTable
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Encoders}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.commands.MvDryCompile
 import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
@@ -129,6 +129,10 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
       val name    = "srs_clock_calendar"
       val query   = "SELECT EXPLODE(SEQUENCE(CURRENT_DATE(), DATE_ADD(CURRENT_DATE(), 2), INTERVAL 1 DAY)) AS day"
       val program = refreshSql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ${name}_show AS $query")
+      val explained = sql(s"EXPLAIN CREATE MATERIALIZED VIEW ${name}_explain AS $query").head().getString(0)
+      val verdict = spark.read.json(spark.createDataset(Seq(explained))(Encoders.STRING)).head()
+      verdict.getAs[String]("refresh_type_name") shouldBe RefreshTypeCode.FullRefreshName
+      verdict.getAs[String]("reason") shouldBe "no_real_delta"
       sql(program.stripSuffix(";"))
       assertMvCorrect(s"${name}_show", query)
 
