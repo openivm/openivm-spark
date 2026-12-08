@@ -4053,8 +4053,12 @@ case class CreateMaterializedViewCommand(
             compiled.refreshType,
             compiled.refreshTypeName
           )
+    val staticIgnoresBinaryStyle = effectiveRefreshType == RefreshTypeCode.Static &&
+      !FullSourceSnapshot.usesBinary(analyzed) && !FullSourceSnapshot.usesBinary(physicalInitialPlan)
     val staticSettings =
-      if (effectiveRefreshType == RefreshTypeCode.Static) Some(FullSourceSnapshot.settings(spark)) else None
+      if (effectiveRefreshType == RefreshTypeCode.Static)
+        Some(FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = staticIgnoresBinaryStyle))
+      else None
     val compiledProps = initialLoadProps ++ cacheCompiledProps
     val fullSourceSnapshot =
       if (forceFull) FullSourceSnapshot.capture(spark, qualNames, physicalInitialPlan) else None
@@ -4157,7 +4161,8 @@ case class CreateMaterializedViewCommand(
       userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++ clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
-        publicOutputs.properties ++ MvMetadata.refreshPolicyProperties(refreshPolicy)
+        publicOutputs.properties ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
+        staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString)
     val now = new Timestamp(System.currentTimeMillis())
 
     val meta = MvMetadata(
@@ -4203,7 +4208,8 @@ case class CreateMaterializedViewCommand(
          ) Map("delta.enableChangeDataFeed" -> "true")
          else Map.empty[String, String]) ++
         watermarkProps +
-        (CreateRecoveryWatermarksMarker -> "true")
+        (CreateRecoveryWatermarksMarker -> "true") ++
+        staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
     val requiredDataTablePropKeys =
       requiredDataTableProps.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
     val dataTableProps =
@@ -4261,6 +4267,7 @@ case class CreateMaterializedViewCommand(
     var dataWriteMs                     = 0L
     var catalogPublicationMs            = 0L
     var reusedDeltaPath                 = false
+    var committedStaticSettings         = staticSettings
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String]      = None
@@ -4404,16 +4411,18 @@ case class CreateMaterializedViewCommand(
           if (reusedDeltaPath) CdfCreateSnapshots.verifyRecovered(spark, watermarkProps, qualNames)
           groupedInitial.foreach(_.verifySources(spark))
 
-          writtenDataTableId = Some(
-            deltaIdentityAt(spark, dataLocation)
-              .flatMap(_._1)
-              .filter(_.nonEmpty)
-              .getOrElse(
-                throw new IllegalStateException(
-                  s"Committed MV Delta path $dataLocation has no readable table ID; refusing catalog publication"
-                )
+          val (dataTableId, committedProperties) = deltaIdentityAt(spark, dataLocation)
+            .filter(_._1.exists(_.nonEmpty))
+            .getOrElse {
+              throw new IllegalStateException(
+                s"Committed MV Delta path $dataLocation has no readable table ID; refusing catalog publication"
               )
-          )
+            }
+          writtenDataTableId = dataTableId
+          // Reusing committed rows does not prove they were written under the retry's settings.
+          if (reusedDeltaPath)
+            committedStaticSettings =
+              staticSettings.flatMap(_ => committedProperties.get(FullSourceSnapshot.StaticSettingsKey))
           replaced.foreach { old =>
             replaceJournal = Some(
               MaterializedViewReplacement.detach(spark, name, old, Seq(location, dataLocation).distinct)
@@ -4570,7 +4579,7 @@ case class CreateMaterializedViewCommand(
                 lastVersion = version,
                 properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                   witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
-                  staticSettings.filterNot(_ => reusedDeltaPath).map(FullSourceSnapshot.StaticSettingsKey -> _) ++
+                  committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
                   fullSourceSnapshot
                     .filterNot(_ => reusedDeltaPath)
                     .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
@@ -6149,7 +6158,15 @@ case class RefreshMaterializedViewCommand(
       )
 
       val staticSettings =
-        if (meta.refreshType == RefreshTypeCode.Static) Some(FullSourceSnapshot.settings(spark)) else None
+        if (meta.refreshType == RefreshTypeCode.Static)
+          Some(
+            FullSourceSnapshot.settings(
+              spark,
+              ignoreBinaryOutputStyle =
+                meta.properties.get(FullSourceSnapshot.StaticIgnoresBinaryStyleKey).contains("true")
+            )
+          )
+        else None
       val staticSettingsChanged = staticSettings.exists { settings =>
         !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
       }

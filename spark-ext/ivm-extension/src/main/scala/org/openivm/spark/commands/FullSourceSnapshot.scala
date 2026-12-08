@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StructType, UserDefinedType}
 import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, SqlSettingsDigestInput}
 
 import java.security.MessageDigest
@@ -31,9 +32,11 @@ import scala.util.control.NonFatal
   * its rows can depend on, recorded after each recompute.
   */
 private[commands] object FullSourceSnapshot {
-  val Key               = "_ivm_full_source_snapshot"
-  val StaticSettingsKey = "_ivm_static_settings"
-  private val json      = new ObjectMapper()
+  val Key                          = "_ivm_full_source_snapshot"
+  val StaticSettingsKey            = "_ivm_static_settings"
+  val StaticIgnoresBinaryStyleKey  = "_ivm_static_ignores_binary_style"
+  private val BinaryOutputStyleKey = "spark.sql.binaryOutputStyle"
+  private val json                 = new ObjectMapper()
 
   final case class Source(name: String, path: String, tableId: String, version: Long)
   final case class Snapshot(settings: String, sources: Seq[Source])
@@ -46,14 +49,33 @@ private[commands] object FullSourceSnapshot {
     * session time zone, ANSI mode, parser and datetime policies, ...), so changing any of them
     * forces a recompute.
     */
-  def settings(spark: SparkSession): String = {
+  def settings(spark: SparkSession, ignoreBinaryOutputStyle: Boolean = false): String = {
     val sql = SqlSettingsDigestInput(spark).toVector
       .filter { case (key, _) =>
-        key.startsWith("spark.sql.") && !tuningPrefixes.exists(key.startsWith)
+        key.startsWith("spark.sql.") && !tuningPrefixes.exists(key.startsWith) &&
+        (!ignoreBinaryOutputStyle || key != BinaryOutputStyleKey)
       }
       .sortBy(_._1)
     val encoded = json.writeValueAsBytes(sql.map { case (key, value) => Array(key, value) }.toArray)
     spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
+  }
+
+  // The Spark SQL CLI lazily sets this display knob, but CSV/XML expressions can use it to produce rows.
+  def usesBinary(plan: LogicalPlan): Boolean = {
+    def containsBinary(dataType: DataType): Boolean = dataType match {
+      case BinaryType              => true
+      case ArrayType(element, _)   => containsBinary(element)
+      case MapType(key, value, _)  => containsBinary(key) || containsBinary(value)
+      case struct: StructType      => struct.fields.exists(field => containsBinary(field.dataType))
+      case udt: UserDefinedType[_] => containsBinary(udt.sqlType)
+      case _                       => false
+    }
+    plan.collectWithSubqueries {
+      case node
+          if node.output.exists(attr => containsBinary(attr.dataType)) ||
+            node.expressions.exists(_.exists(expr => expr.resolved && containsBinary(expr.dataType))) =>
+        node
+    }.nonEmpty
   }
 
   /** A user-defined function, or a value Spark reads from the session rather than from a source: its
