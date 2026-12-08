@@ -1241,11 +1241,14 @@ object SparkRefreshRewriter {
 
   private val stageCreatePrefix = """(?i)^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+)?TABLE\b""".r
   private val stageCreate       = (stageCreatePrefix.regex + """\s+(\w+)\s+AS\b""").r
+  private val stageDrop         = """(?i)^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(\w+)$""".r
 
   private def classify(stmt: String, viewLogicalName: String): StatementKind = {
     val upper                               = stmt.toUpperCase.trim
     lazy val createdStage                   = stageCreate.findFirstMatchIn(upper).map(_.group(1))
     def createsStage(name: String): Boolean = createdStage.contains(name)
+    lazy val droppedStage                   = stageDrop.findFirstMatchIn(upper).map(_.group(1))
+    def dropsStage(name: String): Boolean   = droppedStage.contains(name)
     val affectedKeysName                    = s"OPENIVM_AFFECTED_${viewLogicalName.toUpperCase}"
     val recomputeRowsName                   = s"OPENIVM_RECOMPUTE_${viewLogicalName.toUpperCase}"
     val currentName                         = s"OPENIVM_CURRENT_${viewLogicalName.toUpperCase}"
@@ -1285,17 +1288,14 @@ object SparkRefreshRewriter {
       StatementKind.NewSnapshotCreate
     } else if (upper.startsWith(s"DROP TABLE IF EXISTS $runTempPrefix") && upper.contains(runTempViewSuffix)) {
       StatementKind.RunningWindowTempDrop
-    } else if (upper.startsWith(s"DROP TABLE IF EXISTS $affectedKeysName")) {
+    } else if (dropsStage(affectedKeysName)) {
       // GROUP_RECOMPUTE Statement E: cleanup of the affected-keys scratch object.
       StatementKind.GroupRecomputeAffectedDrop
-    } else if (upper.startsWith(s"DROP TABLE IF EXISTS $recomputeRowsName")) {
+    } else if (dropsStage(recomputeRowsName)) {
       StatementKind.GroupRecomputeRowsDrop
-    } else if (upper.startsWith(s"DROP TABLE IF EXISTS $currentName")) {
+    } else if (dropsStage(currentName)) {
       StatementKind.CurrentSnapshotDrop
-    } else if (
-      upper.startsWith(s"DROP TABLE IF EXISTS $oldSnapshotName") ||
-      upper.startsWith(s"DROP TABLE IF EXISTS $newSnapshotName")
-    ) {
+    } else if (dropsStage(oldSnapshotName) || dropsStage(newSnapshotName)) {
       StatementKind.SnapshotDrop
     } else if (
       upper.contains(s"INSERT INTO OPENIVM_DELTA_${viewLogicalName.toUpperCase}") &&

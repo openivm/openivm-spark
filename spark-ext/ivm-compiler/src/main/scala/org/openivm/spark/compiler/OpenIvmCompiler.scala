@@ -1163,7 +1163,7 @@ object OpenIvmCompiler {
       if (nativeKey.isEmpty) None
       else
         Some(
-          ("(?i)(openivm_(?:current|affected|recompute|old)_)" +
+          ("(?i)(openivm_(?:current|affected|recompute|old|new)_)" +
             java.util.regex.Pattern.quote(nativeKey) + "_[0-9]+").r
         )
     val objects = java.util.regex.Pattern

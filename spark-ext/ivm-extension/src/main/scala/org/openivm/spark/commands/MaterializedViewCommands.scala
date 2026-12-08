@@ -10102,7 +10102,7 @@ case class RefreshMaterializedViewCommand(
     val ident = """(?:`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val createRe =
       ("""(?is)^\s*CREATE\s+OR\s+REPLACE\s+TEMPORARY\s+VIEW\s+(""" + ident +
-        """)\s+AS\s+SELECT\s+DISTINCT\b""").r
+        """)\s+AS\b""").r
     createRe
       .findFirstMatchIn(sql)
       .map(m => stripSqlIdent(m.group(1)))
