@@ -124,6 +124,14 @@ object LptsSparkDialect {
 
   private val BareWhereParenRe = """(?i)WHERE\s+\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)""".r
 
+  private val MarkIdentifier = "(?:[a-z_][a-z0-9_$]*|`(?:``|[^`])+`)"
+  private val MarkColumn     = s"(?:$MarkIdentifier\\s*\\.\\s*)?$MarkIdentifier"
+  private val ScalarMarkJoin = (
+    "(?i)__mark_join_marker\\s+FROM\\s+(" + MarkIdentifier + ")\\s+JOIN\\s+BY\\s*\\(\\s*TYPE\\s+MARK\\s*\\)\\s+(" +
+      MarkIdentifier + ")\\s+ON\\s*\\(\\s*\\(\\s*(" + MarkColumn + ")\\s*\\)\\s*=\\s*\\(\\s*(" +
+      MarkColumn + ")\\s*\\)\\s*\\)(?=\\s*(?:[);]|$))"
+  ).r.pattern
+
   // ── Public API ───────────────────────────────────────────────────────────────
 
   /** Run all post-processing passes in order.
@@ -161,7 +169,28 @@ object LptsSparkDialect {
       SparkFunctionShimSql.restoreNativeOperatorCalls(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
     val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(nativeCalls)))
     val translated  = rewriteBareBackslashLiterals(rewriteTrimTwoArg(rewriteNativeInfinityAndTrim(identifiers)))
-    deduplicateAntiJoinProjectionInputs(rewriteParenthesizedBareWhere(translated))
+    deduplicateAntiJoinProjectionInputs(rewriteParenthesizedBareWhere(rewriteScalarMarkJoins(translated)))
+  }
+
+  /** Native scalar equality MARK joins from stored recompute queries express IN, not
+    * EXISTS: the mark can be NULL and duplicate matches must not multiply the left row.
+    */
+  private def rewriteScalarMarkJoins(sql: String): String = {
+    if (!sql.contains("__mark_join_marker")) return sql
+    val matcher = ScalarMarkJoin.matcher(sql)
+    SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      if (
+        sql.charAt(i) == '_' &&
+        (i == 0 || !(sql.charAt(i - 1).isLetterOrDigit || "_$.".contains(sql.charAt(i - 1)))) &&
+        matcher.region(i, sql.length).lookingAt()
+      ) {
+        val left     = matcher.group(1)
+        val right    = matcher.group(2)
+        val leftKey  = matcher.group(3)
+        val rightKey = matcher.group(4)
+        Some(matcher.end() -> s"($leftKey IN (SELECT $rightKey FROM $right)) AS __mark_join_marker FROM $left")
+      } else None
+    }
   }
 
   // Native SQL can request physical materialization for large generated CTEs.
