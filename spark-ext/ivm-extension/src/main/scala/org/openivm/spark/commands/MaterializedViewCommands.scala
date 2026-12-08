@@ -8465,6 +8465,8 @@ case class RefreshMaterializedViewCommand(
                           )
                           val owner = actionOwnership(qOrder, "fused_action", actionLineage)
                           // The action fills the scratch cache, so its plan summary describes the view delta.
+                          // A global aggregate has one row: collect() runs the action's own plan, which is then
+                          // summarized after the step's timer stops without planning or running anything.
                           val (stats, _) = profile.timeObservedStepWith(
                             "execute_refresh_sql_attempt",
                             s"statement=1;query_log_order=$qOrder;attempt=0;stmt_kind=view_delta_ctas;" +
@@ -8481,9 +8483,9 @@ case class RefreshMaterializedViewCommand(
                                   count(when(weight === lit(0), lit(1))),
                                   count(when(weight =!= lit(1), lit(1)))
                                 )
-                              (action.head(), action)
+                              (action.collect().head, action.queryExecution.executedPlan)
                             }
-                          } { case (_, action) => PhysicalPlanSummary.describe(action.queryExecution.executedPlan) }
+                          } { case (_, executed) => PhysicalPlanSummary.describe(executed) }
                           val rows        = stats.getLong(0)
                           val hasRetracts = stats.getLong(1) != 0L
                           val allPositive = !hasRetracts && stats.getLong(2) == 0L

@@ -21,7 +21,8 @@ import java.security.MessageDigest
   *
   * The plan is read through adaptive plans, query stages, subqueries and the plans of cached relations
   * it scanned, so an action over a freshly cached result describes the work that filled the cache.
-  * Reused exchanges are counted once. `join_shape` hashes the join strategies and build sides in plan
+  * Reused exchanges are counted once. Only an executed plan and its metrics are read: nothing is planned
+  * or run. `join_shape` hashes the join strategies and build sides in plan
   * order, so two runs of the same statement compare with one value.
   */
 private[commands] object PhysicalPlanSummary {

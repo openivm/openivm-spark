@@ -44,13 +44,14 @@ object DeltaCommitClassifier {
 
   def classify(spark: SparkSession, tableNameOrPath: String, lastConsumedVersion: Long): BatchVerdict = {
     val deltaLog = deltaLogFor(spark, tableNameOrPath)
-    val latest   = deltaLog.update().version
+    val snapshot = deltaLog.update()
+    val latest   = snapshot.version
     if (lastConsumedVersion >= latest) Noop
-    else {
-      val changes =
-        deltaLog.getChanges(lastConsumedVersion + 1L, failOnDataLoss = false).filter(_._1 <= latest).toVector
-      changes.map { case (_, actions) => classifyCommit(actions) }.foldLeft(Noop: BatchVerdict)(combine)
-    }
+    else
+      DeltaCommitSummaries
+        .range(deltaLog, snapshot.metadata.id, lastConsumedVersion + 1L, latest)
+        .map(_._2.verdict)
+        .foldLeft(Noop: BatchVerdict)(combine)
   }
 
   def classifyShape(spark: SparkSession, tableNameOrPath: String, lastConsumedVersion: Long): DeltaShape =

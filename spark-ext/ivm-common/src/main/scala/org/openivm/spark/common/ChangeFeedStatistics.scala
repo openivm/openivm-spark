@@ -4,7 +4,6 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, Row, SQLContext, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, RemoveFile}
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -19,8 +18,8 @@ import scala.util.control.NonFatal
   * (larger than any table) and never treats a delta as the small side of a join, a broadcast candidate or
   * a runtime-filter source. [[sized]] gives each change-feed scan the bytes of the files it reads: the
   * change-data files of commits that wrote them, else the data files the commit added and removed. Those
-  * sizes come from the commit actions of the version range, the same actions the scan reads, so no data
-  * file is opened or listed.
+  * sizes come from [[DeltaCommitSummaries]], which commit classification already loaded for the range, so
+  * no data file is opened or listed and the log is not read again.
   */
 private[spark] object ChangeFeedStatistics {
 
@@ -63,27 +62,17 @@ private[spark] object ChangeFeedStatistics {
     case _                                                  => false
   }
 
-  /** Bytes a change feed reads for the commits of `changes`, or None when a removed file has no size. */
-  private[common] def bytes(changes: Iterator[(Long, Seq[Action])]): Option[Long] =
-    changes.foldLeft(Option(0L)) { case (total, (_, actions)) =>
-      val cdc = actions.collect { case f: AddCDCFile => f.size }
-      val commit =
-        if (cdc.nonEmpty) Some(cdc.sum)
-        else {
-          val added   = actions.collect { case f: AddFile if f.dataChange => f.size }.sum
-          val removed = actions.collect { case f: RemoveFile if f.dataChange => f.size }
-          if (removed.forall(_.isDefined)) Some(added + removed.flatten.sum) else None
-        }
-      for (t <- total; c <- commit) yield t + c
-    }
-
+  /** Bytes the scan reads, from the commit summaries refresh planning already loaded for its range. */
   private def estimate(relation: CDCReader.DeltaCDFRelation): Option[Long] =
     for {
       start <- relation.startingVersion
       end   <- relation.endingVersion
       if end >= start
-      log = relation.snapshotWithSchemaMode.snapshot.deltaLog
-      size <- bytes(log.getChanges(start, failOnDataLoss = false).takeWhile(_._1 <= end))
+      snapshot = relation.snapshotWithSchemaMode.snapshot
+      commits  = DeltaCommitSummaries.range(snapshot.deltaLog, snapshot.metadata.id, start, end)
+      size <- commits.foldLeft(Option(0L)) { case (total, (_, commit)) =>
+        for (t <- total; c <- commit.changeFeedBytes) yield t + c
+      }
     } yield {
       val factor = relation.sqlContext.sparkSession.sessionState.conf.fileCompressionFactor
       math.max(1L, (size * factor).toLong)

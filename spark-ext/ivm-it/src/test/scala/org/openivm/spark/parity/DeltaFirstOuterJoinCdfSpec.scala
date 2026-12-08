@@ -11,16 +11,16 @@ import org.apache.spark.sql.execution.RowDataSourceScanExec
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.{ChangeFeedStatistics, MvProjectionSource}
+import org.openivm.spark.common.{ChangeFeedStatistics, DeltaCommitSummaries, FeatureGate, MvProjectionSource}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Exact bags and applicability for joining delta rows before unchanged outer joins. */
 class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-join") with CdfMode {
   private val RuleName = "org.openivm.spark.optimizer.DeltaFirstOuterJoinRule"
 
-  // The benchmark writes refresh deletes through deletion vectors.
+  // The benchmark writes refresh deletes through deletion vectors and profiles refreshes.
   override protected def extraSparkConf: Map[String, String] =
-    Map("spark.openivm.delta.enableDeletionVectors" -> "true")
+    Map("spark.openivm.delta.enableDeletionVectors" -> "true", FeatureGate.ProfileRefreshKey -> "true")
   private val Excluded = "spark.sql.optimizer.excludedRules"
 
   private def register(name: String, schema: StructType, rows: Seq[Row]): Unit =
@@ -195,6 +195,27 @@ class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-jo
           s"INNER JOIN df_paths_sz b ON s.v = b.path) d INNER JOIN ($tree) j ON d.k = j.registry_key",
         rewrites = true
       )
+    }
+
+    it("reads each changed source's commit log once per refresh") {
+      sql("CREATE TABLE df_once_a(k BIGINT, v STRING) USING DELTA")
+      sql("CREATE TABLE df_once_b(k BIGINT, w STRING) USING DELTA")
+      sql("INSERT INTO df_once_a VALUES (1, 'a'), (2, 'b')")
+      sql("INSERT INTO df_once_b VALUES (1, 'x'), (2, 'y')")
+      val query = "SELECT a.k, a.v, b.w FROM df_once_a a JOIN df_once_b b ON a.k = b.k"
+      sql(s"CREATE MATERIALIZED VIEW df_once_mv AS $query")
+      sql("INSERT INTO df_once_a VALUES (3, 'c')")
+      sql("INSERT INTO df_once_b VALUES (3, 'z')")
+      sql("DELETE FROM df_once_b WHERE k = 1")
+      val before = DeltaCommitSummaries.logReads
+      refreshMv("df_once_mv")
+      // Commit classification and the change-feed size estimate share one read per source.
+      DeltaCommitSummaries.logReads - before shouldBe 2L
+      val profile = sql("SHOW OPENIVM REFRESH PROFILE").collect().filter(_.getString(1).contains("df_once_mv"))
+      withClue(profile.map(_.mkString("|")).mkString("\n")) {
+        profile.count(_.getString(4) == "cdf_commit_classify") shouldBe 2
+      }
+      assertMvCorrect("df_once_mv", query)
     }
 
     it("plans a sized change feed as the broadcast side of a join with a larger table") {
