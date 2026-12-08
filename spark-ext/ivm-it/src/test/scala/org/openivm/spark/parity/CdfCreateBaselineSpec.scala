@@ -81,6 +81,22 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
     } finally spark.conf.set(zoneKey, originalZone)
   }
 
+  it("keeps a source-free STRICT window view unchanged across binary display settings") {
+    val name     = "cdf_create_static_window"
+    val body     = "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM VALUES (1), (2) AS t(id)"
+    val key      = "spark.sql.binaryOutputStyle"
+    val original = spark.conf.getOption(key)
+    try {
+      spark.conf.set(key, "HEX")
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+      val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
+      spark.conf.set(key, "UTF-8")
+      refreshMv(name)
+      assert(DeltaTable.forPath(spark, meta.location).history(1).select("version").head().getLong(0) == meta.lastVersion)
+      assertMvCorrect(name, body)
+    } finally original.fold(spark.conf.unset(key))(spark.conf.set(key, _))
+  }
+
   it("observes CREATE data and its captured CDF baseline under an intervening commit") {
     sql("CREATE TABLE cdf_create_race_src (k INT) USING DELTA").collect()
     sql("INSERT INTO cdf_create_race_src VALUES (1)").collect()

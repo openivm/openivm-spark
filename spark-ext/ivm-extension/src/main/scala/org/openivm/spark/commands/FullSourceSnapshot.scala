@@ -10,7 +10,9 @@ import org.apache.spark.sql.catalyst.expressions.{
   CurrentUser,
   Expression,
   Sha2,
-  UserDefinedExpression
+  UserDefinedExpression,
+  WindowFrame,
+  WindowSpecDefinition
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationRef,
@@ -80,6 +82,8 @@ private[commands] object FullSourceSnapshot {
           case other                                                                          => other
         }
         binaryExpression(input) || binaryExpression(hash.right)
+      case _: WindowSpecDefinition | _: WindowFrame =>
+        expr.children.exists(binaryExpression)
       case other =>
         (other.resolved && containsBinary(other.dataType)) || other.children.exists(binaryExpression)
     }
