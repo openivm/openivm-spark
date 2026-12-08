@@ -2749,20 +2749,19 @@ private[commands] object MvCommandHelper {
 
   def restoreSparkInitialLoad(
       compiled: CompiledRefresh,
-      bridge: SparkExpressionPrepass.Prepared,
-      request: CompileRequest
+      bridge: => SparkExpressionPrepass.Prepared,
+      request: => CompileRequest
   ): String =
     if (compiled.initialLoadSql.isEmpty) ""
     else {
       val translated = org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
-      bridge.markers.resetSeen()
+      val markers    = bridge.markers
+      markers.resetSeen()
       try {
-        val restored = bridge.markers.restore(translated)
-        bridge.markers.requireAllSeen(excludePublicationHaving =
-          compiled.refreshType == RefreshTypeCode.AggregateHaving
-        )
+        val restored = markers.restore(translated)
+        markers.requireAllSeen(excludePublicationHaving = compiled.refreshType == RefreshTypeCode.AggregateHaving)
         OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)
-      } finally bridge.markers.resetSeen()
+      } finally markers.resetSeen()
     }
 
   /** Verify that the extracted suffix resolves against the compiler's unlimited

@@ -72,6 +72,18 @@ abstract class TopKScenarios extends IvmParitySpecBase("top-k") {
     }
   }
 
+  it("runs an explicit FULL Top-K from the original Spark query") {
+    val src   = "topk_policy_full_src"
+    val mv    = "topk_policy_full_mv"
+    val query = s"SELECT id FROM $src ORDER BY id LIMIT 1"
+    sql(s"CREATE TABLE $src (id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (2), (3)")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY FULL AS $query")
+    assertMvCorrect(mv, query)
+    sql(s"INSERT INTO $src VALUES (1)")
+    refreshMv(mv)
+    assertMvCorrect(mv, query)
+  }
   it("keeps an incremental Top-K ordered by a restored directional TRIM expression") {
     sql("CREATE TABLE topk_trim_src (id INT, s STRING) USING DELTA")
     sql("INSERT INTO topk_trim_src VALUES (1, 'xax'), (2, 'xbx'), (3, 'xcx')")
