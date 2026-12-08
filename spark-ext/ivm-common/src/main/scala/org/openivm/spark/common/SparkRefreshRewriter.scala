@@ -2512,6 +2512,9 @@ object SparkRefreshRewriter {
     sql.length
   }
 
+  private val TimestampScanAlias =
+    """(?i)\bt[0-9]++_scan\s*\(\s*`?(t[0-9]++_openivm_timestamp)`?(?:\s*,[^()]*+)?\)\s*AS\s*\(\s*SELECT\s+`?openivm_timestamp`?(?:\s*,[^()]*?)?\s+FROM\s+(?:(?:`?memory`?\.)?`?main`?\.)?`?openivm_delta_\w++`?(?![\w.`])""".r
+
   /** Strip `openivm_timestamp [op] <refresh horizon>` predicates that openivm
     * emits at the source-scan level.  The Spark-side staging catalog already
     * controls which staging Delta paths are visible, so the inner timestamp
@@ -2528,11 +2531,15 @@ object SparkRefreshRewriter {
     *      — strip only the `openivm_timestamp … AND ` prefix.
     */
   private[spark] def stripTimestampPredicate(sql: String): String = {
-    // The column can be optionally qualified with a table alias prefix
-    // (e.g. `d.openivm_timestamp` in the AGGREGATE_GROUP retract companion
-    // emitted by openivm when `force_view_delta_cascade=true`).
-    val column = "(?<![\\w`])(?:`?\\w++`?\\s*\\.\\s*)?`?openivm_timestamp`?"
-    val qcol   = "(?:\\(\\s*+" + column + "\\s*+\\)|" + column + ")"
+    val scanAliases = TimestampScanAlias
+      .findAllMatchIn(sql)
+      .map(_.group(1).toLowerCase(java.util.Locale.ROOT))
+      .toSet
+    // Native affected-key CTEs alias the timestamp projected from the staging delta.
+    val timestampColumn = "(?:t[0-9]++_)?openivm_timestamp"
+    val column          = "(?<![\\w`])(?:`?\\w++`?\\s*\\.\\s*)?`?" + timestampColumn + "`?"
+    val columnName      = ("(?i)(?<![\\w`])(?:`?\\w++`?\\s*\\.\\s*)?`?(" + timestampColumn + ")`?(?![\\w`])").r
+    val qcol            = "(?:\\(\\s*+" + column + "\\s*+\\)|" + column + ")"
     val tsLiteral = "(?:'[^']*+'::\\s*+TIMESTAMP|TIMESTAMP\\s++'[^']*+'|" +
       "CAST\\s*+\\(\\s*+'[^']*+'\\s++AS\\s++TIMESTAMP\\s*+\\))"
     val metadataTable =
@@ -2599,7 +2606,14 @@ object SparkRefreshRewriter {
         input,
         m =>
           java.util.regex.Matcher.quoteReplacement(
-            if (protectedChars(m.start)) m.matched else replacement
+            if (
+              protectedChars(m.start) ||
+              !columnName.findFirstMatchIn(m.matched).exists { matching =>
+                val name = matching.group(1)
+                name.equalsIgnoreCase("openivm_timestamp") || scanAliases(name.toLowerCase(java.util.Locale.ROOT))
+              }
+            ) m.matched
+            else replacement
           )
       )
     }
