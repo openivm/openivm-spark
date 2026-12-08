@@ -127,6 +127,105 @@ class MvCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with BeforeAndAfte
     MvCatalog.lookup(spark, pending.name) shouldBe None
   }
 
+  it("prepares shards and dependency entries in the background without publishing the view") {
+    val meta     = sampleMeta("async_prepared", Seq("async_orders", "async_items"))
+    val prepared = MvCatalog.prepareCreateAsync(spark, meta.name, meta.sourceTables)
+    prepared.await() should be >= 0L
+    meta.sourceTables.foreach { source =>
+      Files.exists(Paths.get(OpenIvmStatePaths.sourceDependencyDbPath(spark, source)).resolve("CURRENT")) shouldBe true
+      MvCatalog.viewsForSource(spark, source) shouldBe empty
+    }
+    MvCatalog.lookup(spark, meta.name) shouldBe None
+    MvCatalog.list(spark) shouldBe empty
+
+    val serializedName = meta.name.database.fold(meta.name.identifier)(db => s"$db.${meta.name.identifier}")
+    val sourceDbs = meta.sourceTables.map(source =>
+      OpenIvmRocksDBRegistry.getOrOpen(
+        spark,
+        OpenIvmStatePaths.sourceDependencyDbPath(spark, source),
+        OpenIvmStatePaths.SourceDependencyColumnFamilies
+      )
+    )
+    val perMvDb = OpenIvmRocksDBRegistry.getOrOpen(
+      spark,
+      OpenIvmStatePaths.perMvDbPath(spark, serializedName),
+      OpenIvmStatePaths.PerMvColumnFamilies
+    )
+    val syncs = new AtomicInteger(0)
+    try {
+      (perMvDb +: sourceDbs).foreach(_.setBeforeSyncWalHookForTesting(() => syncs.incrementAndGet()))
+      MvCatalog.upsert(spark, meta)
+      // The dependency entries are already durable; publication commits only the view shard.
+      syncs.get() shouldBe 1
+    } finally (perMvDb +: sourceDbs).foreach(_.setBeforeSyncWalHookForTesting(() => ()))
+    MvCatalog.lookup(spark, meta.name) shouldBe Some(meta)
+    meta.sourceTables.foreach(source => MvCatalog.viewsForSource(spark, source).map(_.name) shouldBe Seq(meta.name))
+  }
+
+  it("adopts legacy dependents when background preparation creates a source shard") {
+    val source = "async_legacy_orders"
+    val legacy = sampleMeta("async_legacy", Seq(source))
+    MvCatalog.upsert(spark, legacy)
+    val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+    OpenIvmRocksDBRegistry.closeAndDelete(path)(p => deleteDir(new File(p)))
+    val pending = sampleMeta("async_pending", Seq(source))
+    MvCatalog.prepareCreateAsync(spark, pending.name, pending.sourceTables).await()
+    Files.exists(Paths.get(path).resolve("CURRENT")) shouldBe true
+    MvCatalog.viewsForSource(spark, source).map(_.name) shouldBe Seq(legacy.name)
+    MvCatalog.lookup(spark, pending.name) shouldBe None
+
+    MvCatalog.upsert(spark, pending)
+    MvCatalog.viewsForSource(spark, source).map(_.name).sortBy(_.identifier) shouldBe Seq(legacy.name, pending.name)
+  }
+
+  it("commits a CDF advance and its consumed watermarks together when they share the view shard") {
+    val entry          = sampleMeta("cdf_finalize", Seq("cdf_finalize_source"))
+    val serializedName = entry.name.database.fold(entry.name.identifier)(db => s"$db.${entry.name.identifier}")
+    MvCatalog.upsert(spark, entry)
+    val perMvDb = OpenIvmRocksDBRegistry.getOrOpen(
+      spark,
+      OpenIvmStatePaths.perMvDbPath(spark, serializedName),
+      OpenIvmStatePaths.PerMvColumnFamilies
+    )
+    val syncs = new AtomicInteger(0)
+    try {
+      perMvDb.setBeforeSyncWalHookForTesting(() => syncs.incrementAndGet())
+      MvCatalog.advanceStoredWithCdfWatermarksAndConsumed(
+        spark,
+        entry.name,
+        serializedName,
+        7L,
+        Map("cdf_finalize_source" -> 12L),
+        Map("cdf_finalize_source" -> 12L)
+      ) shouldBe true
+      syncs.get() shouldBe 1
+      // A version that does not advance still records consumption, as the separate writes did.
+      MvCatalog.advanceStoredWithCdfWatermarksAndConsumed(
+        spark,
+        entry.name,
+        serializedName,
+        7L,
+        Map("cdf_finalize_source" -> 30L),
+        Map("cdf_finalize_source" -> 15L)
+      ) shouldBe true
+    } finally perMvDb.setBeforeSyncWalHookForTesting(() => ())
+    val updated = MvCatalog.lookup(spark, entry.name).get
+    updated.lastVersion shouldBe 7L
+    updated.changeWatermarks("cdf_finalize_source") shouldBe ChangeWatermark.DeltaVersion(12L)
+    CdfWatermarkCatalog.get(spark, serializedName, "cdf_finalize_source") shouldBe Some(15L)
+
+    MvCatalog.advanceStoredWithCdfWatermarksAndConsumed(
+      spark,
+      entry.name,
+      "db.other_view",
+      8L,
+      Map("cdf_finalize_source" -> 20L),
+      Map("cdf_finalize_source" -> 20L)
+    ) shouldBe false
+    MvCatalog.lookup(spark, entry.name).get.lastVersion shouldBe 7L
+    CdfWatermarkCatalog.get(spark, serializedName, "cdf_finalize_source") shouldBe Some(15L)
+  }
+
   // ---------------------------------------------------------------------------
   // Test 1: ensureTables is idempotent
   // ---------------------------------------------------------------------------

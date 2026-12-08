@@ -781,7 +781,7 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     */
   private[rocksdb] def withNativeHandle[A](operation: String)(body: => A): A =
     operation match {
-      case "with_batch" | "compact_range" =>
+      case "with_batch" | "append_unsynced" | "compact_range" =>
         OpenIvmStateBarrier.withDbMutation(normalizedDbPath) { withNativeHandleUnderBarrier(operation)(body) }
       case _ => OpenIvmStateBarrier.withDbOperation(normalizedDbPath) { withNativeHandleUnderBarrier(operation)(body) }
     }
@@ -916,6 +916,28 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       batch.close()
     }
   }
+
+  /** Writes one RocksDB batch without the logical-transaction undo log, the
+    * manifest version, or a WAL fsync. Only for append-only diagnostics, such as
+    * refresh profiles, that need neither cross-batch atomicity nor power-loss
+    * durability. The batch applies atomically; with the WAL enabled it survives
+    * a process crash, and the next synced commit or flush makes it durable.
+    */
+  def appendUnsynced(columnFamily: String, rows: Seq[(Array[Byte], Array[Byte])]): Unit =
+    if (rows.nonEmpty) withNativeHandle("append_unsynced") {
+      val batch = new WriteBatch()
+      val stats = new BatchStats
+      try {
+        stats.touch(columnFamily)
+        rows.foreach { case (key, value) =>
+          val bytes = key.length.toLong + value.length.toLong
+          batch.put(cf(columnFamily), key, value)
+          stats.add(bytes)
+          OpenIvmMetrics.recordColumnFamilyWrite(columnFamily, bytes)
+        }
+        writePhysicalBatch(batch, stats, syncWalWrite = false)
+      } finally batch.close()
+    }
 
   /** Keep this database's native handle open for one short, logical catalog
     * operation. Nested reads, scans, and batches reuse the handle and the

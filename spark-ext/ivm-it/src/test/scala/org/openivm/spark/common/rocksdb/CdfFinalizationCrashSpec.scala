@@ -10,7 +10,14 @@ import java.util.concurrent.TimeUnit
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.commands.RefreshSqlLog
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshSqlLogRow, RefreshTypeCode}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  FeatureGate,
+  MvCatalog,
+  OpenIvmStatePaths,
+  RefreshSqlLogRow,
+  RefreshTypeCode
+}
 import org.openivm.spark.telemetry.BoundedTelemetryRuntime
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -83,7 +90,7 @@ private[rocksdb] object CdfFinalizationCrashProbe {
     }
     def lines(path: Path): Vector[String] = Files.readAllLines(path, UTF_8).asScala.toVector
     val receipt                           = root.resolve("before-crash")
-    val marker                            = root.resolve("in-watermark-put")
+    val marker                            = root.resolve("in-finalize-commit")
     try {
       if (phase == "crash") {
         sql(s"CREATE TABLE $base(k INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
@@ -118,13 +125,19 @@ private[rocksdb] object CdfFinalizationCrashProbe {
           ).asJava,
           UTF_8
         )
-        OpenIvmRocksDBRegistry.setAfterSlotSelectionHookForTesting { _ =>
+        // The catalog advance and the consumed watermark share one RocksDB commit;
+        // die immediately after it publishes, before anything else finalizes.
+        val mvDb = OpenIvmRocksDBRegistry.getOrOpen(
+          spark,
+          OpenIvmStatePaths.perMvDbPath(spark, mv),
+          OpenIvmStatePaths.PerMvColumnFamilies
+        )
+        mvDb.setAfterManifestHookForTesting { () =>
           val stack = Thread.currentThread().getStackTrace.toVector
           def frame(owner: String, method: String): Boolean =
             stack.exists(f => f.getClassName.contains(owner) && f.getMethodName.contains(method))
           if (
-            frame("RocksDbCdfWatermarkBackend", "putAll") &&
-            frame("CdfChangePropagation", "markConsumed") &&
+            frame("RocksDbMvCatalogBackend", "advanceWithCdfWatermarksAndConsumed") &&
             stack.exists(_.getMethodName.contains("postRefreshCleanup"))
           ) {
             val (log, rows) = activeRefreshLog()
@@ -144,7 +157,7 @@ private[rocksdb] object CdfFinalizationCrashProbe {
               event.path("event_type").asText() == "phase_started" &&
                 event.path("refresh_id").asText() == log.refreshId &&
                 event.path("request_id").asText() == "cdf-crash-live" &&
-                event.path("phase").asText() == "finalize_mark_consumed"
+                event.path("phase").asText() == "finalize_catalog_advance"
             )
             require(starts.size == 1, "the running refresh did not publish its correlated phase start")
             require(
@@ -188,12 +201,15 @@ private[rocksdb] object CdfFinalizationCrashProbe {
         require(liveMv > oldMv, "refresh did not commit MV data before the crash")
         require(metadata.refreshType != RefreshTypeCode.FullRefresh)
         require(metadata.lastVersion == liveMv, "catalog advance was not durable after the crash")
-        val expectedBefore = if (firstRefresh) None else Some(oldOffset)
-        require(CdfWatermarkCatalog.get(spark, mv, source) == expectedBefore, "watermark advanced before the crash")
+        require(oldOffset < pendingOffset)
+        val expectedAfter = Some(pendingOffset)
+        require(
+          CdfWatermarkCatalog.get(spark, mv, source) == expectedAfter,
+          "the finalize commit advanced the catalog without the consumed watermark"
+        )
         parity()
         sql(s"REFRESH MATERIALIZED VIEW $mv")
         parity()
-        val expectedAfter = if (firstRefresh) None else Some(pendingOffset)
         require(CdfWatermarkCatalog.get(spark, mv, source) == expectedAfter)
         val afterRetry = version(mv)
         sql(s"REFRESH MATERIALIZED VIEW $mv")
@@ -264,11 +280,11 @@ class CdfFinalizationCrashSpec extends AnyFunSpec with Matchers {
     }
   }
 
-  it("reuses local CDF state correctly after death between catalog advance and watermark put") {
+  it("reuses local CDF state correctly after death at the atomic catalog-advance and watermark commit") {
     checkRecovery(firstRefresh = false)
   }
 
-  it("does not replay the first refresh when its watermark entry was never written") {
+  it("does not replay the first refresh after death at its finalize commit") {
     checkRecovery(firstRefresh = true)
   }
 }

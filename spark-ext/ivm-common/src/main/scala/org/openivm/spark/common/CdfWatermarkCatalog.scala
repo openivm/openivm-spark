@@ -88,12 +88,18 @@ private[common] object RocksDbCdfWatermarkBackend extends CdfWatermarkBackend {
   def putAll(spark: SparkSession, viewName: String, versionsBySource: Map[String, Long]): Unit = {
     if (versionsBySource.isEmpty) return
     val db = openMvDb(spark, viewName)
-    db.withBatch { batch =>
-      versionsBySource.foreach { case (source, version) =>
-        OpenIvmRocksDBBatchOps.put(db, batch, Cf, sourceKey(source), RocksDBCodec.encodeLongBE(version))
-      }
-    }
+    db.withBatch(batch => putAllInBatch(db, batch, versionsBySource))
   }
+
+  /** Stages [[putAll]]'s writes in a batch on the view's own shard `db`. */
+  private[common] def putAllInBatch(
+      db: OpenIvmRocksDB,
+      batch: org.rocksdb.WriteBatch,
+      versionsBySource: Map[String, Long]
+  ): Unit =
+    versionsBySource.foreach { case (source, version) =>
+      OpenIvmRocksDBBatchOps.put(db, batch, Cf, sourceKey(source), RocksDBCodec.encodeLongBE(version))
+    }
 
   def removeForBaseTable(spark: SparkSession, baseTable: String): Unit = {
     // Guard: only proceed with per-MV cleanup when the reverse dependency index

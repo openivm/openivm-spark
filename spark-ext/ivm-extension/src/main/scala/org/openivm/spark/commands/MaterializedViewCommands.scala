@@ -4253,12 +4253,12 @@ case class CreateMaterializedViewCommand(
     // artifact exists (SourceIdentityRebindingException, never demoted).
     if (createPinnedIdentities.nonEmpty)
       verifyPinnedSourceIdentitiesAtPath(spark, name, createPinnedIdentities)
+    var preparedMetadata = Option.empty[MvCatalog.PreparedCreate]
     try {
-      // Open the empty MV shard before CTAS fills the disk write backlog.
+      // Create the MV and source-dependency shards while CTAS runs, so their
+      // fsyncs overlap the data write instead of queueing behind its writeback.
       // Publication remains after the data and catalog identity checks.
-      profile.timeStep("create_prepare_metadata", s"sources=${meta.sourceTables.size}") {
-        MvCatalog.prepareCreate(spark, name)
-      }
+      preparedMetadata = Some(MvCatalog.prepareCreateAsync(spark, name, meta.sourceTables))
       CommandLocalState.withDmlBypass {
         try {
           try {
@@ -4366,6 +4366,13 @@ case class CreateMaterializedViewCommand(
           }
 
           CommandConcurrencyInjection.maybePauseAfterCreateDataWrite()
+          val preparationMs = profile.timeStep(
+            "create_prepare_metadata",
+            s"sources=${meta.sourceTables.size};overlapped_with_data_write=true"
+          ) {
+            preparedMetadata.fold(0L)(_.await())
+          }
+          profile.appendStep("create_prepare_metadata_background", "", preparationMs)
           MvColumnContract.verify(spark, dataLocation, requiredColumns, partitionColumns)
 
           // CREATE POST: strictly after the successful CTAS retry loop and before
@@ -4561,6 +4568,7 @@ case class CreateMaterializedViewCommand(
       }
     } catch {
       case t: Throwable =>
+        preparedMetadata.foreach(_.awaitAfter(t))
         if (replaced.isDefined) {
           if (!publicationCommitted && !t.isInstanceOf[SimulatedReplaceCrash])
             try MaterializedViewReplacement.rollback(spark, replaced.get, Seq(location, dataLocation).distinct)
@@ -11988,7 +11996,8 @@ case class RefreshMaterializedViewCommand(
     val witnessName = metaName(meta.name)
     val previousWitness =
       if (interceptWitnessEnabled(spark)) StagingCatalog.completedRefreshWitness(spark, witnessName) else None
-    val witnessToken = previousWitness.map(_ => UUID.randomUUID().toString)
+    val witnessToken        = previousWitness.map(_ => UUID.randomUUID().toString)
+    var consumedWithAdvance = false
     profile.timeObservedStep("finalize_catalog_advance") {
       replacementMeta match {
         case Some(updated) =>
@@ -12007,7 +12016,19 @@ case class RefreshMaterializedViewCommand(
             }
             .groupBy(_._1)
             .map { case (baseTable, versions) => baseTable -> versions.map(_._2).max }
-          MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, newVersion, cdfWatermarks)
+          // Record consumption in the same commit when the witness check that
+          // separates the two writes has nothing to verify.
+          consumedWithAdvance = witnessToken.isEmpty && propagation.isInstanceOf[CdfChangePropagation] &&
+            MvCatalog.advanceStoredWithCdfWatermarksAndConsumed(
+              spark,
+              meta.name,
+              viewNameStr,
+              newVersion,
+              cdfWatermarks,
+              CdfChangePropagation.consumedVersions(changeBatches)
+            )
+          if (!consumedWithAdvance)
+            MvCatalog.advanceStoredWithCdfWatermarks(spark, meta.name, newVersion, cdfWatermarks)
         case None if witnessToken.isDefined =>
           MvCatalog.advanceWithInterceptWitness(spark, meta.name, newVersion, witnessToken.get)
         case None => MvCatalog.advance(spark, name, newVersion)
@@ -12022,7 +12043,7 @@ case class RefreshMaterializedViewCommand(
         if (!actual.contains(token))
           throw new IllegalStateException(s"Catalog did not commit the refresh witness for $viewNameStr")
       }
-      propagation.markConsumed(spark, viewNameStr, changeBatches)
+      if (!consumedWithAdvance) propagation.markConsumed(spark, viewNameStr, changeBatches)
     }
 
     // Non-cascade trigger synthesis is intercept-mode only.  Under CDF mode
