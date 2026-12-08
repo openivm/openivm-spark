@@ -86,6 +86,20 @@ abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-gen
     assertMvCorrect(mv, query)
   }
 
+  it("maintains a lateral array whose element type is untyped null") {
+    val source = s"${getClass.getSimpleName.toLowerCase(java.util.Locale.ROOT)}_null_element"
+    val mv     = s"${source}_mv"
+    sql(s"CREATE TABLE $source (id INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1)")
+    val query = s"SELECT t.id, COALESCE(x, 1) AS v FROM $source t LATERAL VIEW EXPLODE(ARRAY(NULL)) g AS x"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect(mv, query)
+    sql(s"INSERT INTO $source VALUES (2)")
+    sql(s"DELETE FROM $source WHERE id = 1")
+    refreshMv(mv)
+    assertMvCorrect(mv, query)
+  }
+
   it("maintains padded STACK rows over a join") {
     val source = s"${getClass.getSimpleName.toLowerCase(java.util.Locale.ROOT)}_stack"
     val lookup = s"${source}_lookup"
