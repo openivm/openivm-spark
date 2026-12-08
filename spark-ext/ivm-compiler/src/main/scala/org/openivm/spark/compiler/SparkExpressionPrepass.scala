@@ -19,6 +19,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   CaseWhen,
   Cast,
   CreateNamedStruct,
+  DateAdd,
+  DateSub,
   ElementAt,
   Expression,
   Explode,
@@ -47,7 +49,9 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   UnresolvedWith
 }
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
-import org.apache.spark.sql.types.{ArrayType, DateType, StringType, StructType, TimestampType}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.types.{ArrayType, DateType, IntegerType, StringType, StructType, TimestampType}
+import org.apache.spark.unsafe.types.UTF8String
 import org.openivm.spark.compiler.SparkExpressionMarker._
 
 private[spark] object SparkExpressionPrepass {
@@ -728,6 +732,12 @@ private[spark] object SparkExpressionPrepass {
     }
 
     def encode(span: Span, expr: Expression, result: ResultType, scope: Int): String = {
+      if (result == DateValue) {
+        literalDateArithmetic(expr) match {
+          case Some(literal) => return literal.sql
+          case None          =>
+        }
+      }
       val arguments = mutable.ArrayBuffer.empty[String]
       val body      = template(sql, expr, span, arguments, caseSensitive, nativeInput)
       val inputs    = if (arguments.isEmpty) Seq("0") else arguments.toSeq
@@ -930,6 +940,26 @@ private[spark] object SparkExpressionPrepass {
       result ++= sql.substring(offset, span.end)
       result.toString
     }
+  }
+
+  private def literalDateArithmetic(expr: Expression): Option[Literal] = expr match {
+    case f: UnresolvedFunction if f.nameParts.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls =>
+      val name = f.nameParts.head.toLowerCase(Locale.ROOT)
+      f.arguments match {
+        case Seq(date, days @ Literal(_: Int, IntegerType)) if name == "date_add" || name == "date_sub" =>
+          val left = date match {
+            case lit @ Literal(_: Int, DateType) => Some(lit)
+            case Cast(Literal(value: UTF8String, StringType), DateType, _, _) =>
+              DateTimeUtils.stringToDate(value).map(Literal(_, DateType))
+            case other => literalDateArithmetic(other)
+          }
+          left.map { start =>
+            val arithmetic = if (name == "date_add") DateAdd(start, days) else DateSub(start, days)
+            Literal.create(arithmetic.eval(), DateType)
+          }
+        case _ => None
+      }
+    case _ => None
   }
 
   private def isSparkConstant(expr: Expression): Boolean = {

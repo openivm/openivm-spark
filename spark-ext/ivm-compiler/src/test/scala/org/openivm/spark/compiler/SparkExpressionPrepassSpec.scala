@@ -30,6 +30,15 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "fold literal date cutoffs without evaluating data-dependent date arithmetic" in {
+    val query =
+      "SELECT date_add(day, 1) FROM src WHERE day >= date_sub(date_add(CAST('2026-01-07' AS DATE), 1), 365)"
+    val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
+    prepared.sql should include("WHERE day >= DATE '2025-01-08'")
+    prepared.sql should include("__openivm_spark_expression")
+    prepared.sql should not include "date_sub"
+  }
+
   it should "rewrite marked expressions duplicated by Catalyst only once" in {
     val queries = Seq(
       "SELECT size(split(s, '/')) BETWEEN 1 AND 2 FROM src",
