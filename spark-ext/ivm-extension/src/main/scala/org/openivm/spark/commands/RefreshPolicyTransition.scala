@@ -238,7 +238,7 @@ private[commands] object RefreshPolicyTransition {
   def prepare(spark: SparkSession, meta: MvMetadata, policy: RefreshPolicy): MvMetadata = {
     val requested        = MvMetadata.refreshPolicyProperties(policy)
     val needsIncremental = policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict
-    lazy val plan = spark.sql(meta.querySql).queryExecution.analyzed
+    lazy val plan        = spark.sql(meta.querySql).queryExecution.analyzed
     lazy val sourceFreeClassification =
       if (meta.refreshType != RefreshTypeCode.FullRefresh || meta.sourceTables.nonEmpty) None
       else if (FullSourceSnapshot.isConstant(plan)) Some(StaticClassification)

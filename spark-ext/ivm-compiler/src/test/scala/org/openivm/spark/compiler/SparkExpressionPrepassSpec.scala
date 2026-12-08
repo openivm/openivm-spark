@@ -36,7 +36,7 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
   "Spark expression prepass" should "render large STACK padding without expanding the SQL per row" in {
     val spark = SparkSession.builder().master("local[1]").appName("StackPaddingSpec").getOrCreate()
     try {
-      val query = "SELECT g.x FROM (SELECT 1 AS id) t LATERAL VIEW STACK(1000000, t.id) g AS x"
+      val query    = "SELECT g.x FROM (SELECT 1 AS id) t LATERAL VIEW STACK(1000000, t.id) g AS x"
       val analyzed = spark.sql(query).queryExecution.analyzed
       val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(analyzed))
       val restored = prepared.markers.restore(prepared.sql)

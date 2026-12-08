@@ -214,8 +214,8 @@ private[spark] object SparkExpressionPrepass {
     val seedLiterals       = mutable.Map.empty[Span, String]
     var hasGlobalAggregate = false
     lazy val sparkGenerators = {
-      val spans  = mutable.Map.empty[(Int, Int), Generator]
-      val inputs = mutable.Map.empty[(Int, Int), Seq[Attribute]]
+      val spans   = mutable.Map.empty[(Int, Int), Generator]
+      val inputs  = mutable.Map.empty[(Int, Int), Seq[Attribute]]
       val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
       def collectExpression(expr: Expression): Unit = {
         expr match {
@@ -674,8 +674,8 @@ private[spark] object SparkExpressionPrepass {
                     }
                     .mkString("NAMED_STRUCT(", ", ", ")")
                   val explicitRows = args.grouped(arity).map(row).toVector
-                  val explicit = explicitRows.mkString("ARRAY(", ", ", ")")
-                  val padding = rows - explicitRows.size
+                  val explicit     = explicitRows.mkString("ARRAY(", ", ", ")")
+                  val padding      = rows - explicitRows.size
                   if (padding == 0) explicit
                   else s"CONCAT($explicit, ARRAY_REPEAT(${row(Seq.empty)}, $padding))"
                 } -> fields.map(_.name))
@@ -714,7 +714,7 @@ private[spark] object SparkExpressionPrepass {
         genStop  <- gen.origin.stopIndex
         inputs   <- sparkGenerators._2.get((genStart, genStop))
         inputNames = inputs.map(attr => normalized(attr.name)).toSet
-        shadowed = sources.exists(name => inputNames.contains(normalized(name)))
+        shadowed   = sources.exists(name => inputNames.contains(normalized(name)))
         if !qualifier.exists(name => inputNames.contains(normalized(name)))
         if !shadowed || (sources.size == 1 && !names.exists(name => inputNames.contains(normalized(name))))
         expansion <-
@@ -727,8 +727,8 @@ private[spark] object SparkExpressionPrepass {
         val namespaces =
           if (shadowed) Seq.empty else sources.map(name => s"${quote(name)} AS ${quote(name)}")
         val outputAlias = quote(if (shadowed) sources.head else s"__openivm_gen_output_$start")
-        val columns    = names.zip(if (fields.isEmpty) Seq(row) else fields.map(f => s"$row.${quote(f)}"))
-        val outputs    = columns.map { case (name, value) => s"$value AS ${quote(name)}" }
+        val columns     = names.zip(if (fields.isEmpty) Seq(row) else fields.map(f => s"$row.${quote(f)}"))
+        val outputs     = columns.map { case (name, value) => s"$value AS ${quote(name)}" }
         val qualified = qualifier.map { name =>
           val fields = columns.map { case (field, value) => s"${quote(field)} := $value" }
           s"struct_pack(${fields.mkString(", ")}) AS ${quote(name)}"

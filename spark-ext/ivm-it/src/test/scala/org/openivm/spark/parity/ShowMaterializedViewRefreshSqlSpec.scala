@@ -133,11 +133,11 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
     }
 
     it("emits executable full refresh SQL for a source-free calendar using the current date") {
-      val name    = "srs_clock_calendar"
-      val query   = "SELECT EXPLODE(SEQUENCE(CURRENT_DATE(), DATE_ADD(CURRENT_DATE(), 2), INTERVAL 1 DAY)) AS day"
-      val program = refreshSql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ${name}_show AS $query")
+      val name      = "srs_clock_calendar"
+      val query     = "SELECT EXPLODE(SEQUENCE(CURRENT_DATE(), DATE_ADD(CURRENT_DATE(), 2), INTERVAL 1 DAY)) AS day"
+      val program   = refreshSql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ${name}_show AS $query")
       val explained = sql(s"EXPLAIN CREATE MATERIALIZED VIEW ${name}_explain AS $query").head().getString(0)
-      val verdict = spark.read.json(spark.createDataset(Seq(explained))(Encoders.STRING)).head()
+      val verdict   = spark.read.json(spark.createDataset(Seq(explained))(Encoders.STRING)).head()
       verdict.getAs[String]("refresh_type_name") shouldBe RefreshTypeCode.FullRefreshName
       verdict.getAs[String]("reason") shouldBe "no_real_delta"
       sql(program.stripSuffix(";"))
@@ -156,14 +156,14 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
     }
 
     it("switches a FULL source-free moving calendar to AUTO without an incremental compile") {
-      val name = "srs_transition_calendar"
+      val name  = "srs_transition_calendar"
       val query = "SELECT EXPLODE(SEQUENCE(CURRENT_DATE(), DATE_ADD(CURRENT_DATE(), 2), INTERVAL 1 DAY)) AS day"
       sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY FULL AS $query")
       intercept[AnalysisException] {
         sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY INCREMENTAL STRICT")
       }.getMessage should include("no_real_delta")
       sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY AUTO")
-      val id = spark.sessionState.sqlParser.parseTableIdentifier(name)
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(name)
       val meta = MvCatalog.lookup(spark, id).get
       meta.refreshPolicy shouldBe RefreshPolicy.Auto
       meta.refreshTypeName shouldBe RefreshTypeCode.FullRefreshName
