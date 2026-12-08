@@ -122,6 +122,7 @@ private[spark] object SparkExpressionPrepass {
     "replace",
     "date_add",
     "date_sub",
+    "trunc",
     "make_date",
     "to_date",
     "add_months",
@@ -478,6 +479,7 @@ private[spark] object SparkExpressionPrepass {
         if (name == "element_at") {
           if (f.arguments.headOption.exists(arg => textArrayAccess(f, arg))) Some(Text) else None
         } else if (name == "concat_ws" && f.arguments.exists(isArrayLambda)) Some(Text)
+        else if (name == "trunc" && f.arguments.size == 2) Some(DateValue)
         else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
         else resultTypes.get(name)
       case _ => None

@@ -105,6 +105,28 @@ class CompileBridgeHashPrefixCdfSpec extends IvmParitySpecBase("compile-bridge-h
     )
   }
 
+  it("preserves TRUNC formats and implicit date casts through incremental refresh") {
+    val src = "cbhp_trunc_src"
+    val mv  = "cbhp_trunc_mv"
+    sql(s"CREATE TABLE $src (id INT, fmt STRING, d DATE, ts TIMESTAMP, text STRING) USING DELTA")
+    sql(s"""INSERT INTO $src
+      |SELECT id, fmt, DATE '2024-05-19', TIMESTAMP '2024-05-19 23:30:00', '2024-05-19T23:30:00'
+      |FROM VALUES (1, 'YeAr'), (2, 'YYYY'), (3, 'yy'), (4, 'QuArTeR'), (5, 'MONTH'), (6, 'mon'),
+      | (7, 'MM'), (8, 'wEeK'), (9, 'day'), (10, ' year'), (11, NULL) AS formats(id, fmt)""".stripMargin)
+    val body = s"""SELECT id, fmt, TRUNC(d, fmt) AS dynamic_date, TRUNC(ts, fmt) AS dynamic_timestamp,
+      | TRUNC(text, fmt) AS dynamic_text, TRUNC(d, 'YEAR') AS year_start, TRUNC(d, 'WEEK') AS monday
+      |FROM $src""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+    assertMvCorrect(mv, body)
+    sql(s"""INSERT INTO $src
+      |SELECT id + 20, fmt, d, ts, text FROM $src WHERE id <= 11""".stripMargin)
+    sql(s"INSERT INTO $src VALUES (12, 'week', NULL, NULL, NULL)")
+    sql(s"UPDATE $src SET d = DATE '1969-01-05', fmt = 'WEEK' WHERE id = 1")
+    sql(s"DELETE FROM $src WHERE id = 2")
+    refreshMv(mv)
+    assertMvCorrect(mv, body)
+  }
+
   it("restores Spark INITCAP over known and observed names through mixed DML") {
     checkMixedRefresh(
       "initcap",
