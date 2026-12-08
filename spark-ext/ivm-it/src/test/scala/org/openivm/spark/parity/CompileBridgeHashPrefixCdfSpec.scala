@@ -105,6 +105,20 @@ class CompileBridgeHashPrefixCdfSpec extends IvmParitySpecBase("compile-bridge-h
     )
   }
 
+  it("restores Spark INITCAP over known and observed names through mixed DML") {
+    checkMixedRefresh(
+      "initcap",
+      """WITH names AS (
+        | SELECT DISTINCT name FROM @src
+        | UNION
+        | SELECT name FROM VALUES ('known ENV'), ('b1') AS seeds(name)
+        |)
+        |SELECT CAST(ROW_NUMBER() OVER (ORDER BY name) AS INT) AS environment_key, name,
+        |       CASE name WHEN 'b1' THEN 'B1' ELSE INITCAP(CONCAT(name, ' mIxEd')) END AS display_name
+        |FROM names""".stripMargin
+    )
+  }
+
   it("restores UNIX_DATE as nullable INT epoch days through incremental refresh") {
     val src = "cbhp_unix_date_src"
     val mv  = "cbhp_unix_date_mv"
