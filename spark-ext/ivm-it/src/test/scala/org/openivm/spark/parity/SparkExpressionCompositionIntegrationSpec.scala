@@ -30,24 +30,25 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
     }
 
     it("incrementally maintains zero-based subscripts and one-based element_at") {
-      sql("CREATE TABLE expr_comp_arrays_source (id INT, s STRING, tag_json STRING) USING DELTA")
+      sql("CREATE TABLE expr_comp_arrays_source (id INT, s STRING, tag_json STRING, tags ARRAY<STRING>) USING DELTA")
       sql("""INSERT INTO expr_comp_arrays_source VALUES
-        | (1, 'Tests.Alpha/base-17', '["one","two"]'),
-        | (2, 'Suite.Beta/stage-21', '["three"]'), (3, NULL, NULL)""".stripMargin)
+        | (1, 'Tests.Alpha/base-17', '["one","two"]', ARRAY('left', 'right')),
+        | (2, 'Suite.Beta/stage-21', '["three"]', ARRAY('only')), (3, NULL, NULL, NULL)""".stripMargin)
       val query = """SELECT id, SPLIT(s, '/')[1] AS file_path, SPLIT(s, '/')[0] AS stage_map,
         | CAST(SPLIT(s, '-')[1] AS INT) AS cve_number, SPLIT(s, '\\.')[0] AS step,
         | CASE WHEN NOT (LOWER(SPLIT(s, '\\.')[0]) = 'tests')
         | THEN SPLIT(s, '\\.')[1] ELSE ELEMENT_AT(SPLIT(s, '\\.'), -1) END AS suite,
         | ELEMENT_AT(SPLIT(REGEXP_REPLACE(s, '^/', ''), '/'), -1) AS table_name,
-        | ELEMENT_AT(FROM_JSON(tag_json, 'array<string>'), 1) AS tag
+        | ELEMENT_AT(FROM_JSON(tag_json, 'array<string>'), 1) AS tag,
+        | tags[0] AS first_tag, ELEMENT_AT(tags, 1) AS first_element
         | FROM expr_comp_arrays_source""".stripMargin
       val mv = "expr_comp_arrays_mv"
       sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
       assertIncremental(mv, RefreshTypeCode.SimpleProjection)
       assertMvCorrect(mv, query)
-      sql("UPDATE expr_comp_arrays_source SET s = 'Suite.Gamma/other-31' WHERE id = 1")
+      sql("UPDATE expr_comp_arrays_source SET s = 'Suite.Gamma/other-31', tags = ARRAY('new', 'left') WHERE id = 1")
       sql("DELETE FROM expr_comp_arrays_source WHERE id = 2")
-      sql("""INSERT INTO expr_comp_arrays_source VALUES (4, 'Tests.Delta/new-42', '["four"]')""")
+      sql("""INSERT INTO expr_comp_arrays_source VALUES (4, 'Tests.Delta/new-42', '["four"]', ARRAY('four'))""")
       refreshMv(mv)
       assertIncremental(mv, RefreshTypeCode.SimpleProjection)
       assertMvCorrect(mv, query)
