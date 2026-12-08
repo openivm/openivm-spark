@@ -7633,11 +7633,9 @@ case class RefreshMaterializedViewCommand(
             expressionBridge.markers.restore(processed)
           }
 
-          val uniqueJoinSimplifyEnabled = FeatureGate.uniqueJoinSimplifyEnabled(spark)
-          val fkTermPruneEnabled        = FeatureGate.fkTermPruneEnabled(spark)
+          val fkTermPruneEnabled = FeatureGate.fkTermPruneEnabled(spark)
           val rewriteConstraintFacts =
-            if (uniqueJoinSimplifyEnabled || fkTermPruneEnabled)
-              constraintFacts
+            if (fkTermPruneEnabled) constraintFacts
             else WorkloadConstraintFacts()
 
           val rewrittenBase = profile.timeStep(
@@ -7689,8 +7687,6 @@ case class RefreshMaterializedViewCommand(
                 semiJoinPruneEnabled = FeatureGate.semiJoinPruneEnabled(spark),
                 fkTermPruneEnabled = fkTermPruneEnabled,
                 fkRelations = rewriteConstraintFacts.fkRelations,
-                uniqueKeys = rewriteConstraintFacts.uniqueKeys,
-                uniqueJoinSimplifyEnabled = uniqueJoinSimplifyEnabled,
                 // Pass the short → qualified source name map so the rewriter can
                 // expand `memory.main.<short>` to the fully-qualified Spark name
                 // when the user's view body referenced a Hive-qualified table.

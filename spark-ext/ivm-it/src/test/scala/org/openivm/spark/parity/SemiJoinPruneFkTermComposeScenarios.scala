@@ -9,11 +9,10 @@ abstract class SemiJoinPruneFkTermComposeScenarios extends IvmParitySpecBase("se
 
   override protected def extraSparkConf: Map[String, String] =
     Map(
-      "spark.openivm.queryLog.enabled"                   -> "true",
-      "spark.openivm.refresh.semiJoinPrune.enabled"      -> "true",
-      "spark.openivm.refresh.fkTermPrune.enabled"        -> "true",
-      "spark.openivm.refresh.scd2RangeAccel.enabled"     -> "true",
-      "spark.openivm.refresh.uniqueJoinSimplify.enabled" -> "false"
+      "spark.openivm.queryLog.enabled"               -> "true",
+      "spark.openivm.refresh.semiJoinPrune.enabled"  -> "true",
+      "spark.openivm.refresh.fkTermPrune.enabled"    -> "true",
+      "spark.openivm.refresh.scd2RangeAccel.enabled" -> "true"
     )
 
   override def beforeAll(): Unit = {

@@ -91,15 +91,6 @@ class FeatureGateSpec extends AnyFunSpec with Matchers {
     }
   }
 
-  describe("FeatureGate.uniqueJoinSimplifyEnabled") {
-    it("defaults OFF and honours an explicit ON flag") {
-      FeatureGate.uniqueJoinSimplifyEnabled(new SparkConf(false)) shouldBe false
-      FeatureGate.uniqueJoinSimplifyEnabled(
-        new SparkConf(false).set(FeatureGate.UniqueJoinSimplifyEnabledKey, "true")
-      ) shouldBe true
-    }
-  }
-
   describe("FeatureGate.fkTermPruneEnabled") {
     it("defaults OFF and honours an explicit ON flag") {
       FeatureGate.fkTermPruneEnabled(new SparkConf(false)) shouldBe false
