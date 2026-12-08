@@ -4244,6 +4244,7 @@ case class CreateMaterializedViewCommand(
     }
     val rollbackOwnedArtifactsOnFailure = !preexistingCatalogRegistration && !preexistingDeltaPath
     var dataWriteMs                     = 0L
+    var dataWriteDetail                 = ""
     var catalogPublicationMs            = 0L
     var reusedDeltaPath                 = false
     // Delta identity of the backing table this operation actually wrote, used
@@ -4306,8 +4307,10 @@ case class CreateMaterializedViewCommand(
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
                 val ctasStmtKind = RefreshPerf.classify(dataWriteSql, "")
-                var attempt      = 0
-                var done         = false
+                val loadShape    = CreateLoadShape.parallelism(spark)
+                dataWriteDetail = ";" + loadShape.detail
+                var attempt = 0
+                var done    = false
                 while (!done) {
                   val currentAttempt   = attempt
                   val attemptT0        = System.nanoTime()
@@ -4317,6 +4320,7 @@ case class CreateMaterializedViewCommand(
                     cdfCreateSnapshots.foreach(_.verify(spark))
                     groupedInitial.foreach(_.verifySources(spark))
                     val dataWriteT0 = System.nanoTime()
+                    val observer    = CreateLoadShape.observe(spark, profile.isActive)
                     val dataWriteOutcome =
                       try {
                         declareSchema.foreach { ddl =>
@@ -4324,7 +4328,7 @@ case class CreateMaterializedViewCommand(
                           sqlLog.recordExecutedStatement(ddl)
                           writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
                         }
-                        val load = spark.sql(loadSql)
+                        val load = CreateLoadShape.withOverrides(spark, loadShape.overrides)(spark.sql(loadSql))
                         sqlLog.recordExecutedStatement(loadSql)
                         sealLoad.foreach { ddl =>
                           spark.sql(ddl)
@@ -4332,9 +4336,18 @@ case class CreateMaterializedViewCommand(
                         }
                         Right(load)
                       } catch { case t: Throwable => Left(t) }
-                    dataWriteMs = (System.nanoTime() - dataWriteT0) / 1000000L
+                      finally {
+                        dataWriteMs = (System.nanoTime() - dataWriteT0) / 1000000L
+                        observer.foreach { o =>
+                          dataWriteDetail = s";${loadShape.detail};attempt=$currentAttempt;${o.finish()}"
+                        }
+                      }
                     dataWriteOutcome match {
                       case Right(df) =>
+                        if (profile.isActive) {
+                          val layout = CreateLoadShape.outputLayout(spark, dataLocation)
+                          if (layout.nonEmpty) dataWriteDetail += ";" + layout
+                        }
                         recordPlanMetrics(df, ctasStmtKind)
                         attemptSucceeded = true
                         done = true
@@ -4368,7 +4381,7 @@ case class CreateMaterializedViewCommand(
           } finally {
             profile.appendStep(
               "create_ctas_data_write",
-              s"reused_delta_path=$reusedDeltaPath",
+              s"reused_delta_path=$reusedDeltaPath$dataWriteDetail",
               dataWriteMs
             )
           }
