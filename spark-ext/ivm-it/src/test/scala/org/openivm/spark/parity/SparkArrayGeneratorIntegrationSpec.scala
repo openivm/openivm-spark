@@ -93,6 +93,32 @@ abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-gen
     assertMvCorrect(mv, query)
   }
 
+  it("maintains a named window above a static report calendar and VALUES aliases") {
+    val source = s"${getClass.getSimpleName.toLowerCase(java.util.Locale.ROOT)}_observations"
+    val mv     = s"${source}_mv"
+    sql(s"CREATE TABLE $source (kind INT, day DATE, observed INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, DATE '2025-01-01', 1)")
+    val query = s"""WITH kinds (kind, label) AS (VALUES (1, 'one'), (2, 'two')),
+      |dates AS (
+      |  SELECT EXPLODE(SEQUENCE(
+      |    LEAST(TRUNC(DATE '2025-01-02', 'YEAR'), DATE_SUB(DATE '2025-01-02', 1)),
+      |    DATE '2025-01-03', INTERVAL 1 DAY)) AS day
+      |),
+      |daily AS (
+      |  SELECT dates.day, k.label, COALESCE(o.observed, 0) AS observed
+      |  FROM dates CROSS JOIN kinds k LEFT JOIN $source o ON dates.day = o.day AND k.kind = o.kind
+      |)
+      |SELECT day, label, SUM(observed) OVER w AS observed FROM daily
+      |WINDOW w AS (PARTITION BY label ORDER BY day ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect(mv, query)
+    sql(s"INSERT INTO $source VALUES (2, DATE '2025-01-02', 1)")
+    RefreshProfileCatalog.removeAll(spark)
+    refreshMv(mv)
+    RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+    assertMvCorrect(mv, query)
+  }
+
 }
 
 class SparkArrayGeneratorCdfIntegrationSpec       extends SparkArrayGeneratorScenarios with CdfMode

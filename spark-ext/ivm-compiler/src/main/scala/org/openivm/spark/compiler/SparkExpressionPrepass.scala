@@ -1,6 +1,7 @@
 package org.openivm.spark.compiler
 
 import java.nio.charset.StandardCharsets
+import java.time.LocalDate
 import java.util.Locale
 
 import scala.collection.mutable
@@ -32,6 +33,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Literal,
   NamePlaceholder,
   RLike,
+  Sequence,
   SubqueryExpression,
   UnresolvedNamedLambdaVariable
 }
@@ -50,13 +52,17 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.types.{
   ArrayType,
   DataType,
+  CalendarIntervalType,
   DateType,
+  DayTimeIntervalType,
   IntegerType,
+  LongType,
   StringType,
   StructField,
   StructType,
   TimestampType
 }
+import org.apache.spark.unsafe.types.CalendarInterval
 import org.openivm.spark.compiler.SparkExpressionMarker._
 
 private[spark] object SparkExpressionPrepass {
@@ -98,6 +104,12 @@ private[spark] object SparkExpressionPrepass {
     "date_sub",
     "make_date",
     "to_date",
+    "add_months",
+    "least",
+    "greatest",
+    "trunc",
+    "unix_date",
+    "year",
     "to_timestamp",
     "concat",
     "concat_ws",
@@ -474,6 +486,44 @@ private[spark] object SparkExpressionPrepass {
       }
     }
 
+    def staticSequence(generator: Expression): Option[String] = {
+      def selected(expr: Expression): Option[Sequence] = expr match {
+        case seq: Sequence => Some(seq)
+        case c: CaseWhen if c.branches.forall(_._1.foldable) =>
+          c.branches
+            .collectFirst { case (condition, value) if condition.eval() == true => value }
+            .orElse(c.elseValue)
+            .flatMap(selected)
+        case _ => None
+      }
+      def oneDay(step: Expression): Boolean = step.foldable && ((step.dataType, step.eval()) match {
+        case (_: DayTimeIntervalType, us: Long) => us == 86400000000L
+        case (CalendarIntervalType, interval: CalendarInterval) =>
+          interval.months == 0 && interval.days == 1 && interval.microseconds == 0L
+        case _ => false
+      })
+      val candidate = for {
+        gen <- analyzedGenerator(generator).collect { case g: Explode => g }
+        if generator.children.size == 1 && generator.children.forall(child => canTemplate(child) && !child.exists {
+          case f: UnresolvedFunction => f.nameParts.exists(_.equalsIgnoreCase("raise_error"))
+          case _                     => false
+        })
+        if gen.child.foldable
+        seq <- selected(gen.child)
+        series <- (seq.start.dataType, seq.start.eval(), seq.stop.eval()) match {
+          case (DateType, lo: Int, hi: Int) if lo <= hi && seq.stepOpt.exists(oneDay) =>
+            Some(markers.dailyDateSeries(s"DATE '${LocalDate.ofEpochDay(lo.toLong)}'", s"DATE '${LocalDate.ofEpochDay(hi.toLong)}'"))
+          case (IntegerType, lo: Int, hi: Int) if seq.stepOpt.isEmpty =>
+            Some(s"CAST(UNNEST(GENERATE_SERIES($lo, $hi, ${if (lo <= hi) 1 else -1})) AS INTEGER)")
+          case (LongType, lo: Long, hi: Long) if seq.stepOpt.isEmpty =>
+            Some(s"UNNEST(GENERATE_SERIES($lo, $hi, ${if (lo <= hi) 1 else -1}))")
+          case _ => None
+        }
+      } yield series
+      candidate.foreach(_ => markers.preserveGeneratorProjection())
+      candidate
+    }
+
     def arraySeed(dataType: DataType): String = dataType match {
       case array: ArrayType => s"list_value(${arraySeed(array.elementType)})"
       case struct: StructType =>
@@ -579,7 +629,7 @@ private[spark] object SparkExpressionPrepass {
         if sources.nonEmpty && names.nonEmpty && aliases.distinct.size == aliases.size
         expansion <-
           if (plan.outer) arraySeries(gen, outer = true)
-          else dailySeries(gen).map(_ -> Seq.empty[String]).orElse(arraySeries(gen))
+          else dailySeries(gen).orElse(staticSequence(gen)).map(_ -> Seq.empty[String]).orElse(arraySeries(gen))
         (series, fields) = expansion
         if names.size == (if (fields.isEmpty) 1 else fields.size)
       } yield {
@@ -623,7 +673,7 @@ private[spark] object SparkExpressionPrepass {
         val outer = explode.nameParts.head.equalsIgnoreCase("explode_outer")
         val expansion =
           if (outer) arraySeries(explode, outer = true).map(_._1)
-          else dailySeries(explode).orElse(arraySeries(explode).map(_._1))
+          else dailySeries(explode).orElse(staticSequence(explode)).orElse(arraySeries(explode).map(_._1))
         expansion match {
           case Some(series) => generators.update(expressionSpan(sql, explode), series)
           case _            => explode.children.foreach(child => expressions(child, scope))

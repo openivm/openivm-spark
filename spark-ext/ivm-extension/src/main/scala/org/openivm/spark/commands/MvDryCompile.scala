@@ -170,7 +170,7 @@ object MvDryCompile {
 
     val classification =
       if (sourceFreeGenerator)
-        authoritativeFullRefreshClassification(RefreshTypeCode.SimpleProjectionName, "no_real_delta")
+        authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta")
       else
         classifyEffectiveRefreshType(
           compiled = compiled,

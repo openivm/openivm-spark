@@ -3566,7 +3566,7 @@ case class CreateMaterializedViewCommand(
       CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
     } else if (qualNames.isEmpty && expressionBridge.markers.hasGeneratorProjection) {
       authoritativeClassification = Some(
-        authoritativeFullRefreshClassification(RefreshTypeCode.SimpleProjectionName, "no_real_delta")
+        authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta")
       )
       CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
     } else
