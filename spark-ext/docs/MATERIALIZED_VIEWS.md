@@ -265,27 +265,6 @@ comparison fails without advancing that position or substituting a full refresh.
 The MERGE itself may already have committed when capture fails; do not blindly
 retry the DML. The existing reconciliation path can recover unrecorded commits.
 
-## Opt-in public CDF progress without a materialized-view write
-
-`spark.openivm.refresh.publicCdfNoWrite.enabled` (default `false`, Spark startup
-configuration) can advance a CDF offset without writing the consumer Delta table.
-It is limited to persisted `SIMPLE_PROJECTION` consumers that directly project
-attributes from one verified, owned upstream MV. The captured interval must have
-complete MERGE history without metadata or protocol changes, or a single
-same-table `WRITE` overwrite with literal `true` predicate and complete inferred
-CDF (data-changing adds and removes, no explicit CDC files or deletion vectors).
-A plain, unpartitioned `WRITE` overwrite without a predicate is admitted only
-for versions 0→1 with two small transaction log entries and one small data file
-on each side. The initial Delta commit must establish that the exact file
-removed was the sole live file; the overwrite must leave only its replacement.
-This check reads transaction metadata, not an additional data snapshot. The proof requires an exact signed public row bag, including duplicate and NULL
-multiplicity; commit metrics are not a substitute. The replacement path also
-supports binary, unpadded strings, `DECIMAL(18,2)`, and microsecond timestamps.
-Pins, other replacement intervals, missing identity or history, and unsupported
-plans are not eligible. The usual
-refresh path remains in charge when the proof is unavailable. This relies on
-the existing managed-MV lifecycle locks, not a cross-driver DDL fence.
-
 ## Managed initial CTAS namespaces
 
 When `spark.openivm.managedTablesRoot` is set, initial CREATE data writes use the
