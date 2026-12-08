@@ -11,10 +11,9 @@ import scala.util.control.NonFatal
 class OpenIvmInsightsSpec extends IvmParitySpecBase("openivm-insights") with InterceptMode {
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.StateSyncAsyncEnabledKey             -> "false",
-    FeatureGate.QueryLogEnabledKey                   -> "true",
-    FeatureGate.ProfileRefreshKey                    -> "false",
-    FeatureGate.UnifiedRefreshIntelligenceEnabledKey -> "true"
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.QueryLogEnabledKey       -> "true",
+    FeatureGate.ProfileRefreshKey        -> "false"
   )
 
   private val mapper = new ObjectMapper()
@@ -57,7 +56,7 @@ class OpenIvmInsightsSpec extends IvmParitySpecBase("openivm-insights") with Int
         "select id"
     }
 
-    it("captures refresh source observations, unified route reasons, and incremental actions") {
+    it("captures refresh source observations and incremental actions") {
       sql("CREATE TABLE ins_refresh_src(id INT, amount INT) USING DELTA")
       sql("INSERT INTO ins_refresh_src VALUES (1, 10)")
       sql(
@@ -75,7 +74,6 @@ class OpenIvmInsightsSpec extends IvmParitySpecBase("openivm-insights") with Int
         OpenIvmInsightsContract.Code.ClassificationCompleted,
         OpenIvmInsightsContract.Code.SourceVersionsObserved,
         OpenIvmInsightsContract.Code.PendingDeltasObserved,
-        OpenIvmInsightsContract.Code.RefreshRouteSelected,
         OpenIvmInsightsContract.Code.SourceChangesMaterialized,
         OpenIvmInsightsContract.Code.IncrementalProgramStatement,
         OpenIvmInsightsContract.Code.OperationCompleted
@@ -83,11 +81,6 @@ class OpenIvmInsightsSpec extends IvmParitySpecBase("openivm-insights") with Int
       val pending = event(capture, OpenIvmInsightsContract.Code.PendingDeltasObserved)
       pending.getAs[String]("status") shouldBe "pending"
       mapper.readTree(pending.getAs[String]("details_json")).path("pending_delta_count").asInt() should be > 0
-      val route = mapper.readTree(
-        event(capture, OpenIvmInsightsContract.Code.RefreshRouteSelected).getAs[String]("details_json")
-      )
-      route.path("reasons").isArray shouldBe true
-      route.path("runtime_delta_size").path("total_rows").asLong() should be > 0L
       assertMvCorrect(
         "ins_refresh_mv",
         "SELECT id, SUM(amount) AS total FROM ins_refresh_src GROUP BY id"
