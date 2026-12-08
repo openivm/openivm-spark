@@ -30,7 +30,7 @@ import org.openivm.spark.common.{
   TimeTravelPinStatus
 }
 import org.openivm.spark.analyzer.IvmDmlInterceptorRule
-import org.openivm.spark.compiler.{CompiledRefresh, LptsSparkDialect}
+import org.openivm.spark.compiler.CompiledRefresh
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.telemetry.{
   OpenIvmExecutionSpan,
@@ -3118,10 +3118,13 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
           "WHERE a.broker_id = b.id)"
       spark.sql(s"CREATE MATERIALIZED VIEW anti_mv_t10 AS $query")
       val dry = MvDryCompile.dryCompile(spark, TableIdentifier("anti_mv_dry_t10"), query)
-      LptsSparkDialect.translate(dry.compiled.sql).toUpperCase(java.util.Locale.ROOT) should include("ANTI JOIN")
+      dry.compiled.refreshType shouldBe RefreshTypeCode.SemiAntiRecompute
       dry.classification.refreshType shouldBe RefreshTypeCode.FullRefresh
+      dry.classification.reason shouldBe "no_real_delta"
       dry.rewrittenStatements should have size 1
       spark.sql(s"CREATE TABLE anti_mv_dry_t10 USING DELTA AS $query")
+      val dryPlan = spark.sql(s"EXPLAIN FORMATTED ${dry.rewrittenStatements.head}").collect().mkString("\n")
+      dryPlan should include("LeftAnti")
       assertSqlBagEqual("SELECT id, name FROM anti_mv_t10", query)
 
       spark.sql("DELETE FROM anti_trades_t10 WHERE account_id = 11")
