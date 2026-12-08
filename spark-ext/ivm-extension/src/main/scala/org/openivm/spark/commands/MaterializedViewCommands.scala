@@ -2910,6 +2910,15 @@ private[commands] object MvCommandHelper {
         compileRefreshTypeName != RefreshTypeCode.FullRefreshName
   }
 
+  val StaticCompileResult: CompiledRefresh = CompiledRefresh(RefreshTypeCode.Static, RefreshTypeCode.StaticName, "", "")
+  val StaticClassification: EffectiveClassification = EffectiveClassification(
+    compileRefreshTypeName = RefreshTypeCode.StaticName,
+    refreshType = RefreshTypeCode.Static,
+    refreshTypeName = RefreshTypeCode.StaticName,
+    reason = "constant_query",
+    emitsCascadeViewDelta = false
+  )
+
   def authoritativeFullRefreshClassification(
       compileRefreshTypeName: String,
       refreshReason: String
@@ -3048,7 +3057,7 @@ private[commands] object MvCommandHelper {
   def computeUpstreamSnapshotTriggerDetail(upstreamMvByQual: Map[String, MvMetadata]): Option[String] = {
     val triggerUpstreams: Seq[(String, String)] =
       upstreamMvByQual.toSeq.collect {
-        case (q, m) if !m.emitsCascadeViewDelta => q -> "snapshot_trigger"
+        case (q, m) if m.refreshType != RefreshTypeCode.Static && !m.emitsCascadeViewDelta => q -> "snapshot_trigger"
         // Deliberately NOT demoting on `upstream is AGGREGATE_GROUP` or
         // `upstream MV count >= 2`: two historical guards
         // (`aggregate_group_into_simple_projection`, `multi_mv_simple_projection`)
@@ -3575,6 +3584,9 @@ case class CreateMaterializedViewCommand(
           .copy(emitsCascadeViewDelta = true)
       )
       CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
+    } else if (qualNames.isEmpty && FullSourceSnapshot.isConstant(analyzed)) {
+      authoritativeClassification = Some(StaticClassification)
+      StaticCompileResult
     } else
       profile.timeStep(
         "create_compile_classification",
@@ -3878,7 +3890,9 @@ case class CreateMaterializedViewCommand(
     // `openivm_data_<v>` + user-facing VIEW pattern in `CompileAggregateGroups`.
     val isHavingViewIncremental = effectiveRefreshType == RefreshTypeCode.AggregateHaving
     val topKViewSuffix =
-      if (effectiveRefreshType != RefreshTypeCode.FullRefresh) topKViewSpec.suffixSql else None
+      if (effectiveRefreshType != RefreshTypeCode.FullRefresh && effectiveRefreshType != RefreshTypeCode.Static)
+        topKViewSpec.suffixSql
+      else None
     val requiresCasePreservingView =
       analyzed.output.exists { column =>
         val public = publicOutputs.publicName(column.name)
@@ -3965,7 +3979,10 @@ case class CreateMaterializedViewCommand(
            else Map.empty[String, String])
       else Map.empty[String, String]
     val cacheCompiledProps =
-      if (!FeatureGate.compileClassificationCacheEnabled(spark) || effectiveRefreshType == RefreshTypeCode.FullRefresh)
+      if (
+        !FeatureGate.compileClassificationCacheEnabled(spark) || effectiveRefreshType == RefreshTypeCode.FullRefresh ||
+        effectiveRefreshType == RefreshTypeCode.Static
+      )
         Map.empty[String, String]
       else
         MvMetadata.withCompileCacheGeneration(Map.empty, compiler.cacheGeneration) ++

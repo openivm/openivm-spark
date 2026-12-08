@@ -62,6 +62,20 @@ private[commands] object FullSourceSnapshot {
     case other => other.getClass.getSimpleName == "VariableReference"
   }
 
+  private def literalLeaf(leaf: LeafNode): Boolean = leaf match {
+    case _: LocalRelation | _: OneRowRelation | _: CTERelationRef => true
+    case _                                                        => false
+  }
+
+  private def hasVaryingInputs(plan: LogicalPlan): Boolean =
+    MvDeterminism.varyingExpressions(plan).nonEmpty || plan.collectWithSubqueries {
+      case view: View                                                             => view
+      case node if node.expressions.exists(_.find(changesWithoutCommit).nonEmpty) => node
+    }.nonEmpty
+
+  def isConstant(plan: LogicalPlan): Boolean =
+    plan.collectWithSubqueries { case leaf: LeafNode => leaf }.forall(literalLeaf) && !hasVaryingInputs(plan)
+
   private def normalize(path: String): String = new Path(path).toUri.normalize().toString.stripSuffix("/")
 
   private def deltaScan(leaf: LogicalPlan): Option[TahoeFileIndex] = leaf match {
@@ -86,17 +100,8 @@ private[commands] object FullSourceSnapshot {
     try {
       val plan   = analyzed
       val leaves = plan.collectWithSubqueries { case leaf: LeafNode => leaf }
-      val opaque = leaves.exists {
-        case _: LocalRelation | _: OneRowRelation | _: CTERelationRef => false
-        case leaf                                                     => deltaScan(leaf).isEmpty
-      }
-      // A view or function can be redefined, and the session's catalog, namespace, user or variables
-      // can change, without a commit to any table the query reads.
-      val redefinable = plan.collectWithSubqueries {
-        case view: View                                                             => view
-        case node if node.expressions.exists(_.find(changesWithoutCommit).nonEmpty) => node
-      }
-      if (opaque || redefinable.nonEmpty || MvDeterminism.varyingExpressions(plan).nonEmpty) None
+      val opaque = leaves.exists(leaf => !literalLeaf(leaf) && deltaScan(leaf).isEmpty)
+      if (opaque || hasVaryingInputs(plan)) None
       else {
         val tracked = sourceNames.distinct.map { name =>
           val log = DeltaTableVersion

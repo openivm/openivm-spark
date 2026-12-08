@@ -107,6 +107,8 @@ object MvDryCompile {
     )
     val analyzed     = spark.sql(queryText).queryExecution.analyzed
     val outputSchema = spark.sql(userQueryText).schema
+    if (qualNames.isEmpty && FullSourceSnapshot.isConstant(analyzed))
+      return DryCompileResult(name, StaticClassification, StaticCompileResult, qualNames, Seq.empty, outputSchema)
 
     // Best-effort workload facts. Cold-DAG stub tables are plain parquet (not
     // Delta), so stats/constraint discovery may throw — fall back to defaults.

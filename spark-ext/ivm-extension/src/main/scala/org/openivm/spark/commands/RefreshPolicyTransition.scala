@@ -262,6 +262,20 @@ private[commands] object RefreshPolicyTransition {
         properties = retained ++ backing ++ requested ++ MvMetadata.cascadeViewDeltaProperties(true) ++
           MvMetadata.refreshClassificationProperties(RefreshTypeCode.FullRefreshName, "policy_full")
       )
+    } else if (
+      meta.refreshType == RefreshTypeCode.FullRefresh && meta.sourceTables.isEmpty &&
+      FullSourceSnapshot.isConstant(spark.sql(meta.querySql).queryExecution.analyzed)
+    ) {
+      val classification = StaticClassification
+      meta.copy(
+        refreshType = classification.refreshType,
+        refreshTypeName = classification.refreshTypeName,
+        properties = meta.properties -- Seq(
+          MvMetadata.CompiledInitialLoadSqlKey,
+          SparkExpressionPrepass.RestoredInitialLoadProperty
+        ) ++ requested ++ MvMetadata.cascadeViewDeltaProperties(classification.emitsCascadeViewDelta) ++
+          MvMetadata.refreshClassificationProperties(classification.compileRefreshTypeName, classification.reason)
+      )
     } else if (meta.refreshPolicy != RefreshPolicy.Full) {
       if (needsIncremental && meta.refreshType == RefreshTypeCode.FullRefresh)
         reject(
