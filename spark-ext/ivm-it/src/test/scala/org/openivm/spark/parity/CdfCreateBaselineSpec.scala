@@ -92,7 +92,9 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
       val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
       spark.conf.set(key, "UTF-8")
       refreshMv(name)
-      assert(DeltaTable.forPath(spark, meta.location).history(1).select("version").head().getLong(0) == meta.lastVersion)
+      assert(
+        DeltaTable.forPath(spark, meta.location).history(1).select("version").head().getLong(0) == meta.lastVersion
+      )
       assertMvCorrect(name, body)
     } finally original.fold(spark.conf.unset(key))(spark.conf.set(key, _))
   }
