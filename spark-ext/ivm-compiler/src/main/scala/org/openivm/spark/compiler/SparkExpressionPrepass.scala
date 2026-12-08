@@ -120,6 +120,7 @@ private[spark] object SparkExpressionPrepass {
     "rpad",
     "lpad",
     "replace",
+    "reverse",
     "date_add",
     "date_sub",
     "trunc",
@@ -478,7 +479,13 @@ private[spark] object SparkExpressionPrepass {
         val name = f.nameParts.head.toLowerCase(Locale.ROOT)
         if (name == "element_at") {
           if (f.arguments.headOption.exists(arg => textArrayAccess(f, arg))) Some(Text) else None
-        } else if (name == "concat_ws" && f.arguments.exists(isArrayLambda)) Some(Text)
+        } else if (
+          name == "concat_ws" && f.arguments.exists(isArrayLambda) &&
+          !f.arguments.exists(_.exists {
+            case lambda: LambdaFunction => !canTemplate(lambda)
+            case _                      => false
+          })
+        ) Some(Text)
         else if (name == "trunc" && f.arguments.size == 2) Some(DateValue)
         else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
         else resultTypes.get(name)
