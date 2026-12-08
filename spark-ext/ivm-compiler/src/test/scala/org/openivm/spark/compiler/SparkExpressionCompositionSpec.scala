@@ -61,7 +61,12 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
         | WHEN LENGTH(w) = 1 THEN UPPER(w) ELSE CONCAT(UPPER(SUBSTR(w, 1, 1)), LOWER(SUBSTR(w, 2))) END)) AS v
         | FROM src""".stripMargin,
       "SIMPLE_PROJECTION",
-      Seq("transform(filter(split(regexp_replace(", "w -> length(w) > 0", "w -> case when w rlike", "lower(substr(w, 2))")
+      Seq(
+        "transform(filter(split(regexp_replace(",
+        "w -> length(w) > 0",
+        "w -> case when w rlike",
+        "lower(substr(w, 2))"
+      )
     )
   }
 }

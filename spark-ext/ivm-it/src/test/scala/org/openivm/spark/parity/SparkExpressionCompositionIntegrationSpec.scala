@@ -62,7 +62,7 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
         | TRANSFORM(FILTER(SPLIT(REGEXP_REPLACE(token, '[_-]+', ' '), '\\s+'), w -> LENGTH(w) > 0),
         | w -> CASE WHEN w RLIKE '^[A-Z]+$' THEN w WHEN LENGTH(w) = 1 THEN UPPER(w)
         | ELSE CONCAT(UPPER(SUBSTR(w, 1, 1)), LOWER(SUBSTR(w, 2))) END)) END AS normalized_token,
-        | TRANSFORM(SPLIT(token, '_'), w -> CONCAT(w, suffix)) AS captured_suffix
+        | CONCAT_WS(' ', TRANSFORM(SPLIT(token, '_'), w -> CONCAT(w, suffix))) AS captured_suffix
         | FROM expr_comp_lambda_source""".stripMargin
       val mv = "expr_comp_lambda_mv"
       sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
