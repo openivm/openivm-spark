@@ -196,6 +196,26 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("keeps key equalities local to each UNION ALL arm") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE wak_equal(k INT, score INT) USING DELTA")
+      spark.sql("CREATE TABLE wak_independent(x INT, y INT, score INT) USING DELTA")
+      val sources = Seq("wak_equal", "wak_independent")
+      def query(partition: String): String =
+        s"""SELECT a, b, score, ROW_NUMBER() OVER (PARTITION BY $partition ORDER BY score) AS rn
+           |FROM (SELECT k AS a, k AS b, score FROM wak_equal
+           |      UNION ALL SELECT x AS a, y AS b, score FROM wak_independent) AS inputs""".stripMargin
+
+      val composite = WindowActiveKeys.plan(spark, query("a, b"), sources, sources).toOption.get
+      composite.arms.toSet shouldBe Set(
+        WindowActiveKeys.Arm("wak_equal", Seq("k" -> "a", "k" -> "b")),
+        WindowActiveKeys.Arm("wak_independent", Seq("x" -> "a", "y" -> "b"))
+      )
+      val single = WindowActiveKeys.plan(spark, query("b"), sources, Seq("wak_independent")).toOption.get
+      single.arms shouldBe Seq(WindowActiveKeys.Arm("wak_independent", Seq("y" -> "b")))
+    }
+  }
+
   it("pushes the key semi join below the window to the changed source scan") {
     withSpark { spark =>
       val f    = fixture(spark)

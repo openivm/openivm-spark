@@ -247,16 +247,23 @@ private[commands] object WindowActiveKeys {
 
     val root = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
 
-    // Operators of the maintained query; source relations (including public MV views) are leaves.
-    val leaves   = mutable.ArrayBuffer.empty[(String, LogicalPlan)]
-    val internal = mutable.ArrayBuffer.empty[LogicalPlan]
-    def walk(node: LogicalPlan): Unit = sourceOf(node) match {
-      case Some(source) => leaves += source -> node
+    // A UNION arm can establish equalities that are false in every other arm.
+    // Record the enclosing UNION choices for each operator and source occurrence.
+    val leaves    = mutable.ArrayBuffer.empty[(String, LogicalPlan, Map[Int, Int])]
+    val operators = mutable.ArrayBuffer.empty[(LogicalPlan, Map[Int, Int])]
+    def walk(node: LogicalPlan, branches: Map[Int, Int]): Unit = sourceOf(node) match {
+      case Some(source) => leaves += ((source, node, branches))
       case None =>
-        internal += node
-        node.children.foreach(walk)
+        val index = operators.size
+        operators += node -> branches
+        node match {
+          case u: Union =>
+            u.children.zipWithIndex.foreach { case (child, arm) => walk(child, branches.updated(index, arm)) }
+          case _ => node.children.foreach(walk(_, branches))
+        }
     }
-    walk(root)
+    walk(root, Map.empty)
+    val internal = operators.map(_._1)
 
     def allowed(node: LogicalPlan): Boolean = node match {
       case _: Project | _: Filter | _: Sort | _: SubqueryAlias | _: Window | _: Union => true
@@ -328,69 +335,78 @@ private[commands] object WindowActiveKeys {
     }
     if (partitionAttrs.exists(a => originNullable(window.child, a.exprId))) return Left("nullable_partition_key")
 
-    // Equalities that hold on every row reaching the window or the output.
-    val parent = mutable.HashMap.empty[ExprId, ExprId]
-    def find(id: ExprId): ExprId = {
-      val p = parent.getOrElse(id, id)
-      if (p == id) id
-      else {
-        val r = find(p)
-        parent(id) = r
-        r
-      }
+    val changedLeaves = leaves.toSeq.filter { case (source, _, _) =>
+      changed.contains(source.toLowerCase(java.util.Locale.ROOT))
     }
-    def union(a: ExprId, b: ExprId): Unit = {
-      val (ra, rb) = (find(a), find(b))
-      if (ra != rb) parent(ra) = rb
-    }
-    // nullable-side attribute -> preserved-side attribute of a left outer equality
-    val lookupEdges = mutable.ArrayBuffer.empty[(ExprId, ExprId)]
-    def equality(j: Join, a: Attribute, b: Attribute): Unit =
-      if (a.dataType == b.dataType) {
-        if (j.joinType == Inner) union(a.exprId, b.exprId)
+    val arms = changedLeaves.groupBy(_._3).toSeq.flatMap { case (branches, sourcesOnPath) =>
+      // Equalities that hold on the path from these sources to the window or output.
+      val parent = mutable.HashMap.empty[ExprId, ExprId]
+      def find(id: ExprId): ExprId = {
+        val p = parent.getOrElse(id, id)
+        if (p == id) id
         else {
-          val leftHas = (x: Attribute) => j.left.output.exists(_.exprId == x.exprId)
-          if (leftHas(a) && !leftHas(b)) lookupEdges += b.exprId -> a.exprId
-          else if (leftHas(b) && !leftHas(a)) lookupEdges += a.exprId -> b.exprId
+          val r = find(p)
+          parent(id) = r
+          r
         }
       }
-    internal.foreach {
-      case p: Project =>
-        p.projectList.foreach {
-          case alias @ Alias(a: Attribute, _) => union(alias.exprId, a.exprId)
-          case _                              => ()
-        }
-      case u: Union =>
-        u.output.indices.foreach { i =>
-          u.children.foreach { c =>
-            if (c.output(i).dataType == u.output(i).dataType) union(u.output(i).exprId, c.output(i).exprId)
+      def union(a: ExprId, b: ExprId): Unit = {
+        val (ra, rb) = (find(a), find(b))
+        if (ra != rb) parent(ra) = rb
+      }
+      // nullable-side attribute -> preserved-side attribute of a left outer equality
+      val lookupEdges = mutable.ArrayBuffer.empty[(ExprId, ExprId)]
+      def equality(j: Join, a: Attribute, b: Attribute): Unit =
+        if (a.dataType == b.dataType) {
+          if (j.joinType == Inner) union(a.exprId, b.exprId)
+          else {
+            val leftHas = (x: Attribute) => j.left.output.exists(_.exprId == x.exprId)
+            if (leftHas(a) && !leftHas(b)) lookupEdges += b.exprId -> a.exprId
+            else if (leftHas(b) && !leftHas(a)) lookupEdges += a.exprId -> b.exprId
           }
         }
-      case j: Join =>
-        j.condition.toSeq.flatMap(conjuncts).foreach {
-          case EqualTo(a: Attribute, b: Attribute)       => equality(j, a, b)
-          case EqualNullSafe(a: Attribute, b: Attribute) => equality(j, a, b)
-          case _                                         => ()
-        }
-      case _ => ()
-    }
-
-    // Attribute classes that determine each partition key.
-    val providers: Map[ExprId, Set[ExprId]] = partitionAttrs.map { attr =>
-      val roots = mutable.LinkedHashSet(find(attr.exprId))
-      var grown = true
-      while (grown) {
-        val extra = lookupEdges.collect {
-          case (nullable, preserved) if roots.contains(find(preserved)) => find(nullable)
-        }
-        grown = extra.exists(r => !roots.contains(r))
-        roots ++= extra
+      val path = operators.iterator.zipWithIndex.collect {
+        case ((node, enclosing), index) if enclosing.forall { case (id, arm) => branches.get(id).contains(arm) } =>
+          node -> index
       }
-      attr.exprId -> roots.toSet
-    }.toMap
+      path.foreach {
+        case (p: Project, _) =>
+          p.projectList.foreach {
+            case alias @ Alias(a: Attribute, _) => union(alias.exprId, a.exprId)
+            case _                              => ()
+          }
+        case (u: Union, index) =>
+          // Spark uses the first arm's expression IDs for UNION output. Only connect
+          // that output to the chosen arm, and do not read other arms' equalities.
+          branches.get(index).foreach { arm =>
+            u.output.zip(u.children(arm).output).foreach { case (output, input) =>
+              if (input.dataType == output.dataType) union(output.exprId, input.exprId)
+            }
+          }
+        case (j: Join, _) =>
+          j.condition.toSeq.flatMap(conjuncts).foreach {
+            case EqualTo(a: Attribute, b: Attribute)       => equality(j, a, b)
+            case EqualNullSafe(a: Attribute, b: Attribute) => equality(j, a, b)
+            case _                                         => ()
+          }
+        case _ => ()
+      }
 
-    val arms = leaves.toSeq.collect {
-      case (source, leaf) if changed.contains(source.toLowerCase(java.util.Locale.ROOT)) =>
+      // Attribute classes that determine each partition key.
+      val providers: Map[ExprId, Set[ExprId]] = partitionAttrs.map { attr =>
+        val roots = mutable.LinkedHashSet(find(attr.exprId))
+        var grown = true
+        while (grown) {
+          val extra = lookupEdges.collect {
+            case (nullable, preserved) if roots.contains(find(preserved)) => find(nullable)
+          }
+          grown = extra.exists(r => !roots.contains(r))
+          roots ++= extra
+        }
+        attr.exprId -> roots.toSet
+      }.toMap
+
+      sourcesOnPath.map { case (source, leaf, _) =>
         val columns = partitionAttrs.flatMap { attr =>
           leaf.output.find(out => providers(attr.exprId).contains(find(out.exprId))).map { out =>
             attr.exprId -> out.name
@@ -398,6 +414,7 @@ private[commands] object WindowActiveKeys {
         }
         if (columns.isEmpty) return Left(s"unkeyed_source:${source}")
         source -> columns
+      }
     }
     if (arms.isEmpty) return Left("changed_source_not_referenced")
     val common = partitionAttrs.map(_.exprId).filter(id => arms.forall(_._2.exists(_._1 == id)))
