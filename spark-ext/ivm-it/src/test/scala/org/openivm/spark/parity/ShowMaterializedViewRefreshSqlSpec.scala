@@ -1,6 +1,8 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.MvCatalog
+import io.delta.tables.DeltaTable
+import org.apache.spark.sql.AnalysisException
+import org.openivm.spark.common.{MvCatalog, MvMetadata, RefreshTypeCode}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 /** Integration coverage for `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ...`
@@ -55,6 +57,65 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
       program.toUpperCase should include("MERGE INTO")
       program should include("srs_mv_topk__ivm_data")
       mvExists("srs_mv_topk") shouldBe false
+    }
+
+    it("does not write refresh commits for source-free literal date and integer sequences") {
+      val queries = Seq(
+        """WITH dates AS (
+          |  SELECT EXPLODE(SEQUENCE(DATE '2025-01-01', DATE '2025-01-03', INTERVAL 1 DAY)) AS day
+          |)
+          |SELECT CAST(DATE_FORMAT(day, 'yyyyMMdd') AS INT) AS id FROM dates
+          |UNION ALL SELECT -1""".stripMargin,
+        """WITH seconds AS (SELECT EXPLODE(SEQUENCE(0, 2)) AS s)
+          |SELECT s AS id FROM seconds UNION ALL SELECT -1""".stripMargin
+      )
+      queries.zipWithIndex.foreach { case (query, index) =>
+        val name    = s"srs_constant_generator_$index"
+        val program = refreshSql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ${name}_show AS $query")
+        program should include("the view has no changing inputs")
+        val hash = "0123456789abcdef0123456789abcdef"
+        sql(
+          s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash' = '$hash') " +
+            s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+        )
+        val id   = spark.sessionState.sqlParser.parseTableIdentifier(name)
+        val meta = MvCatalog.lookup(spark, id).get
+        meta.refreshTypeName shouldBe RefreshTypeCode.StaticName
+        val target = DeltaTable.forPath(spark, meta.location)
+        val before = target.history(1).select("version").head().getLong(0)
+
+        assertMvCorrect(name, query)
+        val eligibility = sql(s"SHOW OPENIVM REFRESH ELIGIBILITY $name EXPECT QUERY HASH '$hash'").head()
+        val tableId     = eligibility.getAs[String]("target_table_id")
+        val receipt = sql(
+          s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' EXPECT TABLE ID '$tableId' IF EXISTS"
+        ).head()
+        receipt.getAs[String]("status") shouldBe "refreshed"
+        receipt.getAs[String]("outcome") shouldBe "no_pending_deltas"
+        receipt.getAs[String]("target_table_id") shouldBe tableId
+        receipt.getAs[String]("refresh_id") should not be empty
+        target.history(1).select("version").head().getLong(0) shouldBe before
+        assertMvCorrect(name, query)
+      }
+    }
+
+    it("emits executable full refresh SQL for a source-free calendar using the current date") {
+      val name    = "srs_clock_calendar"
+      val query   = "SELECT EXPLODE(SEQUENCE(CURRENT_DATE(), DATE_ADD(CURRENT_DATE(), 2), INTERVAL 1 DAY)) AS day"
+      val program = refreshSql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ${name}_show AS $query")
+      sql(program.stripSuffix(";"))
+      assertMvCorrect(s"${name}_show", query)
+
+      intercept[AnalysisException] {
+        sql(s"CREATE MATERIALIZED VIEW ${name}_strict REFRESH POLICY INCREMENTAL STRICT AS $query")
+      }.getMessage should include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE")
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY AUTO AS $query")
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(name)
+      val meta = MvCatalog.lookup(spark, id).get
+      meta.refreshTypeName shouldBe RefreshTypeCode.FullRefreshName
+      meta.properties.get(MvMetadata.RefreshReasonKey) shouldBe Some("no_real_delta")
+      refreshMv(name)
+      assertMvCorrect(name, query)
     }
 
     it("exposes a single refresh_sql STRING output column") {

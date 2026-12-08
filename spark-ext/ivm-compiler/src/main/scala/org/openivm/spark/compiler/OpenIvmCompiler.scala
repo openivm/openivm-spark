@@ -336,52 +336,9 @@ class OpenIvmCompiler private (
     */
   def close(): Unit = { closed = true }
 
-  /** Quotes an identifier for DuckDB DDL using double quotes, escaping any
-    * embedded double quote by doubling it.  Source columns may be named with
-    * DuckDB reserved words (e.g. `collation`), which fail to parse unquoted in
-    * a `CREATE TABLE` column list.
-    */
-  private[compiler] def quoteDuckdbIdent(name: String): String =
-    "\"" + name.replace("\"", "\"\"") + "\""
+  private[compiler] def quoteDuckdbIdent(name: String): String = OpenIvmCompiler.quoteDuckdbIdent(name)
 
-  /** Maps a Spark [[DataType]] to its DuckDB SQL type string.
-    *
-    * Covers all primitive types, DECIMAL(p,s), arrays, structs, maps, and
-    * BINARY.  Nested types are handled recursively.
-    *
-    * @throws NotImplementedError for [[UserDefinedType]] or any unrecognised type.
-    */
-  private[compiler] def sparkToDuckdbType(t: DataType): String = t match {
-    case _: UserDefinedType[_] =>
-      throw new NotImplementedError(
-        s"Unsupported Spark DataType for DuckDB DDL registration: ${t.typeName}. " +
-          "Only primitive types, DECIMAL, ARRAY, STRUCT, and MAP are supported."
-      )
-    case ByteType      => "TINYINT"
-    case ShortType     => "SMALLINT"
-    case IntegerType   => "INTEGER"
-    case LongType      => "BIGINT"
-    case FloatType     => "FLOAT"
-    case DoubleType    => "DOUBLE"
-    case BooleanType   => "BOOLEAN"
-    case StringType    => "VARCHAR"
-    case DateType      => "DATE"
-    case TimestampType => "TIMESTAMP"
-    case BinaryType    => "BLOB"
-    case d: DecimalType =>
-      s"DECIMAL(${d.precision}, ${d.scale})"
-    case a: ArrayType =>
-      s"${sparkToDuckdbType(a.elementType)}[]"
-    case s: StructType =>
-      val fields = s.fields.map(f => s"${quoteDuckdbIdent(f.name)} ${sparkToDuckdbType(f.dataType)}").mkString(", ")
-      s"STRUCT($fields)"
-    case m: MapType =>
-      s"MAP(${sparkToDuckdbType(m.keyType)}, ${sparkToDuckdbType(m.valueType)})"
-    case other =>
-      throw new NotImplementedError(
-        s"Unsupported Spark DataType for DuckDB DDL registration: ${other.typeName}"
-      )
-  }
+  private[compiler] def sparkToDuckdbType(t: DataType): String = OpenIvmCompiler.sparkToDuckdbType(t)
 
   private def buildScript(
       req: CompileRequest,
@@ -1143,6 +1100,53 @@ class OpenIvmCompiler private (
 }
 
 object OpenIvmCompiler {
+
+  /** Quotes an identifier for DuckDB DDL using double quotes, escaping any
+    * embedded double quote by doubling it.  Source columns may be named with
+    * DuckDB reserved words (e.g. `collation`), which fail to parse unquoted in
+    * a `CREATE TABLE` column list.
+    */
+  private[compiler] def quoteDuckdbIdent(name: String): String =
+    "\"" + name.replace("\"", "\"\"") + "\""
+
+  /** Maps a Spark [[DataType]] to its DuckDB SQL type string.
+    *
+    * Covers all primitive types, DECIMAL(p,s), arrays, structs, maps, and
+    * BINARY.  Nested types are handled recursively.
+    *
+    * @throws NotImplementedError for [[UserDefinedType]] or any unrecognised type.
+    */
+  private[compiler] def sparkToDuckdbType(t: DataType): String = t match {
+    case _: UserDefinedType[_] =>
+      throw new NotImplementedError(
+        s"Unsupported Spark DataType for DuckDB DDL registration: ${t.typeName}. " +
+          "Only primitive types, DECIMAL, ARRAY, STRUCT, and MAP are supported."
+      )
+    case ByteType      => "TINYINT"
+    case ShortType     => "SMALLINT"
+    case IntegerType   => "INTEGER"
+    case LongType      => "BIGINT"
+    case FloatType     => "FLOAT"
+    case DoubleType    => "DOUBLE"
+    case BooleanType   => "BOOLEAN"
+    case StringType    => "VARCHAR"
+    case DateType      => "DATE"
+    case TimestampType => "TIMESTAMP"
+    case BinaryType    => "BLOB"
+    case d: DecimalType =>
+      s"DECIMAL(${d.precision}, ${d.scale})"
+    case a: ArrayType =>
+      s"${sparkToDuckdbType(a.elementType)}[]"
+    case s: StructType =>
+      val fields = s.fields.map(f => s"${quoteDuckdbIdent(f.name)} ${sparkToDuckdbType(f.dataType)}").mkString(", ")
+      s"STRUCT($fields)"
+    case m: MapType =>
+      s"MAP(${sparkToDuckdbType(m.keyType)}, ${sparkToDuckdbType(m.valueType)})"
+    case other =>
+      throw new NotImplementedError(
+        s"Unsupported Spark DataType for DuckDB DDL registration: ${other.typeName}"
+      )
+  }
 
   /** Spark names maintenance objects after its logical view, while native
     * OpenIVM uses a catalog-qualified encoded key in its private catalog.

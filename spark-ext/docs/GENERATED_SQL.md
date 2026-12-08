@@ -21,7 +21,17 @@ using `DATE_ADD` and `DATE_SUB` is folded with Spark semantics into typed date
 literals so native planning can evaluate static date cutoffs.
 Daily `EXPLODE(SEQUENCE(...))`
 with DATE column bounds and `INTERVAL 1 DAY` is supported, including multiple
-generators. Struct ordering keys are bridged only for bounded `MAX_BY` shapes;
+generators. Array `EXPLODE` and `EXPLODE_OUTER` are planned as row-local
+expansions; supported array expressions such as `TRANSFORM(SEQUENCE(...), ...)`
+are evaluated by Spark. A single `LATERAL VIEW` with explicit outputs can
+also use array `EXPLODE`, `POSEXPLODE`, `INLINE`, or literal-row-count `STACK`,
+including `OUTER`. This does not extend to map generators, wildcard lateral
+projections, or multi-column `STACK` in the SELECT list. Deterministic source-free
+calendars are STATIC: they are eligible for STRICT and REFRESH writes no Delta
+commit. Source-free calendars with changing inputs such as `CURRENT_DATE()`
+use the original Spark query for AUTO full refresh and SHOW.
+
+Struct ordering keys are bridged only for bounded `MAX_BY` shapes;
 this is not a general translation of Spark struct ordering to DuckDB.
 The compiler expands `MAX_BY(STRUCT(*), ...)` row fields and struct projections
 using the analyzed Spark schema. Direct `MAX(NAMED_STRUCT(...))` and
