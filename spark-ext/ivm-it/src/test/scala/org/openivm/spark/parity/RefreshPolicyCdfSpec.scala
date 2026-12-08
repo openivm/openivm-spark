@@ -1,11 +1,45 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.{FeatureGate, GroupedDistinctState, MvCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, GroupedDistinctState, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.CdfMode
 
 class RefreshPolicyCdfSpec extends RefreshPolicyScenarios with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf.updated(FeatureGate.GroupedWindowStateEnabledKey, "true")
+
+  it("applies AUTO recomputes to a STRICT child and advances its CDF watermark") {
+    val source = "rp_cdf_auto_src"
+    val parent = "rp_cdf_auto_parent"
+    val child  = "rp_cdf_auto_child"
+    sql(s"CREATE TABLE $source (id INT, k INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, 1, 20), (2, 1, 3), (3, 2, 7)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $parent REFRESH POLICY AUTO AS " +
+        s"SELECT id, k, v, current_timestamp() AS observed_at FROM $source"
+    )
+    sql(
+      s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT k, SUM(v) AS total FROM $parent GROUP BY k"
+    )
+    val parentId = spark.sessionState.sqlParser.parseTableIdentifier(parent)
+    val childId  = spark.sessionState.sqlParser.parseTableIdentifier(child)
+    MvCatalog.lookup(spark, parentId).get.refreshType shouldBe RefreshTypeCode.FullRefresh
+    val parentSource = MvCatalog.lookup(spark, childId).get.sourceTables.head
+    CdfWatermarkCatalog.get(spark, child, parentSource) shouldBe Some(mvDataVersion(parent))
+
+    def verifyRefresh(): Unit = {
+      refreshMv(parent)
+      refreshMv(child)
+      CdfWatermarkCatalog.get(spark, child, parentSource) shouldBe Some(mvDataVersion(parent))
+      assertMvCorrect(child, s"SELECT k, SUM(v) AS total FROM $source GROUP BY k")
+    }
+
+    sql(s"INSERT INTO $source VALUES (4, 3, 100), (5, 1, 2)")
+    verifyRefresh()
+    sql(s"UPDATE $source SET k = 2, v = 8 WHERE id = 1")
+    sql(s"DELETE FROM $source WHERE id = 4")
+    verifyRefresh()
+  }
 
   it("never seeds grouped-window state for FULL and retires the prior incremental checkpoint on ALTER") {
     val source = "rp_cdf_rank_src"

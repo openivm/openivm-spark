@@ -34,7 +34,7 @@ object DeltaCommitClassifier {
   private[spark] val CommitUserMetadataKey = "spark.databricks.delta.commitInfo.userMetadata"
   private[spark] val WindowCdfCommit       = "openivm.window.refresh.cdf.v1"
 
-  private[spark] val FullPolicyCdfCommit = "openivm.policy.full.cdf.v1"
+  private[spark] val FullRecomputeCdfCommit = "openivm.policy.full.cdf.v1"
 
   def latestVersion(spark: SparkSession, tableNameOrPath: String): Long = {
     val version = DeltaTableVersion.latest(spark, tableNameOrPath)
@@ -118,12 +118,12 @@ object DeltaCommitClassifier {
     val parameters = commitInfo.map(_.operationParameters).getOrElse(Map.empty[String, String])
 
     if (isReplace(operation, parameters)) {
-      // A window refresh can be stored as a plain WRITE Overwrite even when
+      // A recompute can be stored as a plain WRITE Overwrite even when
       // Delta carries the row changes. Only admit our CDF writer's data-only
       // transactions; the consumer separately checks CDF file availability.
       val signedRefreshWrite =
         operation == "WRITE" &&
-          commitInfo.flatMap(_.userMetadata).exists(tag => tag == WindowCdfCommit || tag == FullPolicyCdfCommit) &&
+          commitInfo.flatMap(_.userMetadata).exists(tag => tag == WindowCdfCommit || tag == FullRecomputeCdfCommit) &&
           !actions.exists {
             case _: Metadata | _: Protocol => true
             case _                         => false

@@ -32,6 +32,10 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+In Delta CDF mode, a data-only recompute of a materialized view can feed its
+consumers incrementally, even if the parent uses `AUTO` or `FULL`. This requires
+readable change history and no intervening replacement or public layout change.
+
 ### Switching a filtered or limited view
 
 While maintained incrementally, an `AGGREGATE_HAVING` view keeps every group

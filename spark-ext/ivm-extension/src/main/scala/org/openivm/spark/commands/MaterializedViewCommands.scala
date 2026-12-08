@@ -6669,8 +6669,8 @@ case class RefreshMaterializedViewCommand(
           // .buildMvDataTblProperties), so Delta already records the recompute
           // as the old snapshot deleted and the new snapshot inserted — the
           // same signed pair, durably, without a second write. Every consumer
-          // discovers the recompute through that change feed (a recompute
-          // commit classifies as `Replace` there).
+          // discovers the recompute through that change feed; a tagged data-only
+          // commit can be consumed without treating it as a replacement.
           val emitsSignedDelta: Boolean =
             propagation.requiresDmlInterception && meta.emitsCascadeViewDelta
           val cascadeKeys: Set[String] =
@@ -6766,9 +6766,11 @@ case class RefreshMaterializedViewCommand(
                                 s"Cannot change the backing schema of $viewLabel without preserving its physical constraints"
                               )
                               writer.option("overwriteSchema", "true")
-                            } else writer.option("replaceWhere", "true")
-                            if (forcedFull && propagation.mode == ChangeFeedMode.Cdf)
-                              writer.option("userMetadata", DeltaCommitClassifier.FullPolicyCdfCommit)
+                            } else {
+                              writer.option("replaceWhere", "true")
+                              if (propagation.mode == ChangeFeedMode.Cdf)
+                                writer.option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+                            }
                             writer.save(meta.location)
                             policyLayoutChanged = schemaChange
                             sqlLog.recordExecutedStatement(fullRefreshSql)
