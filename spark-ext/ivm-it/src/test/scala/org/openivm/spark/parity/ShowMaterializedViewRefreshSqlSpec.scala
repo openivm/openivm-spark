@@ -1,5 +1,8 @@
 package org.openivm.spark.parity
 
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.commands.MvDryCompile
 import org.openivm.spark.common.MvCatalog
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
@@ -25,6 +28,25 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
   private def mvExists(name: String): Boolean = {
     val id = spark.sessionState.sqlParser.parseTableIdentifier(name)
     MvCatalog.lookup(spark, id).isDefined
+  }
+
+  it("checks generated routine names without resolving or executing refresh-time tables") {
+    spark.udf.register("srs_registered", (value: Int) => value)
+    val scratch = "CREATE OR REPLACE TEMP VIEW srs_preflight_scratch AS SELECT id FROM range(1)"
+    val write   = "INSERT INTO srs_missing_target SELECT srs_registered(id), abs(id) FROM srs_preflight_scratch"
+    val name    = TableIdentifier("srs_preflight_mv")
+    MvDryCompile.validateRefreshStatements(spark, name, Seq(scratch, write))
+    spark.catalog.tableExists("srs_preflight_scratch") shouldBe false
+
+    val failure = intercept[AnalysisException] {
+      MvDryCompile.validateRefreshStatements(
+        spark,
+        name,
+        Seq(scratch, "WITH nested AS (SELECT leaked_suffix(id) FROM srs_preflight_scratch) SELECT * FROM nested")
+      )
+    }
+    failure.getMessage should include("statement 2")
+    failure.getMessage should include("leaked_suffix")
   }
 
   describe("SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW") {

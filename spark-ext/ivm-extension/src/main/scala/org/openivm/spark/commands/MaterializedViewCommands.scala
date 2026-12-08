@@ -3830,6 +3830,28 @@ case class CreateMaterializedViewCommand(
       }
     }
 
+    profile.timeStep("create_validate_refresh_sql") {
+      val program =
+        if (effectiveRefreshType == RefreshTypeCode.FullRefresh)
+          Seq(s"INSERT OVERWRITE TABLE ${sqlIdent(name)} $originalQueryText")
+        else
+          MvDryCompile.dryRewrite(
+            spark,
+            name,
+            location,
+            compiled,
+            classification,
+            topKViewSpec,
+            originalQueryText,
+            qualSchemas,
+            pinBinding.friendlyByShort,
+            pinBinding.resolvedPins,
+            expressionBridge,
+            createCompileRequest
+          )
+      MvDryCompile.validateRefreshStatements(spark, name, program)
+    }
+
     // Analyze the physical initial load, not column-name prefixes: user projections
     // can legitimately use openivm_* names, while native maintenance adds counts,
     // join keys and null state that must never become public result columns.

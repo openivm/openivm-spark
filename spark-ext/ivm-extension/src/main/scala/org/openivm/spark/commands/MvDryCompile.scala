@@ -1,7 +1,10 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedGenerator, UnresolvedTableValuedFunction}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
@@ -191,7 +194,85 @@ object MvDryCompile {
         compileRequest
       )
 
+    validateRefreshStatements(spark, name, rewrittenStatements)
     DryCompileResult(name, classification, compiled, qualNames, rewrittenStatements, outputSchema)
+  }
+
+  /** Check routine names without resolving refresh-time relations or executing any commands. */
+  private[spark] def validateRefreshStatements(
+      spark: SparkSession,
+      name: TableIdentifier,
+      statements: Seq[String]
+  ): Unit = {
+    val state          = spark.sessionState
+    val catalogManager = state.catalogManager
+
+    def tableFunctionExists(parts: Seq[String]): Boolean = {
+      val isRegistered = parts.size == 1 && state.tableFunctionRegistry.functionExists(FunctionIdentifier(parts.head))
+      if (isRegistered) true
+      else {
+        val (catalog, namespace) =
+          if (parts.size == 1) (catalogManager.currentCatalog, catalogManager.currentNamespace)
+          else if (catalogManager.isCatalogRegistered(parts.head))
+            (catalogManager.catalog(parts.head), parts.tail.init.toArray)
+          else (catalogManager.currentCatalog, parts.init.toArray)
+        catalog match {
+          case functions: FunctionCatalog => functions.functionExists(Identifier.of(namespace, parts.last))
+          case _                          => false
+        }
+      }
+    }
+
+    statements.zipWithIndex.foreach { case (statement, index) =>
+      var kind = ""
+      def fail(reason: String): Nothing =
+        throw new AnalysisException(
+          "_LEGACY_ERROR_TEMP_2273",
+          Map(
+            "message" -> (s"INVALID_MATERIALIZED_VIEW_REFRESH_SQL: ${MvCommandHelper.sqlIdent(name)} " +
+              s"statement ${index + 1}$kind: $reason")
+          )
+        )
+      try {
+        val plan = state.sqlParser.parsePlan(statement)
+        kind = s" (${plan.nodeName})"
+        val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+        def check(root: LogicalPlan): Unit = {
+          if (visited.put(root, java.lang.Boolean.TRUE) == null) {
+            state.analyzer.LookupFunctions(root)
+            root.foreach { node =>
+              node match {
+                case function: UnresolvedTableValuedFunction if !tableFunctionExists(function.name) =>
+                  throw new AnalysisException(
+                    "_LEGACY_ERROR_TEMP_2273",
+                    Map(
+                      "message" ->
+                        s"Unresolved table function ${function.name.mkString(".")}"
+                    )
+                  )
+                case _ =>
+              }
+              node.expressions.foreach(_.foreach {
+                case generator: UnresolvedGenerator if !state.catalog.functionExists(generator.name) =>
+                  throw new AnalysisException(
+                    "_LEGACY_ERROR_TEMP_2273",
+                    Map(
+                      "message" ->
+                        s"Unresolved generator ${generator.name.unquotedString}"
+                    )
+                  )
+                case _ =>
+              })
+              node.subqueries.foreach(check)
+              node.innerChildren.collect { case inner: LogicalPlan => inner }.foreach(check)
+            }
+          }
+        }
+        check(plan)
+      } catch {
+        case e: AnalysisException => fail(e.getMessage)
+      }
+    }
   }
 
   /** Produce the Spark-executable statements a REFRESH would run, mirroring
@@ -199,7 +280,7 @@ object MvDryCompile {
     * FULL_REFRESH → the single INSERT OVERWRITE envelope; incremental types →
     * the [[SparkRefreshRewriter]] program. Pure string transforms only.
     */
-  private def dryRewrite(
+  private[commands] def dryRewrite(
       spark: SparkSession,
       name: TableIdentifier,
       location: String,

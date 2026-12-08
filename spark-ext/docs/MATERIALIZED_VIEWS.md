@@ -32,6 +32,11 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+CREATE and the compile-only commands check the syntax and routine names of the
+generated refresh statements before publishing anything. The check does not
+execute those statements or require the refresh-time scratch tables to exist;
+their schemas and argument types are still analyzed at refresh time.
+
 ### Switching a filtered or limited view
 
 While maintained incrementally, an `AGGREGATE_HAVING` view keeps every group
