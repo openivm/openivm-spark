@@ -6639,6 +6639,7 @@ case class RefreshMaterializedViewCommand(
           val recompileBridge =
             if (
               !initializingPolicy && meta.refreshType != RefreshTypeCode.FullRefresh &&
+              meta.refreshType != RefreshTypeCode.Static &&
               (restoredInitialLoad.isEmpty || refreshResolvedPins.nonEmpty) &&
               (expressionBridge.sql != meta.querySql || refreshResolvedPins.nonEmpty)
             )
