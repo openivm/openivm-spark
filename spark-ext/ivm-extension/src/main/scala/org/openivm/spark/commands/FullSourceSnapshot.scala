@@ -4,10 +4,12 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{
+  Cast,
   CurrentCatalog,
   CurrentDatabase,
   CurrentUser,
   Expression,
+  Sha2,
   UserDefinedExpression
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
@@ -21,7 +23,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StructType, UserDefinedType}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StringType, StructType, UserDefinedType}
 import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, SqlSettingsDigestInput}
 
 import java.security.MessageDigest
@@ -70,10 +72,21 @@ private[commands] object FullSourceSnapshot {
       case udt: UserDefinedType[_] => containsBinary(udt.sqlType)
       case _                       => false
     }
+    def binaryExpression(expr: Expression): Boolean = expr match {
+      // SHA2 hashes the UTF-8 bytes of a string; the inserted cast does not use binary output formatting.
+      case hash: Sha2 =>
+        val input = hash.left match {
+          case cast: Cast if cast.dataType == BinaryType && cast.child.dataType == StringType => cast.child
+          case other                                                                          => other
+        }
+        binaryExpression(input) || binaryExpression(hash.right)
+      case other =>
+        (other.resolved && containsBinary(other.dataType)) || other.children.exists(binaryExpression)
+    }
     plan.collectWithSubqueries {
       case node
           if node.output.exists(attr => containsBinary(attr.dataType)) ||
-            node.expressions.exists(_.exists(expr => expr.resolved && containsBinary(expr.dataType))) =>
+            node.expressions.exists(binaryExpression) =>
         node
     }.nonEmpty
   }

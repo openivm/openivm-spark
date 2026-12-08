@@ -28,12 +28,19 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
     val fresh        = MvCatalog.lookup(spark, TableIdentifier(freshName, Some("default"))).get
     val freshVersion = fresh.lastVersion
     refreshMv(s"default.$freshName")
+    val hashedName = "cdf_create_static_sha2"
+    val hashedBody = "SELECT SHA2(label, 256) AS id FROM VALUES ('one'), ('two') AS t(label)"
+    sql(s"CREATE MATERIALIZED VIEW $hashedName REFRESH POLICY INCREMENTAL STRICT AS $hashedBody").collect()
+    val hashed         = MvCatalog.lookup(spark, TableIdentifier(hashedName)).get
     val binaryStyleKey = "spark.sql.binaryOutputStyle"
     val originalStyle  = spark.conf.getOption(binaryStyleKey)
     try {
       spark.conf.set(binaryStyleKey, "UTF-8")
       sql("SELECT CAST('2025-01-01' AS DATE)").collect()
       refreshMv(s"default.$freshName")
+      refreshMv(hashedName)
+      assert(version(hashed.location) == hashed.lastVersion)
+      assertMvCorrect(hashedName, hashedBody)
       val binary = "cdf_create_static_binary"
       sql(s"CREATE MATERIALIZED VIEW $binary REFRESH POLICY INCREMENTAL STRICT AS SELECT named_struct('b', X'61') AS s")
         .collect()
