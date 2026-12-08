@@ -6,6 +6,7 @@ import java.util.Locale
 
 import scala.collection.mutable
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{
   FunctionRegistry,
@@ -37,11 +38,14 @@ import org.apache.spark.sql.catalyst.expressions.{
   Literal,
   NamePlaceholder,
   RLike,
+  RegExpReplace,
   Sequence,
   String2TrimExpression,
+  StringTrim,
   SubqueryExpression,
   TimestampAdd,
-  UnresolvedNamedLambdaVariable
+  UnresolvedNamedLambdaVariable,
+  UserDefinedExpression
 }
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.{NaturalJoin, UsingJoin}
@@ -50,6 +54,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Generate,
   Join,
   LogicalPlan,
+  OneRowRelation,
   Project,
   Sort,
   SubqueryAlias,
@@ -99,6 +104,8 @@ private[spark] object SparkExpressionPrepass {
     "raise_error"     -> Text,
     "date_format"     -> Text
   )
+
+  private val constantRegexFunctions = Set("regexp_replace", "trim", "lower", "concat", "coalesce", "nullif")
 
   private val textArrayLambdas = Set("filter", "transform")
 
@@ -201,6 +208,7 @@ private[spark] object SparkExpressionPrepass {
     val structuralEdits    = mutable.LinkedHashMap.empty[Span, String]
     val generators         = mutable.LinkedHashMap.empty[Span, String]
     val lateralGenerators  = mutable.LinkedHashMap.empty[Span, LateralEdit]
+    val seedLiterals       = mutable.Map.empty[Span, String]
     var hasGlobalAggregate = false
     lazy val sparkGenerators: Map[(Int, Int), Generator] = {
       val spans   = mutable.Map.empty[(Int, Int), Generator]
@@ -890,6 +898,35 @@ private[spark] object SparkExpressionPrepass {
       }
     }
 
+    def literalRegexInput(expr: Expression): Boolean = expr match {
+      case _: Literal       => true
+      case trim: StringTrim => trim.children.forall(literalRegexInput)
+      case f: UnresolvedFunction =>
+        f.nameParts.size == 1 && constantRegexFunctions.contains(f.nameParts.head.toLowerCase(Locale.ROOT)) &&
+        !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls && f.children.forall(literalRegexInput)
+      case _ => false
+    }
+
+    def foldRegexSeed(expr: Expression): Unit = expr match {
+      case Alias(f: UnresolvedFunction, _)
+          if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("regexp_replace") =>
+        if (literalRegexInput(f)) SparkSession.getActiveSession.foreach { spark =>
+          val query = spark.sessionState.executePlan(Project(Seq(Alias(f, "seed")()), OneRowRelation()))
+          val verified = query.analyzed match {
+            case Project(Seq(Alias(r: RegExpReplace, _)), _) =>
+              r.deterministic && !r.exists(_.isInstanceOf[UserDefinedExpression])
+            case _ => false
+          }
+          if (verified) query.optimizedPlan match {
+            case Project(Seq(Alias(lit: Literal, _)), _: OneRowRelation)
+                if Option(lit.value).forall(!_.toString.contains('\u0000')) =>
+              seedLiterals.update(expressionSpan(sql, f), lit.sql)
+            case _ =>
+          }
+        }
+      case _ =>
+    }
+
     def plans(plan: LogicalPlan, starInScope: Boolean = false): Unit = {
       def selectsStar(expr: Expression): Boolean = expr match {
         case _: UnresolvedStar => true
@@ -908,6 +945,7 @@ private[spark] object SparkExpressionPrepass {
         plan match {
           case project: Project =>
             expandStructProjection(project)
+            if (project.child.isInstanceOf[OneRowRelation]) project.projectList.foreach(foldRegexSeed)
             project.child match {
               case gen: Generate if !gen.outer && gen.generatorOutput.size == 1 =>
                 val relation = gen.child match {
@@ -1007,7 +1045,10 @@ private[spark] object SparkExpressionPrepass {
       renderTargets(expressionSpan(sql, expr), includeRoot = false)
     }
 
-    def encode(span: Span, expr: Expression, result: ResultType, scope: Int): String = {
+    def encode(span: Span, expr: Expression, result: ResultType, scope: Int): String =
+      seedLiterals.getOrElse(span, encodeMarker(span, expr, result, scope))
+
+    def encodeMarker(span: Span, expr: Expression, result: ResultType, scope: Int): String = {
       if (result == DateValue) {
         literalDateArithmetic(expr) match {
           case Some(literal) => return literal.sql

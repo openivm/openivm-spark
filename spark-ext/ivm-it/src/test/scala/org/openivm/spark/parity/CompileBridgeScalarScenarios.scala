@@ -8,6 +8,28 @@ abstract class CompileBridgeScalarScenarios extends IvmParitySpecBase("compile-b
 
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
 
+  it("keeps Spark regex semantics in a literal UNION seed and observed rows") {
+    val src = s"cbs_${modeLabel}_regex_seed_src"
+    val mv  = s"cbs_${modeLabel}_regex_seed_mv"
+    sql(s"CREATE TABLE $src (id INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 'a1'), (2, 'b1')")
+    val body = s"""WITH seeded AS (
+      |  SELECT 0 AS id,
+      |         regexp_replace(lower(coalesce(nullif(trim(NULL), ''), 'A1')), '(?<=a)1', '\\'') AS label
+      |  UNION ALL
+      |  SELECT id, regexp_replace(label, '(?<=a)1', '_') AS label FROM $src
+      |)
+      |SELECT id, label, ROW_NUMBER() OVER (ORDER BY id) AS pos FROM seeded""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+    assertMvCorrect(mv, body)
+
+    sql(s"INSERT INTO $src VALUES (3, 'a12')")
+    sql(s"UPDATE $src SET label = 'a1a1' WHERE id = 1")
+    sql(s"DELETE FROM $src WHERE id = 2")
+    refreshMv(mv)
+    assertMvCorrect(mv, body)
+  }
+
   it("recomputes multi-CTE grouped views with trim predicates and projections") {
     val src = s"cbs_${modeLabel}_trim_probe_src"
     val mv  = s"cbs_${modeLabel}_trim_probe_mv"
