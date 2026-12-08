@@ -164,7 +164,7 @@ object MvDryCompile {
     val topKViewSpec = validateTopKViewSpec(
       spark,
       extractTopKViewSpec(spark, queryText),
-      compiled,
+      restoreSparkInitialLoad(compiled, expressionBridge, compileRequest),
       analyzed.output.map(_.name)
     )
     val rawHavingPred =

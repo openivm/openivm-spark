@@ -7,9 +7,7 @@ import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
   CompileRequest,
   CompiledRefresh,
-  LptsSparkDialect,
   OpenIvmCompileException,
-  OpenIvmCompiler,
   SparkExpressionPrepass,
   SparkTimeTravelSql
 }
@@ -332,8 +330,14 @@ private[commands] object RefreshPolicyTransition {
             overrideClass = Some(authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed"))
             CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
         }
+      lazy val sparkInitialLoadSql = restoreSparkInitialLoad(compiled, bridge, request)
       val topK =
-        validateTopKViewSpec(spark, extractTopKViewSpec(spark, meta.querySql), compiled, plan.output.map(_.name))
+        validateTopKViewSpec(
+          spark,
+          extractTopKViewSpec(spark, meta.querySql),
+          sparkInitialLoadSql,
+          plan.output.map(_.name)
+        )
       val having =
         if (compiled.refreshType == RefreshTypeCode.AggregateHaving) extractHavingPredicateSql(plan) else None
       val classification = classifyEffectiveRefreshType(
@@ -365,14 +369,9 @@ private[commands] object RefreshPolicyTransition {
       if ((suffix.nonEmpty || havingPred.nonEmpty) && !meta.usesBackingDataTable)
         reject(meta, policy, "this incremental strategy requires a public view over a backing table")
       val initial = if (incremental && compiled.initialLoadSql.nonEmpty) {
-        val restored = bridge.markers.restore(LptsSparkDialect.translate(compiled.initialLoadSql))
-        bridge.markers.requireAllSeen()
         Map(
-          MvMetadata.CompiledInitialLoadSqlKey -> compiled.initialLoadSql,
-          SparkExpressionPrepass.RestoredInitialLoadProperty -> OpenIvmCompiler.reattachBareInitialLoadSources(
-            restored,
-            request
-          )
+          MvMetadata.CompiledInitialLoadSqlKey               -> compiled.initialLoadSql,
+          SparkExpressionPrepass.RestoredInitialLoadProperty -> sparkInitialLoadSql
         )
       } else Map.empty[String, String]
       val properties = meta.properties ++ requested ++ initial ++

@@ -72,6 +72,18 @@ abstract class TopKScenarios extends IvmParitySpecBase("top-k") {
     }
   }
 
+  it("keeps an incremental Top-K ordered by a restored directional TRIM expression") {
+    sql("CREATE TABLE topk_trim_src (id INT, s STRING) USING DELTA")
+    sql("INSERT INTO topk_trim_src VALUES (1, 'xax'), (2, 'xbx'), (3, 'xcx')")
+    val query = "SELECT TRIM(BOTH 'x' FROM s) AS v FROM topk_trim_src ORDER BY v LIMIT 2"
+    sql(s"CREATE MATERIALIZED VIEW mv_topk_trim REFRESH POLICY INCREMENTAL STRICT AS $query")
+    MvCatalog.lookup(spark, TableIdentifier("mv_topk_trim")).get.refreshType shouldBe RefreshTypeCode.SimpleProjection
+    assertMvCorrect("mv_topk_trim", query)
+    sql("DELETE FROM topk_trim_src WHERE id = 1")
+    refreshMv("mv_topk_trim")
+    assertMvCorrect("mv_topk_trim", query)
+  }
+
   // ── (1) Pure projection top-K: SELECT * ORDER BY x DESC LIMIT k ─────────────
 
   describe("(1) Projection top-k: SELECT * FROM sales ORDER BY amount DESC LIMIT 3") {

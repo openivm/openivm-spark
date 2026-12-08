@@ -2747,6 +2747,22 @@ private[commands] object MvCommandHelper {
     } catch { case NonFatal(_) => TopKViewSpec(detected = false, suffixSql = None) }
   }
 
+  def restoreSparkInitialLoad(
+      compiled: CompiledRefresh,
+      bridge: SparkExpressionPrepass.Prepared,
+      request: CompileRequest
+  ): String =
+    if (compiled.initialLoadSql.isEmpty) ""
+    else {
+      val translated = org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
+      bridge.markers.resetSeen()
+      try {
+        val restored = bridge.markers.restore(translated)
+        bridge.markers.requireAllSeen()
+        OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)
+      } finally bridge.markers.resetSeen()
+    }
+
   /** Verify that the extracted suffix resolves against the compiler's unlimited
     * inner result. Spark SQL permits ordering a query by a non-projected source
     * column, but that column is unavailable to the outer backing-table VIEW.
@@ -2755,15 +2771,15 @@ private[commands] object MvCommandHelper {
   def validateTopKViewSpec(
       spark: SparkSession,
       spec: TopKViewSpec,
-      compiled: CompiledRefresh,
+      sparkInitialLoadSql: => String,
       userOutputColumns: Seq[String]
   ): TopKViewSpec =
     spec.suffixSql match {
-      case None                                       => spec
-      case Some(_) if compiled.initialLoadSql.isEmpty => spec.copy(suffixSql = None)
+      case None => spec
       case Some(suffix) =>
-        val inner = compiled.initialLoadSql
-        val cols  = userOutputColumns.map(c => s"`${c.replace("`", "``")}`").mkString(", ")
+        val inner = sparkInitialLoadSql
+        if (inner.isEmpty) return spec.copy(suffixSql = None)
+        val cols = userOutputColumns.map(c => s"`${c.replace("`", "``")}`").mkString(", ")
         try {
           spark.sql(s"SELECT $cols FROM ($inner) __openivm_topk_preview $suffix").queryExecution.analyzed
           spec
@@ -3713,6 +3729,8 @@ case class CreateMaterializedViewCommand(
     // persisting the new signed view-delta. See CLAUDE.md: "Do not fix OpenIVM
     // correctness bugs by avoiding incrementalization."
     //
+    lazy val sparkInitialLoadSql = restoreSparkInitialLoad(compiled, expressionBridge, originalCreateCompileRequest)
+
     // Top-K views mirror OpenIVM's table/view split: the compiler classifies and
     // maintains the unlimited inner query, while Spark exposes a user-facing VIEW
     // that applies ORDER BY/LIMIT/OFFSET. Keeping rows outside the current K in the
@@ -3721,7 +3739,7 @@ case class CreateMaterializedViewCommand(
     lazy val topKViewSpec = validateTopKViewSpec(
       spark,
       extractTopKViewSpec(spark, originalQueryText),
-      compiled,
+      sparkInitialLoadSql,
       analyzed.output.map(_.name)
     )
     // For AGGREGATE_HAVING (type 4) we need to extract the HAVING predicate up
@@ -3913,12 +3931,7 @@ case class CreateMaterializedViewCommand(
           qualNames,
           pinBinding.resolvedPins
         )
-      else {
-        val translated = org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
-        val restored   = expressionBridge.markers.restore(translated)
-        expressionBridge.markers.requireAllSeen()
-        OpenIvmCompiler.reattachBareInitialLoadSources(restored, originalCreateCompileRequest)
-      }
+      else sparkInitialLoadSql
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
       spark.sql(viewBodySql).queryExecution.analyzed
     }
