@@ -529,8 +529,7 @@ private[spark] object SparkExpressionPrepass {
             }
           case gen: Stack =>
             generator.children match {
-              case Seq(num: Literal, inputs @ _*) if num.value.isInstanceOf[Int] && inputs.forall(canTemplate) =>
-                val rows   = num.value.asInstanceOf[Int]
+              case Seq(Literal(rows: Int, IntegerType), inputs @ _*) if rows > 0 && inputs.forall(canTemplate) =>
                 val fields = gen.elementSchema.fields.toSeq
                 val arity  = fields.size
                 Some(marker(inputs, ArrayType(gen.elementSchema)) { args =>
@@ -549,7 +548,10 @@ private[spark] object SparkExpressionPrepass {
             }
           case _ => None
         }
-        .map { case (input, fields) => s"UNNEST($input)" -> fields }
+        .map { case (input, fields) =>
+          markers.preserveGeneratorProjection()
+          s"UNNEST($input)" -> fields
+        }
     }
 
     // Keep the generator as a projection; a correlated join is decorrelated through a global window.
@@ -573,8 +575,6 @@ private[spark] object SparkExpressionPrepass {
         end   <- plan.child.origin.stopIndex
         stop  <- plan.origin.stopIndex if end < stop
         if sources.nonEmpty && names.nonEmpty && aliases.distinct.size == aliases.size
-        // Unqualified stars must not expose the planning-only namespace columns.
-        if !hasStar
         expansion <-
           if (plan.outer) arraySeries(gen, outer = true)
           else dailySeries(gen).map(_ -> Seq.empty[String]).orElse(arraySeries(gen))
@@ -674,7 +674,17 @@ private[spark] object SparkExpressionPrepass {
         }
     }
 
-    def plans(plan: LogicalPlan): Unit = {
+    def plans(plan: LogicalPlan, starInScope: Boolean = false): Unit = {
+      def selectsStar(expr: Expression): Boolean = expr match {
+        case _: UnresolvedStar => true
+        case _                 => false
+      }
+      val childStar = plan match {
+        case project: Project     => project.projectList.exists(selectsStar)
+        case aggregate: Aggregate => aggregate.aggregateExpressions.exists(selectsStar)
+        case _: SubqueryAlias     => false
+        case _                    => starInScope
+      }
       if (!visitedPlans.containsKey(plan)) {
         visitedPlans.put(plan, java.lang.Boolean.TRUE)
         val scope = nextScope
@@ -721,7 +731,7 @@ private[spark] object SparkExpressionPrepass {
           case _ =>
         }
         plan match {
-          case gen: Generate =>
+          case gen: Generate if !starInScope =>
             gen.generator match {
               case function: UnresolvedGenerator
                   if function.name == FunctionIdentifier(function.name.funcName) &&
@@ -737,8 +747,8 @@ private[spark] object SparkExpressionPrepass {
           case _ =>
         }
         plan.expressions.foreach(expr => expressions(expr, scope))
-        plan.children.foreach(plans)
-        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(plans)
+        plan.children.foreach(child => plans(child, childStar))
+        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(child => plans(child))
       }
     }
 

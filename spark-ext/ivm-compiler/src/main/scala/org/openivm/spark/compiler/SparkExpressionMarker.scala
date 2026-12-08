@@ -18,6 +18,9 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
   private val markers    = mutable.Map.empty[String, Marker]
   private val seen       = mutable.Set.empty[String]
   private var dateSeries = false
+  private var generatorProjection = false
+
+  def preserveGeneratorProjection(): Unit = generatorProjection = true
 
   def dailyDateSeries(lo: String, hi: String): String = {
     dateSeries = true
@@ -128,6 +131,27 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
               }
             }
         )
+        .orElse {
+          if (!generatorProjection) None
+          else {
+            parseCall(sql, i, "unnest")
+              .collect { case Call(end, Seq(input)) =>
+                end -> s"explode(${restore(input)})"
+              }
+              .orElse {
+                parseCall(sql, i, "struct_pack").flatMap { call =>
+                  val field = "(?s)^\\s*(?:`((?:[^`]|``)+)`|([A-Za-z_][A-Za-z_0-9]*))\\s*:=\\s*(.+)$".r
+                  val fields = call.args.collect { case field(quoted, bare, value) =>
+                    val name = Option(quoted).map(_.replace("``", "`")).getOrElse(bare)
+                    val hex  = name.getBytes(StandardCharsets.UTF_8).map(b => f"$b%02x").mkString
+                    s"CAST(X'$hex' AS STRING), ${restore(value)}"
+                  }
+                  if (fields.size == call.args.size) Some(call.end -> s"named_struct(${fields.mkString(", ")})")
+                  else None
+                }
+              }
+          }
+        }
         .orElse {
           if (hasDateBounds)
             parseCall(sql, i, "cast").flatMap(cast =>
