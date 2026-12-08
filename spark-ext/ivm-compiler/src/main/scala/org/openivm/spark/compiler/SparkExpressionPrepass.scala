@@ -23,13 +23,16 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   Explode,
   GetArrayItem,
+  ILike,
   If,
   LambdaFunction,
+  Like,
   Literal,
   NamePlaceholder,
   RLike,
   String2TrimExpression,
   SubqueryExpression,
+  TimestampAdd,
   UnresolvedNamedLambdaVariable
 }
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
@@ -54,18 +57,21 @@ private[spark] object SparkExpressionPrepass {
   private final case class Edit(span: Span, render: Seq[String] => String)
 
   private val resultTypes: Map[String, ResultType] = Map(
-    "regexp_replace" -> Text,
-    "regexp_extract" -> Text,
-    "regexp_like"    -> Boolean,
-    "sha2"           -> Text,
-    "to_json"        -> Text,
-    "lower"          -> Text,
-    "split"          -> TextArray,
-    "size"           -> Integer,
-    "unix_timestamp" -> Long,
-    "unix_micros"    -> Long,
-    "raise_error"    -> Text,
-    "date_format"    -> Text
+    "regexp_replace"  -> Text,
+    "regexp_extract"  -> Text,
+    "regexp_like"     -> Boolean,
+    "sha2"            -> Text,
+    "to_json"         -> Text,
+    "lower"           -> Text,
+    "split"           -> TextArray,
+    "size"            -> Integer,
+    "unix_timestamp"  -> Long,
+    "unix_micros"     -> Long,
+    "unix_seconds"    -> Long,
+    "substring_index" -> Text,
+    "encode"          -> Text,
+    "raise_error"     -> Text,
+    "date_format"     -> Text
   )
 
   private val textArrayLambdas = Set("filter", "transform")
@@ -100,7 +106,9 @@ private[spark] object SparkExpressionPrepass {
     "UnresolvedExtractValue",
     "Cast",
     "RLike",
+    "TimestampAdd",
     "Like",
+    "ILike",
     "CaseWhen",
     "If",
     "And",
@@ -390,10 +398,22 @@ private[spark] object SparkExpressionPrepass {
       case _ => false
     }
 
+    def needsSparkPattern(expr: Expression, pattern: Expression, escapeChar: Char): Boolean =
+      escapeChar != '\\' || (pattern match {
+        case literal: Literal =>
+          // An explicit ESCAPE '\\' has the same Catalyst escapeChar as an implicit default.
+          val explicitEscape = expr.origin.stopIndex.exists(stop => literal.origin.stopIndex.exists(_ < stop))
+          explicitEscape || Option(literal.value).exists(_.toString.contains('\\'))
+        case _ => true
+      })
+
     def target(expr: Expression): Option[ResultType] = expr match {
-      case _: String2TrimExpression                                          => Some(Text)
-      case _: RLike                                                          => Some(Boolean)
-      case item: UnresolvedExtractValue if textArrayAccess(item, item.child) => Some(Text)
+      case _: String2TrimExpression                                            => Some(Text)
+      case _: RLike                                                            => Some(Boolean)
+      case like: Like if needsSparkPattern(like, like.right, like.escapeChar)  => Some(Boolean)
+      case like: ILike if needsSparkPattern(like, like.right, like.escapeChar) => Some(Boolean)
+      case _: TimestampAdd                                                     => Some(Timestamp)
+      case item: UnresolvedExtractValue if textArrayAccess(item, item.child)   => Some(Text)
       case f: UnresolvedFunction if f.nameParts.size == 1 =>
         val name = f.nameParts.head.toLowerCase(Locale.ROOT)
         if (name == "element_at") {
