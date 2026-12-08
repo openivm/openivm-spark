@@ -6,10 +6,11 @@ import java.time.LocalDate
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.{DeltaShape, ForeignKeyRelation, UniqueKey, WorkloadFacts}
+import org.openivm.spark.common.{DeltaShape, ForeignKeyRelation, SparkRefreshRewriter, UniqueKey, WorkloadFacts}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
@@ -1118,6 +1119,42 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     normalized should include(s"`a openivm_data_$key`")
     normalized should include("-- \"memory\".\"main\".\"openivm_data_" + key + "\"")
     normalized should include(s"/* openivm_delta_$key */")
+  }
+
+  it should "restore Spark expressions from native current-diff CTAS stages without changing legacy output" in {
+    val key     = "__openivm_mv_6d656d6f7279_6d61696e_6d76"
+    val markers = new SparkExpressionMarker(opaque = true)
+    val hash    = markers.encode(Seq("raw_key"), SparkExpressionMarker.Text)(args => s"SHA2(${args.head}, 256)")
+
+    def rewrite(create: String, current: String, affected: String): Seq[String] = {
+      markers.resetSeen()
+      val native = s"""$create $current AS
+                      |  SELECT $hash AS id FROM memory.main.sales;
+                      |$create $affected AS
+                      |  SELECT id FROM $current WHERE id <> 'openivm_current_${key}_123';
+                      |DROP TABLE IF EXISTS $affected;
+                      |DROP TABLE IF EXISTS $current;""".stripMargin
+      val result = SparkRefreshRewriter.rewrite(
+        compiledSql = OpenIvmCompiler.normalizeNativeViewObjects(native, key, "mv"),
+        mvName = TableIdentifier("mv"),
+        mvLocation = "/mv",
+        viewLogicalName = "mv",
+        sourceTempViews = Map.empty,
+        viewDeltaPath = "/delta",
+        postProcess = markers.restore
+      )
+      markers.requireAllSeen()
+      result.statements
+    }
+
+    val current  = s"openivm_current_$key"
+    val affected = s"openivm_affected_$key"
+    val legacy   = rewrite("CREATE OR REPLACE TEMP TABLE", current, affected)
+    legacy.head should include("SHA2(raw_key, 256)")
+    rewrite("CREATE TABLE", current, affected) shouldBe legacy
+    val qualified  = s"`memory`.`main`.`${current}_123`"
+    val persistent = rewrite("CREATE TABLE", qualified, s"`memory`.`main`.`${affected}_456`")
+    persistent shouldBe legacy
   }
 
   it should "leave unrelated qualified and non-suffix native-like identifiers unchanged" in {
