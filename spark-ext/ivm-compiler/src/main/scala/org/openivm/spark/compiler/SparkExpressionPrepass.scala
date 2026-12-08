@@ -18,6 +18,7 @@ import org.apache.spark.sql.catalyst.analysis.{
 }
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
+  Attribute,
   CaseWhen,
   Cast,
   CreateNamedStruct,
@@ -211,8 +212,9 @@ private[spark] object SparkExpressionPrepass {
     val lateralGenerators  = mutable.LinkedHashMap.empty[Span, LateralEdit]
     val seedLiterals       = mutable.Map.empty[Span, String]
     var hasGlobalAggregate = false
-    lazy val sparkGenerators: Map[(Int, Int), Generator] = {
+    lazy val sparkGenerators = {
       val spans   = mutable.Map.empty[(Int, Int), Generator]
+      val inputs  = mutable.Map.empty[(Int, Int), Seq[Attribute]]
       val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
       def collectExpression(expr: Expression): Unit = {
         expr match {
@@ -228,6 +230,9 @@ private[spark] object SparkExpressionPrepass {
         if (!visited.containsKey(plan)) {
           visited.put(plan, java.lang.Boolean.TRUE)
           plan match {
+            case g: Generate =>
+              for (start <- g.generator.origin.startIndex; stop <- g.generator.origin.stopIndex)
+                inputs.update((start, stop), g.child.output)
             case a: Aggregate if a.groupingExpressions.isEmpty => hasGlobalAggregate = true
             case _                                             =>
           }
@@ -237,7 +242,7 @@ private[spark] object SparkExpressionPrepass {
         }
       }
       analyzedPlan.foreach(collectPlan)
-      spans.toMap
+      (spans.toMap, inputs.toMap)
     }
     lazy val coercedCases: Map[(Int, Int), ResultType] = {
       val cases                = mutable.Map.empty[(Int, Int), ResultType]
@@ -512,7 +517,7 @@ private[spark] object SparkExpressionPrepass {
       for {
         start <- generator.origin.startIndex
         stop  <- generator.origin.stopIndex
-        gen   <- sparkGenerators.get((start, stop))
+        gen   <- sparkGenerators._1.get((start, stop))
       } yield gen
 
     def dailySeries(generator: Expression): Option[String] = {
@@ -702,16 +707,25 @@ private[spark] object SparkExpressionPrepass {
         end   <- plan.child.origin.stopIndex
         stop  <- plan.origin.stopIndex if end < stop
         if sources.nonEmpty && names.nonEmpty && aliases.distinct.size == aliases.size
+        genStart <- gen.origin.startIndex
+        genStop  <- gen.origin.stopIndex
+        inputs   <- sparkGenerators._2.get((genStart, genStop))
+        inputNames = inputs.map(attr => normalized(attr.name)).toSet
+        shadowed   = sources.exists(name => inputNames.contains(normalized(name)))
+        if !qualifier.exists(name => inputNames.contains(normalized(name)))
+        if !shadowed || (sources.size == 1 && !names.exists(name => inputNames.contains(normalized(name))))
         expansion <-
           if (plan.outer) arraySeries(gen, outer = true)
           else dailySeries(gen).orElse(staticSequence(gen)).map(_ -> Seq.empty[String]).orElse(arraySeries(gen))
         (series, fields) = expansion
         if names.size == (if (fields.isEmpty) 1 else fields.size)
       } yield {
-        val row        = quote(s"__openivm_gen_row_$start")
-        val namespaces = sources.map(name => s"${quote(name)} AS ${quote(name)}")
-        val columns    = names.zip(if (fields.isEmpty) Seq(row) else fields.map(f => s"$row.${quote(f)}"))
-        val outputs    = columns.map { case (name, value) => s"$value AS ${quote(name)}" }
+        val row = quote(s"__openivm_gen_row_$start")
+        val namespaces =
+          if (shadowed) Seq.empty else sources.map(name => s"${quote(name)} AS ${quote(name)}")
+        val outputAlias = quote(if (shadowed) sources.head else s"__openivm_gen_output_$start")
+        val columns     = names.zip(if (fields.isEmpty) Seq(row) else fields.map(f => s"$row.${quote(f)}"))
+        val outputs     = columns.map { case (name, value) => s"$value AS ${quote(name)}" }
         val qualified = qualifier.map { name =>
           val fields = columns.map { case (field, value) => s"${quote(field)} := $value" }
           s"struct_pack(${fields.mkString(", ")}) AS ${quote(name)}"
@@ -720,10 +734,11 @@ private[spark] object SparkExpressionPrepass {
           Span(start, stop + 1),
           Span(start, end + 1),
           source => {
-            val expanded = s"SELECT *, ${namespaces.mkString(", ")}, $series AS $row FROM $source"
+            val projections = (namespaces :+ s"$series AS $row").mkString(", ")
+            val expanded    = s"SELECT *, $projections FROM $source"
             s"(SELECT *, ${(outputs ++ qualified).mkString(", ")} FROM ($expanded) AS ${quote(
                 s"__openivm_gen_input_$start"
-              )}) AS ${quote(s"__openivm_gen_output_$start")}"
+              )}) AS $outputAlias"
           }
         )
       }
