@@ -40,6 +40,11 @@ In Delta CDF mode, a data-only recompute of a materialized view can feed its
 consumers incrementally, even if the parent uses `AUTO` or `FULL`. This requires
 readable change history and no intervening replacement or public layout change.
 
+CREATE and the compile-only commands check the syntax and routine names of the
+generated refresh statements before publishing anything. The check does not
+execute those statements or require the refresh-time scratch tables to exist;
+their schemas and argument types are still analyzed at refresh time.
+
 ### Switching a filtered or limited view
 
 While maintained incrementally, an `AGGREGATE_HAVING` view keeps every group
