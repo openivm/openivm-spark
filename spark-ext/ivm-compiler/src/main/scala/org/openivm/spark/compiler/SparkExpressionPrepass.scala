@@ -10,6 +10,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{
   FunctionRegistry,
+  UnresolvedAlias,
   UnresolvedAttribute,
   UnresolvedExtractValue,
   UnresolvedFunction,
@@ -838,38 +839,39 @@ private[spark] object SparkExpressionPrepass {
     def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
 
     def expandStructStar(aggregate: Aggregate): Unit = {
-      aggregate.aggregateExpressions.foreach {
-        case alias: Alias =>
-          alias.child match {
-            case f: UnresolvedFunction
-                if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("max_by") && f.arguments.size == 2 =>
-              val constructor = f.arguments.head
-              val isStar = constructor match {
-                case struct: CreateNamedStruct =>
-                  struct.valExprs match {
-                    case Seq(star: UnresolvedStar) => star.target.isEmpty
-                    case _                         => false
-                  }
-                case struct: UnresolvedFunction
-                    if struct.nameParts.size == 1 && struct.nameParts.head.equalsIgnoreCase("struct") =>
-                  struct.arguments match {
-                    case Seq(star: UnresolvedStar) => star.target.isEmpty
-                    case _                         => false
-                  }
-                case _ => false
-              }
-              if (isStar) analyzedInput(aggregate).foreach { input =>
-                val names = input.output.map(a => normalized(a.name))
-                if (names.nonEmpty && names.distinct.size == names.size)
-                  structuralEdits.update(
-                    originSpan(sql, constructor),
-                    s"STRUCT(${input.output.map(a => OpenIvmCompiler.quoteDuckdbIdent(a.name)).mkString(", ")})"
-                  )
-              }
-            case _ =>
-          }
-        case _ =>
-      }
+      aggregate.aggregateExpressions
+        .collect {
+          case alias: Alias           => alias.child
+          case alias: UnresolvedAlias => alias.child
+        }
+        .foreach {
+          case f: UnresolvedFunction
+              if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("max_by") && f.arguments.size == 2 =>
+            val constructor = f.arguments.head
+            val isStar = constructor match {
+              case struct: CreateNamedStruct =>
+                struct.valExprs match {
+                  case Seq(star: UnresolvedStar) => star.target.isEmpty
+                  case _                         => false
+                }
+              case struct: UnresolvedFunction
+                  if struct.nameParts.size == 1 && struct.nameParts.head.equalsIgnoreCase("struct") =>
+                struct.arguments match {
+                  case Seq(star: UnresolvedStar) => star.target.isEmpty
+                  case _                         => false
+                }
+              case _ => false
+            }
+            if (isStar) analyzedInput(aggregate).foreach { input =>
+              val names = input.output.map(a => normalized(a.name))
+              if (names.nonEmpty && names.distinct.size == names.size)
+                structuralEdits.update(
+                  originSpan(sql, constructor),
+                  s"STRUCT(${input.output.map(a => OpenIvmCompiler.quoteDuckdbIdent(a.name)).mkString(", ")})"
+                )
+            }
+          case _ =>
+        }
     }
 
     def expandStructProjection(project: Project): Unit = {
