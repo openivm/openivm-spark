@@ -504,15 +504,22 @@ private[spark] object SparkExpressionPrepass {
       })
       val candidate = for {
         gen <- analyzedGenerator(generator).collect { case g: Explode => g }
-        if generator.children.size == 1 && generator.children.forall(child => canTemplate(child) && !child.exists {
-          case f: UnresolvedFunction => f.nameParts.exists(_.equalsIgnoreCase("raise_error"))
-          case _                     => false
-        })
+        if generator.children.size == 1 && generator.children.forall(child =>
+          canTemplate(child) && !child.exists {
+            case f: UnresolvedFunction => f.nameParts.exists(_.equalsIgnoreCase("raise_error"))
+            case _                     => false
+          }
+        )
         if gen.child.foldable
         seq <- selected(gen.child)
         series <- (seq.start.dataType, seq.start.eval(), seq.stop.eval()) match {
           case (DateType, lo: Int, hi: Int) if lo <= hi && seq.stepOpt.exists(oneDay) =>
-            Some(markers.dailyDateSeries(s"DATE '${LocalDate.ofEpochDay(lo.toLong)}'", s"DATE '${LocalDate.ofEpochDay(hi.toLong)}'"))
+            Some(
+              markers.dailyDateSeries(
+                s"DATE '${LocalDate.ofEpochDay(lo.toLong)}'",
+                s"DATE '${LocalDate.ofEpochDay(hi.toLong)}'"
+              )
+            )
           case (IntegerType, lo: Int, hi: Int) if seq.stepOpt.isEmpty =>
             Some(s"CAST(UNNEST(GENERATE_SERIES($lo, $hi, ${if (lo <= hi) 1 else -1})) AS INTEGER)")
           case (LongType, lo: Long, hi: Long) if seq.stepOpt.isEmpty =>

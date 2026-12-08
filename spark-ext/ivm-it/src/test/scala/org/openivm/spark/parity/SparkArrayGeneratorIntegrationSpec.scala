@@ -109,7 +109,7 @@ abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-gen
       |  FROM dates CROSS JOIN kinds k LEFT JOIN $source o ON dates.day = o.day AND k.kind = o.kind
       |)
       |SELECT day, label, SUM(observed) OVER w AS observed FROM daily
-      |WINDOW w AS (PARTITION BY label ORDER BY day ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)""".stripMargin
+      |WINDOW w AS (PARTITION BY label ORDER BY day ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
     assertMvCorrect(mv, query)
     sql(s"INSERT INTO $source VALUES (2, DATE '2025-01-02', 1)")
