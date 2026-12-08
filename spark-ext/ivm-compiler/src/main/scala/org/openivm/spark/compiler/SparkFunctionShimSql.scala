@@ -538,11 +538,9 @@ private[compiler] object SparkFunctionShimSql {
     rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { i =>
       val quoted = sql.charAt(i) == '"'
       val start  = if (quoted) i + 1 else i
-      var before = i - 1
-      while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
       if (
-        (before >= 0 && sql.charAt(before) == '.') || !hasLeftIdentifierBoundary(sql, i) ||
-        !names.region(start, sql.length).lookingAt()
+        !hasLeftIdentifierBoundary(sql, i) || !names.region(start, sql.length).lookingAt() ||
+        hasDotQualifier(sql, i)
       ) None
       else {
         val end = names.end()
@@ -623,33 +621,29 @@ private[compiler] object SparkFunctionShimSql {
 
   private def rewriteNamedStructs(sql: String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      var before = i - 1
-      while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
-      if (before >= 0 && sql.charAt(before) == '.') None
-      else
-        parseFunctionCallAt(sql, i, "named_struct").flatMap { call =>
-          splitTopLevelArgs(sql, call).filter(args => args.nonEmpty && args.size % 2 == 0).flatMap { args =>
-            val fields = args
-              .grouped(2)
-              .map { pair =>
-                val name  = sql.substring(pair.head._1, pair.head._2).trim
-                val value = rewriteNamedStructs(sql.substring(pair.last._1, pair.last._2).trim)
-                val simpleValue = isSimpleColumn(value) ||
-                  Set("NULL", "TRUE", "FALSE").contains(value.toUpperCase(Locale.ROOT)) ||
-                  value.matches("'(?:[^']|'')*'") || value.matches("[+-]?[0-9]+(?:\\.[0-9]+)?") ||
-                  (value.nonEmpty && Seq("struct_pack", "__openivm_spark_expression")
-                    .exists(fn => parseFunctionCallAt(value, 0, fn).exists(_.closeParen == value.length - 1)))
-                if (name.matches("'(?:[^']|'')+'") && simpleValue) {
-                  val decoded = name.substring(1, name.length - 1).replace("''", "'").replace("\"", "\"\"")
-                  Some(s""""$decoded" := $value""")
-                } else None
-              }
-              .toSeq
-            if (fields.forall(_.isDefined))
-              Some(call.closeParen + 1 -> s"struct_pack(${fields.flatten.mkString(", ")})")
-            else None
-          }
+      parseFunctionCallAt(sql, i, "named_struct").filter(_ => !hasDotQualifier(sql, i)).flatMap { call =>
+        splitTopLevelArgs(sql, call).filter(args => args.nonEmpty && args.size % 2 == 0).flatMap { args =>
+          val fields = args
+            .grouped(2)
+            .map { pair =>
+              val name  = sql.substring(pair.head._1, pair.head._2).trim
+              val value = rewriteNamedStructs(sql.substring(pair.last._1, pair.last._2).trim)
+              val simpleValue = isSimpleColumn(value) ||
+                Set("NULL", "TRUE", "FALSE").contains(value.toUpperCase(Locale.ROOT)) ||
+                value.matches("'(?:[^']|'')*'") || value.matches("[+-]?[0-9]+(?:\\.[0-9]+)?") ||
+                (value.nonEmpty && Seq("struct_pack", "__openivm_spark_expression")
+                  .exists(fn => parseFunctionCallAt(value, 0, fn).exists(_.closeParen == value.length - 1)))
+              if (name.matches("'(?:[^']|'')+'") && simpleValue) {
+                val decoded = name.substring(1, name.length - 1).replace("''", "'").replace("\"", "\"\"")
+                Some(s""""$decoded" := $value""")
+              } else None
+            }
+            .toSeq
+          if (fields.forall(_.isDefined))
+            Some(call.closeParen + 1 -> s"struct_pack(${fields.flatten.mkString(", ")})")
+          else None
         }
+      }
     }
 
   private[compiler] def namedStructTypeSeed(sql: String): Option[String] = {
@@ -723,14 +717,18 @@ private[compiler] object SparkFunctionShimSql {
   private[compiler] def restoreStructAggregateInputs(sql: String): String =
     mapStructAggregateInputs(sql, "struct_pack")(SparkExpressionMarker.restoreStructPacks)
 
+  private def hasDotQualifier(sql: String, start: Int): Boolean = {
+    val before = sql.lastIndexWhere(c => !c.isWhitespace, start - 1)
+    before >= 0 && sql.charAt(before) == '.'
+  }
+
   private def mapStructAggregateInputs(sql: String, constructor: String)(rewrite: String => String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      val before = sql.lastIndexWhere(c => !c.isWhitespace, i - 1)
-      if (before >= 0 && sql.charAt(before) == '.') None
-      else {
-        Seq("max", "count").iterator
-          .flatMap { name =>
-            parseFunctionCallAt(sql, i, name).filter(_.topLevelCommaCount == 0).flatMap { call =>
+      Seq("max", "count").iterator
+        .flatMap { name =>
+          parseFunctionCallAt(sql, i, name)
+            .filter(call => call.topLevelCommaCount == 0 && !hasDotQualifier(sql, i))
+            .flatMap { call =>
               val start = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
               val input =
                 if (name == "max") Some(start)
@@ -753,47 +751,40 @@ private[compiler] object SparkFunctionShimSql {
                   }
               }
             }
-          }
-          .take(1)
-          .toList
-          .headOption
-      }
+        }
+        .take(1)
+        .toList
+        .headOption
     }
 
   private def rewriteStructMaxByCalls(sql: String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      var before = i - 1
-      while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
-      if (before >= 0 && sql.charAt(before) == '.') None
-      else
-        parseFunctionCallAt(sql, i, "max_by").flatMap { call =>
-          splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
-            val args = ranges.map { case (start, end) => sql.substring(start, end).trim }
-            val structs = args.map { arg =>
-              namedStructPack(arg).orElse {
-                if (
-                  arg.nonEmpty && parseFunctionCallAt(arg, 0, "named_struct").exists(_.closeParen == arg.length - 1)
-                ) {
-                  val converted = rewriteNamedStructs(arg)
-                  if (parseFunctionCallAt(converted, 0, "struct_pack").exists(_.closeParen == converted.length - 1))
-                    Some(converted)
-                  else None
-                } else None
-              }
+      parseFunctionCallAt(sql, i, "max_by").filter(_ => !hasDotQualifier(sql, i)).flatMap { call =>
+        splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
+          val args = ranges.map { case (start, end) => sql.substring(start, end).trim }
+          val structs = args.map { arg =>
+            namedStructPack(arg).orElse {
+              if (arg.nonEmpty && parseFunctionCallAt(arg, 0, "named_struct").exists(_.closeParen == arg.length - 1)) {
+                val converted = rewriteNamedStructs(arg)
+                if (parseFunctionCallAt(converted, 0, "struct_pack").exists(_.closeParen == converted.length - 1))
+                  Some(converted)
+                else None
+              } else None
             }
-            val unsupportedStruct = args.zip(structs).exists { case (arg, converted) =>
-              converted.isEmpty && arg.nonEmpty && parseFunctionCallAt(arg, 0, "struct").isDefined
-            }
-            if (structs.exists(_.isDefined) && !unsupportedStruct)
-              Some(
-                (
-                  call.closeParen + 1,
-                  s"arg_max(${args.zip(structs).map { case (arg, converted) => converted.getOrElse(arg) }.mkString(", ")})"
-                )
-              )
-            else None
           }
+          val unsupportedStruct = args.zip(structs).exists { case (arg, converted) =>
+            converted.isEmpty && arg.nonEmpty && parseFunctionCallAt(arg, 0, "struct").isDefined
+          }
+          if (structs.exists(_.isDefined) && !unsupportedStruct)
+            Some(
+              (
+                call.closeParen + 1,
+                s"arg_max(${args.zip(structs).map { case (arg, converted) => converted.getOrElse(arg) }.mkString(", ")})"
+              )
+            )
+          else None
         }
+      }
     }
 
   private[compiler] def restoreStructMaxBy(sql: String): String =
