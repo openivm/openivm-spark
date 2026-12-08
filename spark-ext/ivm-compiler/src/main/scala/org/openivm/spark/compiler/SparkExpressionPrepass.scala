@@ -1153,7 +1153,7 @@ private[spark] object SparkExpressionPrepass {
       initialBindings: Set[String] = Set.empty
   ): Seq[String] => String = {
     val edits = mutable.ArrayBuffer.empty[Edit]
-    def attribute(node: Expression, parts: Seq[String]): Unit = {
+    def attribute(node: Expression, parts: Seq[String], bound: Set[String]): Unit = {
       val location = originSpan(sql, node)
       val value    = sql.substring(location.start, location.end)
       CatalystSqlParser.parseExpression(value) match {
@@ -1171,6 +1171,11 @@ private[spark] object SparkExpressionPrepass {
         location,
         args => {
           val rewritten = args(index)
+          if (bound.nonEmpty && CatalystSqlParser.parseExpression(rewritten).exists {
+            case attr: UnresolvedAttribute => bound.contains(normalized(attr.nameParts.head))
+            case _                        => false
+          })
+            throw new IllegalStateException("Native Spark expression argument would be captured by a lambda parameter")
           if (caseSensitive) {
             CatalystSqlParser.parseExpression(rewritten) match {
               case parsed: UnresolvedAttribute =>
@@ -1189,9 +1194,9 @@ private[spark] object SparkExpressionPrepass {
     def normalized(name: String): String = if (caseSensitive) name else name.toLowerCase(Locale.ROOT)
 
     def visit(node: Expression, bound: Set[String]): Unit = node match {
-      case attr: UnresolvedAttribute => attribute(attr, attr.nameParts)
+      case attr: UnresolvedAttribute => attribute(attr, attr.nameParts, bound)
       case variable: UnresolvedNamedLambdaVariable =>
-        if (!bound.contains(normalized(variable.nameParts.head))) attribute(variable, variable.nameParts)
+        if (!bound.contains(normalized(variable.nameParts.head))) attribute(variable, variable.nameParts, bound)
       case lambda: LambdaFunction =>
         val parameters = lambda.arguments.map {
           case arg: UnresolvedNamedLambdaVariable => normalized(arg.nameParts.head)
