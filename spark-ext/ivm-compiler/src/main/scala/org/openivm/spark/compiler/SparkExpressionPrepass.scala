@@ -169,20 +169,19 @@ private[spark] object SparkExpressionPrepass {
 
   private def outputPlan(plan: LogicalPlan): LogicalPlan = plan match {
     case withCtes: UnresolvedWith => outputPlan(withCtes.child)
-    case other                   => other
+    case other                    => other
   }
 
   // Partition-local ordering alone cannot change the rows stored by an MV.
   def withoutTopLevelLocalSort(sql: String, parsed: LogicalPlan): String =
     outputPlan(parsed) match {
-      case sort: Sort if !sort.global =>
+      case sort: Sort if !sort.global && sort.child.getClass.getSimpleName != "PipeOperator" =>
         val span = for {
           start <- sort.origin.startIndex
           stop  <- sort.origin.stopIndex
           last  <- sort.order.lastOption.flatMap(_.origin.stopIndex)
           if start >= 0 && stop == last && stop > start && stop < sql.length
           if sql.regionMatches(true, start, "SORT", 0, 4)
-          if !sql.substring(0, start).trim.endsWith("|>")
         } yield Span(start, stop + 1)
         span.fold(sql)(s => sql.substring(0, s.start) + sql.substring(s.end))
       case _ => sql
