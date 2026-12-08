@@ -84,6 +84,47 @@ private[compiler] object SparkFunctionShimSql {
     }
   }
 
+  private val BigIntFrameCast = """CAST\s*\(\s*([+-]?\d{1,10})\s+AS\s+BIGINT\s*\)"""
+  private val RowsFrameBound =
+    s"(?:CURRENT\\s+ROW|(?:UNBOUNDED|[+-]?\\d+|$BigIntFrameCast)\\s+(?:PRECEDING|FOLLOWING))"
+  private val RowsFrame =
+    s"(?i)ROWS\\s+(?:BETWEEN\\s+$RowsFrameBound\\s+AND\\s+$RowsFrameBound|$RowsFrameBound)\\s*".r.pattern
+  private val BigIntFrameLiteral = ("(?i)" + BigIntFrameCast).r
+
+  /** DuckDB serializes numeric ROWS bounds as BIGINT casts; Spark requires INT literals. */
+  private[compiler] def restoreRowsFrameLiterals(sql: String): String = {
+    val frame = RowsFrame.matcher(sql)
+    if (!frame.find()) return sql
+    val replacements = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
+    val _ = rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      if (isKeywordAt(sql, i, "OVER")) {
+        parseFunctionCall(sql, i + 4).foreach { window =>
+          var cursor = window.openParen + 1
+          while (cursor < window.closeParen) {
+            findTopLevelKeyword(sql, cursor, window.closeParen, "ROWS") match {
+              case Some(start) if frame.region(start, window.closeParen).matches() =>
+                val original = frame.group()
+                val restored = BigIntFrameLiteral.replaceAllIn(
+                  original,
+                  m =>
+                    if (m.group(1).toLong >= Int.MinValue && m.group(1).toLong <= Int.MaxValue) m.group(1)
+                    else m.matched
+                )
+                replacements += ((start, window.closeParen, restored))
+                cursor = window.closeParen
+              case Some(start) => cursor = start + 4
+              case None        => cursor = window.closeParen
+            }
+          }
+        }
+      }
+      None
+    }
+    replacements.sortBy(-_._1).iterator.foldLeft(sql) { case (text, (start, end, value)) =>
+      text.substring(0, start) + value + text.substring(end)
+    }
+  }
+
   /** Carries direct-column Spark calls through native planning without evaluating them there. */
   private[compiler] final class ScalarDialectMarkers {
     private val prefix = "__openivm_scalar_" + java.util.UUID.randomUUID().toString.replace("-", "") + "_"

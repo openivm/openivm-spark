@@ -81,6 +81,27 @@ abstract class WindowPartitionScenarios extends IvmParitySpecBase("window-partit
     MvCatalog.lookup(spark, id).getOrElse(fail(s"MV $name not found in catalog")).refreshType
   }
 
+  it("keeps literal ROWS frame bounds valid on strict create and mixed-DML refresh") {
+    sql("CREATE TABLE rows_frame_src(id INT, grp STRING, d INT) USING DELTA")
+    sql("INSERT INTO rows_frame_src VALUES (1,'a',1), (2,'a',2), (3,'a',3), (4,'b',1)")
+    val query = """SELECT id, grp, d,
+      |  MIN(CASE WHEN id > 1 THEN d END) OVER (
+      |    PARTITION BY grp ORDER BY d, id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) AS next_d,
+      |  SUM(id) OVER (PARTITION BY grp ORDER BY d ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS sum_7,
+      |  SUM(id) OVER (PARTITION BY grp ORDER BY d ROWS BETWEEN 27 PRECEDING AND CURRENT ROW) AS sum_28,
+      |  SUM(id) OVER (PARTITION BY grp ORDER BY d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum
+      |FROM rows_frame_src""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW rows_frame_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    mvRefreshType("rows_frame_mv") shouldBe RefreshTypeCode.WindowPartition
+    assertMvCorrect("rows_frame_mv", query)
+
+    sql("INSERT INTO rows_frame_src VALUES (5,'a',5)")
+    sql("UPDATE rows_frame_src SET d = 4 WHERE id = 2")
+    sql("DELETE FROM rows_frame_src WHERE id = 3")
+    refreshMv("rows_frame_mv")
+    assertMvCorrect("rows_frame_mv", query)
+  }
+
   // ── (1) ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount) ───────────
 
   describe("(1) ROW_NUMBER PARTITION BY region ORDER BY amount → WINDOW_PARTITION") {
