@@ -1910,9 +1910,9 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       val currentDiffInput =
         """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
           |CREATE OR REPLACE TEMP TABLE openivm_current_mv_r AS
-          |SELECT region, total FROM memory.main.sales;
+          |SELECT region, total, total AS observation_end FROM memory.main.sales;
           |CREATE OR REPLACE TEMP TABLE openivm_affected_mv_r AS
-          |SELECT DISTINCT region
+          |SELECT DISTINCT region, total, observation_end, `total`, total
           |FROM (
           |  (SELECT * FROM openivm_current_mv_r EXCEPT ALL SELECT * FROM openivm_data_mv_r)
           |  UNION ALL
@@ -1937,6 +1937,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       rewritten.statements.head should startWith("CREATE OR REPLACE TEMPORARY VIEW openivm_current_mv_r")
       rewritten.statements.head should include("`sales`")
       rewritten.statements(1) should include(s"delta.`$mvLocation` VERSION AS OF 7")
+      rewritten.statements(1) should include("SELECT DISTINCT region, total, observation_end FROM (")
       rewritten.statements(1) should not include "openivm_data_mv_r"
       rewritten.statements.takeRight(2) shouldBe Seq(
         "DROP VIEW IF EXISTS `openivm_affected_mv_r`",

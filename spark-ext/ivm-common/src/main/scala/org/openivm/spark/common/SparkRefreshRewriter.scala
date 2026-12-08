@@ -4394,10 +4394,27 @@ object SparkRefreshRewriter {
       mvVersionBeforeRefresh: Option[Long]
   ): String =
     replaceMvDataRef(
-      rewriteSourceSnapshotCreate(stmt),
+      rewriteSourceSnapshotCreate(deduplicateCurrentDiffKeys(stmt)),
       viewLogicalName,
       deltaSnapshotRef(mvLocation, mvVersionBeforeRefresh)
     )
+
+  private val CurrentDiffKeySelect = "(?is)^.*?\\bAS\\s+SELECT\\s+DISTINCT\\s+".r
+  private val CurrentDiffRowAlias  = "(?i)\\)\\s+(?:AS\\s+)?`?openivm_changed`?\\s*;?\\s*$".r
+  private val BareCurrentDiffKey   = "(?:[A-Za-z_][A-Za-z0-9_]*|`(?:[^`]|``)+`)".r
+
+  private def deduplicateCurrentDiffKeys(stmt: String): String = {
+    if (CurrentDiffRowAlias.findFirstIn(stmt).isEmpty) return stmt
+    val start = CurrentDiffKeySelect.findPrefixMatchOf(stmt).map(_.end).getOrElse(return stmt)
+    val end   = findTopLevelSqlKeyword(stmt, start, stmt.length, "FROM").getOrElse(return stmt)
+    val keys  = splitTopLevelCsv(stmt.substring(start, end)).map(_.trim)
+    if (!keys.forall(key => BareCurrentDiffKey.pattern.matcher(key).matches())) return stmt
+    // Repeated key coordinates don't change DISTINCT or the downstream name-based predicates.
+    val seen = scala.collection.mutable.Set.empty[String]
+    val kept = keys.filter(key => seen.add(key.stripPrefix("`").stripSuffix("`").replace("``", "`")))
+    if (kept.size == keys.size) stmt
+    else stmt.substring(0, start) + kept.mkString(", ") + " " + stmt.substring(end)
+  }
 
   private def rewriteGroupRecomputeAffectedInsert(
       stmt: String,
