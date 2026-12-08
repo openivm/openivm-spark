@@ -233,9 +233,6 @@ object MvMetadata {
   /** CREATE-time refresh classification reason captured for refresh-span correlation. */
   val RefreshReasonKey: String = "_ivm_refresh_reason"
 
-  /** Last observable unified refresh-intelligence decision captured during REFRESH. */
-  val RefreshDecisionKey: String = "_ivm_refresh_decision"
-
   /** CREATE-time [[TimeTravelPinStatus]] of the view's user-authored snapshot
     * pins. Persisted so a REFRESH still reports `APPLIED` even though the
     * generated delta statements carry no temporal clause of their own.

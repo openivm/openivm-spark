@@ -477,12 +477,6 @@ object FeatureGate {
     */
   val RuntimeEmptyDeltaSkipEnabledKey: String = "spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled"
 
-  /** Unified compile/runtime refresh intelligence observability. Default OFF:
-    * when opted in, REFRESH records a single decision surface that combines the
-    * WorkloadFacts cost estimate with the runtime materialized delta size.
-    */
-  val UnifiedRefreshIntelligenceEnabledKey: String = "spark.openivm.refresh.unifiedIntelligence.enabled"
-
   /** Optional process-wide admission for driver-heavy CREATE/REFRESH work.
     * Default OFF: normal dbt concurrency should scale like vanilla Spark CTAS.
     * Operators may opt in only for pathological data-volume runs where driver
@@ -791,12 +785,6 @@ object FeatureGate {
 
   def runtimeEmptyDeltaSkipEnabled(spark: SparkSession): Boolean =
     runtimeEmptyDeltaSkipEnabled(spark.sparkContext.getConf)
-
-  def unifiedRefreshIntelligenceEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, UnifiedRefreshIntelligenceEnabledKey, default = false)
-
-  def unifiedRefreshIntelligenceEnabled(spark: SparkSession): Boolean =
-    unifiedRefreshIntelligenceEnabled(spark.sparkContext.getConf)
 
   def driverAdmissionEnabled(conf: SparkConf): Boolean =
     boolConf(conf, DriverAdmissionEnabledKey, default = false)
