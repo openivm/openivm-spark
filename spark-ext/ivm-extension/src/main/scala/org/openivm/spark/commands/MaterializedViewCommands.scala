@@ -2758,7 +2758,7 @@ private[commands] object MvCommandHelper {
       bridge.markers.resetSeen()
       try {
         val restored = bridge.markers.restore(translated)
-        bridge.markers.requireAllSeen()
+        bridge.markers.requireAllSeen(excludePublicationHaving = compiled.refreshType == RefreshTypeCode.AggregateHaving)
         OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)
       } finally bridge.markers.resetSeen()
     }
@@ -6693,7 +6693,9 @@ case class RefreshMaterializedViewCommand(
               val restored = bridge.markers.restore(
                 org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
               )
-              bridge.markers.requireAllSeen()
+              bridge.markers.requireAllSeen(excludePublicationHaving =
+                meta.refreshType == RefreshTypeCode.AggregateHaving
+              )
               val bound        = OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
               val resultSchema = spark.sql(bound).schema
               val targetSchema = spark.read.format("delta").load(meta.location).schema
@@ -7689,7 +7691,9 @@ case class RefreshMaterializedViewCommand(
               )
             }
           }
-          expressionBridge.markers.requireAllSeen()
+          expressionBridge.markers.requireAllSeen(excludePublicationHaving =
+            meta.refreshType == RefreshTypeCode.AggregateHaving
+          )
           var literalPruneApplied = false
           val rewritten =
             if (FeatureGate.regularNtermLiteralPruneEnabled(spark)) {

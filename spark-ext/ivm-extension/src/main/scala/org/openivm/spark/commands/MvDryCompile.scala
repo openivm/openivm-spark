@@ -370,7 +370,9 @@ object MvDryCompile {
           windowPartitionSingleDeleteMergeEnabled = FeatureGate.windowPartitionSingleDeleteMergeEnabled(spark)
         )
         .statements
-      expressionBridge.markers.requireAllSeen()
+      expressionBridge.markers.requireAllSeen(
+        excludePublicationHaving = classification.refreshType == RefreshTypeCode.AggregateHaving
+      )
       rewritten
     }
   }
