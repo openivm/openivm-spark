@@ -7681,7 +7681,7 @@ case class RefreshMaterializedViewCommand(
                   meta.refreshType != RefreshTypeCode.WindowPartition ||
                   !FeatureGate.windowSinglePassReplaceEnabled(spark),
                 lineageCapture =
-                  if (profile.isActive || FeatureGate.generatedActionOwnershipEnabled(spark))
+                  if (profile.isActive)
                     Some(RewriteLineage.captureCompilerOutput(compiled.sql, compiled.nativeSql))
                   else None,
                 lineagePostProcessRules =
@@ -7861,11 +7861,6 @@ case class RefreshMaterializedViewCommand(
               executeSqlRowsAt(sql, stmtIdx, sourceIndex, fusedAggregateSources, sourceDispatchRule)
               ()
             }
-            def actionOwnership(order: Int, segment: String, lineage: String): Option[String] =
-              if (lineage.nonEmpty && FeatureGate.generatedActionOwnershipEnabled(spark))
-                Some(s"refresh_id=$refreshId;action_id=$order:0:$segment;attempt=0;credit_ns=0$lineage")
-              else None
-
             def executeSqlRowsAt(
                 sql: String,
                 stmtIdx: Int,
@@ -7879,9 +7874,8 @@ case class RefreshMaterializedViewCommand(
               val lineage =
                 if (fusedAggregateSources.nonEmpty) fusedAggregateLineageDetail(fusedAggregateSources, sql)
                 else lineageDetail(sourceIndex, sql, sourceDispatchRule)
-              val sqlBytes  = sql.length
-              val qOrder    = qlogOrder.getAndIncrement()
-              val ownership = actionOwnership(qOrder, "statement", lineage)
+              val sqlBytes = sql.length
+              val qOrder   = qlogOrder.getAndIncrement()
               val traceAction =
                 if (
                   spark.sparkContext.getConf.getBoolean(
@@ -7905,14 +7899,10 @@ case class RefreshMaterializedViewCommand(
                         s"$origin;credit_ns=0$lineage"
                     ) {
                       val result = profile.timeObservedStep("spark_sql", s"query_log_order=$qOrder;attempt=0") {
-                        GeneratedActionOwnership.withTrace(spark, traceAction, "sql") {
-                          GeneratedActionOwnership.withBoundary(spark, ownership, "sql")(spark.sql(sql))
-                        }
+                        GeneratedActionOwnership.withTrace(spark, traceAction, "sql")(spark.sql(sql))
                       }
                       val rows = profile.timeObservedStep("spark_collect", s"query_log_order=$qOrder;attempt=0") {
-                        GeneratedActionOwnership.withTrace(spark, traceAction, "collect") {
-                          GeneratedActionOwnership.withBoundary(spark, ownership, "collect")(result.collect())
-                        }
+                        GeneratedActionOwnership.withTrace(spark, traceAction, "collect")(result.collect())
                       }
                       result -> rows
                     }
@@ -8377,7 +8367,6 @@ case class RefreshMaterializedViewCommand(
                             "fused-cache-weight-statistics@1",
                             "action_descriptor_utf8"
                           )
-                          val owner = actionOwnership(qOrder, "fused_action", actionLineage)
                           // The action fills the scratch cache, so its plan summary describes the view delta.
                           val (stats, _) = profile.timeObservedStepWith(
                             "execute_refresh_sql_attempt",
@@ -8386,17 +8375,15 @@ case class RefreshMaterializedViewCommand(
                               "origin_class=unknown;credit_ns=0;credit_reason=mixed_cache_materialization" +
                               actionLineage
                           ) {
-                            GeneratedActionOwnership.withBoundary(spark, owner, "head") {
-                              val action = spark
-                                .table(s"global_temp.$scratchView")
-                                .agg(
-                                  count(lit(1)),
-                                  count(when(weight.isNull || weight < lit(0), lit(1))),
-                                  count(when(weight === lit(0), lit(1))),
-                                  count(when(weight =!= lit(1), lit(1)))
-                                )
-                              (action.head(), action)
-                            }
+                            val action = spark
+                              .table(s"global_temp.$scratchView")
+                              .agg(
+                                count(lit(1)),
+                                count(when(weight.isNull || weight < lit(0), lit(1))),
+                                count(when(weight === lit(0), lit(1))),
+                                count(when(weight =!= lit(1), lit(1)))
+                              )
+                            (action.head(), action)
                           } { case (_, action) => PhysicalPlanSummary.describe(action.queryExecution.executedPlan) }
                           val rows        = stats.getLong(0)
                           val hasRetracts = stats.getLong(1) != 0L
