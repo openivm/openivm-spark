@@ -76,10 +76,10 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
         |, b -- last
         |) FROM src""".stripMargin
     )
-    rewritten should include("-- first\\n) IS NULL")
-    rewritten should include("-- last\\n) IS NULL")
-    rewritten should include("-- first\\n,")
-    rewritten should include("-- last\\n)")
+    rewritten should include("-- first\n) IS NULL")
+    rewritten should include("-- last\n) IS NULL")
+    rewritten should include("-- first\n,")
+    rewritten should include("-- last\n)")
     CatalystSqlParser.parsePlan(rewritten)
   }
 

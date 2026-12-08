@@ -37,7 +37,8 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     if (opaque) {
       val seed = result match {
         case Text                 => "CAST(NULL AS STRING)"
-        case Binary               => "CAST(NULL AS BLOB)"
+        // Native Spark serialization does not support a typed NULL BLOB cast.
+        case Binary               => "encode('')"
         case Integer              => "CAST(NULL AS INTEGER)"
         case Long                 => "CAST(NULL AS BIGINT)"
         case Boolean              => "CAST(NULL AS BOOLEAN)"
@@ -175,7 +176,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
                   val seed = call.args(1).replaceAll("\\s+", "").toUpperCase(java.util.Locale.ROOT)
                   val allowed = marker.result match {
                     case Text      => Set("CAST(NULLASVARCHAR)", "CAST(NULLASSTRING)").contains(seed)
-                    case Binary    => Set("CAST(NULLASBLOB)", "CAST(NULLASBINARY)").contains(seed)
+                    case Binary => Set("ENCODE('')", "''::BLOB", "CAST(''ASBLOB)", "CAST(''ASBINARY)").contains(seed)
                     case Integer   => Set("CAST(NULLASINTEGER)", "CAST(NULLASINT)").contains(seed)
                     case Long      => Set("CAST(NULLASBIGINT)").contains(seed)
                     case Boolean   => Set("CAST(NULLASBOOLEAN)").contains(seed)
