@@ -509,7 +509,7 @@ private[compiler] object SparkFunctionShimSql {
         else
           splitTopLevelArgs(sql, call).map { ranges =>
             val args = ranges.zipWithIndex.map { case ((from, to), index) =>
-              sql.substring(if (index == 0) end else from, to).trim
+              sql.substring(if (index == 0) end else from, to)
             }
             val missing = args.map(arg => s"($arg) IS NULL").mkString(" OR ")
             call.closeParen + 1 -> s"count(DISTINCT CASE WHEN $missing THEN NULL ELSE row(${args.mkString(", ")}) END)"
