@@ -252,6 +252,10 @@ class OpenIvmCompiler private (
         )
       )
 
+    val initcapMarker = Iterator
+      .continually(s"__openivm_spark_initcap_${UUID.randomUUID().toString.replace("-", "")}__")
+      .find(marker => !req.viewSql.contains(marker) && !normalizedViewSql.contains(marker))
+      .get
     val tmpDir = Files.createTempDirectory("openivm_compiler_")
     // Captured for diagnostics (failure-bundle persistence below) — updated
     // right after `runCli` returns, so a failure bundle written from either
@@ -261,7 +265,7 @@ class OpenIvmCompiler private (
     var lastStderr    = ""
     var retainControl = false
     try {
-      val script = buildScript(req, planningViewName, tableDdls, tmpDir, normalizedViewSql)
+      val script = buildScript(req, planningViewName, tableDdls, tmpDir, normalizedViewSql, initcapMarker)
       val (stdout, stderr) = OpenIvmMetrics.time("compiler.duckdb_subprocess") {
         trace.time("attempt_cli", 1) { runCli(script, tmpDir, trace, 1) }
       }
@@ -284,7 +288,15 @@ class OpenIvmCompiler private (
               if (!candidate.nonEmpty || candidate.hasUnsafeArguments) throw first
               resultDir = Files.createTempDirectory(tmpDir, "scalar_retry_")
               val retry =
-                buildScript(req, planningViewName, tableDdls, resultDir, rewritten, preserveScalarMarkers = true)
+                buildScript(
+                  req,
+                  planningViewName,
+                  tableDdls,
+                  resultDir,
+                  rewritten,
+                  initcapMarker,
+                  preserveScalarMarkers = true
+                )
               val (retryStdout, retryStderr) = OpenIvmMetrics.time("compiler.duckdb_subprocess") {
                 trace.time("attempt_cli", 2) { runCli(retry, resultDir, trace, 2) }
               }
@@ -304,7 +316,8 @@ class OpenIvmCompiler private (
         .getOrElse(planningViewName)
       val restore: String => String = sql => {
         val unqualified = LptsSparkDialect.stripNativeBuiltinQualification(sql)
-        markers.fold(unqualified)(_.restore(unqualified))
+        val restored    = SparkFunctionShimSql.restoreInitcap(unqualified, initcapMarker)
+        markers.fold(restored)(_.restore(restored))
       }
       val initLoad = parseInitialLoadSql(resultDir, req, nativeViewName, restore)
       if (initLoad.nonEmpty && partial.refreshTypeName != "FULL_REFRESH") markers.foreach(_.requireAllSeen())
@@ -353,6 +366,7 @@ class OpenIvmCompiler private (
       tableDdls: Seq[(String, String)],
       tmpDir: Path,
       normalizedViewSql: String,
+      initcapMarker: String,
       preserveScalarMarkers: Boolean = false
   ): String = {
     val sb = new StringBuilder
@@ -396,6 +410,7 @@ class OpenIvmCompiler private (
     // Each macro is type-correct (returns a value of the type Spark would
     // return); DuckDB only needs the binder to succeed during compile.
     sb ++= OpenIvmCompiler.sparkFunctionShimsPrologue
+    sb ++= s"CREATE OR REPLACE MACRO __sparkfn_initcap(s) AS concat('$initcapMarker', s);\n"
     sb ++= s"CREATE OR REPLACE MATERIALIZED VIEW $planningViewName AS $normalizedViewSql;\n"
     sb ++= "SELECT view_name AS openivm_bridge_view_key FROM openivm_views " +
       s"WHERE view_sql_name='${escapeSql(planningViewName)}' AND view_catalog=current_database() AND view_schema=current_schema();\n"
@@ -1530,8 +1545,6 @@ object OpenIvmCompiler {
       "CREATE OR REPLACE MACRO __sparkfn_to_timestamp(s, fmt) AS strptime(s, fmt);",
       "CREATE OR REPLACE MACRO __sparkfn_try_to_timestamp(s, fmt) AS try_strptime(s, fmt);",
       "CREATE OR REPLACE MACRO __sparkfn_date_format(d, fmt) AS strftime(d, fmt);",
-      // Native CREATE may evaluate constant seed rows before compile_only takes effect.
-      s"CREATE OR REPLACE MACRO __sparkfn_initcap(s) AS concat('${SparkFunctionShimSql.InitcapMarker}', s);",
       "CREATE OR REPLACE MACRO __sparkfn_date_add(d, days) AS CAST(d AS DATE) + CAST(days AS INTEGER);",
       "CREATE OR REPLACE MACRO __sparkfn_date_sub(d, days) AS CAST(d AS DATE) - CAST(days AS INTEGER);",
       // The INTEGER cast distinguishes the initial-load shim from native date-difference expressions.

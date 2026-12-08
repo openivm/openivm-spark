@@ -14,7 +14,6 @@ private[compiler] object SparkFunctionShimSql {
 
   private[compiler] val MakeIntervalMarker: String         = "__openivm_spark_make_interval__"
   private[compiler] val GetJsonObjectMarker: String        = "__openivm_spark_get_json_object__"
-  private[compiler] val InitcapMarker: String              = "__openivm_spark_initcap__"
   private[compiler] val MarkerArgSeparator: String         = "|"
   private[compiler] val PercentileApproxCompilerSampleSize = 8193
 
@@ -886,7 +885,6 @@ private[compiler] object SparkFunctionShimSql {
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
       parseMakeIntervalShim(sql, i)
         .orElse(parseGetJsonObjectShim(sql, i))
-        .orElse(parseInitcapShim(sql, i))
         .orElse(parseCastShim(sql, i))
         .orElse(parseFunctionRewrite(sql, i, "quantile_cont", "percentile"))
         .orElse(parsePercentileApproxShim(sql, i))
@@ -1235,14 +1233,18 @@ private[compiler] object SparkFunctionShimSql {
         }
       }
 
-  private def parseInitcapShim(sql: String, start: Int): Option[(Int, String)] =
-    parseFunctionCallAt(sql, start, "concat")
-      .filter(_.topLevelCommaCount == 1)
-      .flatMap { call =>
-        splitTopLevelArgs(sql, call).collect {
-          case Seq(marker, value) if argEqualsSingleQuotedLiteral(sql, marker, s"'$InitcapMarker'") =>
-            call.closeParen + 1 -> s"initcap(${restoreSerializedStringArg(sql, value)})"
-        }
+  def restoreInitcap(sql: String, marker: String): String =
+    if (!sql.contains(marker)) sql
+    else
+      rewriteOutsideProtected(sql, protectBackticks = true) { start =>
+        parseFunctionCallAt(sql, start, "concat")
+          .filter(_.topLevelCommaCount == 1)
+          .flatMap { call =>
+            splitTopLevelArgs(sql, call).collect {
+              case Seq(prefix, value) if argEqualsSingleQuotedLiteral(sql, prefix, s"'$marker'") =>
+                call.closeParen + 1 -> s"initcap(${restoreInitcap(restoreSerializedStringArg(sql, value), marker)})"
+            }
+          }
       }
 
   private def parseSingleFunctionCallInRange(

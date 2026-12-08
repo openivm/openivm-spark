@@ -140,7 +140,8 @@ class CompileBridgeHashPrefixCdfSpec extends IvmParitySpecBase("compile-bridge-h
         | SELECT name FROM VALUES ('known ENV'), ('b1') AS seeds(name)
         |)
         |SELECT CAST(ROW_NUMBER() OVER (ORDER BY name) AS INT) AS environment_key, name,
-        |       CASE name WHEN 'b1' THEN 'B1' ELSE INITCAP(CONCAT(name, ' mIxEd')) END AS display_name
+        |       CASE name WHEN 'b1' THEN 'B1' ELSE INITCAP(CONCAT(name, ' mIxEd')) END AS display_name,
+        |       CONCAT('__openivm_spark_initcap__', name) AS user_prefix
         |FROM names""".stripMargin
     )
   }
