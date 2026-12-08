@@ -121,6 +121,19 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
       assertMvCorrect(mv, query)
     }
 
+    it("shares a directional trim between projection and grouping regardless of keyword case") {
+      val source = "expr_comp_trim_group_source"
+      val mv = "expr_comp_trim_group_mv"
+      sql(s"CREATE TABLE $source (id INT, s STRING) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, 'xax'), (2, 'a'), (3, 'xb')")
+      val query = s"SELECT TRIM(BOTH 'x' FROM s) AS k, COUNT(*) AS n FROM $source GROUP BY trim(both 'x' from s)"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertIncremental(mv, RefreshTypeCode.AggregateGroup)
+      sql(s"UPDATE $source SET s = 'xbx' WHERE id = 1")
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+    }
+
     it("incrementally maintains Spark expressions around native aggregates") {
       sql("CREATE TABLE expr_comp_aggregate_source (id INT, g INT, s STRING) USING DELTA")
       sql("INSERT INTO expr_comp_aggregate_source VALUES (1, 1, 'ABC'), (2, 1, 'XYZ'), (3, 2, NULL)")
