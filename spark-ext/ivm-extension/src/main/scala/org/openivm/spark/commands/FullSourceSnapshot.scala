@@ -32,6 +32,7 @@ import scala.util.control.NonFatal
   */
 private[commands] object FullSourceSnapshot {
   val Key          = "_ivm_full_source_snapshot"
+  val StaticSettingsKey = "_ivm_static_settings"
   private val json = new ObjectMapper()
 
   final case class Source(name: String, path: String, tableId: String, version: Long)
@@ -45,7 +46,7 @@ private[commands] object FullSourceSnapshot {
     * session time zone, ANSI mode, parser and datetime policies, ...), so changing any of them
     * forces a recompute.
     */
-  private def settings(spark: SparkSession): String = {
+  def settings(spark: SparkSession): String = {
     val sql = SqlSettingsDigestInput(spark).toVector
       .filter { case (key, _) =>
         key.startsWith("spark.sql.") && !tuningPrefixes.exists(key.startsWith)

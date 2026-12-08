@@ -4027,6 +4027,8 @@ case class CreateMaterializedViewCommand(
             compiled.refreshType,
             compiled.refreshTypeName
           )
+    val staticSettings =
+      if (effectiveRefreshType == RefreshTypeCode.Static) Some(FullSourceSnapshot.settings(spark)) else None
     val compiledProps = initialLoadProps ++ cacheCompiledProps
     val fullSourceSnapshot =
       if (forceFull) FullSourceSnapshot.capture(spark, qualNames, physicalInitialPlan) else None
@@ -4542,6 +4544,7 @@ case class CreateMaterializedViewCommand(
                 lastVersion = version,
                 properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                   witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
+                  staticSettings.filterNot(_ => reusedDeltaPath).map(FullSourceSnapshot.StaticSettingsKey -> _) ++
                   fullSourceSnapshot
                     .filterNot(_ => reusedDeltaPath)
                     .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
@@ -6119,10 +6122,17 @@ case class RefreshMaterializedViewCommand(
         changeBatches.groupBy(_.baseTable).map { case (source, batches) => source -> batches.size }
       )
 
+      val staticSettings =
+        if (meta.refreshType == RefreshTypeCode.Static) Some(FullSourceSnapshot.settings(spark)) else None
+      val staticSettingsChanged = staticSettings.exists { settings =>
+        !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
+      }
+
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
       if (
-        !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty && stateLag.isEmpty
+        !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty &&
+          stateLag.isEmpty && !staticSettingsChanged
       ) {
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
@@ -6760,6 +6770,7 @@ case class RefreshMaterializedViewCommand(
               }.toMap)
             else Map.empty
           }
+          policyBaselineProperties ++= staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
           // HAVING and Top-K change the public view's filter or limit together with the backing rows.
@@ -7023,12 +7034,14 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
       if (
-        forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh || replaceBatch || stateLag.nonEmpty
+        forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh || replaceBatch ||
+        stateLag.nonEmpty || staticSettingsChanged
       ) {
         val reason =
           if (forcedFull) "policy_full"
           else if (initializingPolicy) "policy_initialization"
           else if (stateLag.nonEmpty) "state_lag"
+          else if (staticSettingsChanged) "static_settings_changed"
           else if (meta.refreshType == RefreshTypeCode.FullRefresh) "persisted_full_refresh"
           else if (cdfRebaselineReasons.nonEmpty) "cdf_rebaseline"
           else "replacement_or_unavailable_classifier"
