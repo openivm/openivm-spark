@@ -22,7 +22,7 @@ abstract class NamedStructAggregateScenarios extends IvmParitySpecBase("named-st
     sql("CREATE TABLE nsagg_row_src (grp STRING, id INT, Odd_Name STRING, ts TIMESTAMP, `select` INT) USING DELTA")
     sql("""INSERT INTO nsagg_row_src VALUES
       |('a', 1, NULL, TIMESTAMP '2024-01-01', 10), ('a', 2, 'old', TIMESTAMP '2024-01-02', 20),
-      |('b', 3, 'kept', TIMESTAMP '2024-01-03', 30)""".stripMargin)
+      |('a', 2, 'old', TIMESTAMP '2024-01-03', 21), ('b', 3, 'kept', TIMESTAMP '2024-01-03', 30)""".stripMargin)
     val queries = Seq(
       "nsagg_expanded_mv" -> """SELECT last_known.* FROM (
         |  SELECT MAX_BY(STRUCT(*), ts) AS last_known FROM nsagg_row_src GROUP BY grp
@@ -42,7 +42,7 @@ abstract class NamedStructAggregateScenarios extends IvmParitySpecBase("named-st
     }
     sql("INSERT INTO nsagg_row_src VALUES ('a', 4, 'new', TIMESTAMP '2024-01-04', 40)")
     sql("UPDATE nsagg_row_src SET Odd_Name = 'updated' WHERE id = 1")
-    sql("DELETE FROM nsagg_row_src WHERE id = 2")
+    sql("DELETE FROM nsagg_row_src WHERE id = 2 AND ts = TIMESTAMP '2024-01-02'")
     queries.foreach { case (name, query) =>
       refreshMv(name)
       assertMvCorrect(name, query)
