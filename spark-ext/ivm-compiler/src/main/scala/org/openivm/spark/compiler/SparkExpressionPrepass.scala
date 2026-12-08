@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Literal,
   NamePlaceholder,
   RLike,
+  String2TrimExpression,
   SubqueryExpression,
   UnresolvedNamedLambdaVariable
 }
@@ -353,6 +354,7 @@ private[spark] object SparkExpressionPrepass {
     def canTemplate(expr: Expression): Boolean = expr match {
       case _: UnresolvedAttribute | _: UnresolvedNamedLambdaVariable => true
       case lambda: LambdaFunction                                    => canTemplate(lambda.function)
+      case trim: String2TrimExpression => trim.children.forall(canTemplate)
       case struct: CreateNamedStruct =>
         struct.valExprs.forall {
           case alias: Alias => canTemplate(alias.child)
@@ -389,6 +391,7 @@ private[spark] object SparkExpressionPrepass {
     }
 
     def target(expr: Expression): Option[ResultType] = expr match {
+      case _: String2TrimExpression => Some(Text)
       case _: RLike                                                          => Some(Boolean)
       case item: UnresolvedExtractValue if textArrayAccess(item, item.child) => Some(Text)
       case f: UnresolvedFunction if f.nameParts.size == 1 =>
@@ -738,6 +741,8 @@ private[spark] object SparkExpressionPrepass {
           case _ => throw new IllegalArgumentException("Unsupported Spark lambda parameter")
         }
         visit(lambda.function, bound ++ parameters)
+      case trim: String2TrimExpression =>
+        trim.children.foreach(child => visit(child, bound))
       case struct: CreateNamedStruct =>
         val location = originSpan(sql, struct)
         val names = struct.nameExprs.zip(struct.valExprs).map { case (name, value) =>
