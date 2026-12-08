@@ -375,6 +375,8 @@ class OpenIvmCompiler private (
     if (preserveScalarMarkers)
       sb ++= "SET disabled_optimizers='expression_rewriter,common_subexpressions';\n"
     sb ++= "SET GLOBAL openivm_spark_expression_markers=true;\n"
+    // Nested CTEs expand during binding; keep a finite limit while allowing deeper Spark definitions.
+    sb ++= "SET max_expression_depth=2048;\n"
     // Bind omitted NULL ordering with Spark's defaults before serializing refresh SQL.
     sb ++= "SET default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC';\n"
     // Force grouped MIN/MAX to always emit the affected-groups DELETE+recompute SQL
