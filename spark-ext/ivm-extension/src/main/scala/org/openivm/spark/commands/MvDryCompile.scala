@@ -275,8 +275,7 @@ object MvDryCompile {
           sourceSnapshotPinnedPaths =
             resolvedPins.map(pin => pin.pin.shortName -> pin.operationalSource.deltaLogDataPath).toMap,
           semiJoinPruneEnabled = FeatureGate.semiJoinPruneEnabled(spark),
-          fkTermPruneEnabled = FeatureGate.fkTermPruneEnabled(spark),
-          uniqueJoinSimplifyEnabled = FeatureGate.uniqueJoinSimplifyEnabled(spark)
+          fkTermPruneEnabled = FeatureGate.fkTermPruneEnabled(spark)
         )
         .statements
       expressionBridge.markers.requireAllSeen()
