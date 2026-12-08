@@ -37,6 +37,8 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     if (opaque) {
       val seed = result match {
         case Text                 => "CAST(NULL AS STRING)"
+        // Native Spark serialization does not support a typed NULL BLOB cast.
+        case Binary               => "encode('')"
         case Integer              => "CAST(NULL AS INTEGER)"
         case Long                 => "CAST(NULL AS BIGINT)"
         case Boolean              => "CAST(NULL AS BOOLEAN)"
@@ -52,6 +54,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
       val payload = s"concat('$id', CAST(row(${args.mkString(", ")}) AS VARCHAR))"
       result match {
         case Text                          => payload
+        case Binary                        => s"CAST($payload AS BLOB)"
         case Integer                       => s"CAST($payload AS INTEGER)"
         case Long                          => s"CAST($payload AS BIGINT)"
         case Boolean                       => s"CAST($payload AS BOOLEAN)"
@@ -173,6 +176,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
                   val seed = call.args(1).replaceAll("\\s+", "").toUpperCase(java.util.Locale.ROOT)
                   val allowed = marker.result match {
                     case Text      => Set("CAST(NULLASVARCHAR)", "CAST(NULLASSTRING)").contains(seed)
+                    case Binary => Set("ENCODE('')", "''::BLOB", "CAST(''ASBLOB)", "CAST(''ASBINARY)").contains(seed)
                     case Integer   => Set("CAST(NULLASINTEGER)", "CAST(NULLASINT)").contains(seed)
                     case Long      => Set("CAST(NULLASBIGINT)").contains(seed)
                     case Boolean   => Set("CAST(NULLASBOOLEAN)").contains(seed)
@@ -280,6 +284,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
 private[compiler] object SparkExpressionMarker {
   sealed trait ResultType
   case object Text                              extends ResultType
+  case object Binary                            extends ResultType
   case object Integer                           extends ResultType
   case object Long                              extends ResultType
   case object Boolean                           extends ResultType
