@@ -242,7 +242,6 @@ private[commands] object RefreshPolicyTransition {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,
         SparkExpressionPrepass.RestoredInitialLoadProperty,
-        MvMetadata.RefreshDecisionKey,
         MvMetadata.LastCostModelHintKey,
         CdfCreateSnapshots.Property,
         "_ivm_grouped_window_input_v1",

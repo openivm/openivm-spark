@@ -7358,48 +7358,21 @@ case class RefreshMaterializedViewCommand(
             }
           }
 
-          val unifiedIntelligenceEnabled = FeatureGate.unifiedRefreshIntelligenceEnabled(spark)
-          val runtimeDeltaSizeForDecision =
-            if (unifiedIntelligenceEnabled) {
-              val rowsBySource = meta.sourceTables.map { qualTable =>
-                val deltaView = StagingDeltaView.deltaViewName(qualTable)
-                val rows = spark
-                  .sql(s"SELECT COUNT(*) FROM `${deltaView.replace("`", "``")}`")
-                  .head()
-                  .getLong(0)
-                qualTable -> rows
-              }.toMap
-              Some(RuntimeDeltaSize(rowsBySource))
-            } else None
-
-          if (unifiedIntelligenceEnabled || FeatureGate.costModelEnabled(spark)) {
+          if (FeatureGate.costModelEnabled(spark)) {
             val facts    = refreshCostFacts
             val estimate = RefreshCostModel.estimate(facts)
-            val decision = RefreshIntelligence.decide(facts, estimate, runtimeDeltaSizeForDecision)
+            val decision = RefreshIntelligence.decide(facts, estimate, runtimeDeltaSize = None)
             OpenIvmInsightEvents.refreshDecision(spark, refreshId, viewMeta, decision)
-            val intelligenceProps =
-              (if (FeatureGate.costModelEnabled(spark)) Map(MvMetadata.LastCostModelHintKey -> estimate.hint)
-               else Map.empty[String, String]) ++
-                (if (unifiedIntelligenceEnabled) Map(MvMetadata.RefreshDecisionKey -> decision.toJson)
-                 else Map.empty[String, String])
-            if (intelligenceProps.nonEmpty) {
-              val updated = refreshProperties ++ intelligenceProps
-              try {
-                MvCatalog.updateProperties(spark, name, updated)
-                refreshProperties = updated
-              } catch {
-                case t: Throwable =>
-                  logWarning(
-                    s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_intelligence_property_update_failed: " +
-                      s"${t.getClass.getName}: ${t.getMessage}"
-                  )
-              }
-            }
-            if (unifiedIntelligenceEnabled) {
-              logInfo(
-                s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_decision='${decision.route.name}' " +
-                  s"reasons='${decision.reasons.mkString(",")}' cost_hint='${estimate.hint}'"
-              )
+            val updated = refreshProperties + (MvMetadata.LastCostModelHintKey -> estimate.hint)
+            try {
+              MvCatalog.updateProperties(spark, name, updated)
+              refreshProperties = updated
+            } catch {
+              case t: Throwable =>
+                logWarning(
+                  s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_intelligence_property_update_failed: " +
+                    s"${t.getClass.getName}: ${t.getMessage}"
+                )
             }
           }
 
@@ -7425,31 +7398,29 @@ case class RefreshMaterializedViewCommand(
                 AppendOnlyProjection.projectedUnionIsUnchanged(spark, meta.querySql, meta.sourceTables)
               }
               else None
-            def anyDeltaRows: Boolean = runtimeDeltaSizeForDecision match {
-              case Some(size) => size.rowsBySource.valuesIterator.exists(_ > 0L)
-              case None =>
-                val useStageStats = propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
-                  layoutBatches.isEmpty && spark.sparkContext.getConf.getBoolean(
-                    "spark.openivm.refresh.stagedRowPresence.enabled",
+            def anyDeltaRows: Boolean = {
+              val useStageStats = propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
+                layoutBatches.isEmpty && spark.sparkContext.getConf.getBoolean(
+                  "spark.openivm.refresh.stagedRowPresence.enabled",
+                  false
+                )
+              val unresolved = Vector.newBuilder[String]
+              val knownPresent = useStageStats && meta.sourceTables.exists { qualTable =>
+                StagingDeltaView.sourceHasRowsFromStats(spark, byTable.getOrElse(qualTable, Seq.empty)) match {
+                  case Some(hasRows) =>
+                    profile.appendStep("staged_delta_row_presence", s"source=$qualTable;has_rows=$hasRows", 0L)
+                    hasRows
+                  case None =>
+                    unresolved += qualTable
                     false
-                  )
-                val unresolved = Vector.newBuilder[String]
-                val knownPresent = useStageStats && meta.sourceTables.exists { qualTable =>
-                  StagingDeltaView.sourceHasRowsFromStats(spark, byTable.getOrElse(qualTable, Seq.empty)) match {
-                    case Some(hasRows) =>
-                      profile.appendStep("staged_delta_row_presence", s"source=$qualTable;has_rows=$hasRows", 0L)
-                      hasRows
-                    case None =>
-                      unresolved += qualTable
-                      false
-                  }
                 }
-                knownPresent || (if (useStageStats) unresolved.result() else meta.sourceTables).exists { qualTable =>
-                  profile.timeStep("source_delta_presence_scan", s"source=$qualTable") {
-                    val deltaView = StagingDeltaView.deltaViewName(qualTable)
-                    spark.sql(s"SELECT 1 FROM ${quoteCol(deltaView)} LIMIT 1").head(1).nonEmpty
-                  }
+              }
+              knownPresent || (if (useStageStats) unresolved.result() else meta.sourceTables).exists { qualTable =>
+                profile.timeStep("source_delta_presence_scan", s"source=$qualTable") {
+                  val deltaView = StagingDeltaView.deltaViewName(qualTable)
+                  spark.sql(s"SELECT 1 FROM ${quoteCol(deltaView)} LIMIT 1").head(1).nonEmpty
                 }
+              }
             }
             val skipSignal = projectedUnionUnchanged match {
               case Some(true)  => Some("projected_union_net_zero")
