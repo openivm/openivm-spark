@@ -431,8 +431,15 @@ private[spark] object SparkExpressionPrepass {
     var nextScope    = 0
     val visitedPlans = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
 
+    def hasOrigin(expr: Expression): Boolean = expr.origin.startIndex.isDefined && expr.origin.stopIndex.isDefined
+
+    def hasCompleteSpan(expr: Expression): Boolean = !expr.exists(node => !hasOrigin(node))
+
+    def canTemplateGeneratorInput(expr: Expression): Boolean =
+      canTemplate(expr) && (expr.isInstanceOf[Literal] || hasCompleteSpan(expr))
+
     def nativeDateBound(expr: Expression): Option[String] = expr match {
-      case a: UnresolvedAttribute =>
+      case a: UnresolvedAttribute if hasOrigin(a) =>
         val span = expressionSpan(sql, a)
         Some(sql.substring(span.start, span.end))
       case c: Cast if c.dataType == DateType =>
@@ -465,6 +472,7 @@ private[spark] object SparkExpressionPrepass {
             Some(f)
           case _ => None
         }
+        if hasCompleteSpan(sequence.arguments(2))
         step = expressionSpan(sql, sequence.arguments(2))
         if sql.substring(step.start, step.end).trim.matches("(?i)INTERVAL(?:\\s*'1'|\\s+1)\\s+DAY")
         lo <- nativeDateBound(sequence.arguments.head)
@@ -549,8 +557,10 @@ private[spark] object SparkExpressionPrepass {
       def emptyAsNullArray(array: String): String = s"IF(SIZE($array) > 0, $array, ARRAY(NULL))"
       def marker(inputs: Seq[Expression], array: ArrayType)(render: Seq[String] => String): String = {
         val args = mutable.ArrayBuffer.empty[String]
-        val bodies =
-          inputs.map(input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, e => e.sql))
+        val bodies = inputs.map {
+          case lit: Literal if !hasOrigin(lit) => (_: Seq[String]) => lit.sql
+          case input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, e => e.sql)
+        }
         markers.encode(if (args.isEmpty) Seq("0") else args.toSeq, GeneratorArray(arraySeed(array))) { emitted =>
           val sparkArray = render(bodies.map(_(emitted)))
           if (outer) emptyAsNullArray(sparkArray) else sparkArray
@@ -558,8 +568,8 @@ private[spark] object SparkExpressionPrepass {
       }
       def arrayInput(gen: Expression): Option[(Expression, ArrayType)] =
         (generator.children, gen.dataType) match {
-          case (Seq(input), array: ArrayType) if canTemplate(input) => Some(input -> array)
-          case _                                                    => None
+          case (Seq(input), array: ArrayType) if canTemplateGeneratorInput(input) => Some(input -> array)
+          case _                                                                  => None
         }
 
       analyzedGenerator(generator)
@@ -588,7 +598,8 @@ private[spark] object SparkExpressionPrepass {
             }
           case gen: Stack =>
             generator.children match {
-              case Seq(Literal(rows: Int, IntegerType), inputs @ _*) if rows > 0 && inputs.forall(canTemplate) =>
+              case Seq(Literal(rows: Int, IntegerType), inputs @ _*)
+                  if rows > 0 && inputs.forall(canTemplateGeneratorInput) =>
                 val fields = gen.elementSchema.fields.toSeq
                 val arity  = fields.size
                 Some(marker(inputs, ArrayType(gen.elementSchema)) { args =>

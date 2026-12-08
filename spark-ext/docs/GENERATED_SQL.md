@@ -22,8 +22,9 @@ generators. Array `EXPLODE` and `EXPLODE_OUTER` are planned as row-local
 expansions; supported array expressions such as `TRANSFORM(SEQUENCE(...), ...)`
 are evaluated by Spark. A single `LATERAL VIEW` with explicit outputs can
 also use array `EXPLODE`, `POSEXPLODE`, `INLINE`, or literal-row-count `STACK`,
-including `OUTER`. This does not extend to map generators or wildcard lateral
-projections. Constant date and integer calendars with no tracked source have
+including `OUTER`. This does not extend to map generators, wildcard lateral
+projections, or multi-column `STACK` in the SELECT list. Constant date and integer
+calendars with no tracked source have
 no delta to maintain; AUTO and SHOW use the original Spark query for a full
 refresh rather than evaluating planning placeholders in DuckDB.
 

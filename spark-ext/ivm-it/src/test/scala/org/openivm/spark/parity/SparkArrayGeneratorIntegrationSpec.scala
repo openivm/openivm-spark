@@ -82,7 +82,7 @@ abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-gen
     sql(s"INSERT INTO $lookup VALUES (1, 'match')")
     val query = s"""SELECT s.id, c.name, t.code, t.amount FROM $source s INNER JOIN $lookup c
       |ON s.id = c.key AND LOWER(c.name) <> 'skip'
-      |LATERAL VIEW STACK(3, 'a', s.first, 'b', s.second, 'c') t AS code, amount""".stripMargin
+      |LATERAL VIEW STACK(4, 'a', s.first, 'b', s.second, 'negative', -1, 'c') t AS code, amount""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
     assertMvCorrect(mv, query)
     sql(s"UPDATE $source SET first = 3 WHERE id = 1")
