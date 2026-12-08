@@ -57,6 +57,27 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
       mvExists("srs_mv_topk") shouldBe false
     }
 
+    it("emits executable full refresh SQL for source-free date and integer sequences") {
+      val queries = Seq(
+        """WITH dates AS (
+          |  SELECT EXPLODE(SEQUENCE(DATE '2025-01-01', DATE '2025-01-03', INTERVAL 1 DAY)) AS day
+          |)
+          |SELECT CAST(DATE_FORMAT(day, 'yyyyMMdd') AS INT) AS id FROM dates
+          |UNION ALL SELECT -1""".stripMargin,
+        """WITH seconds AS (SELECT EXPLODE(SEQUENCE(0, 2)) AS s)
+          |SELECT s AS id FROM seconds UNION ALL SELECT -1""".stripMargin
+      )
+      queries.zipWithIndex.foreach { case (query, index) =>
+        val name    = s"srs_constant_generator_$index"
+        val program = refreshSql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW $name AS $query")
+        sql(program.stripSuffix(";"))
+        val expected = spark.sql(query)
+        val rows     = spark.table(name)
+        rows.exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(rows).count() shouldBe 0L
+      }
+    }
+
     it("exposes a single refresh_sql STRING output column") {
       sql("CREATE TABLE srs_schema_src (id INT) USING DELTA")
       val df =
