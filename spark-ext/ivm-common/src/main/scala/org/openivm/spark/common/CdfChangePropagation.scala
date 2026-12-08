@@ -168,14 +168,7 @@ final class CdfChangePropagation extends ChangePropagation {
   }
 
   override def markConsumed(spark: SparkSession, viewName: String, batches: Seq[ChangeBatch]): Unit =
-    CdfWatermarkCatalog.putAll(
-      spark,
-      viewName,
-      batches.collect {
-        case b: CdfChangeBatch           => b.baseTable -> b.endVersionInclusive
-        case b: SourceVersionChangeBatch => b.baseTable -> b.endVersionInclusive
-      }.toMap
-    )
+    CdfWatermarkCatalog.putAll(spark, viewName, CdfChangePropagation.consumedVersions(batches))
 
   override def pruneConsumed(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit = ()
 
@@ -219,6 +212,13 @@ final class CdfChangePropagation extends ChangePropagation {
 }
 
 object CdfChangePropagation {
+
+  /** The per-source versions [[CdfChangePropagation.markConsumed]] records. */
+  private[spark] def consumedVersions(batches: Seq[ChangeBatch]): Map[String, Long] =
+    batches.collect {
+      case b: CdfChangeBatch           => b.baseTable -> b.endVersionInclusive
+      case b: SourceVersionChangeBatch => b.baseTable -> b.endVersionInclusive
+    }.toMap
 
   private[spark] final case class RegisteredDeltaView(batch: CdfChangeBatch, name: String, rowSchema: StructType)
   private[spark] val TimestampColumn = "openivm_timestamp"

@@ -114,18 +114,19 @@ object RefreshProfileCatalog {
     (viewName, stepName, durMs, detail)
   }
 
-  /** Batch-write all profile rows for a single refresh / create lifecycle. */
+  /** Write all profile rows for a single refresh / create lifecycle as one batch.
+    *
+    * Profiles are diagnostics: they are written after the refresh committed and
+    * never read back to maintain a view. They skip the WAL fsync that a catalog
+    * commit pays, which under disk writeback costs up to hundreds of
+    * milliseconds per refresh on the command's critical path.
+    */
   def record(spark: SparkSession, rows: Seq[RefreshProfileRow]): Unit = {
     if (rows.isEmpty) return
-    val db = openDb(spark)
-    db.withBatch { batch =>
-      rows.foreach { row =>
-        val key   = encodeKey(row.refreshId, tsToMicros(row.profileTimestamp), row.stepOrder)
-        val value = encodeValue(row)
-        OpenIvmRocksDBBatchOps.put(db, batch, CfName, key, value)
-      }
-    }
-    ()
+    openDb(spark).appendUnsynced(
+      CfName,
+      rows.map(row => encodeKey(row.refreshId, tsToMicros(row.profileTimestamp), row.stepOrder) -> encodeValue(row))
+    )
   }
 
   /** Scan every row in the catalog, ordered by
