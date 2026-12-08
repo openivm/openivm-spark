@@ -419,8 +419,10 @@ private[compiler] object SparkFunctionShimSql {
         1 -> "__sparkfn_first_value"
       )
     ),
-    "startswith" -> RenameRule(Map(1 -> "prefix")),
-    "endswith"   -> RenameRule(Map(1 -> "suffix")),
+    "collect_list" -> RenameRule(Map(0 -> "list")),
+    "sort_array"   -> RenameRule(Map(0 -> "list_sort")),
+    "startswith"   -> RenameRule(Map(1 -> "prefix")),
+    "endswith"     -> RenameRule(Map(1 -> "suffix")),
     "current_date" -> RenameRule(
       Map(
         0 -> "__sparkfn_current_date"
@@ -468,6 +470,7 @@ private[compiler] object SparkFunctionShimSql {
     *   - 2-arg `last_value(expr, true|false)`
     *   - 2-arg `first_value(expr, true|false)`
     *   - 2-arg `startswith` / `endswith` (DuckDB `prefix` / `suffix`, restored on emission)
+    *   - 1-arg `collect_list` / `sort_array` (DuckDB `list` / `list_sort`, restored on emission)
     *   - 0-arg `current_date()`
     *   - 0-arg `current_timestamp()`
     */
@@ -525,7 +528,7 @@ private[compiler] object SparkFunctionShimSql {
     }
   }
 
-  private val SparkOperatorBuiltins = "(?i)(?:add|prefix|suffix|row)".r.pattern
+  private val SparkOperatorBuiltins = "(?i)(?:add|prefix|suffix|row|list_sort|list)".r.pattern
 
   def restoreNativeOperatorCalls(sql: String): String = {
     val names = SparkOperatorBuiltins.matcher(sql)
@@ -548,9 +551,11 @@ private[compiler] object SparkFunctionShimSql {
           parseFunctionCall(sql, if (quoted) end + 1 else end).flatMap { call =>
             val name = names.group().toLowerCase(Locale.ROOT)
             name match {
-              case "prefix" if call.topLevelCommaCount == 1 => Some((if (quoted) end + 1 else end) -> "startswith")
-              case "suffix" if call.topLevelCommaCount == 1 => Some((if (quoted) end + 1 else end) -> "endswith")
-              case "row"                                    => Some((if (quoted) end + 1 else end) -> "struct")
+              case "prefix" if call.topLevelCommaCount == 1    => Some((if (quoted) end + 1 else end) -> "startswith")
+              case "suffix" if call.topLevelCommaCount == 1    => Some((if (quoted) end + 1 else end) -> "endswith")
+              case "list_sort" if call.topLevelCommaCount == 0 => Some((if (quoted) end + 1 else end) -> "sort_array")
+              case "list" if call.topLevelCommaCount == 0      => Some((if (quoted) end + 1 else end) -> "collect_list")
+              case "row"                                       => Some((if (quoted) end + 1 else end) -> "struct")
               case "add" =>
                 splitTopLevelArgs(sql, call).collect { case Seq((left, comma), (right, close)) =>
                   val lhs = restoreNativeOperatorCalls(sql.substring(left, comma).trim)

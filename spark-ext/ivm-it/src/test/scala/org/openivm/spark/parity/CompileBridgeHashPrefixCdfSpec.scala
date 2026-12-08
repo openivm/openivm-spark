@@ -97,6 +97,14 @@ class CompileBridgeHashPrefixCdfSpec extends IvmParitySpecBase("compile-bridge-h
     )
   }
 
+  it("restores Spark sorted collection in STRICT SLA matching sources") {
+    checkMixedRefresh(
+      "sla_sources",
+      """SELECT scope, CONCAT_WS(', ', SORT_ARRAY(COLLECT_LIST(name))) AS sources
+        |FROM @src GROUP BY scope""".stripMargin
+    )
+  }
+
   it("restores UNIX_DATE as nullable INT epoch days through incremental refresh") {
     val src = "cbhp_unix_date_src"
     val mv  = "cbhp_unix_date_mv"
