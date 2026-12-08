@@ -100,7 +100,7 @@ private[spark] object SparkExpressionPrepass {
     "unix_date"       -> Integer,
     "xxhash64"        -> Long,
     "substring_index" -> Text,
-    "encode"          -> Text,
+    "encode"          -> Binary,
     "raise_error"     -> Text,
     "date_format"     -> Text
   )

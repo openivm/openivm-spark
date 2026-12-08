@@ -24,6 +24,10 @@ class CompileBridgeHashPrefixCdfSpec extends IvmParitySpecBase("compile-bridge-h
     assertMvCorrect(mv, expected)
   }
 
+  it("binds ENCODE as binary inside BASE64 through incremental refresh") {
+    checkMixedRefresh("encode_binary", "SELECT id, BASE64(ENCODE(name, 'UTF-8')) AS encoded FROM @src")
+  }
+
   it("restores Spark hash in the lineage identity projection with nullable arguments") {
     checkMixedRefresh(
       "identity",
