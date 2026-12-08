@@ -217,6 +217,20 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("restores int-range literals in ROWS frames without rewriting other BIGINT expressions") {
+    val sql =
+      """SELECT sum(x) OVER (ORDER BY CAST(x AS BIGINT) ROWS BETWEEN CAST(6 AS BIGINT) PRECEDING AND CURRENT ROW),
+      |min(x) OVER (ORDER BY x ROWS BETWEEN CAST(1 AS BIGINT) FOLLOWING AND UNBOUNDED FOLLOWING),
+      |sum(x) OVER (ORDER BY x ROWS CAST(27 AS BIGINT) PRECEDING),
+      |sum(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND CAST(2147483648 AS BIGINT) FOLLOWING),
+      |sum(x) OVER (ORDER BY x RANGE BETWEEN CAST(6 AS BIGINT) PRECEDING AND CURRENT ROW),
+      |'OVER (ROWS CAST(6 AS BIGINT) PRECEDING)' FROM t""".stripMargin
+    LptsSparkDialect.translate(sql) shouldBe sql
+      .replace("ROWS BETWEEN CAST(6 AS BIGINT)", "ROWS BETWEEN 6")
+      .replace("ROWS BETWEEN CAST(1 AS BIGINT)", "ROWS BETWEEN 1")
+      .replace("ROWS CAST(27 AS BIGINT)", "ROWS 27")
+  }
+
   describe("struct max_by native translation") {
     it("round-trips explicit field names without touching strings or unrelated structs") {
       val sql = """SELECT max_by(struct(t.a AS f1, t.b AS "Mixed Name"), struct(t.k AS f1)),
