@@ -38,7 +38,9 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
     val scratch = "CREATE OR REPLACE TEMP VIEW srs_preflight_scratch AS SELECT id FROM range(1)"
     val write   = "INSERT INTO srs_missing_target SELECT srs_registered(id), abs(id) FROM srs_preflight_scratch"
     val name    = TableIdentifier("srs_preflight_mv")
-    MvDryCompile.validateRefreshStatements(spark, name, Seq(scratch, write))
+    val lateral = "SELECT gen.item FROM srs_preflight_scratch LATERAL VIEW EXPLODE(ARRAY(id)) gen AS item"
+    spark.sql(lateral.replace("srs_preflight_scratch", "range(1)")).head().getLong(0) shouldBe 0L
+    MvDryCompile.validateRefreshStatements(spark, name, Seq(scratch, write, lateral))
     spark.catalog.tableExists("srs_preflight_scratch") shouldBe false
 
     val failure = intercept[AnalysisException] {
@@ -50,6 +52,11 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
     }
     failure.getMessage should include("statement 2")
     failure.getMessage should include("leaked_suffix")
+
+    val wrongNamespace = intercept[AnalysisException] {
+      MvDryCompile.validateRefreshStatements(spark, name, Seq(lateral.replace("EXPLODE", "range")))
+    }
+    wrongNamespace.getMessage should include("Unresolved generator range")
   }
 
   describe("SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW") {

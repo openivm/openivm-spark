@@ -248,8 +248,8 @@ object MvDryCompile {
         val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
         def check(root: LogicalPlan): Unit = {
           if (visited.put(root, java.lang.Boolean.TRUE) == null) {
-            state.analyzer.LookupFunctions(root)
-            root.foreach { node =>
+            val checked = state.analyzer.LookupFunctions(root)
+            checked.foreach { node =>
               node match {
                 case function: UnresolvedTableValuedFunction if !tableFunctionExists(function.name) =>
                   throw new AnalysisException(
@@ -262,7 +262,9 @@ object MvDryCompile {
                 case _ =>
               }
               node.expressions.foreach(_.foreach {
-                case generator: UnresolvedGenerator if !state.catalog.functionExists(generator.name) =>
+                case generator: UnresolvedGenerator
+                    if !state.functionRegistry.functionExists(generator.name) &&
+                      !state.catalog.isPersistentFunction(generator.name) =>
                   throw new AnalysisException(
                     "_LEGACY_ERROR_TEMP_2273",
                     Map(
