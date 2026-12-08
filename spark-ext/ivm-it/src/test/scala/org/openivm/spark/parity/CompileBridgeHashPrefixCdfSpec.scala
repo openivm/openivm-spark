@@ -12,8 +12,8 @@ class CompileBridgeHashPrefixCdfSpec extends IvmParitySpecBase("compile-bridge-h
     sql(s"INSERT INTO $src VALUES (1, 'db', 'a_1', 11), (2, 'db', 'b1', NULL), (3, 'db', NULL, NULL)")
     sql(s"""INSERT INTO $ref VALUES (1, 'db', 'a_', 'prefix'), (2, 'db', 'b1', 'exact'),
       |(3, 'db', NULL, 'prefix'), (4, 'db', NULL, 'default')""".stripMargin)
-    val query = body.replace("@src", src).replace("@ref", ref)
-    val policy = if (liveClock) "AUTO" else "INCREMENTAL STRICT"
+    val query    = body.replace("@src", src).replace("@ref", ref)
+    val policy   = if (liveClock) "AUTO" else "INCREMENTAL STRICT"
     val expected = if (liveClock) s"SELECT id, rule_id, prefix_match FROM ($query) AS expected" else query
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY $policy AS $query")
     assertMvCorrect(mv, expected)
