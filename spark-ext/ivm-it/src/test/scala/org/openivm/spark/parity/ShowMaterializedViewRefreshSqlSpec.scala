@@ -125,6 +125,26 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
       }
     }
 
+    it("re-evaluates source-free time-zone expressions when the SQL settings change") {
+      val name = "srs_static_timezone"
+      val query = "SELECT from_unixtime(0) AS local_time"
+      val key = "spark.sql.session.timeZone"
+      val original = spark.conf.get(key)
+      try {
+        spark.conf.set(key, "UTC")
+        sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY AUTO AS $query")
+        val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
+        meta.refreshTypeName shouldBe RefreshTypeCode.StaticName
+        spark.conf.set(key, "America/Los_Angeles")
+        refreshMv(name)
+        assertMvCorrect(name, query)
+        val target = DeltaTable.forPath(spark, meta.location)
+        val current = target.history(1).select("version").head().getLong(0)
+        refreshMv(name)
+        target.history(1).select("version").head().getLong(0) shouldBe current
+      } finally spark.conf.set(key, original)
+    }
+
     it("does not classify unseeded sampling over VALUES as STATIC") {
       val query = "SELECT * FROM (VALUES (1), (2)) AS sampled(id) TABLESAMPLE (50 PERCENT)"
       intercept[AnalysisException] {
