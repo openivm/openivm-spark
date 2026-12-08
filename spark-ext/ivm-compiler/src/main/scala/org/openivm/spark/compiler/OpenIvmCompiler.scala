@@ -1436,7 +1436,7 @@ object OpenIvmCompiler {
       "CREATE OR REPLACE MACRO __sparkfn_date_format(d, fmt) AS strftime(d, fmt);",
       "CREATE OR REPLACE MACRO __sparkfn_date_add(d, days) AS CAST(d AS DATE) + CAST(days AS INTEGER);",
       "CREATE OR REPLACE MACRO __sparkfn_date_sub(d, days) AS CAST(d AS DATE) - CAST(days AS INTEGER);",
-      // Spark-target LPTS emits datediff(end, start) for the native day-difference call.
+      // The INTEGER cast distinguishes the initial-load shim from native date-difference expressions.
       "CREATE OR REPLACE MACRO __sparkfn_datediff(e, s) AS CAST(date_diff('day', CAST(s AS DATE), CAST(e AS DATE)) AS INTEGER);",
       "CREATE OR REPLACE MACRO __sparkfn_percentile(v, p) AS CAST(quantile_cont(v, CAST(p AS DOUBLE)) AS DOUBLE);",
       // Unlike approx_quantile, reservoir_quantile keeps the probability as DOUBLE.

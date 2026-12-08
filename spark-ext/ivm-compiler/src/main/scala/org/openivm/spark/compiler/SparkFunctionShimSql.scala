@@ -692,9 +692,20 @@ private[compiler] object SparkFunctionShimSql {
       splitTopLevelArgs(sql, call).collect {
         case Seq(value, probability, (sampleStart, sampleEnd))
             if sql.substring(sampleStart, sampleEnd).trim == PercentileApproxCompilerSampleSize.toString =>
-          def render(arg: (Int, Int)): String =
-            rewriteInlinedSparkShimCalls(sql.substring(arg._1, arg._2).trim)
-          call.closeParen + 1 -> s"percentile_approx(${render(value)}, ${render(probability)})"
+          call.closeParen + 1 -> s"percentile_approx(${restoreArguments(sql, value, probability)})"
+      }
+    }
+
+  private def restoreArguments(sql: String, args: (Int, Int)*): String =
+    args.iterator
+      .map { case (start, end) => rewriteInlinedSparkShimCalls(sql.substring(start, end).trim) }
+      .mkString(", ")
+
+  private def parseDateDiffShim(sql: String, expr: (Int, Int)): Option[String] =
+    parseSingleFunctionCallInRange(sql, expr, "date_diff").flatMap { call =>
+      splitTopLevelArgs(sql, call).collect {
+        case Seq(unit, start, end) if argEqualsSingleQuotedLiteral(sql, unit, "'day'") =>
+          s"datediff(${restoreArguments(sql, end, start)})"
       }
     }
 
@@ -1104,6 +1115,10 @@ private[compiler] object SparkFunctionShimSql {
                         isTriviaOnly(sql, call.closeParen + 1, asStart)
                     )
                     .map(call => s"CAST(${rewriteInlinedSparkShimCalls(call.args(sql))} AS $integral)")
+                    .orElse {
+                      if (integral == "INTEGER" || integral == "INT") parseDateDiffShim(sql, (exprStart, asStart))
+                      else None
+                    }
                 case _ =>
                   None
               }

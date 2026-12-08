@@ -377,7 +377,8 @@ function.
 The bridge therefore renames them to `__sparkfn_*` before DuckDB sees the SQL.
 For two-argument `datediff(end, start)`, the shim casts both arguments to
 dates and binds DuckDB's `date_diff('day', start, end)`, with an integer result.
-Spark-target LPTS emits `datediff(end, start)` again. A moving date such as
+Spark-target LPTS emits `datediff(end, start)` for refreshes, and the bridge
+restores the same spelling in the initial load. A moving date such as
 `current_date()` still requires full refresh.
 
 The two-argument scalar `percentile` and `percentile_approx` shims bind
