@@ -32,6 +32,46 @@ abstract class PipelineCascadeScenarios extends IvmParitySpecBase("pipeline-casc
   protected def refreshChain(mvs: String*): Unit =
     mvs.foreach(m => sql(s"REFRESH MATERIALIZED VIEW $m").collect())
 
+  it("cascades mixed changes when a projection join produces its signed delta after applying the target") {
+    sql("CREATE TABLE plc_pc_pairs(id INT, tag STRING) USING DELTA")
+    sql("CREATE TABLE plc_pc_left(id INT, left_value STRING) USING DELTA")
+    sql("CREATE TABLE plc_pc_right(tag STRING, right_value STRING) USING DELTA")
+    sql("INSERT INTO plc_pc_pairs VALUES (1, 'a'), (1, 'a'), (2, 'b')")
+    sql("INSERT INTO plc_pc_left VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+    sql("INSERT INTO plc_pc_right VALUES ('a', 'alpha'), ('b', 'beta'), ('c', 'gamma')")
+
+    val upstream   = "plc_pc_upstream"
+    val downstream = "plc_pc_downstream"
+    val body =
+      """WITH pairs AS (
+        |  SELECT DISTINCT id, tag FROM plc_pc_pairs WHERE id IS NOT NULL AND tag IS NOT NULL
+        |)
+        |SELECT p.id, p.tag, l.left_value, r.right_value
+        |FROM pairs p JOIN plc_pc_left l ON p.id = l.id
+        |JOIN plc_pc_right r ON p.tag = r.tag""".stripMargin
+    val selectDownstream = "SELECT id, left_value, right_value FROM"
+    sql(s"CREATE MATERIALIZED VIEW $upstream REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql(s"CREATE MATERIALIZED VIEW $downstream REFRESH POLICY INCREMENTAL STRICT AS $selectDownstream $upstream")
+    MvCatalog.lookup(spark, TableIdentifier(upstream)).get.refreshType shouldBe RefreshTypeCode.SimpleProjection
+
+    def assertParity(): Unit = {
+      assertMvCorrect(upstream, body)
+      assertMvCorrect(downstream, s"$selectDownstream ($body) q")
+    }
+    assertParity()
+    sql("INSERT INTO plc_pc_pairs VALUES (3, 'c')")
+    sql("UPDATE plc_pc_left SET left_value = 'updated' WHERE id = 1")
+    sql("DELETE FROM plc_pc_right WHERE tag = 'b'")
+    refreshChain(upstream, downstream)
+    assertParity()
+
+    sql("INSERT INTO plc_pc_right VALUES ('b', 'restored')")
+    sql("UPDATE plc_pc_pairs SET tag = 'b' WHERE id = 3")
+    sql("DELETE FROM plc_pc_left WHERE id = 1")
+    refreshChain(upstream, downstream)
+    assertParity()
+  }
+
   private final class BufferingAppender(name: String)
       extends AbstractAppender(
         name,
