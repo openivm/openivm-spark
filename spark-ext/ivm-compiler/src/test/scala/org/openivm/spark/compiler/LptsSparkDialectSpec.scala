@@ -36,6 +36,26 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       LptsSparkDialect.translate(translated) shouldBe translated
     }
 
+    it("lowers side-local casts in scalar MARK membership") {
+      val sql = "SELECT __mark_join_marker FROM t2_scan JOIN BY (TYPE MARK) t6_filter_materialized_for_join " +
+        "ON ((date) = (CAST(t11_report_as_of_date AS TIMESTAMP)))"
+      val translated = LptsSparkDialect.translate(sql)
+      translated shouldBe "SELECT (t2_scan.date IN (SELECT CAST(t6_filter_materialized_for_join.t11_report_as_of_date " +
+        "AS TIMESTAMP) FROM t6_filter_materialized_for_join)) AS __mark_join_marker FROM t2_scan"
+      CatalystSqlParser.parsePlan(translated)
+
+      val lhs = "SELECT __mark_join_marker FROM l JOIN BY (TYPE MARK) r ON ((TRY_CAST(l.k AS DECIMAL(8, 2))) = (r.k))"
+      LptsSparkDialect.translate(lhs) shouldBe
+        "SELECT (TRY_CAST(l.k AS DECIMAL(8, 2)) IN (SELECT r.k FROM r)) AS __mark_join_marker FROM l"
+    }
+
+    it("does not lower MARK casts that reference the opposite side or combine both sides") {
+      Seq("CAST(l.k AS TIMESTAMP)", "CAST(coalesce(r.k, l.k) AS TIMESTAMP)").foreach { rhs =>
+        val sql = s"SELECT __mark_join_marker FROM l JOIN BY (TYPE MARK) r ON ((l.k) = ($rhs))"
+        LptsSparkDialect.translate(sql) shouldBe sql
+      }
+    }
+
     it("does not lower a correlated multi-condition MARK join as scalar membership") {
       val sql = "SELECT l.k, __mark_join_marker FROM l JOIN BY (TYPE MARK) r ON ((l.k) = (r.k)) AND (l.g = r.g)"
       LptsSparkDialect.translate(sql) shouldBe sql
