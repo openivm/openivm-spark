@@ -157,7 +157,9 @@ object LptsSparkDialect {
     val intervals = rewriteIntervalLiterals(
       rewriteToTemporalUnit(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
     )
-    val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(intervals)))
+    val nativeCalls =
+      SparkFunctionShimSql.restoreNativeOperatorCalls(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
+    val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(nativeCalls)))
     val translated  = rewriteBareBackslashLiterals(rewriteTrimTwoArg(rewriteNativeInfinityAndTrim(identifiers)))
     deduplicateAntiJoinProjectionInputs(rewriteParenthesizedBareWhere(translated))
   }
@@ -359,8 +361,9 @@ object LptsSparkDialect {
     * alias named DATE remains an identifier, including inside subqueries.
     */
   private[compiler] def rewriteQuotedCastTypes(sql: String): String = {
-    val castStart  = "(?i)(?:TRY_)?CAST\\s*\\(".r.pattern.matcher(sql)
-    val castType   = "(?i)AS\\s+(?:([\"`])([A-Za-z][A-Za-z0-9_]*)\\1|(TIMESTAMP_US))(?=\\s*[()])".r.pattern.matcher(sql)
+    val castStart = "(?i)(?:TRY_)?CAST\\s*\\(".r.pattern.matcher(sql)
+    val castType =
+      "(?i)AS\\s+(?:([\"`])([A-Za-z][A-Za-z0-9_]*)\\1|(TIMESTAMP_US))(?=\\s*[()])".r.pattern.matcher(sql)
     var castParens = List.empty[Boolean]
     SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { index =>
       val boundary = index == 0 || !(sql.charAt(index - 1).isLetterOrDigit || sql.charAt(index - 1) == '_')
