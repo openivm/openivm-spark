@@ -33,6 +33,19 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  "Spark expression prepass" should "render large STACK padding without expanding the SQL per row" in {
+    val spark = SparkSession.builder().master("local[1]").appName("StackPaddingSpec").getOrCreate()
+    try {
+      val query = "SELECT g.x FROM (SELECT 1 AS id) t LATERAL VIEW STACK(1000000, t.id) g AS x"
+      val analyzed = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(analyzed))
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      restored should include("ARRAY_REPEAT(NAMED_STRUCT('col0', CAST(NULL AS INT)), 999999)")
+      restored.length should be < 1000
+    } finally spark.stop()
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
