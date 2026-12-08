@@ -18,8 +18,17 @@ Other argument shapes are not covered by this retry.
 The expression bridge preserves Spark evaluation for supported expressions
 while the native compiler classifies the view. Daily `EXPLODE(SEQUENCE(...))`
 with DATE column bounds and `INTERVAL 1 DAY` is supported, including multiple
-generators. Struct ordering keys are bridged only for bounded `MAX_BY` shapes;
-this is not a general translation of Spark struct ordering to DuckDB.
+generators. Array `EXPLODE` and `EXPLODE_OUTER` are planned as row-local
+expansions; supported array expressions such as `TRANSFORM(SEQUENCE(...), ...)`
+are evaluated by Spark. A single `LATERAL VIEW` with explicit outputs can
+also use array `EXPLODE`, `POSEXPLODE`, `INLINE`, or literal-row-count `STACK`,
+including `OUTER`. This does not extend to map generators or wildcard lateral
+projections. Constant date and integer calendars with no tracked source have
+no delta to maintain; AUTO and SHOW use the original Spark query for a full
+refresh rather than evaluating planning placeholders in DuckDB.
+
+Struct ordering keys are bridged only for bounded `MAX_BY` shapes; this is not
+a general translation of Spark struct ordering to DuckDB.
 
 See [materialized views](MATERIALIZED_VIEWS.md) for refresh strategies and
 [generated action diagnostics](EXECUTION_TELEMETRY.md#generated-action-diagnostics)

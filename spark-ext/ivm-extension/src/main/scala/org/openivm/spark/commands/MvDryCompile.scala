@@ -137,7 +137,10 @@ object MvDryCompile {
       sourceSnapshotPinnedPaths = pinnedPathByShort(pinBinding),
       facts = workloadFacts
     )
-    val compiled = compiler.compile(compileRequest)
+    val sourceFreeGenerator = qualNames.isEmpty && expressionBridge.markers.hasGeneratorProjection
+    val compiled =
+      if (sourceFreeGenerator) CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
+      else compiler.compile(compileRequest)
 
     val location = mvLocation(spark, name)
 
@@ -165,15 +168,19 @@ object MvDryCompile {
     val upstreamMvByQual              = computeUpstreamMvByQual(spark, qualNames)
     val upstreamSnapshotTriggerDetail = computeUpstreamSnapshotTriggerDetail(upstreamMvByQual)
 
-    val classification = classifyEffectiveRefreshType(
-      compiled = compiled,
-      viewShortName = name.table,
-      topKViewSpec = topKViewSpec,
-      simpleProjectionHasDataApply = simpleProjectionHasDataApply,
-      upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
-      rawHavingPred = rawHavingPred,
-      aggregateHavingDataColumns = aggregateHavingDataColumns
-    )
+    val classification =
+      if (sourceFreeGenerator)
+        authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta")
+      else
+        classifyEffectiveRefreshType(
+          compiled = compiled,
+          viewShortName = name.table,
+          topKViewSpec = topKViewSpec,
+          simpleProjectionHasDataApply = simpleProjectionHasDataApply,
+          upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
+          rawHavingPred = rawHavingPred,
+          aggregateHavingDataColumns = aggregateHavingDataColumns
+        )
 
     val rewrittenStatements =
       dryRewrite(

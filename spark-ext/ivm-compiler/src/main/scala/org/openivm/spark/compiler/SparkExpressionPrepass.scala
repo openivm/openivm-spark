@@ -1,6 +1,7 @@
 package org.openivm.spark.compiler
 
 import java.nio.charset.StandardCharsets
+import java.time.LocalDate
 import java.util.Locale
 
 import scala.collection.mutable
@@ -22,6 +23,10 @@ import org.apache.spark.sql.catalyst.expressions.{
   ElementAt,
   Expression,
   Explode,
+  Generator,
+  Inline,
+  PosExplode,
+  Stack,
   GetArrayItem,
   If,
   LambdaFunction,
@@ -29,6 +34,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamePlaceholder,
   RLike,
   String2TrimExpression,
+  Sequence,
   SubqueryExpression,
   UnresolvedNamedLambdaVariable
 }
@@ -44,7 +50,20 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   UnresolvedWith
 }
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
-import org.apache.spark.sql.types.{ArrayType, DateType, StringType, TimestampType}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  DataType,
+  CalendarIntervalType,
+  DateType,
+  DayTimeIntervalType,
+  IntegerType,
+  LongType,
+  StringType,
+  StructField,
+  StructType,
+  TimestampType
+}
+import org.apache.spark.unsafe.types.CalendarInterval
 import org.openivm.spark.compiler.SparkExpressionMarker._
 
 private[spark] object SparkExpressionPrepass {
@@ -52,6 +71,7 @@ private[spark] object SparkExpressionPrepass {
   final case class Prepared(sql: String, markers: SparkExpressionMarker)
   private final case class Span(start: Int, end: Int)
   private final case class Edit(span: Span, render: Seq[String] => String)
+  private final case class LateralEdit(span: Span, input: Span, render: String => String)
 
   private val resultTypes: Map[String, ResultType] = Map(
     "regexp_replace" -> Text,
@@ -85,6 +105,12 @@ private[spark] object SparkExpressionPrepass {
     "date_sub",
     "make_date",
     "to_date",
+    "add_months",
+    "least",
+    "greatest",
+    "trunc",
+    "unix_date",
+    "year",
     "to_timestamp",
     "concat",
     "concat_ws",
@@ -93,6 +119,8 @@ private[spark] object SparkExpressionPrepass {
     "upper",
     "element_at",
     "from_json",
+    "array",
+    "sequence",
     "length"
   ) ++ textArrayLambdas
   private val allowedNodes = Set(
@@ -134,18 +162,17 @@ private[spark] object SparkExpressionPrepass {
     val markers            = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
     val targets            = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
     val generators         = mutable.LinkedHashMap.empty[Span, String]
+    val lateralGenerators  = mutable.LinkedHashMap.empty[Span, LateralEdit]
     var hasGlobalAggregate = false
-    lazy val dateGenerators: Set[(Int, Int)] = {
-      val spans   = mutable.Set.empty[(Int, Int)]
+    lazy val sparkGenerators: Map[(Int, Int), Generator] = {
+      val spans   = mutable.Map.empty[(Int, Int), Generator]
       val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
       def collectExpression(expr: Expression): Unit = {
         expr match {
           case subquery: SubqueryExpression => collectPlan(subquery.plan)
-          case explode: Explode if (explode.child.dataType match {
-                case ArrayType(DateType, _) => true
-                case _                      => false
-              }) =>
-            for (start <- explode.origin.startIndex; stop <- explode.origin.stopIndex) spans += ((start, stop))
+          case gen: Generator =>
+            for (start <- gen.origin.startIndex; stop <- gen.origin.stopIndex)
+              spans.update((start, stop), gen)
           case _ =>
         }
         expr.children.foreach(collectExpression)
@@ -163,7 +190,7 @@ private[spark] object SparkExpressionPrepass {
         }
       }
       analyzedPlan.foreach(collectPlan)
-      spans.toSet
+      spans.toMap
     }
     lazy val coercedCases: Map[(Int, Int), ResultType] = {
       val cases                = mutable.Map.empty[(Int, Int), ResultType]
@@ -420,10 +447,20 @@ private[spark] object SparkExpressionPrepass {
       case _ => None
     }
 
-    def dailySeries(generator: Expression): Option[String] = {
+    def analyzedGenerator(generator: Expression): Option[Generator] =
       for {
         start <- generator.origin.startIndex
-        stop  <- generator.origin.stopIndex if dateGenerators.contains((start, stop))
+        stop  <- generator.origin.stopIndex
+        gen   <- sparkGenerators.get((start, stop))
+      } yield gen
+
+    def dailySeries(generator: Expression): Option[String] = {
+      for {
+        gen <- analyzedGenerator(generator).collect { case g: Explode => g }
+        if (gen.child.dataType match {
+          case ArrayType(DateType, _) => true
+          case _                      => false
+        })
         sequence <- generator.children.toList match {
           case (f: UnresolvedFunction) :: Nil
               if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("sequence") && f.arguments.size == 3 &&
@@ -452,6 +489,181 @@ private[spark] object SparkExpressionPrepass {
       }
     }
 
+    def staticSequence(generator: Expression): Option[String] = {
+      def selected(expr: Expression): Option[Sequence] = expr match {
+        case seq: Sequence => Some(seq)
+        case c: CaseWhen if c.branches.forall(_._1.foldable) =>
+          c.branches
+            .collectFirst { case (condition, value) if condition.eval() == true => value }
+            .orElse(c.elseValue)
+            .flatMap(selected)
+        case _ => None
+      }
+      def oneDay(step: Expression): Boolean = step.foldable && ((step.dataType, step.eval()) match {
+        case (_: DayTimeIntervalType, us: Long) => us == 86400000000L
+        case (CalendarIntervalType, interval: CalendarInterval) =>
+          interval.months == 0 && interval.days == 1 && interval.microseconds == 0L
+        case _ => false
+      })
+      val candidate = for {
+        gen <- analyzedGenerator(generator).collect { case g: Explode => g }
+        if generator.children.size == 1 && generator.children.forall(child =>
+          canTemplate(child) && !child.exists {
+            case f: UnresolvedFunction => f.nameParts.exists(_.equalsIgnoreCase("raise_error"))
+            case _                     => false
+          }
+        )
+        if gen.child.foldable
+        seq <- selected(gen.child)
+        series <- (seq.start.dataType, seq.start.eval(), seq.stop.eval()) match {
+          case (DateType, lo: Int, hi: Int) if lo <= hi && seq.stepOpt.exists(oneDay) =>
+            Some(
+              markers.dailyDateSeries(
+                s"DATE '${LocalDate.ofEpochDay(lo.toLong)}'",
+                s"DATE '${LocalDate.ofEpochDay(hi.toLong)}'"
+              )
+            )
+          case (IntegerType, lo: Int, hi: Int) if seq.stepOpt.isEmpty =>
+            Some(s"CAST(UNNEST(GENERATE_SERIES($lo, $hi, ${if (lo <= hi) 1 else -1})) AS INTEGER)")
+          case (LongType, lo: Long, hi: Long) if seq.stepOpt.isEmpty =>
+            Some(s"UNNEST(GENERATE_SERIES($lo, $hi, ${if (lo <= hi) 1 else -1}))")
+          case _ => None
+        }
+      } yield series
+      candidate.foreach(_ => markers.preserveGeneratorProjection())
+      candidate
+    }
+
+    def arraySeed(dataType: DataType): String = dataType match {
+      case array: ArrayType => s"list_value(${arraySeed(array.elementType)})"
+      case struct: StructType =>
+        struct.fields
+          .map { field =>
+            val name = field.name.replace("'", "''")
+            s"'$name': ${arraySeed(field.dataType)}"
+          }
+          .mkString("{", ", ", "}")
+      case other => s"CAST(NULL AS ${OpenIvmCompiler.sparkToDuckdbType(other)})"
+    }
+
+    def quote(name: String): String = "`" + name.replace("`", "``") + "`"
+
+    def arraySeries(generator: Expression, outer: Boolean = false): Option[(String, Seq[String])] = {
+      def emptyAsNullArray(array: String): String = s"IF(SIZE($array) > 0, $array, ARRAY(NULL))"
+      def marker(inputs: Seq[Expression], array: ArrayType)(render: Seq[String] => String): String = {
+        val args = mutable.ArrayBuffer.empty[String]
+        val bodies =
+          inputs.map(input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, e => e.sql))
+        markers.encode(if (args.isEmpty) Seq("0") else args.toSeq, GeneratorArray(arraySeed(array))) { emitted =>
+          val sparkArray = render(bodies.map(_(emitted)))
+          if (outer) emptyAsNullArray(sparkArray) else sparkArray
+        }
+      }
+      def arrayInput(gen: Expression): Option[(Expression, ArrayType)] =
+        (generator.children, gen.dataType) match {
+          case (Seq(input), array: ArrayType) if canTemplate(input) => Some(input -> array)
+          case _                                                    => None
+        }
+
+      analyzedGenerator(generator)
+        .flatMap {
+          case gen: Explode =>
+            arrayInput(gen.child).map { case (input, array) =>
+              val nativeArray = input match {
+                case attr: UnresolvedAttribute if !outer =>
+                  val span = expressionSpan(sql, attr)
+                  sql.substring(span.start, span.end)
+                case _ => marker(Seq(input), array)(_.head)
+              }
+              nativeArray -> Seq.empty[String]
+            }
+          case gen: PosExplode =>
+            arrayInput(gen.child).map { case (input, array) =>
+              val fields = StructType(Seq(StructField("pos", IntegerType), StructField("value", array.elementType)))
+              marker(Seq(input), ArrayType(fields)) { args =>
+                s"TRANSFORM(${args.head}, (__openivm_value, __openivm_pos) -> " +
+                  "NAMED_STRUCT('pos', __openivm_pos, 'value', __openivm_value))"
+              } -> fields.fieldNames.toSeq
+            }
+          case gen: Inline =>
+            arrayInput(gen.child).collect { case (input, array @ ArrayType(fields: StructType, _)) =>
+              marker(Seq(input), array)(_.head) -> fields.fieldNames.toSeq
+            }
+          case gen: Stack =>
+            generator.children match {
+              case Seq(Literal(rows: Int, IntegerType), inputs @ _*) if rows > 0 && inputs.forall(canTemplate) =>
+                val fields = gen.elementSchema.fields.toSeq
+                val arity  = fields.size
+                Some(marker(inputs, ArrayType(gen.elementSchema)) { args =>
+                  (0 until rows)
+                    .map { row =>
+                      fields.zipWithIndex
+                        .map { case (field, col) =>
+                          val value = args.lift(row * arity + col).getOrElse(s"CAST(NULL AS ${field.dataType.sql})")
+                          s"'${field.name}', $value"
+                        }
+                        .mkString("NAMED_STRUCT(", ", ", ")")
+                    }
+                    .mkString("ARRAY(", ", ", ")")
+                } -> fields.map(_.name))
+              case _ => None
+            }
+          case _ => None
+        }
+        .map { case (input, fields) =>
+          markers.preserveGeneratorProjection()
+          s"UNNEST($input)" -> fields
+        }
+    }
+
+    // Keep the generator as a projection; a correlated join is decorrelated through a global window.
+    def lateralProjection(plan: Generate, gen: UnresolvedGenerator): Option[LateralEdit] = {
+      def inputNames(input: LogicalPlan): Seq[String] = input match {
+        case a: SubqueryAlias      => Seq(a.identifier.name)
+        case r: UnresolvedRelation => r.multipartIdentifier.takeRight(1)
+        case j: Join               => inputNames(j.left) ++ inputNames(j.right)
+        case _                     => Seq.empty
+      }
+      def sourceStart(input: LogicalPlan): Seq[Int] = input match {
+        case j: Join => sourceStart(j.left) ++ sourceStart(j.right) ++ j.origin.startIndex.toSeq
+        case other   => other.origin.startIndex.toSeq
+      }
+      val sources   = inputNames(plan.child)
+      val names     = plan.generatorOutput.map(_.name)
+      val qualifier = plan.qualifier.toSeq
+      val aliases   = (sources ++ names ++ qualifier).map(normalized)
+      for {
+        start <- sourceStart(plan.child).sorted.headOption
+        end   <- plan.child.origin.stopIndex
+        stop  <- plan.origin.stopIndex if end < stop
+        if sources.nonEmpty && names.nonEmpty && aliases.distinct.size == aliases.size
+        expansion <-
+          if (plan.outer) arraySeries(gen, outer = true)
+          else dailySeries(gen).orElse(staticSequence(gen)).map(_ -> Seq.empty[String]).orElse(arraySeries(gen))
+        (series, fields) = expansion
+        if names.size == (if (fields.isEmpty) 1 else fields.size)
+      } yield {
+        val row        = quote(s"__openivm_gen_row_$start")
+        val namespaces = sources.map(name => s"${quote(name)} AS ${quote(name)}")
+        val columns    = names.zip(if (fields.isEmpty) Seq(row) else fields.map(f => s"$row.${quote(f)}"))
+        val outputs    = columns.map { case (name, value) => s"$value AS ${quote(name)}" }
+        val qualified = qualifier.map { name =>
+          val fields = columns.map { case (field, value) => s"${quote(field)} := $value" }
+          s"struct_pack(${fields.mkString(", ")}) AS ${quote(name)}"
+        }
+        LateralEdit(
+          Span(start, stop + 1),
+          Span(start, end + 1),
+          source => {
+            val expanded = s"SELECT *, ${namespaces.mkString(", ")}, $series AS $row FROM $source"
+            s"(SELECT *, ${(outputs ++ qualified).mkString(", ")} FROM ($expanded) AS ${quote(
+                s"__openivm_gen_input_$start"
+              )}) AS ${quote(s"__openivm_gen_output_$start")}"
+          }
+        )
+      }
+    }
+
     def expressions(expr: Expression, scope: Int): Unit = expr match {
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
         val span = expressionSpan(sql, alias.child)
@@ -463,10 +675,16 @@ private[spark] object SparkExpressionPrepass {
         plans(subquery.plan)
         subquery.children.foreach(child => expressions(child, scope))
       case explode: UnresolvedFunction
-          if explode.nameParts.size == 1 && explode.nameParts.head.equalsIgnoreCase("explode") &&
+          if explode.nameParts.size == 1 && Set("explode", "explode_outer").contains(
+            normalized(explode.nameParts.head).toLowerCase(Locale.ROOT)
+          ) &&
             explode.arguments.size == 1 && !explode.isDistinct && explode.filter.isEmpty && !explode.ignoreNulls &&
             explode.origin.startIndex.isDefined && explode.origin.stopIndex.isDefined =>
-        dailySeries(explode) match {
+        val outer = explode.nameParts.head.equalsIgnoreCase("explode_outer")
+        val expansion =
+          if (outer) arraySeries(explode, outer = true).map(_._1)
+          else dailySeries(explode).orElse(staticSequence(explode)).orElse(arraySeries(explode).map(_._1))
+        expansion match {
           case Some(series) => generators.update(expressionSpan(sql, explode), series)
           case _            => explode.children.foreach(child => expressions(child, scope))
         }
@@ -522,7 +740,17 @@ private[spark] object SparkExpressionPrepass {
         }
     }
 
-    def plans(plan: LogicalPlan): Unit = {
+    def plans(plan: LogicalPlan, starInScope: Boolean = false): Unit = {
+      def selectsStar(expr: Expression): Boolean = expr match {
+        case _: UnresolvedStar => true
+        case _                 => false
+      }
+      val childStar = plan match {
+        case project: Project     => project.projectList.exists(selectsStar)
+        case aggregate: Aggregate => aggregate.aggregateExpressions.exists(selectsStar)
+        case _: SubqueryAlias     => false
+        case _                    => starInScope
+      }
       if (!visitedPlans.containsKey(plan)) {
         visitedPlans.put(plan, java.lang.Boolean.TRUE)
         val scope = nextScope
@@ -568,9 +796,26 @@ private[spark] object SparkExpressionPrepass {
             }
           case _ =>
         }
-        plan.expressions.foreach(expr => expressions(expr, scope))
-        plan.children.foreach(plans)
-        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(plans)
+        val lateral = plan match {
+          case gen: Generate if !starInScope =>
+            gen.generator match {
+              case function: UnresolvedGenerator
+                  if function.name == FunctionIdentifier(function.name.funcName) &&
+                    Set("explode", "posexplode", "inline", "stack").contains(
+                      function.name.funcName.toLowerCase(Locale.ROOT)
+                    ) &&
+                    !generators.keysIterator.exists(span => gen.origin.stopIndex.contains(span.end - 1)) =>
+                lateralProjection(gen, function)
+              case _ => None
+            }
+          case _ => None
+        }
+        lateral match {
+          case Some(edit) => lateralGenerators.update(edit.span, edit)
+          case None       => plan.expressions.foreach(expr => expressions(expr, scope))
+        }
+        plan.children.foreach(child => plans(child, childStar))
+        plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(child => plans(child))
       }
     }
 
@@ -648,17 +893,25 @@ private[spark] object SparkExpressionPrepass {
         targetEnd = span.end
       }
     }
-    val edits  = (replacements ++ generators).sortBy(_._1.start)
-    var cursor = 0
-    val output = new StringBuilder
-    edits.foreach { case (span, encoded) =>
-      if (span.start < cursor) throw new IllegalArgumentException("Overlapping Spark expression spans")
-      output ++= sql.substring(cursor, span.start)
-      output ++= encoded
-      cursor = span.end
+    val leafEdits = (replacements ++ generators).toMap
+    val edits     = (leafEdits.keySet ++ lateralGenerators.keySet).toSeq.sortBy(span => (span.start, -span.end))
+    def renderFragment(fragment: Span): String = {
+      var cursor = fragment.start
+      var owner  = Option.empty[LateralEdit]
+      val output = new StringBuilder
+      edits.iterator.filter(span => span.start >= fragment.start && span.end <= fragment.end).foreach { span =>
+        if (!owner.exists(edit => span.start >= edit.input.start && span.end <= edit.input.end)) {
+          if (span.start < cursor) throw new IllegalArgumentException("Overlapping Spark expression spans")
+          output ++= sql.substring(cursor, span.start)
+          owner = lateralGenerators.get(span)
+          output ++= owner.map(edit => edit.render(renderFragment(edit.input))).getOrElse(leafEdits(span))
+          cursor = span.end
+        }
+      }
+      output ++= sql.substring(cursor, fragment.end)
+      output.toString
     }
-    output ++= sql.substring(cursor)
-    Prepared(output.toString, markers)
+    Prepared(renderFragment(Span(0, sql.length)), markers)
   }
 
   private def expressionSpan(sql: String, expr: Expression): Span = {
