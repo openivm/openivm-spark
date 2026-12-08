@@ -1157,6 +1157,38 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     persistent shouldBe legacy
   }
 
+  it should "normalize native stage definitions, references and drops to the same Spark local names" in {
+    val key       = "__openivm_mv_6d656d6f7279_6d61696e_6d76"
+    val affected  = s"`memory`.`main`.`openivm_affected_${key}_123`"
+    val recompute = s"openivm_recompute_${key}_456"
+    val snapshot  = s"memory.main.openivm_new_${key}_789"
+    val sql = s"""DROP TABLE IF EXISTS $affected;
+                 |CREATE TABLE $affected AS WITH keys AS (SELECT 1 AS k) SELECT k FROM keys;
+                 |CREATE TABLE $recompute AS SELECT a.k FROM $affected AS a;
+                 |CREATE TABLE $snapshot AS SELECT r.k FROM $recompute AS r;
+                 |DROP TABLE IF EXISTS $snapshot;
+                 |DROP TABLE $recompute;
+                 |DROP TABLE IF EXISTS $affected;""".stripMargin
+    SparkRefreshRewriter
+      .rewrite(
+        compiledSql = OpenIvmCompiler.normalizeNativeViewObjects(sql, key, "mv"),
+        mvName = TableIdentifier("mv"),
+        mvLocation = "/mv",
+        viewLogicalName = "mv",
+        sourceTempViews = Map.empty,
+        viewDeltaPath = "/delta"
+      )
+      .statements shouldBe Seq(
+      "DROP VIEW IF EXISTS `openivm_affected_mv`",
+      "CREATE OR REPLACE TEMPORARY VIEW openivm_affected_mv AS WITH keys AS (SELECT 1 AS k) SELECT k FROM keys",
+      "CREATE OR REPLACE TEMPORARY VIEW openivm_recompute_mv AS SELECT a.k FROM openivm_affected_mv AS a",
+      "CREATE OR REPLACE TEMPORARY VIEW openivm_new_mv AS SELECT r.k FROM openivm_recompute_mv AS r",
+      "DROP VIEW IF EXISTS `openivm_new_mv`",
+      "DROP VIEW IF EXISTS `openivm_recompute_mv`",
+      "DROP VIEW IF EXISTS `openivm_affected_mv`"
+    )
+  }
+
   it should "leave unrelated qualified and non-suffix native-like identifiers unchanged" in {
     val key = "__openivm_mv_6d656d6f7279_6d61696e_6d76"
     val sql = s"""SELECT * FROM other.openivm_data_$key
