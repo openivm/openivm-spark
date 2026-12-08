@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Filter,
+  Generate,
   GlobalLimit,
   Join,
   LocalLimit,
@@ -2910,6 +2911,9 @@ private[commands] object MvCommandHelper {
         compileRefreshTypeName != RefreshTypeCode.FullRefreshName
   }
 
+  def hasSparkGenerator(plan: LogicalPlan): Boolean =
+    plan.collectWithSubqueries { case _: Generate => () }.nonEmpty
+
   def authoritativeFullRefreshClassification(
       compileRefreshTypeName: String,
       refreshReason: String
@@ -3564,7 +3568,7 @@ case class CreateMaterializedViewCommand(
           .copy(emitsCascadeViewDelta = true)
       )
       CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
-    } else if (qualNames.isEmpty && expressionBridge.markers.hasGeneratorProjection) {
+    } else if (qualNames.isEmpty && hasSparkGenerator(analyzed)) {
       authoritativeClassification = Some(
         authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta")
       )

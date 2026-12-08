@@ -124,12 +124,12 @@ object MvDryCompile {
       }
 
     val compiler = OpenIvmCompilers.forSession(spark)
-    val expressionBridge = SparkExpressionPrepass.prepare(
+    lazy val expressionBridge = SparkExpressionPrepass.prepare(
       queryText,
       spark.sessionState.conf.caseSensitiveAnalysis,
       analyzedPlan = Some(analyzed)
     )
-    val compileRequest = CompileRequest(
+    lazy val compileRequest = CompileRequest(
       viewName = name.table,
       viewSql = expressionBridge.sql,
       sources = compileSchemas,
@@ -137,7 +137,7 @@ object MvDryCompile {
       sourceSnapshotPinnedPaths = pinnedPathByShort(pinBinding),
       facts = workloadFacts
     )
-    val sourceFreeGenerator = qualNames.isEmpty && expressionBridge.markers.hasGeneratorProjection
+    val sourceFreeGenerator = qualNames.isEmpty && hasSparkGenerator(analyzed)
     val compiled =
       if (sourceFreeGenerator) CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
       else compiler.compile(compileRequest)
@@ -217,8 +217,8 @@ object MvDryCompile {
       qualSchemas: Map[String, StructType],
       shortToQual: Map[String, String],
       resolvedPins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
-      expressionBridge: SparkExpressionPrepass.Prepared,
-      compileRequest: CompileRequest
+      expressionBridge: => SparkExpressionPrepass.Prepared,
+      compileRequest: => CompileRequest
   ): Seq[String] = {
     import MvCommandHelper._
     if (classification.refreshType == RefreshTypeCode.FullRefresh) {

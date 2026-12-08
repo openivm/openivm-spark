@@ -510,7 +510,7 @@ private[spark] object SparkExpressionPrepass {
           interval.months == 0 && interval.days == 1 && interval.microseconds == 0L
         case _ => false
       })
-      val candidate = for {
+      for {
         gen <- analyzedGenerator(generator).collect { case g: Explode => g }
         if generator.children.size == 1 && generator.children.forall(child =>
           canTemplate(child) && !child.exists {
@@ -535,8 +535,6 @@ private[spark] object SparkExpressionPrepass {
           case _ => None
         }
       } yield series
-      candidate.foreach(_ => markers.preserveGeneratorProjection())
-      candidate
     }
 
     def arraySeed(dataType: DataType): String = dataType match {
@@ -619,7 +617,6 @@ private[spark] object SparkExpressionPrepass {
           case _ => None
         }
         .map { case (input, fields) =>
-          markers.preserveGeneratorProjection()
           s"UNNEST($input)" -> fields
         }
     }
@@ -693,7 +690,7 @@ private[spark] object SparkExpressionPrepass {
           if (outer) arraySeries(explode, outer = true).map(_._1)
           else dailySeries(explode).orElse(staticSequence(explode)).orElse(arraySeries(explode).map(_._1))
         expansion match {
-          case Some(series) => generators.update(expressionSpan(sql, explode), series)
+          case Some(series) => generators.update(originSpan(sql, explode), series)
           case _            => explode.children.foreach(child => expressions(child, scope))
         }
       case branch: CaseWhen

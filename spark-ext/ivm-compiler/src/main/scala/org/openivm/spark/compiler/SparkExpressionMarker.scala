@@ -18,11 +18,6 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
   private val markers    = mutable.Map.empty[String, Marker]
   private val seen       = mutable.Set.empty[String]
   private var dateSeries = false
-  private var generatorProjection = false
-
-  def preserveGeneratorProjection(): Unit = generatorProjection = true
-
-  def hasGeneratorProjection: Boolean = generatorProjection
 
   def dailyDateSeries(lo: String, hi: String): String = {
     dateSeries = true
