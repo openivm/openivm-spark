@@ -83,6 +83,18 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     CatalystSqlParser.parsePlan(rewritten)
   }
 
+  it should "reject a native column spelling that would capture a lambda parameter" in {
+    val prepared = SparkExpressionPrepass.prepare(
+      "SELECT concat_ws(',', transform(src.tags, w -> concat(w, src.w))) FROM src",
+      caseSensitive = false
+    )
+    val emitted = prepared.sql.replace("src.w", "`W`")
+    emitted should not include "src.w"
+    prepared.markers.restore(prepared.sql) should include("concat(w, src.w)")
+    val error = intercept[IllegalStateException] { prepared.markers.restore(emitted) }
+    error.getMessage should include("captured by a lambda parameter")
+  }
+
   it should "restore Spark trim directions and the original trim character expressions" in {
     compile(
       """SELECT g, REGEXP_REPLACE(TRIM('_' FROM LOWER(REGEXP_REPLACE(s, '[^a-zA-Z0-9_]', '_'))), '__+', '_') AS os,
