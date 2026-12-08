@@ -146,7 +146,7 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
     }
 
     it("does not classify unseeded sampling over VALUES as STATIC") {
-      val query = "SELECT * FROM (VALUES (1), (2)) AS sampled(id) TABLESAMPLE (50 PERCENT)"
+      val query = "SELECT * FROM (VALUES (1), (2)) TABLESAMPLE (50 PERCENT) AS sampled(id)"
       intercept[AnalysisException] {
         sql(s"CREATE MATERIALIZED VIEW srs_sample_strict REFRESH POLICY INCREMENTAL STRICT AS $query")
       }.getMessage should include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE")
