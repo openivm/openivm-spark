@@ -347,12 +347,6 @@ object FeatureGate {
     */
   val FkTermPruneEnabledKey: String = "spark.openivm.refresh.fkTermPrune.enabled"
 
-  /** Declare trusted FK metadata into openivm's per-connection constraints
-    * cache before compiling refresh SQL. Default OFF until the matching
-    * openivm constraints-cache build is pinned.
-    */
-  val DeclareRelyFkEnabledKey: String = "spark.openivm.refresh.declareRelyFk.enabled"
-
   /** Enable runtime-filter (bloom / semi-join) pushdown for the SCD2 view-delta
     * joins. Every IVM view-delta is a union of delta-rule terms, and the
     * `FULL_SOURCE ⋈ Δdimension` term scans the entire source table against the
@@ -687,12 +681,6 @@ object FeatureGate {
 
   def fkTermPruneEnabled(spark: SparkSession): Boolean =
     fkTermPruneEnabled(spark.sparkContext.getConf)
-
-  def declareRelyFkEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, DeclareRelyFkEnabledKey, default = false)
-
-  def declareRelyFkEnabled(spark: SparkSession): Boolean =
-    declareRelyFkEnabled(spark.sparkContext.getConf)
 
   /** Resolve the AQE runtime-broadcast byte budget. An explicit
     * [[AdaptiveBroadcastThresholdKey]] > 0 wins; otherwise inherit the supplied

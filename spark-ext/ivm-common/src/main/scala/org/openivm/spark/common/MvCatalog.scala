@@ -340,9 +340,8 @@ object MvMetadata {
       deltaStats = Map.empty
     )
     // The native Spark compiler ignores quantitative statistics. Keep all structural wire
-    // fields, plus the bridge-only RELY declaration switch, in the identity.
-    val raw    = s"${structural.toJson}|declareRelyFk=${facts.declareRelyFk}"
-    val digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes("UTF-8"))
+    // fields in the identity.
+    val digest = MessageDigest.getInstance("SHA-256").digest(structural.toJson.getBytes("UTF-8"))
     digest.map("%02x".format(_)).mkString
   }
 
