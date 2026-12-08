@@ -80,7 +80,8 @@ abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-gen
     sql(s"CREATE TABLE $lookup (key INT, name STRING) USING DELTA")
     sql(s"INSERT INTO $source VALUES (1, 2, 2), (2, 3, 4)")
     sql(s"INSERT INTO $lookup VALUES (1, 'match')")
-    val query = s"""SELECT s.id, c.name, t.code, t.amount FROM $source s INNER JOIN $lookup c ON s.id = c.key
+    val query = s"""SELECT s.id, c.name, t.code, t.amount FROM $source s INNER JOIN $lookup c
+      |ON s.id = c.key AND LOWER(c.name) <> 'skip'
       |LATERAL VIEW STACK(3, 'a', s.first, 'b', s.second, 'c') t AS code, amount""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
     assertMvCorrect(mv, query)

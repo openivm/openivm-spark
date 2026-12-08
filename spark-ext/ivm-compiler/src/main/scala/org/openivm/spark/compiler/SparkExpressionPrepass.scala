@@ -64,6 +64,7 @@ private[spark] object SparkExpressionPrepass {
   final case class Prepared(sql: String, markers: SparkExpressionMarker)
   private final case class Span(start: Int, end: Int)
   private final case class Edit(span: Span, render: Seq[String] => String)
+  private final case class LateralEdit(span: Span, input: Span, render: String => String)
 
   private val resultTypes: Map[String, ResultType] = Map(
     "regexp_replace" -> Text,
@@ -148,6 +149,7 @@ private[spark] object SparkExpressionPrepass {
     val markers            = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
     val targets            = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
     val generators         = mutable.LinkedHashMap.empty[Span, String]
+    val lateralGenerators  = mutable.LinkedHashMap.empty[Span, LateralEdit]
     var hasGlobalAggregate = false
     lazy val sparkGenerators: Map[(Int, Int), Generator] = {
       val spans   = mutable.Map.empty[(Int, Int), Generator]
@@ -555,7 +557,7 @@ private[spark] object SparkExpressionPrepass {
     }
 
     // Keep the generator as a projection; a correlated join is decorrelated through a global window.
-    def lateralProjection(plan: Generate, gen: UnresolvedGenerator): Option[(Span, String)] = {
+    def lateralProjection(plan: Generate, gen: UnresolvedGenerator): Option[LateralEdit] = {
       def inputNames(input: LogicalPlan): Seq[String] = input match {
         case a: SubqueryAlias      => Seq(a.identifier.name)
         case r: UnresolvedRelation => r.multipartIdentifier.takeRight(1)
@@ -582,19 +584,23 @@ private[spark] object SparkExpressionPrepass {
         if names.size == (if (fields.isEmpty) 1 else fields.size)
       } yield {
         val row        = quote(s"__openivm_gen_row_$start")
-        val source     = sql.substring(start, end + 1)
         val namespaces = sources.map(name => s"${quote(name)} AS ${quote(name)}")
-        val expanded   = s"SELECT *, ${namespaces.mkString(", ")}, $series AS $row FROM $source"
         val columns    = names.zip(if (fields.isEmpty) Seq(row) else fields.map(f => s"$row.${quote(f)}"))
         val outputs    = columns.map { case (name, value) => s"$value AS ${quote(name)}" }
         val qualified = qualifier.map { name =>
           val fields = columns.map { case (field, value) => s"${quote(field)} := $value" }
           s"struct_pack(${fields.mkString(", ")}) AS ${quote(name)}"
         }
-        Span(start, stop + 1) ->
-          s"(SELECT *, ${(outputs ++ qualified).mkString(", ")} FROM ($expanded) AS ${quote(
-              s"__openivm_gen_input_$start"
-            )}) AS ${quote(s"__openivm_gen_output_$start")}"
+        LateralEdit(
+          Span(start, stop + 1),
+          Span(start, end + 1),
+          source => {
+            val expanded = s"SELECT *, ${namespaces.mkString(", ")}, $series AS $row FROM $source"
+            s"(SELECT *, ${(outputs ++ qualified).mkString(", ")} FROM ($expanded) AS ${quote(
+                s"__openivm_gen_input_$start"
+              )}) AS ${quote(s"__openivm_gen_output_$start")}"
+          }
+        )
       }
     }
 
@@ -730,7 +736,7 @@ private[spark] object SparkExpressionPrepass {
             }
           case _ =>
         }
-        plan match {
+        val lateral = plan match {
           case gen: Generate if !starInScope =>
             gen.generator match {
               case function: UnresolvedGenerator
@@ -739,14 +745,15 @@ private[spark] object SparkExpressionPrepass {
                       function.name.funcName.toLowerCase(Locale.ROOT)
                     ) &&
                     !generators.keysIterator.exists(span => gen.origin.stopIndex.contains(span.end - 1)) =>
-                lateralProjection(gen, function).foreach { case (span, replacement) =>
-                  generators.update(span, replacement)
-                }
-              case _ =>
+                lateralProjection(gen, function)
+              case _ => None
             }
-          case _ =>
+          case _ => None
         }
-        plan.expressions.foreach(expr => expressions(expr, scope))
+        lateral match {
+          case Some(edit) => lateralGenerators.update(edit.span, edit)
+          case None       => plan.expressions.foreach(expr => expressions(expr, scope))
+        }
         plan.children.foreach(child => plans(child, childStar))
         plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(child => plans(child))
       }
@@ -826,17 +833,25 @@ private[spark] object SparkExpressionPrepass {
         targetEnd = span.end
       }
     }
-    val edits  = (replacements ++ generators).sortBy(_._1.start)
-    var cursor = 0
-    val output = new StringBuilder
-    edits.foreach { case (span, encoded) =>
-      if (span.start < cursor) throw new IllegalArgumentException("Overlapping Spark expression spans")
-      output ++= sql.substring(cursor, span.start)
-      output ++= encoded
-      cursor = span.end
+    val leafEdits = (replacements ++ generators).toMap
+    val edits     = (leafEdits.keySet ++ lateralGenerators.keySet).toSeq.sortBy(span => (span.start, -span.end))
+    def renderFragment(fragment: Span): String = {
+      var cursor = fragment.start
+      var owner  = Option.empty[LateralEdit]
+      val output = new StringBuilder
+      edits.iterator.filter(span => span.start >= fragment.start && span.end <= fragment.end).foreach { span =>
+        if (!owner.exists(edit => span.start >= edit.input.start && span.end <= edit.input.end)) {
+          if (span.start < cursor) throw new IllegalArgumentException("Overlapping Spark expression spans")
+          output ++= sql.substring(cursor, span.start)
+          owner = lateralGenerators.get(span)
+          output ++= owner.map(edit => edit.render(renderFragment(edit.input))).getOrElse(leafEdits(span))
+          cursor = span.end
+        }
+      }
+      output ++= sql.substring(cursor, fragment.end)
+      output.toString
     }
-    output ++= sql.substring(cursor)
-    Prepared(output.toString, markers)
+    Prepared(renderFragment(Span(0, sql.length)), markers)
   }
 
   private def expressionSpan(sql: String, expr: Expression): Span = {
