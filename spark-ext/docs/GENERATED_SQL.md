@@ -41,6 +41,10 @@ Spark evaluates the original aggregate and struct expressions.
 Numeric `ROWS` frame bounds are emitted as Spark integer literals instead of
 DuckDB's BIGINT casts. `RANGE` frame bounds retain their original types.
 
+Native scalar equality `MARK` joins in stored recompute queries are emitted as
+Spark `IN` subqueries. This preserves nullable marks and does not multiply left
+rows when the right side has duplicates.
+
 See [materialized views](MATERIALIZED_VIEWS.md) for refresh strategies and
 [generated action diagnostics](EXECUTION_TELEMETRY.md#generated-action-diagnostics)
 for compiler-source attribution limits.

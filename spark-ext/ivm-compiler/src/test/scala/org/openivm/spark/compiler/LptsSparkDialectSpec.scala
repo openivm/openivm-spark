@@ -25,6 +25,23 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("native scalar equality MARK joins") {
+    it("lowers the marker to a Spark IN subquery without touching protected text") {
+      val mark       = "__mark_join_marker FROM t0 JOIN BY (TYPE MARK) t1 ON ((t0.`date`) = (`right_date`))"
+      val sql        = s"WITH t2 (dt, marked) AS (SELECT t0.`date`, $mark) SELECT * FROM t2 /* $mark */"
+      val translated = LptsSparkDialect.translate(sql)
+      translated should include("(t0.`date` IN (SELECT `right_date` FROM t1)) AS __mark_join_marker FROM t0)")
+      translated should include(s"/* $mark */")
+      CatalystSqlParser.parsePlan(translated)
+      LptsSparkDialect.translate(translated) shouldBe translated
+    }
+
+    it("does not lower a correlated multi-condition MARK join as scalar membership") {
+      val sql = "SELECT l.k, __mark_join_marker FROM l JOIN BY (TYPE MARK) r ON ((l.k) = (r.k)) AND (l.g = r.g)"
+      LptsSparkDialect.translate(sql) shouldBe sql
+    }
+  }
+
   describe("boolean WHERE predicates") {
     it("protects a parenthesized column from being parsed as a table alias") {
       val sql = """SELECT * FROM t WHERE (active);
