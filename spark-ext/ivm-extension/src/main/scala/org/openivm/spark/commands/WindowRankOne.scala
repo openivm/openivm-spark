@@ -41,10 +41,10 @@ private[commands] object WindowRankOne {
   )
 
   def recognize(spark: SparkSession, query: String): Option[Shape] =
-    try recognize(InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed))
+    try recognize(InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)).map(_._2)
     catch { case NonFatal(_) => None }
 
-  private def recognize(plan: LogicalPlan): Option[Shape] = {
+  private def recognize(plan: LogicalPlan): Option[(Window, Shape)] = {
     val (prefix, window) = findWindow(plan, Nil).getOrElse(return None)
     if (window.child.exists(_.isInstanceOf[Window])) return None
     val rank = window.windowExpressions match {
@@ -94,7 +94,7 @@ private[commands] object WindowRankOne {
       )
     )
     if (orders.isEmpty || orders.size != window.orderSpec.size) None
-    else Some(Shape(outputKeys, orders, stableInput))
+    else Some(window -> Shape(outputKeys, orders, stableInput))
   }
 
   def oneRankAttribute(condition: Expression): Option[Attribute] =
@@ -122,9 +122,10 @@ private[commands] object WindowRankOne {
   def deltaWinners(spark: SparkSession, query: String, expected: Shape): Option[DataFrame] =
     try {
       val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
-      if (!expected.stableInput || !recognize(plan).contains(expected)) return None
-      val (_, window) = findWindow(plan, Nil).getOrElse(return None)
-      Some(StreamingDatasetAccess.ofRows(spark, keepTies(plan, window)))
+      if (!expected.stableInput) return None
+      recognize(plan).collect { case (window, `expected`) =>
+        StreamingDatasetAccess.ofRows(spark, keepTies(plan, window))
+      }
     } catch { case NonFatal(_) => None }
 
   /** Use Spark lineage when the compiler emits a full result diff for the affected keys. */
@@ -136,8 +137,8 @@ private[commands] object WindowRankOne {
   ): Option[DataFrame] =
     try {
       val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
-      if (!expected.stableInput || !recognize(plan).contains(expected)) return None
-      val (_, window) = findWindow(plan, Nil).getOrElse(return None)
+      if (!expected.stableInput) return None
+      val window = recognize(plan).collect { case (node, `expected`) => node }.getOrElse(return None)
       AppendOnlyProjection.stagedInput(spark, window.child, sources, appendOnly = true).map { input =>
         val ranked = keepTies(plan, window).transformUp {
           case node if node eq window.child => input
@@ -150,11 +151,9 @@ private[commands] object WindowRankOne {
     * rows a change feed proved were only inserted into the MV's single source. Rank-one
     * winners are monotone under insertion: a key's new winner is either its stored winner
     * or one of these rows. Only row-local projections and filters may sit between the
-    * source and the window, so evaluating them over the appended rows is exact. */
-  def appendedWinners(spark: SparkSession, query: String, expected: Shape, appended: DataFrame): Option[DataFrame] =
-    explainAppendedWinners(spark, query, expected, appended).toOption
-
-  /** [[appendedWinners]] with the reason a query is rejected, for refresh profiles. */
+    * source and the window, so evaluating them over the appended rows is exact.
+    * Rejection reasons are retained in the refresh profile.
+    */
   def explainAppendedWinners(
       spark: SparkSession,
       query: String,
@@ -164,10 +163,9 @@ private[commands] object WindowRankOne {
     try {
       val plan = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
       if (!expected.stableInput) return Left("unstable_input")
-      if (!recognize(plan).contains(expected)) return Left("shape_changed")
+      val window = recognize(plan).collect { case (node, `expected`) => node }.getOrElse(return Left("shape_changed"))
       val leaves = plan.collectLeaves().size
       if (leaves != 1) return Left(s"leaves=$leaves")
-      val (_, window) = findWindow(plan, Nil).getOrElse(return Left("no_window"))
       val source =
         rowLocalSource(window.child).getOrElse(return Left(s"not_row_local=${window.child.nodeName}"))
       val rows   = appended.queryExecution.analyzed

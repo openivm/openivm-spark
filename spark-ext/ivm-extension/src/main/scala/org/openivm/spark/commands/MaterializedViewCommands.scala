@@ -9413,6 +9413,40 @@ case class RefreshMaterializedViewCommand(
               }
               detectNetZeroDirectCdfWindow()
 
+              def cacheAppendDelta(input: WindowAppendCandidates, idx: Int): Unit = {
+                input.rows.createOrReplaceTempView(input.deltaName)
+                sourceSnapshotTempViews += input.deltaName
+                executeSqlAt(s"CACHE TABLE ${quoteCol(input.deltaName)}", idx)
+              }
+
+              def countTiedAppendKeys(input: WindowAppendCandidates, storedView: String, idx: Int): Long = {
+                val bestBody = WindowRankOne.bestCandidatesSql(
+                  input.shape,
+                  input.columns,
+                  storedView,
+                  input.deltaName,
+                  quoteCol(input.storedFlag)
+                )
+                executeSqlAt(s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(input.bestName)} AS $bestBody", idx)
+                sourceSnapshotTempViews += input.bestName
+                executeSqlAt(s"CACHE TABLE ${quoteCol(input.bestName)}", idx)
+                val keys = input.shape.keys.map(quoteCol).mkString(", ")
+                executeSqlRowsAt(
+                  s"SELECT count(*) FROM (SELECT $keys FROM ${quoteCol(input.bestName)} " +
+                    s"GROUP BY $keys HAVING count(*) > 1) openivm_tied_keys",
+                  idx
+                ).head.getLong(0)
+              }
+
+              def registerAppendWinners(input: WindowAppendCandidates, outputView: String, idx: Int): Unit = {
+                val projection = input.columns.map(quoteCol).mkString(", ")
+                executeSqlAt(
+                  s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(outputView)} AS " +
+                    s"SELECT $projection FROM ${quoteCol(input.bestName)} WHERE NOT ${quoteCol(input.storedFlag)}",
+                  idx
+                )
+              }
+
               // A keyed MAX_BY refresh avoids the full current snapshot used by the terminal MERGE.
               val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else None
               if (terminalMerge.isDefined) {
@@ -9509,47 +9543,25 @@ case class RefreshMaterializedViewCommand(
                     ).nonEmpty
                     if (retracted) replayOriginalProgram("retraction")
                     else {
-                      plan.deltaRows.createOrReplaceTempView(plan.deltaName)
-                      sourceSnapshotTempViews += plan.deltaName
-                      executeSqlAt(s"CACHE TABLE ${quoteCol(plan.deltaName)}", idx)
-                      val keys     = plan.shape.keys.map(quoteCol)
-                      val keyMatch = keys.map(key => s"t.$key <=> d.$key").mkString(" AND ")
+                      val input = plan.candidates
+                      cacheAppendDelta(input, idx)
+                      val keyMatch = input.shape.keys.map(quoteCol).map(key => s"t.$key <=> d.$key").mkString(" AND ")
                       executeSqlAt(
-                        s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.storedName)} AS SELECT t.* FROM $target t " +
-                          s"WHERE EXISTS (SELECT 1 FROM ${quoteCol(plan.deltaName)} d WHERE $keyMatch)",
+                        s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(input.storedName)} AS SELECT t.* FROM $target t " +
+                          s"WHERE EXISTS (SELECT 1 FROM ${quoteCol(input.deltaName)} d WHERE $keyMatch)",
                         idx
                       )
-                      sourceSnapshotTempViews += plan.storedName
-                      val storedColumn = quoteCol(plan.storedFlag)
-                      val bestBody = WindowRankOne.bestCandidatesSql(
-                        plan.shape,
-                        plan.columns,
-                        plan.storedName,
-                        plan.deltaName,
-                        storedColumn
-                      )
-                      executeSqlAt(s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.bestName)} AS $bestBody", idx)
-                      sourceSnapshotTempViews += plan.bestName
-                      executeSqlAt(s"CACHE TABLE ${quoteCol(plan.bestName)}", idx)
-                      val tiedKeys = executeSqlRowsAt(
-                        s"SELECT count(*) FROM (SELECT ${keys.mkString(", ")} FROM ${quoteCol(plan.bestName)} " +
-                          s"GROUP BY ${keys.mkString(", ")} HAVING count(*) > 1) openivm_tied_keys",
-                        idx
-                      ).head.getLong(0)
+                      sourceSnapshotTempViews += input.storedName
+                      val tiedKeys = countTiedAppendKeys(input, input.storedName, idx)
                       if (tiedKeys > 0) replayOriginalProgram(s"tied_keys=$tiedKeys")
                       else {
-                        val projection = plan.columns.map(quoteCol).mkString(", ")
-                        executeSqlAt(
-                          s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.changedName)} AS " +
-                            s"SELECT $projection FROM ${quoteCol(plan.bestName)} WHERE NOT $storedColumn",
-                          idx
-                        )
-                        sourceSnapshotTempViews += plan.changedName
-                        val changed = executeSqlRowsAt(s"SELECT 1 FROM ${quoteCol(plan.changedName)} LIMIT 1", idx)
+                        registerAppendWinners(input, input.changedName, idx)
+                        sourceSnapshotTempViews += input.changedName
+                        val changed = executeSqlRowsAt(s"SELECT 1 FROM ${quoteCol(input.changedName)} LIMIT 1", idx)
                         if (changed.nonEmpty) {
                           withPlanTimeBroadcastDisabled {
                             executeSqlAt(
-                              WindowRankOne.appendMergeSql(target, plan.columns, plan.shape, plan.changedName),
+                              WindowRankOne.appendMergeSql(target, input.columns, input.shape, input.changedName),
                               idx
                             )
                           }
@@ -9609,34 +9621,18 @@ case class RefreshMaterializedViewCommand(
                   } else if (keyedMaxBy.exists(_.affectedIndex == idx)) {
                     logSkippedStmt(idx, "max_by_current_diff_skipped")
                   } else if (appendWinners.exists(_.affectedIdx == idx)) {
-                    val plan = appendWinners.get
-                    plan.deltaRows.createOrReplaceTempView(plan.deltaName)
-                    sourceSnapshotTempViews += plan.deltaName
-                    executeSqlAt(s"CACHE TABLE ${quoteCol(plan.deltaName)}", idx)
+                    val plan  = appendWinners.get
+                    val input = plan.candidates
+                    cacheAppendDelta(input, idx)
                     executeSqlAt(
                       s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.affectedView)} AS " +
-                        s"SELECT DISTINCT ${quoteCol(plan.shape.keys.head)} FROM ${quoteCol(plan.deltaName)}",
+                        s"SELECT DISTINCT ${quoteCol(input.shape.keys.head)} FROM ${quoteCol(input.deltaName)}",
                       idx
                     )
                   } else if (appendWinners.exists(_.newIdx == idx)) {
-                    val plan         = appendWinners.get
-                    val oldView      = s"openivm_old_${name.table}"
+                    val input        = appendWinners.get.candidates
                     val newView      = s"openivm_new_${name.table}"
-                    val storedColumn = quoteCol(plan.storedFlag)
-                    val bestBody =
-                      WindowRankOne.bestCandidatesSql(plan.shape, plan.columns, oldView, plan.deltaName, storedColumn)
-                    executeSqlAt(
-                      s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.bestName)} AS $bestBody",
-                      idx
-                    )
-                    sourceSnapshotTempViews += plan.bestName
-                    executeSqlAt(s"CACHE TABLE ${quoteCol(plan.bestName)}", idx)
-                    val key = quoteCol(plan.shape.keys.head)
-                    val tiedKeyCount = executeSqlRowsAt(
-                      s"SELECT count(*) FROM (SELECT $key FROM ${quoteCol(plan.bestName)} " +
-                        s"GROUP BY $key HAVING count(*) > 1) openivm_tied_keys",
-                      idx
-                    ).head.getLong(0)
+                    val tiedKeyCount = countTiedAppendKeys(input, s"openivm_old_${name.table}", idx)
                     if (tiedKeyCount > 0) {
                       profile.appendStep("window_append_eligibility", "tie_fallback", 0L)
                       RefreshPerf.emit(
@@ -9651,17 +9647,12 @@ case class RefreshMaterializedViewCommand(
                       val step =
                         if (cdfRankedWindowAppend) "window_cdf_multi_source_append" else "window_append_winners"
                       profile.appendStep(step, "", 0L)
-                      val projection = plan.columns.map(quoteCol).mkString(", ")
-                      executeSqlAt(
-                        s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(newView)} AS " +
-                          s"SELECT $projection FROM ${quoteCol(plan.bestName)} WHERE NOT $storedColumn",
-                        idx
-                      )
+                      registerAppendWinners(input, newView, idx)
                       appendWinnerMerge = Some(
                         WindowRankOne.appendMergeSql(
                           MvCommandHelper.sqlIdent(mergeTargetId),
-                          plan.columns,
-                          plan.shape,
+                          input.columns,
+                          input.shape,
                           newView
                         )
                       )
@@ -11221,16 +11212,35 @@ case class RefreshMaterializedViewCommand(
       schema: StructType
   )
 
+  private case class WindowAppendCandidates(
+      shape: WindowRankOne.Shape,
+      columns: Seq[String],
+      rows: DataFrame,
+      storedFlagPrefix: String
+  ) {
+    private val suffix      = UUID.randomUUID().toString.replace("-", "")
+    val deltaName           = s"openivm_append_delta_$suffix"
+    val bestName            = s"openivm_append_best_$suffix"
+    val storedFlag          = s"${storedFlagPrefix}_$suffix"
+    def storedName: String  = s"openivm_append_stored_$suffix"
+    def changedName: String = s"openivm_append_changed_$suffix"
+  }
+
+  private def windowAppendCandidates(
+      shape: WindowRankOne.Shape,
+      schema: StructType,
+      rows: DataFrame,
+      storedFlagPrefix: String
+  ): Option[WindowAppendCandidates] =
+    if (rows.schema.map(f => f.name -> f.dataType) == schema.map(f => f.name -> f.dataType))
+      Some(WindowAppendCandidates(shape, schema.fieldNames.toSeq, rows, storedFlagPrefix))
+    else None
+
   private case class WindowAppendWinner(
       affectedIdx: Int,
       newIdx: Int,
       affectedView: String,
-      deltaName: String,
-      bestName: String,
-      storedFlag: String,
-      shape: WindowRankOne.Shape,
-      columns: Seq[String],
-      deltaRows: org.apache.spark.sql.DataFrame
+      candidates: WindowAppendCandidates
   )
 
   private def buildWindowKeyedMerge(
@@ -11265,14 +11275,7 @@ case class RefreshMaterializedViewCommand(
       deleteIdxs: Set[Int],
       insertIdx: Int,
       sourceDeltaView: String,
-      deltaName: String,
-      storedName: String,
-      bestName: String,
-      changedName: String,
-      storedFlag: String,
-      shape: WindowRankOne.Shape,
-      columns: Seq[String],
-      deltaRows: org.apache.spark.sql.DataFrame
+      candidates: WindowAppendCandidates
   )
 
   /** Stored rank-one winners for a CDF refresh whose single source received only insertions.
@@ -11306,27 +11309,10 @@ case class RefreshMaterializedViewCommand(
       .drop(CdfChangePropagation.SignColumn, CdfChangePropagation.TimestampColumn)
     val shape = WindowRankOne.recognize(spark, meta.querySql).getOrElse(return Left("not_rank_one"))
     if (!WindowRankOne.mergeableSchema(schema, shape)) return Left("schema_not_mergeable")
-    WindowRankOne.explainAppendedWinners(spark, meta.querySql, shape, appended).flatMap { deltaRows =>
-      if (deltaRows.schema.map(f => f.name -> f.dataType) != schema.map(f => f.name -> f.dataType))
-        Left("winner_schema_mismatch")
-      else {
-        val suffix = UUID.randomUUID().toString.replace("-", "")
-        Right(
-          WindowCdfAppendWinner(
-            deletes.toSet,
-            insertIdx,
-            sourceDeltaView,
-            s"openivm_append_delta_$suffix",
-            s"openivm_append_stored_$suffix",
-            s"openivm_append_best_$suffix",
-            s"openivm_append_changed_$suffix",
-            s"openivm_append_flag_$suffix",
-            shape,
-            schema.fieldNames.toSeq,
-            deltaRows
-          )
-        )
-      }
+    WindowRankOne.explainAppendedWinners(spark, meta.querySql, shape, appended).flatMap { rows =>
+      windowAppendCandidates(shape, schema, rows, "openivm_append_flag")
+        .map(WindowCdfAppendWinner(deletes.toSet, insertIdx, sourceDeltaView, _))
+        .toRight("winner_schema_mismatch")
     }
   }
 
@@ -11357,31 +11343,9 @@ case class RefreshMaterializedViewCommand(
     val incoming = linearWinners.orElse(
       WindowRankOne.appendedInputWinners(spark, meta.querySql, merge.shape, meta.sourceTables)
     )
-    val columns = merge.schema.fieldNames.toSeq
-    incoming.flatMap { deltaRows =>
-      val deltaSchema = deltaRows.schema
-      if (
-        deltaSchema
-          .map(field => field.name -> field.dataType) != merge.schema.map(field => field.name -> field.dataType)
-      )
-        None
-      else {
-        val suffix = UUID.randomUUID().toString.replace("-", "")
-        Some(
-          WindowAppendWinner(
-            affectedIdx,
-            newIdx,
-            affectedView,
-            s"openivm_append_delta_$suffix",
-            s"openivm_append_best_$suffix",
-            s"openivm_append_stored_$suffix",
-            merge.shape,
-            columns,
-            deltaRows
-          )
-        )
-      }
-    }
+    incoming
+      .flatMap(windowAppendCandidates(merge.shape, merge.schema, _, "openivm_append_stored"))
+      .map(WindowAppendWinner(affectedIdx, newIdx, affectedView, _))
   }
 
   private def isWindowNewSnapshotInsertSql(sql: String, targetId: TableIdentifier): Boolean = {

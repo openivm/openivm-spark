@@ -71,7 +71,7 @@ class WindowRankOneAppendedWinnersSpec extends AnyFunSpec with Matchers {
       val schema = spark.table(target).schema
       WindowRankOne.mergeableSchema(schema, shape) shouldBe true
 
-      val deltaRows = WindowRankOne.appendedWinners(spark, keyedQuery, shape, appended).get
+      val deltaRows = WindowRankOne.explainAppendedWinners(spark, keyedQuery, shape, appended).toOption.get
       deltaRows.createOrReplaceTempView("delta_winners")
       spark.sql(
         s"CREATE OR REPLACE TEMPORARY VIEW stored_winners AS SELECT t.* FROM $target t " +
@@ -126,7 +126,7 @@ class WindowRankOneAppendedWinnersSpec extends AnyFunSpec with Matchers {
       shape.keys shouldBe Seq("engagement_path", "customer_path")
       val schema = spark.table(target).schema
       WindowRankOne.mergeableSchema(schema, shape) shouldBe true
-      val deltaRows = WindowRankOne.appendedWinners(spark, query, shape, spark.sql(appendedSql)).get
+      val deltaRows = WindowRankOne.explainAppendedWinners(spark, query, shape, spark.sql(appendedSql)).toOption.get
       deltaRows.createOrReplaceTempView("alias_delta")
       spark.sql(
         s"CREATE OR REPLACE TEMPORARY VIEW alias_stored AS SELECT t.* FROM $target t WHERE EXISTS " +
@@ -165,7 +165,7 @@ class WindowRankOneAppendedWinnersSpec extends AnyFunSpec with Matchers {
       Seq(joined, antiJoined).foreach { query =>
         WindowRankOne
           .recognize(spark, query)
-          .flatMap(WindowRankOne.appendedWinners(spark, query, _, appended)) shouldBe None
+          .flatMap(shape => WindowRankOne.explainAppendedWinners(spark, query, shape, appended).toOption) shouldBe None
       }
     }
   }
