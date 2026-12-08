@@ -510,7 +510,7 @@ private[spark] object SparkExpressionPrepass {
           interval.months == 0 && interval.days == 1 && interval.microseconds == 0L
         case _ => false
       })
-      for {
+      val candidate = for {
         gen <- analyzedGenerator(generator).collect { case g: Explode => g }
         if generator.children.size == 1 && generator.children.forall(child =>
           canTemplate(child) && !child.exists {
@@ -535,6 +535,8 @@ private[spark] object SparkExpressionPrepass {
           case _ => None
         }
       } yield series
+      candidate.foreach(_ => markers.preserveGeneratorProjection())
+      candidate
     }
 
     def arraySeed(dataType: DataType): String = dataType match {
@@ -617,6 +619,7 @@ private[spark] object SparkExpressionPrepass {
           case _ => None
         }
         .map { case (input, fields) =>
+          markers.preserveGeneratorProjection()
           s"UNNEST($input)" -> fields
         }
     }
