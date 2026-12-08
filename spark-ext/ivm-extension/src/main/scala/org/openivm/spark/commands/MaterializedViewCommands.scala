@@ -7719,14 +7719,16 @@ case class RefreshMaterializedViewCommand(
           val recomputeSnapshotPaths = scala.collection.mutable.ArrayBuffer.empty[String]
           preparedSourceAdvance.foreach(_.begin(spark, meta.copy(properties = refreshProperties)))
 
+          // Snapshot companions write the cascade delta after target mutation, not before it.
+          val leadingProjectionDelta =
+            if (meta.refreshType == RefreshTypeCode.SimpleProjection)
+              rewritten.statements.headOption.flatMap(SparkRefreshRewriter.extractViewDeltaCtasBody(_, viewDeltaPath))
+            else None
           val fuseEligible =
             (FeatureGate.fuseScratchEnabled(spark) || !propagation.requiresDmlInterception) &&
-              meta.refreshType == RefreshTypeCode.SimpleProjection &&
-              preparedSourceAdvance.isEmpty &&
-              rewritten.statements.nonEmpty
+              preparedSourceAdvance.isEmpty
 
           try {
-            lazy val hasNonAppendRows = hasNonAppendSimpleProjectionRows(spark, viewDeltaPath)
 
             val directAggregateMerge: Option[String] =
               if (insertOnlyAggregate && rewritten.statements.size == 2)
@@ -8024,7 +8026,7 @@ case class RefreshMaterializedViewCommand(
                   executeSqlAt(prunedMerge, 1, fusedAggregateSources = Seq(0, 1))
                 }
               }
-            } else if (meta.refreshType == RefreshTypeCode.SimpleProjection && rewritten.statements.nonEmpty) {
+            } else if (leadingProjectionDelta.isDefined) {
               // ── Scratch-CTAS fuse fast path ────────────────────────────────────
               //
               // openivm emits stmt[0] as `CREATE OR REPLACE TABLE delta.\`<path>\`
@@ -8039,123 +8041,118 @@ case class RefreshMaterializedViewCommand(
               // still readable without writing the scratch to disk.
               val fusedScratch =
                 if (fuseEligible)
-                  SparkRefreshRewriter
-                    .extractViewDeltaCtasBody(
-                      SparkRefreshRewriter.stripExecutionMarker(rewritten.statements.head),
-                      viewDeltaPath
-                    )
-                    .flatMap { selectBody =>
-                      val scratchView = s"openivm_scratch_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
-                      val qOrder      = qlogOrder.getAndIncrement()
-                      val t0          = System.nanoTime()
-                      try {
-                        val (rowCount, scratch) = withPlanTimeBroadcastDisabled {
-                          val d = profile.timeObservedStep(
-                            "execute_refresh_sql_attempt",
-                            s"statement=1;query_log_order=$qOrder;attempt=0;stmt_kind=view_delta_ctas;" +
-                              s"work_class=incremental_sql;segment=fused_analysis;action_id=$qOrder:0:fused_analysis;" +
-                              "origin_class=executor_helper;credit_ns=0;credit_reason=analysis" +
-                              lineageDetail(Some(0), selectBody, "extract-view-delta-ctas-body@1")
-                          ) {
-                            spark.sql(selectBody)
-                          }
-                          profile.timeObservedStep(
-                            "execute_refresh_fused_setup",
-                            s"statement=1;query_log_order=$qOrder;attempt=0;" +
-                              s"work_class=incremental_auxiliary;segment=fused_setup;action_id=$qOrder:0:fused_setup;" +
-                              "origin_class=executor_helper;credit_ns=0;credit_reason=cache_registration"
-                          ) {
-                            d.createOrReplaceGlobalTempView(scratchView)
-                            spark.catalog.cacheTable(s"global_temp.$scratchView")
-                          }
-                          val weight = col("openivm_multiplicity")
-                          val actionLineage = lineageDetail(
-                            Some(0),
-                            s"spark.table(global_temp.$scratchView).agg(rows,negativeOrNull,zero,nonUnit).head()",
-                            "fused-cache-weight-statistics@1",
-                            "action_descriptor_utf8"
-                          )
-                          val owner = actionOwnership(qOrder, "fused_action", actionLineage)
-                          val stats = profile.timeObservedStep(
-                            "execute_refresh_sql_attempt",
-                            s"statement=1;query_log_order=$qOrder;attempt=0;stmt_kind=view_delta_ctas;" +
-                              s"work_class=incremental_sql;segment=fused_action;action_id=$qOrder:0:fused_action;" +
-                              "origin_class=unknown;credit_ns=0;credit_reason=mixed_cache_materialization" +
-                              actionLineage
-                          ) {
-                            GeneratedActionOwnership.withBoundary(spark, owner, "head") {
-                              spark
-                                .table(s"global_temp.$scratchView")
-                                .agg(
-                                  count(lit(1)),
-                                  count(when(weight.isNull || weight < lit(0), lit(1))),
-                                  count(when(weight === lit(0), lit(1))),
-                                  count(when(weight =!= lit(1), lit(1)))
-                                )
-                                .head()
-                            }
-                          }
-                          val rows        = stats.getLong(0)
-                          val hasRetracts = stats.getLong(1) != 0L
-                          val allPositive = !hasRetracts && stats.getLong(2) == 0L
-                          val partitions =
-                            if (allPositive && stats.getLong(3) == 0L) compactAppendPartitions(d.schema, rows)
-                            else None
-                          (rows, FusedProjectionScratch(scratchView, hasRetracts, allPositive, partitions))
+                  leadingProjectionDelta.flatMap { selectBody =>
+                    val scratchView = s"openivm_scratch_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
+                    val qOrder      = qlogOrder.getAndIncrement()
+                    val t0          = System.nanoTime()
+                    try {
+                      val (rowCount, scratch) = withPlanTimeBroadcastDisabled {
+                        val d = profile.timeObservedStep(
+                          "execute_refresh_sql_attempt",
+                          s"statement=1;query_log_order=$qOrder;attempt=0;stmt_kind=view_delta_ctas;" +
+                            s"work_class=incremental_sql;segment=fused_analysis;action_id=$qOrder:0:fused_analysis;" +
+                            "origin_class=executor_helper;credit_ns=0;credit_reason=analysis" +
+                            lineageDetail(Some(0), selectBody, "extract-view-delta-ctas-body@1")
+                        ) {
+                          spark.sql(selectBody)
                         }
-                        val elapsedMs = (System.nanoTime() - t0) / 1000000L
-                        sqlLog.recordExecutedStatement(selectBody)
-                        advanceStmtCounterPast(0)
-                        RefreshPerf.logStmt(
-                          refreshId,
-                          viewLabel,
-                          0,
-                          "view_delta_ctas",
-                          elapsedMs,
-                          extra = Some(s"fused='true' rows=$rowCount")
+                        profile.timeObservedStep(
+                          "execute_refresh_fused_setup",
+                          s"statement=1;query_log_order=$qOrder;attempt=0;" +
+                            s"work_class=incremental_auxiliary;segment=fused_setup;action_id=$qOrder:0:fused_setup;" +
+                            "origin_class=executor_helper;credit_ns=0;credit_reason=cache_registration"
+                        ) {
+                          d.createOrReplaceGlobalTempView(scratchView)
+                          spark.catalog.cacheTable(s"global_temp.$scratchView")
+                        }
+                        val weight = col("openivm_multiplicity")
+                        val actionLineage = lineageDetail(
+                          Some(0),
+                          s"spark.table(global_temp.$scratchView).agg(rows,negativeOrNull,zero,nonUnit).head()",
+                          "fused-cache-weight-statistics@1",
+                          "action_descriptor_utf8"
                         )
-                        profile.appendStep(
-                          "execute_refresh_sql_stmt",
-                          s"statement=1;stmt_kind=view_delta_ctas;fused=true;rows=$rowCount",
-                          elapsedMs
-                        )
+                        val owner = actionOwnership(qOrder, "fused_action", actionLineage)
+                        val stats = profile.timeObservedStep(
+                          "execute_refresh_sql_attempt",
+                          s"statement=1;query_log_order=$qOrder;attempt=0;stmt_kind=view_delta_ctas;" +
+                            s"work_class=incremental_sql;segment=fused_action;action_id=$qOrder:0:fused_action;" +
+                            "origin_class=unknown;credit_ns=0;credit_reason=mixed_cache_materialization" +
+                            actionLineage
+                        ) {
+                          GeneratedActionOwnership.withBoundary(spark, owner, "head") {
+                            spark
+                              .table(s"global_temp.$scratchView")
+                              .agg(
+                                count(lit(1)),
+                                count(when(weight.isNull || weight < lit(0), lit(1))),
+                                count(when(weight === lit(0), lit(1))),
+                                count(when(weight =!= lit(1), lit(1)))
+                              )
+                              .head()
+                          }
+                        }
+                        val rows        = stats.getLong(0)
+                        val hasRetracts = stats.getLong(1) != 0L
+                        val allPositive = !hasRetracts && stats.getLong(2) == 0L
+                        val partitions =
+                          if (allPositive && stats.getLong(3) == 0L) compactAppendPartitions(d.schema, rows)
+                          else None
+                        (rows, FusedProjectionScratch(scratchView, hasRetracts, allPositive, partitions))
+                      }
+                      val elapsedMs = (System.nanoTime() - t0) / 1000000L
+                      sqlLog.recordExecutedStatement(selectBody)
+                      advanceStmtCounterPast(0)
+                      RefreshPerf.logStmt(
+                        refreshId,
+                        viewLabel,
+                        0,
+                        "view_delta_ctas",
+                        elapsedMs,
+                        extra = Some(s"fused='true' rows=$rowCount")
+                      )
+                      profile.appendStep(
+                        "execute_refresh_sql_stmt",
+                        s"statement=1;stmt_kind=view_delta_ctas;fused=true;rows=$rowCount",
+                        elapsedMs
+                      )
+                      sqlLog.record(
+                        category = "fused_view_delta_select",
+                        stmtOrder = qOrder,
+                        attemptIdx = 0,
+                        stmtKind = "view_delta_ctas",
+                        sql = selectBody,
+                        durationMs = elapsedMs
+                      )
+                      fusedScratchView = Some(scratchView)
+                      Some(scratch)
+                    } catch {
+                      case t: Throwable =>
                         sqlLog.record(
                           category = "fused_view_delta_select",
                           stmtOrder = qOrder,
                           attemptIdx = 0,
                           stmtKind = "view_delta_ctas",
                           sql = selectBody,
-                          durationMs = elapsedMs
+                          durationMs = (System.nanoTime() - t0) / 1000000L,
+                          succeeded = false
                         )
-                        fusedScratchView = Some(scratchView)
-                        Some(scratch)
-                      } catch {
-                        case t: Throwable =>
-                          sqlLog.record(
-                            category = "fused_view_delta_select",
-                            stmtOrder = qOrder,
-                            attemptIdx = 0,
-                            stmtKind = "view_delta_ctas",
-                            sql = selectBody,
-                            durationMs = (System.nanoTime() - t0) / 1000000L,
-                            succeeded = false
-                          )
-                          // Best-effort cleanup and fall through to the on-disk path
-                          try spark.catalog.uncacheTable(s"global_temp.$scratchView")
-                          catch { case _: Throwable => () }
-                          try spark.catalog.dropGlobalTempView(scratchView)
-                          catch { case _: Throwable => () }
-                          logInfo(
-                            s"[openivm-mv] refresh view='${sqlIdent(name)}' fused_fallback='${t.getClass.getSimpleName}: ${t.getMessage}'"
-                          )
-                          None
-                      }
+                        // Best-effort cleanup and fall through to the on-disk path
+                        try spark.catalog.uncacheTable(s"global_temp.$scratchView")
+                        catch { case _: Throwable => () }
+                        try spark.catalog.dropGlobalTempView(scratchView)
+                        catch { case _: Throwable => () }
+                        logInfo(
+                          s"[openivm-mv] refresh view='${sqlIdent(name)}' fused_fallback='${t.getClass.getSimpleName}: ${t.getMessage}'"
+                        )
+                        None
                     }
+                  }
                 else None
 
               val fusedView = fusedScratch.map(_.viewName)
               lazy val hasNonAppendRowsHere =
-                fusedScratch.fold(hasNonAppendRows)(_.hasNonAppendRows)
+                fusedScratch.fold(hasNonAppendSimpleProjectionRows(spark, viewDeltaPath))(_.hasNonAppendRows)
 
               if (fusedView.isEmpty) {
                 withPlanTimeBroadcastDisabled {
@@ -8577,8 +8574,6 @@ case class RefreshMaterializedViewCommand(
 
               rewritten.statements.zipWithIndex.foreach { case (stmt, idx) =>
                 val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
-                val skipDeleteMerge =
-                  SparkRefreshRewriter.isSimpleProjectionDeleteMerge(stmt) && !hasNonAppendRows
                 val skipWindowPartitionAux =
                   windowSuffixSafe && isWindowPartitionAuxSql(sql)
                 val skipWindowPartitionDelete =
@@ -8620,12 +8615,6 @@ case class RefreshMaterializedViewCommand(
                   executeSqlAt(refinedWindowAffectedSql.getOrElse(sql), idx)
                   val shape = windowCascadeMergeShape.get
                   activateMaterializedWindowKeys(shape, idx)
-                } else if (skipDeleteMerge) {
-                  logInfo(
-                    s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                      "outcome='skip_simple_projection_delete_merge' reason='no_negative_rows'"
-                  )
-                  logSkippedStmt(idx, "merge_skipped")
                 } else if (replaceWithWindowSuffixCascadeCtas) {
                   withPlanTimeBroadcastDisabled {
                     executeSqlAt(windowSuffixSql.get.viewDeltaCtasSql, idx)
