@@ -90,11 +90,23 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     assertMvCorrect(upstream, rankQuery)
     assertMvCorrect(downstream, rankQuery)
 
-    val beforeReplacement = mvDataVersion(downstream)
+    val sourceBeforeOverwrite = DeltaCommitClassifier.latestVersion(spark, "wrcdf_sales")
     sql("INSERT OVERWRITE TABLE wrcdf_sales SELECT 6, 'south', 7")
+    DeltaCommitClassifier.classify(spark, "wrcdf_sales", sourceBeforeOverwrite) shouldBe BatchVerdict.Replace
     RefreshSqlLogCatalog.removeAll(spark)
     refreshMv(upstream)
-    DeltaCommitClassifier.classify(spark, path, version) shouldBe BatchVerdict.Replace
+    queryLog(upstream).exists(_.category == "full_refresh_stmt") shouldBe true
+    DeltaCommitClassifier.classify(spark, path, version) shouldBe BatchVerdict.Mutating
+    refreshMv(downstream)
+    queryLog(downstream).exists(_.category == "full_refresh_stmt") shouldBe false
+    assertMvCorrect(upstream, rankQuery)
+    assertMvCorrect(downstream, rankQuery)
+
+    val beforeReplacement     = mvDataVersion(downstream)
+    val parentBeforeOverwrite = mvDataVersion(upstream)
+    sql(s"INSERT OVERWRITE TABLE delta.`$path` SELECT 'external', 11L, 1")
+    DeltaCommitClassifier.classify(spark, path, parentBeforeOverwrite) shouldBe BatchVerdict.Replace
+    RefreshSqlLogCatalog.removeAll(spark)
     refreshMv(downstream)
     val downstreamLog = queryLog(downstream)
     val writes        = downstreamLog.filter(_.category == "full_refresh_stmt")
@@ -109,8 +121,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     mvDataVersion(downstream) shouldBe beforeReplacement + 1L
     refreshType(downstream) shouldBe RefreshTypeCode.SimpleProjection
 
-    assertMvCorrect(upstream, rankQuery)
-    assertMvCorrect(downstream, rankQuery)
+    assertMvCorrect(downstream, "SELECT 'external' AS region, 11L AS total, 1 AS region_rank")
   }
 
   it("replaces a duplicate and null-containing Delta row bag with one ON false MERGE commit") {
@@ -216,7 +227,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       refreshMv(upstream)
       queryLog(upstream).exists(_.category == "full_refresh_stmt") shouldBe true
       refreshMv(downstream)
-      queryLog(downstream).exists(_.category == "full_refresh_stmt") shouldBe true
+      queryLog(downstream).exists(_.category == "full_refresh_stmt") shouldBe false
       assertMvCorrect(upstream, rankQuery)
       assertMvCorrect(downstream, rankQuery)
     } finally spark.conf.unset(FeatureGate.GlobalWindowCdfMergeEnabledKey)
