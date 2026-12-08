@@ -79,7 +79,7 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
 
     it("maintains a Spark REVERSE lambda under AUTO") {
       val source = "expr_comp_reverse_lambda_source"
-      val mv = "expr_comp_reverse_lambda_mv"
+      val mv     = "expr_comp_reverse_lambda_mv"
       sql(s"CREATE TABLE $source (id INT, tags ARRAY<STRING>) USING DELTA")
       sql(s"INSERT INTO $source VALUES (1, ARRAY('one', 'TWO')), (2, NULL)")
       val query = s"SELECT id, CONCAT_WS(',', TRANSFORM(tags, x -> REVERSE(x))) AS v FROM $source"
@@ -113,7 +113,7 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
 
     it("allows AUTO directional trim around a window expression") {
       val source = "expr_comp_trim_window_source"
-      val mv = "expr_comp_trim_window_mv"
+      val mv     = "expr_comp_trim_window_mv"
       sql(s"CREATE TABLE $source (id INT, g INT, s STRING) USING DELTA")
       sql(s"INSERT INTO $source VALUES (1, 1, 'xabcx'), (2, 1, 'xbbx')")
       val query = s"SELECT id, TRIM(BOTH 'x' FROM MAX(s) OVER (PARTITION BY g)) AS v FROM $source"
@@ -123,13 +123,28 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
 
     it("shares a directional trim between projection and grouping regardless of keyword case") {
       val source = "expr_comp_trim_group_source"
-      val mv = "expr_comp_trim_group_mv"
+      val mv     = "expr_comp_trim_group_mv"
       sql(s"CREATE TABLE $source (id INT, s STRING) USING DELTA")
       sql(s"INSERT INTO $source VALUES (1, 'xax'), (2, 'a'), (3, 'xb')")
       val query = s"SELECT TRIM(BOTH 'x' FROM s) AS k, COUNT(*) AS n FROM $source GROUP BY trim(both 'x' from s)"
       sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
       assertIncremental(mv, RefreshTypeCode.AggregateGroup)
       sql(s"UPDATE $source SET s = 'xbx' WHERE id = 1")
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+    }
+
+    it("keeps an incremental HAVING-only directional trim out of the backing output") {
+      val source = "expr_comp_trim_having_source"
+      val mv     = "expr_comp_trim_having_mv"
+      sql(s"CREATE TABLE $source (id INT, g INT, s STRING) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, 1, 'xxx'), (2, 2, 'xax')")
+      val query = s"""SELECT g, MAX(s) AS mx, COUNT(*) AS n FROM $source
+        |GROUP BY g HAVING TRIM(BOTH 'x' FROM MAX(s)) <> ''""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertIncremental(mv, RefreshTypeCode.AggregateHaving)
+      assertMvCorrect(mv, query)
+      sql(s"UPDATE $source SET s = CASE WHEN id = 1 THEN 'xzx' ELSE 'xxx' END")
       refreshMv(mv)
       assertMvCorrect(mv, query)
     }
