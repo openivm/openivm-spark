@@ -73,6 +73,7 @@ import org.apache.spark.sql.types.{
   DayTimeIntervalType,
   IntegerType,
   LongType,
+  NullType,
   StringType,
   StructField,
   StructType,
@@ -626,7 +627,8 @@ private[spark] object SparkExpressionPrepass {
             s"'$name': ${arraySeed(field.dataType)}"
           }
           .mkString("{", ", ", "}")
-      case other => s"CAST(NULL AS ${OpenIvmCompiler.sparkToDuckdbType(other)})"
+      case NullType => "CAST(NULL AS INTEGER)"
+      case other    => s"CAST(NULL AS ${OpenIvmCompiler.sparkToDuckdbType(other)})"
     }
 
     def quote(name: String): String = "`" + name.replace("`", "``") + "`"
