@@ -6240,11 +6240,7 @@ case class RefreshMaterializedViewCommand(
             s"phase=cdf_change_availability;source_count=${cdfChangeBatches.map(_.baseTable).distinct.size}"
           ) {
             RefreshPerf.timePhase(refreshId, viewLabel, "cdf_change_availability") {
-              CdfChangeAvailability.unavailableReasons(
-                spark,
-                ordinaryCdf,
-                spark.conf.get(CdfChangeAvailability.ParallelSourcesKey, "false").toBoolean
-              )
+              CdfChangeAvailability.unavailableReasons(spark, ordinaryCdf)
             }
           }
       if (cdfRebaselineReasons.nonEmpty) {
