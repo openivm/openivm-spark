@@ -42,6 +42,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   RegExpReplace,
   Sequence,
   String2TrimExpression,
+  WindowExpression,
   StringTrim,
   SubqueryExpression,
   TimestampAdd,
@@ -476,7 +477,7 @@ private[spark] object SparkExpressionPrepass {
       })
 
     def target(expr: Expression): Option[ResultType] = expr match {
-      case _: String2TrimExpression                                            => Some(Text)
+      case trim: String2TrimExpression if !trim.exists(_.isInstanceOf[WindowExpression]) => Some(Text)
       case _: RLike                                                            => Some(Boolean)
       case like: Like if needsSparkPattern(like, like.right, like.escapeChar)  => Some(Boolean)
       case like: ILike if needsSparkPattern(like, like.right, like.escapeChar) => Some(Boolean)
