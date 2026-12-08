@@ -4,7 +4,7 @@ import io.delta.tables.DeltaTable
 import org.apache.spark.sql.{AnalysisException, Encoders}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.commands.MvDryCompile
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshPolicy, RefreshTypeCode}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 /** Integration coverage for `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ...`
@@ -142,6 +142,23 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
       sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY AUTO AS $query")
       val id   = spark.sessionState.sqlParser.parseTableIdentifier(name)
       val meta = MvCatalog.lookup(spark, id).get
+      meta.refreshTypeName shouldBe RefreshTypeCode.FullRefreshName
+      meta.properties.get(MvMetadata.RefreshReasonKey) shouldBe Some("no_real_delta")
+      refreshMv(name)
+      assertMvCorrect(name, query)
+    }
+
+    it("switches a FULL source-free moving calendar to AUTO without an incremental compile") {
+      val name  = "srs_transition_calendar"
+      val query = "SELECT EXPLODE(SEQUENCE(CURRENT_DATE(), DATE_ADD(CURRENT_DATE(), 2), INTERVAL 1 DAY)) AS day"
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY FULL AS $query")
+      intercept[AnalysisException] {
+        sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY INCREMENTAL STRICT")
+      }.getMessage should include("no_real_delta")
+      sql(s"ALTER MATERIALIZED VIEW $name SET REFRESH POLICY AUTO")
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(name)
+      val meta = MvCatalog.lookup(spark, id).get
+      meta.refreshPolicy shouldBe RefreshPolicy.Auto
       meta.refreshTypeName shouldBe RefreshTypeCode.FullRefreshName
       meta.properties.get(MvMetadata.RefreshReasonKey) shouldBe Some("no_real_delta")
       refreshMv(name)
