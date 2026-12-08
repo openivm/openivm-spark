@@ -1174,9 +1174,13 @@ object OpenIvmCompiler {
     "openivm_old_snapshot_",
     "openivm_recompute_",
     "openivm_repair_rows_",
+    "openivm_run_affected_",
+    "openivm_run_bounds_",
     "openivm_run_fallback_",
     "openivm_run_fast_",
     "openivm_run_result_",
+    "openivm_run_state_",
+    "openivm_run_suffix_",
     "openivm_sp_net_",
     "openivm_src_"
   )

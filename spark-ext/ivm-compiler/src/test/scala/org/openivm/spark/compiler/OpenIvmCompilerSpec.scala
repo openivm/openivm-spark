@@ -193,6 +193,15 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       "JOIN openivm_run_result_mv r ON true JOIN memory.main.orders s ON true"
   }
 
+  it should "normalize every native running-window stage and preserve its references" in {
+    val key = "__openivm_mv_6d656d6f7279_6d61696e_6d76_"
+    def program(view: String): String =
+      s"""CREATE OR REPLACE TEMP TABLE openivm_run_bounds_$view AS SELECT * FROM openivm_run_affected_$view;
+         |CREATE OR REPLACE TEMP TABLE openivm_run_suffix_$view AS SELECT * FROM openivm_run_state_$view;
+         |DROP TABLE IF EXISTS openivm_run_bounds_$view;""".stripMargin
+    OpenIvmCompiler.normalizeNativeViewObjects(program(key), key, "mv") shouldBe program("mv")
+  }
+
   it should "restore only generated object names when a source column ends with the planning alias" in {
     val alias    = "__openivm_planning_mv_0"
     val column   = s"openivm_metric$alias"
