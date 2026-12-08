@@ -29,14 +29,16 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     s"($epoch + CAST(UNNEST(GENERATE_SERIES(${days(lo)}, ${days(hi)}, 1)) AS INTEGER))"
   }
 
-  def encode(args: Seq[String], result: ResultType)(render: Seq[String] => String): String = {
+  def encode(args: Seq[String], result: ResultType, publicationHaving: Boolean = false)(
+      render: Seq[String] => String
+  ): String = {
     require(args.nonEmpty, "A marker must carry at least one argument")
     require(!opaque || !args.exists(hasStructConstructor), "Opaque marker struct arguments must be flattened")
     val id = prefix + markers.size + "__"
-    markers.put(id, Marker(args.size, result, render))
+    markers.put(id, Marker(args.size, result, publicationHaving, render))
     if (opaque) {
       val seed = result match {
-        case Text                 => "CAST(NULL AS STRING)"
+        case Text => "CAST(NULL AS STRING)"
         // Native Spark serialization does not support a typed NULL BLOB cast.
         case Binary               => "encode('')"
         case Integer              => "CAST(NULL AS INTEGER)"
@@ -176,7 +178,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
                   val seed = call.args(1).replaceAll("\\s+", "").toUpperCase(java.util.Locale.ROOT)
                   val allowed = marker.result match {
                     case Text      => Set("CAST(NULLASVARCHAR)", "CAST(NULLASSTRING)").contains(seed)
-                    case Binary => Set("ENCODE('')", "''::BLOB", "CAST(''ASBLOB)", "CAST(''ASBINARY)").contains(seed)
+                    case Binary    => Set("ENCODE('')", "''::BLOB", "CAST(''ASBLOB)", "CAST(''ASBINARY)").contains(seed)
                     case Integer   => Set("CAST(NULLASINTEGER)", "CAST(NULLASINT)").contains(seed)
                     case Long      => Set("CAST(NULLASBIGINT)").contains(seed)
                     case Boolean   => Set("CAST(NULLASBOOLEAN)").contains(seed)
@@ -228,8 +230,10 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     out
   }
 
-  def requireAllSeen(): Unit = {
-    val missing = markers.keySet.diff(seen)
+  def requireAllSeen(excludePublicationHaving: Boolean = false): Unit = {
+    val missing = markers.iterator.collect {
+      case (id, marker) if !seen.contains(id) && !(excludePublicationHaving && marker.publicationHaving) => id
+    }.toVector
     if (missing.nonEmpty)
       throw new IllegalStateException(s"Native compiler lost ${missing.size} Spark expression marker(s)")
   }
@@ -295,7 +299,12 @@ private[compiler] object SparkExpressionMarker {
   final case class Struct(seed: String)         extends ResultType
   final case class GeneratorArray(seed: String) extends ResultType
 
-  private final case class Marker(arity: Int, result: ResultType, render: Seq[String] => String)
+  private final case class Marker(
+      arity: Int,
+      result: ResultType,
+      publicationHaving: Boolean,
+      render: Seq[String] => String
+  )
   private final case class Call(end: Int, args: Seq[String])
   private def normalizeDateGeneratorStep(sql: String): String =
     sql.replaceAll("\\s+", "").toLowerCase(java.util.Locale.ROOT)
