@@ -2227,6 +2227,12 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       SparkRefreshRewriter.hasRealDelta(bareInsertSql, viewLogicalName) shouldBe true
     }
 
+    it("recognizes a real delta with a trailing empty UNION arm") {
+      val sql = "INSERT INTO openivm_delta_mv_r SELECT * FROM openivm_delta_src " +
+        "UNION ALL SELECT NULL WHERE FALSE"
+      SparkRefreshRewriter.hasRealDelta(sql, viewLogicalName) shouldBe true
+    }
+
     it("returns false for an empty-placeholder delta (NULL WHERE false — multi-source JOIN)") {
       val placeholderSql =
         """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
