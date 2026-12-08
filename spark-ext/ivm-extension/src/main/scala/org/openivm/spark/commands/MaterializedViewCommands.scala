@@ -2699,6 +2699,8 @@ private[commands] object MvCommandHelper {
   def extractTopKViewSpec(spark: SparkSession, querySql: String): TopKViewSpec = {
     try {
       val parsed = spark.sessionState.sqlParser.parsePlan(querySql)
+      if (SparkExpressionPrepass.withoutTopLevelLocalSort(querySql, parsed) != querySql)
+        return TopKViewSpec(detected = false, suffixSql = None)
 
       var detected           = false
       var unsupportedWrapper = false
