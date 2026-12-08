@@ -18,6 +18,34 @@ abstract class NamedStructAggregateScenarios extends IvmParitySpecBase("named-st
     "spark.sql.legacy.sizeOfNull"                                     -> "true"
   )
 
+  it("expands a MAX_BY row and refreshes struct aggregates with Spark semantics") {
+    sql("CREATE TABLE nsagg_row_src (grp STRING, id INT, Odd_Name STRING, ts TIMESTAMP) USING DELTA")
+    sql("""INSERT INTO nsagg_row_src VALUES
+      |('a', 1, NULL, TIMESTAMP '2024-01-01'), ('a', 2, 'old', TIMESTAMP '2024-01-02'),
+      |('b', 3, 'kept', TIMESTAMP '2024-01-03')""".stripMargin)
+    val queries = Seq(
+      "nsagg_expanded_mv" -> """SELECT last_known.* FROM (
+        |  SELECT MAX_BY(STRUCT(*), ts) AS last_known FROM nsagg_row_src GROUP BY grp
+        |) AS latest""".stripMargin,
+      "nsagg_max_mv" -> """SELECT grp, MAX(NAMED_STRUCT('start', ts, 'value', Odd_Name)) AS last,
+        |COUNT(DISTINCT NAMED_STRUCT('id', id, 'value', Odd_Name)) AS unique_rows
+        |FROM nsagg_row_src GROUP BY grp""".stripMargin,
+      "nsagg_hash_mv" -> """SELECT a.id, SHA2(TO_JSON(NAMED_STRUCT('id', a.id, 'value', a.Odd_Name, 'ts', a.ts),
+        |MAP('ignoreNullFields', 'false')), 256) AS version_id FROM nsagg_row_src a""".stripMargin
+    )
+    queries.foreach { case (name, query) =>
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(name, query)
+    }
+    sql("INSERT INTO nsagg_row_src VALUES ('a', 4, 'new', TIMESTAMP '2024-01-04')")
+    sql("UPDATE nsagg_row_src SET Odd_Name = 'updated' WHERE id = 1")
+    sql("DELETE FROM nsagg_row_src WHERE id = 2")
+    queries.foreach { case (name, query) =>
+      refreshMv(name)
+      assertMvCorrect(name, query)
+    }
+  }
+
   it("maintains named struct values with scalar and nullable nested ordering keys") {
     sql("CREATE TABLE nsagg_source (grp STRING, id INT, name STRING, ts TIMESTAMP) USING DELTA")
     sql("""INSERT INTO nsagg_source VALUES
