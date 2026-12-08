@@ -3899,25 +3899,28 @@ case class CreateMaterializedViewCommand(
       }
     }
 
+    lazy val fullQuery = MvCommandHelper.pathBindUserFullQuery(
+      name,
+      originalQueryText,
+      pinBinding,
+      qualNames,
+      pinBinding.resolvedPins
+    )
     profile.timeStep("create_validate_refresh_sql") {
-      val program =
-        if (effectiveRefreshType == RefreshTypeCode.FullRefresh)
-          Seq(s"INSERT OVERWRITE TABLE ${sqlIdent(name)} $originalQueryText")
-        else
-          MvDryCompile.dryRewrite(
-            spark,
-            name,
-            location,
-            compiled,
-            classification,
-            topKViewSpec,
-            originalQueryText,
-            qualSchemas,
-            pinBinding.friendlyByShort,
-            pinBinding.resolvedPins,
-            expressionBridge,
-            createCompileRequest
-          )
+      val program = MvDryCompile.dryRewrite(
+        spark,
+        name,
+        location,
+        compiled,
+        classification,
+        topKViewSpec,
+        originalQueryText,
+        qualSchemas,
+        pinBinding.friendlyByShort,
+        pinBinding.resolvedPins,
+        expressionBridge,
+        fullQuery
+      )
       MvDryCompile.validateRefreshStatements(spark, name, program)
     }
 
@@ -3925,14 +3928,7 @@ case class CreateMaterializedViewCommand(
     // can legitimately use openivm_* names, while native maintenance adds counts,
     // join keys and null state that must never become public result columns.
     val viewBodySql =
-      if (effectiveRefreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty)
-        MvCommandHelper.pathBindUserFullQuery(
-          name,
-          originalQueryText,
-          pinBinding,
-          qualNames,
-          pinBinding.resolvedPins
-        )
+      if (effectiveRefreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty) fullQuery
       else sparkInitialLoadSql
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
       spark.sql(viewBodySql).queryExecution.analyzed
