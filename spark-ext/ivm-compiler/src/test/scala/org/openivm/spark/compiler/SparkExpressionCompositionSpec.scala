@@ -69,4 +69,14 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
       )
     )
   }
+
+  it should "restore Spark trim directions and the original trim character expressions" in {
+    compile(
+      """SELECT g, REGEXP_REPLACE(TRIM('_' FROM LOWER(REGEXP_REPLACE(s, '[^a-zA-Z0-9_]', '_'))), '__+', '_') AS os,
+        |TRIM(BOTH 'x' FROM s) AS both_ends, TRIM(LEADING FROM s) AS leading_space,
+        |TRIM(TRAILING 'xy' FROM s) AS trailing_ends FROM src""".stripMargin,
+      "SIMPLE_PROJECTION",
+      Seq("trim('_' from lower(", "trim(both 'x' from ", "trim(leading from ", "trim(trailing 'xy' from ")
+    )
+  }
 }

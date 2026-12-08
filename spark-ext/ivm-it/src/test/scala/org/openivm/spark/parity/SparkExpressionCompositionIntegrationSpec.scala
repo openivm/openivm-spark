@@ -76,6 +76,27 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
       assertMvCorrect(mv, query)
     }
 
+    it("incrementally maintains Spark directional trim and OS normalization") {
+      sql("CREATE TABLE expr_comp_trim_source (id INT, os_name STRING, os_sku STRING, chars STRING) USING DELTA")
+      sql("""INSERT INTO expr_comp_trim_source VALUES
+        | (1, ' _Linux_ ', 'Enterprise!?', '_'), (2, 'xyLinuxxy', '', 'xy'), (3, NULL, NULL, NULL)""".stripMargin)
+      val query = """SELECT id, REGEXP_REPLACE(TRIM('_' FROM LOWER(REGEXP_REPLACE(CONCAT(
+        | COALESCE(NULLIF(TRIM(os_name), ''), 'unknown'), '_', COALESCE(NULLIF(TRIM(os_sku), ''), 'Unknown')
+        | ), '[^a-zA-Z0-9_]', '_'))), '__+', '_') AS os,
+        | TRIM(BOTH chars FROM os_name) AS both_ends, TRIM(LEADING FROM os_name) AS leading_space,
+        | TRIM(TRAILING chars FROM os_name) AS trailing_ends FROM expr_comp_trim_source""".stripMargin
+      val mv = "expr_comp_trim_mv"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertIncremental(mv, RefreshTypeCode.SimpleProjection)
+      assertMvCorrect(mv, query)
+      sql("UPDATE expr_comp_trim_source SET os_name = 'xxNewyy', chars = 'xy' WHERE id = 1")
+      sql("DELETE FROM expr_comp_trim_source WHERE id = 2")
+      sql("INSERT INTO expr_comp_trim_source VALUES (4, ' __New__ ', 'RELEASE', '_')")
+      refreshMv(mv)
+      assertIncremental(mv, RefreshTypeCode.SimpleProjection)
+      assertMvCorrect(mv, query)
+    }
+
     it("incrementally maintains Spark expressions around native aggregates") {
       sql("CREATE TABLE expr_comp_aggregate_source (id INT, g INT, s STRING) USING DELTA")
       sql("INSERT INTO expr_comp_aggregate_source VALUES (1, 1, 'ABC'), (2, 1, 'XYZ'), (3, 2, NULL)")

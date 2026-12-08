@@ -395,6 +395,10 @@ The `filter` and `transform` text-array lambdas used for token normalization
 stay in Spark SQL, including their `concat_ws` consumer. Only captured input
 columns participate in native planning; lambda-local names stay lexical.
 
+Spark `TRIM` with `FROM`, including explicit `BOTH`, `LEADING`, and
+`TRAILING` directions, also stays in Spark. The bridge keeps the original
+trim characters and direction when restoring the SQL.
+
 ### 6.3 Why macros do not overload by arity
 
 DuckDB macros do not overload by arity.
