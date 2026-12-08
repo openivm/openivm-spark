@@ -111,6 +111,16 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
       assertMvCorrect(mv, query)
     }
 
+    it("allows AUTO directional trim around a window expression") {
+      val source = "expr_comp_trim_window_source"
+      val mv = "expr_comp_trim_window_mv"
+      sql(s"CREATE TABLE $source (id INT, g INT, s STRING) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, 1, 'xabcx'), (2, 1, 'xbbx')")
+      val query = s"SELECT id, TRIM(BOTH 'x' FROM MAX(s) OVER (PARTITION BY g)) AS v FROM $source"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY AUTO AS $query")
+      assertMvCorrect(mv, query)
+    }
+
     it("incrementally maintains Spark expressions around native aggregates") {
       sql("CREATE TABLE expr_comp_aggregate_source (id INT, g INT, s STRING) USING DELTA")
       sql("INSERT INTO expr_comp_aggregate_source VALUES (1, 1, 'ABC'), (2, 1, 'XYZ'), (3, 2, NULL)")
