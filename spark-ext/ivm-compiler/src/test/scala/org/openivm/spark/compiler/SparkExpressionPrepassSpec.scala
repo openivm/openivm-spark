@@ -18,12 +18,18 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
 
     val unchanged = Seq(
       body + sort + " LIMIT 2",
+      body + sort + " LIMIT ALL",
       body + sort + " OFFSET 1",
       body + "\nORDER BY id",
       "SELECT id FROM (SELECT id FROM src SORT BY id LIMIT 2)"
     )
     unchanged.foreach { sql =>
       SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql shouldBe sql
+    }
+
+    if (org.apache.spark.SPARK_VERSION.startsWith("4.")) {
+      val pipe = "FROM src |> /* pipe sorting is not an ordinary result clause */ SORT BY id"
+      SparkExpressionPrepass.prepare(pipe, caseSensitive = false).sql shouldBe pipe
     }
   }
 
