@@ -53,4 +53,15 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
       Seq("'/')[1]", "'-')[1]", "')[0]", "lower(split(", "element_at(split(regexp_replace(", "element_at(from_json(")
     )
   }
+
+  it should "restore higher-order lambda bodies without treating bound names as native columns" in {
+    compile(
+      """SELECT g, CONCAT_WS(' ', TRANSFORM(FILTER(SPLIT(REGEXP_REPLACE(s, '[_-]+', ' '), '\\s+'),
+        | w -> LENGTH(w) > 0), w -> CASE WHEN w RLIKE '^[A-Z]+$' THEN w
+        | WHEN LENGTH(w) = 1 THEN UPPER(w) ELSE CONCAT(UPPER(SUBSTR(w, 1, 1)), LOWER(SUBSTR(w, 2))) END)) AS v
+        | FROM src""".stripMargin,
+      "SIMPLE_PROJECTION",
+      Seq("transform(filter(split(regexp_replace(", "w -> length(w) > 0", "w -> case when w rlike", "lower(substr(w, 2))")
+    )
+  }
 }

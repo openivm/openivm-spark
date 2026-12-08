@@ -391,6 +391,10 @@ bridge restores zero-based brackets and one-based `element_at` separately
 in the initial load and refresh SQL, preserving their distinct ANSI errors
 and keeping regex `split` and JSON parsing in Spark.
 
+The `filter` and `transform` text-array lambdas used for token normalization
+stay in Spark SQL, including their `concat_ws` consumer. Only captured input
+columns participate in native planning; lambda-local names stay lexical.
+
 ### 6.3 Why macros do not overload by arity
 
 DuckDB macros do not overload by arity.

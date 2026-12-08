@@ -53,6 +53,29 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
       assertMvCorrect(mv, query)
     }
 
+    it("incrementally maintains token normalization with scoped Spark lambdas") {
+      sql("CREATE TABLE expr_comp_lambda_source (id INT, token STRING, suffix STRING) USING DELTA")
+      sql("""INSERT INTO expr_comp_lambda_source VALUES
+        | (1, 'API_http--client', '!'), (2, 'a__SLOW_test', '?'), (3, NULL, NULL), (4, '', '')""".stripMargin)
+      val query = """SELECT id,
+        | CASE WHEN token IS NULL OR TRIM(token) = '' THEN '' ELSE CONCAT_WS(' ',
+        | TRANSFORM(FILTER(SPLIT(REGEXP_REPLACE(token, '[_-]+', ' '), '\\s+'), w -> LENGTH(w) > 0),
+        | w -> CASE WHEN w RLIKE '^[A-Z]+$' THEN w WHEN LENGTH(w) = 1 THEN UPPER(w)
+        | ELSE CONCAT(UPPER(SUBSTR(w, 1, 1)), LOWER(SUBSTR(w, 2))) END)) END AS normalized_token,
+        | TRANSFORM(SPLIT(token, '_'), w -> CONCAT(w, suffix)) AS captured_suffix
+        | FROM expr_comp_lambda_source""".stripMargin
+      val mv = "expr_comp_lambda_mv"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertIncremental(mv, RefreshTypeCode.SimpleProjection)
+      assertMvCorrect(mv, query)
+      sql("UPDATE expr_comp_lambda_source SET suffix = '-', token = 'NEW--a_b' WHERE id = 1")
+      sql("DELETE FROM expr_comp_lambda_source WHERE id = 2")
+      sql("INSERT INTO expr_comp_lambda_source VALUES (5, 'next_API', '!')")
+      refreshMv(mv)
+      assertIncremental(mv, RefreshTypeCode.SimpleProjection)
+      assertMvCorrect(mv, query)
+    }
+
     it("incrementally maintains Spark expressions around native aggregates") {
       sql("CREATE TABLE expr_comp_aggregate_source (id INT, g INT, s STRING) USING DELTA")
       sql("INSERT INTO expr_comp_aggregate_source VALUES (1, 1, 'ABC'), (2, 1, 'XYZ'), (3, 2, NULL)")
