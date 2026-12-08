@@ -6315,19 +6315,6 @@ case class RefreshMaterializedViewCommand(
           canConsumeCdfWithoutWrite && FeatureGate.noopFastExitEnabled(spark) &&
           cdfBatchVerdicts.values.forall(_ == BatchVerdict.Noop)
         ) Some("noop_fast_exit")
-        else if (
-          canConsumeCdfWithoutWrite && FeatureGate.publicCdfNoWriteEnabled(spark) &&
-          meta.refreshType == RefreshTypeCode.SimpleProjection && meta.sourceTables.size == 1 &&
-          preparedSourceAdvance.isEmpty && sourceVersionAdvance.isEmpty && refreshPinnedIdentities.isEmpty &&
-          !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && cdfRebaselineReasons.isEmpty &&
-          cdfChangeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
-          meta.sourceTables.head == cdfChangeBatches.head.baseTable &&
-          cdfBatchVerdicts.get(cdfChangeBatches.head.baseTable).exists { verdict =>
-            profile.timeStep("public_cdf_no_write_proof", s"verdict=$verdict") {
-              PublicCdfNoWrite.provesCancellation(spark, meta, cdfChangeBatches.head, verdict)
-            }
-          }
-        ) Some("public_cdf_no_write")
         // An upstream MV that rewrites whole partitions (REPLACE WHERE, delete +
         // reinsert) publishes every rewritten row through CDF even when its content
         // is unchanged. When the signed CDF rows of every source cancel exactly, all
