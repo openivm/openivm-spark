@@ -552,8 +552,11 @@ private[spark] object SparkExpressionPrepass {
       def emptyAsNullArray(array: String): String = s"IF(SIZE($array) > 0, $array, ARRAY(NULL))"
       def marker(inputs: Seq[Expression], array: ArrayType)(render: Seq[String] => String): String = {
         val args = mutable.ArrayBuffer.empty[String]
-        val bodies =
-          inputs.map(input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, e => e.sql))
+        val bodies = inputs.map {
+          case lit: Literal if lit.origin.startIndex.isEmpty || lit.origin.stopIndex.isEmpty =>
+            (_: Seq[String]) => lit.sql
+          case input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, e => e.sql)
+        }
         markers.encode(if (args.isEmpty) Seq("0") else args.toSeq, GeneratorArray(arraySeed(array))) { emitted =>
           val sparkArray = render(bodies.map(_(emitted)))
           if (outer) emptyAsNullArray(sparkArray) else sparkArray
