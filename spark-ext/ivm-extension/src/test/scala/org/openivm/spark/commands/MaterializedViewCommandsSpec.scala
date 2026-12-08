@@ -73,15 +73,15 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
   private var spark: SparkSession = _
 
   it("matches a legacy bare parent by Delta identity regardless of the current database") {
-    val db = "cmds_legacy_parent_db"
-    val parent = "cmds_legacy_parent"
+    val db        = "cmds_legacy_parent_db"
+    val parent    = "cmds_legacy_parent"
     val qualified = s"$db.$parent"
-    val original = spark.catalog.currentDatabase
+    val original  = spark.catalog.currentDatabase
     spark.sql(s"CREATE DATABASE $db").collect()
     spark.sql(s"CREATE TABLE $qualified USING DELTA AS SELECT 1 AS id").collect()
     spark.sql(s"CREATE TABLE default.$parent USING DELTA AS SELECT 2 AS id").collect()
     val parentTable = DeltaTable.forName(spark, qualified)
-    val detail = parentTable.detail().head()
+    val detail      = parentTable.detail().head()
     val legacy = MvMetadata(
       name = TableIdentifier(parent),
       querySql = "SELECT 1 AS id",

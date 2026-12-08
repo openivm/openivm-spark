@@ -31,9 +31,9 @@ import scala.util.control.NonFatal
   * its rows can depend on, recorded after each recompute.
   */
 private[commands] object FullSourceSnapshot {
-  val Key          = "_ivm_full_source_snapshot"
+  val Key               = "_ivm_full_source_snapshot"
   val StaticSettingsKey = "_ivm_static_settings"
-  private val json = new ObjectMapper()
+  private val json      = new ObjectMapper()
 
   final case class Source(name: String, path: String, tableId: String, version: Long)
   final case class Snapshot(settings: String, sources: Seq[Source])
