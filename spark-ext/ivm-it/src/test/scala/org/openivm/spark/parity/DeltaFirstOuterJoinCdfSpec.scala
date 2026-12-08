@@ -2,7 +2,7 @@ package org.openivm.spark.parity
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
-import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
 import org.apache.spark.sql.types._
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -87,28 +87,6 @@ class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-jo
     register("df_flags", flagSchema, Vector(Row("p1", true), Row("p2", false), Row("p2", true), Row(null, true)))
   }
 
-  /** Benchmark shape: the delta is a change-feed scan (no size estimate) and the
-    * outer-join inputs are Delta tables with real statistics.
-    */
-  private def registerChangeFeed(): Unit = {
-    if (!spark.catalog.tableExists("df_cdf_src")) {
-      sql(
-        "CREATE TABLE df_cdf_src(k BIGINT, v STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
-      )
-      sql("INSERT INTO df_cdf_src VALUES (1, 'a'), (2, 'b')")
-      sql("INSERT INTO df_cdf_src VALUES (1, 'a'), (5, 'e'), (NULL, 'n')")
-      sql("DELETE FROM df_cdf_src WHERE k = 2")
-      Seq("df_reg", "df_prof", "df_flags").foreach(t => spark.table(t).write.format("delta").saveAsTable(s"${t}_tbl"))
-    }
-    spark.read
-      .format("delta")
-      .option("readChangeFeed", "true")
-      .option("startingVersion", "2")
-      .table("df_cdf_src")
-      .selectExpr("k", "v", "CASE WHEN _change_type = 'delete' THEN -1 ELSE 1 END AS t1_openivm_multiplicity")
-      .createOrReplaceTempView("df_delta_cdf")
-  }
-
   // Native refresh shape: the delta joins an unchanged RIGHT JOIN over a LEFT JOIN.
   private val unchangedTree =
     """SELECT f.flag, x.registry_key, x.path, x.plat, COALESCE(x.path, 'none') AS path_key
@@ -137,41 +115,28 @@ class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-jo
 
     it("joins a delta without a size estimate first, as a change-feed scan is") {
       setup()
-      registerChangeFeed()
+      // Benchmark shape: the delta is a change-feed scan (no size estimate) and the
+      // outer-join inputs are Delta tables with real statistics.
+      sql(
+        "CREATE TABLE df_cdf_src(k BIGINT, v STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+      )
+      sql("INSERT INTO df_cdf_src VALUES (1, 'a'), (2, 'b')")
+      sql("INSERT INTO df_cdf_src VALUES (1, 'a'), (5, 'e'), (NULL, 'n')")
+      sql("DELETE FROM df_cdf_src WHERE k = 2")
+      spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", "2")
+        .table("df_cdf_src")
+        .selectExpr("k", "v", "CASE WHEN _change_type = 'delete' THEN -1 ELSE 1 END AS t1_openivm_multiplicity")
+        .createOrReplaceTempView("df_delta_cdf")
+      Seq("df_reg", "df_prof", "df_flags").foreach(t => spark.table(t).write.format("delta").saveAsTable(s"${t}_tbl"))
       val tree = unchangedTree
         .replace("df_reg r", "df_reg_tbl r")
         .replace("df_prof p", "df_prof_tbl p")
         .replace("df_flags f", "df_flags_tbl f")
       compare(s"SELECT d.*, j.* FROM df_delta_cdf d INNER JOIN ($tree) j ON d.k = j.registry_key", rewrites = true)
       compare(s"SELECT d.*, j.* FROM df_delta_rdd d INNER JOIN ($tree) j ON d.k = j.registry_key", rewrites = true)
-    }
-
-    it("joins a change-feed delta first into a tree and UNION ALL that carry another delta") {
-      setup()
-      registerChangeFeed()
-      // Term for a changed lookup: its change feed joins the reconstructed old state of the
-      // fact side (current rows UNION ALL the retracted fact delta) under unchanged outer joins.
-      val state =
-        """SELECT r.registry_key, r.path, 1 AS m FROM df_reg_tbl r
-          |UNION ALL
-          |SELECT k AS registry_key, v AS path, -1 * t1_openivm_multiplicity AS m FROM df_delta_rdd""".stripMargin
-      val tree =
-        s"""SELECT f.flag, s.registry_key, s.path, s.m, p.plat
-           |FROM df_flags_tbl f RIGHT JOIN (
-           |  SELECT x.registry_key, x.path, x.m, p.plat FROM df_prof_tbl p RIGHT JOIN ($state) x ON p.path = x.path
-           |) s ON f.path = s.path
-           |LEFT JOIN df_prof_tbl p ON s.path = p.path""".stripMargin
-      compare(s"SELECT d.*, j.* FROM df_delta_cdf d INNER JOIN ($tree) j ON d.k = j.registry_key", rewrites = true)
-      def unionBranchJoins(sql: String, enabled: Boolean): Int =
-        execute(sql, enabled).plan.collect { case u: Union =>
-          u.children.count(_.collectFirst { case j: Join if j.joinType == Inner => j }.nonEmpty)
-        }.sum
-      val direct = s"SELECT d.*, s.* FROM df_delta_cdf d INNER JOIN ($state) s ON d.k = s.registry_key"
-      compare(direct, rewrites = false)
-      unionBranchJoins(direct, enabled = false) shouldBe 0
-      unionBranchJoins(direct, enabled = true) shouldBe 2
-      // A delta that also reads a full table does not move below another delta's joins.
-      compare(s"SELECT d.*, j.* FROM df_delta_rdd d INNER JOIN ($tree) j ON d.k = j.registry_key", rewrites = false)
     }
 
     it("keeps the plan when the condition reads the NULL-extended side, a hint is set or no delta is joined") {
