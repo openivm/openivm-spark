@@ -16,6 +16,7 @@ abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-gen
       |(3, NULL, NULL)""".stripMargin)
     val queries = Seq(
       s"SELECT f.id, EXPLODE(f.items) AS item FROM $source f",
+      s"SELECT f.id, EXPLODE_OUTER(f.items) AS item FROM $source f",
       s"""SELECT f.id, EXPLODE(TRANSFORM(
         |  SEQUENCE(TO_DATE(f.file_at), TO_DATE(f.file_at + INTERVAL 30 MINUTES)),
         |  day -> CAST(DATE_FORMAT(day, 'yyyyMMdd') AS INT))) AS item FROM $source f""".stripMargin
