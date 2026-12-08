@@ -3032,8 +3032,20 @@ private[commands] object MvCommandHelper {
       sources: Seq[String],
       views: Seq[MvMetadata]
   ): Map[String, MvMetadata] = {
-    val byName = views.iterator.map(m => qualifiedSourceKey(spark, metaName(m.name)) -> m).toMap
-    sources.iterator.flatMap(source => byName.get(qualifiedSourceKey(spark, source)).map(source -> _)).toMap
+    def nameKey(name: String): String =
+      if (spark.sessionState.conf.caseSensitiveAnalysis) name else name.toLowerCase(java.util.Locale.ROOT)
+    val (qualifiedViews, legacyViews) = views.partition(_.name.database.nonEmpty)
+    val qualified = qualifiedViews.iterator.map(m => qualifiedSourceKey(spark, metaName(m.name)) -> m).toMap
+    val legacy    = legacyViews.iterator.map(m => nameKey(m.name.table) -> m).toMap
+    sources.iterator.flatMap { source =>
+      qualified.get(qualifiedSourceKey(spark, source)).orElse {
+        if (legacy.isEmpty) None
+        else {
+          val id = MvCatalog.qualifiedName(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+          legacy.get(nameKey(id.table)).filter(meta => MvCatalog.legacyMatches(spark, id, meta).contains(true))
+        }
+      }.map(source -> _)
+    }.toMap
   }
 
   private[commands] def qualifiedSourceKey(spark: SparkSession, name: String): String = {

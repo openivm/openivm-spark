@@ -72,6 +72,37 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
 
   private var spark: SparkSession = _
 
+  it("matches a legacy bare parent by Delta identity regardless of the current database") {
+    val db = "cmds_legacy_parent_db"
+    val parent = "cmds_legacy_parent"
+    val qualified = s"$db.$parent"
+    val original = spark.catalog.currentDatabase
+    spark.sql(s"CREATE DATABASE $db").collect()
+    spark.sql(s"CREATE TABLE $qualified USING DELTA AS SELECT 1 AS id").collect()
+    spark.sql(s"CREATE TABLE default.$parent USING DELTA AS SELECT 2 AS id").collect()
+    val parentTable = DeltaTable.forName(spark, qualified)
+    val detail = parentTable.detail().head()
+    val legacy = MvMetadata(
+      name = TableIdentifier(parent),
+      querySql = "SELECT 1 AS id",
+      refreshType = RefreshTypeCode.SimpleProjection,
+      refreshTypeName = "SIMPLE_PROJECTION",
+      lastVersion = 0L,
+      sourceTables = Seq.empty,
+      sourceSchemaFingerprint = "",
+      location = detail.getAs[String]("location"),
+      createdAt = Timestamp.from(Instant.EPOCH),
+      properties = Map(MvMetadata.TargetDeltaTableIdKey -> detail.getAs[String]("id"))
+    )
+    try {
+      Seq(db, "default").foreach { current =>
+        spark.catalog.setCurrentDatabase(current)
+        MvCommandHelper.upstreamMvsByQualifiedSource(spark, Seq(qualified, s"default.$parent"), Seq(legacy)) shouldBe
+          Map(qualified -> legacy)
+      }
+    } finally spark.catalog.setCurrentDatabase(original)
+  }
+
   describe("telemetry source-version resolution") {
     it("does not enumerate the catalog when every source has a valid known version") {
       var enumerations = 0
