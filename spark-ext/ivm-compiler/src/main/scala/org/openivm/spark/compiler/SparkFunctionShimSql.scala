@@ -1878,7 +1878,7 @@ private[compiler] object SparkFunctionShimSql {
     sql.length
   }
 
-  private def consumeDoubleQuoted(sql: String, start: Int): Int = {
+  private[compiler] def consumeDoubleQuoted(sql: String, start: Int): Int = {
     var i = start + 1
     while (i < sql.length) {
       if (sql.charAt(i) == '"') {

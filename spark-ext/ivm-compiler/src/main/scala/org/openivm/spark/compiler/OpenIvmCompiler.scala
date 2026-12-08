@@ -589,6 +589,10 @@ class OpenIvmCompiler private (
           val litEnd = SparkFunctionShimSql.consumeSparkSingleQuoted(sql, i)
           out ++= sql.substring(i, litEnd)
           i = litEnd
+        case '"' =>
+          val end = SparkFunctionShimSql.consumeDoubleQuoted(sql, i)
+          out ++= sql.substring(i, end)
+          i = end
         case '`' =>
           val ident = new StringBuilder
           i += 1
