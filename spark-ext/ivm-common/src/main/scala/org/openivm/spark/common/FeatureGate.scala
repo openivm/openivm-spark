@@ -411,8 +411,6 @@ object FeatureGate {
     */
   val WindowSinglePassReplaceEnabledKey: String = "spark.openivm.refresh.windowSinglePassReplace.enabled"
 
-  val GlobalWindowCdfMergeEnabledKey: String = "spark.openivm.refresh.globalWindowCdfMerge.enabled"
-
   val GuardResolutionReuseEnabledKey: String = "spark.openivm.refresh.guardResolutionReuse.enabled"
 
   /** Reuse a materialized affected-partition key set plus the persisted signed
@@ -758,12 +756,6 @@ object FeatureGate {
 
   def windowSinglePassReplaceEnabled(spark: SparkSession): Boolean =
     windowSinglePassReplaceEnabled(spark.sparkContext.getConf)
-
-  def globalWindowCdfMergeEnabled(spark: SparkSession): Boolean =
-    spark.conf
-      .getOption(GlobalWindowCdfMergeEnabledKey)
-      .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, GlobalWindowCdfMergeEnabledKey, default = false))
 
   def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
     spark.conf.get(GuardResolutionReuseEnabledKey, "false").toBoolean
