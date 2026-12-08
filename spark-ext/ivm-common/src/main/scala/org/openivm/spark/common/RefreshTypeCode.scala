@@ -17,6 +17,10 @@ object RefreshTypeCode {
   val DistinctIncremental = 8
   val SemiAntiRecompute   = 9
 
+  // Spark-only strategy; never emitted by the native compiler.
+  val Static     = 100
+  val StaticName = "STATIC"
+
   /** True for refresh types whose compiled SQL shape CAN write an
     * `INSERT INTO openivm_delta_<view>` statement carrying a USABLE signed
     * multiset delta — i.e. a persisted view-delta that downstream MVs can
