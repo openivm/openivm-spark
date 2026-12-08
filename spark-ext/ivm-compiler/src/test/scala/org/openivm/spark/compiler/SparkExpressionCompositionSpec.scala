@@ -70,6 +70,19 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     )
   }
 
+  it should "preserve line endings after comments on DISTINCT tuple arguments" in {
+    val rewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(
+      """SELECT COUNT(DISTINCT a -- first
+        |, b -- last
+        |) FROM src""".stripMargin
+    )
+    rewritten should include("-- first\\n) IS NULL")
+    rewritten should include("-- last\\n) IS NULL")
+    rewritten should include("-- first\\n,")
+    rewritten should include("-- last\\n)")
+    CatalystSqlParser.parsePlan(rewritten)
+  }
+
   it should "restore Spark trim directions and the original trim character expressions" in {
     compile(
       """SELECT g, REGEXP_REPLACE(TRIM('_' FROM LOWER(REGEXP_REPLACE(s, '[^a-zA-Z0-9_]', '_'))), '__+', '_') AS os,
