@@ -116,8 +116,7 @@ object MvDryCompile {
         val statsFacts      = SparkDeltaStatsService.forRefresh().workloadFactsFor(spark, qualNames)
         statsFacts.copy(
           fkRelations = constraintFacts.fkRelations,
-          uniqueKeys = constraintFacts.uniqueKeys,
-          declareRelyFk = FeatureGate.declareRelyFkEnabled(spark)
+          uniqueKeys = constraintFacts.uniqueKeys
         )
       } catch {
         case _: Throwable => WorkloadFacts()

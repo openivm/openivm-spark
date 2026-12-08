@@ -3600,8 +3600,7 @@ case class CreateMaterializedViewCommand(
       // here therefore adds a Spark job to CTAS without affecting CREATE output.
       WorkloadFacts(
         fkRelations = constraintFacts.fkRelations,
-        uniqueKeys = constraintFacts.uniqueKeys,
-        declareRelyFk = FeatureGate.declareRelyFkEnabled(spark)
+        uniqueKeys = constraintFacts.uniqueKeys
       )
     }
     lazy val compiler = OpenIvmCompilers.forSession(spark)
@@ -6644,8 +6643,7 @@ case class RefreshMaterializedViewCommand(
             meta.refreshType == RefreshTypeCode.WindowPartition && batchInsertOnly),
         deltaShape = sourceDeltaShape,
         fkRelations = constraintFacts.fkRelations,
-        uniqueKeys = constraintFacts.uniqueKeys,
-        declareRelyFk = FeatureGate.declareRelyFkEnabled(spark)
+        uniqueKeys = constraintFacts.uniqueKeys
       )
       lazy val compiler = profile.timeStep("generate_refresh_sql.compiler_context", "native_session_compiler") {
         OpenIvmCompilers.forSession(compilerSession)

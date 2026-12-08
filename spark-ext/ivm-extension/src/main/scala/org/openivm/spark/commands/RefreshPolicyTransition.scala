@@ -300,8 +300,7 @@ private[commands] object RefreshPolicyTransition {
         sourceSnapshotPinnedPaths = pinnedPathByShort(binding),
         facts = WorkloadFacts(
           fkRelations = facts.fkRelations,
-          uniqueKeys = facts.uniqueKeys,
-          declareRelyFk = FeatureGate.declareRelyFkEnabled(spark)
+          uniqueKeys = facts.uniqueKeys
         )
       )
       val bridge = SparkExpressionPrepass.prepare(
