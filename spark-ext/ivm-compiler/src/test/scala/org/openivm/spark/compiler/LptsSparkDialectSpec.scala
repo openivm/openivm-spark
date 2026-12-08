@@ -21,6 +21,16 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("keeps qualified calls and processes unqualified calls after long SQL whitespace") {
+    val gap = " " * 100000
+    val sql = s"SELECT other.$gap add(1, 2), $gap add(3, 4)"
+    SparkFunctionShimSql.restoreNativeOperatorCalls(sql) shouldBe
+      s"SELECT other.$gap add(1, 2), $gap ((3) + (4))"
+    val value = "MAX(NAMED_STRUCT('id', id))"
+    SparkFunctionShimSql.rewriteStructAggregateInputs(s"SELECT other.$gap $value, $gap $value") shouldBe
+      s"""SELECT other.$gap $value, $gap MAX(struct_pack("id" := id))"""
+  }
+
   describe("native extrema argument aliases") {
     it("restores positional arguments without interpreting nested labels or protected text") {
       val sql = """SELECT greatest(l.lo, lo := r.lo), least("end" := l.hi, least(x, y := y)),
