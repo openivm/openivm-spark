@@ -25,93 +25,29 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
-/** Shuffle layout of a CREATE's initial load, and the Spark-side shape it ran with.
+/** The Spark-side shape a CREATE's initial load ran with, for its profile row.
   *
-  * The initial load is the one full computation of a view. With adaptive
-  * coalescing on, it starts from at least one shuffle partition per task slot
-  * and coalesces to no fewer than that, so a CPU-bound join uses every slot and
-  * its wall time does not rest on a few long tasks sharing cores with each other.
-  * Coalescing still merges partitions under the minimum partition size, so
-  * small views keep a compact layout. Without adaptive coalescing nothing would
-  * merge small partitions, so the configured partitioning is kept. Refreshes
-  * keep the session's configuration.
+  * The load runs under the session's own shuffle settings; this only reports
+  * the task slots, the partition counts those settings resolve to, and what
+  * the load's jobs did.
   */
 private[commands] object CreateLoadShape {
-
-  val InitialPartitionNumKey: String = SQLConf.COALESCE_PARTITIONS_INITIAL_PARTITION_NUM.key
-  val MinPartitionNumKey: String     = SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_NUM.key
 
   private val OwnerProperty    = "openivm.create.load"
   private val DrainTimeoutMs   = 2000L
   private val MaxLoggedCommits = 8L
 
-  /** Session settings the initial load runs under, and what they resolve to. */
-  final case class Parallelism(overrides: Map[String, String], detail: String)
-
-  def parallelism(spark: SparkSession): Parallelism = {
+  /** Task slots and the shuffle partition counts the session resolves to. */
+  def parallelismDetail(spark: SparkSession): String = {
     val conf               = spark.sessionState.conf
     val adaptiveCoalescing = conf.adaptiveExecutionEnabled && conf.coalesceShufflePartitionsEnabled
     val slots              = OpenIvmSchedulerCapacity.concurrentTasks(spark.sparkContext)
-    val explicitMin        = conf.getConf(SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_NUM)
-    val parallelismFirst   = conf.getConf(SQLConf.COALESCE_PARTITIONS_PARALLELISM_FIRST)
-    val defaultParallelism = spark.sparkContext.defaultParallelism
-    val initial            = conf.numShufflePartitions
-    val applied = slots.fold(Map.empty[String, String])(
-      overrides(adaptiveCoalescing, initial, explicitMin, parallelismFirst, defaultParallelism, _)
-    )
-    val minimum =
-      applied.get(MinPartitionNumKey).map(_.toInt).orElse(explicitMin).getOrElse {
-        if (parallelismFirst) defaultParallelism else 1
-      }
-    val detail =
-      s"slots=${slots.getOrElse(0)};adaptive_coalesce=$adaptiveCoalescing;" +
-        s"initial_partitions=${applied.get(InitialPartitionNumKey).fold(initial)(_.toInt)};" +
-        s"min_partitions=$minimum;layout_raised=${applied.nonEmpty}"
-    Parallelism(applied, detail)
+    val minimum = conf.getConf(SQLConf.COALESCE_PARTITIONS_MIN_PARTITION_NUM).getOrElse {
+      if (conf.getConf(SQLConf.COALESCE_PARTITIONS_PARALLELISM_FIRST)) spark.sparkContext.defaultParallelism else 1
+    }
+    s"slots=${slots.getOrElse(0)};adaptive_coalesce=$adaptiveCoalescing;" +
+      s"initial_partitions=${conf.numShufflePartitions};min_partitions=$minimum"
   }
-
-  /** Overrides that give the initial load one partition per task slot.
-    *
-    * @param adaptiveCoalescing whether AQE and partition coalescing are both on
-    * @param initialPartitions partitions a shuffle starts with before coalescing
-    * @param explicitMinPartitions `minPartitionNum`, when the session sets it
-    * @param parallelismFirst whether coalescing keeps `defaultParallelism` partitions
-    * @param defaultParallelism the context's default parallelism
-    * @param slots tasks the scheduler can run at once
-    */
-  private[commands] def overrides(
-      adaptiveCoalescing: Boolean,
-      initialPartitions: Int,
-      explicitMinPartitions: Option[Int],
-      parallelismFirst: Boolean,
-      defaultParallelism: Int,
-      slots: Int
-  ): Map[String, String] =
-    if (!adaptiveCoalescing || slots <= 0) Map.empty
-    else {
-      val initial =
-        if (initialPartitions < slots) Map(InitialPartitionNumKey -> slots.toString) else Map.empty[String, String]
-      // Without parallelism-first coalescing the session sized partitions by
-      // bytes on purpose; only an explicit floor is raised.
-      val floor = explicitMinPartitions.orElse(if (parallelismFirst) Some(defaultParallelism) else None)
-      val minimum =
-        floor.filter(_ < slots).fold(Map.empty[String, String])(_ => Map(MinPartitionNumKey -> slots.toString))
-      initial ++ minimum
-    }
-
-  /** Run `body` with `overrides` set on the session, restoring prior values after. */
-  def withOverrides[A](spark: SparkSession, overrides: Map[String, String])(body: => A): A =
-    if (overrides.isEmpty) body
-    else {
-      val previous = overrides.keys.map(key => key -> spark.conf.getOption(key)).toList
-      overrides.foreach { case (key, value) => spark.conf.set(key, value) }
-      try body
-      finally
-        previous.foreach {
-          case (key, Some(value)) => spark.conf.set(key, value)
-          case (key, None)        => spark.conf.unset(key)
-        }
-    }
 
   /** Files and bytes live in a freshly written Delta table, from its commit log.
     * Empty when the table has more than a handful of commits to read.

@@ -4306,8 +4306,8 @@ case class CreateMaterializedViewCommand(
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
                 val ctasStmtKind = RefreshPerf.classify(dataWriteSql, "")
-                val loadShape    = CreateLoadShape.parallelism(spark)
-                dataWriteDetail = ";" + loadShape.detail
+                val loadShape    = CreateLoadShape.parallelismDetail(spark)
+                dataWriteDetail = ";" + loadShape
                 var attempt = 0
                 var done    = false
                 while (!done) {
@@ -4327,7 +4327,7 @@ case class CreateMaterializedViewCommand(
                           sqlLog.recordExecutedStatement(ddl)
                           writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
                         }
-                        val load = CreateLoadShape.withOverrides(spark, loadShape.overrides)(spark.sql(loadSql))
+                        val load = spark.sql(loadSql)
                         sqlLog.recordExecutedStatement(loadSql)
                         sealLoad.foreach { ddl =>
                           spark.sql(ddl)
@@ -4338,7 +4338,7 @@ case class CreateMaterializedViewCommand(
                       finally {
                         dataWriteMs = (System.nanoTime() - dataWriteT0) / 1000000L
                         observer.foreach { o =>
-                          dataWriteDetail = s";${loadShape.detail};attempt=$currentAttempt;${o.finish()}"
+                          dataWriteDetail = s";$loadShape;attempt=$currentAttempt;${o.finish()}"
                         }
                       }
                     dataWriteOutcome match {

@@ -11,8 +11,6 @@ import java.util.UUID
 
 class CreateLoadShapeSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
 
-  import CreateLoadShape.{InitialPartitionNumKey, MinPartitionNumKey}
-
   private val warehouse           = new File(s"target/test-warehouse-cls-${UUID.randomUUID().toString.take(8)}")
   private var spark: SparkSession = _
 
@@ -81,39 +79,8 @@ class CreateLoadShapeSpec extends AnyFunSpec with Matchers with BeforeAndAfterAl
           .toMap
       }
 
-  describe("initial load parallelism") {
-    it("raises the initial and minimum partition counts to the task slots") {
-      CreateLoadShape.overrides(
-        adaptiveCoalescing = true,
-        initialPartitions = 16,
-        explicitMinPartitions = None,
-        parallelismFirst = true,
-        defaultParallelism = 16,
-        slots = 32
-      ) shouldBe Map(InitialPartitionNumKey -> "32", MinPartitionNumKey -> "32")
-    }
-
-    it("keeps settings that already reach the task slots") {
-      CreateLoadShape.overrides(true, 64, None, parallelismFirst = true, 16, 32) shouldBe
-        Map(MinPartitionNumKey -> "32")
-      CreateLoadShape.overrides(true, 64, Some(48), parallelismFirst = true, 16, 32) shouldBe empty
-    }
-
-    it("keeps byte-sized coalescing when the session chose it") {
-      CreateLoadShape.overrides(true, 16, None, parallelismFirst = false, 16, 32) shouldBe
-        Map(InitialPartitionNumKey -> "32")
-      CreateLoadShape.overrides(true, 16, Some(8), parallelismFirst = false, 16, 32) shouldBe
-        Map(InitialPartitionNumKey -> "32", MinPartitionNumKey -> "32")
-    }
-
-    it("changes nothing without adaptive coalescing or known slots") {
-      CreateLoadShape.overrides(false, 1, None, parallelismFirst = true, 1, 32) shouldBe empty
-      CreateLoadShape.overrides(true, 1, None, parallelismFirst = true, 1, 0) shouldBe empty
-    }
-  }
-
   describe("CREATE MATERIALIZED VIEW") {
-    it("loads with one partition per slot, restores the session, and records the load shape") {
+    it("loads with the session's shuffle partitions and records the load shape") {
       spark.sql("CREATE TABLE cls_left (k INT, v INT) USING DELTA")
       spark.sql("CREATE TABLE cls_right (k INT, w INT) USING DELTA")
       spark.sql("INSERT INTO cls_left SELECT id % 200, id FROM range(4000)")
@@ -124,8 +91,6 @@ class CreateLoadShapeSpec extends AnyFunSpec with Matchers with BeforeAndAfterAl
         "CREATE MATERIALIZED VIEW cls_mv AS SELECT l.k, l.v, r.w FROM cls_left l LEFT JOIN cls_right r ON l.k = r.k"
       )
 
-      spark.conf.getOption(InitialPartitionNumKey) shouldBe None
-      spark.conf.getOption(MinPartitionNumKey) shouldBe None
       val expected = spark.sql("SELECT l.k, l.v, r.w FROM cls_left l LEFT JOIN cls_right r ON l.k = r.k")
       val actual   = spark.table("cls_mv")
       actual.exceptAll(expected).count() shouldBe 0L
@@ -135,17 +100,16 @@ class CreateLoadShapeSpec extends AnyFunSpec with Matchers with BeforeAndAfterAl
       writes should have size 1
       val write = writes.head
       write("slots") shouldBe "4"
-      write("initial_partitions") shouldBe "4"
-      write("min_partitions") shouldBe "4"
-      write("layout_raised") shouldBe "true"
+      write("initial_partitions") shouldBe "1"
+      write("min_partitions") shouldBe "1"
       write("listener_drained") shouldBe "true"
       write("joins") should include("SortMergeJoin:1")
       write("max_join_output_rows") shouldBe (4000L * 3L).toString
       write.keySet should contain allOf ("heaviest_stage", "heaviest_task_max_ms", "skew_splits", "cpu_ms")
       write("spill_disk_bytes") shouldBe "0"
       write("shuffle_read_bytes").toLong should be > 0L
-      // One configured shuffle partition would write a single file.
-      write("output_files").toLong should be > 1L
+      // One configured shuffle partition writes a single file.
+      write("output_files") shouldBe "1"
       write("output_bytes").toLong should be > 0L
     }
   }
