@@ -4598,7 +4598,8 @@ object SparkRefreshRewriter {
     )
   }
 
-  private val EmptyDeltaTail = "(?i)\\bWHERE\\s+FALSE\\s*$".r
+  private val BareEmptyDeltaInsert =
+    """(?is)^INSERT\s+INTO\s+openivm_delta_\w+\s*(?:\([^)]*\))?\s+SELECT\s+(.+)\s+WHERE\s+FALSE\s*$""".r
 
   /** Returns `true` if the compiled openivm SQL contains at least one
     * [[StatementKind.ViewDeltaInsert]] that reads from real staging data
@@ -4634,9 +4635,12 @@ object SparkRefreshRewriter {
       val tail      = if (insertIdx >= 0) upper.substring(insertIdx + s"INSERT INTO $deltaTbl".length) else upper
       tail.contains(deltaTbl) || tail.contains(compactTbl)
     }
-    // An empty UNION branch can contain WHERE false inside a real delta's CTEs.
-    // Only an INSERT whose final SELECT ends with WHERE false is a placeholder.
-    realDeltaStmts.exists(stmt => EmptyDeltaTail.findFirstIn(stmt).isEmpty)
+    realDeltaStmts.exists {
+      case BareEmptyDeltaInsert(selectList) =>
+        Seq("FROM", "WHERE", "UNION", "INTERSECT", "EXCEPT")
+          .exists(keyword => findTopLevelSqlKeyword(selectList, 0, selectList.length, keyword).nonEmpty)
+      case _ => true
+    }
   }
 
   /** Split SQL on `;` boundaries, respecting single-quoted string literals
