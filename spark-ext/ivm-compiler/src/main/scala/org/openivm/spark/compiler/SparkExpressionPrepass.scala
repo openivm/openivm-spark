@@ -863,7 +863,7 @@ private[spark] object SparkExpressionPrepass {
                 if (names.nonEmpty && names.distinct.size == names.size)
                   structuralEdits.update(
                     originSpan(sql, constructor),
-                    s"STRUCT(${input.output.map(a => quoted(a.name)).mkString(", ")})"
+                    s"STRUCT(${input.output.map(a => OpenIvmCompiler.quoteDuckdbIdent(a.name)).mkString(", ")})"
                   )
               }
             case _ =>
@@ -885,7 +885,9 @@ private[spark] object SparkExpressionPrepass {
                       case schema: StructType if schema.nonEmpty =>
                         val projection = schema.fieldNames
                           .map { name =>
-                            s"${quoted(field.name)}.${quoted(name)} AS ${quoted(name)}"
+                            val owner = OpenIvmCompiler.quoteDuckdbIdent(field.name)
+                            val key   = OpenIvmCompiler.quoteDuckdbIdent(name)
+                            s"$owner.$key AS $key"
                           }
                           .mkString(", ")
                         structuralEdits.update(originSpan(sql, star), projection)
