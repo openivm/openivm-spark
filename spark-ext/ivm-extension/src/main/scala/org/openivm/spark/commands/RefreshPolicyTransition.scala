@@ -236,6 +236,13 @@ private[commands] object RefreshPolicyTransition {
   def prepare(spark: SparkSession, meta: MvMetadata, policy: RefreshPolicy): MvMetadata = {
     val requested        = MvMetadata.refreshPolicyProperties(policy)
     val needsIncremental = policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict
+    lazy val plan        = spark.sql(meta.querySql).queryExecution.analyzed
+    lazy val sourceFreeClassification =
+      if (meta.refreshType != RefreshTypeCode.FullRefresh || meta.sourceTables.nonEmpty) None
+      else if (FullSourceSnapshot.isConstant(plan)) Some(StaticClassification)
+      else if (hasSparkGenerator(plan))
+        Some(authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta"))
+      else None
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,
@@ -260,11 +267,10 @@ private[commands] object RefreshPolicyTransition {
         properties = retained ++ backing ++ requested ++ MvMetadata.cascadeViewDeltaProperties(true) ++
           MvMetadata.refreshClassificationProperties(RefreshTypeCode.FullRefreshName, "policy_full")
       )
-    } else if (
-      meta.refreshType == RefreshTypeCode.FullRefresh && meta.sourceTables.isEmpty &&
-      FullSourceSnapshot.isConstant(spark.sql(meta.querySql).queryExecution.analyzed)
-    ) {
-      val classification = StaticClassification
+    } else if (sourceFreeClassification.nonEmpty) {
+      val classification = sourceFreeClassification.get
+      if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
+        reject(meta, policy, classification.reason)
       meta.copy(
         refreshType = classification.refreshType,
         refreshTypeName = classification.refreshTypeName,
@@ -283,7 +289,6 @@ private[commands] object RefreshPolicyTransition {
         )
       meta.copy(properties = meta.properties ++ requested)
     } else {
-      val plan                                            = spark.sql(meta.querySql).queryExecution.analyzed
       val (sources, schemas, compileSchemas, shortToQual) = collectSourceSchemas(plan)
       require(sources.toSet == meta.sourceTables.toSet, "Source bindings changed since CREATE")
       ChangePropagationFactory.forSession(spark).validateSources(spark, sources)
