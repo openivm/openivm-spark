@@ -11,7 +11,6 @@ import org.openivm.spark.compiler.{
   CompiledRefresh,
   CompileRequest,
   LptsSparkDialect,
-  OpenIvmCompiler,
   SparkExpressionPrepass,
   SparkTimeTravelSql
 }
@@ -200,7 +199,7 @@ object MvDryCompile {
         pinBinding.friendlyByShort,
         pinBinding.resolvedPins,
         expressionBridge,
-        compileRequest
+        pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
       )
 
     validateRefreshStatements(spark, name, rewrittenStatements)
@@ -301,23 +300,16 @@ object MvDryCompile {
       shortToQual: Map[String, String],
       resolvedPins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
       expressionBridge: => SparkExpressionPrepass.Prepared,
-      compileRequest: => CompileRequest
+      fullQuery: => String
   ): Seq[String] = {
     import MvCommandHelper._
     if (classification.refreshType == RefreshTypeCode.FullRefresh) {
-      val body =
-        if (compiled.initialLoadSql.nonEmpty) {
-          val translated = LptsSparkDialect.translate(compiled.initialLoadSql)
-          val restored   = expressionBridge.markers.restore(translated)
-          expressionBridge.markers.requireAllSeen()
-          OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
-        } else queryText
       SparkMergeAssembler
         .assemble(
           AssemblyInput(
             refreshType = RefreshTypeCode.FullRefresh,
             refreshTypeName = "FULL_REFRESH",
-            deltaSql = body,
+            deltaSql = fullQuery,
             mvName = metaName(name),
             mvLocation = location
           )
