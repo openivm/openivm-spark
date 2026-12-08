@@ -27,6 +27,9 @@ abstract class NamedStructAggregateScenarios extends IvmParitySpecBase("named-st
       "nsagg_expanded_mv" -> """SELECT last_known.* FROM (
         |  SELECT MAX_BY(STRUCT(*), ts) AS last_known FROM nsagg_row_src GROUP BY grp
         |) AS latest""".stripMargin,
+      "nsagg_cte_columns_mv" -> """WITH latest(picked) AS (
+        |  SELECT MAX_BY(STRUCT(*), ts) FROM nsagg_row_src GROUP BY grp
+        |) SELECT picked.* FROM latest""".stripMargin,
       "nsagg_max_mv" -> """SELECT grp, MAX(NAMED_STRUCT('start', ts, 'value', Odd_Name)) AS last,
         |COUNT(DISTINCT NAMED_STRUCT('id', id, 'value', Odd_Name)) AS unique_rows
         |FROM nsagg_row_src GROUP BY grp""".stripMargin,
