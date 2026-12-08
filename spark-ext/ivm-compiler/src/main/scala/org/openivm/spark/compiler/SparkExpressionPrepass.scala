@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   Explode,
   GetArrayItem,
+  ILike,
   If,
   LambdaFunction,
   Like,
@@ -106,6 +107,7 @@ private[spark] object SparkExpressionPrepass {
     "RLike",
     "TimestampAdd",
     "Like",
+    "ILike",
     "CaseWhen",
     "If",
     "And",
@@ -394,15 +396,21 @@ private[spark] object SparkExpressionPrepass {
       case _ => false
     }
 
+    def needsSparkPattern(expr: Expression, pattern: Expression, escapeChar: Char): Boolean =
+      escapeChar != '\\' || (pattern match {
+        case literal: Literal =>
+          // An explicit ESCAPE '\\' has the same Catalyst escapeChar as an implicit default.
+          val explicitEscape = expr.origin.stopIndex.exists(stop => literal.origin.stopIndex.exists(_ < stop))
+          explicitEscape || Option(literal.value).exists(_.toString.contains('\\'))
+        case _ => true
+      })
+
     def target(expr: Expression): Option[ResultType] = expr match {
-      case _: RLike => Some(Boolean)
-      case like: Like if like.escapeChar != '\\' || (like.right match {
-            case literal: Literal => Option(literal.value).exists(_.toString.contains('\\'))
-            case _                => true
-          }) =>
-        Some(Boolean)
-      case _: TimestampAdd                                                   => Some(Timestamp)
-      case item: UnresolvedExtractValue if textArrayAccess(item, item.child) => Some(Text)
+      case _: RLike                                                            => Some(Boolean)
+      case like: Like if needsSparkPattern(like, like.right, like.escapeChar)  => Some(Boolean)
+      case like: ILike if needsSparkPattern(like, like.right, like.escapeChar) => Some(Boolean)
+      case _: TimestampAdd                                                     => Some(Timestamp)
+      case item: UnresolvedExtractValue if textArrayAccess(item, item.child)   => Some(Text)
       case f: UnresolvedFunction if f.nameParts.size == 1 =>
         val name = f.nameParts.head.toLowerCase(Locale.ROOT)
         if (name == "element_at") {

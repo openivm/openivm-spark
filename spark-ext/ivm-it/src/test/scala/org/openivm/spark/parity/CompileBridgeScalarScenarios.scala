@@ -72,6 +72,8 @@ abstract class CompileBridgeScalarScenarios extends IvmParitySpecBase("compile-b
 
   private val functionCases = Seq(
     "like" -> "SELECT id, LOWER(TRIM(text)) LIKE '%/delete' AS matched, text LIKE 'a!_%' ESCAPE '!' AS escaped FROM @src WHERE text IS NULL OR LOWER(TRIM(text)) LIKE '%/delete' OR text LIKE 'a!_%' ESCAPE '!'",
+    "like_backslash" -> """SELECT id, text LIKE 'a%' ESCAPE r'\' AS explicit_default,
+      |text ILIKE 'a%' ESCAPE r'\' AS insensitive, text LIKE r'a\_%' AS implicit_default FROM @src""".stripMargin,
     "count_distinct" -> "SELECT g, COUNT(DISTINCT text, n) AS pairs FROM @src GROUP BY g",
     "encode"         -> "SELECT id, ENCODE(text, 'UTF-8') AS bytes FROM @src",
     "encode_order" -> "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY ENCODE(text, 'UTF-16BE'), id) AS rn FROM @src",
