@@ -70,6 +70,38 @@ abstract class CompileBridgeScalarScenarios extends IvmParitySpecBase("compile-b
     }
   }
 
+  private val functionCases = Seq(
+    "like" -> "SELECT id, LOWER(TRIM(text)) LIKE '%/delete' AS matched, text LIKE 'a!_%' ESCAPE '!' AS escaped FROM @src WHERE text IS NULL OR LOWER(TRIM(text)) LIKE '%/delete' OR text LIKE 'a!_%' ESCAPE '!'",
+    "count_distinct" -> "SELECT g, COUNT(DISTINCT text, n) AS pairs FROM @src GROUP BY g",
+    "encode"         -> "SELECT id, ENCODE(text, 'UTF-8') AS bytes FROM @src",
+    "encode_order" -> "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY ENCODE(text, 'UTF-16BE'), id) AS rn FROM @src",
+    "unix_seconds"    -> "SELECT id, UNIX_SECONDS(ts) AS seconds FROM @src",
+    "substring_index" -> "SELECT id, SUBSTRING_INDEX(text, '?', 1) AS path FROM @src",
+    "timestampadd"    -> "SELECT id, TIMESTAMPADD(HOUR, n, ts) AS shifted FROM @src"
+  )
+
+  functionCases.foreach { case (label, template) =>
+    it(s"preserves $label through strict incremental refresh") {
+      val src  = s"cbs_${modeLabel}_${label}_src"
+      val mv   = s"cbs_${modeLabel}_${label}_mv"
+      val body = template.replace("@src", src)
+      sql(s"CREATE TABLE $src (id INT, g INT, text STRING, n INT, ts TIMESTAMP) USING DELTA")
+      sql(s"""INSERT INTO $src VALUES
+        |(1, 1, ' A/Delete ', 1, TIMESTAMP'1969-12-31 23:59:59.900'),
+        |(2, 1, NULL, 2, NULL), (3, 1, 'a_b', NULL, TIMESTAMP'2024-01-01 00:00:00'),
+        |(4, 1, 'aXb', 3, TIMESTAMP'2024-01-01 00:00:00')""".stripMargin)
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+      assertMvCorrect(mv, body)
+      sql(s"""INSERT INTO $src VALUES
+        |(5, 1, ' A/Delete ', 1, TIMESTAMP'2024-01-01 00:00:00'),
+        |(6, 1, 'z/delete', 4, TIMESTAMP'2024-01-01 00:00:00'),
+        |(7, 1, 'a_b', 5, TIMESTAMP'2024-01-01 00:00:00'),
+        |(8, 1, '😊?a', 1, NULL), (9, 1, 'Ａ?a', 1, NULL)""".stripMargin)
+      refreshMv(mv)
+      assertMvCorrect(mv, body)
+    }
+  }
+
   describe("Spark scalar expressions in a window view") {
     it("preserves boolean and timestamp semantics through initial load and refresh") {
       Seq(

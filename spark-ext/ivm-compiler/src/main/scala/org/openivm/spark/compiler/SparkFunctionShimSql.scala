@@ -444,6 +444,82 @@ private[compiler] object SparkFunctionShimSql {
       }
     }
 
+  /** DuckDB only accepts one distinct argument. A nullable tuple preserves
+    * Spark's rule that any null component excludes the complete key.
+    */
+  def rewriteMultiArgumentDistinctCount(sql: String): String =
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      parseFunctionCallAt(sql, i, "count").filter(_.topLevelCommaCount > 0).flatMap { call =>
+        val start = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
+        val end   = start + "distinct".length
+        if (
+          end >= call.closeParen || !sql.regionMatches(true, start, "distinct", 0, 8) ||
+          !hasRightIdentifierBoundary(sql, end)
+        ) None
+        else
+          splitTopLevelArgs(sql, call).map { ranges =>
+            val args = ranges.zipWithIndex.map { case ((from, to), index) =>
+              sql.substring(if (index == 0) end else from, to).trim
+            }
+            val missing = args.map(arg => s"($arg) IS NULL").mkString(" OR ")
+            call.closeParen + 1 -> s"count(DISTINCT CASE WHEN $missing THEN NULL ELSE row(${args.mkString(", ")}) END)"
+          }
+      }
+    }
+
+  private val NullTupleCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+TUPLE".r.pattern
+
+  def simplifyNativeNullTupleCasts(sql: String): String = {
+    val cast = NullTupleCast.matcher(sql)
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      if (!hasLeftIdentifierBoundary(sql, i) || !cast.region(i, sql.length).lookingAt()) None
+      else
+        parseFunctionCall(sql, cast.end()).flatMap { tuple =>
+          val close = skipTriviaForward(sql, tuple.closeParen + 1, sql.length)
+          if (close < sql.length && sql.charAt(close) == ')') Some(close + 1 -> "NULL") else None
+        }
+    }
+  }
+
+  private val SparkOperatorBuiltins = "(?i)(?:add|prefix|suffix|row)".r.pattern
+
+  def restoreNativeOperatorCalls(sql: String): String = {
+    val names = SparkOperatorBuiltins.matcher(sql)
+    rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { i =>
+      val quoted = sql.charAt(i) == '"'
+      val start  = if (quoted) i + 1 else i
+      var before = i - 1
+      while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
+      if (
+        (before >= 0 && sql.charAt(before) == '.') || !hasLeftIdentifierBoundary(sql, i) ||
+        !names.region(start, sql.length).lookingAt()
+      ) None
+      else {
+        val end = names.end()
+        if (
+          (quoted && (end >= sql.length || sql.charAt(end) != '"')) ||
+          (!quoted && !hasRightIdentifierBoundary(sql, end))
+        ) None
+        else
+          parseFunctionCall(sql, if (quoted) end + 1 else end).flatMap { call =>
+            val name = names.group().toLowerCase(Locale.ROOT)
+            name match {
+              case "prefix" if call.topLevelCommaCount == 1 => Some((if (quoted) end + 1 else end) -> "startswith")
+              case "suffix" if call.topLevelCommaCount == 1 => Some((if (quoted) end + 1 else end) -> "endswith")
+              case "row"                                    => Some((if (quoted) end + 1 else end) -> "struct")
+              case "add" =>
+                splitTopLevelArgs(sql, call).collect { case Seq((left, comma), (right, close)) =>
+                  val lhs = restoreNativeOperatorCalls(sql.substring(left, comma).trim)
+                  val rhs = restoreNativeOperatorCalls(sql.substring(right, close).trim)
+                  call.closeParen + 1 -> s"(($lhs) + ($rhs))"
+                }
+              case _ => None
+            }
+          }
+      }
+    }
+  }
+
   private val nonColumnKeywords = Set(
     "NULL",
     "TRUE",

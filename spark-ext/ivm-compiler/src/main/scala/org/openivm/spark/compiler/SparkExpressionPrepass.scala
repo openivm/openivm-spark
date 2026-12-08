@@ -25,10 +25,12 @@ import org.apache.spark.sql.catalyst.expressions.{
   GetArrayItem,
   If,
   LambdaFunction,
+  Like,
   Literal,
   NamePlaceholder,
   RLike,
   SubqueryExpression,
+  TimestampAdd,
   UnresolvedNamedLambdaVariable
 }
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
@@ -53,18 +55,21 @@ private[spark] object SparkExpressionPrepass {
   private final case class Edit(span: Span, render: Seq[String] => String)
 
   private val resultTypes: Map[String, ResultType] = Map(
-    "regexp_replace" -> Text,
-    "regexp_extract" -> Text,
-    "regexp_like"    -> Boolean,
-    "sha2"           -> Text,
-    "to_json"        -> Text,
-    "lower"          -> Text,
-    "split"          -> TextArray,
-    "size"           -> Integer,
-    "unix_timestamp" -> Long,
-    "unix_micros"    -> Long,
-    "raise_error"    -> Text,
-    "date_format"    -> Text
+    "regexp_replace"  -> Text,
+    "regexp_extract"  -> Text,
+    "regexp_like"     -> Boolean,
+    "sha2"            -> Text,
+    "to_json"         -> Text,
+    "lower"           -> Text,
+    "split"           -> TextArray,
+    "size"            -> Integer,
+    "unix_timestamp"  -> Long,
+    "unix_micros"     -> Long,
+    "unix_seconds"    -> Long,
+    "substring_index" -> Text,
+    "encode"          -> Text,
+    "raise_error"     -> Text,
+    "date_format"     -> Text
   )
 
   private val textArrayLambdas = Set("filter", "transform")
@@ -99,6 +104,7 @@ private[spark] object SparkExpressionPrepass {
     "UnresolvedExtractValue",
     "Cast",
     "RLike",
+    "TimestampAdd",
     "Like",
     "CaseWhen",
     "If",
@@ -389,7 +395,13 @@ private[spark] object SparkExpressionPrepass {
     }
 
     def target(expr: Expression): Option[ResultType] = expr match {
-      case _: RLike                                                          => Some(Boolean)
+      case _: RLike => Some(Boolean)
+      case like: Like if like.escapeChar != '\\' || (like.right match {
+            case literal: Literal => Option(literal.value).exists(_.toString.contains('\\'))
+            case _                => true
+          }) =>
+        Some(Boolean)
+      case _: TimestampAdd                                                   => Some(Timestamp)
       case item: UnresolvedExtractValue if textArrayAccess(item, item.child) => Some(Text)
       case f: UnresolvedFunction if f.nameParts.size == 1 =>
         val name = f.nameParts.head.toLowerCase(Locale.ROOT)

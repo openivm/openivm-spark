@@ -16,6 +16,15 @@ class LptsSparkLikeDialectSpec extends AnyFunSpec with Matchers {
       LptsSparkDialect.translate(translated) shouldBe translated
     }
 
+    it("restores native prefix, suffix and nested arithmetic calls without touching literals") {
+      val native = """SELECT prefix(x, 'a_'), "system".main.suffix(x, '/delete'), contains(x, '%'),
+                     |  "add"(add(n, 2), 3), 'suffix(x,y)', other.suffix(x, 'z')""".stripMargin
+      val translated = LptsSparkDialect.translate(native)
+      translated shouldBe """SELECT startswith(x, 'a_'), endswith(x, '/delete'), contains(x, '%'),
+                             |  ((((n) + (2))) + (3)), 'suffix(x,y)', other.suffix(x, 'z')""".stripMargin
+      LptsSparkDialect.translate(translated) shouldBe translated
+    }
+
     it("preserves pattern literals quoted identifiers and comments") {
       val sql = """SELECT '~~ !~~*', `a~~b`, "~~", 'can''t ~~', x~~'%Portal%'
                   |-- ~~ !~~
