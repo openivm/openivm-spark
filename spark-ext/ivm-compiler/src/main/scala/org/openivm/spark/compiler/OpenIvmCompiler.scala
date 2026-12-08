@@ -1438,6 +1438,10 @@ object OpenIvmCompiler {
       "CREATE OR REPLACE MACRO __sparkfn_date_sub(d, days) AS CAST(d AS DATE) - CAST(days AS INTEGER);",
       // Spark-target LPTS emits datediff(end, start) for the native day-difference call.
       "CREATE OR REPLACE MACRO __sparkfn_datediff(e, s) AS CAST(date_diff('day', CAST(s AS DATE), CAST(e AS DATE)) AS INTEGER);",
+      "CREATE OR REPLACE MACRO __sparkfn_percentile(v, p) AS CAST(quantile_cont(v, CAST(p AS DOUBLE)) AS DOUBLE);",
+      // Unlike approx_quantile, reservoir_quantile keeps the probability as DOUBLE.
+      // The compiler-only sample size identifies this shim; Spark uses its own default accuracy.
+      s"CREATE OR REPLACE MACRO __sparkfn_percentile_approx(v, p) AS reservoir_quantile(v, CAST(p AS DOUBLE), ${SparkFunctionShimSql.PercentileApproxCompilerSampleSize});",
       // The nonnumeric marker branch is always NULL, but keeps all seven
       // arguments visible to LPTS for exact scanner-based recovery. The
       // interval fallback keeps the DuckDB macro type- and value-correct.

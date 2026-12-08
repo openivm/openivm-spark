@@ -380,6 +380,11 @@ dates and binds DuckDB's `date_diff('day', start, end)`, with an integer result.
 Spark-target LPTS emits `datediff(end, start)` again. A moving date such as
 `current_date()` still requires full refresh.
 
+The two-argument scalar `percentile` and `percentile_approx` shims bind
+`quantile_cont` and `reservoir_quantile` respectively for planning only.
+The post-pass restores the original Spark aggregate and double-precision
+probability. The reservoir sample size is not passed to Spark as accuracy.
+
 ### 6.3 Why macros do not overload by arity
 
 DuckDB macros do not overload by arity.

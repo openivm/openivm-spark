@@ -12,9 +12,10 @@ import java.util.Locale
   */
 private[compiler] object SparkFunctionShimSql {
 
-  private[compiler] val MakeIntervalMarker: String  = "__openivm_spark_make_interval__"
-  private[compiler] val GetJsonObjectMarker: String = "__openivm_spark_get_json_object__"
-  private[compiler] val MarkerArgSeparator: String  = "|"
+  private[compiler] val MakeIntervalMarker: String         = "__openivm_spark_make_interval__"
+  private[compiler] val GetJsonObjectMarker: String        = "__openivm_spark_get_json_object__"
+  private[compiler] val MarkerArgSeparator: String         = "|"
+  private[compiler] val PercentileApproxCompilerSampleSize = 8193
 
   private final case class FunctionCall(
       openParen: Int,
@@ -351,6 +352,12 @@ private[compiler] object SparkFunctionShimSql {
     "datediff" -> RenameRule(
       Map(1 -> "__sparkfn_datediff")
     ),
+    "percentile" -> RenameRule(
+      Map(1 -> "__sparkfn_percentile")
+    ),
+    "percentile_approx" -> RenameRule(
+      Map(1 -> "__sparkfn_percentile_approx")
+    ),
     "make_interval" -> RenameRule(
       Map(
         6 -> "__sparkfn_make_interval"
@@ -412,6 +419,7 @@ private[compiler] object SparkFunctionShimSql {
     *   - 2-arg `date_format(...)`
     *   - 2-arg `date_add(...)` / `date_sub(...)`
     *   - 2-arg `datediff(end, start)`
+    *   - 2-arg `percentile(value, p)` / `percentile_approx(value, p)`
     *   - 7-arg `make_interval(...)`
     *   - 2-arg `get_json_object(...)`
     *   - 2-arg `last_value(expr, true|false)`
@@ -668,6 +676,8 @@ private[compiler] object SparkFunctionShimSql {
       parseMakeIntervalShim(sql, i)
         .orElse(parseGetJsonObjectShim(sql, i))
         .orElse(parseCastShim(sql, i))
+        .orElse(parseFunctionRewrite(sql, i, "quantile_cont", "percentile"))
+        .orElse(parsePercentileApproxShim(sql, i))
         .orElse(parseFunctionRewrite(sql, i, "strptime", "to_timestamp", Some(OneArgToTimestampLiteral)))
         .orElse(parseFunctionRewrite(sql, i, "try_strptime", "try_to_timestamp"))
         .orElse(parseFunctionRewrite(sql, i, "strftime", "date_format"))
@@ -675,6 +685,17 @@ private[compiler] object SparkFunctionShimSql {
         .orElse(parseWindowIgnoreNullsRewrite(sql, i, "first_value"))
         .orElse(parseWindowFunctionNameRewrite(sql, i, "last", "last_value"))
         .orElse(parseWindowFunctionNameRewrite(sql, i, "first", "first_value"))
+    }
+
+  private def parsePercentileApproxShim(sql: String, start: Int): Option[(Int, String)] =
+    parseFunctionCallAt(sql, start, "reservoir_quantile").flatMap { call =>
+      splitTopLevelArgs(sql, call).collect {
+        case Seq(value, probability, (sampleStart, sampleEnd))
+            if sql.substring(sampleStart, sampleEnd).trim == PercentileApproxCompilerSampleSize.toString =>
+          def render(arg: (Int, Int)): String =
+            rewriteInlinedSparkShimCalls(sql.substring(arg._1, arg._2).trim)
+          call.closeParen + 1 -> s"percentile_approx(${render(value)}, ${render(probability)})"
+      }
     }
 
   /** Rewrites DuckDB's native positional 2-arg `trim(<str>, <chars>)` call
