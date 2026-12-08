@@ -125,6 +125,18 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
       }
     }
 
+    it("rebaselines a source-free Spark expression after an out-of-band write") {
+      val name  = "srs_static_rebaseline"
+      val query = "SELECT SHA2(code, 256) AS digest FROM VALUES ('one'), ('two') AS codes(code)"
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY AUTO AS $query")
+      val id   = TableIdentifier(name)
+      val meta = MvCatalog.lookup(spark, id).get
+      meta.refreshTypeName shouldBe RefreshTypeCode.StaticName
+      sql(s"INSERT OVERWRITE delta.`${meta.location}` SELECT 'stale'")
+      refreshMv(name)
+      assertMvCorrect(name, query)
+    }
+
     it("emits executable full refresh SQL for a source-free calendar using the current date") {
       val name    = "srs_clock_calendar"
       val query   = "SELECT EXPLODE(SEQUENCE(CURRENT_DATE(), DATE_ADD(CURRENT_DATE(), 2), INTERVAL 1 DAY)) AS day"
