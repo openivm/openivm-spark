@@ -44,7 +44,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   UnresolvedWith
 }
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
-import org.apache.spark.sql.types.{ArrayType, DateType, StringType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, DateType, StringType, StructType, TimestampType}
 import org.openivm.spark.compiler.SparkExpressionMarker._
 
 private[spark] object SparkExpressionPrepass {
@@ -133,7 +133,7 @@ private[spark] object SparkExpressionPrepass {
   ): Prepared = {
     val markers            = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
     val targets            = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
-    val generators         = mutable.LinkedHashMap.empty[Span, String]
+    val structuralEdits    = mutable.LinkedHashMap.empty[Span, String]
     var hasGlobalAggregate = false
     lazy val dateGenerators: Set[(Int, Int)] = {
       val spans   = mutable.Set.empty[(Int, Int)]
@@ -467,7 +467,7 @@ private[spark] object SparkExpressionPrepass {
             explode.arguments.size == 1 && !explode.isDistinct && explode.filter.isEmpty && !explode.ignoreNulls &&
             explode.origin.startIndex.isDefined && explode.origin.stopIndex.isDefined =>
         dailySeries(explode) match {
-          case Some(series) => generators.update(expressionSpan(sql, explode), series)
+          case Some(series) => structuralEdits.update(expressionSpan(sql, explode), series)
           case _            => explode.children.foreach(child => expressions(child, scope))
         }
       case branch: CaseWhen
@@ -522,6 +522,101 @@ private[spark] object SparkExpressionPrepass {
         }
     }
 
+    def planOrigin(plan: LogicalPlan): Option[Span] =
+      for (start <- plan.origin.startIndex; stop <- plan.origin.stopIndex) yield Span(start, stop + 1)
+
+    lazy val analyzedInputs = {
+      val origins = mutable.Map.empty[(String, Span), Vector[LogicalPlan]]
+      val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+      def collect(plan: LogicalPlan): Unit = {
+        if (!visited.containsKey(plan)) {
+          visited.put(plan, java.lang.Boolean.TRUE)
+          plan match {
+            case _: Project | _: Aggregate =>
+              planOrigin(plan).foreach { span =>
+                val key = (plan.nodeName, span)
+                origins.update(key, origins.getOrElse(key, Vector.empty) :+ plan.children.head)
+              }
+            case _ =>
+          }
+          plan.children.foreach(collect)
+          plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(collect)
+        }
+      }
+      analyzedPlan.foreach(collect)
+      origins.toMap
+    }
+
+    def analyzedInput(plan: LogicalPlan): Option[LogicalPlan] =
+      planOrigin(plan).flatMap(span => analyzedInputs.get((plan.nodeName, span))).collect { case Vector(input) =>
+        input
+      }
+
+    def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
+
+    def expandStructStar(aggregate: Aggregate): Unit = {
+      aggregate.aggregateExpressions.foreach {
+        case alias: Alias =>
+          alias.child match {
+            case f: UnresolvedFunction
+                if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("max_by") && f.arguments.size == 2 =>
+              val constructor = f.arguments.head
+              val isStar = constructor match {
+                case struct: CreateNamedStruct =>
+                  struct.valExprs match {
+                    case Seq(star: UnresolvedStar) => star.target.isEmpty
+                    case _                         => false
+                  }
+                case struct: UnresolvedFunction
+                    if struct.nameParts.size == 1 && struct.nameParts.head.equalsIgnoreCase("struct") =>
+                  struct.arguments match {
+                    case Seq(star: UnresolvedStar) => star.target.isEmpty
+                    case _                         => false
+                  }
+                case _ => false
+              }
+              if (isStar) analyzedInput(aggregate).foreach { input =>
+                val names = input.output.map(a => normalized(a.name))
+                if (names.nonEmpty && names.distinct.size == names.size)
+                  structuralEdits.update(
+                    originSpan(sql, constructor),
+                    s"STRUCT(${input.output.map(a => quoted(a.name)).mkString(", ")})"
+                  )
+              }
+            case _ =>
+          }
+        case _ =>
+      }
+    }
+
+    def expandStructProjection(project: Project): Unit = {
+      project.projectList.foreach {
+        case star: UnresolvedStar =>
+          star.target.collect { case Seq(name) => name }.foreach { name =>
+            analyzedInput(project).foreach { input =>
+              val target = normalized(name)
+              if (!input.output.exists(_.qualifier.lastOption.exists(part => normalized(part) == target))) {
+                input.output.filter(a => normalized(a.name) == target) match {
+                  case Seq(field) =>
+                    field.dataType match {
+                      case schema: StructType if schema.nonEmpty =>
+                        val projection = schema.fieldNames
+                          .map { name =>
+                            s"${quoted(field.name)}.${quoted(name)} AS ${quoted(name)}"
+                          }
+                          .mkString(", ")
+                        structuralEdits.update(originSpan(sql, star), projection)
+                      case _ =>
+                    }
+                  case _ =>
+                }
+              }
+            }
+          }
+        case _ =>
+      }
+    }
+
     def plans(plan: LogicalPlan): Unit = {
       if (!visitedPlans.containsKey(plan)) {
         visitedPlans.put(plan, java.lang.Boolean.TRUE)
@@ -529,6 +624,7 @@ private[spark] object SparkExpressionPrepass {
         nextScope += 1
         plan match {
           case project: Project =>
+            expandStructProjection(project)
             project.child match {
               case gen: Generate if !gen.outer && gen.generatorOutput.size == 1 =>
                 val relation = gen.child match {
@@ -557,16 +653,16 @@ private[spark] object SparkExpressionPrepass {
                   stop   <- gen.origin.stopIndex
                   series <- dailySeries(g)
                 } {
-                  def quoted(s: String): String = "`" + s.replace("`", "``") + "`"
-                  val source                    = sql.substring(from, end + 1)
-                  generators.update(
+                  val source = sql.substring(from, end + 1)
+                  structuralEdits.update(
                     Span(from, stop + 1),
                     s"(SELECT $series AS ${quoted(name)} FROM $source) AS ${quoted(alias)}"
                   )
                 }
               case _ =>
             }
-          case _ =>
+          case aggregate: Aggregate => expandStructStar(aggregate)
+          case _                    =>
         }
         plan.expressions.foreach(expr => expressions(expr, scope))
         plan.children.foreach(plans)
@@ -648,7 +744,7 @@ private[spark] object SparkExpressionPrepass {
         targetEnd = span.end
       }
     }
-    val edits  = (replacements ++ generators).sortBy(_._1.start)
+    val edits  = (replacements ++ structuralEdits).sortBy(_._1.start)
     var cursor = 0
     val output = new StringBuilder
     edits.foreach { case (span, encoded) =>

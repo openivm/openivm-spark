@@ -668,7 +668,9 @@ class OpenIvmCompiler private (
     val literalsRewritten = SparkFunctionShimSql.translateSparkStringLiteralEscapes(sql)
     val tokensRewritten   = SparkFunctionShimSql.rewriteDuckdbIncompatibleTokens(literalsRewritten)
     val renamedFns =
-      SparkFunctionShimSql.rewriteStructMaxBy(OpenIvmCompiler.renameSparkFunctionShimCalls(tokensRewritten))
+      SparkFunctionShimSql.rewriteStructAggregateInputs(
+        SparkFunctionShimSql.rewriteStructMaxBy(OpenIvmCompiler.renameSparkFunctionShimCalls(tokensRewritten))
+      )
     leftAnti.replaceAllIn(
       leftSemi.replaceAllIn(renamedFns, "SEMI JOIN"),
       "ANTI JOIN"

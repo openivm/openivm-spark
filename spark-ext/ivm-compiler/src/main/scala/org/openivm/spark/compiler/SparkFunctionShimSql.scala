@@ -630,6 +630,49 @@ private[compiler] object SparkFunctionShimSql {
 
   private[compiler] def rewriteStructMaxBy(sql: String): String = rewriteStructMaxByCalls(rewriteStructMarkerSeeds(sql))
 
+  private[compiler] def rewriteStructAggregateInputs(sql: String): String =
+    mapStructAggregateInputs(sql, "named_struct")(rewriteNamedStructs)
+
+  private[compiler] def restoreStructAggregateInputs(sql: String): String =
+    mapStructAggregateInputs(sql, "struct_pack")(SparkExpressionMarker.restoreStructPacks)
+
+  private def mapStructAggregateInputs(sql: String, constructor: String)(rewrite: String => String): String =
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      val before = sql.lastIndexWhere(c => !c.isWhitespace, i - 1)
+      if (before >= 0 && sql.charAt(before) == '.') None
+      else {
+        Seq("max", "count").iterator
+          .flatMap { name =>
+            parseFunctionCallAt(sql, i, name).filter(_.topLevelCommaCount == 0).flatMap { call =>
+              val start = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
+              val input =
+                if (name == "max") Some(start)
+                else if (isKeywordAt(sql, start, "DISTINCT")) Some(skipTriviaForward(sql, start + 8, call.closeParen))
+                else None
+              input.flatMap { argStart =>
+                parseFunctionCallAt(sql, argStart, constructor)
+                  .filter { arg =>
+                    skipTriviaForward(sql, arg.closeParen + 1, call.closeParen) == call.closeParen
+                  }
+                  .flatMap { arg =>
+                    val original = sql.substring(argStart, arg.closeParen + 1)
+                    val packed   = rewrite(original)
+                    if (original == packed) None
+                    else
+                      Some(
+                        call.closeParen + 1 -> (sql.substring(i, argStart) + packed + sql
+                          .substring(arg.closeParen + 1, call.closeParen + 1))
+                      )
+                  }
+              }
+            }
+          }
+          .take(1)
+          .toList
+          .headOption
+      }
+    }
+
   private def rewriteStructMaxByCalls(sql: String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
       var before = i - 1

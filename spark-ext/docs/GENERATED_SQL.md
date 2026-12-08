@@ -20,6 +20,13 @@ while the native compiler classifies the view. Daily `EXPLODE(SEQUENCE(...))`
 with DATE column bounds and `INTERVAL 1 DAY` is supported, including multiple
 generators. Struct ordering keys are bridged only for bounded `MAX_BY` shapes;
 this is not a general translation of Spark struct ordering to DuckDB.
+The compiler expands `MAX_BY(STRUCT(*), ...)` row fields and struct projections
+using the analyzed Spark schema. Direct `MAX(NAMED_STRUCT(...))` and
+`COUNT(DISTINCT NAMED_STRUCT(...))` use native structs for planning, but
+Spark evaluates the original aggregate and struct expressions.
+
+Numeric `ROWS` frame bounds are emitted as Spark integer literals instead of
+DuckDB's BIGINT casts. `RANGE` frame bounds retain their original types.
 
 See [materialized views](MATERIALIZED_VIEWS.md) for refresh strategies and
 [generated action diagnostics](EXECUTION_TELEMETRY.md#generated-action-diagnostics)
