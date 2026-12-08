@@ -11,6 +11,8 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.plans.LeftAnti
+import org.apache.spark.sql.catalyst.plans.logical.{InsertIntoStatement, Join}
 import org.apache.spark.sql.types.{ArrayType, IntegerType, MapType, StringType, StructField, StructType}
 import org.openivm.spark.common.{
   BatchVerdict,
@@ -3123,8 +3125,15 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       dry.classification.reason shouldBe "no_real_delta"
       dry.rewrittenStatements should have size 1
       spark.sql(s"CREATE TABLE anti_mv_dry_t10 USING DELTA AS $query")
-      val dryPlan = spark.sql(s"EXPLAIN FORMATTED ${dry.rewrittenStatements.head}").collect().mkString("\n")
-      dryPlan should include("LeftAnti")
+      val dryStatement = dry.rewrittenStatements.head
+      val dryQuery = spark.sessionState.sqlParser.parsePlan(dryStatement) match {
+        case insert: InsertIntoStatement => insert.query
+        case plan                        => fail(s"Expected INSERT OVERWRITE, got ${plan.nodeName}")
+      }
+      spark.sessionState.executePlan(dryQuery).optimizedPlan.exists {
+        case join: Join => join.joinType == LeftAnti
+        case _          => false
+      } shouldBe true
       assertSqlBagEqual("SELECT id, name FROM anti_mv_t10", query)
 
       spark.sql("DELETE FROM anti_trades_t10 WHERE account_id = 11")
@@ -3132,7 +3141,7 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       spark.sql("UPDATE anti_accounts_t10 SET broker_id = 3 WHERE id = 10")
       spark.sql("REFRESH MATERIALIZED VIEW anti_mv_t10")
       assertSqlBagEqual("SELECT id, name FROM anti_mv_t10", query)
-      spark.sql(dry.rewrittenStatements.head)
+      spark.sql(dryStatement)
       assertSqlBagEqual("SELECT id, name FROM anti_mv_dry_t10", query)
     }
 
