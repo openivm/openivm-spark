@@ -2524,7 +2524,10 @@ object SparkRefreshRewriter {
   }
 
   private val TimestampScanAlias =
-    """(?i)(?<![\w`])`?[a-z_]\w++`?\s*\(\s*`?(\w+_openivm_timestamp)`?(?:\s*,[^()]*+)?\)\s*AS\s*\(\s*SELECT\s+`?openivm_timestamp`?(?:\s*,[^()]*?)?\s+FROM\s+(?:(?:`?memory`?\.)?`?main`?\.)?`?openivm_delta_\w++`?(?![\w.`])""".r
+    """(?i)(?<![\w`])`?([a-z_]\w*+)`?\s*\(\s*`?(\w+_openivm_timestamp)`?(?:\s*,[^()]*+)?\)\s*AS\s*\(\s*SELECT\s+`?openivm_timestamp`?(?:\s*,[^()]*?)?\s+FROM\s+(?:(?:`?memory`?\.)?`?main`?\.)?`?openivm_delta_\w++`?(?![\w.`])""".r
+
+  private val TimestampScanReference =
+    """(?i)\s*`?([a-z_]\w*+)`?(?![\w.`])(?:\s+(?:AS\s+)?`?([a-z_]\w*+)`?(?![\w.`]))?""".r
 
   /** Strip `openivm_timestamp [op] <refresh horizon>` predicates that openivm
     * emits at the source-scan level.  The Spark-side staging catalog already
@@ -2542,15 +2545,13 @@ object SparkRefreshRewriter {
     *      — strip only the `openivm_timestamp … AND ` prefix.
     */
   private[spark] def stripTimestampPredicate(sql: String): String = {
-    val scanAliases = TimestampScanAlias
-      .findAllMatchIn(sql)
-      .map(_.group(1).toLowerCase(java.util.Locale.ROOT))
-      .toSet
+    def lower(value: String): String = value.toLowerCase(java.util.Locale.ROOT)
     // Native affected-key CTEs alias the timestamp projected from the staging delta.
     val timestampColumn = "(?:\\w+_)?openivm_timestamp"
     val column          = "(?<![\\w`])(?:`?\\w++`?\\s*\\.\\s*)?`?" + timestampColumn + "`?"
-    val columnName      = ("(?i)(?<![\\w`])(?:`?\\w++`?\\s*\\.\\s*)?`?(" + timestampColumn + ")`?(?![\\w`])").r
-    val qcol            = "(?:\\(\\s*+" + column + "\\s*+\\)|" + column + ")"
+    val columnName =
+      ("(?i)(?<![\\w`])(?:`?(\\w++)`?\\s*\\.\\s*)?`?(" + timestampColumn + ")`?(?![\\w`])").r
+    val qcol = "(?:\\(\\s*+" + column + "\\s*+\\)|" + column + ")"
     val tsLiteral = "(?:'[^']*+'::\\s*+TIMESTAMP|TIMESTAMP\\s++'[^']*+'|" +
       "CAST\\s*+\\(\\s*+'[^']*+'\\s++AS\\s++TIMESTAMP\\s*+\\))"
     val metadataTable =
@@ -2613,6 +2614,51 @@ object SparkRefreshRewriter {
           java.util.Arrays.fill(protectedChars, start, i, true)
         } else i += 1
       }
+      lazy val nativeScans = TimestampScanAlias
+        .findAllMatchIn(input)
+        .filterNot(m => protectedChars(m.start))
+        .map(m => lower(m.group(1)) -> lower(m.group(2)))
+        .toMap
+      lazy val selectOffsets = selectKeywordOffsets(input)
+
+      def usesNativeScan(at: Int, qualifier: Option[String], name: String): Boolean = {
+        def referencesNative(reference: scala.util.matching.Regex.Match): Boolean = {
+          val relation = lower(reference.group(1))
+          val alias = Option(reference.group(2))
+            .filterNot(token => sqlClauseKeywords.contains(token.toUpperCase(java.util.Locale.ROOT)))
+            .fold(relation)(lower)
+          qualifier.forall(_ == alias) && nativeScans.get(relation).contains(name)
+        }
+
+        nativeScans.valuesIterator.contains(name) && selectOffsets.reverseIterator
+          .find(start => start < at && selectBlockEnd(input, start) > at)
+          .exists { start =>
+            val block = input.substring(start, selectBlockEnd(input, start))
+            topLevelSelectFromIdx(block, 0).exists { from =>
+              val relations = from + "FROM".length
+              val end       = findTopLevelSqlKeyword(block, relations, block.length, "WHERE").getOrElse(block.length)
+              val scope     = block.substring(relations, end)
+              qualifier match {
+                case None =>
+                  TimestampScanReference.findPrefixMatchOf(scope).exists { reference =>
+                    scope.substring(reference.end).trim.isEmpty && referencesNative(reference)
+                  }
+                case Some(_) =>
+                  def nativeAt(relStart: Int): Boolean =
+                    TimestampScanReference.findPrefixMatchOf(scope.substring(relStart)).exists(referencesNative)
+
+                  var found = nativeAt(0)
+                  scanSql(scope) { (idx, c, depth) =>
+                    if (!found && depth == 0) {
+                      if (c == ',') found = nativeAt(idx + 1)
+                      else if (isKeywordAt(scope, idx, "JOIN")) found = nativeAt(idx + "JOIN".length)
+                    }
+                  }
+                  found
+              }
+            }
+          }
+      }
       pattern.replaceAllIn(
         input,
         m =>
@@ -2620,8 +2666,9 @@ object SparkRefreshRewriter {
             if (
               protectedChars(m.start) ||
               !columnName.findFirstMatchIn(m.matched).exists { matching =>
-                val name = matching.group(1)
-                name.equalsIgnoreCase("openivm_timestamp") || scanAliases(name.toLowerCase(java.util.Locale.ROOT))
+                val name = lower(matching.group(2))
+                name == "openivm_timestamp" ||
+                usesNativeScan(m.start, Option(matching.group(1)).map(lower), name)
               }
             ) m.matched
             else replacement
