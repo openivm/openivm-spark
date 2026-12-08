@@ -61,7 +61,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   SubqueryAlias,
   UnresolvedWith
 }
-import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedHaving, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -471,11 +471,11 @@ private[spark] object SparkExpressionPrepass {
 
     def target(expr: Expression): Option[ResultType] = expr match {
       case trim: String2TrimExpression if !trim.exists(_.isInstanceOf[WindowExpression]) => Some(Text)
-      case _: RLike                                                            => Some(Boolean)
-      case like: Like if needsSparkPattern(like, like.right, like.escapeChar)  => Some(Boolean)
-      case like: ILike if needsSparkPattern(like, like.right, like.escapeChar) => Some(Boolean)
-      case _: TimestampAdd                                                     => Some(Timestamp)
-      case item: UnresolvedExtractValue if textArrayAccess(item, item.child)   => Some(Text)
+      case _: RLike                                                                      => Some(Boolean)
+      case like: Like if needsSparkPattern(like, like.right, like.escapeChar)            => Some(Boolean)
+      case like: ILike if needsSparkPattern(like, like.right, like.escapeChar)           => Some(Boolean)
+      case _: TimestampAdd                                                               => Some(Timestamp)
+      case item: UnresolvedExtractValue if textArrayAccess(item, item.child)             => Some(Text)
       case f: UnresolvedFunction if f.nameParts.size == 1 =>
         val name = f.nameParts.head.toLowerCase(Locale.ROOT)
         if (name == "element_at") {
@@ -737,6 +737,15 @@ private[spark] object SparkExpressionPrepass {
       }
     }
 
+    def topLevelHaving(plan: LogicalPlan): Option[UnresolvedHaving] = plan match {
+      case h: UnresolvedHaving => Some(h)
+      case w: UnresolvedWith   => topLevelHaving(w.child)
+      case s: Sort             => topLevelHaving(s.child)
+      case _                   => None
+    }
+    val publicationHaving      = topLevelHaving(parsed)
+    var publicationHavingScope = Option.empty[Int]
+
     def expressions(expr: Expression, scope: Int): Unit = expr match {
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
         val span = expressionSpan(sql, alias.child)
@@ -952,6 +961,7 @@ private[spark] object SparkExpressionPrepass {
         visitedPlans.put(plan, java.lang.Boolean.TRUE)
         val scope = nextScope
         nextScope += 1
+        if (publicationHaving.exists(_ eq plan)) publicationHavingScope = Some(scope)
         plan match {
           case project: Project =>
             expandStructProjection(project)
@@ -1070,13 +1080,13 @@ private[spark] object SparkExpressionPrepass {
       val inputs    = if (arguments.isEmpty) Seq("0") else arguments.toSeq
       val spelling = expr match {
         case trim: String2TrimExpression => trim.sql
-        case _                          => sql.substring(span.start, span.end)
+        case _                           => sql.substring(span.start, span.end)
       }
       val key = (scope, spelling, result, inputs.toVector)
       encodedExpressions.get(key) match {
         case Some((previous, existing)) if expr.semanticEquals(previous) => existing
         case _ =>
-          val created = markers.encode(inputs, result)(args => body(args))
+          val created = markers.encode(inputs, result, publicationHavingScope.contains(scope))(args => body(args))
           encodedExpressions.update(key, expr -> created)
           created
       }
@@ -1179,10 +1189,12 @@ private[spark] object SparkExpressionPrepass {
         location,
         args => {
           val rewritten = args(index)
-          if (bound.nonEmpty && CatalystSqlParser.parseExpression(rewritten).exists {
-            case attr: UnresolvedAttribute => bound.contains(normalized(attr.nameParts.head))
-            case _                        => false
-          })
+          if (
+            bound.nonEmpty && CatalystSqlParser.parseExpression(rewritten).exists {
+              case attr: UnresolvedAttribute => bound.contains(normalized(attr.nameParts.head))
+              case _                         => false
+            }
+          )
             throw new IllegalStateException("Native Spark expression argument would be captured by a lambda parameter")
           if (caseSensitive) {
             CatalystSqlParser.parseExpression(rewritten) match {

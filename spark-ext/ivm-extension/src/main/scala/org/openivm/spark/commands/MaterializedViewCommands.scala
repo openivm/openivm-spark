@@ -3901,7 +3901,9 @@ case class CreateMaterializedViewCommand(
       else {
         val translated = org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
         val restored   = expressionBridge.markers.restore(translated)
-        expressionBridge.markers.requireAllSeen()
+        expressionBridge.markers.requireAllSeen(excludePublicationHaving =
+          effectiveRefreshType == RefreshTypeCode.AggregateHaving
+        )
         OpenIvmCompiler.reattachBareInitialLoadSources(restored, originalCreateCompileRequest)
       }
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
@@ -6654,7 +6656,9 @@ case class RefreshMaterializedViewCommand(
               val restored = bridge.markers.restore(
                 org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
               )
-              bridge.markers.requireAllSeen()
+              bridge.markers.requireAllSeen(excludePublicationHaving =
+                meta.refreshType == RefreshTypeCode.AggregateHaving
+              )
               val bound        = OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
               val resultSchema = spark.sql(bound).schema
               val targetSchema = spark.read.format("delta").load(meta.location).schema
@@ -7647,7 +7651,9 @@ case class RefreshMaterializedViewCommand(
               )
             }
           }
-          expressionBridge.markers.requireAllSeen()
+          expressionBridge.markers.requireAllSeen(excludePublicationHaving =
+            meta.refreshType == RefreshTypeCode.AggregateHaving
+          )
           var literalPruneApplied = false
           val rewritten =
             if (FeatureGate.regularNtermLiteralPruneEnabled(spark)) {
