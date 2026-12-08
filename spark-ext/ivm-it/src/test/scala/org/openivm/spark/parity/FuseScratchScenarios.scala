@@ -111,9 +111,13 @@ abstract class FuseScratchScenarios extends IvmParitySpecBase("fuse-scratch") {
         matching.head should include("rewrite_pipeline=")
         matching.head should include("executed_digest=")
       }
-      attempts.find(_.contains("segment=fused_action")).get should include(
-        "executed_digest_kind=action_descriptor_utf8"
-      )
+      val action = attempts.find(_.contains("segment=fused_action")).get
+      action should include("executed_digest_kind=action_descriptor_utf8")
+      // The plan that filled the scratch cache: one scan of the change feed, no joins.
+      action should include("plan_joins=bhj:0,smj:0,shj:0,bnlj:0,cartesian:0;")
+      Seq("plan_skew_joins=0", "plan_runtime_bloom_filters=", "plan_shuffle_bytes=", "plan_spill_bytes=")
+        .foreach(action should include(_))
+      action should include regex "plan_join_shape=[0-9a-f]{12}$"
     }
 
     it("coalesces a small fixed-width outer-join append and keeps the mixed-change path correct") {

@@ -1,9 +1,17 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.optimizer.BuildLeft
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile}
+import org.apache.spark.sql.execution.RowDataSourceScanExec
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.joins.BroadcastHashJoinExec
 import org.apache.spark.sql.types._
+import org.openivm.spark.common.{ChangeFeedStatistics, MvProjectionSource}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** Exact bags and applicability for joining delta rows before unchanged outer joins. */
@@ -137,6 +145,89 @@ class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-jo
         .replace("df_flags f", "df_flags_tbl f")
       compare(s"SELECT d.*, j.* FROM df_delta_cdf d INNER JOIN ($tree) j ON d.k = j.registry_key", rewrites = true)
       compare(s"SELECT d.*, j.* FROM df_delta_rdd d INNER JOIN ($tree) j ON d.k = j.registry_key", rewrites = true)
+    }
+
+    it("sizes a refresh change feed from its commit files and still joins it first") {
+      setup()
+      sql(
+        "CREATE TABLE df_sized_src(k BIGINT, v STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+      )
+      sql("INSERT INTO df_sized_src VALUES (1, 'a'), (2, 'b')")
+      sql("INSERT INTO df_sized_src VALUES (1, 'a'), (5, 'e'), (NULL, 'n')")
+      sql("DELETE FROM df_sized_src WHERE k = 2")
+      val feed = MvProjectionSource.read(
+        spark,
+        "df_sized_src",
+        Map("readChangeFeed" -> "true", "startingVersion" -> "2", "endingVersion" -> "3")
+      )
+      val scans = feed.queryExecution.analyzed.collect { case scan: LogicalRelation => scan }
+      scans should have size 1
+      ChangeFeedStatistics.isChangeFeed(scans.head.relation) shouldBe true
+      // Version 2 reads the file the insert added; version 3 reads the change-data file the delete wrote.
+      val log     = DeltaLog.forTable(spark, TableIdentifier("df_sized_src"))
+      val commits = log.getChanges(2L, failOnDataLoss = false).takeWhile(_._1 <= 3L).map(_._2).toVector
+      commits should have size 2
+      val inserted = commits(0).collect { case f: AddFile if f.dataChange => f.size }
+      val cdc      = commits(1).collect { case f: AddCDCFile => f.size }
+      inserted should not be empty
+      cdc should not be empty
+      val size = feed.queryExecution.optimizedPlan.collectLeaves().head.stats.sizeInBytes
+      size shouldBe BigInt(inserted.sum + cdc.sum)
+      size should be < BigInt(spark.sessionState.conf.defaultSizeInBytes)
+
+      feed
+        .selectExpr("k", "v", "CASE WHEN _change_type = 'delete' THEN -1 ELSE 1 END AS t1_openivm_multiplicity")
+        .createOrReplaceTempView("df_delta_sized")
+      Seq("df_reg", "df_prof", "df_flags").foreach(t => spark.table(t).write.format("delta").saveAsTable(s"${t}_sz"))
+      val tree = unchangedTree
+        .replace("df_reg r", "df_reg_sz r")
+        .replace("df_prof p", "df_prof_sz p")
+        .replace("df_flags f", "df_flags_sz f")
+      compare(s"SELECT d.*, j.* FROM df_delta_sized d INNER JOIN ($tree) j ON d.k = j.registry_key", rewrites = true)
+      // Spark estimates a delta that joins its change feed to a larger table far above the preserved
+      // input; the delta still joins first.
+      sql(
+        "CREATE TABLE df_paths_sz USING DELTA AS " +
+          "SELECT CAST(id AS STRING) AS path FROM range(0, 50000) UNION ALL VALUES ('a'), ('e'), ('n')"
+      )
+      compare(
+        s"SELECT d.*, j.* FROM (SELECT s.k, s.v, s.t1_openivm_multiplicity FROM df_delta_sized s " +
+          s"INNER JOIN df_paths_sz b ON s.v = b.path) d INNER JOIN ($tree) j ON d.k = j.registry_key",
+        rewrites = true
+      )
+    }
+
+    it("plans a sized change feed as the broadcast side of a join with a larger table") {
+      // Benchmark shape: a small dimension's change feed joined to a fact table.
+      sql(
+        "CREATE TABLE df_price(id BIGINT, price DOUBLE) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true')"
+      )
+      sql("CREATE TABLE df_fact(id BIGINT, qty INT) USING DELTA")
+      sql("INSERT INTO df_price SELECT id, id * 1.5 FROM range(0, 40)")
+      sql("INSERT INTO df_fact SELECT id % 40, CAST(id AS INT) FROM range(0, 200000, 1, 4)")
+      sql("INSERT INTO df_price VALUES (7, 9.0)")
+      val threshold = "spark.sql.autoBroadcastJoinThreshold"
+      val previous  = spark.conf.getOption(threshold)
+      spark.conf.set(threshold, "10485760")
+      try {
+        def buildSides(feed: org.apache.spark.sql.DataFrame): Seq[Boolean] = {
+          feed.createOrReplaceTempView("df_price_delta")
+          val plan = sql(
+            "SELECT f.id, f.qty, d.price, d._change_type FROM df_fact f INNER JOIN df_price_delta d ON f.id = d.id"
+          ).queryExecution.sparkPlan
+          plan.collect { case j: BroadcastHashJoinExec =>
+            val build = if (j.buildSide == BuildLeft) j.left else j.right
+            build.exists {
+              case scan: RowDataSourceScanExec => ChangeFeedStatistics.isChangeFeed(scan.relation)
+              case _                           => false
+            }
+          }
+        }
+        val options = Map("readChangeFeed" -> "true", "startingVersion" -> "2", "endingVersion" -> "2")
+        buildSides(MvProjectionSource.read(spark, "df_price", options)) shouldBe Seq(true)
+        // Without an estimate Spark assumes the default size and never broadcasts the change feed.
+        buildSides(spark.read.format("delta").options(options).table("df_price")) should not contain true
+      } finally previous.fold(spark.conf.unset(threshold))(spark.conf.set(threshold, _))
     }
 
     it("keeps the plan when the condition reads the NULL-extended side, a hint is set or no delta is joined") {

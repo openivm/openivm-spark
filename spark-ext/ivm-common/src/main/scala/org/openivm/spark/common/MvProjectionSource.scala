@@ -56,10 +56,14 @@ object MvProjectionSource {
   /** Delta's DataFrameReader cannot time-travel or read CDF through a Spark VIEW.
     * Resolve the same backing log, then reapply the persisted public schema.
     * This reads catalog/Delta metadata only; it never opens OpenIVM state.
+    * A change-feed read carries a size estimate (see [[ChangeFeedStatistics]]).
     */
-  def read(spark: SparkSession, source: String, options: Map[String, String]): DataFrame =
-    readProjection(spark, spark.table(source), options)
+  def read(spark: SparkSession, source: String, options: Map[String, String]): DataFrame = {
+    val frame = readProjection(spark, spark.table(source), options)
       .getOrElse(spark.read.format("delta").options(options).table(source))
+    if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedStatistics.sized(spark, frame)
+    else frame
+  }
 
   def readProjection(spark: SparkSession, logical: DataFrame, options: Map[String, String]): Option[DataFrame] = {
     val plan = logical.queryExecution.analyzed

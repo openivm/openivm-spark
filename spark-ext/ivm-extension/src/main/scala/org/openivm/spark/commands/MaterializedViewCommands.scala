@@ -8451,7 +8451,8 @@ case class RefreshMaterializedViewCommand(
                             "action_descriptor_utf8"
                           )
                           val owner = actionOwnership(qOrder, "fused_action", actionLineage)
-                          val stats = profile.timeObservedStep(
+                          // The action fills the scratch cache, so its plan summary describes the view delta.
+                          val (stats, _) = profile.timeObservedStepWith(
                             "execute_refresh_sql_attempt",
                             s"statement=1;query_log_order=$qOrder;attempt=0;stmt_kind=view_delta_ctas;" +
                               s"work_class=incremental_sql;segment=fused_action;action_id=$qOrder:0:fused_action;" +
@@ -8459,7 +8460,7 @@ case class RefreshMaterializedViewCommand(
                               actionLineage
                           ) {
                             GeneratedActionOwnership.withBoundary(spark, owner, "head") {
-                              spark
+                              val action = spark
                                 .table(s"global_temp.$scratchView")
                                 .agg(
                                   count(lit(1)),
@@ -8467,9 +8468,9 @@ case class RefreshMaterializedViewCommand(
                                   count(when(weight === lit(0), lit(1))),
                                   count(when(weight =!= lit(1), lit(1)))
                                 )
-                                .head()
+                              (action.head(), action)
                             }
-                          }
+                          } { case (_, action) => PhysicalPlanSummary.describe(action.queryExecution.executedPlan) }
                           val rows        = stats.getLong(0)
                           val hasRetracts = stats.getLong(1) != 0L
                           val allPositive = !hasRetracts && stats.getLong(2) == 0L

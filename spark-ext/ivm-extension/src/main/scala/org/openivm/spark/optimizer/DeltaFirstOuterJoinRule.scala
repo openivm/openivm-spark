@@ -8,7 +8,8 @@ import org.apache.spark.sql.catalyst.plans.{Inner, JoinType, LeftOuter, RightOut
 import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.JOIN
-import org.openivm.spark.common.FeatureGate
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.openivm.spark.common.{ChangeFeedStatistics, FeatureGate}
 
 /** Join delta rows to an unchanged outer-join tree before its outer joins.
   *
@@ -24,9 +25,8 @@ import org.openivm.spark.common.FeatureGate
   * or NULL extension, and the inner join filters `X` rows without reading `Y`.
   *
   * The rewrite applies only when the delta side carries native multiplicity,
-  * the outer-join tree carries none, and Spark does not estimate the delta side
-  * larger than `X`. A change-feed scan has no size estimate (Spark assumes the
-  * default, larger than any table), so a delta read from one always qualifies.
+  * the outer-join tree carries none, and the delta side reads a change feed, has
+  * an input without a size estimate, or is not estimated larger than `X`.
   * Hinted joins, non-deterministic expressions and subqueries keep their
   * original plan.
   */
@@ -42,6 +42,15 @@ final class DeltaFirstOuterJoinRule(session: SparkSession) extends Rule[LogicalP
   /** False when some input of `plan` has no size estimate and Spark assumed the default. */
   private def sizeKnown(plan: LogicalPlan): Boolean =
     plan.collectLeaves().forall(_.stats.sizeInBytes < conf.defaultSizeInBytes)
+
+  /** Whether `plan` reads a change feed. Spark multiplies the sizes of joined inputs, so a delta that joins
+    * its change feed to other tables can be estimated far above the rows it carries.
+    */
+  private def readsChangeFeed(plan: LogicalPlan): Boolean =
+    plan.collectLeaves().exists {
+      case scan: LogicalRelation => ChangeFeedStatistics.isChangeFeed(scan.relation)
+      case _                     => false
+    }
 
   private def safe(e: Expression): Boolean =
     e.deterministic && !e.exists(_.isInstanceOf[SubqueryExpression])
@@ -72,7 +81,7 @@ final class DeltaFirstOuterJoinRule(session: SparkSession) extends Rule[LogicalP
       }
       x = tree.preserved
       if condition.references.subsetOf(delta.outputSet ++ x.outputSet)
-      if !sizeKnown(delta) || delta.stats.sizeInBytes <= x.stats.sizeInBytes
+      if readsChangeFeed(delta) || !sizeKnown(delta) || delta.stats.sizeInBytes <= x.stats.sizeInBytes
     } yield {
       logInfo(s"[openivm] DeltaFirstOuterJoinRule: delta joined before the unchanged ${tree.join.joinType} join")
       val inner =
