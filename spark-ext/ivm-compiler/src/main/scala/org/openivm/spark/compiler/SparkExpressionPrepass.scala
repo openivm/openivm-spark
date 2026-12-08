@@ -607,7 +607,7 @@ private[spark] object SparkExpressionPrepass {
       case struct: StructType =>
         struct.fields
           .map { field =>
-            val name = field.name.replace("'", "''")
+            val name = field.name.replace("\\", "\\\\").replace("'", "''")
             s"'$name': ${arraySeed(field.dataType)}"
           }
           .mkString("{", ", ", "}")

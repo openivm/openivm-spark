@@ -100,6 +100,19 @@ abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-gen
     assertMvCorrect(mv, query)
   }
 
+  it("maintains INLINE fields with a backslash in the physical field name") {
+    val source = s"${getClass.getSimpleName.toLowerCase(java.util.Locale.ROOT)}_backslash"
+    val mv     = s"${source}_mv"
+    sql(raw"""CREATE TABLE $source (id INT, items ARRAY<STRUCT<`path\key`:INT>>) USING DELTA""")
+    sql(raw"""INSERT INTO $source VALUES (1, array(struct(2 AS `path\key`)))""")
+    val query = s"SELECT t.id, g.value FROM $source t LATERAL VIEW INLINE(t.items) g AS value"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect(mv, query)
+    sql(raw"""UPDATE $source SET items = array(struct(3 AS `path\key`), struct(3 AS `path\key`)) WHERE id = 1""")
+    refreshMv(mv)
+    assertMvCorrect(mv, query)
+  }
+
   it("maintains padded STACK rows over a join") {
     val source = s"${getClass.getSimpleName.toLowerCase(java.util.Locale.ROOT)}_stack"
     val lookup = s"${source}_lookup"
