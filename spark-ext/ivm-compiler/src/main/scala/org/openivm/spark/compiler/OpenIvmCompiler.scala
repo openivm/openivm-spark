@@ -89,7 +89,14 @@ final case class CompileRequest(
   def planningViewAlias: Option[String] = {
     val names = sources.keySet.map(_.toLowerCase(Locale.ROOT))
     if (!names(viewName.toLowerCase(Locale.ROOT))) None
-    else Iterator.from(0).map(i => s"__openivm_planning_mv_$i").find(n => !names(n))
+    else {
+      val definition = viewSql.toLowerCase(Locale.ROOT)
+      def fieldNames(struct: StructType): Iterator[String] = struct.fields.iterator.map(_.name.toLowerCase(Locale.ROOT))
+      val fields = sources.valuesIterator.flatMap(fieldNames).toVector
+      Iterator.from(0).map(i => s"__openivm_planning_mv_$i").find { alias =>
+        !names(alias) && !definition.contains(alias) && !fields.exists(_.contains(alias))
+      }
+    }
   }
 }
 
@@ -1148,6 +1155,13 @@ object OpenIvmCompiler {
       )
   }
 
+  private val MaintenanceObjectPrefixes = Set(
+    "openivm_affected_", "openivm_current_", "openivm_data_", "openivm_delta_", "openivm_key_src_",
+    "openivm_meta_", "openivm_new_", "openivm_old_", "openivm_old_affected_", "openivm_old_compact_",
+    "openivm_old_snapshot_", "openivm_recompute_", "openivm_repair_rows_", "openivm_run_fallback_",
+    "openivm_run_fast_", "openivm_run_result_", "openivm_sp_net_", "openivm_src_"
+  )
+
   /** Spark names maintenance objects after its logical view, while native
     * OpenIVM uses a catalog-qualified encoded key in its private catalog.
     */
@@ -1184,8 +1198,10 @@ object OpenIvmCompiler {
               case _                => None
             })
             .getOrElse {
-              if (nativeKey.nonEmpty && nativeKey != viewName && name.endsWith(nativeKey))
-                name.stripSuffix(nativeKey) + viewName
+              val prefix = name.stripSuffix(nativeKey)
+              if (nativeKey.nonEmpty && nativeKey != viewName && prefix != name &&
+                  MaintenanceObjectPrefixes(prefix.toLowerCase(Locale.ROOT)))
+                prefix + viewName
               else name
             }
           if (preserveQuoting)
