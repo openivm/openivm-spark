@@ -72,6 +72,20 @@ abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-gen
     }
   }
 
+  it("keeps a lateral source qualifier distinct from a same-named input struct") {
+    val source = s"${getClass.getSimpleName.toLowerCase(java.util.Locale.ROOT)}_qualifier"
+    val mv     = s"${source}_mv"
+    sql(s"CREATE TABLE $source (id INT, p STRUCT<id:INT>, items ARRAY<INT>) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, named_struct('id', 9), array(3, 3))")
+    val query = s"""SELECT p.id AS source_id, p.p.id AS nested_id, g.item FROM $source p
+      |LATERAL VIEW EXPLODE(p.items) g AS item""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect(mv, query)
+    sql(s"UPDATE $source SET id = 2, p = named_struct('id', 8), items = array(4) WHERE id = 1")
+    refreshMv(mv)
+    assertMvCorrect(mv, query)
+  }
+
   it("maintains padded STACK rows over a join") {
     val source = s"${getClass.getSimpleName.toLowerCase(java.util.Locale.ROOT)}_stack"
     val lookup = s"${source}_lookup"
