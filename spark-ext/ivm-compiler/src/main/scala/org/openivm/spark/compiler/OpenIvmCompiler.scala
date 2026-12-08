@@ -1157,6 +1157,15 @@ object OpenIvmCompiler {
       viewName: String,
       preserveQuoting: Boolean = false
   ): String = {
+    // Native Spark CTAS stages can carry a per-refresh numeric suffix. Use
+    // the same local name for their definitions, references and drops.
+    val stage =
+      if (nativeKey.isEmpty) None
+      else
+        Some(
+          ("(?i)(openivm_(?:current|affected|recompute|old)_)" +
+            java.util.regex.Pattern.quote(nativeKey) + "_[0-9]+").r
+        )
     val objects = java.util.regex.Pattern
       .compile(
         """(?i)(?<![A-Za-z0-9_.`"])(?:(?:`memory`|"memory"|memory)\.(?:`main`|"main"|main)\.)?(?:`(openivm_[A-Za-z0-9_]+)`|"(openivm_[A-Za-z0-9_]+)"|(openivm_[A-Za-z0-9_]+))(?![A-Za-z0-9_`"])|(`(?:``|[^`])*`)"""
@@ -1169,10 +1178,16 @@ object OpenIvmCompiler {
         val replacement = Option(objects.group(4)).getOrElse {
           val group = if (objects.group(1) != null) 1 else if (objects.group(2) != null) 2 else 3
           val name  = objects.group(group)
-          val renamed =
-            if (nativeKey.nonEmpty && nativeKey != viewName && name.endsWith(nativeKey))
-              name.stripSuffix(nativeKey) + viewName
-            else name
+          val renamed = stage
+            .flatMap(_.pattern.matcher(name) match {
+              case m if m.matches() => Some(m.group(1) + viewName)
+              case _                => None
+            })
+            .getOrElse {
+              if (nativeKey.nonEmpty && nativeKey != viewName && name.endsWith(nativeKey))
+                name.stripSuffix(nativeKey) + viewName
+              else name
+            }
           if (preserveQuoting)
             sql.substring(index, objects.start(group)) + renamed + sql.substring(objects.end(group), objects.end())
           else renamed
