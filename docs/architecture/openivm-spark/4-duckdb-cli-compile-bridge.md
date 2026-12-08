@@ -375,6 +375,10 @@ DuckDB has its own `to_date`, `to_timestamp`, and formatting behavior.
 Binding the Spark calls directly would either fail or bind to the wrong
 function.
 The bridge therefore renames them to `__sparkfn_*` before DuckDB sees the SQL.
+For two-argument `datediff(end, start)`, the shim casts both arguments to
+dates and binds DuckDB's `date_diff('day', start, end)`, with an integer result.
+Spark-target LPTS emits `datediff(end, start)` again. A moving date such as
+`current_date()` still requires full refresh.
 
 ### 6.3 Why macros do not overload by arity
 

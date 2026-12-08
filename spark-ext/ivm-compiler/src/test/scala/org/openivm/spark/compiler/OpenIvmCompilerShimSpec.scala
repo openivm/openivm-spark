@@ -159,6 +159,17 @@ class OpenIvmCompilerShimSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     translated should not include "__sparkfn_date_add"
   }
 
+  it should "bind a datediff with current_date without hiding its full refresh classification" in {
+    val r = compileBody(
+      viewName = "shim_date_diff_current",
+      sources = Map("agesrc" -> tsSchema),
+      body = "SELECT id, datediff(current_date(), CAST(ts AS DATE)) AS age_d FROM agesrc"
+    )
+    r.refreshTypeName should equal("FULL_REFRESH")
+    val translated = LptsSparkDialect.translate(r.sql).toLowerCase(Locale.ROOT)
+    translated should include("datediff(current_date(),")
+  }
+
   it should "compile Monitoring's current-date filter without disguising its full refresh classification" in {
     val r = compileBody(
       viewName = "shim_date_offset_current",
