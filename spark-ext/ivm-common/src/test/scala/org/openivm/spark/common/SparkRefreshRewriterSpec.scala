@@ -1497,6 +1497,46 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   }
 
   describe("indexed GROUP_RECOMPUTE rewrites") {
+    it("keeps affected projection inserts and binds old and newly published snapshot reads") {
+      val input =
+        """CREATE TABLE openivm_old_mv_r AS SELECT * FROM openivm_data_mv_r;
+          |CREATE TABLE openivm_affected_mv_r AS SELECT id FROM changed;
+          |DELETE FROM openivm_data_mv_r AS openivm_tgt
+          |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff WHERE openivm_aff.id = openivm_tgt.id);
+          |INSERT INTO openivm_data_mv_r SELECT * FROM (SELECT id AS id FROM changed) AS openivm_tgt
+          |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff WHERE openivm_aff.id = openivm_tgt.id);
+          |DROP TABLE IF EXISTS openivm_affected_mv_r;
+          |INSERT INTO openivm_delta_mv_r (id, openivm_multiplicity, openivm_timestamp)
+          |SELECT id, -1, CURRENT_TIMESTAMP FROM (
+          |  SELECT id FROM openivm_old_mv_r EXCEPT ALL SELECT id FROM openivm_data_mv_r
+          |) old_rows UNION ALL SELECT id, 1, CURRENT_TIMESTAMP FROM (
+          |  SELECT id FROM `openivm_data_mv_r` EXCEPT ALL SELECT id FROM openivm_old_mv_r
+          |) new_rows;
+          |DROP TABLE IF EXISTS openivm_old_mv_r;
+          |""".stripMargin
+      val rewritten = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = input,
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          mvVersionBeforeRefresh = Some(23L)
+        )
+        .statements
+
+      rewritten.head should include(s"delta.`$mvLocation` VERSION AS OF 23")
+      val delete  = rewritten.indexWhere(_.contains("WHEN MATCHED THEN DELETE"))
+      val insert  = rewritten.indexWhere(_.startsWith(s"INSERT INTO delta.`$mvLocation`"))
+      val publish = rewritten.indexWhere(_.startsWith(s"CREATE OR REPLACE TABLE delta.`$viewDeltaPath`"))
+      delete should be >= 0
+      insert should be > delete
+      publish should be > insert
+      rewritten(publish) should include("EXCEPT ALL SELECT id FROM `mydb`.`mv_r`")
+      rewritten(publish) should include("SELECT id FROM `mydb`.`mv_r` EXCEPT ALL")
+    }
+
     it("stages only expensive affected snapshots reused by the target and signed cascade") {
       val affected = "SELECT k FROM a UNION SELECT k FROM b UNION SELECT k FROM c"
       val updated  = "SELECT k FROM current_rows SEMI JOIN `openivm_affected_mv_r` USING (k)"
