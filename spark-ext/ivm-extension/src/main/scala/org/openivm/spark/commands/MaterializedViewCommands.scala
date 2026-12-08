@@ -2758,7 +2758,9 @@ private[commands] object MvCommandHelper {
       bridge.markers.resetSeen()
       try {
         val restored = bridge.markers.restore(translated)
-        bridge.markers.requireAllSeen(excludePublicationHaving = compiled.refreshType == RefreshTypeCode.AggregateHaving)
+        bridge.markers.requireAllSeen(excludePublicationHaving =
+          compiled.refreshType == RefreshTypeCode.AggregateHaving
+        )
         OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)
       } finally bridge.markers.resetSeen()
     }
