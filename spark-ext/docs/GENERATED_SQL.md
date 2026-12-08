@@ -35,8 +35,12 @@ Struct ordering keys are bridged only for bounded `MAX_BY` shapes;
 this is not a general translation of Spark struct ordering to DuckDB.
 The compiler expands `MAX_BY(STRUCT(*), ...)` row fields and struct projections
 using the analyzed Spark schema. Direct `MAX(NAMED_STRUCT(...))` and
-`COUNT(DISTINCT NAMED_STRUCT(...))` use native structs for planning, but
-Spark evaluates the original aggregate and struct expressions.
+`COUNT(DISTINCT NAMED_STRUCT(...))` use native structs for planning when
+every field value is a column reference, a supported scalar literal (numeric,
+string, boolean, or NULL), a supported nested struct, or an expression already
+handled by the Spark expression bridge. Other computed fields, such as
+`id + 1`, are not lowered by this rule. Spark evaluates the resulting aggregate
+and struct expressions.
 
 Numeric `ROWS` frame bounds are emitted as Spark integer literals instead of
 DuckDB's BIGINT casts. `RANGE` frame bounds retain their original types.
