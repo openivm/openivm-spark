@@ -1068,7 +1068,11 @@ private[spark] object SparkExpressionPrepass {
       val arguments = mutable.ArrayBuffer.empty[String]
       val body      = template(sql, expr, span, arguments, caseSensitive, nativeInput)
       val inputs    = if (arguments.isEmpty) Seq("0") else arguments.toSeq
-      val key       = (scope, sql.substring(span.start, span.end), result, inputs.toVector)
+      val spelling = expr match {
+        case trim: String2TrimExpression => trim.sql
+        case _                          => sql.substring(span.start, span.end)
+      }
+      val key = (scope, spelling, result, inputs.toVector)
       encodedExpressions.get(key) match {
         case Some((previous, existing)) if expr.semanticEquals(previous) => existing
         case _ =>
