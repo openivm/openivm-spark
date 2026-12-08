@@ -96,4 +96,20 @@ class CompileBridgeHashPrefixCdfSpec extends IvmParitySpecBase("compile-bridge-h
       liveClock = true
     )
   }
+
+  it("restores UNIX_DATE as nullable INT epoch days through incremental refresh") {
+    val src = "cbhp_unix_date_src"
+    val mv  = "cbhp_unix_date_mv"
+    sql(s"CREATE TABLE $src (id INT, observed_on STRING) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, '1969-12-31'), (2, '1970-01-01'), (3, NULL)")
+    val body = s"SELECT id, UNIX_DATE(CAST(observed_on AS DATE)) AS epoch_day FROM $src"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+    assertMvCorrect(mv, body)
+    sql(s"INSERT INTO $src VALUES (4, '1970-01-02'), (5, NULL), (6, '1969-12-30')")
+    sql(s"UPDATE $src SET observed_on = '1970-01-03' WHERE id = 1")
+    sql(s"DELETE FROM $src WHERE id = 2")
+    refreshMv(mv)
+    spark.table(mv).schema("epoch_day").dataType.typeName shouldBe "integer"
+    assertMvCorrect(mv, body)
+  }
 }
