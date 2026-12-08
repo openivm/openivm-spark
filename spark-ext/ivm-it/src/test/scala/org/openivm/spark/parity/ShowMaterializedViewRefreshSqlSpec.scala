@@ -125,6 +125,13 @@ class ShowMaterializedViewRefreshSqlSpec extends IvmParitySpecBase("show-refresh
       }
     }
 
+    it("does not classify unseeded sampling over VALUES as STATIC") {
+      val query = "SELECT * FROM (VALUES (1), (2)) AS sampled(id) TABLESAMPLE (50 PERCENT)"
+      intercept[AnalysisException] {
+        sql(s"CREATE MATERIALIZED VIEW srs_sample_strict REFRESH POLICY INCREMENTAL STRICT AS $query")
+      }.getMessage should include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE")
+    }
+
     it("rebaselines a source-free Spark expression after an out-of-band write") {
       val name  = "srs_static_rebaseline"
       val query = "SELECT SHA2(code, 256) AS digest FROM VALUES ('one'), ('two') AS codes(code)"
