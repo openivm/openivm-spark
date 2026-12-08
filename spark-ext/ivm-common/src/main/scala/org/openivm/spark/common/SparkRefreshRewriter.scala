@@ -803,7 +803,7 @@ object SparkRefreshRewriter {
               } else {
                 rewriteAdditionalViewDeltaInsert(stmt, viewLogicalName, inputPath)
               }
-            Seq(rewritten)
+            Seq(rewriteSnapshotCascadeReads(rewritten, viewLogicalName, mvName))
           case StatementKind.ViewDeltaCompanion =>
             Seq(rewriteViewDeltaCompanion(stmt, viewLogicalName, mvName, inputPath))
           case StatementKind.MvMerge =>
@@ -838,6 +838,8 @@ object SparkRefreshRewriter {
             Seq(rewriteRunningWindowTempDrop(stmt, viewLogicalName))
           case StatementKind.GroupRecomputeAffectedCreate =>
             Seq(rewriteGroupRecomputeAffectedCreate(stmt, viewLogicalName, mvLocation, mvVersionBeforeRefresh))
+          case StatementKind.GroupRecomputeAffectedInsert =>
+            Seq(rewriteGroupRecomputeAffectedInsert(stmt, viewLogicalName, mvLocation))
           case StatementKind.GroupRecomputeAffectedDrop =>
             Seq(s"DROP VIEW IF EXISTS `openivm_affected_$viewLogicalName`")
           case StatementKind.GroupRecomputeRowsCreate =>
@@ -1003,6 +1005,7 @@ object SparkRefreshRewriter {
       case StatementKind.ScalarDeleteMv               => "scalar-delete-mv"
       case StatementKind.ScalarFullRecomputeInsert    => "scalar-full-recompute-insert"
       case StatementKind.GroupRecomputeAffectedCreate => "group-recompute-affected-create"
+      case StatementKind.GroupRecomputeAffectedInsert => "group-recompute-affected-insert"
       case StatementKind.GroupRecomputeAffectedDrop   => "group-recompute-affected-drop"
       case StatementKind.GroupRecomputeRowsCreate     => "group-recompute-rows-create"
       case StatementKind.GroupRecomputeRowsInsert     => "group-recompute-rows-insert"
@@ -1155,7 +1158,8 @@ object SparkRefreshRewriter {
 
     /** GROUP_RECOMPUTE (type 6) Statement E: drop the affected-keys scratch object.
       * `DROP TABLE IF EXISTS openivm_affected_<view>` → `DROP VIEW IF EXISTS …`. */
-    case object GroupRecomputeAffectedDrop extends StatementKind
+    case object GroupRecomputeAffectedInsert extends StatementKind
+    case object GroupRecomputeAffectedDrop   extends StatementKind
 
     /** DuckDB's indexed GROUP_RECOMPUTE path materialises surviving affected
       * rows, conditionally deletes stale rows, and applies `INSERT OR REPLACE`.
@@ -1355,6 +1359,13 @@ object SparkRefreshRewriter {
       (upper.contains(" OPENIVM_RUN_FAST_") || upper.contains(s"FROM $runResultName"))
     ) {
       StatementKind.RunningWindowFastInsert
+    } else if (
+      upper.contains(s"INSERT INTO OPENIVM_DATA_${viewLogicalName.toUpperCase}") &&
+      upper.contains("AS OPENIVM_TGT") &&
+      nativeReadPattern(affectedKeysName).findFirstIn(stmt).isDefined
+    ) {
+      // Affected-key replacement reads the recompute query, not the downstream delta.
+      StatementKind.GroupRecomputeAffectedInsert
     } else if (
       upper.contains(s"INSERT INTO OPENIVM_DATA_${viewLogicalName.toUpperCase}") &&
       upper.contains("OPENIVM_RECOMPUTE") &&
@@ -4155,6 +4166,26 @@ object SparkRefreshRewriter {
     dataViewRe.replaceAllIn(stmt, java.util.regex.Matcher.quoteReplacement(mvRef))
   }
 
+  private def nativeReadPattern(name: String): scala.util.matching.Regex = {
+    val quoted = java.util.regex.Pattern.quote(name)
+    (s"(?i)\\bFROM\\s+(`$quoted`|$quoted)(?![\\w.$$`])").r
+  }
+
+  private def rewriteSnapshotCascadeReads(stmt: String, viewLogicalName: String, mvName: TableIdentifier): String = {
+    if (nativeReadPattern(s"openivm_old_$viewLogicalName").findFirstIn(stmt).isEmpty) return stmt
+    val matcher = nativeReadPattern(s"openivm_data_$viewLogicalName").pattern.matcher(stmt)
+    val target  = backtickMvName(mvName)
+    val out     = new StringBuilder
+    var last    = 0
+    scanSql(stmt) { (i, c, _) =>
+      if ((c == 'F' || c == 'f') && isKeywordAt(stmt, i, "FROM") && matcher.region(i, stmt.length).lookingAt()) {
+        out.append(stmt.substring(last, matcher.start(1))).append(target)
+        last = matcher.end()
+      }
+    }
+    if (last == 0) stmt else out.append(stmt.substring(last)).toString
+  }
+
   private def rewriteRunningWindowTempDrop(stmt: String, viewLogicalName: String): String = {
     val re = ("(?i)^\\s*DROP\\s+TABLE\\s+IF\\s+EXISTS\\s+(`?openivm_run_[A-Za-z0-9_]+_" +
       java.util.regex.Pattern.quote(viewLogicalName) + "`?)\\s*;?\\s*$").r
@@ -4320,6 +4351,16 @@ object SparkRefreshRewriter {
       viewLogicalName,
       deltaSnapshotRef(mvLocation, mvVersionBeforeRefresh)
     )
+
+  private def rewriteGroupRecomputeAffectedInsert(
+      stmt: String,
+      viewLogicalName: String,
+      mvLocation: String
+  ): String = {
+    val target = deltaSnapshotRef(mvLocation, None)
+    val bound  = replaceMvDataRef(stmt, viewLogicalName, target)
+    rewriteExcludeAsExcept(rewriteMemoryMainPrefix(stripTimestampPredicate(bound)))
+  }
 
   /** Materialises the current rows for affected GROUP_RECOMPUTE keys as a
     * Spark temporary view. The native compiler uses a DuckDB TEMP TABLE here
