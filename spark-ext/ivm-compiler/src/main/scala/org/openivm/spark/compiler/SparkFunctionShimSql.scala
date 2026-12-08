@@ -517,6 +517,55 @@ private[compiler] object SparkFunctionShimSql {
       }
     }
 
+  private val CountIfMarker = "__openivm_spark_count_if__"
+  private val CountIfCaseTail =
+    s"(?is)\\s*(?:cast\\(\\s*)?'$CountIfMarker'(?:\\s+as\\s+varchar\\s*\\))?" +
+      "(?:\\s+else\\s+(?:null|cast\\(\\s*null\\s+as\\s+varchar\\s*\\)))?\\s+end\\s*"
+  private val CountIfCaseTailPattern = CountIfCaseTail.r.pattern
+
+  def rewriteCountIf(sql: String): String =
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      parseFunctionCallAt(sql, i, "count_if").filter(_.topLevelCommaCount == 0).flatMap { call =>
+        val start = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
+        val modifier =
+          if (isKeywordAt(sql, start, "DISTINCT")) "DISTINCT"
+          else if (isKeywordAt(sql, start, "ALL")) "ALL"
+          else ""
+        val predicateStart = skipTriviaForward(sql, start + modifier.length, call.closeParen)
+        if (predicateStart >= call.closeParen) None
+        else {
+          val distinct  = if (modifier == "DISTINCT") "DISTINCT " else ""
+          val predicate = rewriteCountIf(sql.substring(predicateStart, call.closeParen))
+          Some(call.closeParen + 1 -> s"count(${distinct}CASE WHEN ($predicate) THEN '$CountIfMarker' END)")
+        }
+      }
+    }
+
+  def restoreCountIf(sql: String): String = {
+    if (!sql.contains(CountIfMarker)) return sql
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      parseFunctionCallAt(sql, i, "count").filter(_.topLevelCommaCount == 0).flatMap { call =>
+        val start     = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
+        val distinct  = isKeywordAt(sql, start, "DISTINCT")
+        val caseStart = skipTriviaForward(sql, start + (if (distinct) "DISTINCT".length else 0), call.closeParen)
+        val whenStart = skipTriviaForward(sql, caseStart + "CASE".length, call.closeParen)
+        if (!isKeywordAt(sql, caseStart, "CASE") || !isKeywordAt(sql, whenStart, "WHEN")) None
+        else {
+          val predicateStart = whenStart + "WHEN".length
+          findTopLevelKeywordRespectingCase(sql, predicateStart, call.closeParen, "THEN")
+            .filter { thenStart =>
+              CountIfCaseTailPattern.matcher(sql).region(thenStart + "THEN".length, call.closeParen).matches()
+            }
+            .map { thenStart =>
+              val modifier  = if (distinct) "DISTINCT " else ""
+              val predicate = restoreCountIf(sql.substring(predicateStart, thenStart).trim)
+              call.closeParen + 1 -> s"count_if($modifier$predicate)"
+            }
+        }
+      }
+    }
+  }
+
   private val NullTupleCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+TUPLE".r.pattern
 
   def simplifyNativeNullTupleCasts(sql: String): String = {
