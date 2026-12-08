@@ -1142,7 +1142,6 @@ object SparkRefreshRewriter {
       fkRelations: Seq[ForeignKeyRelation] = Seq.empty,
       uniqueKeys: Seq[UniqueKey] = Seq.empty,
       uniqueJoinSimplifyEnabled: Boolean = false,
-      windowPartitionSingleDeleteMergeEnabled: Boolean = false,
       mvVersionBeforeRefresh: Option[Long] = None,
       sourceSnapshotRelations: Map[String, String] = Map.empty,
       lineageCapture: Option[RewriteLineage.Capture] = None,
@@ -1250,7 +1249,7 @@ object SparkRefreshRewriter {
           case StatementKind.ScalarFullRecomputeInsert =>
             Seq(rewriteScalarFullRecomputeInsert(stmt, viewLogicalName, mvName, mvLocation, viewDeltaPath))
           case StatementKind.PartitionScopedDelete =>
-            rewritePartitionScopedDelete(stmt, viewLogicalName, mvName, windowPartitionSingleDeleteMergeEnabled)
+            rewritePartitionScopedDelete(stmt, viewLogicalName, mvName)
           case StatementKind.PartitionScopedInsert =>
             Seq(rewritePartitionScopedInsert(stmt, viewLogicalName, mvName))
           case StatementKind.RunningWindowTempCreate =>
@@ -4224,8 +4223,7 @@ object SparkRefreshRewriter {
   private def rewritePartitionScopedDelete(
       stmt: String,
       viewLogicalName: String,
-      mvName: TableIdentifier,
-      singleMergeEnabled: Boolean
+      mvName: TableIdentifier
   ): Seq[String] = {
     val mvRef = backtickMvName(mvName)
     val dataViewRe = ("(?i)\\bopenivm_data_" +
@@ -4240,42 +4238,10 @@ object SparkRefreshRewriter {
       return Seq(s)
     }
 
-    val clauses = splitTopLevelOr(whereBody)
-    if (singleMergeEnabled) {
-      combinedPartitionDeleteMerge(clauses, mvRef)
-        .map(Seq(_))
-        .getOrElse(clauses.flatMap { clause =>
-          inClauseToMerge(clause.trim, mvRef)
-        })
-    } else
-      clauses.flatMap { clause =>
-        val trimmed = clause.trim
-        inClauseToMerge(trimmed, mvRef)
-      }
-  }
-
-  private def combinedPartitionDeleteMerge(clauses: Seq[String], mvRef: String): Option[String] = {
-    val parsed = clauses.flatMap(parseSingleColumnInClause)
-    if (parsed.size != clauses.size || parsed.isEmpty) return None
-
-    val targetCol = parsed.head.targetCol
-    if (!parsed.forall(_.targetCol == targetCol)) return None
-
-    val keyAlias = quoteIfNeeded(targetCol)
-    val unionArms = parsed.zipWithIndex.map { case (p, idx) =>
-      s"SELECT ${p.sourceExpr} AS $keyAlias FROM (${p.subquery}) openivm_key_src_$idx"
+    splitTopLevelOr(whereBody).flatMap { clause =>
+      val trimmed = clause.trim
+      inClauseToMerge(trimmed, mvRef)
     }
-    Some(
-      s"""|MERGE INTO $mvRef AS v
-          |USING (
-          |  SELECT DISTINCT $keyAlias
-          |  FROM (
-          |    ${unionArms.mkString("\n    UNION ALL\n    ")}
-          |  ) openivm_affected_keys
-          |) AS d
-          |ON v.${paddedSqlIdent(targetCol)} IS NOT DISTINCT FROM d.$keyAlias
-          |WHEN MATCHED THEN DELETE""".stripMargin
-    )
   }
 
   private case class ParsedInClause(targetCol: String, sourceExpr: String, subquery: String)
@@ -4307,9 +4273,6 @@ object SparkRefreshRewriter {
   private def stripSqlIdentifier(ident: String): String =
     ident.trim.stripPrefix("`").stripSuffix("`")
 
-  private def paddedSqlIdent(ident: String): String =
-    quoteIfNeeded(stripSqlIdentifier(ident))
-
   private def quoteIfNeeded(ident: String): String = {
     val clean = stripSqlIdentifier(ident)
     if (clean.matches("[A-Za-z_][A-Za-z0-9_]*")) clean
@@ -4337,8 +4300,7 @@ object SparkRefreshRewriter {
     // column (`<src> AS <mvKey>`, e.g. `t_id AS trade_id`) the two differ, so
     // the ON clause's `d.<mvKey>` would reference a column the subquery never
     // exposes (UNRESOLVED_COLUMN).  Alias the source expression to the MV
-    // column name so `d.<mvKey>` resolves — mirroring
-    // `combinedPartitionDeleteMerge`.  This also keeps the shape valid after a
+    // column name so `d.<mvKey>` resolves.  This also keeps the shape valid after a
     // later dedup wrap (`rewriteDeleteMergeWithDedup`), whose outer projection
     // selects the MV key name from this source.
     if (!(lhs.startsWith("(") && lhs.endsWith(")"))) {

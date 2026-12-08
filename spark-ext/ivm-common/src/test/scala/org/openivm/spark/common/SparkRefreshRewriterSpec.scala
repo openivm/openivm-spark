@@ -1149,7 +1149,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       result.statements(1) should include("WHEN MATCHED THEN DELETE")
     }
 
-    it("keeps the legacy one-MERGE-per-IN-clause shape when the gate is off") {
+    it("emits one MERGE per partition IN clause") {
       val rewritten = SparkRefreshRewriter
         .rewrite(
           compiledSql = windowDeleteInput,
@@ -1170,28 +1170,6 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       legacyDeletes.head should include("t_id AS trade_id")
       legacyDeletes.head should include("ON v.trade_id IS NOT DISTINCT FROM d.trade_id")
       legacyDeletes.head should not include "d.t_id"
-    }
-
-    it("collapses same-target partition deletes to one MERGE over unioned affected keys when enabled") {
-      val rewritten = SparkRefreshRewriter
-        .rewrite(
-          compiledSql = windowDeleteInput,
-          mvName = TableIdentifier("mv_trh", Some("silver")),
-          mvLocation = "dbfs:/delta/mv_trh",
-          viewLogicalName = "mv_trh",
-          sourceTempViews = Map.empty,
-          viewDeltaPath = "dbfs:/delta/_tmp/mv_trh_delta_uuid",
-          windowPartitionSingleDeleteMergeEnabled = true
-        )
-        .statements
-
-      val deleteMerges = rewritten.filter(_.contains("WHEN MATCHED THEN DELETE"))
-      deleteMerges should have size 1
-      deleteMerges.head should include("UNION ALL")
-      deleteMerges.head should include("SELECT t_id AS trade_id")
-      deleteMerges.head should include("SELECT th_t_id AS trade_id")
-      deleteMerges.head should include("ON v.trade_id IS NOT DISTINCT FROM d.trade_id")
-      deleteMerges.head should not include "openivm_timestamp"
     }
 
     it("splits composite-partition OR EXISTS deletes into Delta-compatible MERGEs") {
