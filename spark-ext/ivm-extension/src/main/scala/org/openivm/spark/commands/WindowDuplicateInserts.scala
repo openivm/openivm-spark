@@ -1,7 +1,6 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
@@ -25,11 +24,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   Window
 }
-import org.apache.spark.sql.execution.datasources.LogicalRelation
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, min, udf, when, xxhash64}
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.MvProjectionSource
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -70,32 +66,7 @@ private[commands] object WindowDuplicateInserts {
   ): Either[String, Seq[Arm]] = {
     if (changedSources.isEmpty) return Left("no_changed_sources")
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
-    val resolver = spark.sessionState.conf.resolver
-    val ids      = sources.map(source => source -> spark.sessionState.sqlParser.parseTableIdentifier(source))
-    if (ids.map(_._2.table.toLowerCase(java.util.Locale.ROOT)).distinct.size != ids.size)
-      return Left("ambiguous_source_names")
-
-    def sourceFor(id: TableIdentifier): Option[String] =
-      ids.collectFirst {
-        case (source, candidate)
-            if resolver(candidate.table, id.table) &&
-              (candidate.database.isEmpty || id.database.isEmpty ||
-                candidate.database.zip(id.database).forall { case (a, b) => resolver(a, b) }) =>
-          source
-      }
-
-    def sourceOf(plan: LogicalPlan): Option[String] = plan match {
-      case alias: SubqueryAlias                                => sourceOf(alias.child)
-      case view: View if MvProjectionSource.isProjection(view) => sourceFor(view.desc.identifier)
-      case relation: LogicalRelation => relation.catalogTable.flatMap(t => sourceFor(t.identifier))
-      case relation: DataSourceV2Relation =>
-        relation.identifier.flatMap { id =>
-          val namespace = id.namespace()
-          if (namespace.length > 1) None
-          else sourceFor(TableIdentifier(id.name(), namespace.headOption))
-        }
-      case _ => None
-    }
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
 
     val root = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
     if (root.exists(_.expressions.exists(_.exists(_.isInstanceOf[SubqueryExpression]))))

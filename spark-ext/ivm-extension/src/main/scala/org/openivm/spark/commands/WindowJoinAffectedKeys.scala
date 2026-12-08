@@ -2,7 +2,6 @@ package org.openivm.spark.commands
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, AttributeReference, SubqueryExpression}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
@@ -17,9 +16,6 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   Window
 }
-import org.apache.spark.sql.execution.datasources.LogicalRelation
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
-import org.openivm.spark.common.MvProjectionSource
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.util.control.NonFatal
@@ -37,22 +33,10 @@ private[commands] object WindowJoinAffectedKeys extends Logging {
     val ids      = sources.map(source => source -> spark.sessionState.sqlParser.parseTableIdentifier(source))
     if (resolver(ids.head._2.table, ids.last._2.table)) return None
 
-    def sourceFor(id: TableIdentifier): Option[String] =
+    def sourceOf(plan: LogicalPlan): Option[String] = WindowRefreshSources.identifier(plan).flatMap { id =>
       ids.collectFirst {
         case (source, candidate) if resolver(candidate.table, id.table) && candidate.database == id.database => source
       }
-
-    def sourceOf(plan: LogicalPlan): Option[String] = plan match {
-      case alias: SubqueryAlias                                => sourceOf(alias.child)
-      case view: View if MvProjectionSource.isProjection(view) => sourceFor(view.desc.identifier)
-      case relation: LogicalRelation => relation.catalogTable.flatMap(t => sourceFor(t.identifier))
-      case relation: DataSourceV2Relation =>
-        relation.identifier.flatMap { id =>
-          val namespace = id.namespace()
-          if (namespace.length > 1) None
-          else sourceFor(TableIdentifier(id.name(), namespace.headOption))
-        }
-      case _ => None
     }
 
     // Public MV views are input boundaries. Their own joins/windows must not be
