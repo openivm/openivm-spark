@@ -10,6 +10,23 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
+  "Spark expression prepass" should "remove only a bare partition-local sort on the result" in {
+    val body = "WITH q AS (SELECT id, amount FROM src) SELECT id, 'SORT BY' AS label FROM q"
+    val sort = "\nSORT /* only within partitions */ BY\n amount DESC NULLS LAST,\n id ASC"
+    val tail = "\n-- keep this comment"
+    SparkExpressionPrepass.prepare(body + sort + tail, caseSensitive = false).sql shouldBe (body + "\n" + tail)
+
+    val unchanged = Seq(
+      body + sort + " LIMIT 2",
+      body + sort + " OFFSET 1",
+      body + "\nORDER BY id",
+      "SELECT id FROM (SELECT id FROM src SORT BY id LIMIT 2)"
+    )
+    unchanged.foreach { sql =>
+      SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql shouldBe sql
+    }
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)

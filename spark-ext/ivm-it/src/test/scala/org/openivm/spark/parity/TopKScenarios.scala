@@ -472,4 +472,23 @@ abstract class TopKScenarios extends IvmParitySpecBase("top-k") {
       MvCatalog.lookup(spark, TableIdentifier("mv_topk_15")).get.refreshType shouldBe RefreshTypeCode.FullRefresh
     }
   }
+
+  describe("(16) bare SORT BY") {
+    it("creates a STRICT MV and preserves the bag through mixed changes") {
+      sql("CREATE TABLE sales_t16(id INT, amount INT) USING DELTA")
+      sql("INSERT INTO sales_t16 VALUES (1,10),(2,20),(3,30)")
+      val query = """SELECT id, amount FROM sales_t16
+                    |SORT BY
+                    |  amount DESC NULLS LAST,
+                    |  id ASC""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW mv_topk_16 REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect("mv_topk_16", query)
+
+      sql("INSERT INTO sales_t16 VALUES (4,40)")
+      sql("UPDATE sales_t16 SET amount = 100 WHERE id = 1")
+      sql("DELETE FROM sales_t16 WHERE id = 2")
+      refreshMv("mv_topk_16")
+      assertMvCorrect("mv_topk_16", query)
+    }
+  }
 }

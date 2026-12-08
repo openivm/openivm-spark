@@ -39,6 +39,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Join,
   LogicalPlan,
   Project,
+  Sort,
   SubqueryAlias,
   UnresolvedWith
 }
@@ -124,12 +125,36 @@ private[spark] object SparkExpressionPrepass {
     "InSet"
   )
 
+  private def outputPlan(plan: LogicalPlan): LogicalPlan = plan match {
+    case withCtes: UnresolvedWith => outputPlan(withCtes.child)
+    case other                   => other
+  }
+
+  // Partition-local ordering alone cannot change the rows stored by an MV.
+  def withoutTopLevelLocalSort(sql: String, parsed: LogicalPlan): String =
+    outputPlan(parsed) match {
+      case sort: Sort if !sort.global =>
+        val span = for {
+          start <- sort.origin.startIndex
+          stop  <- sort.origin.stopIndex
+          last  <- sort.order.lastOption.flatMap(_.origin.stopIndex)
+          if start >= 0 && stop == last && stop > start && stop < sql.length
+          if sql.regionMatches(true, start, "SORT", 0, 4)
+          if !sql.substring(0, start).trim.endsWith("|>")
+        } yield Span(start, stop + 1)
+        span.fold(sql)(s => sql.substring(0, s.start) + sql.substring(s.end))
+      case _ => sql
+    }
+
   def prepare(
-      sql: String,
+      originalSql: String,
       caseSensitive: Boolean,
       stableToken: Option[String] = None,
       analyzedPlan: => Option[LogicalPlan] = None
   ): Prepared = {
+    val originalPlan       = CatalystSqlParser.parsePlan(originalSql)
+    val sql                = withoutTopLevelLocalSort(originalSql, originalPlan)
+    val parsed             = if (sql == originalSql) originalPlan else CatalystSqlParser.parsePlan(sql)
     val markers            = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
     val targets            = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
     val generators         = mutable.LinkedHashMap.empty[Span, String]
@@ -242,8 +267,6 @@ private[spark] object SparkExpressionPrepass {
       spans.toSet
     }
 
-    val parsed = CatalystSqlParser.parsePlan(sql)
-
     def normalized(name: String): String = if (caseSensitive) name else name.toLowerCase(Locale.ROOT)
     val keyRefs                          = mutable.Set.empty[String]
     val otherRefs                        = mutable.Set.empty[String]
@@ -253,10 +276,6 @@ private[spark] object SparkExpressionPrepass {
     var unsupportedPlan                  = false
     val scannedPlans                     = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
 
-    def outputPlan(plan: LogicalPlan): LogicalPlan = plan match {
-      case withCtes: UnresolvedWith => outputPlan(withCtes.child)
-      case other                    => other
-    }
     val rootOutput = outputPlan(parsed)
 
     def scanExpression(expr: Expression, allowMaxBy: Boolean = false): Unit = expr match {
