@@ -331,6 +331,11 @@ DuckDB then binds the rewritten function calls successfully.
 OpenIVM's LPTS serializer inlines the macro body into the emitted refresh SQL.
 `LptsSparkDialect` later rewrites those inlinings back into Spark spelling.
 
+`STARTSWITH` and `ENDSWITH` bind as DuckDB `prefix` and `suffix` and are restored to
+Spark calls in the emitted SQL. `XXHASH64` uses a typed opaque planning marker
+instead of a DuckDB hash; Spark evaluates the original call with all its arguments,
+including nulls, and Spark's seed of 42.
+
 ### 6.1 Rename rules
 
 The scanner stores rename rules by top-level comma count.

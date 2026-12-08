@@ -378,6 +378,8 @@ private[compiler] object SparkFunctionShimSql {
         1 -> "__sparkfn_first_value"
       )
     ),
+    "startswith" -> RenameRule(Map(1 -> "prefix")),
+    "endswith" -> RenameRule(Map(1 -> "suffix")),
     "current_date" -> RenameRule(
       Map(
         0 -> "__sparkfn_current_date"
@@ -424,6 +426,7 @@ private[compiler] object SparkFunctionShimSql {
     *   - 2-arg `get_json_object(...)`
     *   - 2-arg `last_value(expr, true|false)`
     *   - 2-arg `first_value(expr, true|false)`
+    *   - 2-arg `startswith` / `endswith` (DuckDB `prefix` / `suffix`, restored on emission)
     *   - 0-arg `current_date()`
     *   - 0-arg `current_timestamp()`
     */

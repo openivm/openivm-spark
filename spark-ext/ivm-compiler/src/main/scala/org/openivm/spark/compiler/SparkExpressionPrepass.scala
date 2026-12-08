@@ -67,6 +67,7 @@ private[spark] object SparkExpressionPrepass {
     "unix_timestamp"  -> Long,
     "unix_micros"     -> Long,
     "unix_seconds"    -> Long,
+    "xxhash64"        -> Long,
     "substring_index" -> Text,
     "encode"          -> Text,
     "raise_error"     -> Text,
