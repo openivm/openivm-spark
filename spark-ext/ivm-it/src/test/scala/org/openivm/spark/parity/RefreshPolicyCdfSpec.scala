@@ -1,6 +1,6 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, GroupedDistinctState, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeWatermark, FeatureGate, GroupedDistinctState, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.CdfMode
 
 class RefreshPolicyCdfSpec extends RefreshPolicyScenarios with CdfMode {
@@ -24,13 +24,17 @@ class RefreshPolicyCdfSpec extends RefreshPolicyScenarios with CdfMode {
     val parentId = spark.sessionState.sqlParser.parseTableIdentifier(parent)
     val childId  = spark.sessionState.sqlParser.parseTableIdentifier(child)
     MvCatalog.lookup(spark, parentId).get.refreshType shouldBe RefreshTypeCode.FullRefresh
-    val parentSource = MvCatalog.lookup(spark, childId).get.sourceTables.head
-    CdfWatermarkCatalog.get(spark, child, parentSource) shouldBe Some(mvDataVersion(parent))
+    def childMeta    = MvCatalog.lookup(spark, childId).get
+    val parentSource = childMeta.sourceTables.head
+    def checkWatermark(): Unit =
+      childMeta.changeWatermarks.get(parentSource) shouldBe Some(ChangeWatermark.DeltaVersion(mvDataVersion(parent)))
+
+    checkWatermark()
 
     def verifyRefresh(): Unit = {
       refreshMv(parent)
       refreshMv(child)
-      CdfWatermarkCatalog.get(spark, child, parentSource) shouldBe Some(mvDataVersion(parent))
+      checkWatermark()
       assertMvCorrect(child, s"SELECT k, SUM(v) AS total FROM $source GROUP BY k")
     }
 
