@@ -10112,26 +10112,27 @@ case class RefreshMaterializedViewCommand(
   private def parseWindowDeleteMerge(sql: String): Option[WindowDeleteMerge] = {
     val ident     = """(?:`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val usingOpen = "(?is)\\bUSING\\s*\\(".r.findFirstMatchIn(sql)
-    val (sourceAlias, subquery, directSource, tail) = usingOpen match {
+    val (sourceAlias, subquery, directSource, predicateAndAction) = usingOpen match {
       case Some(using) =>
         val openIdx  = using.end - 1
         val closeIdx = matchingCloseParen(sql, openIdx)
         if (closeIdx < 0) return None
         val after   = sql.substring(closeIdx + 1)
         val aliasRe = ("(?is)^\\s+(?:AS\\s+)?(" + ident + ")\\s+ON\\s+").r
-        val alias   = aliasRe.findFirstMatchIn(after).map(_.group(1)).getOrElse(return None)
-        (stripSqlIdent(alias), sql.substring(openIdx + 1, closeIdx).trim, None, after)
+        val alias   = aliasRe.findFirstMatchIn(after).getOrElse(return None)
+        (stripSqlIdent(alias.group(1)), sql.substring(openIdx + 1, closeIdx).trim, None, after.substring(alias.end))
       case None =>
         val directRe = ("(?is)\\bUSING\\s+(" + ident + ")\\s+(?:AS\\s+)?(" + ident + ")\\s+ON\\s+").r
         val direct   = directRe.findFirstMatchIn(sql).getOrElse(return None)
         val source   = direct.group(1)
-        (stripSqlIdent(direct.group(2)), "", Some(source), sql.substring(direct.start))
+        (stripSqlIdent(direct.group(2)), "", Some(source), sql.substring(direct.end))
     }
 
+    // These write plans can replace only one key; taking the first conjunct would delete unrelated partitions.
     val comparisonRe =
-      ("(?is)(" + ident + ")\\.\\s*(" + ident + ")\\s*(?:<=>|IS\\s+NOT\\s+DISTINCT\\s+FROM)\\s*(" +
-        ident + ")\\.\\s*(" + ident + ")").r
-    comparisonRe.findFirstMatchIn(tail).flatMap { m =>
+      ("(?is)^\\s*(" + ident + ")\\.\\s*(" + ident + ")\\s*(?:<=>|IS\\s+NOT\\s+DISTINCT\\s+FROM)\\s*(" +
+        ident + ")\\.\\s*(" + ident + ")\\s+WHEN\\s+MATCHED\\s+THEN\\s+DELETE\\s*;?\\s*$").r
+    comparisonRe.findFirstMatchIn(predicateAndAction).flatMap { m =>
       val leftAlias  = stripSqlIdent(m.group(1))
       val rightAlias = stripSqlIdent(m.group(3))
       val columns =
