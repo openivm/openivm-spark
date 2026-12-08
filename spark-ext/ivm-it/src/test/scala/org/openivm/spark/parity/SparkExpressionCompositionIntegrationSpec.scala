@@ -77,6 +77,19 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
       assertMvCorrect(mv, query)
     }
 
+    it("maintains a Spark REVERSE lambda under AUTO") {
+      val source = "expr_comp_reverse_lambda_source"
+      val mv = "expr_comp_reverse_lambda_mv"
+      sql(s"CREATE TABLE $source (id INT, tags ARRAY<STRING>) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, ARRAY('one', 'TWO')), (2, NULL)")
+      val query = s"SELECT id, CONCAT_WS(',', TRANSFORM(tags, x -> REVERSE(x))) AS v FROM $source"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY AUTO AS $query")
+      assertIncremental(mv, RefreshTypeCode.SimpleProjection)
+      sql(s"UPDATE $source SET tags = ARRAY('next', 'Tag') WHERE id = 1")
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+    }
+
     it("incrementally maintains Spark directional trim and OS normalization") {
       sql("CREATE TABLE expr_comp_trim_source (id INT, os_name STRING, os_sku STRING, chars STRING) USING DELTA")
       sql("""INSERT INTO expr_comp_trim_source VALUES

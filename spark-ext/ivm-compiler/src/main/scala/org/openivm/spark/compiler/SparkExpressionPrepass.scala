@@ -143,6 +143,12 @@ private[spark] object SparkExpressionPrepass {
     "sequence",
     "length"
   ) ++ textArrayLambdas
+  private def isTemplateFunction(function: UnresolvedFunction, inLambda: Boolean): Boolean =
+    function.nameParts.size == 1 && !function.isDistinct && function.filter.isEmpty && !function.ignoreNulls && {
+      val name = function.nameParts.head.toLowerCase(Locale.ROOT)
+      allowedFunctions.contains(name) || (inLambda && name == "reverse")
+    }
+
   private val allowedNodes = Set(
     "Literal",
     "UnresolvedExtractValue",
@@ -419,19 +425,20 @@ private[spark] object SparkExpressionPrepass {
       if (hasStar || unsupportedPlan) Set.empty[String]
       else keyRefs.diff(otherRefs).filter(name => aliasCounts(name) == 1 && starOwners.forall(_.contains(name))).toSet
 
-    def canTemplate(expr: Expression): Boolean = expr match {
-      case _: UnresolvedAttribute | _: UnresolvedNamedLambdaVariable => true
-      case lambda: LambdaFunction                                    => canTemplate(lambda.function)
-      case trim: String2TrimExpression                               => trim.children.forall(canTemplate)
-      case struct: CreateNamedStruct =>
-        struct.valExprs.forall {
-          case alias: Alias => canTemplate(alias.child)
-          case other        => canTemplate(other)
-        }
-      case f: UnresolvedFunction =>
-        f.nameParts.size == 1 && allowedFunctions.contains(f.nameParts.head.toLowerCase(Locale.ROOT)) &&
-        !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls && f.children.forall(canTemplate)
-      case other => allowedNodes.contains(other.getClass.getSimpleName) && other.children.forall(canTemplate)
+    def canTemplate(expr: Expression): Boolean = {
+      def eligible(node: Expression, inLambda: Boolean): Boolean = node match {
+        case _: UnresolvedAttribute | _: UnresolvedNamedLambdaVariable => true
+        case lambda: LambdaFunction => eligible(lambda.function, inLambda = true)
+        case trim: String2TrimExpression => trim.children.forall(eligible(_, inLambda))
+        case struct: CreateNamedStruct =>
+          struct.valExprs.forall {
+            case alias: Alias => eligible(alias.child, inLambda)
+            case other => eligible(other, inLambda)
+          }
+        case f: UnresolvedFunction => isTemplateFunction(f, inLambda) && f.children.forall(eligible(_, inLambda))
+        case other => allowedNodes.contains(other.getClass.getSimpleName) && other.children.forall(eligible(_, inLambda))
+      }
+      eligible(expr, inLambda = false)
     }
 
     def textArrayAccess(expr: Expression, array: Expression): Boolean = {
@@ -478,7 +485,13 @@ private[spark] object SparkExpressionPrepass {
         val name = f.nameParts.head.toLowerCase(Locale.ROOT)
         if (name == "element_at") {
           if (f.arguments.headOption.exists(arg => textArrayAccess(f, arg))) Some(Text) else None
-        } else if (name == "concat_ws" && f.arguments.exists(isArrayLambda)) Some(Text)
+        } else if (
+          name == "concat_ws" && f.arguments.exists(isArrayLambda) &&
+          !f.arguments.exists(_.exists {
+            case lambda: LambdaFunction => !canTemplate(lambda)
+            case _                      => false
+          })
+        ) Some(Text)
         else if (name == "trunc" && f.arguments.size == 2) Some(DateValue)
         else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
         else resultTypes.get(name)
@@ -1231,10 +1244,7 @@ private[spark] object SparkExpressionPrepass {
           if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("date_format") &&
             f.arguments.forall(isSparkConstant) =>
       case f: UnresolvedFunction =>
-        if (
-          f.nameParts.size != 1 || !allowedFunctions.contains(f.nameParts.head.toLowerCase(Locale.ROOT)) ||
-          f.isDistinct || f.filter.nonEmpty || f.ignoreNulls
-        ) {
+        if (!isTemplateFunction(f, bound.nonEmpty)) {
           if (bound.nonEmpty) throw new IllegalArgumentException("Unsupported function inside Spark lambda")
           val location = expressionSpan(sql, f)
           val value    = nativeInput(f)
