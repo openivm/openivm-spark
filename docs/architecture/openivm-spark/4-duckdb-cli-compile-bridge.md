@@ -386,6 +386,11 @@ The two-argument scalar `percentile` and `percentile_approx` shims bind
 The post-pass restores the original Spark aggregate and double-precision
 probability. The reservoir sample size is not passed to Spark as accuracy.
 
+Text-array accessors are opaque Spark expressions during planning. The
+bridge restores zero-based brackets and one-based `element_at` separately
+in the initial load and refresh SQL, preserving their distinct ANSI errors
+and keeping regex `split` and JSON parsing in Spark.
+
 ### 6.3 Why macros do not overload by arity
 
 DuckDB macros do not overload by arity.

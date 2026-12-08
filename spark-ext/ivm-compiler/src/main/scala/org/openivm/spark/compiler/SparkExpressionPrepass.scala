@@ -9,6 +9,7 @@ import org.apache.spark.sql.catalyst.FunctionIdentifier
 import org.apache.spark.sql.catalyst.analysis.{
   FunctionRegistry,
   UnresolvedAttribute,
+  UnresolvedExtractValue,
   UnresolvedFunction,
   UnresolvedGenerator,
   UnresolvedStar
@@ -18,8 +19,10 @@ import org.apache.spark.sql.catalyst.expressions.{
   CaseWhen,
   Cast,
   CreateNamedStruct,
+  ElementAt,
   Expression,
   Explode,
+  GetArrayItem,
   If,
   Literal,
   NamePlaceholder,
@@ -83,10 +86,12 @@ private[spark] object SparkExpressionPrepass {
     "coalesce",
     "nullif",
     "upper",
-    "element_at"
+    "element_at",
+    "from_json"
   )
   private val allowedNodes = Set(
     "Literal",
+    "UnresolvedExtractValue",
     "Cast",
     "RLike",
     "Like",
@@ -198,6 +203,38 @@ private[spark] object SparkExpressionPrepass {
       }
       analyzedPlan.foreach(analyzedPlans)
       cases.toMap
+    }
+
+    lazy val textArrayAccesses: Set[(Int, Int)] = {
+      val spans   = mutable.Set.empty[(Int, Int)]
+      val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+      def textArray(expr: Expression): Boolean = expr.dataType match {
+        case ArrayType(StringType, _) => true
+        case _                        => false
+      }
+      def visitExpression(expr: Expression): Unit = {
+        val matches = expr match {
+          case item: GetArrayItem => textArray(item.child)
+          case item: ElementAt    => textArray(item.left)
+          case subquery: SubqueryExpression =>
+            visitPlan(subquery.plan)
+            false
+          case _ => false
+        }
+        if (matches)
+          for (start <- expr.origin.startIndex; stop <- expr.origin.stopIndex) spans += ((start, stop))
+        expr.children.foreach(visitExpression)
+      }
+      def visitPlan(plan: LogicalPlan): Unit = {
+        if (!visited.containsKey(plan)) {
+          visited.put(plan, java.lang.Boolean.TRUE)
+          plan.expressions.foreach(visitExpression)
+          plan.children.foreach(visitPlan)
+          plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(visitPlan)
+        }
+      }
+      analyzedPlan.foreach(visitPlan)
+      spans.toSet
     }
 
     val parsed = CatalystSqlParser.parsePlan(sql)
@@ -321,16 +358,30 @@ private[spark] object SparkExpressionPrepass {
       case other => allowedNodes.contains(other.getClass.getSimpleName) && other.children.forall(canTemplate)
     }
 
+    def textArrayAccess(expr: Expression, array: Expression): Boolean = {
+      val knownArray = array match {
+        case f: UnresolvedFunction if f.nameParts.size == 1 =>
+          val name = f.nameParts.head.toLowerCase(Locale.ROOT)
+          name == "split" || (name == "from_json" && f.arguments.lift(1).exists {
+            case literal: Literal if literal.dataType == StringType && literal.value != null =>
+              literal.value.toString.matches("(?i)array\\s*<\\s*string\\s*>")
+            case _ => false
+          })
+        case _ => false
+      }
+      knownArray || (for {
+        start <- expr.origin.startIndex
+        stop  <- expr.origin.stopIndex
+      } yield textArrayAccesses.contains((start, stop))).contains(true)
+    }
+
     def target(expr: Expression): Option[ResultType] = expr match {
-      case _: RLike => Some(Boolean)
+      case _: RLike                                                          => Some(Boolean)
+      case item: UnresolvedExtractValue if textArrayAccess(item, item.child) => Some(Text)
       case f: UnresolvedFunction if f.nameParts.size == 1 =>
         val name = f.nameParts.head.toLowerCase(Locale.ROOT)
         if (name == "element_at") {
-          f.arguments.headOption match {
-            case Some(a: UnresolvedFunction) if a.nameParts.size == 1 && a.nameParts.head.equalsIgnoreCase("split") =>
-              Some(Text)
-            case _ => None
-          }
+          if (f.arguments.headOption.exists(arg => textArrayAccess(f, arg))) Some(Text) else None
         } else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
         else resultTypes.get(name)
       case _ => None

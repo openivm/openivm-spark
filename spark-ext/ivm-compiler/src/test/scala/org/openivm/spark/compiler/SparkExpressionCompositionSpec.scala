@@ -6,7 +6,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
-  private def compile(query: String, refreshType: String): Unit = {
+  private def compile(query: String, refreshType: String, fragments: Seq[String] = Seq("lower")): Unit = {
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
     prepared.sql should include("__openivm_spark_expression")
     CatalystSqlParser.parsePlan(prepared.sql)
@@ -19,11 +19,15 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
       val initial = prepared.markers.restore(compiled.initialLoadSql)
       prepared.markers.requireAllSeen()
       CatalystSqlParser.parsePlan(initial)
-      initial.toLowerCase should include("lower")
       prepared.markers.resetSeen()
       val refresh = prepared.markers.restore(compiled.sql)
       prepared.markers.requireAllSeen()
-      refresh should not include "__openivm_spark_expression"
+      Seq(initial, refresh).foreach { sql =>
+        val lower = sql.toLowerCase(java.util.Locale.ROOT)
+        fragments.foreach(fragment => lower should include(fragment))
+        lower should not include "__openivm_spark_expression"
+        lower should not include "array_extract"
+      }
     } finally compiler.close()
   }
 
@@ -37,5 +41,16 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     Seq("lower(max(s))", "lower(max(reverse(lower(s))))").foreach { expression =>
       compile(s"SELECT g, $expression AS v FROM src GROUP BY g", "AGGREGATE_GROUP")
     }
+  }
+
+  it should "restore zero-based brackets and one-based element_at in initial and refresh SQL" in {
+    compile(
+      """SELECT g, SPLIT(s, '/')[1] AS segment, CAST(SPLIT(s, '-')[1] AS INT) AS n,
+        | CASE WHEN NOT (LOWER(SPLIT(s, '\\.')[0]) = 'tests') THEN SPLIT(s, '\\.')[1] END AS suite,
+        | ELEMENT_AT(SPLIT(REGEXP_REPLACE(s, '^/', ''), '/'), -1) AS last,
+        | ELEMENT_AT(FROM_JSON(s, 'array<string>'), 1) AS tag FROM src""".stripMargin,
+      "SIMPLE_PROJECTION",
+      Seq("'/')[1]", "'-')[1]", "')[0]", "lower(split(", "element_at(split(regexp_replace(", "element_at(from_json(")
+    )
   }
 }
