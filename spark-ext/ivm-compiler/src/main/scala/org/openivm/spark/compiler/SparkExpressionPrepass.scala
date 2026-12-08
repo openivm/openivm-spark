@@ -24,10 +24,12 @@ import org.apache.spark.sql.catalyst.expressions.{
   Explode,
   GetArrayItem,
   If,
+  LambdaFunction,
   Literal,
   NamePlaceholder,
   RLike,
-  SubqueryExpression
+  SubqueryExpression,
+  UnresolvedNamedLambdaVariable
 }
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.{NaturalJoin, UsingJoin}
@@ -65,6 +67,8 @@ private[spark] object SparkExpressionPrepass {
     "date_format"    -> Text
   )
 
+  private val textArrayLambdas = Set("filter", "transform")
+
   private val allowedFunctions = resultTypes.keySet ++ Set(
     "named_struct",
     "map",
@@ -87,8 +91,9 @@ private[spark] object SparkExpressionPrepass {
     "nullif",
     "upper",
     "element_at",
-    "from_json"
-  )
+    "from_json",
+    "length"
+  ) ++ textArrayLambdas
   private val allowedNodes = Set(
     "Literal",
     "UnresolvedExtractValue",
@@ -346,7 +351,8 @@ private[spark] object SparkExpressionPrepass {
       else keyRefs.diff(otherRefs).filter(name => aliasCounts(name) == 1 && starOwners.forall(_.contains(name))).toSet
 
     def canTemplate(expr: Expression): Boolean = expr match {
-      case _: UnresolvedAttribute => true
+      case _: UnresolvedAttribute | _: UnresolvedNamedLambdaVariable => true
+      case lambda: LambdaFunction                                    => canTemplate(lambda.function)
       case struct: CreateNamedStruct =>
         struct.valExprs.forall {
           case alias: Alias => canTemplate(alias.child)
@@ -375,6 +381,13 @@ private[spark] object SparkExpressionPrepass {
       } yield textArrayAccesses.contains((start, stop))).contains(true)
     }
 
+    def isArrayLambda(expr: Expression): Boolean = expr match {
+      case f: UnresolvedFunction if f.nameParts.size == 1 =>
+        textArrayLambdas.contains(f.nameParts.head.toLowerCase(Locale.ROOT)) &&
+        f.arguments.lift(1).exists(_.isInstanceOf[LambdaFunction])
+      case _ => false
+    }
+
     def target(expr: Expression): Option[ResultType] = expr match {
       case _: RLike                                                          => Some(Boolean)
       case item: UnresolvedExtractValue if textArrayAccess(item, item.child) => Some(Text)
@@ -382,7 +395,8 @@ private[spark] object SparkExpressionPrepass {
         val name = f.nameParts.head.toLowerCase(Locale.ROOT)
         if (name == "element_at") {
           if (f.arguments.headOption.exists(arg => textArrayAccess(f, arg))) Some(Text) else None
-        } else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
+        } else if (name == "concat_ws" && f.arguments.exists(isArrayLambda)) Some(Text)
+        else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
         else resultTypes.get(name)
       case _ => None
     }
@@ -495,6 +509,7 @@ private[spark] object SparkExpressionPrepass {
           case _ =>
             branch.arguments.tail.foreach(child => expressions(child, scope))
         }
+      case _: LambdaFunction =>
       case _ =>
         target(expr) match {
           case Some(result) =>
@@ -674,41 +689,55 @@ private[spark] object SparkExpressionPrepass {
       span: Span,
       arguments: mutable.ArrayBuffer[String],
       caseSensitive: Boolean,
-      nativeInput: Expression => String
+      nativeInput: Expression => String,
+      initialBindings: Set[String] = Set.empty
   ): Seq[String] => String = {
     val edits = mutable.ArrayBuffer.empty[Edit]
-    def visit(node: Expression): Unit = node match {
-      case attr: UnresolvedAttribute =>
-        val location = originSpan(sql, attr)
-        val value    = sql.substring(location.start, location.end)
-        CatalystSqlParser.parseExpression(value) match {
-          case parsed: UnresolvedAttribute if parsed.nameParts == attr.nameParts =>
-          case _ => throw new IllegalArgumentException("Invalid Spark attribute source span")
+    def attribute(node: Expression, parts: Seq[String]): Unit = {
+      val location = originSpan(sql, node)
+      val value    = sql.substring(location.start, location.end)
+      CatalystSqlParser.parseExpression(value) match {
+        case parsed: UnresolvedAttribute if parsed.nameParts == parts =>
+        case _ => throw new IllegalArgumentException("Invalid Spark attribute source span")
+      }
+      val existing = arguments.indexOf(value)
+      val index =
+        if (existing >= 0) existing
+        else {
+          arguments += value
+          arguments.size - 1
         }
-        val existing = arguments.indexOf(value)
-        val index =
-          if (existing >= 0) existing
-          else {
-            arguments += value
-            arguments.size - 1
-          }
-        edits += Edit(
-          location,
-          args => {
-            val rewritten = args(index)
-            if (caseSensitive) {
-              CatalystSqlParser.parseExpression(rewritten) match {
-                case parsed: UnresolvedAttribute =>
-                  val suffixLength = math.min(parsed.nameParts.size, attr.nameParts.size)
-                  if (parsed.nameParts.takeRight(suffixLength) != attr.nameParts.takeRight(suffixLength))
-                    throw new IllegalStateException("Native compiler changed a case-sensitive Spark attribute")
-                case _ =>
-                  throw new IllegalStateException("Native compiler changed a case-sensitive Spark attribute expression")
-              }
+      edits += Edit(
+        location,
+        args => {
+          val rewritten = args(index)
+          if (caseSensitive) {
+            CatalystSqlParser.parseExpression(rewritten) match {
+              case parsed: UnresolvedAttribute =>
+                val suffixLength = math.min(parsed.nameParts.size, parts.size)
+                if (parsed.nameParts.takeRight(suffixLength) != parts.takeRight(suffixLength))
+                  throw new IllegalStateException("Native compiler changed a case-sensitive Spark attribute")
+              case _ =>
+                throw new IllegalStateException("Native compiler changed a case-sensitive Spark attribute expression")
             }
-            rewritten
           }
-        )
+          rewritten
+        }
+      )
+    }
+
+    def normalized(name: String): String = if (caseSensitive) name else name.toLowerCase(Locale.ROOT)
+
+    def visit(node: Expression, bound: Set[String]): Unit = node match {
+      case attr: UnresolvedAttribute => attribute(attr, attr.nameParts)
+      case variable: UnresolvedNamedLambdaVariable =>
+        if (!bound.contains(normalized(variable.nameParts.head))) attribute(variable, variable.nameParts)
+      case lambda: LambdaFunction =>
+        val parameters = lambda.arguments.map {
+          case arg: UnresolvedNamedLambdaVariable => normalized(arg.nameParts.head)
+          case _ => throw new IllegalArgumentException("Unsupported Spark lambda parameter")
+        }
+        visit(lambda.function, bound ++ parameters)
       case struct: CreateNamedStruct =>
         val location = originSpan(sql, struct)
         val names = struct.nameExprs.zip(struct.valExprs).map { case (name, value) =>
@@ -726,7 +755,7 @@ private[spark] object SparkExpressionPrepass {
             case other        => other
           }
           val valueSpan = expressionSpan(sql, inner)
-          template(sql, inner, valueSpan, arguments, caseSensitive, nativeInput)
+          template(sql, inner, valueSpan, arguments, caseSensitive, nativeInput, bound)
         }
         edits += Edit(
           location,
@@ -743,6 +772,7 @@ private[spark] object SparkExpressionPrepass {
           f.nameParts.size != 1 || !allowedFunctions.contains(f.nameParts.head.toLowerCase(Locale.ROOT)) ||
           f.isDistinct || f.filter.nonEmpty || f.ignoreNulls
         ) {
+          if (bound.nonEmpty) throw new IllegalArgumentException("Unsupported function inside Spark lambda")
           val location = expressionSpan(sql, f)
           val value    = nativeInput(f)
           val existing = arguments.indexOf(value)
@@ -753,14 +783,14 @@ private[spark] object SparkExpressionPrepass {
               arguments.size - 1
             }
           edits += Edit(location, args => s"(${args(index)})")
-        } else f.children.foreach(visit)
+        } else f.children.foreach(child => visit(child, bound))
       case other =>
         val name = other.getClass.getSimpleName
         if (!allowedNodes.contains(name))
           throw new IllegalArgumentException(s"Unsupported Spark expression inside marker: $name")
-        other.children.foreach(visit)
+        other.children.foreach(child => visit(child, bound))
     }
-    visit(expr)
+    visit(expr, initialBindings)
     val ordered = edits.sortBy(_.span.start)
     var cursor  = span.start
     ordered.foreach { edit =>
