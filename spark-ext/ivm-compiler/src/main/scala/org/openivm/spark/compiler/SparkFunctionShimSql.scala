@@ -12,9 +12,10 @@ import java.util.Locale
   */
 private[compiler] object SparkFunctionShimSql {
 
-  private[compiler] val MakeIntervalMarker: String  = "__openivm_spark_make_interval__"
-  private[compiler] val GetJsonObjectMarker: String = "__openivm_spark_get_json_object__"
-  private[compiler] val MarkerArgSeparator: String  = "|"
+  private[compiler] val MakeIntervalMarker: String         = "__openivm_spark_make_interval__"
+  private[compiler] val GetJsonObjectMarker: String        = "__openivm_spark_get_json_object__"
+  private[compiler] val MarkerArgSeparator: String         = "|"
+  private[compiler] val PercentileApproxCompilerSampleSize = 8193
 
   private final case class FunctionCall(
       openParen: Int,
@@ -74,6 +75,47 @@ private[compiler] object SparkFunctionShimSql {
                 case _ =>
               }
             }
+        }
+      }
+      None
+    }
+    replacements.sortBy(-_._1).iterator.foldLeft(sql) { case (text, (start, end, value)) =>
+      text.substring(0, start) + value + text.substring(end)
+    }
+  }
+
+  private val BigIntFrameCast = """CAST\s*\(\s*([+-]?\d{1,10})\s+AS\s+BIGINT\s*\)"""
+  private val RowsFrameBound =
+    s"(?:CURRENT\\s+ROW|(?:UNBOUNDED|[+-]?\\d+|$BigIntFrameCast)\\s+(?:PRECEDING|FOLLOWING))"
+  private val RowsFrame =
+    s"(?i)ROWS\\s+(?:BETWEEN\\s+$RowsFrameBound\\s+AND\\s+$RowsFrameBound|$RowsFrameBound)\\s*".r.pattern
+  private val BigIntFrameLiteral = ("(?i)" + BigIntFrameCast).r
+
+  /** DuckDB serializes numeric ROWS bounds as BIGINT casts; Spark requires INT literals. */
+  private[compiler] def restoreRowsFrameLiterals(sql: String): String = {
+    val frame = RowsFrame.matcher(sql)
+    if (!frame.find()) return sql
+    val replacements = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
+    val _ = rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      if (isKeywordAt(sql, i, "OVER")) {
+        parseFunctionCall(sql, i + 4).foreach { window =>
+          var cursor = window.openParen + 1
+          while (cursor < window.closeParen) {
+            findTopLevelKeyword(sql, cursor, window.closeParen, "ROWS") match {
+              case Some(start) if frame.region(start, window.closeParen).matches() =>
+                val original = frame.group()
+                val restored = BigIntFrameLiteral.replaceAllIn(
+                  original,
+                  m =>
+                    if (m.group(1).toLong >= Int.MinValue && m.group(1).toLong <= Int.MaxValue) m.group(1)
+                    else m.matched
+                )
+                replacements += ((start, window.closeParen, restored))
+                cursor = window.closeParen
+              case Some(start) => cursor = start + 4
+              case None        => cursor = window.closeParen
+            }
+          }
         }
       }
       None
@@ -376,6 +418,15 @@ private[compiler] object SparkFunctionShimSql {
     "date_sub" -> RenameRule(
       Map(1 -> "__sparkfn_date_sub")
     ),
+    "datediff" -> RenameRule(
+      Map(1 -> "__sparkfn_datediff")
+    ),
+    "percentile" -> RenameRule(
+      Map(1 -> "__sparkfn_percentile")
+    ),
+    "percentile_approx" -> RenameRule(
+      Map(1 -> "__sparkfn_percentile_approx")
+    ),
     "make_interval" -> RenameRule(
       Map(
         6 -> "__sparkfn_make_interval"
@@ -386,6 +437,7 @@ private[compiler] object SparkFunctionShimSql {
         1 -> "__sparkfn_get_json_object"
       )
     ),
+    "initcap" -> RenameRule(Map(0 -> "__sparkfn_initcap")),
     "last_value" -> RenameRule(
       Map(
         1 -> "__sparkfn_last_value"
@@ -396,6 +448,10 @@ private[compiler] object SparkFunctionShimSql {
         1 -> "__sparkfn_first_value"
       )
     ),
+    "collect_list" -> RenameRule(Map(0 -> "list")),
+    "sort_array"   -> RenameRule(Map(0 -> "list_sort")),
+    "startswith"   -> RenameRule(Map(1 -> "prefix")),
+    "endswith"     -> RenameRule(Map(1 -> "suffix")),
     "current_date" -> RenameRule(
       Map(
         0 -> "__sparkfn_current_date"
@@ -436,10 +492,15 @@ private[compiler] object SparkFunctionShimSql {
     *   - 1-arg / 2-arg `to_timestamp(...)`
     *   - 2-arg `date_format(...)`
     *   - 2-arg `date_add(...)` / `date_sub(...)`
+    *   - 2-arg `datediff(end, start)`
+    *   - 2-arg `percentile(value, p)` / `percentile_approx(value, p)`
     *   - 7-arg `make_interval(...)`
     *   - 2-arg `get_json_object(...)`
+    *   - 1-arg `initcap(...)`
     *   - 2-arg `last_value(expr, true|false)`
     *   - 2-arg `first_value(expr, true|false)`
+    *   - 2-arg `startswith` / `endswith` (DuckDB `prefix` / `suffix`, restored on emission)
+    *   - 1-arg `collect_list` / `sort_array` (DuckDB `list` / `list_sort`, restored on emission)
     *   - 0-arg `current_date()`
     *   - 0-arg `current_timestamp()`
     */
@@ -459,6 +520,131 @@ private[compiler] object SparkFunctionShimSql {
           }
       }
     }
+
+  /** DuckDB only accepts one distinct argument. A nullable tuple preserves
+    * Spark's rule that any null component excludes the complete key.
+    */
+  def rewriteMultiArgumentDistinctCount(sql: String): String =
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      parseFunctionCallAt(sql, i, "count").filter(_.topLevelCommaCount > 0).flatMap { call =>
+        val start = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
+        val end   = start + "distinct".length
+        if (
+          end >= call.closeParen || !sql.regionMatches(true, start, "distinct", 0, 8) ||
+          !hasRightIdentifierBoundary(sql, end)
+        ) None
+        else
+          splitTopLevelArgs(sql, call).map { ranges =>
+            val args = ranges.zipWithIndex.map { case ((from, to), index) =>
+              sql.substring(if (index == 0) end else from, to)
+            }
+            val missing = args.map(arg => s"($arg) IS NULL").mkString(" OR ")
+            call.closeParen + 1 -> s"count(DISTINCT CASE WHEN $missing THEN NULL ELSE row(${args.mkString(", ")}) END)"
+          }
+      }
+    }
+
+  private val CountIfMarker = "__openivm_spark_count_if__"
+  private val CountIfCaseTail =
+    s"(?is)\\s*(?:cast\\(\\s*)?'$CountIfMarker'(?:\\s+as\\s+varchar\\s*\\))?" +
+      "(?:\\s+else\\s+(?:null|cast\\(\\s*null\\s+as\\s+varchar\\s*\\)))?\\s+end\\s*"
+  private val CountIfCaseTailPattern = CountIfCaseTail.r.pattern
+
+  def rewriteCountIf(sql: String): String =
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      parseFunctionCallAt(sql, i, "count_if").filter(_.topLevelCommaCount == 0).flatMap { call =>
+        val start = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
+        val modifier =
+          if (isKeywordAt(sql, start, "DISTINCT")) "DISTINCT"
+          else if (isKeywordAt(sql, start, "ALL")) "ALL"
+          else ""
+        val predicateStart = skipTriviaForward(sql, start + modifier.length, call.closeParen)
+        if (predicateStart >= call.closeParen) None
+        else {
+          val distinct  = if (modifier == "DISTINCT") "DISTINCT " else ""
+          val predicate = rewriteCountIf(sql.substring(predicateStart, call.closeParen))
+          Some(call.closeParen + 1 -> s"count(${distinct}CASE WHEN ($predicate) THEN '$CountIfMarker' END)")
+        }
+      }
+    }
+
+  def restoreCountIf(sql: String): String = {
+    if (!sql.contains(CountIfMarker)) return sql
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      parseFunctionCallAt(sql, i, "count").filter(_.topLevelCommaCount == 0).flatMap { call =>
+        val start     = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
+        val distinct  = isKeywordAt(sql, start, "DISTINCT")
+        val caseStart = skipTriviaForward(sql, start + (if (distinct) "DISTINCT".length else 0), call.closeParen)
+        val whenStart = skipTriviaForward(sql, caseStart + "CASE".length, call.closeParen)
+        if (!isKeywordAt(sql, caseStart, "CASE") || !isKeywordAt(sql, whenStart, "WHEN")) None
+        else {
+          val predicateStart = whenStart + "WHEN".length
+          findTopLevelKeywordRespectingCase(sql, predicateStart, call.closeParen, "THEN")
+            .filter { thenStart =>
+              CountIfCaseTailPattern.matcher(sql).region(thenStart + "THEN".length, call.closeParen).matches()
+            }
+            .map { thenStart =>
+              val modifier  = if (distinct) "DISTINCT " else ""
+              val predicate = restoreCountIf(sql.substring(predicateStart, thenStart).trim)
+              call.closeParen + 1 -> s"count_if($modifier$predicate)"
+            }
+        }
+      }
+    }
+  }
+
+  private val NullTupleCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+TUPLE".r.pattern
+
+  def simplifyNativeNullTupleCasts(sql: String): String = {
+    val cast = NullTupleCast.matcher(sql)
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      if (!hasLeftIdentifierBoundary(sql, i) || !cast.region(i, sql.length).lookingAt()) None
+      else
+        parseFunctionCall(sql, cast.end()).flatMap { tuple =>
+          val close = skipTriviaForward(sql, tuple.closeParen + 1, sql.length)
+          if (close < sql.length && sql.charAt(close) == ')') Some(close + 1 -> "NULL") else None
+        }
+    }
+  }
+
+  private val SparkOperatorBuiltins = "(?i)(?:add|prefix|suffix|row|list_sort|list)".r.pattern
+
+  def restoreNativeOperatorCalls(sql: String): String = {
+    val names = SparkOperatorBuiltins.matcher(sql)
+    rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { i =>
+      val quoted = sql.charAt(i) == '"'
+      val start  = if (quoted) i + 1 else i
+      if (
+        !hasLeftIdentifierBoundary(sql, i) || !names.region(start, sql.length).lookingAt() ||
+        hasDotQualifier(sql, i)
+      ) None
+      else {
+        val end = names.end()
+        if (
+          (quoted && (end >= sql.length || sql.charAt(end) != '"')) ||
+          (!quoted && !hasRightIdentifierBoundary(sql, end))
+        ) None
+        else
+          parseFunctionCall(sql, if (quoted) end + 1 else end).flatMap { call =>
+            val name = names.group().toLowerCase(Locale.ROOT)
+            name match {
+              case "prefix" if call.topLevelCommaCount == 1    => Some((if (quoted) end + 1 else end) -> "startswith")
+              case "suffix" if call.topLevelCommaCount == 1    => Some((if (quoted) end + 1 else end) -> "endswith")
+              case "list_sort" if call.topLevelCommaCount == 0 => Some((if (quoted) end + 1 else end) -> "sort_array")
+              case "list" if call.topLevelCommaCount == 0      => Some((if (quoted) end + 1 else end) -> "collect_list")
+              case "row"                                       => Some((if (quoted) end + 1 else end) -> "struct")
+              case "add" =>
+                splitTopLevelArgs(sql, call).collect { case Seq((left, comma), (right, close)) =>
+                  val lhs = restoreNativeOperatorCalls(sql.substring(left, comma).trim)
+                  val rhs = restoreNativeOperatorCalls(sql.substring(right, close).trim)
+                  call.closeParen + 1 -> s"(($lhs) + ($rhs))"
+                }
+              case _ => None
+            }
+          }
+      }
+    }
+  }
 
   private val nonColumnKeywords = Set(
     "NULL",
@@ -511,33 +697,29 @@ private[compiler] object SparkFunctionShimSql {
 
   private def rewriteNamedStructs(sql: String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      var before = i - 1
-      while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
-      if (before >= 0 && sql.charAt(before) == '.') None
-      else
-        parseFunctionCallAt(sql, i, "named_struct").flatMap { call =>
-          splitTopLevelArgs(sql, call).filter(args => args.nonEmpty && args.size % 2 == 0).flatMap { args =>
-            val fields = args
-              .grouped(2)
-              .map { pair =>
-                val name  = sql.substring(pair.head._1, pair.head._2).trim
-                val value = rewriteNamedStructs(sql.substring(pair.last._1, pair.last._2).trim)
-                val simpleValue = isSimpleColumn(value) ||
-                  Set("NULL", "TRUE", "FALSE").contains(value.toUpperCase(Locale.ROOT)) ||
-                  value.matches("'(?:[^']|'')*'") || value.matches("[+-]?[0-9]+(?:\\.[0-9]+)?") ||
-                  (value.nonEmpty && Seq("struct_pack", "__openivm_spark_expression")
-                    .exists(fn => parseFunctionCallAt(value, 0, fn).exists(_.closeParen == value.length - 1)))
-                if (name.matches("'(?:[^']|'')+'") && simpleValue) {
-                  val decoded = name.substring(1, name.length - 1).replace("''", "'").replace("\"", "\"\"")
-                  Some(s""""$decoded" := $value""")
-                } else None
-              }
-              .toSeq
-            if (fields.forall(_.isDefined))
-              Some(call.closeParen + 1 -> s"struct_pack(${fields.flatten.mkString(", ")})")
-            else None
-          }
+      parseFunctionCallAt(sql, i, "named_struct").filter(_ => !hasDotQualifier(sql, i)).flatMap { call =>
+        splitTopLevelArgs(sql, call).filter(args => args.nonEmpty && args.size % 2 == 0).flatMap { args =>
+          val fields = args
+            .grouped(2)
+            .map { pair =>
+              val name  = sql.substring(pair.head._1, pair.head._2).trim
+              val value = rewriteNamedStructs(sql.substring(pair.last._1, pair.last._2).trim)
+              val simpleValue = isSimpleColumn(value) ||
+                Set("NULL", "TRUE", "FALSE").contains(value.toUpperCase(Locale.ROOT)) ||
+                value.matches("'(?:[^']|'')*'") || value.matches("[+-]?[0-9]+(?:\\.[0-9]+)?") ||
+                (value.nonEmpty && Seq("struct_pack", "__openivm_spark_expression")
+                  .exists(fn => parseFunctionCallAt(value, 0, fn).exists(_.closeParen == value.length - 1)))
+              if (name.matches("'(?:[^']|'')+'") && simpleValue) {
+                val decoded = name.substring(1, name.length - 1).replace("''", "'").replace("\"", "\"\"")
+                Some(s""""$decoded" := $value""")
+              } else None
+            }
+            .toSeq
+          if (fields.forall(_.isDefined))
+            Some(call.closeParen + 1 -> s"struct_pack(${fields.flatten.mkString(", ")})")
+          else None
         }
+      }
     }
 
   private[compiler] def namedStructTypeSeed(sql: String): Option[String] = {
@@ -605,40 +787,80 @@ private[compiler] object SparkFunctionShimSql {
 
   private[compiler] def rewriteStructMaxBy(sql: String): String = rewriteStructMaxByCalls(rewriteStructMarkerSeeds(sql))
 
-  private def rewriteStructMaxByCalls(sql: String): String =
+  private[compiler] def rewriteStructAggregateInputs(sql: String): String =
+    mapStructAggregateInputs(sql, "named_struct")(rewriteNamedStructs)
+
+  private[compiler] def restoreStructAggregateInputs(sql: String): String =
+    mapStructAggregateInputs(sql, "struct_pack")(SparkExpressionMarker.restoreStructPacks)
+
+  private def hasDotQualifier(sql: String, start: Int): Boolean = {
+    val before = sql.lastIndexWhere(c => !c.isWhitespace, start - 1)
+    before >= 0 && sql.charAt(before) == '.'
+  }
+
+  private def mapStructAggregateInputs(sql: String, constructor: String)(rewrite: String => String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      var before = i - 1
-      while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
-      if (before >= 0 && sql.charAt(before) == '.') None
-      else
-        parseFunctionCallAt(sql, i, "max_by").flatMap { call =>
-          splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
-            val args = ranges.map { case (start, end) => sql.substring(start, end).trim }
-            val structs = args.map { arg =>
-              namedStructPack(arg).orElse {
-                if (
-                  arg.nonEmpty && parseFunctionCallAt(arg, 0, "named_struct").exists(_.closeParen == arg.length - 1)
-                ) {
-                  val converted = rewriteNamedStructs(arg)
-                  if (parseFunctionCallAt(converted, 0, "struct_pack").exists(_.closeParen == converted.length - 1))
-                    Some(converted)
-                  else None
-                } else None
+      Seq("max", "count").iterator
+        .flatMap { name =>
+          parseFunctionCallAt(sql, i, name)
+            .filter(call => call.topLevelCommaCount == 0 && !hasDotQualifier(sql, i))
+            .flatMap { call =>
+              val start = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
+              val input =
+                if (name == "max") Some(start)
+                else if (isKeywordAt(sql, start, "DISTINCT")) Some(skipTriviaForward(sql, start + 8, call.closeParen))
+                else None
+              input.flatMap { argStart =>
+                parseFunctionCallAt(sql, argStart, constructor)
+                  .filter { arg =>
+                    skipTriviaForward(sql, arg.closeParen + 1, call.closeParen) == call.closeParen
+                  }
+                  .flatMap { arg =>
+                    val original = sql.substring(argStart, arg.closeParen + 1)
+                    val packed   = rewrite(original)
+                    if (original == packed) None
+                    else
+                      Some(
+                        call.closeParen + 1 -> (sql.substring(i, argStart) + packed + sql
+                          .substring(arg.closeParen + 1, call.closeParen + 1))
+                      )
+                  }
               }
             }
-            val unsupportedStruct = args.zip(structs).exists { case (arg, converted) =>
-              converted.isEmpty && arg.nonEmpty && parseFunctionCallAt(arg, 0, "struct").isDefined
-            }
-            if (structs.exists(_.isDefined) && !unsupportedStruct)
-              Some(
-                (
-                  call.closeParen + 1,
-                  s"arg_max(${args.zip(structs).map { case (arg, converted) => converted.getOrElse(arg) }.mkString(", ")})"
-                )
-              )
-            else None
-          }
         }
+        .take(1)
+        .toList
+        .headOption
+    }
+
+  private def rewriteStructMaxByCalls(sql: String): String =
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      parseFunctionCallAt(sql, i, "max_by").filter(_ => !hasDotQualifier(sql, i)).flatMap { call =>
+        splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
+          val args = ranges.map { case (start, end) => sql.substring(start, end).trim }
+          val structs = args.map { arg =>
+            namedStructPack(arg).orElse {
+              if (arg.nonEmpty && parseFunctionCallAt(arg, 0, "named_struct").exists(_.closeParen == arg.length - 1)) {
+                val converted = rewriteNamedStructs(arg)
+                if (parseFunctionCallAt(converted, 0, "struct_pack").exists(_.closeParen == converted.length - 1))
+                  Some(converted)
+                else None
+              } else None
+            }
+          }
+          val unsupportedStruct = args.zip(structs).exists { case (arg, converted) =>
+            converted.isEmpty && arg.nonEmpty && parseFunctionCallAt(arg, 0, "struct").isDefined
+          }
+          if (structs.exists(_.isDefined) && !unsupportedStruct)
+            Some(
+              (
+                call.closeParen + 1,
+                s"arg_max(${args.zip(structs).map { case (arg, converted) => converted.getOrElse(arg) }.mkString(", ")})"
+              )
+            )
+          else None
+        }
+      }
     }
 
   private[compiler] def restoreStructMaxBy(sql: String): String =
@@ -692,6 +914,8 @@ private[compiler] object SparkFunctionShimSql {
       parseMakeIntervalShim(sql, i)
         .orElse(parseGetJsonObjectShim(sql, i))
         .orElse(parseCastShim(sql, i))
+        .orElse(parseFunctionRewrite(sql, i, "quantile_cont", "percentile"))
+        .orElse(parsePercentileApproxShim(sql, i))
         .orElse(parseFunctionRewrite(sql, i, "strptime", "to_timestamp", Some(OneArgToTimestampLiteral)))
         .orElse(parseFunctionRewrite(sql, i, "try_strptime", "try_to_timestamp"))
         .orElse(parseFunctionRewrite(sql, i, "strftime", "date_format"))
@@ -699,6 +923,28 @@ private[compiler] object SparkFunctionShimSql {
         .orElse(parseWindowIgnoreNullsRewrite(sql, i, "first_value"))
         .orElse(parseWindowFunctionNameRewrite(sql, i, "last", "last_value"))
         .orElse(parseWindowFunctionNameRewrite(sql, i, "first", "first_value"))
+    }
+
+  private def parsePercentileApproxShim(sql: String, start: Int): Option[(Int, String)] =
+    parseFunctionCallAt(sql, start, "reservoir_quantile").flatMap { call =>
+      splitTopLevelArgs(sql, call).collect {
+        case Seq(value, probability, (sampleStart, sampleEnd))
+            if sql.substring(sampleStart, sampleEnd).trim == PercentileApproxCompilerSampleSize.toString =>
+          call.closeParen + 1 -> s"percentile_approx(${restoreArguments(sql, value, probability)})"
+      }
+    }
+
+  private def restoreArguments(sql: String, args: (Int, Int)*): String =
+    args.iterator
+      .map { case (start, end) => rewriteInlinedSparkShimCalls(sql.substring(start, end).trim) }
+      .mkString(", ")
+
+  private def parseDateDiffShim(sql: String, expr: (Int, Int)): Option[String] =
+    parseSingleFunctionCallInRange(sql, expr, "date_diff").flatMap { call =>
+      splitTopLevelArgs(sql, call).collect {
+        case Seq(unit, start, end) if argEqualsSingleQuotedLiteral(sql, unit, "'day'") =>
+          s"datediff(${restoreArguments(sql, end, start)})"
+      }
     }
 
   /** Rewrites DuckDB's native positional 2-arg `trim(<str>, <chars>)` call
@@ -1015,6 +1261,20 @@ private[compiler] object SparkFunctionShimSql {
         }
       }
 
+  def restoreInitcap(sql: String, marker: String): String =
+    if (!sql.contains(marker)) sql
+    else
+      rewriteOutsideProtected(sql, protectBackticks = true) { start =>
+        parseFunctionCallAt(sql, start, "concat")
+          .filter(_.topLevelCommaCount == 1)
+          .flatMap { call =>
+            splitTopLevelArgs(sql, call).collect {
+              case Seq(prefix, value) if argEqualsSingleQuotedLiteral(sql, prefix, s"'$marker'") =>
+                call.closeParen + 1 -> s"initcap(${restoreInitcap(restoreSerializedStringArg(sql, value), marker)})"
+            }
+          }
+      }
+
   private def parseSingleFunctionCallInRange(
       sql: String,
       range: (Int, Int),
@@ -1107,6 +1367,10 @@ private[compiler] object SparkFunctionShimSql {
                         isTriviaOnly(sql, call.closeParen + 1, asStart)
                     )
                     .map(call => s"CAST(${rewriteInlinedSparkShimCalls(call.args(sql))} AS $integral)")
+                    .orElse {
+                      if (integral == "INTEGER" || integral == "INT") parseDateDiffShim(sql, (exprStart, asStart))
+                      else None
+                    }
                 case _ =>
                   None
               }
@@ -1543,6 +1807,8 @@ private[compiler] object SparkFunctionShimSql {
             i = consumeSingleQuoted(sql, i).min(endExclusive)
           case '"' =>
             i = consumeDoubleQuoted(sql, i).min(endExclusive)
+          case '`' =>
+            i = consumeBacktickQuoted(sql, i).min(endExclusive)
           case '(' =>
             depth += 1
             i += 1
@@ -1684,7 +1950,7 @@ private[compiler] object SparkFunctionShimSql {
     sql.length
   }
 
-  private def consumeDoubleQuoted(sql: String, start: Int): Int = {
+  private[compiler] def consumeDoubleQuoted(sql: String, start: Int): Int = {
     var i = start + 1
     while (i < sql.length) {
       if (sql.charAt(i) == '"') {

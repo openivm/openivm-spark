@@ -12,6 +12,14 @@ import org.scalatest.matchers.should.Matchers
   */
 class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
 
+  describe("Spark integer ROWS frame bounds") {
+    it("finds the frame after a backtick-quoted ordering key containing parentheses") {
+      val sql = "SELECT sum(x) OVER (ORDER BY `key(1` ROWS BETWEEN CAST(6 AS BIGINT) PRECEDING AND CURRENT ROW) FROM t"
+      val translated = LptsSparkDialect.translate(sql)
+      translated shouldBe sql.replace("CAST(6 AS BIGINT)", "6")
+    }
+  }
+
   describe("native CTE materialization hints") {
     it("drops both hints while preserving the CTEs, literals, and comments") {
       val sql =
@@ -31,6 +39,41 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("restores native equality ANY subqueries as Spark membership predicates") {
+    val sql = """SELECT (id=ANY(SELECT k FROM matches)) AS ok, '=ANY(SELECT k' AS literal_label,
+                |`=ANY(SELECT k` FROM source WHERE NOT (id = ANY (WITH q AS (SELECT k FROM matches) SELECT k FROM q))
+                |-- id = ANY(SELECT k FROM matches)""".stripMargin
+    val translated = LptsSparkDialect.translate(sql)
+    translated should include("(id IN(SELECT k FROM matches)) AS ok")
+    translated should include("NOT (id IN (WITH q AS")
+    translated should include("'=ANY(SELECT k' AS literal_label")
+    translated should include("`=ANY(SELECT k`")
+    translated should endWith("-- id = ANY(SELECT k FROM matches)")
+    CatalystSqlParser.parsePlan(translated)
+    val notMembership = "SELECT id >= ANY(SELECT k FROM matches), id = any(flag) FROM source"
+    LptsSparkDialect.translate(notMembership) shouldBe notMembership
+  }
+
+  it("keeps qualified calls and processes unqualified calls after long SQL whitespace") {
+    val gap = " " * 100000
+    val sql = s"SELECT other.$gap add(1, 2), $gap add(3, 4)"
+    SparkFunctionShimSql.restoreNativeOperatorCalls(sql) shouldBe
+      s"SELECT other.$gap add(1, 2), $gap ((3) + (4))"
+    val value = "MAX(NAMED_STRUCT('id', id))"
+    SparkFunctionShimSql.rewriteStructAggregateInputs(s"SELECT other.$gap $value, $gap $value") shouldBe
+      s"""SELECT other.$gap $value, $gap MAX(struct_pack("id" := id))"""
+  }
+
+  it("restores the COUNT_IF carrier without rewriting ordinary conditional counts") {
+    val sql = """SELECT "system".main.count(CASE WHEN CASE WHEN p THEN q ELSE r END
+     |THEN CAST('__openivm_spark_count_if__' AS VARCHAR) ELSE CAST(NULL AS VARCHAR) END) AS n,
+     |count(CASE WHEN p THEN 1 END) AS ordinary FROM t""".stripMargin
+    val translated = LptsSparkDialect.translate(sql)
+    translated should include("count_if(CASE WHEN p THEN q ELSE r END) AS n")
+    translated should include("count(CASE WHEN p THEN 1 END) AS ordinary")
+    CatalystSqlParser.parsePlan(translated)
+  }
+
   describe("native extrema argument aliases") {
     it("restores positional arguments without interpreting nested labels or protected text") {
       val sql = """SELECT greatest(l.lo, lo := r.lo), least("end" := l.hi, least(x, y := y)),
@@ -41,6 +84,58 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       result should include("struct_pack(field := y)")
       result should include("'least(x, y := y)' /* greatest(a, b := b) */")
       CatalystSqlParser.parsePlan(LptsSparkDialect.translate("SELECT greatest(l.lo, lo := r.lo) FROM t"))
+    }
+  }
+
+  describe("native scalar equality MARK joins") {
+    it("lowers the marker to a Spark IN subquery without touching protected text") {
+      val mark       = "__mark_join_marker FROM t0 JOIN BY (TYPE MARK) t1 ON ((t0.`date`) = (`right_date`))"
+      val sql        = s"WITH t2 (dt, marked) AS (SELECT t0.`date`, $mark) SELECT * FROM t2 /* $mark */"
+      val translated = LptsSparkDialect.translate(sql)
+      translated should include("(t0.`date` IN (SELECT `right_date` FROM t1)) AS __mark_join_marker FROM t0)")
+      translated should include(s"/* $mark */")
+      CatalystSqlParser.parsePlan(translated)
+      LptsSparkDialect.translate(translated) shouldBe translated
+    }
+
+    it("lowers side-local casts in scalar MARK membership") {
+      val sql = "SELECT __mark_join_marker FROM t2_scan JOIN BY (TYPE MARK) t6_filter_materialized_for_join " +
+        "ON ((date) = (CAST(t11_report_as_of_date AS TIMESTAMP)))"
+      val translated = LptsSparkDialect.translate(sql)
+      translated shouldBe "SELECT (t2_scan.date IN (SELECT CAST(t6_filter_materialized_for_join.t11_report_as_of_date " +
+        "AS TIMESTAMP) FROM t6_filter_materialized_for_join)) AS __mark_join_marker FROM t2_scan"
+      CatalystSqlParser.parsePlan(translated)
+
+      val lhs = "SELECT __mark_join_marker FROM l JOIN BY (TYPE MARK) r ON ((TRY_CAST(l.k AS DECIMAL(8, 2))) = (r.k))"
+      LptsSparkDialect.translate(lhs) shouldBe
+        "SELECT (TRY_CAST(l.k AS DECIMAL(8, 2)) IN (SELECT r.k FROM r)) AS __mark_join_marker FROM l"
+    }
+
+    it("preserves projected membership with duplicate matches and an unmatched NULL") {
+      val spark = SparkSession.builder().master("local[1]").appName("DialectMarkMembershipSpec").getOrCreate()
+      try {
+        val inputs = "WITH l(k) AS (VALUES (1), (2)), r(value) AS (VALUES ('1'), ('1'), (NULL)), "
+        val result = " SELECT k, marked FROM t ORDER BY k"
+        val native = inputs + "t(k, marked) AS (SELECT l.k, __mark_join_marker FROM l JOIN BY (TYPE MARK) r " +
+          "ON ((l.k) = (CAST(value AS INT))))" + result
+        val reference = inputs + "t(k, marked) AS (SELECT k, k IN (SELECT CAST(value AS INT) FROM r) FROM l)" + result
+        val rows      = spark.sql(LptsSparkDialect.translate(native)).collect().toSeq
+        rows.map(_.getInt(0)) shouldBe Seq(1, 2)
+        rows.head.getBoolean(1) shouldBe true
+        rows shouldBe spark.sql(reference).collect().toSeq
+      } finally spark.stop()
+    }
+
+    it("does not lower MARK casts that reference the opposite side or combine both sides") {
+      Seq("CAST(l.k AS TIMESTAMP)", "CAST(coalesce(r.k, l.k) AS TIMESTAMP)").foreach { rhs =>
+        val sql = s"SELECT __mark_join_marker FROM l JOIN BY (TYPE MARK) r ON ((l.k) = ($rhs))"
+        LptsSparkDialect.translate(sql) shouldBe sql
+      }
+    }
+
+    it("does not lower a correlated multi-condition MARK join as scalar membership") {
+      val sql = "SELECT l.k, __mark_join_marker FROM l JOIN BY (TYPE MARK) r ON ((l.k) = (r.k)) AND (l.g = r.g)"
+      LptsSparkDialect.translate(sql) shouldBe sql
     }
   }
 
@@ -249,6 +344,20 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       restored should include("'lead(a, CAST(2 AS BIGINT)) OVER (ORDER BY a)'")
       LptsSparkDialect.translate(restored) shouldBe restored
     }
+  }
+
+  it("restores int-range literals in ROWS frames without rewriting other BIGINT expressions") {
+    val sql =
+      """SELECT sum(x) OVER (ORDER BY CAST(x AS BIGINT) ROWS BETWEEN CAST(6 AS BIGINT) PRECEDING AND CURRENT ROW),
+      |min(x) OVER (ORDER BY x ROWS BETWEEN CAST(1 AS BIGINT) FOLLOWING AND UNBOUNDED FOLLOWING),
+      |sum(x) OVER (ORDER BY x ROWS CAST(27 AS BIGINT) PRECEDING),
+      |sum(x) OVER (ORDER BY x ROWS BETWEEN CURRENT ROW AND CAST(2147483648 AS BIGINT) FOLLOWING),
+      |sum(x) OVER (ORDER BY x RANGE BETWEEN CAST(6 AS BIGINT) PRECEDING AND CURRENT ROW),
+      |'OVER (ROWS CAST(6 AS BIGINT) PRECEDING)' FROM t""".stripMargin
+    LptsSparkDialect.translate(sql) shouldBe sql
+      .replace("ROWS BETWEEN CAST(6 AS BIGINT)", "ROWS BETWEEN 6")
+      .replace("ROWS BETWEEN CAST(1 AS BIGINT)", "ROWS BETWEEN 1")
+      .replace("ROWS CAST(27 AS BIGINT)", "ROWS 27")
   }
 
   describe("struct max_by native translation") {

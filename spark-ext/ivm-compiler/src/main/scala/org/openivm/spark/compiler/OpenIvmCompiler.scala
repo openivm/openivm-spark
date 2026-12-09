@@ -29,8 +29,16 @@ final case class CompiledRefresh(
     refreshTypeName: String, // e.g. "AGGREGATE_GROUP"
     sql: String,             // full refresh SQL program in the target dialect
     initialLoadSql: String,  // Spark SQL for initial MV load including hidden columns; empty if unavailable
-    nativeSql: Option[String] = None
-)
+    nativeSql: Option[String] = None,
+    planningViewAlias: Option[String] = None
+) {
+  def maintenanceViewName(viewName: String): String = planningViewAlias.getOrElse(viewName)
+
+  def restoreMaintenanceViewName(sql: String, viewName: String): String =
+    planningViewAlias.fold(sql)(alias =>
+      OpenIvmCompiler.normalizeNativeViewObjects(sql, alias, viewName, preserveQuoting = true)
+    )
+}
 
 /** Sources: Spark table name → resolved StructType.  Used by the bridge to
   * register matching empty DuckDB tables so OpenIVM can plan/classify.
@@ -74,7 +82,22 @@ final case class CompileRequest(
     sourceQualifiedNames: Map[String, String] = Map.empty,
     sourceSnapshotPinnedPaths: Map[String, String] = Map.empty,
     facts: WorkloadFacts = WorkloadFacts()
-)
+) {
+  // Source and target deltas share a prefix, so keep the target distinct
+  // until Spark's refresh rewriter has bound each delta to its own path.
+  def planningViewAlias: Option[String] = {
+    val names = sources.keySet.map(_.toLowerCase(Locale.ROOT))
+    if (!names(viewName.toLowerCase(Locale.ROOT))) None
+    else {
+      val definition                                       = viewSql.toLowerCase(Locale.ROOT)
+      def fieldNames(struct: StructType): Iterator[String] = struct.fields.iterator.map(_.name.toLowerCase(Locale.ROOT))
+      val fields                                           = sources.valuesIterator.flatMap(fieldNames).toVector
+      Iterator.from(0).map(i => s"__openivm_planning_mv_$i").find { alias =>
+        !names(alias) && !definition.contains(alias) && !fields.exists(_.contains(alias))
+      }
+    }
+  }
+}
 
 /** Wraps DuckDB CLI errors surfaced by the OpenIVM compiler bridge.
   * The DuckDB error text is preserved verbatim in `getMessage`.
@@ -216,7 +239,9 @@ class OpenIvmCompiler private (
       val cols = schema.fields.map(f => s"${quoteDuckdbIdent(f.name)} ${sparkToDuckdbType(f.dataType)}").mkString(", ")
       name -> s"CREATE TABLE $name ($cols)"
     }
-    val depinnedViewSql = SparkTimeTravelSql.stripSnapshotPins(req.viewSql)
+    val planningViewAlias = req.planningViewAlias
+    val planningViewName  = planningViewAlias.getOrElse(req.viewName)
+    val depinnedViewSql   = SparkTimeTravelSql.stripSnapshotPins(req.viewSql)
     val normalizedViewSql =
       normalizeSparkSqlForDuckdb(
         stripDbQualifiers(
@@ -226,6 +251,10 @@ class OpenIvmCompiler private (
         )
       )
 
+    val initcapMarker = Iterator
+      .continually(s"__openivm_spark_initcap_${UUID.randomUUID().toString.replace("-", "")}__")
+      .find(marker => !req.viewSql.contains(marker) && !normalizedViewSql.contains(marker))
+      .get
     val tmpDir = Files.createTempDirectory("openivm_compiler_")
     // Captured for diagnostics (failure-bundle persistence below) — updated
     // right after `runCli` returns, so a failure bundle written from either
@@ -235,7 +264,7 @@ class OpenIvmCompiler private (
     var lastStderr    = ""
     var retainControl = false
     try {
-      val script = buildScript(req, tableDdls, tmpDir, normalizedViewSql)
+      val script = buildScript(req, planningViewName, tableDdls, tmpDir, normalizedViewSql, initcapMarker)
       val (stdout, stderr) = OpenIvmMetrics.time("compiler.duckdb_subprocess") {
         trace.time("attempt_cli", 1) { runCli(script, tmpDir, trace, 1) }
       }
@@ -257,7 +286,16 @@ class OpenIvmCompiler private (
               val rewritten = candidate.rewrite(normalizedViewSql)
               if (!candidate.nonEmpty || candidate.hasUnsafeArguments) throw first
               resultDir = Files.createTempDirectory(tmpDir, "scalar_retry_")
-              val retry = buildScript(req, tableDdls, resultDir, rewritten, preserveScalarMarkers = true)
+              val retry =
+                buildScript(
+                  req,
+                  planningViewName,
+                  tableDdls,
+                  resultDir,
+                  rewritten,
+                  initcapMarker,
+                  preserveScalarMarkers = true
+                )
               val (retryStdout, retryStderr) = OpenIvmMetrics.time("compiler.duckdb_subprocess") {
                 trace.time("attempt_cli", 2) { runCli(retry, resultDir, trace, 2) }
               }
@@ -274,20 +312,25 @@ class OpenIvmCompiler private (
           val key = "\"openivm_bridge_view_key\""
           decodeJsonString(line, nextStringStart(line, line.indexOf(key) + key.length))._1
         }
-        .getOrElse(req.viewName)
+        .getOrElse(planningViewName)
       val restore: String => String = sql => {
         val unqualified = LptsSparkDialect.stripNativeBuiltinQualification(sql)
-        markers.fold(unqualified)(_.restore(unqualified))
+        val restored    = SparkFunctionShimSql.restoreInitcap(unqualified, initcapMarker)
+        if (restored.contains(initcapMarker))
+          throw new OpenIvmCompileException("Native compiler did not preserve a Spark INITCAP call", null)
+
+        markers.fold(restored)(_.restore(restored))
       }
       val initLoad = parseInitialLoadSql(resultDir, req, nativeViewName, restore)
       if (initLoad.nonEmpty && partial.refreshTypeName != "FULL_REFRESH") markers.foreach(_.requireAllSeen())
       markers.foreach(_.clearSeen())
-      val resultSql = restore(OpenIvmCompiler.normalizeNativeViewObjects(partial.sql, nativeViewName, req.viewName))
+      val resultSql = restore(OpenIvmCompiler.normalizeNativeViewObjects(partial.sql, nativeViewName, planningViewName))
       if (partial.refreshTypeName != "FULL_REFRESH") markers.foreach(_.requireAllSeen())
       partial.copy(
         sql = resultSql,
         nativeSql = Some(partial.sql),
-        initialLoadSql = initLoad
+        initialLoadSql = initLoad,
+        planningViewAlias = planningViewAlias
       )
     } catch {
       case e: OpenIvmCliCleanupException =>
@@ -315,58 +358,17 @@ class OpenIvmCompiler private (
     */
   def close(): Unit = { closed = true }
 
-  /** Quotes an identifier for DuckDB DDL using double quotes, escaping any
-    * embedded double quote by doubling it.  Source columns may be named with
-    * DuckDB reserved words (e.g. `collation`), which fail to parse unquoted in
-    * a `CREATE TABLE` column list.
-    */
-  private[compiler] def quoteDuckdbIdent(name: String): String =
-    "\"" + name.replace("\"", "\"\"") + "\""
+  private[compiler] def quoteDuckdbIdent(name: String): String = OpenIvmCompiler.quoteDuckdbIdent(name)
 
-  /** Maps a Spark [[DataType]] to its DuckDB SQL type string.
-    *
-    * Covers all primitive types, DECIMAL(p,s), arrays, structs, maps, and
-    * BINARY.  Nested types are handled recursively.
-    *
-    * @throws NotImplementedError for [[UserDefinedType]] or any unrecognised type.
-    */
-  private[compiler] def sparkToDuckdbType(t: DataType): String = t match {
-    case _: UserDefinedType[_] =>
-      throw new NotImplementedError(
-        s"Unsupported Spark DataType for DuckDB DDL registration: ${t.typeName}. " +
-          "Only primitive types, DECIMAL, ARRAY, STRUCT, and MAP are supported."
-      )
-    case ByteType      => "TINYINT"
-    case ShortType     => "SMALLINT"
-    case IntegerType   => "INTEGER"
-    case LongType      => "BIGINT"
-    case FloatType     => "FLOAT"
-    case DoubleType    => "DOUBLE"
-    case BooleanType   => "BOOLEAN"
-    case StringType    => "VARCHAR"
-    case DateType      => "DATE"
-    case TimestampType => "TIMESTAMP"
-    case BinaryType    => "BLOB"
-    case d: DecimalType =>
-      s"DECIMAL(${d.precision}, ${d.scale})"
-    case a: ArrayType =>
-      s"${sparkToDuckdbType(a.elementType)}[]"
-    case s: StructType =>
-      val fields = s.fields.map(f => s"${quoteDuckdbIdent(f.name)} ${sparkToDuckdbType(f.dataType)}").mkString(", ")
-      s"STRUCT($fields)"
-    case m: MapType =>
-      s"MAP(${sparkToDuckdbType(m.keyType)}, ${sparkToDuckdbType(m.valueType)})"
-    case other =>
-      throw new NotImplementedError(
-        s"Unsupported Spark DataType for DuckDB DDL registration: ${other.typeName}"
-      )
-  }
+  private[compiler] def sparkToDuckdbType(t: DataType): String = OpenIvmCompiler.sparkToDuckdbType(t)
 
   private def buildScript(
       req: CompileRequest,
+      planningViewName: String,
       tableDdls: Seq[(String, String)],
       tmpDir: Path,
       normalizedViewSql: String,
+      initcapMarker: String,
       preserveScalarMarkers: Boolean = false
   ): String = {
     val sb = new StringBuilder
@@ -374,6 +376,8 @@ class OpenIvmCompiler private (
     if (preserveScalarMarkers)
       sb ++= "SET disabled_optimizers='expression_rewriter,common_subexpressions';\n"
     sb ++= "SET GLOBAL openivm_spark_expression_markers=true;\n"
+    // Nested CTEs expand during binding; keep a finite limit while allowing deeper Spark definitions.
+    sb ++= "SET max_expression_depth=2048;\n"
     // Bind omitted NULL ordering with Spark's defaults before serializing refresh SQL.
     sb ++= "SET default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC';\n"
     // Force grouped MIN/MAX to always emit the affected-groups DELETE+recompute SQL
@@ -390,7 +394,7 @@ class OpenIvmCompiler private (
       sb ++= "SET openivm_minmax_incremental=false;\n"
     }
     sb ++= s"SET openivm_files_path='${escapeSql(tmpDir.toAbsolutePath.toString)}';\n"
-    sb ++= s"DROP VIEW IF EXISTS ${req.viewName};\n"
+    sb ++= s"DROP VIEW IF EXISTS $planningViewName;\n"
     for ((tableName, _) <- tableDdls) sb ++= s"DROP TABLE IF EXISTS $tableName;\n"
     for ((_, ddl)       <- tableDdls) sb ++= s"$ddl;\n"
     // ── Spark-only function shims ──
@@ -407,12 +411,13 @@ class OpenIvmCompiler private (
     // Each macro is type-correct (returns a value of the type Spark would
     // return); DuckDB only needs the binder to succeed during compile.
     sb ++= OpenIvmCompiler.sparkFunctionShimsPrologue
-    sb ++= s"CREATE OR REPLACE MATERIALIZED VIEW ${req.viewName} AS $normalizedViewSql;\n"
+    sb ++= s"CREATE OR REPLACE MACRO __sparkfn_initcap(s) AS concat('$initcapMarker', s);\n"
+    sb ++= s"CREATE OR REPLACE MATERIALIZED VIEW $planningViewName AS $normalizedViewSql;\n"
     sb ++= "SELECT view_name AS openivm_bridge_view_key FROM openivm_views " +
-      s"WHERE view_sql_name='${escapeSql(req.viewName)}' AND view_catalog=current_database() AND view_schema=current_schema();\n"
+      s"WHERE view_sql_name='${escapeSql(planningViewName)}' AND view_catalog=current_database() AND view_schema=current_schema();\n"
     // Spark owns the public Delta view; the private DuckDB instance only binds maintenance state.
     sb ++= "UPDATE openivm_views SET published_query=NULL " +
-      s"WHERE view_sql_name='${escapeSql(req.viewName)}' AND view_catalog=current_database() AND view_schema=current_schema();\n"
+      s"WHERE view_sql_name='${escapeSql(planningViewName)}' AND view_catalog=current_database() AND view_schema=current_schema();\n"
     // openivm_compile_with_facts is the per-call compile entry point. It
     // takes the view name plus a JSON CompileFacts payload and returns one
     // row per top-level refresh statement without mutating openivm aux
@@ -426,7 +431,7 @@ class OpenIvmCompiler private (
     //                                   for AGGREGATE_GROUP / AGGREGATE_HAVING /
     //                                   WINDOW_PARTITION / GROUP_RECOMPUTE so depth-2
     //                                   MV-over-MV chains never fall back to FULL_REFRESH.
-    sb ++= s"SELECT * FROM openivm_compile_with_facts('${escapeSql(req.viewName)}', '${escapeSql(compilerSourceFacts(req).toJson)}');\n"
+    sb ++= s"SELECT * FROM openivm_compile_with_facts('${escapeSql(planningViewName)}', '${escapeSql(compilerSourceFacts(req).toJson)}');\n"
     sb.toString
   }
 
@@ -600,6 +605,10 @@ class OpenIvmCompiler private (
           val litEnd = SparkFunctionShimSql.consumeSparkSingleQuoted(sql, i)
           out ++= sql.substring(i, litEnd)
           i = litEnd
+        case '"' =>
+          val end = SparkFunctionShimSql.consumeDoubleQuoted(sql, i)
+          out ++= sql.substring(i, end)
+          i = end
         case '`' =>
           val ident = new StringBuilder
           i += 1
@@ -665,8 +674,12 @@ class OpenIvmCompiler private (
     val leftAnti          = """(?i)\bLEFT\s+ANTI\s+JOIN\b""".r
     val literalsRewritten = SparkFunctionShimSql.translateSparkStringLiteralEscapes(sql)
     val tokensRewritten   = SparkFunctionShimSql.rewriteDuckdbIncompatibleTokens(literalsRewritten)
+    val distinctRewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(tokensRewritten)
+    val countIfRewritten  = SparkFunctionShimSql.rewriteCountIf(distinctRewritten)
     val renamedFns =
-      SparkFunctionShimSql.rewriteStructMaxBy(OpenIvmCompiler.renameSparkFunctionShimCalls(tokensRewritten))
+      SparkFunctionShimSql.rewriteStructAggregateInputs(
+        SparkFunctionShimSql.rewriteStructMaxBy(OpenIvmCompiler.renameSparkFunctionShimCalls(countIfRewritten))
+      )
     leftAnti.replaceAllIn(
       leftSemi.replaceAllIn(renamedFns, "SEMI JOIN"),
       "ANTI JOIN"
@@ -1083,10 +1096,96 @@ class OpenIvmCompiler private (
 
 object OpenIvmCompiler {
 
+  /** Quotes an identifier for DuckDB DDL using double quotes, escaping any
+    * embedded double quote by doubling it.  Source columns may be named with
+    * DuckDB reserved words (e.g. `collation`), which fail to parse unquoted in
+    * a `CREATE TABLE` column list.
+    */
+  private[compiler] def quoteDuckdbIdent(name: String): String =
+    "\"" + name.replace("\"", "\"\"") + "\""
+
+  /** Maps a Spark [[DataType]] to its DuckDB SQL type string.
+    *
+    * Covers all primitive types, DECIMAL(p,s), arrays, structs, maps, and
+    * BINARY.  Nested types are handled recursively.
+    *
+    * @throws NotImplementedError for [[UserDefinedType]] or any unrecognised type.
+    */
+  private[compiler] def sparkToDuckdbType(t: DataType): String = t match {
+    case _: UserDefinedType[_] =>
+      throw new NotImplementedError(
+        s"Unsupported Spark DataType for DuckDB DDL registration: ${t.typeName}. " +
+          "Only primitive types, DECIMAL, ARRAY, STRUCT, and MAP are supported."
+      )
+    case ByteType      => "TINYINT"
+    case ShortType     => "SMALLINT"
+    case IntegerType   => "INTEGER"
+    case LongType      => "BIGINT"
+    case FloatType     => "FLOAT"
+    case DoubleType    => "DOUBLE"
+    case BooleanType   => "BOOLEAN"
+    case StringType    => "VARCHAR"
+    case DateType      => "DATE"
+    case TimestampType => "TIMESTAMP"
+    case BinaryType    => "BLOB"
+    case d: DecimalType =>
+      s"DECIMAL(${d.precision}, ${d.scale})"
+    case a: ArrayType =>
+      s"${sparkToDuckdbType(a.elementType)}[]"
+    case s: StructType =>
+      val fields = s.fields.map(f => s"${quoteDuckdbIdent(f.name)} ${sparkToDuckdbType(f.dataType)}").mkString(", ")
+      s"STRUCT($fields)"
+    case m: MapType =>
+      s"MAP(${sparkToDuckdbType(m.keyType)}, ${sparkToDuckdbType(m.valueType)})"
+    case other =>
+      throw new NotImplementedError(
+        s"Unsupported Spark DataType for DuckDB DDL registration: ${other.typeName}"
+      )
+  }
+
+  private val MaintenanceObjectPrefixes = Set(
+    "openivm_affected_",
+    "openivm_current_",
+    "openivm_data_",
+    "openivm_delta_",
+    "openivm_key_src_",
+    "openivm_meta_",
+    "openivm_new_",
+    "openivm_old_",
+    "openivm_old_affected_",
+    "openivm_old_compact_",
+    "openivm_old_snapshot_",
+    "openivm_recompute_",
+    "openivm_repair_rows_",
+    "openivm_run_affected_",
+    "openivm_run_bounds_",
+    "openivm_run_fallback_",
+    "openivm_run_fast_",
+    "openivm_run_result_",
+    "openivm_run_state_",
+    "openivm_run_suffix_",
+    "openivm_sp_net_",
+    "openivm_src_"
+  )
+
   /** Spark names maintenance objects after its logical view, while native
     * OpenIVM uses a catalog-qualified encoded key in its private catalog.
     */
-  private[compiler] def normalizeNativeViewObjects(sql: String, nativeKey: String, viewName: String): String = {
+  private[compiler] def normalizeNativeViewObjects(
+      sql: String,
+      nativeKey: String,
+      viewName: String,
+      preserveQuoting: Boolean = false
+  ): String = {
+    // Native Spark CTAS stages can carry a per-refresh numeric suffix. Use
+    // the same local name for their definitions, references and drops.
+    val stage =
+      if (nativeKey.isEmpty) None
+      else
+        Some(
+          ("(?i)(openivm_(?:current|affected|recompute|old|new)_)" +
+            java.util.regex.Pattern.quote(nativeKey) + "_[0-9]+").r
+        )
     val objects = java.util.regex.Pattern
       .compile(
         """(?i)(?<![A-Za-z0-9_.`"])(?:(?:`memory`|"memory"|memory)\.(?:`main`|"main"|main)\.)?(?:`(openivm_[A-Za-z0-9_]+)`|"(openivm_[A-Za-z0-9_]+)"|(openivm_[A-Za-z0-9_]+))(?![A-Za-z0-9_`"])|(`(?:``|[^`])*`)"""
@@ -1097,10 +1196,25 @@ object OpenIvmCompiler {
       objects.region(index, sql.length)
       if (objects.lookingAt()) {
         val replacement = Option(objects.group(4)).getOrElse {
-          val name = Option(objects.group(1)).orElse(Option(objects.group(2))).getOrElse(objects.group(3))
-          if (nativeKey.nonEmpty && nativeKey != viewName && name.endsWith(nativeKey))
-            name.stripSuffix(nativeKey) + viewName
-          else name
+          val group = if (objects.group(1) != null) 1 else if (objects.group(2) != null) 2 else 3
+          val name  = objects.group(group)
+          val renamed = stage
+            .flatMap(_.pattern.matcher(name) match {
+              case m if m.matches() => Some(m.group(1) + viewName)
+              case _                => None
+            })
+            .getOrElse {
+              val prefix = name.stripSuffix(nativeKey)
+              if (
+                nativeKey.nonEmpty && nativeKey != viewName && prefix != name &&
+                MaintenanceObjectPrefixes(prefix.toLowerCase(Locale.ROOT))
+              )
+                prefix + viewName
+              else name
+            }
+          if (preserveQuoting)
+            sql.substring(index, objects.start(group)) + renamed + sql.substring(objects.end(group), objects.end())
+          else renamed
         }
         Some(objects.end() -> replacement)
       } else None
@@ -1401,6 +1515,12 @@ object OpenIvmCompiler {
       "CREATE OR REPLACE MACRO __sparkfn_date_format(d, fmt) AS strftime(d, fmt);",
       "CREATE OR REPLACE MACRO __sparkfn_date_add(d, days) AS CAST(d AS DATE) + CAST(days AS INTEGER);",
       "CREATE OR REPLACE MACRO __sparkfn_date_sub(d, days) AS CAST(d AS DATE) - CAST(days AS INTEGER);",
+      // The INTEGER cast distinguishes the initial-load shim from native date-difference expressions.
+      "CREATE OR REPLACE MACRO __sparkfn_datediff(e, s) AS CAST(date_diff('day', CAST(s AS DATE), CAST(e AS DATE)) AS INTEGER);",
+      "CREATE OR REPLACE MACRO __sparkfn_percentile(v, p) AS CAST(quantile_cont(v, CAST(p AS DOUBLE)) AS DOUBLE);",
+      // Unlike approx_quantile, reservoir_quantile keeps the probability as DOUBLE.
+      // The compiler-only sample size identifies this shim; Spark uses its own default accuracy.
+      s"CREATE OR REPLACE MACRO __sparkfn_percentile_approx(v, p) AS reservoir_quantile(v, CAST(p AS DOUBLE), ${SparkFunctionShimSql.PercentileApproxCompilerSampleSize});",
       // The nonnumeric marker branch is always NULL, but keeps all seven
       // arguments visible to LPTS for exact scanner-based recovery. The
       // interval fallback keeps the DuckDB macro type- and value-correct.

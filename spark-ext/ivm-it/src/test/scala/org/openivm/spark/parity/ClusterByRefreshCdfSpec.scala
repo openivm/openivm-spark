@@ -172,7 +172,7 @@ class ClusterByRefreshCdfSpec extends IvmParitySpecBase("cluster-by-refresh-cdf"
     refreshMv(mv)
 
     CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(sourceVersion)
-    DeltaCommitClassifier.classify(spark, mvDataLocation(mv), beforeMvVersion) shouldBe BatchVerdict.Replace
+    DeltaCommitClassifier.classify(spark, mvDataLocation(mv), beforeMvVersion) shouldBe BatchVerdict.Mutating
     deltaMetadataId(mv) shouldBe beforeId
     deltaSchemaJson(mv) shouldBe beforeSchemaJson
     deltaClusteringColumns(mv) shouldBe layout.clusterColumns

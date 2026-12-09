@@ -72,6 +72,30 @@ abstract class TopKScenarios extends IvmParitySpecBase("top-k") {
     }
   }
 
+  it("runs an explicit FULL Top-K from the original Spark query") {
+    val src   = "topk_policy_full_src"
+    val mv    = "topk_policy_full_mv"
+    val query = s"SELECT id FROM $src ORDER BY id LIMIT 1"
+    sql(s"CREATE TABLE $src (id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (2), (3)")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY FULL AS $query")
+    assertMvCorrect(mv, query)
+    sql(s"INSERT INTO $src VALUES (1)")
+    refreshMv(mv)
+    assertMvCorrect(mv, query)
+  }
+  it("keeps an incremental Top-K ordered by a restored directional TRIM expression") {
+    sql("CREATE TABLE topk_trim_src (id INT, s STRING) USING DELTA")
+    sql("INSERT INTO topk_trim_src VALUES (1, 'xax'), (2, 'xbx'), (3, 'xcx')")
+    val query = "SELECT TRIM(BOTH 'x' FROM s) AS v FROM topk_trim_src ORDER BY v LIMIT 2"
+    sql(s"CREATE MATERIALIZED VIEW mv_topk_trim REFRESH POLICY INCREMENTAL STRICT AS $query")
+    MvCatalog.lookup(spark, TableIdentifier("mv_topk_trim")).get.refreshType shouldBe RefreshTypeCode.SimpleProjection
+    assertMvCorrect("mv_topk_trim", query)
+    sql("DELETE FROM topk_trim_src WHERE id = 1")
+    refreshMv("mv_topk_trim")
+    assertMvCorrect("mv_topk_trim", query)
+  }
+
   // ── (1) Pure projection top-K: SELECT * ORDER BY x DESC LIMIT k ─────────────
 
   describe("(1) Projection top-k: SELECT * FROM sales ORDER BY amount DESC LIMIT 3") {
@@ -470,6 +494,25 @@ abstract class TopKScenarios extends IvmParitySpecBase("top-k") {
       spark.catalog.getTable("mv_topk_15").tableType should not be "VIEW"
       spark.catalog.tableExists("mv_topk_15__ivm_data") shouldBe false
       MvCatalog.lookup(spark, TableIdentifier("mv_topk_15")).get.refreshType shouldBe RefreshTypeCode.FullRefresh
+    }
+  }
+
+  describe("(16) bare SORT BY") {
+    it("creates a STRICT MV and preserves the bag through mixed changes") {
+      sql("CREATE TABLE sales_t16(id INT, amount INT) USING DELTA")
+      sql("INSERT INTO sales_t16 VALUES (1,10),(2,20),(3,30)")
+      val query = """SELECT id, amount FROM sales_t16
+                    |SORT BY
+                    |  amount DESC NULLS LAST,
+                    |  id ASC""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW mv_topk_16 REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect("mv_topk_16", query)
+
+      sql("INSERT INTO sales_t16 VALUES (4,40)")
+      sql("UPDATE sales_t16 SET amount = 100 WHERE id = 1")
+      sql("DELETE FROM sales_t16 WHERE id = 2")
+      refreshMv("mv_topk_16")
+      assertMvCorrect("mv_topk_16", query)
     }
   }
 }

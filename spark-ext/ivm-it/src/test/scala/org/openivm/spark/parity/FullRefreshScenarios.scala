@@ -2,7 +2,7 @@ package org.openivm.spark.parity
 
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
-import org.openivm.spark.common.{ChangeFeedMode, MvCatalog, RefreshTypeCode, StagingCatalog, StagingDelta}
+import org.openivm.spark.common.{ChangeFeedMode, MvCatalog, MvMetadata, RefreshTypeCode, StagingCatalog, StagingDelta}
 
 import org.apache.hadoop.fs.Path
 
@@ -75,6 +75,28 @@ abstract class FullRefreshScenarios extends IvmParitySpecBase("full-refresh") {
   protected def mvRefreshType(name: String): Int = {
     val id = spark.sessionState.sqlParser.parseTableIdentifier(name)
     MvCatalog.lookup(spark, id).getOrElse(fail(s"MV $name not found in catalog")).refreshType
+  }
+
+  it("refreshes scalar exact and approximate percentiles with Spark semantics") {
+    sql("CREATE TABLE fr_percentile_src (event_date DATE, duration_ms BIGINT) USING DELTA")
+    sql("""INSERT INTO fr_percentile_src VALUES
+      |(DATE '2024-03-01', 10), (DATE '2024-03-01', 11), (DATE '2024-03-01', NULL),
+      |(DATE '2024-03-02', NULL)""".stripMargin)
+    val mvName = "fr_percentile_mv"
+    val viewBody = """SELECT event_date, COUNT(*) AS n, PERCENTILE(CAST(duration_ms AS BIGINT), 0.50) AS exact_ms,
+      |  CAST(PERCENTILE_APPROX(duration_ms, 0.95) AS BIGINT) AS approx_ms
+      |FROM fr_percentile_src WHERE event_date IS NOT NULL GROUP BY event_date""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mvName REFRESH POLICY AUTO AS $viewBody")
+    val id          = spark.sessionState.sqlParser.parseTableIdentifier(mvName)
+    val meta        = MvCatalog.lookup(spark, id).getOrElse(fail(s"MV $mvName not found in catalog"))
+    val compileType = meta.properties.getOrElse(MvMetadata.CompileRefreshTypeKey, fail("Missing compile type"))
+    compileType should not equal "COMPILE_FAILED"
+    meta.refreshType shouldBe RefreshTypeCode.FullRefresh
+    assertMvCorrect(mvName, viewBody)
+    sql("INSERT INTO fr_percentile_src VALUES (DATE '2024-03-01', 13), (DATE '2024-03-02', 3)")
+    sql("DELETE FROM fr_percentile_src WHERE duration_ms = 11")
+    refreshMv(mvName)
+    assertMvCorrect(mvName, viewBody)
   }
 
   // ── Test 1: INTERSECT ALL set operation → FULL_REFRESH ───────────────────

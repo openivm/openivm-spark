@@ -54,6 +54,23 @@ abstract class CompileBridgeDateFunctionsScenarios extends IvmParitySpecBase("co
       assertIncremental(mvName)
       assertMvCorrect(mvName, viewBody)
     }
+
+    it("preserves signed calendar-day differences and nulls through incremental refresh") {
+      sql("CREATE TABLE cbdf_daydiff_src (id INT, ends DATE, starts TIMESTAMP) USING DELTA")
+      sql("""INSERT INTO cbdf_daydiff_src VALUES
+        |(1, DATE '2024-03-01', TIMESTAMP '2024-02-29 23:59:59'),
+        |(2, DATE '2024-02-29', TIMESTAMP '2024-03-01 00:00:01'),
+        |(3, NULL, TIMESTAMP '2024-03-02 00:00:00')""".stripMargin)
+      val mvName   = "cbdf_mv_daydiff"
+      val viewBody = "SELECT id, datediff(ends, starts) AS delta_days FROM cbdf_daydiff_src"
+      sql(s"CREATE MATERIALIZED VIEW $mvName REFRESH POLICY INCREMENTAL STRICT AS $viewBody")
+      assertIncremental(mvName)
+      assertMvCorrect(mvName, viewBody)
+      sql("INSERT INTO cbdf_daydiff_src VALUES (4, DATE '2024-03-02', NULL)")
+      sql("UPDATE cbdf_daydiff_src SET ends = DATE '2024-02-28' WHERE id = 1")
+      refreshMv(mvName)
+      assertMvCorrect(mvName, viewBody)
+    }
   }
 
   describe("compile-bridge shim: to_date(raw)") {

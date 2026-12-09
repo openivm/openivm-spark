@@ -6,7 +6,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
-  private def compile(query: String, refreshType: String): Unit = {
+  private def compile(query: String, refreshType: String, fragments: Seq[String] = Seq("lower")): Unit = {
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
     prepared.sql should include("__openivm_spark_expression")
     CatalystSqlParser.parsePlan(prepared.sql)
@@ -19,11 +19,15 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
       val initial = prepared.markers.restore(compiled.initialLoadSql)
       prepared.markers.requireAllSeen()
       CatalystSqlParser.parsePlan(initial)
-      initial.toLowerCase should include("lower")
       prepared.markers.resetSeen()
       val refresh = prepared.markers.restore(compiled.sql)
       prepared.markers.requireAllSeen()
-      refresh should not include "__openivm_spark_expression"
+      Seq(initial, refresh).foreach { sql =>
+        val lower = sql.toLowerCase(java.util.Locale.ROOT)
+        fragments.foreach(fragment => lower should include(fragment))
+        lower should not include "__openivm_spark_expression"
+        lower should not include "array_extract"
+      }
     } finally compiler.close()
   }
 
@@ -37,5 +41,71 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     Seq("lower(max(s))", "lower(max(reverse(lower(s))))").foreach { expression =>
       compile(s"SELECT g, $expression AS v FROM src GROUP BY g", "AGGREGATE_GROUP")
     }
+  }
+
+  it should "restore a bitwise operand of XXHASH64 in initial and refresh SQL" in {
+    compile("SELECT XXHASH64(g & 255) AS k FROM src", "SIMPLE_PROJECTION", Seq("xxhash64(", "& 255"))
+  }
+
+  it should "restore zero-based brackets and one-based element_at in initial and refresh SQL" in {
+    compile(
+      """SELECT g, SPLIT(s, '/')[1] AS segment, CAST(SPLIT(s, '-')[1] AS INT) AS n,
+        | CASE WHEN NOT (LOWER(SPLIT(s, '\\.')[0]) = 'tests') THEN SPLIT(s, '\\.')[1] END AS suite,
+        | ELEMENT_AT(SPLIT(REGEXP_REPLACE(s, '^/', ''), '/'), -1) AS last,
+        | ELEMENT_AT(FROM_JSON(s, 'array<string>'), 1) AS tag FROM src""".stripMargin,
+      "SIMPLE_PROJECTION",
+      Seq("'/')[1]", "'-')[1]", "')[0]", "lower(split(", "element_at(split(regexp_replace(", "element_at(from_json(")
+    )
+  }
+
+  it should "restore higher-order lambda bodies without treating bound names as native columns" in {
+    compile(
+      """SELECT g, CONCAT_WS(' ', TRANSFORM(FILTER(SPLIT(REGEXP_REPLACE(s, '[_-]+', ' '), '\\s+'),
+        | w -> LENGTH(w) > 0), w -> CASE WHEN w RLIKE '^[A-Z]+$' THEN w
+        | WHEN LENGTH(w) = 1 THEN UPPER(w) ELSE CONCAT(UPPER(SUBSTR(w, 1, 1)), LOWER(SUBSTR(w, 2))) END)) AS v
+        | FROM src""".stripMargin,
+      "SIMPLE_PROJECTION",
+      Seq(
+        "transform(filter(split(regexp_replace(",
+        "w -> length(w) > 0",
+        "w -> case when w rlike",
+        "lower(substr(w, 2))"
+      )
+    )
+  }
+
+  it should "preserve line endings after comments on DISTINCT tuple arguments" in {
+    val rewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(
+      """SELECT COUNT(DISTINCT a -- first
+        |, b -- last
+        |) FROM src""".stripMargin
+    )
+    rewritten should include("-- first\n) IS NULL")
+    rewritten should include("-- last\n) IS NULL")
+    rewritten should include("-- first\n,")
+    rewritten should include("-- last\n)")
+    CatalystSqlParser.parsePlan(rewritten)
+  }
+
+  it should "reject a native column spelling that would capture a lambda parameter" in {
+    val prepared = SparkExpressionPrepass.prepare(
+      "SELECT concat_ws(',', transform(src.tags, w -> concat(w, src.w))) FROM src",
+      caseSensitive = false
+    )
+    val emitted = prepared.sql.replace("src.w", "`W`")
+    emitted should not include "src.w"
+    prepared.markers.restore(prepared.sql) should include("concat(w, src.w)")
+    val error = intercept[IllegalStateException] { prepared.markers.restore(emitted) }
+    error.getMessage should include("captured by a lambda parameter")
+  }
+
+  it should "restore Spark trim directions and the original trim character expressions" in {
+    compile(
+      """SELECT g, REGEXP_REPLACE(TRIM('_' FROM LOWER(REGEXP_REPLACE(s, '[^a-zA-Z0-9_]', '_'))), '__+', '_') AS os,
+        |TRIM(BOTH 'x' FROM s) AS both_ends, TRIM(LEADING FROM s) AS leading_space,
+        |TRIM(TRAILING 'xy' FROM s) AS trailing_ends FROM src""".stripMargin,
+      "SIMPLE_PROJECTION",
+      Seq("trim('_' from lower(", "trim(both 'x' from ", "trim(leading from ", "trim(trailing 'xy' from ")
+    )
   }
 }

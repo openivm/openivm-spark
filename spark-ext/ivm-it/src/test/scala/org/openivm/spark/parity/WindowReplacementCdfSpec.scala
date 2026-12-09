@@ -90,11 +90,23 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     assertMvCorrect(upstream, rankQuery)
     assertMvCorrect(downstream, rankQuery)
 
-    val beforeReplacement = mvDataVersion(downstream)
+    val sourceBeforeOverwrite = DeltaCommitClassifier.latestVersion(spark, "wrcdf_sales")
     sql("INSERT OVERWRITE TABLE wrcdf_sales SELECT 6, 'south', 7")
+    DeltaCommitClassifier.classify(spark, "wrcdf_sales", sourceBeforeOverwrite) shouldBe BatchVerdict.Replace
     RefreshSqlLogCatalog.removeAll(spark)
     refreshMv(upstream)
-    DeltaCommitClassifier.classify(spark, path, version) shouldBe BatchVerdict.Replace
+    queryLog(upstream).exists(_.category == "full_refresh_stmt") shouldBe true
+    DeltaCommitClassifier.classify(spark, path, version) shouldBe BatchVerdict.Mutating
+    refreshMv(downstream)
+    queryLog(downstream).exists(_.category == "full_refresh_stmt") shouldBe false
+    assertMvCorrect(upstream, rankQuery)
+    assertMvCorrect(downstream, rankQuery)
+
+    val beforeReplacement     = mvDataVersion(downstream)
+    val parentBeforeOverwrite = mvDataVersion(upstream)
+    sql(s"INSERT OVERWRITE TABLE delta.`$path` SELECT 'external', 11L, 1")
+    DeltaCommitClassifier.classify(spark, path, parentBeforeOverwrite) shouldBe BatchVerdict.Replace
+    RefreshSqlLogCatalog.removeAll(spark)
     refreshMv(downstream)
     val downstreamLog = queryLog(downstream)
     val writes        = downstreamLog.filter(_.category == "full_refresh_stmt")
@@ -109,8 +121,45 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
     mvDataVersion(downstream) shouldBe beforeReplacement + 1L
     refreshType(downstream) shouldBe RefreshTypeCode.SimpleProjection
 
-    assertMvCorrect(upstream, rankQuery)
-    assertMvCorrect(downstream, rankQuery)
+    assertMvCorrect(downstream, "SELECT 'external' AS region, 11L AS total, 1 AS region_rank")
+  }
+
+  it("replaces a duplicate and null-containing Delta row bag with one ON false MERGE commit") {
+    val target = "wrcdf_merge_target"
+    sql(
+      s"CREATE TABLE $target (id INT, label STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    sql(s"INSERT INTO $target VALUES (1, 'old'), (1, 'old'), (2, NULL), (NULL, NULL)")
+    val before = DeltaCommitClassifier.latestVersion(spark, target)
+
+    sql(
+      s"MERGE INTO $target AS t USING (SELECT * FROM VALUES (3, 'new'), (3, 'new'), (2, NULL), " +
+        "(NULL, 'new') AS incoming(id, label)) AS s ON false " +
+        "WHEN NOT MATCHED THEN INSERT * WHEN NOT MATCHED BY SOURCE THEN DELETE"
+    ).collect()
+    val commit     = sql(s"DESCRIBE HISTORY $target LIMIT 1").head()
+    val version    = commit.getAs[Long]("version")
+    val operation  = commit.getAs[String]("operation")
+    val parameters = commit.getAs[Map[String, String]]("operationParameters")
+    version shouldBe before + 1L
+    operation shouldBe "MERGE"
+    parameters.get("predicate") shouldBe Some("[\"false\"]")
+    DeltaCommitClassifier.classify(spark, target, before) shouldBe BatchVerdict.Mutating
+
+    val cdf = sql(s"SELECT _change_type, id, label FROM table_changes('$target', $version, $version)")
+    val expectedCdf = Seq(
+      Row("delete", 1, "old"),
+      Row("delete", 1, "old"),
+      Row("delete", 2, null),
+      Row("delete", null, null),
+      Row("insert", 3, "new"),
+      Row("insert", 3, "new"),
+      Row("insert", 2, null),
+      Row("insert", null, "new")
+    )
+    cdf.collect().toSeq should contain theSameElementsAs expectedCdf
+    sql(s"SELECT id, label FROM $target").collect().toSeq should contain theSameElementsAs
+      Seq(Row(3, "new"), Row(3, "new"), Row(2, null), Row(null, "new"))
   }
 
   it("refreshes grouped-window state and recovers a stale published watermark") {

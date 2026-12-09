@@ -21,6 +21,10 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
   private val seen           = mutable.Set.empty[String]
   private var dateSeries     = false
 
+  private var generatorProjection = false
+
+  def preserveGeneratorProjection(): Unit = generatorProjection = true
+
   def dailyDateSeries(lo: String, hi: String): String = {
     dateSeries = true
     val epoch                   = "DATE '1970-01-01'"
@@ -28,39 +32,43 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     s"($epoch + CAST(UNNEST(GENERATE_SERIES(${days(lo)}, ${days(hi)}, 1)) AS INTEGER))"
   }
 
-  def encode(args: Seq[String], result: ResultType, rowLocal: Boolean = false)(
+  def encode(args: Seq[String], result: ResultType, publicationHaving: Boolean = false, rowLocal: Boolean = false)(
       render: Seq[String] => String
   ): String = {
     require(args.nonEmpty, "A marker must carry at least one argument")
     require(!opaque || !args.exists(hasStructConstructor), "Opaque marker struct arguments must be flattened")
     val markerPrefix = if (opaque && rowLocal) rowLocalPrefix else prefix
     val id           = s"$markerPrefix${markers.size}__"
-    markers.put(id, Marker(args.size, result, render))
+    markers.put(id, Marker(args.size, result, publicationHaving, render))
     if (opaque) {
       val seed = result match {
-        case Text         => "CAST(NULL AS STRING)"
-        case Integer      => "CAST(NULL AS INTEGER)"
-        case Long         => "CAST(NULL AS BIGINT)"
-        case Boolean      => "CAST(NULL AS BOOLEAN)"
-        case TextArray    => "string_split('openivm_type', ',')"
-        case Timestamp    => "CAST(NULL AS TIMESTAMP)"
-        case DateBound    => "CAST(NULL AS DATE)"
-        case DateValue    => "CAST(NULL AS DATE)"
-        case Struct(seed) => seed
+        case Text => "CAST(NULL AS STRING)"
+        // Native Spark serialization does not support a typed NULL BLOB cast.
+        case Binary               => "encode('')"
+        case Integer              => "CAST(NULL AS INTEGER)"
+        case Long                 => "CAST(NULL AS BIGINT)"
+        case Boolean              => "CAST(NULL AS BOOLEAN)"
+        case TextArray            => "string_split('openivm_type', ',')"
+        case Timestamp            => "CAST(NULL AS TIMESTAMP)"
+        case DateBound            => "CAST(NULL AS DATE)"
+        case DateValue            => "CAST(NULL AS DATE)"
+        case Struct(seed)         => seed
+        case GeneratorArray(seed) => seed
       }
       s"__openivm_spark_expression('$id', $seed, ${args.mkString(", ")})"
     } else {
       val payload = s"concat('$id', CAST(row(${args.mkString(", ")}) AS VARCHAR))"
       result match {
-        case Text      => payload
-        case Integer   => s"CAST($payload AS INTEGER)"
-        case Long      => s"CAST($payload AS BIGINT)"
-        case Boolean   => s"CAST($payload AS BOOLEAN)"
-        case TextArray => s"string_split($payload, '${id}separator')"
-        case Timestamp => s"CAST($payload AS TIMESTAMP)"
-        case DateBound => s"CAST($payload AS DATE)"
-        case DateValue => s"CAST($payload AS DATE)"
-        case _: Struct => throw new IllegalArgumentException("Struct markers require opaque mode")
+        case Text                          => payload
+        case Binary                        => s"CAST($payload AS BLOB)"
+        case Integer                       => s"CAST($payload AS INTEGER)"
+        case Long                          => s"CAST($payload AS BIGINT)"
+        case Boolean                       => s"CAST($payload AS BOOLEAN)"
+        case TextArray                     => s"string_split($payload, '${id}separator')"
+        case Timestamp                     => s"CAST($payload AS TIMESTAMP)"
+        case DateBound                     => s"CAST($payload AS DATE)"
+        case DateValue                     => s"CAST($payload AS DATE)"
+        case _: Struct | _: GeneratorArray => throw new IllegalArgumentException("Complex markers require opaque mode")
       }
     }
   }
@@ -91,26 +99,50 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
         }
       }
     }
+    val epochDate = "(?i)(?:DATE\\s*'1970-01-01'|CAST\\s*\\(\\s*'1970-01-01'\\s+AS\\s+DATE\\s*\\))"
+    val epochAdd  = s"(?i)(?:$epochDate|\\(\\s*$epochDate\\s*\\))\\s*\\+\\s*(\\(\\s*)?".r
+    def dateSeriesBounds(unnest: Call): Option[((String, String), (String, String))] = {
+      def date(arg: String): Option[(String, String)] =
+        parseCall(arg, 0, "date_diff").filter(_.end == arg.length).collect {
+          case Call(_, Seq(unit, epoch, d)) if unit.equalsIgnoreCase("'day'") && epoch.matches(epochDate) => d -> epoch
+        }
+      for {
+        arg <- unnest.args.headOption if unnest.args.size == 1
+        seq <- parseCall(arg, 0, "sequence").orElse(parseCall(arg, 0, "generate_series"))
+        if seq.end == arg.length && seq.args.size == 3
+        lo <- date(seq.args.head)
+        hi <- date(seq.args(1))
+        if seq.args(2).matches("(?i)(?:1|CAST\\s*\\(\\s*1\\s+AS\\s+BIGINT\\s*\\))")
+      } yield lo -> hi
+    }
+    def dateSeriesProjection(i: Int): Option[(Int, String)] = {
+      val prefix = epochAdd.pattern.matcher(sql).region(i, sql.length)
+      if (!prefix.lookingAt()) return None
+      for {
+        cast   <- parseCall(sql, prefix.end(), "cast")
+        body   <- cast.args.headOption if cast.args.size == 1
+        unnest <- parseCall(body, 0, "unnest")
+        if body.substring(unnest.end).trim.matches("(?i)AS\\s+(?:INT|INTEGER)")
+        bounds <- dateSeriesBounds(unnest)
+        end = if (prefix.group(1) == null) cast.end else sql.indexWhere(!_.isWhitespace, cast.end) + 1
+        if end >= cast.end && (prefix.group(1) == null || sql.charAt(end - 1) == ')')
+      } yield {
+        val ((lo, _), (hi, _)) = bounds
+        end -> s"explode(sequence(${restore(lo)}, ${restore(hi)}, INTERVAL 1 DAY))"
+      }
+    }
+    def epochDaySeries(i: Int): Option[(Int, String)] =
+      for {
+        unnest <- parseCall(sql, i, "unnest")
+        bounds <- dateSeriesBounds(unnest)
+      } yield {
+        // LPTS may retain epoch arithmetic in a separate projection above UNNEST.
+        def days(bound: (String, String)): String = s"datediff(${restore(bound._1)}, ${bound._2})"
+        unnest.end -> s"explode(sequence(${days(bounds._1)}, ${days(bounds._2)}, 1))"
+      }
     val hasDateBounds = markers.valuesIterator.exists(_.result == DateBound)
     val out = SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      (if (dateSeries) parseCall(sql, i, "unnest") else None)
-        .flatMap { unnest =>
-          def epochDays(arg: String): Option[String] =
-            parseCall(arg, 0, "date_diff").filter(_.end == arg.length).flatMap {
-              case Call(_, Seq(unit, epoch, d))
-                  if unit == "'day'" &&
-                    epoch.matches("(?i)CAST\\s*\\(\\s*'1970-01-01'\\s+AS\\s+DATE\\s*\\)") =>
-                Some(s"datediff(${restore(d)}, $epoch)")
-              case _ => None
-            }
-          for {
-            arg <- unnest.args.headOption if unnest.args.size == 1
-            seq <- parseCall(arg, 0, "sequence") if seq.end == arg.length && seq.args.size == 3
-            lo  <- epochDays(seq.args.head)
-            hi  <- epochDays(seq.args(1))
-            if seq.args(2).matches("(?i)(?:1|CAST\\s*\\(\\s*1\\s+AS\\s+BIGINT\\s*\\))")
-          } yield unnest.end -> s"explode(sequence($lo, $hi, 1))"
-        }
+      (if (dateSeries) dateSeriesProjection(i).orElse(epochDaySeries(i)) else None)
         .orElse(
           (if (hasDateBounds) parseCall(sql, i, "unnest") else None)
             .flatMap { unnest =>
@@ -133,6 +165,27 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
             }
         )
         .orElse {
+          if (!generatorProjection) None
+          else {
+            parseCall(sql, i, "unnest")
+              .collect { case Call(end, Seq(input)) =>
+                end -> s"explode(${restore(input)})"
+              }
+              .orElse {
+                parseCall(sql, i, "struct_pack").flatMap { call =>
+                  val field = "(?s)^\\s*(?:`((?:[^`]|``)+)`|([A-Za-z_][A-Za-z_0-9]*))\\s*:=\\s*(.+)$".r
+                  val fields = call.args.collect { case field(quoted, bare, value) =>
+                    val name = Option(quoted).map(_.replace("``", "`")).getOrElse(bare)
+                    val hex  = name.getBytes(StandardCharsets.UTF_8).map(b => f"$b%02x").mkString
+                    s"CAST(X'$hex' AS STRING), ${restore(value)}"
+                  }
+                  if (fields.size == call.args.size) Some(call.end -> s"named_struct(${fields.mkString(", ")})")
+                  else None
+                }
+              }
+          }
+        }
+        .orElse {
           if (hasDateBounds)
             parseCall(sql, i, "cast").flatMap(cast =>
               dateBound(sql.substring(i, cast.end)).map(marker => cast.end -> restore(marker))
@@ -153,6 +206,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
                   val seed = call.args(1).replaceAll("\\s+", "").toUpperCase(java.util.Locale.ROOT)
                   val allowed = marker.result match {
                     case Text      => Set("CAST(NULLASVARCHAR)", "CAST(NULLASSTRING)").contains(seed)
+                    case Binary    => Set("ENCODE('')", "''::BLOB", "CAST(''ASBLOB)", "CAST(''ASBINARY)").contains(seed)
                     case Integer   => Set("CAST(NULLASINTEGER)", "CAST(NULLASINT)").contains(seed)
                     case Long      => Set("CAST(NULLASBIGINT)").contains(seed)
                     case Boolean   => Set("CAST(NULLASBOOLEAN)").contains(seed)
@@ -166,6 +220,9 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
                         "ARRAY('OPENIVM_TYPE')",
                         "LIST_VALUE('OPENIVM_TYPE')"
                       ).contains(seed)
+                    case _: GeneratorArray =>
+                      seed.startsWith("ARRAY(") || seed.startsWith("LIST_VALUE(") ||
+                      (seed.startsWith("[") && seed.endsWith("]"))
                     case _: Struct =>
                       (seed.startsWith("{") && seed.endsWith("}")) ||
                       seed.startsWith("STRUCT_PACK(") || seed.startsWith("NAMED_STRUCT(")
@@ -201,8 +258,10 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     out
   }
 
-  def requireAllSeen(): Unit = {
-    val missing = markers.keySet.diff(seen)
+  def requireAllSeen(excludePublicationHaving: Boolean = false): Unit = {
+    val missing = markers.iterator.collect {
+      case (id, marker) if !seen.contains(id) && !(excludePublicationHaving && marker.publicationHaving) => id
+    }.toVector
     if (missing.nonEmpty)
       throw new IllegalStateException(s"Native compiler lost ${missing.size} Spark expression marker(s)")
   }
@@ -256,17 +315,24 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
 
 private[compiler] object SparkExpressionMarker {
   sealed trait ResultType
-  case object Text                      extends ResultType
-  case object Integer                   extends ResultType
-  case object Long                      extends ResultType
-  case object Boolean                   extends ResultType
-  case object TextArray                 extends ResultType
-  case object Timestamp                 extends ResultType
-  case object DateBound                 extends ResultType
-  case object DateValue                 extends ResultType
-  final case class Struct(seed: String) extends ResultType
+  case object Text                              extends ResultType
+  case object Binary                            extends ResultType
+  case object Integer                           extends ResultType
+  case object Long                              extends ResultType
+  case object Boolean                           extends ResultType
+  case object TextArray                         extends ResultType
+  case object Timestamp                         extends ResultType
+  case object DateBound                         extends ResultType
+  case object DateValue                         extends ResultType
+  final case class Struct(seed: String)         extends ResultType
+  final case class GeneratorArray(seed: String) extends ResultType
 
-  private final case class Marker(arity: Int, result: ResultType, render: Seq[String] => String)
+  private final case class Marker(
+      arity: Int,
+      result: ResultType,
+      publicationHaving: Boolean,
+      render: Seq[String] => String
+  )
   private final case class Call(end: Int, args: Seq[String])
   private def normalizeDateGeneratorStep(sql: String): String =
     sql.replaceAll("\\s+", "").toLowerCase(java.util.Locale.ROOT)

@@ -961,7 +961,7 @@ object MvCatalog {
       .map(part => s"`${part.replace("`", "``")}`")
       .mkString(".")
 
-  private def legacyMatches(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] = {
+  private[spark] def legacyMatches(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Boolean] = {
     val target  = tableSql(name)
     val backing = tableSql(TableIdentifier(s"${name.table}__ivm_data", name.database, name.catalog))
     val log =
