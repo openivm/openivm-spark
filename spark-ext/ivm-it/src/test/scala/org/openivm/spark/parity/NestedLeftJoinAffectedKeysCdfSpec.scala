@@ -1,0 +1,52 @@
+package org.openivm.spark.parity
+
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-join-affected-keys") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.openivm.refresh.leftJoinAffectedKeys.enabled" -> "true",
+    "spark.openivm.profile.refresh"                      -> "true"
+  )
+
+  it("repairs an exposed base key through computed and repeated lookup joins") {
+    sql("CREATE TABLE reports (id INT, category INT, owner STRING) USING DELTA")
+    sql("CREATE TABLE assignments (id INT, owner STRING) USING DELTA")
+    sql("CREATE TABLE categories (id INT, title STRING) USING DELTA")
+    sql("CREATE TABLE owners (alias STRING, label STRING) USING DELTA")
+    sql("INSERT INTO reports VALUES (1, 0, ' Bob '), (2, 0, ' Ç '), (2, 0, ' Ç '), (NULL, 0, NULL)")
+    sql("INSERT INTO assignments VALUES (1, ' Bob '), (2, 'missing'), (NULL, 'missing')")
+    sql("INSERT INTO categories VALUES (0, 'shared')")
+    sql("INSERT INTO owners VALUES ('bob', 'Bob'), ('bob', 'Bob'), ('ç', 'Ç')")
+    val query =
+      """WITH joined AS (
+        |  SELECT r.*, a.owner AS assigned
+        |  FROM reports r LEFT JOIN assignments a ON r.id <=> a.id
+        |)
+        |SELECT j.id, j.category, c.title, o.label AS owner, a.label AS assignee
+        |FROM joined j
+        |LEFT JOIN categories c ON j.category = c.id
+        |LEFT JOIN owners o ON LOWER(TRIM(j.owner)) = o.alias
+        |LEFT JOIN owners a ON LOWER(TRIM(COALESCE(j.assigned, 'missing'))) = a.alias""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW report_join REFRESH POLICY INCREMENTAL STRICT AS $query")
+
+    // When just the repeated lookup changes, its delta still reaches the key
+    // through the previous assignment even for a NULL id.
+    sql("DELETE FROM owners WHERE alias = 'bob'")
+    sql("INSERT INTO owners VALUES ('missing', 'Missing')")
+    refreshMv("report_join")
+    assertMvCorrect("report_join", query)
+
+    sql("DELETE FROM reports WHERE id = 1")
+    sql("UPDATE reports SET owner = 'missing' WHERE id = 2")
+    sql("UPDATE assignments SET owner = 'Ç' WHERE id = 2")
+    sql("DELETE FROM owners WHERE alias = 'missing'")
+    refreshMv("report_join")
+    assertMvCorrect("report_join", query)
+
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
+      row.getAs[String]("view_name").endsWith("report_join") &&
+      row.getAs[String]("step_name") == "left_join_affected_keys" &&
+      row.toSeq.contains("scope=nested")
+    } shouldBe 2
+  }
+}
