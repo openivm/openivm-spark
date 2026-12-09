@@ -158,6 +158,13 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
       keys(query, lookup) shouldBe None
       keys(query.replace("PARTITION BY severity, owner ORDER BY", "ORDER BY"), fact) shouldBe None
       keys(
+        query.replace(
+          "SELECT severity, owner, day, SUM(total) OVER",
+          "SELECT severity, owner, day, current_user() AS reader, SUM(total) OVER"
+        ),
+        fact
+      ) shouldBe None
+      keys(
         query
           .replace("SELECT severity, owner, day, SUM(weight)", "SELECT severity, MAX(owner) AS owner, day, SUM(weight)")
           .replace("GROUP BY severity, owner, day", "GROUP BY severity, day"),
