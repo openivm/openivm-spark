@@ -8283,7 +8283,8 @@ case class RefreshMaterializedViewCommand(
                           byTable.keySet,
                           source,
                           isCdf = !propagation.requiresDmlInterception,
-                          lookupRetractions = sourceDeltaShape.collect { case (source, DeltaShape.General) => source }.toSet
+                          lookupRetractions =
+                            sourceDeltaShape.collect { case (source, DeltaShape.General) => source }.toSet
                         )
                         .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                     else None
@@ -8297,10 +8298,10 @@ case class RefreshMaterializedViewCommand(
                   val probeViewName = s"openivm_left_join_probe_${UUID.randomUUID().toString.replace("-", "")}"
                   if (nested.exists(_._1.compactedLookups))
                     profile.appendStep("left_join_compacted_lookup", "", 0L)
-                  val keys          = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
-                  val targetKey     = quoteCol(nested.map { case (r, _) => r.targetKey }.getOrElse("openivm_left_key"))
-                  val current       = nested.map(_._2).getOrElse(source.body)
-                  val negative      = columns.map(c => s"old.$c").mkString(", ")
+                  val keys      = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
+                  val targetKey = quoteCol(nested.map { case (r, _) => r.targetKey }.getOrElse("openivm_left_key"))
+                  val current   = nested.map(_._2).getOrElse(source.body)
+                  val negative  = columns.map(c => s"old.$c").mkString(", ")
                   val stage =
                     s"""CREATE OR REPLACE TABLE $delta USING DELTA AS
                      |WITH openivm_affected AS ($keys)
@@ -9262,13 +9263,23 @@ case class RefreshMaterializedViewCommand(
                       val changed = cdfChangeBatches.map(_.baseTable).toSet
                       // The refresh holds the verified upstream MV locks. External
                       // writes to ordinary tables cannot use the lookup proof.
-                      val lockedLookups = if (changed.size <= 1) Set.empty[String] else changed.filter { source =>
-                        MvCatalog
-                          .lookupForRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
-                          .isDefined
-                      }
+                      val lockedLookups =
+                        if (changed.size <= 1) Set.empty[String]
+                        else
+                          changed.filter { source =>
+                            MvCatalog
+                              .lookupForRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+                              .isDefined
+                          }
                       WindowActiveKeys
-                        .keysFromChangedWindowInput(spark, meta.querySql, meta.sourceTables, changed, plan.columns, lockedLookups)
+                        .keysFromChangedWindowInput(
+                          spark,
+                          meta.querySql,
+                          meta.sourceTables,
+                          changed,
+                          plan.columns,
+                          lockedLookups
+                        )
                         .map(rows => plan -> rows)
                     }
                 else None
