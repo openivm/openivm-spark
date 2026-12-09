@@ -8315,7 +8315,8 @@ case class RefreshMaterializedViewCommand(
                 appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
                 spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
-                propagation.requiresDmlInterception &&
+                (propagation.requiresDmlInterception ||
+                  (propagation.requiresMvCdf && cdfChangeBatches.size == changeBatches.size)) &&
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
                 executionSnapshotPinsByQualified.isEmpty
               ) {
