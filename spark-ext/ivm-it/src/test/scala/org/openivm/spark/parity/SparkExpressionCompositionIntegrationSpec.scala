@@ -1,11 +1,14 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.AnalysisException
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.compiler.SparkExpressionPrepass
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("expression-composition") {
   self: IvmParityMode =>
+
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
 
   private def assertIncremental(mv: String, expected: Int): Unit = {
     val id = spark.sessionState.sqlParser.parseTableIdentifier(mv)
@@ -13,6 +16,94 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
   }
 
   describe("Composed Spark expression markers") {
+    it("incrementally maintains fixed daily window winners at epoch microsecond boundaries") {
+      val source       = "expr_comp_daily_window_src"
+      val mv           = "expr_comp_daily_window_mv"
+      val previousZone = spark.conf.get("spark.sql.session.timeZone")
+      spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+      try {
+        sql(s"CREATE TABLE $source (id INT, g INT, ts TIMESTAMP, payload STRING) USING DELTA")
+        sql(s"""INSERT INTO $source VALUES
+          |(1, 1, timestamp_micros(-86400000001L), 'before day'),
+          |(2, 1, timestamp_micros(-86400000000L), 'on day'),
+          |(3, 1, timestamp_micros(-1), 'before epoch'),
+          |(4, 1, timestamp_micros(0), 'epoch'),
+          |(5, 2, CAST(NULL AS TIMESTAMP), 'null timestamp'),
+          |(6, 3, timestamp_micros(0), 'filtered group'),
+          |(10, 1, NULL, 'also ignored')""".stripMargin)
+        val query = s"""WITH change_candidates AS (SELECT g, ts, payload, id FROM $source),
+          | daily_winners AS (
+          |   SELECT g, WINDOW(t.ts, '1 day') AS event_day,
+          |     MAX_BY(NAMED_STRUCT('payload', payload), NAMED_STRUCT('ts', ts, 'id', id)) AS winner
+          |   FROM change_candidates t WHERE (g = 1) OR (g = 2)
+          |   GROUP BY g, window(t.ts, '1 day')
+          | )
+          | SELECT g, event_day, winner FROM daily_winners""".stripMargin
+        sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+        assertIncremental(mv, RefreshTypeCode.AggregateGroup)
+        val schema = sql(query).schema("event_day").dataType
+        sql(s"SELECT event_day FROM $mv").schema("event_day").dataType shouldBe schema
+        assertMvCorrect(mv, query)
+        sql(s"UPDATE $source SET ts = timestamp_micros(86400000000L) WHERE id = 3")
+        sql(s"DELETE FROM $source WHERE id = 1")
+        sql(s"""INSERT INTO $source VALUES
+          |(7, 1, timestamp_micros(86399999999L), 'last microsecond'),
+          |(8, 2, timestamp_micros(-1), 'new group'),
+          |(9, 2, NULL, 'still ignored')""".stripMargin)
+        RefreshProfileCatalog.removeAll(spark)
+        refreshMv(mv)
+        RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+        assertMvCorrect(mv, query)
+      } finally {
+        spark.conf.set("spark.sql.session.timeZone", previousZone)
+      }
+    }
+
+    it("keeps fixed daily window null filtering inside its SELECT scope") {
+      val source = "expr_comp_scoped_window_src"
+      val mv     = "expr_comp_scoped_window_mv"
+      sql(s"CREATE TABLE $source (id INT, ts TIMESTAMP) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, timestamp_micros(-1)), (2, NULL)")
+      val bucket = "WINDOW(ts, '1 day')"
+      val query  = s"SELECT id, $bucket AS event_day FROM $source"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(mv, query)
+      sql(s"UPDATE $source SET ts = timestamp_micros(0) WHERE id = 2")
+      sql(s"INSERT INTO $source VALUES (3, NULL)")
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+
+      val enclosing = s"""WITH per_day AS ($query)
+        | SELECT s.id, per_day.event_day FROM $source s LEFT JOIN per_day ON s.id = per_day.id""".stripMargin
+      val expected = sql(enclosing)
+      val lowered =
+        SparkExpressionPrepass.prepare(
+          enclosing,
+          caseSensitive = false,
+          analyzedPlan = Some(expected.queryExecution.analyzed)
+        )
+      lowered.nativeSql should not include (bucket)
+      val actual = sql(lowered.markers.restore(lowered.nativeSql))
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+
+      val nonNullQuery = s"""WITH non_null AS (
+        | SELECT id, COALESCE(ts, timestamp_micros(0)) AS ts FROM $source
+        |) SELECT id, $bucket AS event_day FROM non_null""".stripMargin
+      val nonNullWindow = sql(nonNullQuery)
+      val nonNullLowered = SparkExpressionPrepass.prepare(
+        nonNullQuery,
+        caseSensitive = false,
+        analyzedPlan = Some(nonNullWindow.queryExecution.analyzed)
+      )
+      val nonNullActual = sql(nonNullLowered.markers.restore(nonNullLowered.nativeSql))
+      nonNullActual.schema("event_day").dataType shouldBe nonNullWindow.schema("event_day").dataType
+
+      val sliding = query.replace(bucket, "WINDOW(ts, '1 day', '1 hour')")
+      val plan    = sql(sliding).queryExecution.analyzed
+      SparkExpressionPrepass.prepare(sliding, caseSensitive = false, analyzedPlan = Some(plan)).sql shouldBe sliding
+    }
+
     it("allows AUTO to refresh a generator with an unsupported native element type") {
       val source = "expr_comp_ntz_src"
       val mv     = "expr_comp_ntz_mv"

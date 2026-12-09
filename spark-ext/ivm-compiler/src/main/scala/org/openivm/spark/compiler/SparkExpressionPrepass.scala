@@ -29,6 +29,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   ElementAt,
   Expression,
   Explode,
+  TimeWindow,
   Generator,
   Inline,
   PosExplode,
@@ -56,6 +57,7 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.{NaturalJoin, UsingJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Filter,
   Generate,
   Join,
   LogicalPlan,
@@ -808,6 +810,98 @@ private[spark] object SparkExpressionPrepass {
     val publicationHaving      = topLevelHaving(parsed)
     var publicationHavingScope = Option.empty[Int]
 
+    val dailyWindowType = StructType(Seq(StructField("start", TimestampType), StructField("end", TimestampType)))
+    lazy val timestampWindowScopes = {
+      val scopes = mutable.Set.empty[Span]
+      def collect(plan: LogicalPlan): Unit = {
+        plan match {
+          case project: Project =>
+            if (
+              project.projectList.exists {
+                case a: Alias => a.metadata.contains(TimeWindow.marker) && a.dataType == dailyWindowType
+                case _        => false
+              }
+            ) {
+              for (start <- project.origin.startIndex; stop <- project.origin.stopIndex)
+                scopes += Span(start, stop + 1)
+            }
+          case _ =>
+        }
+        plan.expressions.foreach(_.foreach {
+          case subquery: SubqueryExpression => collect(subquery.plan)
+          case _                            =>
+        })
+        plan.children.foreach(collect)
+      }
+      analyzedPlan.foreach(collect)
+      scopes.toSet
+    }
+
+    def dailyWindowEdits(plan: LogicalPlan): Unit = {
+      val input = plan match {
+        case a: Aggregate => Some(a.child)
+        case p: Project   => Some(p.child)
+        case _            => None
+      }
+      def relation(p: LogicalPlan): Boolean = p match {
+        case _: UnresolvedRelation => true
+        case a: SubqueryAlias      => a.child.isInstanceOf[UnresolvedRelation]
+        case _                     => false
+      }
+      def timeColumn(call: UnresolvedFunction): Option[UnresolvedAttribute] = call.arguments match {
+        case Seq(attr: UnresolvedAttribute, Literal(duration, StringType))
+            if duration != null && duration.toString.equalsIgnoreCase("1 day") &&
+              !call.isDistinct && call.filter.isEmpty && !call.ignoreNulls =>
+          Some(attr)
+        case _ => None
+      }
+      input.foreach { child =>
+        val calls = plan.expressions.flatMap(_.collect {
+          case f: UnresolvedFunction if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("window") => f
+        })
+        val directCalls = plan.expressions.map {
+          case a: Alias => a.child
+          case expr     => expr
+        }
+        if (calls.nonEmpty && calls.forall(call => directCalls.exists(_ eq call))) {
+          val columns = calls.map(timeColumn)
+          val site = for {
+            start <- plan.origin.startIndex
+            stop  <- plan.origin.stopIndex if timestampWindowScopes(Span(start, stop + 1))
+            attr  <- columns.head
+            if columns.forall(_.exists(_.nameParts.map(normalized) == attr.nameParts.map(normalized)))
+            edit <- child match {
+              case f: Filter if relation(f.child) =>
+                val condition = expressionSpan(sql, f.condition)
+                Some((condition.start, Some(condition.end)))
+              case p if relation(p) => p.origin.stopIndex.map(end => (end + 1, None))
+              case _                => None
+            }
+          } yield (attr, edit)
+          site.foreach { case (attr, (start, end)) =>
+            val column = attr.nameParts.map(quoted).mkString(".")
+            val seed   = """struct_pack("start" := CAST(NULL AS TIMESTAMP), "end" := CAST(NULL AS TIMESTAMP))"""
+            val bucket = markers.encode(Seq(column), Struct(seed), rowLocal = true) { case Seq(ts) =>
+              val micros = s"unix_micros($ts)"
+              val day    = "86400000000L"
+              val lower  = s"($micros - pmod($micros, $day))"
+              val fields = s"named_struct('start', timestamp_micros($lower), 'end', timestamp_micros($lower + $day))"
+              s"CASE WHEN $ts IS NOT NULL THEN CAST($fields AS STRUCT<start: TIMESTAMP_LTZ, end: TIMESTAMP_LTZ>) END"
+            }
+            calls.foreach(f => structuralEdits.update(expressionSpan(sql, f), bucket))
+            // Spark filters at the window's input, not at the source or enclosing query.
+            val notNull = s"$column IS NOT NULL"
+            end match {
+              case Some(stop) =>
+                structuralEdits.update(Span(start, start), s"$notNull AND (")
+                structuralEdits.update(Span(stop, stop), ")")
+              case None => structuralEdits.update(Span(start, start), s" WHERE $notNull ")
+            }
+          }
+        }
+      }
+    }
+
     def expressions(expr: Expression, scope: Int): Unit = expr match {
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
         val span = expressionSpan(sql, alias.child)
@@ -1029,6 +1123,7 @@ private[spark] object SparkExpressionPrepass {
         val scope = nextScope
         nextScope += 1
         if (publicationHaving.exists(_ eq plan)) publicationHavingScope = Some(scope)
+        dailyWindowEdits(plan)
         plan match {
           case project: Project =>
             expandStructProjection(project)
@@ -1199,7 +1294,8 @@ private[spark] object SparkExpressionPrepass {
       }
     }
     val leafEdits = (replacements ++ structuralEdits ++ generators).toMap
-    val edits     = (leafEdits.keySet ++ lateralGenerators.keySet).toSeq.sortBy(span => (span.start, -span.end))
+    val edits = (leafEdits.keySet ++ lateralGenerators.keySet).toSeq
+      .sortBy(span => (span.start, if (span.start == span.end) Int.MinValue else -span.end))
     def renderFragment(fragment: Span): String = {
       var cursor = fragment.start
       var owner  = Option.empty[LateralEdit]

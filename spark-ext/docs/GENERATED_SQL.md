@@ -19,6 +19,12 @@ The expression bridge preserves Spark evaluation for supported expressions
 while the native compiler classifies the view. Literal-only date arithmetic
 using `DATE_ADD` and `DATE_SUB` is folded with Spark semantics into typed date
 literals so native planning can evaluate static date cutoffs.
+The two-argument `WINDOW(timestamp_column, '1 day')` time bucket is supported
+as a projection or grouping key over one table or named CTE. It filters null
+timestamps within that SELECT and produces Spark's `start`/`end` timestamp
+struct on fixed 24-hour epoch boundaries, independent of session time zone.
+Sliding windows, offsets, and `TIMESTAMP_NTZ` inputs are not lowered by this rule.
+
 Daily `EXPLODE(SEQUENCE(...))`
 with DATE column bounds and `INTERVAL 1 DAY` is supported, including multiple
 generators. Array `EXPLODE` and `EXPLODE_OUTER` are planned as row-local
