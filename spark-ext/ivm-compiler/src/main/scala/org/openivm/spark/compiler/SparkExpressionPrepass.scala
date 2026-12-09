@@ -43,10 +43,11 @@ import org.apache.spark.sql.catalyst.expressions.{
   RegExpReplace,
   Sequence,
   String2TrimExpression,
-  WindowExpression,
   StringTrim,
   SubqueryExpression,
   TimestampAdd,
+  UnresolvedWindowExpression,
+  WindowExpression,
   UnresolvedNamedLambdaVariable,
   UserDefinedExpression
 }
@@ -84,7 +85,15 @@ import org.openivm.spark.compiler.SparkExpressionMarker._
 
 private[spark] object SparkExpressionPrepass {
   val RestoredInitialLoadProperty = "_ivm_spark_expression_initial_load_sql"
-  final case class Prepared(sql: String, markers: SparkExpressionMarker)
+  final case class Prepared(sql: String, markers: SparkExpressionMarker, supportsNativeCompile: Boolean = true) {
+    def nativeSql: String =
+      if (supportsNativeCompile) sql
+      else
+        throw new OpenIvmCompileException(
+          "Spark expression marker cannot wrap a window or subquery operand",
+          null
+        )
+  }
   private final case class Span(start: Int, end: Int)
   private final case class Edit(span: Span, render: Seq[String] => String)
   private final case class LateralEdit(span: Span, input: Span, render: String => String)
@@ -114,6 +123,7 @@ private[spark] object SparkExpressionPrepass {
   private val textArrayLambdas = Set("filter", "transform")
 
   private val allowedFunctions = resultTypes.keySet ++ Set(
+    "initcap",
     "named_struct",
     "map",
     "trim",
@@ -211,16 +221,17 @@ private[spark] object SparkExpressionPrepass {
       stableToken: Option[String] = None,
       analyzedPlan: => Option[LogicalPlan] = None
   ): Prepared = {
-    val originalPlan       = CatalystSqlParser.parsePlan(originalSql)
-    val sql                = withoutTopLevelLocalSort(originalSql, originalPlan)
-    val parsed             = if (sql == originalSql) originalPlan else CatalystSqlParser.parsePlan(sql)
-    val markers            = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
-    val targets            = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
-    val structuralEdits    = mutable.LinkedHashMap.empty[Span, String]
-    val generators         = mutable.LinkedHashMap.empty[Span, String]
-    val lateralGenerators  = mutable.LinkedHashMap.empty[Span, LateralEdit]
-    val seedLiterals       = mutable.Map.empty[Span, String]
-    var hasGlobalAggregate = false
+    val originalPlan                 = CatalystSqlParser.parsePlan(originalSql)
+    val sql                          = withoutTopLevelLocalSort(originalSql, originalPlan)
+    val parsed                       = if (sql == originalSql) originalPlan else CatalystSqlParser.parsePlan(sql)
+    val markers                      = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
+    val targets                      = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
+    val structuralEdits              = mutable.LinkedHashMap.empty[Span, String]
+    val generators                   = mutable.LinkedHashMap.empty[Span, String]
+    val lateralGenerators            = mutable.LinkedHashMap.empty[Span, LateralEdit]
+    val seedLiterals                 = mutable.Map.empty[Span, String]
+    var hasGlobalAggregate           = false
+    var unsupportedRelationalOperand = false
     lazy val sparkGenerators = {
       val spans   = mutable.Map.empty[(Int, Int), Generator]
       val inputs  = mutable.Map.empty[(Int, Int), Seq[Attribute]]
@@ -483,7 +494,13 @@ private[spark] object SparkExpressionPrepass {
         case _ => true
       })
 
-    def target(expr: Expression): Option[ResultType] = expr match {
+    // Keep relational operands in the native query rather than hiding them in a scalar template.
+    def hasRelationalOperand(expr: Expression): Boolean = expr.exists {
+      case _: WindowExpression | _: UnresolvedWindowExpression | _: SubqueryExpression => true
+      case _                                                                           => false
+    }
+
+    def targetCandidate(expr: Expression): Option[ResultType] = expr match {
       case trim: String2TrimExpression if !trim.exists(_.isInstanceOf[WindowExpression]) => Some(Text)
       case _: RLike                                                                      => Some(Boolean)
       case like: Like if needsSparkPattern(like, like.right, like.escapeChar)            => Some(Boolean)
@@ -502,6 +519,7 @@ private[spark] object SparkExpressionPrepass {
           })
         ) Some(Text)
         else if (name == "trunc" && f.arguments.size == 2) Some(DateValue)
+        else if (name == "initcap" && f.arguments.size == 1 && f.arguments.forall(isSparkConstant)) Some(Text)
         else if (Set("date_add", "date_sub").contains(name) && canTemplate(f)) Some(DateValue)
         else resultTypes.get(name)
       case _ => None
@@ -840,7 +858,9 @@ private[spark] object SparkExpressionPrepass {
         }
       case _: LambdaFunction =>
       case _ =>
-        target(expr) match {
+        targetCandidate(expr) match {
+          case Some(_) if hasRelationalOperand(expr) =>
+            unsupportedRelationalOperand = true
           case Some(result) =>
             targets += ((expr, result, scope))
             expr.children.foreach(child => expressions(child, scope))
@@ -1058,6 +1078,7 @@ private[spark] object SparkExpressionPrepass {
     }
 
     plans(parsed)
+    if (unsupportedRelationalOperand) return Prepared(originalSql, markers, supportsNativeCompile = false)
     val uniqueTargets = mutable.LinkedHashMap.empty[Span, (Expression, ResultType, Int)]
     targets.foreach { case (expr, result, scope) =>
       val span = expressionSpan(sql, expr)

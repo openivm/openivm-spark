@@ -129,12 +129,57 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
       sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
       assertIncremental(mv, RefreshTypeCode.SimpleProjection)
       assertMvCorrect(mv, query)
+      sql("INSERT INTO expr_comp_trim_source VALUES (5, 'abEdgeba', 'Preview!?', 'ab')")
+      sql("UPDATE expr_comp_trim_source SET os_name = 'bbTransientab' WHERE id = 5")
+      sql("DELETE FROM expr_comp_trim_source WHERE id = 5")
       sql("UPDATE expr_comp_trim_source SET os_name = 'xxNewyy', chars = 'xy' WHERE id = 1")
       sql("DELETE FROM expr_comp_trim_source WHERE id = 2")
       sql("INSERT INTO expr_comp_trim_source VALUES (4, ' __New__ ', 'RELEASE', '_')")
       refreshMv(mv)
       assertIncremental(mv, RefreshTypeCode.SimpleProjection)
       assertMvCorrect(mv, query)
+    }
+
+    it("keeps INITCAP literals and NULL correct during a strict projection refresh") {
+      val source = "expr_comp_initcap_source"
+      val mv     = "expr_comp_initcap_mv"
+      sql(s"CREATE TABLE $source (id INT, s STRING) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, 'mIxEd cAsE'), (2, NULL)")
+      val query = s"SELECT id, INITCAP(s) AS v, INITCAP('hello') AS g, INITCAP(NULL) AS h FROM $source"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertIncremental(mv, RefreshTypeCode.SimpleProjection)
+      assertMvCorrect(mv, query)
+      sql(s"INSERT INTO $source VALUES (3, 'fReSh rOw'), (4, NULL)")
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+    }
+
+    it("allows AUTO CREATE and REFRESH with window and subquery operands") {
+      val source = "expr_comp_marker_input_source"
+      val lookup = "expr_comp_marker_input_lookup"
+      sql(s"CREATE TABLE $source (id INT, g INT, s STRING, d DATE) USING DELTA")
+      sql(s"CREATE TABLE $lookup (s STRING) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, 1, 'xabcx', DATE '2024-01-01')")
+      sql(s"INSERT INTO $lookup VALUES ('xabcx')")
+      val queries = Seq(
+        s"SELECT g, TRUNC(MAX(d) OVER (PARTITION BY g), 'MM') AS v FROM $source",
+        s"SELECT id, (COLLECT_LIST(s) OVER (PARTITION BY g ORDER BY id))[0] AS v FROM $source",
+        s"SELECT id, TRIM(BOTH 'x' FROM MAX(s) OVER w) AS v FROM $source WINDOW w AS (PARTITION BY g)",
+        s"SELECT id, TRIM(BOTH 'x' FROM (SELECT MAX(s) FROM $lookup)) AS v FROM $source"
+      )
+      val views = queries.zipWithIndex.map { case (query, index) =>
+        val mv = s"expr_comp_marker_input_$index"
+        sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY AUTO AS $query")
+        assertIncremental(mv, RefreshTypeCode.FullRefresh)
+        assertMvCorrect(mv, query)
+        mv -> query
+      }
+      sql(s"INSERT INTO $source VALUES (2, 1, 'xzzzx', DATE '2024-02-01')")
+      sql(s"INSERT INTO $lookup VALUES ('xzzzx')")
+      views.foreach { case (mv, query) =>
+        refreshMv(mv)
+        assertMvCorrect(mv, query)
+      }
     }
 
     it("allows AUTO directional trim around a window expression") {

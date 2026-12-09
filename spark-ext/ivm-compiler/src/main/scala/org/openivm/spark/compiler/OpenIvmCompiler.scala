@@ -317,6 +317,9 @@ class OpenIvmCompiler private (
       val restore: String => String = sql => {
         val unqualified = LptsSparkDialect.stripNativeBuiltinQualification(sql)
         val restored    = SparkFunctionShimSql.restoreInitcap(unqualified, initcapMarker)
+        if (restored.contains(initcapMarker))
+          throw new OpenIvmCompileException("Native compiler did not preserve a Spark INITCAP call", null)
+
         markers.fold(restored)(_.restore(restored))
       }
       val initLoad = parseInitialLoadSql(resultDir, req, nativeViewName, restore)

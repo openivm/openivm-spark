@@ -135,7 +135,7 @@ object MvDryCompile {
     )
     lazy val compileRequest = CompileRequest(
       viewName = name.table,
-      viewSql = expressionBridge.sql,
+      viewSql = expressionBridge.nativeSql,
       sources = compileSchemas,
       sourceQualifiedNames = pinBinding.friendlyByShort,
       sourceSnapshotPinnedPaths = pinnedPathByShort(pinBinding),

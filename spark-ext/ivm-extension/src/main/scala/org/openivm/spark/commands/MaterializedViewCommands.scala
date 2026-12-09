@@ -3614,7 +3614,7 @@ case class CreateMaterializedViewCommand(
       Some(compiler.compileCacheTier(originalCreateCompileRequest).split(":").last),
       Some(analyzed)
     )
-    lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.sql)
+    lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
     val compiled = if (forceFull) {
       authoritativeClassification = Some(
@@ -6634,7 +6634,7 @@ case class RefreshMaterializedViewCommand(
         Some(originalCompileTier.split(":").last),
         Some(spark.sql(meta.querySql).queryExecution.analyzed)
       )
-      lazy val compileRequest = originalCompileRequest.copy(viewSql = expressionBridge.sql)
+      lazy val compileRequest = originalCompileRequest.copy(viewSql = expressionBridge.nativeSql)
 
       // -----------------------------------------------------------------------
       // FullRefresh path — recompute INSERT OVERWRITE from the live tables.
@@ -6693,7 +6693,8 @@ case class RefreshMaterializedViewCommand(
               !initializingPolicy && meta.refreshType != RefreshTypeCode.FullRefresh &&
               meta.refreshType != RefreshTypeCode.Static &&
               (restoredInitialLoad.isEmpty || refreshResolvedPins.nonEmpty) &&
-              (expressionBridge.sql != meta.querySql || refreshResolvedPins.nonEmpty)
+              ((expressionBridge.supportsNativeCompile && expressionBridge.sql != meta.querySql) ||
+                refreshResolvedPins.nonEmpty)
             )
               Some(expressionBridge)
             else None
@@ -7096,6 +7097,8 @@ case class RefreshMaterializedViewCommand(
       // Incremental path — recompile, register source temp views, rewrite the
       // openivm-emitted multi-statement program, execute it.
       // -----------------------------------------------------------------------
+      if (!expressionBridge.supportsNativeCompile && preparedSourceAdvance.isEmpty)
+        return executeFull("runtime_compile_failed")
       val compileCacheEnabled = FeatureGate.compileClassificationCacheEnabled(spark)
       val compileCacheTier    = compiler.compileCacheTier(compileRequest)
       var refreshProperties =

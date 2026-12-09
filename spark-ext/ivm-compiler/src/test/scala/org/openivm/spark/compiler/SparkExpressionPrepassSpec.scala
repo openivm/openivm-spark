@@ -184,10 +184,9 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
 
   it should "reject unsafe descendants inside native marker inputs" in {
     val inputs = Seq(
-      "custom_fn(s)"                   -> "Unsupported function",
-      "app.custom_fn(s)"               -> "Unsupported function",
-      "CAST(rand() AS STRING)"         -> "Unsupported function",
-      "(SELECT max(s) FROM other_src)" -> "Unsupported subquery"
+      "custom_fn(s)"           -> "Unsupported function",
+      "app.custom_fn(s)"       -> "Unsupported function",
+      "CAST(rand() AS STRING)" -> "Unsupported function"
     )
     inputs.foreach { case (input, message) =>
       withClue(input) {
@@ -197,6 +196,13 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
         error.getMessage should include(message)
       }
     }
+  }
+
+  it should "refuse native compilation of a marker wrapping a scalar subquery" in {
+    val sql = "SELECT lower(reverse((SELECT max(s) FROM other_src))) FROM src"
+    intercept[OpenIvmCompileException] {
+      SparkExpressionPrepass.prepare(sql, caseSensitive = false).nativeSql
+    }.getMessage should include("window or subquery operand")
   }
 
   it should "preserve monitoring expression shapes through native initial-load compilation" in {

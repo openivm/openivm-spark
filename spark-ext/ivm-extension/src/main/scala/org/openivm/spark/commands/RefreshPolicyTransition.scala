@@ -329,7 +329,7 @@ private[commands] object RefreshPolicyTransition {
       )
       var overrideClass = Option.empty[EffectiveClassification]
       val compiled =
-        try compiler.compile(request.copy(viewSql = bridge.sql))
+        try compiler.compile(request.copy(viewSql = bridge.nativeSql))
         catch {
           case _: OpenIvmCompileException =>
             overrideClass = Some(authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed"))
