@@ -162,79 +162,7 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       Seq(Row(3, "new"), Row(3, "new"), Row(2, null), Row(null, "new"))
   }
 
-  it("uses an atomic global-window merge to supply a downstream CDF refresh") {
-    spark.conf.set(FeatureGate.GlobalWindowCdfMergeEnabledKey, "true")
-    try {
-      val upstream   = "wrcdf_opt_rank"
-      val downstream = "wrcdf_opt_consumer"
-      val rankQuery = "SELECT region, total, DENSE_RANK() OVER (ORDER BY total DESC) AS region_rank " +
-        "FROM (SELECT region, SUM(amount) AS total FROM wrcdf_opt_sales GROUP BY region) t"
-      sql("CREATE TABLE wrcdf_opt_sales(id INT, region STRING, amount INT) USING DELTA")
-      sql("INSERT INTO wrcdf_opt_sales VALUES (1, 'east', 10), (2, 'east', 20), (3, 'west', 15)")
-      sql(s"CREATE MATERIALIZED VIEW $upstream AS $rankQuery")
-      sql(s"CREATE MATERIALIZED VIEW $downstream AS SELECT region, total, region_rank FROM $upstream")
-      refreshType(upstream) shouldBe RefreshTypeCode.WindowPartition
-      refreshType(downstream) shouldBe RefreshTypeCode.SimpleProjection
-
-      def refreshAndCheck(): Unit = {
-        val before             = mvDataVersion(upstream)
-        val previousDownstream = mvDataVersion(downstream)
-        RefreshSqlLogCatalog.removeAll(spark)
-        refreshMv(upstream)
-        val upstreamLog = queryLog(upstream)
-        val merges = upstreamLog.filter(row =>
-          row.category == "rewritten_stmt" && row.sqlText.contains("WHEN NOT MATCHED BY SOURCE THEN DELETE")
-        )
-        merges.size shouldBe 1
-        merges.head.stmtKind shouldBe "global_window_cdf_merge"
-        val profile = RefreshProfileCatalog
-          .scanAll(spark)
-          .find(row =>
-            row.refreshId == merges.head.refreshId &&
-              row.stepName == "execute_refresh_sql_attempt" &&
-              row.detail.contains(s"query_log_order=${merges.head.stmtOrder};")
-          )
-          .getOrElse(fail("missing full-domain merge profile"))
-        profile.detail should include("origin_class=executor_helper")
-        profile.detail should include("credit_reason=full_domain_rewrite")
-        profile.detail should include("credit_ns=0")
-        upstreamLog.exists(_.category == "full_refresh_stmt") shouldBe false
-        mvDataVersion(upstream) shouldBe before + 1L
-        val path = mvDataLocation(upstream)
-        sql(s"DESCRIBE HISTORY delta.`$path` LIMIT 1").head().getAs[String]("operation") shouldBe "MERGE"
-        DeltaCommitClassifier.classify(spark, path, before) shouldBe BatchVerdict.Mutating
-        assertMvCorrect(upstream, rankQuery)
-        refreshMv(downstream)
-        queryLog(downstream).exists(_.category == "full_refresh_stmt") shouldBe false
-        mvDataVersion(downstream) shouldBe previousDownstream + 1L
-        assertMvCorrect(downstream, rankQuery)
-      }
-
-      sql("INSERT INTO wrcdf_opt_sales VALUES (4, 'west', 35), (5, 'north', 30)")
-      refreshAndCheck()
-      sql("DELETE FROM wrcdf_opt_sales")
-      refreshAndCheck()
-
-      val upstreamVersion   = mvDataVersion(upstream)
-      val downstreamVersion = mvDataVersion(downstream)
-      refreshMv(upstream)
-      refreshMv(downstream)
-      mvDataVersion(upstream) shouldBe upstreamVersion
-      mvDataVersion(downstream) shouldBe downstreamVersion
-
-      sql("INSERT OVERWRITE TABLE wrcdf_opt_sales SELECT 9, 'reset', 99")
-      RefreshSqlLogCatalog.removeAll(spark)
-      refreshMv(upstream)
-      queryLog(upstream).exists(_.category == "full_refresh_stmt") shouldBe true
-      refreshMv(downstream)
-      queryLog(downstream).exists(_.category == "full_refresh_stmt") shouldBe false
-      assertMvCorrect(upstream, rankQuery)
-      assertMvCorrect(downstream, rankQuery)
-    } finally spark.conf.unset(FeatureGate.GlobalWindowCdfMergeEnabledKey)
-  }
-
-  it("uses the merge for grouped-window state and recovers a stale published watermark") {
-    spark.conf.set(FeatureGate.GlobalWindowCdfMergeEnabledKey, "true")
+  it("refreshes grouped-window state and recovers a stale published watermark") {
     spark.conf.set(FeatureGate.GroupedWindowStateEnabledKey, "true")
     try {
       val upstream   = "wrcdf_group_rank"
@@ -257,7 +185,6 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       RefreshSqlLogCatalog.removeAll(spark)
       refreshMv(upstream)
       val log = queryLog(upstream)
-      log.count(_.stmtKind == "global_window_cdf_merge") shouldBe 1
       log.exists(_.sqlText.contains("openivm_grouped_result_")) shouldBe true
       assertMvCorrect(upstream, query)
       refreshMv(downstream)
@@ -275,38 +202,31 @@ class WindowReplacementCdfSpec extends IvmParitySpecBase("window-replacement-cdf
       assertMvCorrect(upstream, query)
       refreshMv(downstream)
       assertMvCorrect(downstream, query)
-    } finally {
-      spark.conf.unset(FeatureGate.GlobalWindowCdfMergeEnabledKey)
-      spark.conf.set(FeatureGate.GroupedWindowStateEnabledKey, "false")
-    }
+    } finally spark.conf.set(FeatureGate.GroupedWindowStateEnabledKey, "false")
   }
 
   it("keeps the normal write for a terminal window or a target without CDF") {
-    spark.conf.set(FeatureGate.GlobalWindowCdfMergeEnabledKey, "true")
-    try {
-      Seq(false, true).foreach { consumer =>
-        val suffix = if (consumer) "nocdf" else "terminal"
-        val source = s"wrcdf_${suffix}_src"
-        val view   = s"wrcdf_${suffix}_mv"
-        val query  = s"SELECT id, DENSE_RANK() OVER (ORDER BY id) AS r FROM $source"
-        sql(s"CREATE TABLE $source(id INT) USING DELTA")
-        sql(s"INSERT INTO $source VALUES (1), (2)")
-        sql(s"CREATE MATERIALIZED VIEW $view AS $query")
-        if (consumer) {
-          sql(s"CREATE MATERIALIZED VIEW wrcdf_nocdf_consumer AS SELECT id, r FROM $view")
-          sql(s"ALTER TABLE $view SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
-        }
-        sql(s"INSERT INTO $source VALUES (3)")
-        RefreshSqlLogCatalog.removeAll(spark)
-        refreshMv(view)
-        val log = queryLog(view)
-        log.exists(_.stmtKind == "global_window_cdf_merge") shouldBe false
-        log.exists(row =>
-          row.stmtKind == "replace_where_overwrite" && row.sqlText.contains("REPLACE WHERE true")
-        ) shouldBe true
-        assertMvCorrect(view, query)
+    Seq(false, true).foreach { consumer =>
+      val suffix = if (consumer) "nocdf" else "terminal"
+      val source = s"wrcdf_${suffix}_src"
+      val view   = s"wrcdf_${suffix}_mv"
+      val query  = s"SELECT id, DENSE_RANK() OVER (ORDER BY id) AS r FROM $source"
+      sql(s"CREATE TABLE $source(id INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1), (2)")
+      sql(s"CREATE MATERIALIZED VIEW $view AS $query")
+      if (consumer) {
+        sql(s"CREATE MATERIALIZED VIEW wrcdf_nocdf_consumer AS SELECT id, r FROM $view")
+        sql(s"ALTER TABLE $view SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
       }
-    } finally spark.conf.unset(FeatureGate.GlobalWindowCdfMergeEnabledKey)
+      sql(s"INSERT INTO $source VALUES (3)")
+      RefreshSqlLogCatalog.removeAll(spark)
+      refreshMv(view)
+      val log = queryLog(view)
+      log.exists(row =>
+        row.stmtKind == "replace_where_overwrite" && row.sqlText.contains("REPLACE WHERE true")
+      ) shouldBe true
+      assertMvCorrect(view, query)
+    }
   }
 }
 
@@ -316,28 +236,19 @@ class WindowReplacementInterceptSpec extends IvmParitySpecBase("window-replaceme
     FeatureGate.QueryLogEnabledKey                -> "true"
   )
 
-  Seq(false, true).foreach { enabled =>
-    it(s"preserves intercept-mode signed propagation when global CDF merge is enabled=$enabled") {
-      spark.conf.set(FeatureGate.GlobalWindowCdfMergeEnabledKey, enabled.toString)
-      try {
-        val suffix     = if (enabled) "on" else "off"
-        val source     = s"wrint_${suffix}_src"
-        val upstream   = s"wrint_${suffix}_mv"
-        val downstream = s"wrint_${suffix}_consumer"
-        val query      = s"SELECT id, DENSE_RANK() OVER (ORDER BY id) AS r FROM $source"
-        sql(s"CREATE TABLE $source(id INT) USING DELTA")
-        sql(s"INSERT INTO $source VALUES (1), (2)")
-        sql(s"CREATE MATERIALIZED VIEW $upstream AS $query")
-        sql(s"CREATE MATERIALIZED VIEW $downstream AS SELECT id, r FROM $upstream")
-        sql(s"INSERT INTO $source VALUES (3)")
-        RefreshSqlLogCatalog.removeAll(spark)
-        refreshMv(upstream)
-        RefreshSqlLogAsyncFlusher.awaitQuiescence(30000L) shouldBe true
-        RefreshSqlLogCatalog.scanAll(spark).exists(_.stmtKind == "global_window_cdf_merge") shouldBe false
-        refreshMv(downstream)
-        assertMvCorrect(upstream, query)
-        assertMvCorrect(downstream, query)
-      } finally spark.conf.unset(FeatureGate.GlobalWindowCdfMergeEnabledKey)
-    }
+  it("preserves intercept-mode signed propagation for a global window") {
+    val source     = "wrint_src"
+    val upstream   = "wrint_mv"
+    val downstream = "wrint_consumer"
+    val query      = s"SELECT id, DENSE_RANK() OVER (ORDER BY id) AS r FROM $source"
+    sql(s"CREATE TABLE $source(id INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1), (2)")
+    sql(s"CREATE MATERIALIZED VIEW $upstream AS $query")
+    sql(s"CREATE MATERIALIZED VIEW $downstream AS SELECT id, r FROM $upstream")
+    sql(s"INSERT INTO $source VALUES (3)")
+    refreshMv(upstream)
+    refreshMv(downstream)
+    assertMvCorrect(upstream, query)
+    assertMvCorrect(downstream, query)
   }
 }

@@ -197,11 +197,6 @@ object FeatureGate {
     */
   val ProfileRefreshKey: String = "spark.openivm.profile.refresh"
 
-  val GeneratedActionOwnershipKey: String = "spark.openivm.refresh.generatedActionOwnership.enabled"
-
-  def generatedActionOwnershipEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, GeneratedActionOwnershipKey, default = false)
-
   /** Cache raw openivm compile/classification results per verified compiler
     * generation, complete request identity, MV schema and structural facts.
     * Default OFF while the compile cache is validated; when enabled, REFRESH still rewrites
@@ -338,19 +333,6 @@ object FeatureGate {
     */
   val RegularNtermLiteralPruneEnabledKey: String = "spark.openivm.refresh.regularNtermLiteralPrune.enabled"
 
-  /** Enable skew-aware delta fanout join hints. Default OFF: when opted in, the
-    * refresh planner inspects per-refresh delta stats against source column
-    * stats and broadcasts only the narrow/small source-delta side of
-    * delta⋈base joins. This is a safe prototype of histogram-bin overlap
-    * planning: Spark/Delta currently expose min/max/null/NDV here, not actual
-    * histogram bins, so wider hot-bin salting is intentionally not emitted.
-    */
-  val SkewFanoutEnabledKey: String                = "spark.openivm.refresh.skewFanout.enabled"
-  val SkewFanoutNarrowDeltaRowsKey: String        = "spark.openivm.refresh.skewFanout.narrowDeltaRows"
-  val SkewFanoutNarrowOverlapRatioKey: String     = "spark.openivm.refresh.skewFanout.narrowOverlapRatio"
-  val SkewFanoutDefaultNarrowDeltaRows: Long      = 10000L
-  val SkewFanoutDefaultNarrowOverlapRatio: Double = 0.05d
-
   /** Drop FK-redundant inclusion-exclusion JOIN_DELTA terms in the Spark
     * rewriter, after Delta batch-shape classification has proven the referenced
     * tables are insert-only/unchanged. This composes with
@@ -359,19 +341,6 @@ object FeatureGate {
     * SF10 benchmark validates the combined win.
     */
   val FkTermPruneEnabledKey: String = "spark.openivm.refresh.fkTermPrune.enabled"
-
-  /** Declare trusted FK metadata into openivm's per-connection constraints
-    * cache before compiling refresh SQL. Default OFF until the matching
-    * openivm constraints-cache build is pinned.
-    */
-  val DeclareRelyFkEnabledKey: String = "spark.openivm.refresh.declareRelyFk.enabled"
-
-  /** Simplify refresh joins whose right-side join key is known unique from
-    * [[WorkloadFacts.uniqueKeys]]. INNER joins with unused right columns are
-    * demoted to EXISTS probes; LEFT joins with unused right columns are dropped.
-    * Default OFF while shape coverage grows.
-    */
-  val UniqueJoinSimplifyEnabledKey: String = "spark.openivm.refresh.uniqueJoinSimplify.enabled"
 
   /** Enable runtime-filter (bloom / semi-join) pushdown for the SCD2 view-delta
     * joins. Every IVM view-delta is a union of delta-rule terms, and the
@@ -410,14 +379,6 @@ object FeatureGate {
     */
   val WindowSuffixSkipEnabledKey: String = "spark.openivm.refresh.windowSuffixSkip.enabled"
 
-  /** Collapse WINDOW_PARTITION's OR-expanded affected-partition DELETE into one
-    * Delta MERGE over the UNION of affected keys. Default OFF: the legacy
-    * one-MERGE-per-source/partition-clause plan remains byte-identical unless
-    * explicitly opted in.
-    */
-  val WindowPartitionSingleDeleteMergeEnabledKey: String =
-    "spark.openivm.refresh.windowPartitionSingleDeleteMerge.enabled"
-
   /** Liquid-cluster eligible WINDOW_PARTITION MV data tables by their resolved
     * window PARTITION BY columns at CREATE time. Default OFF so the storage
     * layout change is opt-in and reversible.
@@ -432,8 +393,6 @@ object FeatureGate {
     */
   val WindowSinglePassReplaceEnabledKey: String = "spark.openivm.refresh.windowSinglePassReplace.enabled"
 
-  val GlobalWindowCdfMergeEnabledKey: String = "spark.openivm.refresh.globalWindowCdfMerge.enabled"
-
   val GuardResolutionReuseEnabledKey: String = "spark.openivm.refresh.guardResolutionReuse.enabled"
 
   /** Reuse a materialized affected-partition key set plus the persisted signed
@@ -443,6 +402,9 @@ object FeatureGate {
     * `REPLACE WHERE` path may remain active.
     */
   val WindowCascadeMergeEnabledKey: String = "spark.openivm.refresh.windowCascadeMerge.enabled"
+
+  /** Reuse stored winners for insert-only terminal rank-one refreshes. */
+  val WindowTopOneAppendEnabledKey: String = "spark.openivm.refresh.windowTopOneAppend.enabled"
 
   /** Cache WINDOW_PARTITION's post-refresh snapshot when the single-pass
     * `REPLACE WHERE` fallback will consume it twice. Default OFF: eligible raw
@@ -490,9 +452,6 @@ object FeatureGate {
     */
   val NoopFastExitEnabledKey: String = "spark.openivm.refresh.noopFastExit.enabled"
 
-  /** Opt in to the bounded, exact public CDF bag proof for owned MV inputs. */
-  val PublicCdfNoWriteEnabledKey: String = "spark.openivm.refresh.publicCdfNoWrite.enabled"
-
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -512,12 +471,6 @@ object FeatureGate {
     * materialized source delta is empty.
     */
   val RuntimeEmptyDeltaSkipEnabledKey: String = "spark.openivm.refresh.runtimeEmptyDeltaSkip.enabled"
-
-  /** Unified compile/runtime refresh intelligence observability. Default OFF:
-    * when opted in, REFRESH records a single decision surface that combines the
-    * WorkloadFacts cost estimate with the runtime materialized delta size.
-    */
-  val UnifiedRefreshIntelligenceEnabledKey: String = "spark.openivm.refresh.unifiedIntelligence.enabled"
 
   /** Optional process-wide admission for driver-heavy CREATE/REFRESH work.
     * Default OFF: normal dbt concurrency should scale like vanilla Spark CTAS.
@@ -712,43 +665,11 @@ object FeatureGate {
   def regularNtermLiteralPruneEnabled(spark: SparkSession): Boolean =
     regularNtermLiteralPruneEnabled(spark.sparkContext.getConf)
 
-  def skewFanoutEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, SkewFanoutEnabledKey, default = false)
-
-  def skewFanoutEnabled(spark: SparkSession): Boolean =
-    skewFanoutEnabled(spark.sparkContext.getConf)
-
-  def skewFanoutNarrowDeltaRows(conf: SparkConf): Long =
-    scala.util
-      .Try(conf.getLong(SkewFanoutNarrowDeltaRowsKey, SkewFanoutDefaultNarrowDeltaRows))
-      .getOrElse(
-        SkewFanoutDefaultNarrowDeltaRows
-      )
-
-  def skewFanoutNarrowOverlapRatio(conf: SparkConf): Double =
-    scala.util
-      .Try(conf.getDouble(SkewFanoutNarrowOverlapRatioKey, SkewFanoutDefaultNarrowOverlapRatio))
-      .getOrElse(
-        SkewFanoutDefaultNarrowOverlapRatio
-      )
-
   def fkTermPruneEnabled(conf: SparkConf): Boolean =
     boolConf(conf, FkTermPruneEnabledKey, default = false)
 
   def fkTermPruneEnabled(spark: SparkSession): Boolean =
     fkTermPruneEnabled(spark.sparkContext.getConf)
-
-  def declareRelyFkEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, DeclareRelyFkEnabledKey, default = false)
-
-  def declareRelyFkEnabled(spark: SparkSession): Boolean =
-    declareRelyFkEnabled(spark.sparkContext.getConf)
-
-  def uniqueJoinSimplifyEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, UniqueJoinSimplifyEnabledKey, default = false)
-
-  def uniqueJoinSimplifyEnabled(spark: SparkSession): Boolean =
-    uniqueJoinSimplifyEnabled(spark.sparkContext.getConf)
 
   /** Resolve the AQE runtime-broadcast byte budget. An explicit
     * [[AdaptiveBroadcastThresholdKey]] > 0 wins; otherwise inherit the supplied
@@ -785,12 +706,6 @@ object FeatureGate {
   def windowSuffixSkipEnabled(spark: SparkSession): Boolean =
     windowSuffixSkipEnabled(spark.sparkContext.getConf)
 
-  def windowPartitionSingleDeleteMergeEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, WindowPartitionSingleDeleteMergeEnabledKey, default = false)
-
-  def windowPartitionSingleDeleteMergeEnabled(spark: SparkSession): Boolean =
-    windowPartitionSingleDeleteMergeEnabled(spark.sparkContext.getConf)
-
   def windowClusterPruneEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowClusterPruneEnabledKey, default = false)
 
@@ -803,12 +718,6 @@ object FeatureGate {
   def windowSinglePassReplaceEnabled(spark: SparkSession): Boolean =
     windowSinglePassReplaceEnabled(spark.sparkContext.getConf)
 
-  def globalWindowCdfMergeEnabled(spark: SparkSession): Boolean =
-    spark.conf
-      .getOption(GlobalWindowCdfMergeEnabledKey)
-      .map(_.toBoolean)
-      .getOrElse(boolConf(spark.sparkContext.getConf, GlobalWindowCdfMergeEnabledKey, default = false))
-
   def guardResolutionReuseEnabled(spark: SparkSession): Boolean =
     spark.conf.get(GuardResolutionReuseEnabledKey, "false").toBoolean
 
@@ -817,6 +726,12 @@ object FeatureGate {
 
   def windowCascadeMergeEnabled(spark: SparkSession): Boolean =
     windowCascadeMergeEnabled(spark.sparkContext.getConf)
+
+  def windowTopOneAppendEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(WindowTopOneAppendEnabledKey)
+      .map(_.toBoolean)
+      .getOrElse(boolConf(spark.sparkContext.getConf, WindowTopOneAppendEnabledKey, default = false))
 
   def windowSnapshotCacheEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowSnapshotCacheEnabledKey, default = false)
@@ -848,9 +763,6 @@ object FeatureGate {
   def noopFastExitEnabled(spark: SparkSession): Boolean =
     noopFastExitEnabled(spark.sparkContext.getConf)
 
-  def publicCdfNoWriteEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, PublicCdfNoWriteEnabledKey, default = false)
-
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf
       .getOption(AllowNonDeterministicKey)
@@ -868,12 +780,6 @@ object FeatureGate {
 
   def runtimeEmptyDeltaSkipEnabled(spark: SparkSession): Boolean =
     runtimeEmptyDeltaSkipEnabled(spark.sparkContext.getConf)
-
-  def unifiedRefreshIntelligenceEnabled(conf: SparkConf): Boolean =
-    boolConf(conf, UnifiedRefreshIntelligenceEnabledKey, default = false)
-
-  def unifiedRefreshIntelligenceEnabled(spark: SparkSession): Boolean =
-    unifiedRefreshIntelligenceEnabled(spark.sparkContext.getConf)
 
   def driverAdmissionEnabled(conf: SparkConf): Boolean =
     boolConf(conf, DriverAdmissionEnabledKey, default = false)

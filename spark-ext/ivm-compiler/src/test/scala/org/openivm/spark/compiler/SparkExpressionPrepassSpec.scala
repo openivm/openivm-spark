@@ -10,6 +10,8 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
+  private val markerId = """'(__openivm_(?:row_local_)?expr_[0-9a-f]+_[0-9]+__)'""".r
+
   "Spark expression prepass" should "remove only a bare partition-local sort on the result" in {
     val body = "WITH q AS (SELECT id, amount FROM src) SELECT id, 'SORT BY' AS label FROM q"
     val sort = "\nSORT /* only within partitions */ BY\n amount DESC NULLS LAST,\n id ASC"
@@ -89,13 +91,48 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "accept string concatenation inside a marked expression" in {
+    val query    = "SELECT lower(regexp_replace(s || '_' || t, '[^A-Za-z0-9_]+', '_')) FROM src"
+    val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
+    prepared.sql should include("__openivm_spark_expression")
+    CatalystSqlParser.parsePlan(prepared.sql)
+  }
+
+  it should "fold constant marked expressions with Spark semantics instead of marking them" in {
+    // DuckDB folds constant calls at bind time and cannot evaluate a marker.
+    val cases = Seq(
+      "SELECT lower(regexp_replace('unknown' || '_' || 'Unknown', '[^A-Za-z0-9_]+', '_')) AS n FROM src" ->
+        "'unknown_unknown'",
+      // Spark replaces every match; DuckDB's default replaces only the first.
+      "SELECT regexp_replace('a-b-c', '-', '_') AS n FROM src" -> "'a_b_c'",
+      "SELECT lower('It' || chr(39) || 's') AS n FROM src"     -> "'it''s'"
+    )
+    cases.foreach { case (query, literal) =>
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
+      prepared.sql should not include "__openivm_spark_expression"
+      prepared.sql should include(literal)
+    }
+  }
+
+  it should "not fold constant expressions that read the clock or the session" in {
+    // Spark reports these as foldable, but a folded literal would freeze the MV's definition time.
+    Seq(
+      "SELECT date_format(current_date(), 'yyyyMMdd') AS n FROM src",
+      "SELECT date_format(now(), 'yyyy') AS n FROM src",
+      "SELECT lower(current_user()) AS n FROM src",
+      "SELECT unix_timestamp() AS n FROM src"
+    ).foreach { query =>
+      SparkExpressionPrepass.prepare(query, caseSensitive = false).sql should include("__openivm_spark_expression")
+    }
+  }
+
   it should "protect projected struct keys used only by max_by" in {
     val query = """SELECT g, max_by(named_struct('value', v), k) FROM
       |(SELECT g, v, named_struct('a', CAST(ts AS TIMESTAMP), 'b', coalesce(v, '')) AS k FROM src) s
       |GROUP BY g""".stripMargin
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
     CatalystSqlParser.parsePlan(prepared.sql)
-    val id       = """'(__openivm_expr_[0-9a-f]+_[0-9]+__)'""".r.findFirstMatchIn(prepared.sql).get.group(1)
+    val id       = markerId.findFirstMatchIn(prepared.sql).get.group(1)
     val restored = prepared.markers.restore(s"__openivm_spark_expression('$id', {'a': NULL, 'b': NULL}, ts, v)")
     restored shouldBe "named_struct('a', CAST(ts AS TIMESTAMP), 'b', coalesce(v, ''))"
     prepared.markers.requireAllSeen()
@@ -139,7 +176,7 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
       |(SELECT g, v, named_struct('a', CAST(ts AS TIMESTAMP), 'b', CAST(ts AS TIMESTAMP),
       |'c', coalesce(v, ''), 'd', coalesce(v, '')) AS k FROM src) s GROUP BY g""".stripMargin
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
-    val id       = """'(__openivm_expr_[0-9a-f]+_[0-9]+__)'""".r.findFirstMatchIn(prepared.sql).get.group(1)
+    val id       = markerId.findFirstMatchIn(prepared.sql).get.group(1)
     val restored = prepared.markers.restore(
       s"__openivm_spark_expression('$id', {'a': NULL, 'b': NULL, 'c': NULL, 'd': NULL}, src.ts, src.v)"
     )
@@ -150,9 +187,8 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
   }
 
   "Spark expression prepass" should "share marker identity only for equivalent expressions in the same scope" in {
-    val marker = """'(__openivm_expr_[0-9a-f]+_[0-9]+__)'""".r
     def ids(sql: String): Seq[String] =
-      marker.findAllMatchIn(SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql).map(_.group(1)).toSeq
+      markerId.findAllMatchIn(SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql).map(_.group(1)).toSeq
 
     val grouped = ids("SELECT regexp_replace(s, 'a', 'b'), count(*) FROM t GROUP BY regexp_replace(s, 'a', 'b')")
     grouped.size shouldBe 2
@@ -168,6 +204,13 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     )
     scopes.size shouldBe 2
     scopes.distinct.size shouldBe 2
+  }
+
+  it should "mark row-local expressions without marking calls that can read the clock" in {
+    val sql      = "SELECT lower(s), s RLIKE '^p', date_format(ts, 'yyyyMMdd'), unix_timestamp() FROM src"
+    val prepared = SparkExpressionPrepass.prepare(sql, caseSensitive = false)
+    "__openivm_row_local_expr_".r.findAllIn(prepared.sql).length shouldBe 3
+    "__openivm_expr_".r.findAllIn(prepared.sql).length shouldBe 1
   }
 
   "Spark expression prepass" should "reject nondeterministic and unsupported marker expressions" in {

@@ -278,6 +278,34 @@ private[compiler] object SparkFunctionShimSql {
     }
   }
 
+  private val NativeAdd = """(?i)(?:"add"|add)""".r.pattern
+
+  /** DuckDB serializes `+` on intervals as an unqualified two-argument
+    * `add(...)` call, e.g. `DATE + INTERVAL (-365) DAY` becomes
+    * `add(add(to_months(0), to_days(-365)), to_microseconds(0))`. Spark has no
+    * `add` builtin, so every such call is the native operator: restore infix `+`.
+    */
+  private[compiler] def rewriteNativeAddCalls(sql: String): String = {
+    val add = NativeAdd.matcher(sql)
+    if (!add.find()) return sql
+    rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { i =>
+      var before = i - 1
+      while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
+      val boundary =
+        (i == 0 || !(sql.charAt(i - 1).isLetterOrDigit || sql.charAt(i - 1) == '_' || sql.charAt(i - 1) == '$')) &&
+          (before < 0 || sql.charAt(before) != '.')
+      if (!boundary || !add.region(i, sql.length).lookingAt()) None
+      else
+        parseFunctionCall(sql, add.end()).filter(_.topLevelCommaCount == 1).flatMap { call =>
+          splitTopLevelArgs(sql, call).collect { case Seq(left, right) =>
+            val lhs = rewriteNativeAddCalls(sql.substring(left._1, left._2).trim)
+            val rhs = rewriteNativeAddCalls(sql.substring(right._1, right._2).trim)
+            (call.closeParen + 1, s"(($lhs) + ($rhs))")
+          }
+        }
+    }
+  }
+
   private val OffsetWindowFunction = "(?i)(?:lag|lead)".r.pattern
 
   /** DuckDB serializes a frame for LAG/LEAD even though these functions do

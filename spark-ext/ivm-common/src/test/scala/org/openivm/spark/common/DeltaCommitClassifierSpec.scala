@@ -77,6 +77,9 @@ class DeltaCommitClassifierSpec extends AnyFunSpec with BeforeAndAfterAll with M
       spark.sql(s"INSERT INTO $table VALUES (1, 'a')")
 
       classify(table, before) shouldBe InsertOnly
+      val afterValues = latest(table)
+      spark.sql(s"INSERT INTO $table SELECT * FROM $table")
+      classify(table, afterValues) shouldBe InsertOnly
     }
 
     it("classifies delete commits as Mutating") {

@@ -1,6 +1,12 @@
 package org.openivm.spark.common
 
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.AddFile
 import org.apache.spark.sql.types.StructType
+
+import scala.util.Try
 
 /** Helpers that translate one source table's pending [[StagingDelta]] entries
   * into the `openivm_delta_<source>` TEMP VIEW expected by openivm-emitted
@@ -71,6 +77,41 @@ object StagingDeltaView {
     }
   }
 
+  /** One-commit stages can contain AddFile actions for zero-row Parquet files. */
+  private def freshStageHasRows(spark: SparkSession, path: String): Option[Boolean] = Try {
+    val log = DeltaLog.forTable(spark, new Path(path))
+    if (log.update().version != 0L) None
+    else
+      log.getChanges(0L, failOnDataLoss = true).take(1).toList.headOption.flatMap {
+        case (0L, actions) =>
+          val counts = actions.collect { case file: AddFile => file.numLogicalRecords }
+          if (counts.exists(_.exists(_ > 0L))) Some(true)
+          else if (counts.forall(_.contains(0L))) Some(false)
+          else None
+        case _ => None
+      }
+  }.toOption.flatten
+
+  /** The registered staging view forwards these file rows without a filter. */
+  private[spark] def sourceHasRowsFromStats(spark: SparkSession, batches: Seq[ChangeBatch]): Option[Boolean] = {
+    if (!batches.forall(_.isInstanceOf[StagingChangeBatch])) return None
+    import StagingDelta.OpTypes._
+    var uncertain = false
+    val stages    = batches.iterator.collect { case batch: StagingChangeBatch => batch.deltas }.flatten
+    val hasRows = stages.exists { delta =>
+      val presence = delta.opType match {
+        case Insert | Overwrite | UpdateAfter | Delete | UpdateBefore | MvViewDelta
+            if CachedViewDeltaRef.decode(delta.stagingPath).isEmpty =>
+          freshStageHasRows(spark, delta.stagingPath)
+        case MergeSrc => Some(false)
+        case _        => None
+      }
+      uncertain ||= presence.isEmpty
+      presence.contains(true)
+    }
+    if (hasRows) Some(true) else if (uncertain) None else Some(false)
+  }
+
   /** The openivm-internal TEMP VIEW name for a source table's delta. */
   def deltaViewName(sourceTable: String): String = {
     val short = sourceTable.split("\\.").last
@@ -115,6 +156,8 @@ object StagingDeltaView {
         // view's schema contract — synthesize one from the staging row's
         // wall-clock txn_ts so the schema is uniform across mv-delta and
         // base-table delta entries in a multi-source UNION ALL.
+        // A counted DISTINCT stage can also store backing count updates with zero
+        // sign. These rows change no public membership and carry no cascade weight.
         case StagingDelta.OpTypes.MvViewDelta =>
           val ts = d.txnTs.toString
           val sourceRef = CachedViewDeltaRef
@@ -123,7 +166,7 @@ object StagingDeltaView {
             .getOrElse(s"delta.`$escapedPath`")
           Some(
             s"""SELECT $cols, openivm_multiplicity, CAST('$ts' AS TIMESTAMP) AS openivm_timestamp
-               |FROM $sourceRef""".stripMargin
+               |FROM $sourceRef WHERE openivm_multiplicity <> 0 OR openivm_multiplicity IS NULL""".stripMargin
           )
 
         case StagingDelta.OpTypes.Insert | StagingDelta.OpTypes.Overwrite | StagingDelta.OpTypes.UpdateAfter =>

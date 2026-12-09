@@ -247,7 +247,6 @@ private[commands] object RefreshPolicyTransition {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,
         SparkExpressionPrepass.RestoredInitialLoadProperty,
-        MvMetadata.RefreshDecisionKey,
         MvMetadata.LastCostModelHintKey,
         CdfCreateSnapshots.Property,
         "_ivm_grouped_window_input_v1",
@@ -317,8 +316,7 @@ private[commands] object RefreshPolicyTransition {
         sourceSnapshotPinnedPaths = pinnedPathByShort(binding),
         facts = WorkloadFacts(
           fkRelations = facts.fkRelations,
-          uniqueKeys = facts.uniqueKeys,
-          declareRelyFk = FeatureGate.declareRelyFkEnabled(spark)
+          uniqueKeys = facts.uniqueKeys
         )
       )
       val bridge = SparkExpressionPrepass.prepare(

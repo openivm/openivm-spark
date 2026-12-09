@@ -3158,7 +3158,7 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       spark.sql("CREATE TABLE anti_brokers_t10(id INT, name STRING) USING DELTA")
       spark.sql("CREATE TABLE anti_accounts_t10(id INT, broker_id INT) USING DELTA")
       spark.sql("CREATE TABLE anti_trades_t10(account_id INT) USING DELTA")
-      spark.sql("INSERT INTO anti_brokers_t10 VALUES (1, 'a'), (1, 'a'), (2, 'b'), (3, 'c')")
+      spark.sql("INSERT INTO anti_brokers_t10 VALUES (1, 'a'), (1, 'a'), (2, 'b'), (3, 'c'), (3, 'c')")
       spark.sql("INSERT INTO anti_accounts_t10 VALUES (10, 1), (11, 1), (20, 2)")
       spark.sql("INSERT INTO anti_trades_t10 VALUES (10), (10), (11)")
 
@@ -3182,6 +3182,9 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
         case join: Join => join.joinType == LeftAnti
         case _          => false
       } shouldBe true
+      val translated = LptsSparkDialect.translate(dry.compiled.sql)
+      val program    = translated.toUpperCase(java.util.Locale.ROOT)
+      (program.contains("ANTI JOIN") || program.contains("OPENIVM_SAJ_DLEFT")) shouldBe true
       assertSqlBagEqual("SELECT id, name FROM anti_mv_t10", query)
 
       spark.sql("DELETE FROM anti_trades_t10 WHERE account_id = 11")

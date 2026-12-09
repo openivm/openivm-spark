@@ -103,11 +103,12 @@ RUN mkdir -p /artifacts /opt/downloads \
     && rm -rf /opt/downloads
 
 FROM ubuntu:22.04@sha256:f64b2ffc2f10ab8f8505aa56b2664bd846cbb9df87c7e2532e30f7667021c0e6 AS native-runtime-check
+ARG DUCKDB_CLI_VERSION
 COPY --from=openivm-builder /artifacts/ /artifacts/
 RUN glibc_version="$(getconf GNU_LIBC_VERSION | cut -d" " -f2)" \
     && test "${glibc_version}" = 2.35 \
     && grep -aq 'GLIBCXX_3.4.30' /usr/lib/x86_64-linux-gnu/libstdc++.so.6 \
-    && /artifacts/duckdb --version | grep -E '^v2\.0\.1([[:space:]]|$)' \
+    && test "$(/artifacts/duckdb --version | awk '{print $1; exit}')" = "${DUCKDB_CLI_VERSION}" \
     && mkdir -p /artifacts/runtime \
     && /artifacts/duckdb -unsigned -noheader -csv -c "LOAD '/artifacts/openivm.duckdb_extension'; \
        SET openivm_files_path='/artifacts/runtime'; CREATE TABLE openivm_runtime_source(id INTEGER); \

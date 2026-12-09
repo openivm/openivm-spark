@@ -133,23 +133,32 @@ final class RefreshProfile private (
     }
   }
 
-  def timeObservedStep[A](stepName: String, detail: String = "")(body: => A): A = {
+  def timeObservedStep[A](stepName: String, detail: String = "")(body: => A): A =
+    timeObservedStepWith(stepName, detail)(body)(_ => "")
+
+  /** As [[timeObservedStep]], appending `outcome(result)` to the detail of a step that succeeded. `outcome`
+    * runs after the step is timed, and a failure in it leaves the detail unchanged.
+    */
+  def timeObservedStepWith[A](stepName: String, detail: String)(body: => A)(outcome: A => String): A = {
     val needsTiming =
       active || OpenIvmMetrics.enabled || OpenIvmInsightsBroker.hasActiveCapture(spark)
     if (!needsTiming && phaseTimeline.isEmpty) return body
-    val startedEpochMs = System.currentTimeMillis()
-    val startedNanos   = System.nanoTime()
-    var succeeded      = false
+    val startedEpochMs    = System.currentTimeMillis()
+    val startedNanos      = System.nanoTime()
+    var result: Option[A] = None
     try {
-      val result = phaseTimeline.fold(body)(_.time(stepName, detail)(body))
-      succeeded = true
-      result
+      val value = phaseTimeline.fold(body)(_.time(stepName, detail)(body))
+      result = Some(value)
+      value
     } finally {
       val durationNanos = System.nanoTime() - startedNanos
+      val succeeded     = result.isDefined
+      val extra =
+        result.flatMap(value => scala.util.Try(outcome(value)).toOption).filter(_.nonEmpty).fold("")(";" + _)
       val observedDetail =
         s"clock_domain_id=${RefreshProfile.clockDomainId};start_epoch_ms=$startedEpochMs;" +
           s"start_monotonic_ns=$startedNanos;duration_ns=$durationNanos;status=${if (succeeded) "success" else "failed"}" +
-          (if (detail.isEmpty) "" else s";$detail")
+          (if (detail.isEmpty) "" else s";$detail") + extra
       appendStepInternal(stepName, observedDetail, durationNanos / 1000000L, succeeded)
     }
   }

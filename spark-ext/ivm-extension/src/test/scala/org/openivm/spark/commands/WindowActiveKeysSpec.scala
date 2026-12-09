@@ -1,0 +1,429 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{DataFrame, Row, SparkSession}
+import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical.{Join, Window}
+import org.scalatest.funspec.AnyFunSpec
+import org.scalatest.matchers.should.Matchers
+
+import java.io.File
+import java.util.UUID
+
+import WindowActiveKeysSpec.Fixture
+
+class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
+  private def withSpark(body: SparkSession => Unit): Unit = {
+    val warehouse = new File(s"target/test-warehouse-active-keys-${UUID.randomUUID().toString.take(8)}")
+    warehouse.mkdirs()
+    val spark = SparkSession
+      .builder()
+      .master("local[1]")
+      .appName("WindowActiveKeysSpec")
+      .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+      .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
+      .config("spark.sql.warehouse.dir", warehouse.getAbsolutePath)
+      .config("spark.ui.enabled", "false")
+      .config("spark.sql.shuffle.partitions", "1")
+      .config("spark.sql.autoBroadcastJoinThreshold", "-1")
+      .getOrCreate()
+    try body(spark)
+    finally {
+      spark.stop()
+      SparkSession.clearActiveSession()
+      SparkSession.clearDefaultSession()
+    }
+  }
+
+  it("derives normalized keys from both signed images below compatible nested windows") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE wz_inner(raw_key STRING, score INT) USING DELTA")
+      spark.sql("CREATE TABLE wz_extra(raw_key STRING, score INT) USING DELTA")
+      spark.sql("""CREATE TEMP VIEW openivm_delta_wz_inner AS
+        |SELECT * FROM VALUES (' A ', 2, -1), (' B ', 7, 1), ('z', 3, -1)
+        |AS staged(raw_key, score, openivm_multiplicity)""".stripMargin)
+      spark.sql("""CREATE TEMP VIEW openivm_delta_wz_extra AS
+        |SELECT * FROM VALUES (NULL, 6, 1), ('new', 10, 1)
+        |AS staged(raw_key, score, openivm_multiplicity)""".stripMargin)
+      val query =
+        """WITH initial_winners AS (
+          |  SELECT raw_key, score FROM (
+          |    SELECT raw_key, score, ROW_NUMBER() OVER (PARTITION BY raw_key ORDER BY score DESC) AS rn
+          |    FROM wz_inner
+          |  ) WHERE rn = 1
+          |), candidates AS (
+          |  SELECT LOWER(TRIM(raw_key)) AS k, score FROM initial_winners
+          |  UNION ALL SELECT LOWER(TRIM(raw_key)) AS k, score FROM wz_extra
+          |)
+          |SELECT k, score FROM (
+          |  SELECT k, score, ROW_NUMBER() OVER (PARTITION BY k ORDER BY score DESC) AS rn FROM candidates
+          |) WHERE rn = 1""".stripMargin
+      val sources = Seq("default.wz_inner", "default.wz_extra")
+      WindowActiveKeys.deriveFromStagedRows(spark, query, sources, "k").get.collect().toSet shouldBe
+        Set(Row("a"), Row("b"), Row("z"), Row(null), Row("new"))
+      val unkeyed = query.replace("PARTITION BY raw_key", "PARTITION BY score")
+      WindowActiveKeys.deriveFromStagedRows(spark, unkeyed, sources, "k") shouldBe None
+
+      val lookup =
+        """WITH ranked_lookup AS (
+          |  SELECT raw_key, score, ROW_NUMBER() OVER (PARTITION BY raw_key ORDER BY score DESC) AS rn
+          |  FROM wz_extra
+          |), candidates AS (
+          |  SELECT base.raw_key, lookup.score,
+          |         ROW_NUMBER() OVER (PARTITION BY base.raw_key ORDER BY base.score DESC) AS rn
+          |  FROM wz_inner base
+          |  LEFT JOIN (SELECT raw_key, score FROM ranked_lookup WHERE rn = 1) lookup
+          |    ON base.raw_key <=> lookup.raw_key
+          |)
+          |SELECT raw_key AS k, score FROM candidates WHERE rn = 1""".stripMargin
+      WindowActiveKeys.deriveFromStagedRows(spark, lookup, sources, "k").get.collect().toSet shouldBe
+        Set(Row(" A "), Row(" B "), Row("z"), Row(null), Row("new"))
+      val nonKeyJoin = lookup.replace("base.raw_key <=> lookup.raw_key", "base.score <=> lookup.score")
+      WindowActiveKeys.deriveFromStagedRows(spark, nonKeyJoin, sources, "k") shouldBe None
+
+      spark.sql("INSERT INTO wz_inner VALUES ('NeW', 1), ('new', 2), ('a', 3)")
+      val anti =
+        """WITH blockers AS (SELECT DISTINCT LOWER(raw_key) AS lookup_key FROM wz_extra)
+          |SELECT raw_key AS k, score FROM (
+          |  SELECT raw_key, score, ROW_NUMBER() OVER (PARTITION BY raw_key ORDER BY score DESC) AS rn
+          |  FROM wz_inner base
+          |  WHERE NOT EXISTS (SELECT 1 FROM blockers WHERE lookup_key = LOWER(base.raw_key))
+          |) WHERE rn = 1""".stripMargin
+      WindowActiveKeys.deriveFromStagedRows(spark, anti, sources, "k").get.collect().toSet shouldBe
+        Set(Row(" A "), Row(" B "), Row("z"), Row("NeW"), Row("new"))
+      val inequality = anti.replace("lookup_key = LOWER", "lookup_key > LOWER")
+      WindowActiveKeys.deriveFromStagedRows(spark, inequality, sources, "k") shouldBe None
+    }
+  }
+
+  private def multiset(df: DataFrame): Map[Row, Int] =
+    df.collect().toSeq.groupBy(identity).map { case (row, rows) => row -> rows.size }
+
+  private def fixture(spark: SparkSession): Fixture = {
+    val s = UUID.randomUUID().toString.replace("-", "").take(8)
+    val f = Fixture(s"cand_$s", s"ei_$s", s"dim_$s", s"lk_$s", s"target_$s")
+    spark.sql(s"CREATE TABLE ${f.cand} (d INT, k INT, ts INT, a INT) USING DELTA")
+    spark.sql(s"CREATE TABLE ${f.ei} (k INT, hh INT, mode STRING) USING DELTA")
+    spark.sql(s"CREATE TABLE ${f.dim} (hh INT, name STRING) USING DELTA")
+    spark.sql(s"CREATE TABLE ${f.lookup} (a INT, flag STRING) USING DELTA")
+    spark.sql(s"""INSERT INTO ${f.cand} VALUES
+                 |  (1, 10, 5, 100), (1, 10, 7, 101), (1, 11, 3, 102), (2, 10, 1, 103),
+                 |  (2, 12, NULL, 104), (3, NULL, 4, 105), (3, 11, 9, 106), (3, 11, 9, 107)""".stripMargin)
+    spark.sql(s"INSERT INTO ${f.ei} VALUES (10, 1, 'observed'), (11, NULL, 'reported'), (12, 2, 'observed')")
+    spark.sql(s"INSERT INTO ${f.dim} VALUES (1, 'one'), (2, 'two'), (-1, 'none')")
+    spark.sql(s"INSERT INTO ${f.lookup} VALUES (101, 'x'), (104, 'y'), (107, 'z')")
+    spark.sql(s"CREATE TABLE ${f.target} USING DELTA AS ${f.query}")
+    f
+  }
+
+  /** Signed-delta stand-in: rows removed and rows added since `before`, in both images. */
+  private def registerDelta(spark: SparkSession, table: String, before: DataFrame): Unit = {
+    val after = spark.table(table)
+    before.exceptAll(after).unionByName(after.exceptAll(before)).createOrReplaceTempView(s"openivm_delta_$table")
+  }
+
+  private def keys(spark: SparkSession, plan: WindowActiveKeys.Plan): DataFrame =
+    WindowActiveKeys.keysFrame(spark, plan, s => s"openivm_delta_$s", Set.empty, "openivm_multiplicity", "openivm_ts")
+
+  /** Replace only the keys whose recomputed rows differ, exactly as the refresh does. */
+  private def maintain(spark: SparkSession, f: Fixture, changed: Seq[String]): (Long, Map[Row, Int]) = {
+    val plan = WindowActiveKeys.plan(spark, f.query, f.sources, changed).fold(r => fail(r), identity)
+    keys(spark, plan).createOrReplaceTempView("keys")
+    spark.sql(s"CREATE OR REPLACE TEMPORARY VIEW openivm_new_v AS ${f.query}")
+    val (recomputed, underWindow) = WindowActiveKeys.scoped(spark, "openivm_new_v", "keys", plan.keys, broadcast = true)
+    underWindow shouldBe true
+    val stored = spark.sql(WindowActiveKeys.semiJoinSql(f.target, "keys", plan.keys, broadcast = true))
+    WindowActiveKeys.comparable(stored.schema, plan.keys) shouldBe true
+    val changedKeys = WindowActiveKeys.changedKeys(recomputed, stored, plan.keys).cache()
+    changedKeys.createOrReplaceTempView("changed_keys")
+    val count = changedKeys.count()
+    val kept = spark.sql(
+      s"SELECT t.* FROM ${f.target} t LEFT ANTI JOIN changed_keys c ON " +
+        plan.keys.map(k => s"t.`$k` <=> c.`$k`").mkString(" AND ")
+    )
+    val replaced = spark.sql(WindowActiveKeys.semiJoinSql("openivm_new_v", "changed_keys", plan.keys, broadcast = true))
+    (count, multiset(kept.unionByName(replaced)))
+  }
+
+  it("keys a lookup-joined rank-one window by the columns each changed source reaches") {
+    withSpark { spark =>
+      val f                      = fixture(spark)
+      def plan(changed: String*) = WindowActiveKeys.plan(spark, f.query, f.sources, changed)
+      plan(f.cand).map(_.keys) shouldBe Right(Seq("d", "k"))
+      plan(f.cand).toOption.get.arms shouldBe Seq(WindowActiveKeys.Arm(f.cand, Seq("d" -> "d", "k" -> "k")))
+      plan(f.ei).map(_.keys) shouldBe Right(Seq("k"))
+      plan(f.cand, f.ei).map(_.keys) shouldBe Right(Seq("k"))
+      // The dimension joins on a COALESCE of a lookup column and the left lookup on a
+      // non-key column: neither bounds the affected window partitions.
+      plan(f.dim) shouldBe Left(s"unkeyed_source:${f.dim}")
+      plan(f.lookup) shouldBe Left(s"unkeyed_source:${f.lookup}")
+    }
+  }
+
+  it("rejects global, derived-key, nullable-key and aggregated windows") {
+    withSpark { spark =>
+      val f                   = fixture(spark)
+      def reason(sql: String) = WindowActiveKeys.plan(spark, sql, f.sources, Seq(f.cand)).left.toOption
+      reason(s"SELECT d, ROW_NUMBER() OVER (ORDER BY d, k) AS pk FROM ${f.cand}") shouldBe Some("global_window")
+      reason(s"SELECT d, ROW_NUMBER() OVER (PARTITION BY d + 1 ORDER BY k) AS rn FROM ${f.cand}") shouldBe
+        Some("partition_key_not_projected:_w0")
+      reason(
+        s"SELECT k, ROW_NUMBER() OVER (PARTITION BY d ORDER BY k) AS rn FROM ${f.cand}"
+      ) shouldBe Some("partition_key_not_projected:d")
+      reason(
+        s"""SELECT c.d, e.hh, ROW_NUMBER() OVER (PARTITION BY e.hh ORDER BY c.d) AS rn
+           |FROM ${f.cand} c LEFT JOIN ${f.ei} e ON c.k = e.k""".stripMargin
+      ) shouldBe Some("nullable_partition_key")
+      reason(
+        s"SELECT d, k, ROW_NUMBER() OVER (PARTITION BY d ORDER BY k) AS rn FROM (SELECT d, k FROM ${f.cand} GROUP BY d, k)"
+      ) shouldBe Some("operator:Aggregate")
+    }
+  }
+
+  it("keys a window over a UNION ALL of source-lookup joins on the shared key") {
+    withSpark { spark =>
+      val f = fixture(spark)
+      val sql =
+        s"""SELECT k, a FROM (
+           |  SELECT k, a, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM (
+           |    SELECT c.k, c.a, c.ts FROM ${f.cand} c INNER JOIN ${f.ei} e ON c.k = e.k WHERE e.mode = 'observed'
+           |    UNION ALL
+           |    SELECT c.k, c.a, c.d AS ts FROM ${f.cand} c INNER JOIN ${f.ei} e ON c.k = e.k WHERE e.mode = 'reported'
+           |  ) u
+           |) r WHERE rn = 1""".stripMargin
+      val plan = WindowActiveKeys.plan(spark, sql, f.sources, Seq(f.cand, f.ei)).toOption.get
+      plan.keys shouldBe Seq("k")
+      plan.arms.map(_.source).toSet shouldBe Set(f.cand, f.ei)
+    }
+  }
+
+  it("keeps key equalities local to each UNION ALL arm") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE wak_equal(k INT, score INT) USING DELTA")
+      spark.sql("CREATE TABLE wak_independent(x INT, y INT, score INT) USING DELTA")
+      val sources = Seq("wak_equal", "wak_independent")
+      def query(partition: String): String =
+        s"""SELECT a, b, score, ROW_NUMBER() OVER (PARTITION BY $partition ORDER BY score) AS rn
+           |FROM (SELECT k AS a, k AS b, score FROM wak_equal
+           |      UNION ALL SELECT x AS a, y AS b, score FROM wak_independent) AS inputs""".stripMargin
+
+      val composite = WindowActiveKeys.plan(spark, query("a, b"), sources, sources).toOption.get
+      composite.arms.toSet shouldBe Set(
+        WindowActiveKeys.Arm("wak_equal", Seq("k" -> "a", "k" -> "b")),
+        WindowActiveKeys.Arm("wak_independent", Seq("x" -> "a", "y" -> "b"))
+      )
+      val single = WindowActiveKeys.plan(spark, query("b"), sources, Seq("wak_independent")).toOption.get
+      single.arms shouldBe Seq(WindowActiveKeys.Arm("wak_independent", Seq("y" -> "b")))
+    }
+  }
+
+  it("pushes the key semi join below the window to the changed source scan") {
+    withSpark { spark =>
+      val f    = fixture(spark)
+      val plan = WindowActiveKeys.plan(spark, f.query, f.sources, Seq(f.cand)).toOption.get
+      spark.table(f.cand).select("d", "k").limit(2).createOrReplaceTempView("keys")
+      spark.sql(s"CREATE OR REPLACE TEMPORARY VIEW openivm_new_v AS ${f.query}")
+      // A semi join on the output stops at the `rn = 1` filter above the window.
+      val outer = spark.sql(WindowActiveKeys.semiJoinSql("openivm_new_v", "keys", plan.keys, broadcast = true))
+      def semiUnderWindow(df: DataFrame): Boolean =
+        df.queryExecution.optimizedPlan
+          .collectFirst { case w: Window => w }
+          .exists(_.collectFirst { case j: Join if j.joinType == LeftSemi => j }.nonEmpty)
+      semiUnderWindow(outer) shouldBe false
+      val (scoped, underWindow) = WindowActiveKeys.scoped(spark, "openivm_new_v", "keys", plan.keys, broadcast = true)
+      underWindow shouldBe true
+      semiUnderWindow(scoped) shouldBe true
+      multiset(scoped) shouldBe multiset(outer)
+    }
+  }
+
+  it("matches a full recompute after inserts, deletes, updates and lookup changes") {
+    withSpark { spark =>
+      val f          = fixture(spark)
+      val candBefore = spark.table(f.cand).localCheckpoint()
+      val eiBefore   = spark.table(f.ei).localCheckpoint()
+      // New winner for (1, 10); delete (1, 11) entirely; update a tie-breaker; a NULL key;
+      // a lookup row moves key 12 to another household and key 11 is removed.
+      spark.sql(s"INSERT INTO ${f.cand} VALUES (1, 10, 8, 200), (4, NULL, 1, 201), (2, 12, 0, 202)")
+      spark.sql(s"DELETE FROM ${f.cand} WHERE d = 1 AND k = 11")
+      spark.sql(s"UPDATE ${f.cand} SET ts = 10 WHERE a = 106")
+      spark.sql(s"UPDATE ${f.ei} SET hh = 1 WHERE k = 12")
+      spark.sql(s"DELETE FROM ${f.ei} WHERE k = 11")
+      registerDelta(spark, f.cand, candBefore)
+      registerDelta(spark, f.ei, eiBefore)
+      val (changed, maintained) = maintain(spark, f, Seq(f.cand, f.ei))
+      changed should be > 0L
+      maintained shouldBe multiset(spark.sql(f.query))
+    }
+  }
+
+  it("keys a NOT EXISTS-filtered window when only the window source changes") {
+    withSpark { spark =>
+      val f = fixture(spark)
+      // Same shape as Fabric-DS int_engagement_observation_latest.
+      val query =
+        s"""SELECT k, a FROM (
+           |  SELECT k AS k, a, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, a DESC) AS rn FROM ${f.cand}
+           |) silver
+           |WHERE rn = 1 AND NOT EXISTS (SELECT 1 FROM ${f.ei} gold WHERE silver.k = gold.k AND gold.mode = 'x')""".stripMargin
+      def plan(changed: String*) = WindowActiveKeys.plan(spark, query, f.sources, changed)
+      plan(f.cand).map(_.keys) shouldBe Right(Seq("k"))
+      // The subquery reads a changed source, so the filter is no longer the same predicate.
+      plan(f.cand, f.ei) shouldBe Left("subquery_expression")
+      plan(f.ei) shouldBe Left("subquery_expression")
+      WindowActiveKeys.plan(
+        spark,
+        s"SELECT k, a, (SELECT MAX(hh) FROM ${f.ei}) AS m, ROW_NUMBER() OVER (PARTITION BY k ORDER BY a) AS rn FROM ${f.cand}",
+        f.sources,
+        Seq(f.cand)
+      ) shouldBe Left("subquery_expression")
+
+      spark.sql(s"UPDATE ${f.ei} SET mode = 'x' WHERE k = 11")
+      spark.sql(s"CREATE OR REPLACE TABLE ${f.target} USING DELTA AS $query")
+      val candBefore = spark.table(f.cand).localCheckpoint()
+      spark.sql(s"INSERT INTO ${f.cand} VALUES (1, 10, 8, 200), (4, NULL, 1, 201), (2, 11, 50, 202), (9, 13, 1, 203)")
+      spark.sql(s"DELETE FROM ${f.cand} WHERE a = 104")
+      registerDelta(spark, f.cand, candBefore)
+      val keyed = plan(f.cand).toOption.get
+      keys(spark, keyed).createOrReplaceTempView("keys")
+      // The native program: the NOT EXISTS as an ANTI JOIN against a DISTINCT, null-safe.
+      spark.sql(
+        s"""CREATE OR REPLACE TEMPORARY VIEW openivm_new_v AS
+                   |WITH ranked AS (
+                   |  SELECT k, a, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC, a DESC) AS rn FROM ${f.cand}
+                   |), blockers AS (SELECT DISTINCT 1 AS one, k AS gk FROM ${f.ei} WHERE mode = 'x' AND k IS NOT NULL)
+                   |SELECT k, a FROM (SELECT * FROM ranked WHERE rn = 1) r ANTI JOIN blockers ON r.k <=> blockers.gk""".stripMargin
+      )
+      val (scoped, underWindow) = WindowActiveKeys.scoped(spark, "openivm_new_v", "keys", keyed.keys, broadcast = true)
+      underWindow shouldBe true
+      // The lookup side of the anti join is restricted to the keys as well.
+      scoped.queryExecution.optimizedPlan.collect {
+        case j: Join if j.joinType == LeftAnti => j.right.collectFirst { case s: Join if s.joinType == LeftSemi => s }
+      }.flatten should have size 1
+      multiset(scoped) shouldBe
+        multiset(spark.sql(WindowActiveKeys.semiJoinSql("openivm_new_v", "keys", keyed.keys, broadcast = true)))
+      val stored  = spark.sql(WindowActiveKeys.semiJoinSql(f.target, "keys", keyed.keys, broadcast = true))
+      val changed = WindowActiveKeys.changedKeys(scoped, stored, keyed.keys).cache()
+      changed.createOrReplaceTempView("changed_keys")
+      // k=10 and k=12 change and k=13 is new; k=11's new winner is blocked; k=NULL keeps its winner.
+      changed.collect().toSet shouldBe Set(Row(10), Row(12), Row(13))
+      val kept = spark.sql(s"SELECT t.* FROM ${f.target} t LEFT ANTI JOIN changed_keys c ON t.k <=> c.k")
+      val replaced =
+        spark.sql(WindowActiveKeys.semiJoinSql("openivm_new_v", "changed_keys", keyed.keys, broadcast = true))
+      multiset(kept.unionByName(replaced)) shouldBe multiset(spark.sql(query))
+    }
+  }
+
+  it("finds no changed key when appended copies tie with stored winners") {
+    withSpark { spark =>
+      val f          = fixture(spark)
+      val candBefore = spark.table(f.cand).localCheckpoint()
+      // Fabric-DS batches insert copies of existing rows; the winners do not change.
+      spark.sql(s"INSERT INTO ${f.cand} SELECT * FROM ${f.cand} WHERE a IN (101, 104, 107)")
+      registerDelta(spark, f.cand, candBefore)
+      val (changed, maintained) = maintain(spark, f, Seq(f.cand))
+      changed shouldBe 0L
+      maintained shouldBe multiset(spark.sql(f.query))
+      multiset(spark.table(f.target)) shouldBe multiset(spark.sql(f.query))
+    }
+  }
+
+  it("replaces only changed partition tuples through REPLACE WHERE and MERGE") {
+    Seq(true, false).foreach { literal =>
+      withSpark { spark =>
+        val f          = fixture(spark)
+        val candBefore = spark.table(f.cand).localCheckpoint()
+        spark.sql(s"INSERT INTO ${f.cand} VALUES (1, 10, 8, 200), (3, NULL, 9, 201), (5, 12, 1, 202)")
+        spark.sql(s"DELETE FROM ${f.cand} WHERE a IN (102, 103)")
+        spark.sql(s"UPDATE ${f.cand} SET ts = 10 WHERE a = 106")
+        registerDelta(spark, f.cand, candBefore)
+        val plan = WindowActiveKeys.plan(spark, f.query, f.sources, Seq(f.cand)).toOption.get
+        plan.keys shouldBe Seq("d", "k")
+        keys(spark, plan).createOrReplaceTempView("keys")
+        spark.sql(s"CREATE OR REPLACE TEMPORARY VIEW openivm_new_v AS ${f.query}")
+        val (recomputed, _) = WindowActiveKeys.scoped(spark, "openivm_new_v", "keys", plan.keys, broadcast = true)
+        recomputed.cache().createOrReplaceTempView("scoped")
+        val stored  = spark.sql(WindowActiveKeys.semiJoinSql(f.target, "keys", plan.keys, broadcast = true))
+        val changed = WindowActiveKeys.changedKeys(spark.table("scoped"), stored, plan.keys).cache()
+        changed.createOrReplaceTempView("changed_keys")
+        changed.count() shouldBe 5L // (1,10) (1,11) (2,10) (3,11) (5,12); (3,NULL) keeps its winner
+        val replacement = WindowActiveKeys.semiJoinSql("scoped", "changed_keys", plan.keys, broadcast = true)
+        val before      = spark.sql(s"DESCRIBE HISTORY ${f.target}").count()
+        if (literal) {
+          val predicate = WindowActiveKeys.literalPredicate(changed, plan.keys, 100, 1 << 20).get
+          spark.sql(s"INSERT INTO ${f.target} REPLACE WHERE $predicate $replacement")
+        } else
+          spark.sql(
+            WindowActiveKeys
+              .keyedReplaceMerge(
+                f.target,
+                spark.table(f.target).schema,
+                changed.schema,
+                replacement,
+                "changed_keys",
+                plan.keys
+              )
+          )
+        spark.sql(s"DESCRIBE HISTORY ${f.target}").count() shouldBe before + 1
+        multiset(spark.table(f.target)) shouldBe multiset(spark.sql(f.query))
+      }
+    }
+  }
+
+  it("takes keys only from signed delta rows that do not cancel") {
+    withSpark { spark =>
+      val f     = fixture(spark)
+      val keyed = WindowActiveKeys.plan(spark, f.query, f.sources, Seq(f.ei)).toOption.get
+      // A whole-row rewrite of k=10 cancels; k=12 changes; k=11 differs only in -0.0 vs 0.0.
+      spark
+        .sql(
+          """SELECT * FROM VALUES
+            |  (10, 1, 'observed', 0.0D, -1), (10, 1, 'observed', 0.0D, 1),
+            |  (12, 2, 'observed', 0.0D, -1), (12, 1, 'observed', 0.0D, 1),
+            |  (11, 3, 'reported', 0.0D, -1), (11, 3, 'reported', -0.0D, 1)
+            |AS t(k, hh, mode, w, openivm_multiplicity)""".stripMargin
+        )
+        .createOrReplaceTempView(s"openivm_delta_${f.ei}")
+      def keysOf(net: Set[String]) =
+        WindowActiveKeys
+          .keysFrame(spark, keyed, s => s"openivm_delta_$s", net, "openivm_multiplicity", "openivm_ts")
+          .collect()
+          .map(_.getInt(0))
+          .toSet
+      keysOf(Set(f.ei)) shouldBe Set(11, 12)
+      keysOf(Set.empty) shouldBe Set(10, 11, 12)
+    }
+  }
+
+  it("renders tuple predicates with NULL keys and bounds their size") {
+    withSpark { spark =>
+      import spark.implicits._
+      val keys = Seq((Some(1), Some("a")), (None, Some("b")), (Some(2), None)).toDF("d", "s")
+      WindowActiveKeys.literalPredicate(keys, Seq("d", "s"), 10, 1 << 20) shouldBe Some(
+        "(`d` = 1 AND `s` = 'a') OR (`d` = 2 AND `s` IS NULL) OR (`d` IS NULL AND `s` = 'b')"
+      )
+      WindowActiveKeys.literalPredicate(keys, Seq("d", "s"), 2, 1 << 20) shouldBe None
+      WindowActiveKeys.literalPredicate(keys.limit(0), Seq("d", "s"), 2, 1 << 20) shouldBe Some("false")
+    }
+  }
+}
+
+object WindowActiveKeysSpec {
+  final case class Fixture(cand: String, ei: String, dim: String, lookup: String, target: String) {
+    val sources: Seq[String] = Seq(cand, ei, dim, lookup)
+    // Same shape as Fabric-DS int_hist_active_*: a two-key rank-one window joined to
+    // an inner lookup on one key, a dimension behind that lookup and a left lookup on
+    // a non-key column.
+    val query: String =
+      s"""SELECT lis.d, lis.k, lis.a, COALESCE(dim.name, 'unknown') AS name, ei.mode, l.flag
+         |FROM (
+         |  SELECT d, k, a FROM (
+         |    SELECT c.d, c.k, c.a,
+         |           ROW_NUMBER() OVER (PARTITION BY c.d, c.k ORDER BY COALESCE(c.ts, 0) DESC, c.a DESC) AS rn
+         |    FROM $cand AS c
+         |  ) ranked WHERE rn = 1
+         |) AS lis
+         |INNER JOIN $ei AS ei ON lis.k = ei.k
+         |LEFT JOIN $dim AS dim ON COALESCE(ei.hh, -1) = dim.hh
+         |LEFT JOIN $lookup AS l ON lis.a = l.a""".stripMargin
+  }
+}

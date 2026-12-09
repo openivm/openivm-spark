@@ -21,10 +21,9 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
 
   override protected def extraSparkConf: Map[String, String] =
     Map(
-      FeatureGate.WindowPartitionSingleDeleteMergeEnabledKey -> "true",
-      FeatureGate.WindowCascadeMergeEnabledKey               -> "true",
-      FeatureGate.CompileClassificationCacheEnabledKey       -> compileCacheEnabled.toString,
-      FeatureGate.QueryLogEnabledKey                         -> "true"
+      FeatureGate.WindowCascadeMergeEnabledKey         -> "true",
+      FeatureGate.CompileClassificationCacheEnabledKey -> compileCacheEnabled.toString,
+      FeatureGate.QueryLogEnabledKey                   -> "true"
     )
 
   private val ColViewName  = 1
@@ -296,6 +295,8 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
           "JOIN wcr_status ts ON t_st_id = ts.st_id " +
           "JOIN wcr_status us ON th_st_id = us.st_id"
       sql(s"CREATE MATERIALIZED VIEW wcr_mv AS $viewSql")
+      val downstreamSql = "SELECT trade_id, trade_status, effective_timestamp FROM wcr_mv"
+      sql(s"CREATE MATERIALIZED VIEW wcr_downstream AS $downstreamSql")
       mvRefreshType("wcr_mv") shouldBe RefreshTypeCode.WindowPartition
       assertMvCorrect("wcr_mv", viewSql)
 
@@ -317,6 +318,8 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       assertMvCorrect("wcr_mv", viewSql)
       if (changeFeedMode == ChangeFeedMode.Cdf) assertDirectCdfTargetWrite("wcr_mv")
       else assertCascadeFirstTargetWrite("wcr_mv")
+      refreshMv("wcr_downstream")
+      assertMvCorrect("wcr_downstream", downstreamSql)
 
       sql("INSERT INTO wcr_trade VALUES (400, TIMESTAMP '2026-01-03 12:00:00', 504, 1, 10, 80)")
       sql("INSERT INTO wcr_trade_history VALUES (400, TIMESTAMP '2026-01-03 12:05:00', 1)")
@@ -326,6 +329,8 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
       assertMvCorrect("wcr_mv", viewSql)
       if (changeFeedMode == ChangeFeedMode.Cdf) assertDirectCdfTargetWrite("wcr_mv")
       else assertCascadeFirstTargetWrite("wcr_mv")
+      refreshMv("wcr_downstream")
+      assertMvCorrect("wcr_downstream", downstreamSql)
 
       // With only one changed source, empty delta arms fold away while full
       // unchanged lookup tables still contribute affected partition keys.

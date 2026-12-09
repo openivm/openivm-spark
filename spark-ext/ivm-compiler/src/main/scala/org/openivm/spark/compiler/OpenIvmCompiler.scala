@@ -14,7 +14,6 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith}
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{
   DeltaShape,
-  ForeignKeyRelation,
   MemoryMainRefs,
   MvMetadata,
   PinnedSourcePathMissingException,
@@ -398,7 +397,6 @@ class OpenIvmCompiler private (
     sb ++= s"DROP VIEW IF EXISTS $planningViewName;\n"
     for ((tableName, _) <- tableDdls) sb ++= s"DROP TABLE IF EXISTS $tableName;\n"
     for ((_, ddl)       <- tableDdls) sb ++= s"$ddl;\n"
-    declareRelyFkStatements(req).foreach(stmt => sb ++= s"$stmt\n")
     // ── Spark-only function shims ──
     //
     // compile_only=true in the CompileFacts payload means DuckDB only parses +
@@ -724,39 +722,6 @@ class OpenIvmCompiler private (
         compilerSourceName(req, key.table).map(table => key.copy(table = table))
       }.distinct
     )
-  }
-
-  private[compiler] def declareRelyFkStatements(req: CompileRequest): Seq[String] = {
-    if (!req.facts.declareRelyFk) return Seq.empty
-
-    req.facts.fkRelations
-      .filter(fk => fk.rely && fk.childColumns.nonEmpty && fk.parentColumns.nonEmpty)
-      .flatMap { fk =>
-        for {
-          child  <- compilerSourceName(req, fk.childTable)
-          parent <- compilerSourceName(req, fk.parentTable)
-        } yield declareRelyFkStatement(fk.copy(childTable = child, parentTable = parent))
-      }
-      .distinct
-  }
-
-  private[compiler] def declareRelyFkStatement(fk: ForeignKeyRelation): String =
-    s"PRAGMA openivm_declare_rely_fk('${escapeSql(fk.childTable)}','${escapeSql(jsonArray(fk.childColumns))}'," +
-      s"'${escapeSql(fk.parentTable)}','${escapeSql(jsonArray(fk.parentColumns))}');"
-
-  private def jsonArray(values: Seq[String]): String =
-    values.map(v => "\"" + v.flatMap(jsonEscapeChar) + "\"").mkString("[", ",", "]")
-
-  private def jsonEscapeChar(ch: Char): String = ch match {
-    case '"'          => "\\\""
-    case '\\'         => "\\\\"
-    case '\b'         => "\\b"
-    case '\f'         => "\\f"
-    case '\n'         => "\\n"
-    case '\r'         => "\\r"
-    case '\t'         => "\\t"
-    case c if c < ' ' => f"\\u${c.toInt}%04x"
-    case c            => c.toString
   }
 
   /** Escapes single-quote characters for embedding a value inside SQL single quotes. */

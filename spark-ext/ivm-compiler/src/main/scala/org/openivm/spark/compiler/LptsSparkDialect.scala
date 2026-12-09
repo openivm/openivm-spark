@@ -122,7 +122,7 @@ object LptsSparkDialect {
     """(?i)\bANTI\s+JOIN\s+(t\d+_projection_materialized_for_join)\s+ON\b""".r
 
   private val MaterializedCteRe =
-    """(?i)\bAS\s+MATERIALIZED(?=\s*\(\s*SELECT\b(?!\s*[,)]))""".r.pattern
+    """(?i)\bAS\s+(?:NOT\s+)?MATERIALIZED(?=\s*\(\s*(?:SELECT|WITH)\b(?!\s*[,)]))""".r.pattern
 
   private val BareWhereParenRe = """(?i)WHERE\s+\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)""".r
 
@@ -172,7 +172,9 @@ object LptsSparkDialect {
     val expressions = rewriteStructExtract(rewriteTimestampWithTimeZone(functions))
     val casts       = rewriteBareHugeIntCast(rewriteBareVarcharCast(rewritePostfixCasts(expressions)))
     val intervals = rewriteIntervalLiterals(
-      rewriteToTemporalUnit(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
+      rewriteToTemporalUnit(
+        SparkFunctionShimSql.rewriteNativeAddCalls(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
+      )
     )
     val nativeCalls =
       SparkFunctionShimSql.restoreNativeOperatorCalls(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
