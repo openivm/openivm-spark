@@ -7,10 +7,11 @@ import java.security.MessageDigest
 import java.util.{Comparator, Locale, UUID}
 import java.util.concurrent.{ExecutionException, TimeUnit, TimeoutException}
 
-import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedFunction, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedWith}
+import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan, UnresolvedWith}
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{
   DeltaShape,
@@ -22,6 +23,7 @@ import org.openivm.spark.common.{
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
 import scala.jdk.CollectionConverters._
+import scala.util.Try
 
 /** Output of `openivm_compile_with_facts(view_name, facts_json)`. */
 final case class CompiledRefresh(
@@ -371,8 +373,11 @@ class OpenIvmCompiler private (
   ): String = {
     val sb = new StringBuilder
     sb ++= s"LOAD '${escapeSql(extensionPath)}';\n"
-    if (preserveScalarMarkers)
-      sb ++= "SET disabled_optimizers='expression_rewriter,common_subexpressions';\n"
+    val disabledOptimizers =
+      (if (preserveScalarMarkers) Seq("expression_rewriter", "common_subexpressions") else Seq.empty) ++
+        (if (OpenIvmCompiler.hasNestedMarkedLeftJoin(req.viewSql)) Seq("build_side_probe_side") else Seq.empty)
+    if (disabledOptimizers.nonEmpty)
+      sb ++= s"SET disabled_optimizers='${disabledOptimizers.mkString(",")}';\n"
     sb ++= "SET GLOBAL openivm_spark_expression_markers=true;\n"
     // Bind omitted NULL ordering with Spark's defaults before serializing refresh SQL.
     sb ++= "SET default_null_order='NULLS_FIRST_ON_ASC_LAST_ON_DESC';\n"
@@ -1082,6 +1087,29 @@ class OpenIvmCompiler private (
 }
 
 object OpenIvmCompiler {
+
+  /** A marked join key can cause DuckDB to project the preserved subtree into one delta leaf.
+    * Swapping it to the right then compiles that subtree once for its delta and again to reconstruct
+    * its old state for the lookup's delta. Keep the preserved side first in the compiler's join order.
+    * Spark still chooses build and probe sides when it executes the generated SQL.
+    */
+  private[compiler] def hasNestedMarkedLeftJoin(sql: String): Boolean = {
+    val marker                                   = "__openivm_spark_expression"
+    def containsJoin(plan: LogicalPlan): Boolean = plan.exists(_.isInstanceOf[Join])
+    def matches(plan: LogicalPlan): Boolean = plan.exists {
+      case join: Join =>
+        join.joinType == LeftOuter && join.condition.exists(_.exists {
+          case function: UnresolvedFunction => function.nameParts == Seq(marker)
+          case _                            => false
+        }) && containsJoin(join.left)
+      case node =>
+        node.innerChildren.exists {
+          case inner: LogicalPlan => matches(inner)
+          case _                  => false
+        }
+    }
+    sql.contains(marker) && Try(CatalystSqlParser.parsePlan(sql)).toOption.exists(matches)
+  }
 
   /** Spark names maintenance objects after its logical view, while native
     * OpenIVM uses a catalog-qualified encoded key in its private catalog.

@@ -48,6 +48,17 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     super.afterAll()
   }
 
+  "Spark compiler join order" should "preserve a joined left input when a lookup uses a marked key" in {
+    val first                       = "SELECT f.id FROM fact f LEFT JOIN tag t ON f.id = t.id"
+    val lookup                      = " LEFT JOIN owner o ON lower(f.owner) = o.name"
+    def marked(sql: String): String = SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql
+
+    OpenIvmCompiler.hasNestedMarkedLeftJoin(marked(first + lookup)) shouldBe true
+    OpenIvmCompiler.hasNestedMarkedLeftJoin(marked(s"WITH q AS ($first$lookup) SELECT id FROM q")) shouldBe true
+    OpenIvmCompiler.hasNestedMarkedLeftJoin(marked("SELECT f.id FROM fact f" + lookup)) shouldBe false
+    OpenIvmCompiler.hasNestedMarkedLeftJoin(first + lookup.replace("lower(f.owner)", "f.owner")) shouldBe false
+  }
+
   "raw compile cache identity" should "cover the complete request and verified compiler generation" in {
     val schema = StructType(Seq(StructField("id", IntegerType)))
     val request = CompileRequest(
