@@ -141,21 +141,25 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     def deltaRows(source: String): DataFrame =
       spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`")
 
-    // A repeated lookup can publish before/after images for columns no
-    // occurrence reads. Use one projected multiset per such source, so those
-    // pairs do not send the preserved input through every role's repair probe.
-    val repeatedLookups =
+    // Rewritten lookups can publish before/after images for columns the
+    // query never reads. Cancel those images before probing the preserved rows.
+    val lookupsToCompact =
       if (isCdf)
         observed.tail
           .groupBy(identity)
           .collect {
-            case (source, uses) if uses.size > 1 && active(source) && lookupRetractions(source) => source
+            case (source, uses)
+                if active(source) && lookupRetractions(source) &&
+                  (uses.size > 1 || MvCatalog
+                    .lookup(spark, parser.parseTableIdentifier(source))
+                    .exists(_.refreshType == RefreshTypeCode.FullRefresh)) =>
+              source
           }
           .toSet
       else Set.empty[String]
 
     def readColumns(node: LogicalPlan, required: AttributeSet): Seq[(String, String)] = sourceOf(node) match {
-      case Some(source) if repeatedLookups(source) =>
+      case Some(source) if lookupsToCompact(source) =>
         node.output.filter(required.contains).map(a => source -> a.name)
       case Some(_) => Seq.empty
       case None =>
@@ -183,7 +187,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     }
 
     val compactedLookups =
-      if (repeatedLookups.isEmpty) Map.empty[String, DataFrame]
+      if (lookupsToCompact.isEmpty) Map.empty[String, DataFrame]
       else {
         readColumns(plan, plan.outputSet).groupBy(_._1).flatMap { case (source, names) =>
           val signed     = deltaRows(source)

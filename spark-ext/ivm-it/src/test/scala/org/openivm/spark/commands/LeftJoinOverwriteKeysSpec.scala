@@ -45,5 +45,23 @@ class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-k
       .derive(spark, query, sources, Set(sources(1)), compiled, isCdf = true, lookupRetractions = Set(sources(1)))
       .get
     repair.keys.collect().toSeq.map(_.getInt(0)).toSet shouldBe Set(20, 30, 40)
+
+    sql("CREATE MATERIALIZED VIEW owner_snapshot REFRESH POLICY FULL AS SELECT * FROM owners")
+    sql("CREATE TEMP VIEW openivm_delta_owner_snapshot AS SELECT * FROM openivm_delta_owners")
+    val singleLookup = """SELECT i.id, o.display
+          |FROM incident_input i LEFT JOIN owner_snapshot o ON COALESCE(i.owner, 0) = o.id""".stripMargin
+    val snapshot = "default.owner_snapshot"
+    val projectedRepair = NestedLeftJoinAffectedKeys
+      .derive(
+        spark,
+        singleLookup,
+        Seq(sources.head, snapshot),
+        Set(snapshot),
+        compiled,
+        isCdf = true,
+        lookupRetractions = Set(snapshot)
+      )
+      .get
+    projectedRepair.keys.collect().toSeq.map(_.getInt(0)).toSet shouldBe Set(20, 40)
   }
 }
