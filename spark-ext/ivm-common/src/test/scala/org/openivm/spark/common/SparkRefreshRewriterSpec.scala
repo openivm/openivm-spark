@@ -1441,6 +1441,25 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       ) shouldBe empty
     }
 
+    it("stages a fan-in affected view reused by both CDF target writes") {
+      val affected = "SELECT k FROM a UNION SELECT k FROM b UNION SELECT k FROM c"
+      val statements = Seq(
+        s"CREATE OR REPLACE TEMPORARY VIEW openivm_affected_mv_r AS $affected",
+        "MERGE INTO mv_r USING openivm_affected_mv_r a ON a.k = mv_r.k WHEN MATCHED THEN DELETE",
+        "INSERT INTO mv_r SELECT current_rows.* FROM current_rows SEMI JOIN openivm_affected_mv_r USING (k)",
+        "DROP VIEW IF EXISTS openivm_affected_mv_r"
+      )
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r") shouldBe empty
+      val staged = SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r", reuseAffectedOnly = true)
+      staged.keys.toSeq shouldBe Seq(0)
+      staged(0).body shouldBe affected
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(
+        statements.updated(2, "INSERT INTO mv_r SELECT k FROM current_rows"),
+        "mv_r",
+        reuseAffectedOnly = true
+      ) shouldBe empty
+    }
+
     it("fuses a GROUP_RECOMPUTE replacement that reads a backticked native stage") {
       val stage = "openivm_recompute___openivm_mv_6d656d6f7279_6d61696e_6d765f72__13"
       val delta = s"delta.`$viewDeltaPath`"
