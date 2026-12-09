@@ -159,6 +159,16 @@ class OpenIvmCompilerShimSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     translated should not include "__sparkfn_date_add"
   }
 
+  it should "bind a datediff with current_date without hiding its full refresh classification" in {
+    val r = compileBody(
+      viewName = "shim_date_diff_current",
+      sources = Map("agesrc" -> tsSchema),
+      body = "SELECT id, datediff(current_date(), CAST(ts AS DATE)) AS age_d FROM agesrc"
+    )
+    r.refreshTypeName should equal("FULL_REFRESH")
+    LptsSparkDialect.translate(r.sql).toLowerCase(Locale.ROOT) should include("datediff(")
+  }
+
   it should "compile Monitoring's current-date filter without disguising its full refresh classification" in {
     val r = compileBody(
       viewName = "shim_date_offset_current",
@@ -170,6 +180,21 @@ class OpenIvmCompilerShimSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     )
     r.refreshTypeName should equal("FULL_REFRESH")
     r.sql should not be empty
+  }
+
+  "Spark percentiles" should "restore exact and approximate scalar aggregates from the native plan" in {
+    val r = compileBody(
+      viewName = "shim_monitoring_percentiles",
+      sources = Map("durations" -> StructType.fromDDL("event_date DATE, duration_ms BIGINT")),
+      body = """SELECT event_date, COUNT(*) AS n, PERCENTILE(CAST(duration_ms AS BIGINT), 0.5) AS exact_ms,
+        |  CAST(PERCENTILE_APPROX(duration_ms, 0.95) AS BIGINT) AS approx_ms
+        |FROM durations WHERE event_date IS NOT NULL GROUP BY event_date""".stripMargin
+    )
+    val translated = LptsSparkDialect.translate(r.sql).toLowerCase(Locale.ROOT)
+    translated should include("percentile(duration_ms, cast(0.5 as double))")
+    translated should include("percentile_approx(duration_ms, cast(0.95 as double))")
+    translated should not include "quantile_cont("
+    translated should not include "reservoir_quantile("
   }
 
   "shim regexp_like(s, p)" should "compile and emit a non-FULL_REFRESH classification" in {

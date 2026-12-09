@@ -1,14 +1,16 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.{FunctionIdentifier, TableIdentifier}
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedGenerator, UnresolvedTableValuedFunction}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.connector.catalog.{FunctionCatalog, Identifier}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
   CompiledRefresh,
   CompileRequest,
   LptsSparkDialect,
-  OpenIvmCompiler,
   SparkExpressionPrepass,
   SparkTimeTravelSql
 }
@@ -107,6 +109,8 @@ object MvDryCompile {
     )
     val analyzed     = spark.sql(queryText).queryExecution.analyzed
     val outputSchema = spark.sql(userQueryText).schema
+    if (qualNames.isEmpty && FullSourceSnapshot.isConstant(analyzed))
+      return DryCompileResult(name, StaticClassification, StaticCompileResult, qualNames, Seq.empty, outputSchema)
 
     // Best-effort workload facts. Cold-DAG stub tables are plain parquet (not
     // Delta), so stats/constraint discovery may throw — fall back to defaults.
@@ -123,13 +127,13 @@ object MvDryCompile {
         case _: Throwable => WorkloadFacts()
       }
 
-    val compiler = OpenIvmCompilers.forSession(spark)
-    val expressionBridge = SparkExpressionPrepass.prepare(
+    lazy val compiler = OpenIvmCompilers.forSession(spark)
+    lazy val expressionBridge = SparkExpressionPrepass.prepare(
       queryText,
       spark.sessionState.conf.caseSensitiveAnalysis,
       analyzedPlan = Some(analyzed)
     )
-    val compileRequest = CompileRequest(
+    lazy val compileRequest = CompileRequest(
       viewName = name.table,
       viewSql = expressionBridge.sql,
       sources = compileSchemas,
@@ -137,7 +141,10 @@ object MvDryCompile {
       sourceSnapshotPinnedPaths = pinnedPathByShort(pinBinding),
       facts = workloadFacts
     )
-    val compiled = compiler.compile(compileRequest)
+    val sourceFreeGenerator = qualNames.isEmpty && hasSparkGenerator(analyzed)
+    val compiled =
+      if (sourceFreeGenerator) CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
+      else compiler.compile(compileRequest)
 
     val location = mvLocation(spark, name)
 
@@ -156,7 +163,7 @@ object MvDryCompile {
     val topKViewSpec = validateTopKViewSpec(
       spark,
       extractTopKViewSpec(spark, queryText),
-      compiled,
+      restoreSparkInitialLoad(compiled, expressionBridge, compileRequest),
       analyzed.output.map(_.name)
     )
     val rawHavingPred =
@@ -165,15 +172,19 @@ object MvDryCompile {
     val upstreamMvByQual              = computeUpstreamMvByQual(spark, qualNames)
     val upstreamSnapshotTriggerDetail = computeUpstreamSnapshotTriggerDetail(upstreamMvByQual)
 
-    val classification = classifyEffectiveRefreshType(
-      compiled = compiled,
-      viewShortName = name.table,
-      topKViewSpec = topKViewSpec,
-      simpleProjectionHasDataApply = simpleProjectionHasDataApply,
-      upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
-      rawHavingPred = rawHavingPred,
-      aggregateHavingDataColumns = aggregateHavingDataColumns
-    )
+    val classification =
+      if (sourceFreeGenerator)
+        authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta")
+      else
+        classifyEffectiveRefreshType(
+          compiled = compiled,
+          viewShortName = name.table,
+          topKViewSpec = topKViewSpec,
+          simpleProjectionHasDataApply = simpleProjectionHasDataApply,
+          upstreamSnapshotTriggerDetail = upstreamSnapshotTriggerDetail,
+          rawHavingPred = rawHavingPred,
+          aggregateHavingDataColumns = aggregateHavingDataColumns
+        )
 
     val rewrittenStatements =
       dryRewrite(
@@ -188,10 +199,90 @@ object MvDryCompile {
         pinBinding.friendlyByShort,
         pinBinding.resolvedPins,
         expressionBridge,
-        compileRequest
+        pathBindUserFullQuery(name, queryText, pinBinding, qualNames, pinBinding.resolvedPins)
       )
 
+    validateRefreshStatements(spark, name, rewrittenStatements)
     DryCompileResult(name, classification, compiled, qualNames, rewrittenStatements, outputSchema)
+  }
+
+  /** Check routine names without resolving refresh-time relations or executing any commands. */
+  private[spark] def validateRefreshStatements(
+      spark: SparkSession,
+      name: TableIdentifier,
+      statements: Seq[String]
+  ): Unit = {
+    val state          = spark.sessionState
+    val catalogManager = state.catalogManager
+
+    def tableFunctionExists(parts: Seq[String]): Boolean = {
+      val isRegistered = parts.size == 1 && state.tableFunctionRegistry.functionExists(FunctionIdentifier(parts.head))
+      if (isRegistered) true
+      else {
+        val (catalog, namespace) =
+          if (parts.size == 1) (catalogManager.currentCatalog, catalogManager.currentNamespace)
+          else if (catalogManager.isCatalogRegistered(parts.head))
+            (catalogManager.catalog(parts.head), parts.tail.init.toArray)
+          else (catalogManager.currentCatalog, parts.init.toArray)
+        catalog match {
+          case functions: FunctionCatalog => functions.functionExists(Identifier.of(namespace, parts.last))
+          case _                          => false
+        }
+      }
+    }
+
+    statements.zipWithIndex.foreach { case (statement, index) =>
+      var kind = ""
+      def fail(reason: String): Nothing =
+        throw new AnalysisException(
+          "_LEGACY_ERROR_TEMP_2273",
+          Map(
+            "message" -> (s"INVALID_MATERIALIZED_VIEW_REFRESH_SQL: ${MvCommandHelper.sqlIdent(name)} " +
+              s"statement ${index + 1}$kind: $reason")
+          )
+        )
+      try {
+        val plan = state.sqlParser.parsePlan(statement)
+        kind = s" (${plan.nodeName})"
+        val visited = new java.util.IdentityHashMap[LogicalPlan, java.lang.Boolean]()
+        def check(root: LogicalPlan): Unit = {
+          if (visited.put(root, java.lang.Boolean.TRUE) == null) {
+            val checked = state.analyzer.LookupFunctions(root)
+            checked.foreach { node =>
+              node match {
+                case function: UnresolvedTableValuedFunction if !tableFunctionExists(function.name) =>
+                  throw new AnalysisException(
+                    "_LEGACY_ERROR_TEMP_2273",
+                    Map(
+                      "message" ->
+                        s"Unresolved table function ${function.name.mkString(".")}"
+                    )
+                  )
+                case _ =>
+              }
+              node.expressions.foreach(_.foreach {
+                case generator: UnresolvedGenerator
+                    if !state.functionRegistry.functionExists(generator.name) &&
+                      !state.catalog.isPersistentFunction(generator.name) =>
+                  throw new AnalysisException(
+                    "_LEGACY_ERROR_TEMP_2273",
+                    Map(
+                      "message" ->
+                        s"Unresolved generator ${generator.name.unquotedString}"
+                    )
+                  )
+                case _ =>
+              })
+              node.subqueries.foreach(check)
+              node.innerChildren.collect { case inner: LogicalPlan => inner }.foreach(check)
+            }
+          }
+        }
+        check(plan)
+      } catch {
+        case e: AnalysisException => fail(e.getMessage)
+      }
+    }
   }
 
   /** Produce the Spark-executable statements a REFRESH would run, mirroring
@@ -199,7 +290,7 @@ object MvDryCompile {
     * FULL_REFRESH → the single INSERT OVERWRITE envelope; incremental types →
     * the [[SparkRefreshRewriter]] program. Pure string transforms only.
     */
-  private def dryRewrite(
+  private[commands] def dryRewrite(
       spark: SparkSession,
       name: TableIdentifier,
       location: String,
@@ -210,24 +301,17 @@ object MvDryCompile {
       qualSchemas: Map[String, StructType],
       shortToQual: Map[String, String],
       resolvedPins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
-      expressionBridge: SparkExpressionPrepass.Prepared,
-      compileRequest: CompileRequest
+      expressionBridge: => SparkExpressionPrepass.Prepared,
+      fullQuery: => String
   ): Seq[String] = {
     import MvCommandHelper._
     if (classification.refreshType == RefreshTypeCode.FullRefresh) {
-      val body =
-        if (compiled.initialLoadSql.nonEmpty) {
-          val translated = LptsSparkDialect.translate(compiled.initialLoadSql)
-          val restored   = expressionBridge.markers.restore(translated)
-          expressionBridge.markers.requireAllSeen()
-          OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
-        } else queryText
       SparkMergeAssembler
         .assemble(
           AssemblyInput(
             refreshType = RefreshTypeCode.FullRefresh,
             refreshTypeName = "FULL_REFRESH",
-            deltaSql = body,
+            deltaSql = fullQuery,
             mvName = metaName(name),
             mvLocation = location
           )
@@ -246,11 +330,11 @@ object MvDryCompile {
           compiledSql = compiled.sql,
           mvName = writeTarget,
           mvLocation = location,
-          viewLogicalName = name.table,
+          viewLogicalName = compiled.maintenanceViewName(name.table),
           sourceTempViews = Map.empty,
           viewDeltaPath = viewDeltaPath,
           postProcess = sql => {
-            val translated = LptsSparkDialect.translate(sql)
+            val translated = LptsSparkDialect.translate(compiled.restoreMaintenanceViewName(sql, name.table))
             expressionBridge.markers.restore(translated)
           },
           sourceSchemas = qualSchemas.map { case (qual, schema) =>
@@ -280,7 +364,9 @@ object MvDryCompile {
           windowPartitionSingleDeleteMergeEnabled = FeatureGate.windowPartitionSingleDeleteMergeEnabled(spark)
         )
         .statements
-      expressionBridge.markers.requireAllSeen()
+      expressionBridge.markers.requireAllSeen(
+        excludePublicationHaving = classification.refreshType == RefreshTypeCode.AggregateHaving
+      )
       rewritten
     }
   }

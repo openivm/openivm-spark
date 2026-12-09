@@ -6,10 +6,11 @@ import java.time.LocalDate
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.types._
-import org.openivm.spark.common.{DeltaShape, ForeignKeyRelation, UniqueKey, WorkloadFacts}
+import org.openivm.spark.common.{DeltaShape, ForeignKeyRelation, SparkRefreshRewriter, UniqueKey, WorkloadFacts}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
@@ -190,6 +191,23 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       s"SELECT 'memory.main.openivm_data_$key', 'escaped''openivm_run_result_$key' " +
       "FROM openivm_data_mv JOIN openivm_delta_mv d ON true " +
       "JOIN openivm_run_result_mv r ON true JOIN memory.main.orders s ON true"
+  }
+
+  it should "normalize every native running-window stage and preserve its references" in {
+    val key = "__openivm_mv_6d656d6f7279_6d61696e_6d76_"
+    def program(view: String): String =
+      s"""CREATE OR REPLACE TEMP TABLE openivm_run_bounds_$view AS SELECT * FROM openivm_run_affected_$view;
+         |CREATE OR REPLACE TEMP TABLE openivm_run_suffix_$view AS SELECT * FROM openivm_run_state_$view;
+         |DROP TABLE IF EXISTS openivm_run_bounds_$view;""".stripMargin
+    OpenIvmCompiler.normalizeNativeViewObjects(program(key), key, "mv") shouldBe program("mv")
+  }
+
+  it should "restore only generated object names when a source column ends with the planning alias" in {
+    val alias    = "__openivm_planning_mv_0"
+    val column   = s"openivm_metric$alias"
+    val compiled = CompiledRefresh(2, "SIMPLE_PROJECTION", "", "", planningViewAlias = Some(alias))
+    compiled.restoreMaintenanceViewName(s"SELECT $column FROM openivm_delta_$alias", "sales") shouldBe
+      s"SELECT $column FROM openivm_delta_sales"
   }
 
   it should "preserve long escaped literals without overflowing the regex stack" in {
@@ -819,6 +837,20 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     result.sql should not be empty
   }
 
+  it should "keep a case-only target collision distinct from the source delta and restore the initial-load read" in {
+    val req = CompileRequest(
+      viewName = "SALES",
+      viewSql = "SELECT * FROM deployed.sales",
+      sources = Map("sales" -> salesSchema),
+      sourceQualifiedNames = Map("sales" -> "deployed.sales")
+    )
+    val result = sharedCompiler.compile(req)
+    result.refreshTypeName shouldBe "SIMPLE_PROJECTION"
+    result.initialLoadSql should include("deployed.sales")
+    result.sql should include("openivm_delta_sales")
+    result.sql should include(s"openivm_delta_${result.maintenanceViewName(req.viewName)}")
+  }
+
   it should "compile a view that joins two sources via qualified <db>.<table> names" in {
     val depts = StructType.fromDDL("dept_id INT, dept_name STRING")
     val emps  = StructType.fromDDL("emp_id INT, dept_id INT, name STRING")
@@ -1104,6 +1136,74 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     normalized should include(s"`a openivm_data_$key`")
     normalized should include("-- \"memory\".\"main\".\"openivm_data_" + key + "\"")
     normalized should include(s"/* openivm_delta_$key */")
+  }
+
+  it should "restore Spark expressions from native current-diff CTAS stages without changing legacy output" in {
+    val key     = "__openivm_mv_6d656d6f7279_6d61696e_6d76"
+    val markers = new SparkExpressionMarker(opaque = true)
+    val hash    = markers.encode(Seq("raw_key"), SparkExpressionMarker.Text)(args => s"SHA2(${args.head}, 256)")
+
+    def rewrite(create: String, current: String, affected: String): Seq[String] = {
+      markers.resetSeen()
+      val native = s"""$create $current AS
+                      |  SELECT $hash AS id FROM memory.main.sales;
+                      |$create $affected AS
+                      |  SELECT id FROM $current WHERE id <> 'openivm_current_${key}_123';
+                      |DROP TABLE IF EXISTS $affected;
+                      |DROP TABLE IF EXISTS $current;""".stripMargin
+      val result = SparkRefreshRewriter.rewrite(
+        compiledSql = OpenIvmCompiler.normalizeNativeViewObjects(native, key, "mv"),
+        mvName = TableIdentifier("mv"),
+        mvLocation = "/mv",
+        viewLogicalName = "mv",
+        sourceTempViews = Map.empty,
+        viewDeltaPath = "/delta",
+        postProcess = markers.restore
+      )
+      markers.requireAllSeen()
+      result.statements
+    }
+
+    val current  = s"openivm_current_$key"
+    val affected = s"openivm_affected_$key"
+    val legacy   = rewrite("CREATE OR REPLACE TEMP TABLE", current, affected)
+    legacy.head should include("SHA2(raw_key, 256)")
+    rewrite("CREATE TABLE", current, affected) shouldBe legacy
+    val qualified  = s"`memory`.`main`.`${current}_123`"
+    val persistent = rewrite("CREATE TABLE", qualified, s"`memory`.`main`.`${affected}_456`")
+    persistent shouldBe legacy
+  }
+
+  it should "normalize native stage definitions, references and drops to the same Spark local names" in {
+    val key       = "__openivm_mv_6d656d6f7279_6d61696e_6d76"
+    val affected  = s"`memory`.`main`.`openivm_affected_${key}_123`"
+    val recompute = s"openivm_recompute_${key}_456"
+    val snapshot  = s"memory.main.openivm_new_${key}_789"
+    val sql = s"""DROP TABLE IF EXISTS $affected;
+                 |CREATE TABLE $affected AS WITH keys AS (SELECT 1 AS k) SELECT k FROM keys;
+                 |CREATE TABLE $recompute AS SELECT a.k FROM $affected AS a;
+                 |CREATE TABLE $snapshot AS SELECT r.k FROM $recompute AS r;
+                 |DROP TABLE IF EXISTS $snapshot;
+                 |DROP TABLE $recompute;
+                 |DROP TABLE IF EXISTS $affected;""".stripMargin
+    SparkRefreshRewriter
+      .rewrite(
+        compiledSql = OpenIvmCompiler.normalizeNativeViewObjects(sql, key, "mv"),
+        mvName = TableIdentifier("mv"),
+        mvLocation = "/mv",
+        viewLogicalName = "mv",
+        sourceTempViews = Map.empty,
+        viewDeltaPath = "/delta"
+      )
+      .statements shouldBe Seq(
+      "DROP VIEW IF EXISTS `openivm_affected_mv`",
+      "CREATE OR REPLACE TEMPORARY VIEW openivm_affected_mv AS WITH keys AS (SELECT 1 AS k) SELECT k FROM keys",
+      "CREATE OR REPLACE TEMPORARY VIEW openivm_recompute_mv AS SELECT a.k FROM openivm_affected_mv AS a",
+      "CREATE OR REPLACE TEMPORARY VIEW openivm_new_mv AS SELECT r.k FROM openivm_recompute_mv AS r",
+      "DROP VIEW IF EXISTS `openivm_new_mv`",
+      "DROP VIEW IF EXISTS `openivm_recompute_mv`",
+      "DROP VIEW IF EXISTS `openivm_affected_mv`"
+    )
   }
 
   it should "leave unrelated qualified and non-suffix native-like identifiers unchanged" in {

@@ -1,5 +1,7 @@
 package org.openivm.spark.compiler
 
+import java.util.Locale
+
 /** Post-processor for the lpts/openivm-emitted refresh SQL. Applies
   * dialect-leak fixes for tokens openivm emits outside the lpts pipeline
   * (e.g. `generate_series`, `::TIMESTAMP` casts, interval literals).
@@ -124,6 +126,20 @@ object LptsSparkDialect {
 
   private val BareWhereParenRe = """(?i)WHERE\s+\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)""".r
 
+  private val MarkIdentifier = "(?:[a-z_][a-z0-9_$]*|`(?:``|[^`])+`)"
+  private val MarkColumn     = s"(?:$MarkIdentifier\\s*\\.\\s*)?$MarkIdentifier"
+  private val MarkCastType   = "[a-z_][a-z0-9_]*(?:\\s*\\(\\s*[0-9]+(?:\\s*,\\s*[0-9]+)?\\s*\\))?"
+  private val MarkOperand    = s"(?:$MarkColumn|(?:TRY_)?CAST\\s*\\(\\s*$MarkColumn\\s+AS\\s+$MarkCastType\\s*\\))"
+  private val BareMarkColumn = s"(?i)$MarkColumn".r.pattern
+  private val MarkOperandColumn = (
+    s"(?i)(?:(?:TRY_)?CAST\\s*\\(\\s*)?(?:($MarkIdentifier)\\s*\\.\\s*)?($MarkIdentifier)"
+  ).r.pattern
+  private val ScalarMarkJoin = (
+    "(?i)__mark_join_marker\\s+FROM\\s+(" + MarkIdentifier + ")\\s+JOIN\\s+BY\\s*\\(\\s*TYPE\\s+MARK\\s*\\)\\s+(" +
+      MarkIdentifier + ")\\s+ON\\s*\\(\\s*\\(\\s*(" + MarkOperand + ")\\s*\\)\\s*=\\s*\\(\\s*(" +
+      MarkOperand + ")\\s*\\)\\s*\\)(?=\\s*(?:[);]|$))"
+  ).r.pattern
+
   // ── Public API ───────────────────────────────────────────────────────────────
 
   /** Run all post-processing passes in order.
@@ -145,12 +161,14 @@ object LptsSparkDialect {
     val qualified   = SparkFunctionShimSql.rewriteQualifiedSystemIntervals(stripMaterializedCteHints(sql))
     val predicates  = rewriteWhereBooleanColumn(qualified)
     val unqualified = stripNativeBuiltinQualification(predicates)
-    val castTypes   = rewriteQuotedCastTypes(SparkFunctionShimSql.restorePositionalExtrema(unqualified))
+    val counts      = SparkFunctionShimSql.restoreCountIf(unqualified)
+    val castTypes   = rewriteQuotedCastTypes(SparkFunctionShimSql.restorePositionalExtrema(counts))
     val windows     = SparkFunctionShimSql.rewriteOffsetWindowFrames(castTypes)
     val operators   = rewriteNowTimestamp(rewriteLikeOperators(windows))
-    val offsets     = SparkFunctionShimSql.restoreWindowOffsetLiterals(operators)
-    val structs     = SparkFunctionShimSql.restoreStructMaxBy(offsets)
-    val functions   = rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(structs))
+    val offsets =
+      SparkFunctionShimSql.restoreRowsFrameLiterals(SparkFunctionShimSql.restoreWindowOffsetLiterals(operators))
+    val structs   = SparkFunctionShimSql.restoreStructAggregateInputs(SparkFunctionShimSql.restoreStructMaxBy(offsets))
+    val functions = rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(structs))
     val expressions = rewriteStructExtract(rewriteTimestampWithTimeZone(functions))
     val casts       = rewriteBareHugeIntCast(rewriteBareVarcharCast(rewritePostfixCasts(expressions)))
     val intervals = rewriteIntervalLiterals(
@@ -158,9 +176,55 @@ object LptsSparkDialect {
         SparkFunctionShimSql.rewriteNativeAddCalls(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
       )
     )
-    val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(intervals)))
+    val nativeCalls =
+      SparkFunctionShimSql.restoreNativeOperatorCalls(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
+    val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(nativeCalls)))
     val translated  = rewriteBareBackslashLiterals(rewriteTrimTwoArg(rewriteNativeInfinityAndTrim(identifiers)))
-    deduplicateAntiJoinProjectionInputs(rewriteParenthesizedBareWhere(translated))
+    deduplicateAntiJoinProjectionInputs(rewriteParenthesizedBareWhere(rewriteScalarMarkJoins(translated)))
+  }
+
+  private def localMarkOperand(operand: String, relation: String, qualify: Boolean): Option[String] = {
+    def identifierKey(identifier: String): String = {
+      val unquoted =
+        if (identifier.startsWith("`")) identifier.substring(1, identifier.length - 1).replace("``", "`")
+        else identifier
+      unquoted.toLowerCase(Locale.ROOT)
+    }
+    val column = MarkOperandColumn.matcher(operand)
+    if (!column.lookingAt()) None
+    else {
+      val qualifier = Option(column.group(1))
+      if (qualifier.exists(q => identifierKey(q) != identifierKey(relation))) None
+      // Do not let an unqualified subquery column bind to the outer relation.
+      else if (qualify && qualifier.isEmpty)
+        Some(operand.substring(0, column.start(2)) + relation + "." + operand.substring(column.start(2)))
+      else Some(operand)
+    }
+  }
+
+  /** Native scalar equality MARK joins from stored recompute queries express IN, not
+    * EXISTS: the mark can be NULL and duplicate matches must not multiply the left row.
+    */
+  private def rewriteScalarMarkJoins(sql: String): String = {
+    if (!sql.contains("__mark_join_marker")) return sql
+    val matcher = ScalarMarkJoin.matcher(sql)
+    SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      if (
+        sql.charAt(i) == '_' &&
+        (i == 0 || !(sql.charAt(i - 1).isLetterOrDigit || "_$.".contains(sql.charAt(i - 1)))) &&
+        matcher.region(i, sql.length).lookingAt()
+      ) {
+        val left      = matcher.group(1)
+        val right     = matcher.group(2)
+        val leftExpr  = matcher.group(3)
+        val rightExpr = matcher.group(4)
+        val qualify   = !BareMarkColumn.matcher(leftExpr).matches() || !BareMarkColumn.matcher(rightExpr).matches()
+        for {
+          leftKey  <- localMarkOperand(leftExpr, left, qualify)
+          rightKey <- localMarkOperand(rightExpr, right, qualify)
+        } yield matcher.end() -> s"($leftKey IN (SELECT $rightKey FROM $right)) AS __mark_join_marker FROM $left"
+      } else None
+    }
   }
 
   // Native SQL can request physical materialization for large generated CTEs.
@@ -360,8 +424,9 @@ object LptsSparkDialect {
     * alias named DATE remains an identifier, including inside subqueries.
     */
   private[compiler] def rewriteQuotedCastTypes(sql: String): String = {
-    val castStart  = "(?i)(?:TRY_)?CAST\\s*\\(".r.pattern.matcher(sql)
-    val castType   = "(?i)AS\\s+(?:([\"`])([A-Za-z][A-Za-z0-9_]*)\\1|(TIMESTAMP_US))(?=\\s*[()])".r.pattern.matcher(sql)
+    val castStart = "(?i)(?:TRY_)?CAST\\s*\\(".r.pattern.matcher(sql)
+    val castType =
+      "(?i)AS\\s+(?:([\"`])([A-Za-z][A-Za-z0-9_]*)\\1|(TIMESTAMP_US))(?=\\s*[()])".r.pattern.matcher(sql)
     var castParens = List.empty[Boolean]
     SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { index =>
       val boundary = index == 0 || !(sql.charAt(index - 1).isLetterOrDigit || sql.charAt(index - 1) == '_')

@@ -12,6 +12,42 @@ import org.scalatest.matchers.should.Matchers
 class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
   private val markerId = """'(__openivm_(?:row_local_)?expr_[0-9a-f]+_[0-9]+__)'""".r
 
+  "Spark expression prepass" should "remove only a bare partition-local sort on the result" in {
+    val body = "WITH q AS (SELECT id, amount FROM src) SELECT id, 'SORT BY' AS label FROM q"
+    val sort = "\nSORT /* only within partitions */ BY\n amount DESC NULLS LAST,\n id ASC"
+    val tail = "\n-- keep this comment"
+    SparkExpressionPrepass.prepare(body + sort + tail, caseSensitive = false).sql shouldBe (body + "\n" + tail)
+
+    val unchanged = Seq(
+      body + sort + " LIMIT 2",
+      body + sort + " LIMIT ALL",
+      body + sort + " OFFSET 1",
+      body + "\nORDER BY id",
+      "SELECT id FROM (SELECT id FROM src SORT BY id LIMIT 2)"
+    )
+    unchanged.foreach { sql =>
+      SparkExpressionPrepass.prepare(sql, caseSensitive = false).sql shouldBe sql
+    }
+
+    if (org.apache.spark.SPARK_VERSION.startsWith("4.")) {
+      val pipe = "FROM src |> /* pipe sorting is not an ordinary result clause */ SORT BY id"
+      SparkExpressionPrepass.prepare(pipe, caseSensitive = false).sql shouldBe pipe
+    }
+  }
+
+  "Spark expression prepass" should "render large STACK padding without expanding the SQL per row" in {
+    val spark = SparkSession.builder().master("local[1]").appName("StackPaddingSpec").getOrCreate()
+    try {
+      val query    = "SELECT g.x FROM (SELECT 1 AS id) t LATERAL VIEW STACK(1000000, t.id) g AS x"
+      val analyzed = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(analyzed))
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      restored should include("ARRAY_REPEAT(NAMED_STRUCT('col0', CAST(NULL AS INT)), 999999)")
+      restored.length should be < 1000
+    } finally spark.stop()
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
@@ -30,6 +66,15 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     queries.foreach { query =>
       SparkExpressionPrepass.prepare(query, caseSensitive = false).sql shouldBe query
     }
+  }
+
+  it should "fold literal date cutoffs without evaluating data-dependent date arithmetic" in {
+    val query =
+      "SELECT date_add(day, 1) FROM src WHERE day >= date_sub(date_add(CAST('2026-01-07' AS DATE), 1), 365)"
+    val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
+    prepared.sql should include("WHERE day >= DATE '2025-01-08'")
+    prepared.sql should include("__openivm_spark_expression")
+    prepared.sql should not include "date_sub"
   }
 
   it should "rewrite marked expressions duplicated by Catalyst only once" in {

@@ -4,13 +4,100 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 
+import io.delta.tables.DeltaTable
 import org.openivm.spark.commands.{CdfCreateSnapshots, CommandConcurrencyInjection}
-import org.openivm.spark.common.{ChangeWatermark, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeWatermark, FeatureGate, MvCatalog, RefreshTypeCode}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race") with CdfMode {
-  override protected def sparkMaster: String = "local[2]"
+  override protected def sparkMaster: String                 = "local[2]"
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+
+  it("keeps a source-free STRICT view unchanged on fresh and recovered CREATE paths") {
+    val body        = "SELECT CAST(0 AS INT) AS id UNION ALL SELECT id FROM VALUES (1), (2) AS t(id)"
+    val freshName   = "cdf_create_static_fresh"
+    val reusedName  = "cdf_create_static_reused"
+    val settingsKey = "_ivm_static_settings"
+    def create(name: String): Unit = {
+      sql(s"CREATE MATERIALIZED VIEW default.$name USING DELTA REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    }
+    def version(path: String): Long = DeltaTable.forPath(spark, path).history(1).select("version").head().getLong(0)
+
+    create(freshName)
+    val fresh        = MvCatalog.lookup(spark, TableIdentifier(freshName, Some("default"))).get
+    val freshVersion = fresh.lastVersion
+    refreshMv(s"default.$freshName")
+    val hashedName = "cdf_create_static_sha2"
+    val hashedBody = "SELECT SHA2(label, 256) AS id FROM VALUES ('one'), ('two') AS t(label)"
+    sql(s"CREATE MATERIALIZED VIEW $hashedName REFRESH POLICY INCREMENTAL STRICT AS $hashedBody").collect()
+    val hashed         = MvCatalog.lookup(spark, TableIdentifier(hashedName)).get
+    val binaryStyleKey = "spark.sql.binaryOutputStyle"
+    val originalStyle  = spark.conf.getOption(binaryStyleKey)
+    try {
+      spark.conf.set(binaryStyleKey, "UTF-8")
+      sql("SELECT CAST('2025-01-01' AS DATE)").collect()
+      refreshMv(s"default.$freshName")
+      refreshMv(hashedName)
+      assert(version(hashed.location) == hashed.lastVersion)
+      assertMvCorrect(hashedName, hashedBody)
+      val binary = "cdf_create_static_binary"
+      sql(s"CREATE MATERIALIZED VIEW $binary REFRESH POLICY INCREMENTAL STRICT AS SELECT named_struct('b', X'61') AS s")
+        .collect()
+      spark.conf.set(binaryStyleKey, "HEX")
+      val failure = intercept[IllegalStateException](refreshMv(binary))
+      assert(failure.getMessage.contains("static_settings_changed"))
+    } finally originalStyle.fold(spark.conf.unset(binaryStyleKey))(spark.conf.set(binaryStyleKey, _))
+    assert(version(fresh.location) == freshVersion)
+    assertMvCorrect(s"default.$freshName", body)
+
+    val committedProperties = DeltaTable
+      .forPath(spark, fresh.location)
+      .detail()
+      .select("properties")
+      .head()
+      .getAs[Map[String, String]]("properties")
+    val baseline       = committedProperties(settingsKey)
+    val sourceSnapshot = committedProperties(CdfCreateSnapshots.Property)
+    val location       = s"${spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")}/_ivm/views/default/$reusedName"
+    sql(
+      s"CREATE TABLE delta.`$location` USING DELTA " +
+        s"TBLPROPERTIES ('_ivm_create_watermarks_v1' = 'true', '$settingsKey' = '$baseline', " +
+        s"'${CdfCreateSnapshots.Property}' = '$sourceSnapshot') AS $body"
+    ).collect()
+    val reusedVersion = version(location)
+    create(reusedName)
+    refreshMv(s"default.$reusedName")
+    assert(version(location) == reusedVersion)
+    assertMvCorrect(s"default.$reusedName", body)
+
+    val zoneKey      = "spark.sql.session.timeZone"
+    val originalZone = spark.conf.get(zoneKey)
+    try {
+      spark.conf.set(zoneKey, if (originalZone == "America/Los_Angeles") "UTC" else "America/Los_Angeles")
+      val failure = intercept[IllegalStateException](refreshMv(s"default.$reusedName"))
+      assert(failure.getMessage.contains("static_settings_changed"))
+      assert(version(location) == reusedVersion)
+    } finally spark.conf.set(zoneKey, originalZone)
+  }
+
+  it("keeps a source-free STRICT window view unchanged across binary display settings") {
+    val name     = "cdf_create_static_window"
+    val body     = "SELECT ROW_NUMBER() OVER (ORDER BY id) AS rn FROM VALUES (1), (2) AS t(id)"
+    val key      = "spark.sql.binaryOutputStyle"
+    val original = spark.conf.getOption(key)
+    try {
+      spark.conf.set(key, "HEX")
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+      val meta = MvCatalog.lookup(spark, TableIdentifier(name)).get
+      spark.conf.set(key, "UTF-8")
+      refreshMv(name)
+      assert(
+        DeltaTable.forPath(spark, meta.location).history(1).select("version").head().getLong(0) == meta.lastVersion
+      )
+      assertMvCorrect(name, body)
+    } finally original.fold(spark.conf.unset(key))(spark.conf.set(key, _))
+  }
 
   it("observes CREATE data and its captured CDF baseline under an intervening commit") {
     sql("CREATE TABLE cdf_create_race_src (k INT) USING DELTA").collect()

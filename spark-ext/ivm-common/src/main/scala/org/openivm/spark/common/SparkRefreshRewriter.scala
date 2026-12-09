@@ -1288,7 +1288,7 @@ object SparkRefreshRewriter {
               } else {
                 rewriteAdditionalViewDeltaInsert(stmt, viewLogicalName, inputPath)
               }
-            Seq(rewritten)
+            Seq(rewriteSnapshotCascadeReads(rewritten, viewLogicalName, mvName))
           case StatementKind.ViewDeltaCompanion =>
             Seq(rewriteViewDeltaCompanion(stmt, viewLogicalName, mvName, inputPath))
           case StatementKind.MvMerge =>
@@ -1323,6 +1323,8 @@ object SparkRefreshRewriter {
             Seq(rewriteRunningWindowTempDrop(stmt, viewLogicalName))
           case StatementKind.GroupRecomputeAffectedCreate =>
             Seq(rewriteGroupRecomputeAffectedCreate(stmt, viewLogicalName, mvLocation, mvVersionBeforeRefresh))
+          case StatementKind.GroupRecomputeAffectedInsert =>
+            Seq(rewriteGroupRecomputeAffectedInsert(stmt, viewLogicalName, mvLocation))
           case StatementKind.GroupRecomputeAffectedDrop =>
             Seq(s"DROP VIEW IF EXISTS `openivm_affected_$viewLogicalName`")
           case StatementKind.NativeRefreshStageCreate =>
@@ -1507,6 +1509,7 @@ object SparkRefreshRewriter {
       case StatementKind.ScalarDeleteMv               => "scalar-delete-mv"
       case StatementKind.ScalarFullRecomputeInsert    => "scalar-full-recompute-insert"
       case StatementKind.GroupRecomputeAffectedCreate => "group-recompute-affected-create"
+      case StatementKind.GroupRecomputeAffectedInsert => "group-recompute-affected-insert"
       case StatementKind.GroupRecomputeAffectedDrop   => "group-recompute-affected-drop"
       case StatementKind.NativeRefreshStageCreate     => "native-refresh-stage-create"
       case StatementKind.NativeRefreshStageDrop       => "native-refresh-stage-drop"
@@ -1663,7 +1666,8 @@ object SparkRefreshRewriter {
 
     /** GROUP_RECOMPUTE (type 6) Statement E: drop the affected-keys scratch object.
       * `DROP TABLE IF EXISTS openivm_affected_<view>` → `DROP VIEW IF EXISTS …`. */
-    case object GroupRecomputeAffectedDrop extends StatementKind
+    case object GroupRecomputeAffectedInsert extends StatementKind
+    case object GroupRecomputeAffectedDrop   extends StatementKind
 
     /** DuckDB's indexed GROUP_RECOMPUTE path materialises surviving affected
       * rows, conditionally deletes stale rows, and applies `INSERT OR REPLACE`.
@@ -1754,17 +1758,25 @@ object SparkRefreshRewriter {
     case object Unknown                    extends StatementKind
   }
 
+  private val stageCreatePrefix = """(?i)^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP\s+)?TABLE\b""".r
+  private val stageCreate       = (stageCreatePrefix.regex + """\s+(\w+)\s+AS\b""").r
+  private val stageDrop         = """(?i)^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(\w+)$""".r
+
   private def classify(stmt: String, viewLogicalName: String): StatementKind = {
-    val upper             = stmt.toUpperCase.trim
-    val affectedKeysName  = s"OPENIVM_AFFECTED_${viewLogicalName.toUpperCase}"
-    val recomputeRowsName = s"OPENIVM_RECOMPUTE_${viewLogicalName.toUpperCase}"
-    val currentName       = s"OPENIVM_CURRENT_${viewLogicalName.toUpperCase}"
-    val oldSnapshotName   = s"OPENIVM_OLD_${viewLogicalName.toUpperCase}"
-    val newSnapshotName   = s"OPENIVM_NEW_${viewLogicalName.toUpperCase}"
-    val runTempPrefix     = "OPENIVM_RUN_"
-    val runTempViewSuffix = s"_${viewLogicalName.toUpperCase}"
-    val runResultName     = s"OPENIVM_RUN_RESULT_${viewLogicalName.toUpperCase}"
-    val compactName       = s"OPENIVM_OLD_COMPACT_${viewLogicalName.toUpperCase}"
+    val upper                               = stmt.toUpperCase.trim
+    lazy val createdStage                   = stageCreate.findFirstMatchIn(upper).map(_.group(1))
+    def createsStage(name: String): Boolean = createdStage.contains(name)
+    lazy val droppedStage                   = stageDrop.findFirstMatchIn(upper).map(_.group(1))
+    def dropsStage(name: String): Boolean   = droppedStage.contains(name)
+    val affectedKeysName                    = s"OPENIVM_AFFECTED_${viewLogicalName.toUpperCase}"
+    val recomputeRowsName                   = s"OPENIVM_RECOMPUTE_${viewLogicalName.toUpperCase}"
+    val currentName                         = s"OPENIVM_CURRENT_${viewLogicalName.toUpperCase}"
+    val oldSnapshotName                     = s"OPENIVM_OLD_${viewLogicalName.toUpperCase}"
+    val newSnapshotName                     = s"OPENIVM_NEW_${viewLogicalName.toUpperCase}"
+    val runTempPrefix                       = "OPENIVM_RUN_"
+    val runTempViewSuffix                   = s"_${viewLogicalName.toUpperCase}"
+    val runResultName                       = s"OPENIVM_RUN_RESULT_${viewLogicalName.toUpperCase}"
+    val compactName                         = s"OPENIVM_OLD_COMPACT_${viewLogicalName.toUpperCase}"
     // openivm-side compact_delta_view cleanup statements:
     //   1. CREATE TEMP TABLE openivm_old_compact_<view> AS SELECT ... FROM openivm_delta_<view> GROUP BY ...
     //   2. DELETE FROM openivm_delta_<view> WHERE ...
@@ -1786,30 +1798,27 @@ object SparkRefreshRewriter {
       StatementKind.NativeRefreshStageCreate
     } else if (NativeRefreshStageDrop.pattern.matcher(stmt).matches()) {
       StatementKind.NativeRefreshStageDrop
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $affectedKeysName")) {
+    } else if (createsStage(affectedKeysName)) {
       // GROUP_RECOMPUTE Statement B: TEMP TABLE materialising affected group keys.
       StatementKind.GroupRecomputeAffectedCreate
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $recomputeRowsName")) {
+    } else if (createsStage(recomputeRowsName)) {
       StatementKind.GroupRecomputeRowsCreate
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $currentName")) {
+    } else if (createsStage(currentName)) {
       StatementKind.CurrentSnapshotCreate
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $oldSnapshotName")) {
+    } else if (createsStage(oldSnapshotName)) {
       StatementKind.OldSnapshotCreate
-    } else if (upper.startsWith(s"CREATE OR REPLACE TEMP TABLE $newSnapshotName")) {
+    } else if (createsStage(newSnapshotName)) {
       StatementKind.NewSnapshotCreate
     } else if (upper.startsWith(s"DROP TABLE IF EXISTS $runTempPrefix") && upper.contains(runTempViewSuffix)) {
       StatementKind.RunningWindowTempDrop
-    } else if (upper.startsWith(s"DROP TABLE IF EXISTS $affectedKeysName")) {
+    } else if (dropsStage(affectedKeysName)) {
       // GROUP_RECOMPUTE Statement E: cleanup of the affected-keys scratch object.
       StatementKind.GroupRecomputeAffectedDrop
-    } else if (upper.startsWith(s"DROP TABLE IF EXISTS $recomputeRowsName")) {
+    } else if (dropsStage(recomputeRowsName)) {
       StatementKind.GroupRecomputeRowsDrop
-    } else if (upper.startsWith(s"DROP TABLE IF EXISTS $currentName")) {
+    } else if (dropsStage(currentName)) {
       StatementKind.CurrentSnapshotDrop
-    } else if (
-      upper.startsWith(s"DROP TABLE IF EXISTS $oldSnapshotName") ||
-      upper.startsWith(s"DROP TABLE IF EXISTS $newSnapshotName")
-    ) {
+    } else if (dropsStage(oldSnapshotName) || dropsStage(newSnapshotName)) {
       StatementKind.SnapshotDrop
     } else if (
       upper.contains(s"INSERT INTO OPENIVM_DELTA_${viewLogicalName.toUpperCase}") &&
@@ -1876,6 +1885,13 @@ object SparkRefreshRewriter {
       (upper.contains(" OPENIVM_RUN_FAST_") || upper.contains(s"FROM $runResultName"))
     ) {
       StatementKind.RunningWindowFastInsert
+    } else if (
+      upper.contains(s"INSERT INTO OPENIVM_DATA_${viewLogicalName.toUpperCase}") &&
+      upper.contains("AS OPENIVM_TGT") &&
+      nativeReadPattern(affectedKeysName).findFirstIn(stmt).isDefined
+    ) {
+      // Affected-key replacement reads the recompute query, not the downstream delta.
+      StatementKind.GroupRecomputeAffectedInsert
     } else if (
       upper.contains(s"INSERT INTO OPENIVM_DATA_${viewLogicalName.toUpperCase}") &&
       upper.contains("OPENIVM_RECOMPUTE") &&
@@ -3033,6 +3049,12 @@ object SparkRefreshRewriter {
     sql.length
   }
 
+  private val TimestampScanAlias =
+    """(?i)(?<![\w`])`?([a-z_]\w*+)`?\s*\(\s*`?(\w+_openivm_timestamp)`?(?:\s*,[^()]*+)?\)\s*AS\s*\(\s*SELECT\s+`?openivm_timestamp`?(?:\s*,[^()]*?)?\s+FROM\s+(?:(?:`?memory`?\.)?`?main`?\.)?`?openivm_delta_\w++`?(?![\w.`])""".r
+
+  private val TimestampScanReference =
+    """(?i)\s*`?([a-z_]\w*+)`?(?![\w.`])(?:\s+(?:AS\s+)?`?([a-z_]\w*+)`?(?![\w.`]))?""".r
+
   /** Strip `openivm_timestamp [op] <refresh horizon>` predicates that openivm
     * emits at the source-scan level.  The Spark-side staging catalog already
     * controls which staging Delta paths are visible, so the inner timestamp
@@ -3049,11 +3071,13 @@ object SparkRefreshRewriter {
     *      — strip only the `openivm_timestamp … AND ` prefix.
     */
   private[spark] def stripTimestampPredicate(sql: String): String = {
-    // The column can be optionally qualified with a table alias prefix
-    // (e.g. `d.openivm_timestamp` in the AGGREGATE_GROUP retract companion
-    // emitted by openivm when `force_view_delta_cascade=true`).
-    val column = "(?<![\\w`])(?:`?\\w++`?\\s*\\.\\s*)?`?openivm_timestamp`?"
-    val qcol   = "(?:\\(\\s*+" + column + "\\s*+\\)|" + column + ")"
+    def lower(value: String): String = value.toLowerCase(java.util.Locale.ROOT)
+    // Native affected-key CTEs alias the timestamp projected from the staging delta.
+    val timestampColumn = "(?:\\w+_)?openivm_timestamp"
+    val column          = "(?<![\\w`])(?:`?\\w++`?\\s*\\.\\s*)?`?" + timestampColumn + "`?"
+    val columnName =
+      ("(?i)(?<![\\w`])(?:`?(\\w++)`?\\s*\\.\\s*)?`?(" + timestampColumn + ")`?(?![\\w`])").r
+    val qcol = "(?:\\(\\s*+" + column + "\\s*+\\)|" + column + ")"
     val tsLiteral = "(?:'[^']*+'::\\s*+TIMESTAMP|TIMESTAMP\\s++'[^']*+'|" +
       "CAST\\s*+\\(\\s*+'[^']*+'\\s++AS\\s++TIMESTAMP\\s*+\\))"
     val metadataTable =
@@ -3116,11 +3140,64 @@ object SparkRefreshRewriter {
           java.util.Arrays.fill(protectedChars, start, i, true)
         } else i += 1
       }
+      lazy val nativeScans = TimestampScanAlias
+        .findAllMatchIn(input)
+        .filterNot(m => protectedChars(m.start))
+        .map(m => lower(m.group(1)) -> lower(m.group(2)))
+        .toMap
+      lazy val selectOffsets = selectKeywordOffsets(input)
+
+      def usesNativeScan(at: Int, qualifier: Option[String], name: String): Boolean = {
+        def referencesNative(reference: scala.util.matching.Regex.Match): Boolean = {
+          val relation = lower(reference.group(1))
+          val alias = Option(reference.group(2))
+            .filterNot(token => sqlClauseKeywords.contains(token.toUpperCase(java.util.Locale.ROOT)))
+            .fold(relation)(lower)
+          qualifier.forall(_ == alias) && nativeScans.get(relation).contains(name)
+        }
+
+        nativeScans.valuesIterator.contains(name) && selectOffsets.reverseIterator
+          .find(start => start < at && selectBlockEnd(input, start) > at)
+          .exists { start =>
+            val block = input.substring(start, selectBlockEnd(input, start))
+            topLevelSelectFromIdx(block, 0).exists { from =>
+              val relations = from + "FROM".length
+              val end       = findTopLevelSqlKeyword(block, relations, block.length, "WHERE").getOrElse(block.length)
+              val scope     = block.substring(relations, end)
+              qualifier match {
+                case None =>
+                  TimestampScanReference.findPrefixMatchOf(scope).exists { reference =>
+                    scope.substring(reference.end).trim.isEmpty && referencesNative(reference)
+                  }
+                case Some(_) =>
+                  def nativeAt(relStart: Int): Boolean =
+                    TimestampScanReference.findPrefixMatchOf(scope.substring(relStart)).exists(referencesNative)
+
+                  var found = nativeAt(0)
+                  scanSql(scope) { (idx, c, depth) =>
+                    if (!found && depth == 0) {
+                      if (c == ',') found = nativeAt(idx + 1)
+                      else if (isKeywordAt(scope, idx, "JOIN")) found = nativeAt(idx + "JOIN".length)
+                    }
+                  }
+                  found
+              }
+            }
+          }
+      }
       pattern.replaceAllIn(
         input,
         m =>
           java.util.regex.Matcher.quoteReplacement(
-            if (protectedChars(m.start)) m.matched else replacement
+            if (
+              protectedChars(m.start) ||
+              !columnName.findFirstMatchIn(m.matched).exists { matching =>
+                val name = lower(matching.group(2))
+                name == "openivm_timestamp" ||
+                usesNativeScan(m.start, Option(matching.group(1)).map(lower), name)
+              }
+            ) m.matched
+            else replacement
           )
       )
     }
@@ -4582,8 +4659,7 @@ object SparkRefreshRewriter {
   }
 
   private def rewriteCreateOrReplaceTempTableAsView(stmt: String): String =
-    """(?i)CREATE\s+OR\s+REPLACE\s+TEMP\s+TABLE""".r
-      .replaceFirstIn(stmt, "CREATE OR REPLACE TEMPORARY VIEW")
+    stageCreatePrefix.replaceFirstIn(stmt, "CREATE OR REPLACE TEMPORARY VIEW")
 
   /** Rewrite a WINDOW running-suffix `openivm_run_*` TEMP TABLE create.
     *
@@ -4665,6 +4741,26 @@ object SparkRefreshRewriter {
   private def replaceMvDataRef(stmt: String, viewLogicalName: String, mvRef: String): String = {
     val dataViewRe = ("(?i)\\bopenivm_data_" + java.util.regex.Pattern.quote(viewLogicalName) + "\\b").r
     dataViewRe.replaceAllIn(stmt, java.util.regex.Matcher.quoteReplacement(mvRef))
+  }
+
+  private def nativeReadPattern(name: String): scala.util.matching.Regex = {
+    val quoted = java.util.regex.Pattern.quote(name)
+    (s"(?i)\\bFROM\\s+(`$quoted`|$quoted)(?![\\w.$$`])").r
+  }
+
+  private def rewriteSnapshotCascadeReads(stmt: String, viewLogicalName: String, mvName: TableIdentifier): String = {
+    if (nativeReadPattern(s"openivm_old_$viewLogicalName").findFirstIn(stmt).isEmpty) return stmt
+    val matcher = nativeReadPattern(s"openivm_data_$viewLogicalName").pattern.matcher(stmt)
+    val target  = backtickMvName(mvName)
+    val out     = new StringBuilder
+    var last    = 0
+    scanSql(stmt) { (i, c, _) =>
+      if ((c == 'F' || c == 'f') && isKeywordAt(stmt, i, "FROM") && matcher.region(i, stmt.length).lookingAt()) {
+        out.append(stmt.substring(last, matcher.start(1))).append(target)
+        last = matcher.end()
+      }
+    }
+    if (last == 0) stmt else out.append(stmt.substring(last)).toString
   }
 
   private def rewriteRunningWindowTempDrop(stmt: String, viewLogicalName: String): String = {
@@ -4829,10 +4925,37 @@ object SparkRefreshRewriter {
       mvVersionBeforeRefresh: Option[Long]
   ): String =
     replaceMvDataRef(
-      rewriteSourceSnapshotCreate(stmt),
+      rewriteSourceSnapshotCreate(deduplicateCurrentDiffKeys(stmt)),
       viewLogicalName,
       deltaSnapshotRef(mvLocation, mvVersionBeforeRefresh)
     )
+
+  private val CurrentDiffKeySelect = "(?is)^.*?\\bAS\\s+SELECT\\s+DISTINCT\\s+".r
+  private val CurrentDiffRowAlias  = "(?i)\\)\\s+(?:AS\\s+)?`?openivm_changed`?\\s*;?\\s*$".r
+  private val BareCurrentDiffKey   = "(?:[A-Za-z_][A-Za-z0-9_]*|`(?:[^`]|``)+`)".r
+
+  private def deduplicateCurrentDiffKeys(stmt: String): String = {
+    if (CurrentDiffRowAlias.findFirstIn(stmt).isEmpty) return stmt
+    val start = CurrentDiffKeySelect.findPrefixMatchOf(stmt).map(_.end).getOrElse(return stmt)
+    val end   = findTopLevelSqlKeyword(stmt, start, stmt.length, "FROM").getOrElse(return stmt)
+    val keys  = splitTopLevelCsv(stmt.substring(start, end)).map(_.trim)
+    if (!keys.forall(key => BareCurrentDiffKey.pattern.matcher(key).matches())) return stmt
+    // Repeated key coordinates don't change DISTINCT or the downstream name-based predicates.
+    val seen = scala.collection.mutable.Set.empty[String]
+    val kept = keys.filter(key => seen.add(key.stripPrefix("`").stripSuffix("`").replace("``", "`")))
+    if (kept.size == keys.size) stmt
+    else stmt.substring(0, start) + kept.mkString(", ") + " " + stmt.substring(end)
+  }
+
+  private def rewriteGroupRecomputeAffectedInsert(
+      stmt: String,
+      viewLogicalName: String,
+      mvLocation: String
+  ): String = {
+    val target = deltaSnapshotRef(mvLocation, None)
+    val bound  = replaceMvDataRef(stmt, viewLogicalName, target)
+    rewriteExcludeAsExcept(rewriteMemoryMainPrefix(stripTimestampPredicate(bound)))
+  }
 
   /** Materialises the current rows for affected GROUP_RECOMPUTE keys as a
     * Spark temporary view. The native compiler uses a DuckDB TEMP TABLE here
@@ -5159,6 +5282,9 @@ object SparkRefreshRewriter {
     )
   }
 
+  private val BareEmptyDeltaInsert =
+    """(?is)^INSERT\s+INTO\s+openivm_delta_\w+\s*(?:\([^)]*\))?\s+SELECT\s+(.+)\s+WHERE\s+FALSE\s*$""".r
+
   /** Returns `true` if the compiled openivm SQL contains at least one
     * [[StatementKind.ViewDeltaInsert]] that reads from real staging data
     * (i.e. is NOT a bare `SELECT … WHERE false` empty-placeholder).
@@ -5193,9 +5319,12 @@ object SparkRefreshRewriter {
       val tail      = if (insertIdx >= 0) upper.substring(insertIdx + s"INSERT INTO $deltaTbl".length) else upper
       tail.contains(deltaTbl) || tail.contains(compactTbl)
     }
-    // A placeholder ends with `SELECT … WHERE false` (case-insensitive); a real
-    // delta ends with `SELECT * FROM <lastCte>` preceded by a CTE block.
-    realDeltaStmts.nonEmpty && !realDeltaStmts.forall(_.toUpperCase.contains("WHERE FALSE"))
+    realDeltaStmts.exists {
+      case BareEmptyDeltaInsert(selectList) =>
+        Seq("FROM", "WHERE", "UNION", "INTERSECT", "EXCEPT")
+          .exists(keyword => findTopLevelSqlKeyword(selectList, 0, selectList.length, keyword).nonEmpty)
+      case _ => true
+    }
   }
 
   /** Split SQL on `;` boundaries, respecting single-quoted string literals
