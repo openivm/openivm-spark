@@ -101,31 +101,48 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     }
     val epochDate = "(?i)(?:DATE\\s*'1970-01-01'|CAST\\s*\\(\\s*'1970-01-01'\\s+AS\\s+DATE\\s*\\))"
     val epochAdd  = s"(?i)(?:$epochDate|\\(\\s*$epochDate\\s*\\))\\s*\\+\\s*(\\(\\s*)?".r
-    def dateSeriesProjection(i: Int): Option[(Int, String)] = {
-      def date(arg: String): Option[String] =
+    def dateSeriesBounds(unnest: Call): Option[((String, String), (String, String))] = {
+      def date(arg: String): Option[(String, String)] =
         parseCall(arg, 0, "date_diff").filter(_.end == arg.length).collect {
-          case Call(_, Seq(unit, epoch, d)) if unit.equalsIgnoreCase("'day'") && epoch.matches(epochDate) => d
+          case Call(_, Seq(unit, epoch, d)) if unit.equalsIgnoreCase("'day'") && epoch.matches(epochDate) => d -> epoch
         }
-      val prefix = epochAdd.pattern.matcher(sql).region(i, sql.length)
-      if (!prefix.lookingAt()) return None
       for {
-        cast   <- parseCall(sql, prefix.end(), "cast")
-        body   <- cast.args.headOption if cast.args.size == 1
-        unnest <- parseCall(body, 0, "unnest") if unnest.args.size == 1
-        if body.substring(unnest.end).trim.matches("(?i)AS\\s+(?:INT|INTEGER)")
-        arg = unnest.args.head
+        arg <- unnest.args.headOption if unnest.args.size == 1
         seq <- parseCall(arg, 0, "sequence").orElse(parseCall(arg, 0, "generate_series"))
         if seq.end == arg.length && seq.args.size == 3
         lo <- date(seq.args.head)
         hi <- date(seq.args(1))
         if seq.args(2).matches("(?i)(?:1|CAST\\s*\\(\\s*1\\s+AS\\s+BIGINT\\s*\\))")
+      } yield lo -> hi
+    }
+    def dateSeriesProjection(i: Int): Option[(Int, String)] = {
+      val prefix = epochAdd.pattern.matcher(sql).region(i, sql.length)
+      if (!prefix.lookingAt()) return None
+      for {
+        cast   <- parseCall(sql, prefix.end(), "cast")
+        body   <- cast.args.headOption if cast.args.size == 1
+        unnest <- parseCall(body, 0, "unnest")
+        if body.substring(unnest.end).trim.matches("(?i)AS\\s+(?:INT|INTEGER)")
+        bounds <- dateSeriesBounds(unnest)
         end = if (prefix.group(1) == null) cast.end else sql.indexWhere(!_.isWhitespace, cast.end) + 1
         if end >= cast.end && (prefix.group(1) == null || sql.charAt(end - 1) == ')')
-      } yield end -> s"explode(sequence(${restore(lo)}, ${restore(hi)}, INTERVAL 1 DAY))"
+      } yield {
+        val ((lo, _), (hi, _)) = bounds
+        end -> s"explode(sequence(${restore(lo)}, ${restore(hi)}, INTERVAL 1 DAY))"
+      }
     }
+    def epochDaySeries(i: Int): Option[(Int, String)] =
+      for {
+        unnest <- parseCall(sql, i, "unnest")
+        bounds <- dateSeriesBounds(unnest)
+      } yield {
+        // LPTS may retain epoch arithmetic in a separate projection above UNNEST.
+        def days(bound: (String, String)): String = s"datediff(${restore(bound._1)}, ${bound._2})"
+        unnest.end -> s"explode(sequence(${days(bounds._1)}, ${days(bounds._2)}, 1))"
+      }
     val hasDateBounds = markers.valuesIterator.exists(_.result == DateBound)
     val out = SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      (if (dateSeries) dateSeriesProjection(i) else None)
+      (if (dateSeries) dateSeriesProjection(i).orElse(epochDaySeries(i)) else None)
         .orElse(
           (if (hasDateBounds) parseCall(sql, i, "unnest") else None)
             .flatMap { unnest =>

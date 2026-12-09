@@ -40,6 +40,17 @@ class SparkExpressionMarkerSpec extends AnyFlatSpec with Matchers {
       "SELECT (explode(sequence(start_date, end_date, INTERVAL 1 DAY))) AS day"
   }
 
+  it should "retain epoch-day output when native SQL projects the DATE separately" in {
+    val bridge = new SparkExpressionMarker(opaque = true)
+    bridge.dailyDateSeries("start_date", "end_date")
+    val epoch = "CAST('1970-01-01' AS DATE)"
+    val sql = s"SELECT unnest(sequence(date_diff('day', $epoch, start_date), " +
+      s"date_diff('day', $epoch, end_date), CAST(1 AS BIGINT)))"
+    bridge.restore(
+      sql
+    ) shouldBe s"SELECT explode(sequence(datediff(start_date, $epoch), datediff(end_date, $epoch), 1))"
+  }
+
   it should "restore date generator bounds and struct markers in the same program" in {
     val bridge       = new SparkExpressionMarker(opaque = true)
     val start        = bridge.encode(Seq("start_date"), DateBound)(_.head)
