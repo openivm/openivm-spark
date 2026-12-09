@@ -9218,6 +9218,51 @@ case class RefreshMaterializedViewCommand(
                       }
                   }
                 else None
+              val compositeKeys =
+                if (
+                  meta.refreshType == RefreshTypeCode.WindowPartition && propagation.requiresMvCdf &&
+                  !propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
+                  layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && cdfRebaselineReasons.isEmpty &&
+                  cdfChangeBatches.size == 1 && cdfChangeBatches.size == changeBatches.size &&
+                  FeatureGate.windowCascadeMergeEnabled(spark) && !windowStatementFastPath && !windowSuffixSafe &&
+                  boundedRankInsertSql.isEmpty && windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty
+                )
+                  WindowResultDiffProgram
+                    .compositeKeys(
+                      rewrittenSql.map(SparkRefreshRewriter.stripExecutionMarker),
+                      name.table,
+                      sqlIdent(mergeTargetId)
+                    )
+                    .flatMap { plan =>
+                      WindowActiveKeys
+                        .keysFromChangedWindowInput(
+                          spark,
+                          meta.querySql,
+                          meta.sourceTables,
+                          cdfChangeBatches.head.baseTable,
+                          plan.columns
+                        )
+                        .map(rows => plan -> rows)
+                    }
+                else None
+              val compositeMerge = compositeKeys.flatMap { case (plan, rows) =>
+                val target = spark.table(sqlIdent(mergeTargetId)).schema
+                if (
+                  !plan.columns
+                    .forall(k => target.fields.exists(f => f.name == k && f.dataType == rows.schema(k).dataType))
+                ) None
+                else
+                  Try(
+                    WindowActiveKeys.keyedReplaceMerge(
+                      sqlIdent(mergeTargetId),
+                      target,
+                      rows.schema,
+                      s"SELECT * FROM ${quoteCol(s"openivm_new_${name.table}")}",
+                      plan.view,
+                      plan.columns
+                    )
+                  ).toOption
+              }
               var windowCascadeMergePlan: Option[WindowCascadeMergePlan] = None
               val globalWindowSnapshotTarget =
                 if (windowSinglePassPlan.isDefined && rewrittenSql.exists(isWholeWindowDeleteSql(_, mergeTargetId)))
@@ -9810,6 +9855,16 @@ case class RefreshMaterializedViewCommand(
                     RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_keyed_merge'")
                   } else if (skipCdfWindowRefresh) {
                     logSkippedStmt(idx, "window_cdf_net_zero_skipped")
+                  } else if (compositeKeys.exists(_._1.index == idx)) {
+                    val (plan, rows) = compositeKeys.get
+                    rows.createOrReplaceTempView(plan.view)
+                    sourceSnapshotTempViews += plan.view
+                    profile.appendStep("window_derived_composite_keys", "", 0L)
+                  } else if (compositeMerge.isDefined && compositeKeys.exists(_._1.delete == idx)) {
+                    logSkippedStmt(idx, "window_composite_merge_replaces_delete")
+                  } else if (compositeMerge.isDefined && compositeKeys.exists(_._1.delete + 1 == idx)) {
+                    withPlanTimeBroadcastDisabled { executeCdfWindowWrite(compositeMerge.get, idx) }
+                    profile.appendStep("window_composite_merge", "cascade=cdf", 0L)
                   } else if (materializeWindowAffectedKeys) {
                     val shape = windowCascadeMergeShape.get
                     derivedWindowKeys match {

@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   ExprId,
   Expression,
   Literal,
+  NamedExpression,
   Not,
   PredicateHelper,
   SubqueryExpression
@@ -237,6 +238,91 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
     val decorrelated = if (hasNotExists) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
     projectKey(decorrelated, keys.head).map(plan => StreamingDatasetAccess.ofRows(spark, plan).distinct())
+  } catch { case NonFatal(_) => None }
+
+  /** A grouped window over row-local inputs and one changed fact source.
+    * Every changed output partition contains a group reached by one of that source's signed rows.
+    */
+  def keysFromChangedWindowInput(
+      spark: SparkSession,
+      querySql: String,
+      sources: Seq[String],
+      changed: String,
+      keys: Seq[String]
+  ): Option[DataFrame] = try {
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
+    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val resolver = spark.sessionState.conf.resolver
+    if (keys.isEmpty || MvDeterminism.varyingExpressions(root).nonEmpty) return None
+
+    def firstWindow(node: LogicalPlan): Option[Window] = node match {
+      case w: Window        => Some(w)
+      case p: Project       => firstWindow(p.child)
+      case a: SubqueryAlias => firstWindow(a.child)
+      case _                => None
+    }
+    val window    = firstWindow(root).getOrElse(return None)
+    val partition = window.partitionSpec.collect { case attr: Attribute => attr }
+    val inherited = keys.map { key =>
+      val out = root.output.filter(a => resolver(a.name, key))
+      if (out.size != 1) return None
+      val id = toWindow(window, root, out.head.exprId).getOrElse(return None)
+      partition.find(_.exprId == id).filter(a => CdfNetChangeGrouping.lossless(a.dataType)).getOrElse(return None)
+    }
+    def origin(columns: Seq[NamedExpression], attr: Attribute): Option[Attribute] =
+      columns.find(_.exprId == attr.exprId).flatMap {
+        case a: Attribute           => Some(a)
+        case Alias(a: Attribute, _) => Some(a)
+        case _                      => None
+      }
+    def beforeAggregate(node: LogicalPlan, attrs: Seq[Attribute]): Option[(LogicalPlan, Seq[Attribute])] = node match {
+      case a: Aggregate =>
+        val input = attrs.map(origin(a.aggregateExpressions, _)).flatten
+        if (input.size == attrs.size && input.forall(k => a.groupingExpressions.exists(_.semanticEquals(k))))
+          Some(a.child -> input)
+        else None
+      case p: Project =>
+        val input = attrs.map(origin(p.projectList, _)).flatten
+        if (input.size == attrs.size) beforeAggregate(p.child, input) else None
+      case a: SubqueryAlias => beforeAggregate(a.child, attrs)
+      case _                => None
+    }
+
+    def signed(node: LogicalPlan): Option[(LogicalPlan, Boolean)] = sourceOf(node) match {
+      case Some(source) if source == changed =>
+        AppendOnlyProjection.stagedInput(spark, node, Seq(source), appendOnly = false).map(_ -> true)
+      case Some(_)                                                         => Some(node -> false)
+      case None if node.expressions.exists(SubqueryExpression.hasSubquery) => None
+      case None =>
+        node match {
+          case p: Project       => signed(p.child).map { case (child, changed) => p.copy(child = child) -> changed }
+          case f: Filter        => signed(f.child).map { case (child, changed) => f.copy(child = child) -> changed }
+          case a: SubqueryAlias => signed(a.child).map { case (child, changed) => a.copy(child = child) -> changed }
+          case j: Join if j.joinType == Inner || j.joinType == LeftOuter =>
+            for {
+              left  <- signed(j.left)
+              right <- signed(j.right)
+              if !(left._2 && right._2) && !(right._2 && j.joinType == LeftOuter)
+            } yield j.copy(left = left._1, right = right._1) -> (left._2 || right._2)
+          case u: Union if !u.byName && !u.allowMissingCol =>
+            val children = u.children.map(signed)
+            if (children.exists(_.isEmpty)) None
+            else if (!children.flatten.exists(_._2)) Some(u -> false)
+            else
+              Some(u.copy(children = children.flatten.map {
+                case (child, true)  => child
+                case (child, false) => LocalRelation(child.output)
+              }) -> true)
+          case _ => None
+        }
+    }
+    for {
+      shape  <- beforeAggregate(window.child, inherited)
+      staged <- signed(shape._1) if staged._2
+    } yield {
+      val cols = shape._2.zip(keys).map { case (input, name) => Alias(input, name)() }
+      StreamingDatasetAccess.ofRows(spark, Distinct(Project(cols, staged._1)))
+    }
   } catch { case NonFatal(_) => None }
 
   private def analyze(
