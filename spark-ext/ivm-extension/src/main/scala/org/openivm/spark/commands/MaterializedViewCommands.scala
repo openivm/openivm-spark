@@ -8165,7 +8165,32 @@ case class RefreshMaterializedViewCommand(
                     .getOrElse(SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(1)))
                   val insert = s"INSERT INTO ${sqlIdent(mergeTargetId)} ($select) " +
                     s"SELECT $select FROM $delta WHERE openivm_multiplicity > 0"
-                  (stage, delete, insert, nested.map { case (r, _) => probeViewName -> r.keys })
+                  val atomic = nested
+                    .filter { _ =>
+                      !propagation.requiresDmlInterception && propagation.requiresMvCdf &&
+                      cdfRebaselineReasons.isEmpty && !filteredBackingCascade &&
+                      CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+                    }
+                    .map { _ =>
+                      val marker = quoteCol(s"${probeViewName}_insert")
+                      val tombstones = columns
+                        .map { column =>
+                          if (column == targetKey) s"openivm_left_key AS $column" else s"NULL AS $column"
+                        }
+                        .mkString(", ")
+                      val values = columns.map(c => s"d.$c").mkString(", ")
+                      // Each affected key has one delete marker. Replacement rows
+                      // never match the target, so the MERGE preserves duplicates.
+                      s"""MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (
+                       |WITH openivm_affected AS ($keys)
+                       |SELECT $tombstones, FALSE AS $marker FROM openivm_affected
+                       |UNION ALL
+                       |SELECT $select, TRUE AS $marker FROM ($current) AS current_rows
+                       |) AS d ON v.$targetKey <=> d.$targetKey AND NOT d.$marker
+                       |WHEN MATCHED THEN DELETE
+                       |WHEN NOT MATCHED AND d.$marker THEN INSERT ($select) VALUES ($values)""".stripMargin
+                    }
+                  (stage, delete, insert, nested.map { case (r, _) => probeViewName -> r.keys }, atomic)
                 }
               } else None
 
@@ -8346,16 +8371,23 @@ case class RefreshMaterializedViewCommand(
               }
               profile.appendStep("counted_distinct_writes", "", 0L)
             } else if (leftJoinRepair.isDefined) {
-              val (stage, delete, insert, probe) = leftJoinRepair.get
+              val (stage, delete, insert, probe, atomic) = leftJoinRepair.get
               probe.foreach { case (name, keys) => keys.createOrReplaceTempView(name) }
               try
                 withPlanTimeBroadcastDisabled {
-                  executeSqlAt(stage, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-affected-keys@1")
-                  executeSqlAt(delete, 1, sourceIndex = Some(1))
-                  executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
+                  atomic match {
+                    case Some(merge) =>
+                      executeSqlAt(merge, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-keyed-replace@1")
+                      cascadeProducedChanges = false
+                    case None =>
+                      executeSqlAt(stage, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-affected-keys@1")
+                      executeSqlAt(delete, 1, sourceIndex = Some(1))
+                      executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
+                  }
                 }
               finally probe.foreach { case (name, _) => spark.catalog.dropTempView(name) }
               profile.appendStep("left_join_affected_keys", if (probe.isDefined) "scope=nested" else "", 0L)
+              if (atomic.isDefined) profile.appendStep("left_join_keyed_replace", "cascade=cdf", 0L)
             } else if (meta.refreshType == RefreshTypeCode.SimpleProjection && rewritten.statements.nonEmpty) {
               // ── Scratch-CTAS fuse fast path ────────────────────────────────────
               //
