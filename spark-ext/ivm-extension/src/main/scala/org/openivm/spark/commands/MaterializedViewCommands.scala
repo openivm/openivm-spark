@@ -6738,9 +6738,18 @@ case class RefreshMaterializedViewCommand(
         (meta.refreshType == RefreshTypeCode.AggregateGroup || meta.refreshType == RefreshTypeCode.AggregateHaving ||
           (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)) &&
           provenTerminal
+      lazy val groupSnapshotMergeEnabled =
+        meta.refreshType == RefreshTypeCode.GroupRecompute &&
+          spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.terminalCurrentDiffMerge.enabled", false) &&
+          preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+          executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
+      lazy val cdfCurrentDiffMerge =
+        groupSnapshotMergeEnabled && !propagation.requiresDmlInterception && propagation.requiresMvCdf &&
+          cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
+          !filteredBackingCascade && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
       lazy val cacheTierFacts = WorkloadFacts(
         // Delta CDF supplies pre/post images to downstream consumers of these grouped aggregates.
-        forceViewDeltaCascade = !insertOnlyAggregate && !unconsumedCascade,
+        forceViewDeltaCascade = !insertOnlyAggregate && !unconsumedCascade && !cdfCurrentDiffMerge,
         runningWindowIncremental = FeatureGate.windowRunningIncrementalEnabled(spark),
         assumeInsertOnly = insertOnlyAggregate ||
           (FeatureGate.windowRunningIncrementalEnabled(spark) &&
@@ -8186,13 +8195,7 @@ case class RefreshMaterializedViewCommand(
 
             def terminalCurrentDiffMerge(): Option[String] =
               if (
-                spark.sparkContext.getConf.getBoolean(
-                  "spark.openivm.refresh.terminalCurrentDiffMerge.enabled",
-                  false
-                ) &&
-                meta.refreshType == RefreshTypeCode.GroupRecompute && unconsumedCascade &&
-                propagation.requiresDmlInterception && stateLag.isEmpty && layoutBatches.isEmpty &&
-                executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
+                groupSnapshotMergeEnabled && (cdfCurrentDiffMerge || (propagation.requiresDmlInterception && unconsumedCascade))
               ) {
                 SparkRefreshRewriter
                   .terminalCurrentDiff(rewritten.statements, mergeTargetId, name.table, meta.location, meta.lastVersion)
@@ -9547,7 +9550,11 @@ case class RefreshMaterializedViewCommand(
                   )
                 }
                 cascadeProducedChanges = false
-                profile.appendStep("terminal_current_diff_merge", "", 0L)
+                profile.appendStep(
+                  "terminal_current_diff_merge",
+                  if (propagation.requiresMvCdf) "cascade=cdf" else "",
+                  0L
+                )
               } else
                 rewritten.statements.zipWithIndex.foreach { case (stmt, idx) =>
                   val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
