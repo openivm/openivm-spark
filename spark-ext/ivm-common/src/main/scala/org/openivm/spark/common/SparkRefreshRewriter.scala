@@ -776,7 +776,7 @@ object SparkRefreshRewriter {
       view: String,
       path: String,
       version: Long
-  ): Option[(RecomputeSnapshot, Seq[String])] = {
+  ): Option[(RecomputeSnapshot, Seq[String], String)] = {
     import java.util.regex.Pattern.quote
     def ref(name: String): String = s"(?:${quote(name)}|${quote(s"`${name.replace("`", "``")}`")})"
     def normalize(sql: String): String = stripExecutionMarker(sql).trim
@@ -818,7 +818,7 @@ object SparkRefreshRewriter {
           csv.split(",").map(k => unquote(k.trim)).toSeq != keys ||
           !insertShape.pattern.matcher(insert).matches()
         ) None
-        else Some(snapshot -> keys)
+        else Some((snapshot, keys, affected))
       case _ => None
     }
   }
