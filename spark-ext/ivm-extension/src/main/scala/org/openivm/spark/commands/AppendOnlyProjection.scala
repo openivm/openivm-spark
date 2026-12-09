@@ -7,9 +7,11 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
   AttributeMap,
+  CurrentDate,
   Expression,
   Explode,
   Generator,
+  Literal,
   NamedExpression,
   SubqueryExpression
 }
@@ -32,6 +34,9 @@ import org.apache.spark.sql.types.DecimalType
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{ChangeBatch, MvProjectionSource, StagingChangeBatch, StagingDelta, StagingDeltaView}
 import org.openivm.spark.parser.SparkParserCompat
+
+import java.time.{LocalDate, ZoneId}
+import org.apache.spark.sql.types.DateType
 
 import scala.util.control.NonFatal
 
@@ -384,6 +389,57 @@ private[commands] object AppendOnlyProjection {
   } catch {
     case NonFatal(_) => None
   }
+
+  final case class DateSnapshot(day: Int, zone: String, settings: String) {
+    def atVersion(version: Long, sourceVersion: Long, sourceId: String): String =
+      s"$version:$sourceVersion:$sourceId:$day:$settings"
+    def stillToday: Boolean = LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay == day
+  }
+
+  val DateSnapshotKey = "_ivm_calendar_append_snapshot"
+
+  def dateSnapshot(spark: SparkSession): DateSnapshot = {
+    val zone = spark.sessionState.conf.sessionLocalTimeZone
+    DateSnapshot(
+      LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay.toInt,
+      zone,
+      FullSourceSnapshot.settings(spark)
+    )
+  }
+
+  /** Allow CURRENT_DATE only in a row-local predicate whose day can be replayed. */
+  def dateFilteredPlan(
+      spark: SparkSession,
+      query: LogicalPlan,
+      source: String,
+      date: DateSnapshot
+  ): Option[LogicalPlan] = {
+    var found = false
+    val fixed = query.transformDown { case filter: Filter =>
+      filter.copy(condition = filter.condition.transform {
+        case current: CurrentDate if current.timeZoneId.forall(_ == date.zone) =>
+          found = true
+          Literal(date.day, DateType)
+      })
+    }
+    if (
+      found && MvDeterminism.varyingExpressions(fixed).isEmpty &&
+      !fixed.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+    ) replaceSource(spark, fixed, source)(Some(_))
+    else None
+  }
+
+  def projectDateAppends(
+      spark: SparkSession,
+      fixed: LogicalPlan,
+      source: String,
+      inserts: DataFrame
+  ): Option[DataFrame] =
+    replaceSource(spark, fixed, source) { leaf =>
+      val input       = inserts.select(leaf.output.map(a => inserts.col(quoteIdent(a.name))): _*)
+      val replacement = input.queryExecution.analyzed
+      if (replacement.output.map(_.dataType) == leaf.output.map(_.dataType)) Some(replacement) else None
+    }.map(StreamingDatasetAccess.ofRows(spark, _))
 
   private def replaceSource(spark: SparkSession, plan: LogicalPlan, source: String)(
       replacement: LogicalPlan => Option[LogicalPlan]

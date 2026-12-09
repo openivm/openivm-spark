@@ -98,7 +98,7 @@ private[commands] object FullSourceSnapshot {
   /** A user-defined function, or a value Spark reads from the session rather than from a source: its
     * current catalog, namespace or user, or a session variable (`VariableReference`, Spark 4 only).
     */
-  private def changesWithoutCommit(expression: Expression): Boolean = expression match {
+  def changesWithoutCommit(expression: Expression): Boolean = expression match {
     case _: UserDefinedExpression | _: CurrentCatalog | _: CurrentDatabase | _: CurrentUser => true
     case other => other.getClass.getSimpleName == "VariableReference"
   }
