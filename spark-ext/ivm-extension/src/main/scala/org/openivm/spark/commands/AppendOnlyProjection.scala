@@ -16,11 +16,13 @@ import org.apache.spark.sql.catalyst.expressions.{
   SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
   Filter,
   Generate,
+  Join,
   LogicalPlan,
   Project,
   SubqueryAlias,
@@ -429,33 +431,47 @@ private[commands] object AppendOnlyProjection {
     else None
   }
 
-  def projectDateAppends(
+  def projectCdfAppends(
       spark: SparkSession,
-      fixed: LogicalPlan,
+      query: LogicalPlan,
       source: String,
-      inserts: DataFrame
-  ): Option[DataFrame] =
-    replaceSource(spark, fixed, source) { leaf =>
-      val input       = inserts.select(leaf.output.map(a => inserts.col(quoteIdent(a.name))): _*)
-      val replacement = input.queryExecution.analyzed
+      rows: DataFrame,
+      lockedLookups: Seq[String] = Seq.empty
+  ): Option[DataFrame] = {
+    val lookupOf = WindowRefreshSources.resolve(spark, lockedLookups).getOrElse(return None)
+    def fixedLookup(plan: LogicalPlan): Boolean = lookupOf(plan).isDefined || (plan match {
+      case p: Project       => p.projectList.forall(rowLocal) && fixedLookup(p.child)
+      case f: Filter        => rowLocal(f.condition) && fixedLookup(f.child)
+      case a: SubqueryAlias => fixedLookup(a.child)
+      case _                => false
+    })
+    replaceSource(spark, InlineCTE(alwaysInline = true)(query), source, fixedLookup) { leaf =>
+      val replacement = rows.select(leaf.output.map(a => rows.col(quoteIdent(a.name))): _*).queryExecution.analyzed
       if (replacement.output.map(_.dataType) == leaf.output.map(_.dataType)) Some(replacement) else None
     }.map(StreamingDatasetAccess.ofRows(spark, _))
+  }
 
-  private def replaceSource(spark: SparkSession, plan: LogicalPlan, source: String)(
-      replacement: LogicalPlan => Option[LogicalPlan]
-  ): Option[LogicalPlan] = {
+  private def replaceSource(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      source: String,
+      fixedLookup: LogicalPlan => Boolean = _ => false
+  )(replacement: LogicalPlan => Option[LogicalPlan]): Option[LogicalPlan] = {
     val sourceId = spark.sessionState.sqlParser.parseTableIdentifier(source)
     val resolve  = spark.sessionState.conf.resolver
-    rewriteInputs(plan, allowUnion = false) { leaf =>
+    rewriteInputs(plan, allowUnion = false, fixedLookup = fixedLookup) { leaf =>
       physicalTable(leaf)
         .filter(id => id.database == sourceId.database && resolve(id.table, sourceId.table))
         .flatMap(_ => replacement(leaf))
     }
   }
 
-  private def rewriteInputs(plan: LogicalPlan, allowUnion: Boolean, allowExplode: Boolean = false)(
-      replacement: LogicalPlan => Option[LogicalPlan]
-  ): Option[LogicalPlan] = {
+  private def rewriteInputs(
+      plan: LogicalPlan,
+      allowUnion: Boolean,
+      allowExplode: Boolean = false,
+      fixedLookup: LogicalPlan => Boolean = _ => false
+  )(replacement: LogicalPlan => Option[LogicalPlan]): Option[LogicalPlan] = {
     def replace(node: LogicalPlan): Option[LogicalPlan] = node match {
       case p: Project if p.projectList.forall(rowLocal) =>
         replace(p.child).map { child =>
@@ -477,6 +493,14 @@ private[commands] object AppendOnlyProjection {
           val visible = generated.requiredChildOutput.take(g.requiredChildOutput.size) ++
             generated.output.takeRight(g.generatorOutput.size)
           Project(visible ++ child.output.drop(g.child.output.size), generated)
+        }
+      case j: Join
+          if (j.joinType == LeftOuter || j.joinType == Inner) &&
+            fixedLookup(j.right) && j.condition.forall(rowLocal) =>
+        replace(j.left).map { left =>
+          val bindings  = AttributeMap(j.left.output.zip(left.output))
+          val condition = j.condition.map(_.transform { case a: Attribute => bindings.getOrElse(a, a) })
+          j.copy(left = left, condition = condition)
         }
       case alias: SubqueryAlias => replace(alias.child).map(child => alias.copy(child = child))
       case union: Union if allowUnion && !union.byName && !union.allowMissingCol =>
