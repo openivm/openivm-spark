@@ -7265,6 +7265,12 @@ case class RefreshMaterializedViewCommand(
       val safeMvName    = metaName(name).replace(".", "_").replace(" ", "_")
       val viewDeltaPath = s"$warehouse/_ivm/view_deltas/$safeMvName/${java.util.UUID.randomUUID()}"
       preparedSourceAdvance.foreach(_.trackPath(viewDeltaPath))
+      // Delta caches the log of every path it opens, with the latest snapshot and through it this
+      // refresh's session. Paths named for one refresh are never opened by a later refresh of this
+      // view, so their logs are dropped from that cache once this refresh no longer reads them.
+      def forgetDeltaLog(pathStr: String): Unit =
+        try DeltaLog.invalidateCache(spark, new Path(pathStr))
+        catch { case NonFatal(_) => () }
 
       val byTable            = changeBatches.groupBy(_.baseTable)
       val tempViewShortNames = scala.collection.mutable.ArrayBuffer[String]()
@@ -7733,12 +7739,14 @@ case class RefreshMaterializedViewCommand(
             else rewrittenLiteral
 
           var preserveViewDeltaOnFailure = false
-          def deletePathIfExists(pathStr: String): Unit =
+          def deletePathIfExists(pathStr: String): Unit = {
             try {
               val hadoopPath = new Path(pathStr)
               val fs         = hadoopPath.getFileSystem(spark.sessionState.newHadoopConf())
               if (fs.exists(hadoopPath)) fs.delete(hadoopPath, /* recursive = */ true)
             } catch { case _: Throwable => () }
+            forgetDeltaLog(pathStr)
+          }
 
           val recomputeSnapshotPaths = scala.collection.mutable.ArrayBuffer.empty[String]
           preparedSourceAdvance.foreach(_.begin(spark, meta.copy(properties = refreshProperties)))
@@ -10197,6 +10205,8 @@ case class RefreshMaterializedViewCommand(
             changeBatches.size
           )
         } finally {
+          // A later reader of a kept view delta (a downstream cascade) reopens its log from disk.
+          forgetDeltaLog(viewDeltaPath)
           sourceSnapshotTempViews.foreach { tempName =>
             try spark.catalog.dropTempView(tempName)
             catch { case _: Throwable => () }

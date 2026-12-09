@@ -12,6 +12,8 @@ package org.apache.spark.sql.openivm
 
 import org.apache.spark.sql.SparkSession
 
+import scala.util.control.NonFatal
+
 object SparkSessionAccess {
 
   /** Returns a cloned SparkSession that shares this one's SparkContext and
@@ -49,12 +51,30 @@ object SparkSessionAccess {
   }
 
   /** Clone `spark`, install the clone as the active session for this thread,
-    * and run `body` with that isolated session.
+    * and run `body` with that isolated session. The clone's temporary views are
+    * forgotten when `body` ends (see [[releaseTempViews]]).
     */
   def withIsolatedSession[A](spark: SparkSession)(body: SparkSession => A): A = {
     val cloned = cloneSession(spark)
-    withActiveSession(cloned) {
-      body(cloned)
-    }
+    try
+      withActiveSession(cloned) {
+        body(cloned)
+      }
+    finally releaseTempViews(cloned)
   }
+
+  /** Remove every temporary view name from a discarded clone.
+    *
+    * A clone outlives its operation: pool threads started under it inherit it as
+    * their active session, and Delta snapshots loaded under it keep it as their
+    * session. A view still registered in it would keep its plan alive, and with
+    * it the snapshots that plan read and the sessions those snapshots hold, whose
+    * own views hold earlier snapshots and sessions. Only the clone's name map
+    * changes: the caller's views and the shared cache are untouched.
+    */
+  private def releaseTempViews(cloned: SparkSession): Unit =
+    try {
+      val catalog = cloned.sessionState.catalog
+      catalog.listLocalTempViews("*").foreach(view => catalog.dropTempView(view.table))
+    } catch { case NonFatal(_) => () }
 }
