@@ -21,4 +21,29 @@ class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-k
     repair.targetKey shouldBe "id"
     repair.keys.collect().toSeq.map(_.getInt(0)) shouldBe Seq(1)
   }
+
+  it("cancels changes to unused repeated lookup columns without losing signed-zero changes or duplicate retractions") {
+    sql("CREATE TABLE incidents (id INT, owner INT, resolver INT) USING DELTA")
+    sql("CREATE TABLE owners (id INT, display STRING, weight DOUBLE, note STRING) USING DELTA")
+    sql("INSERT INTO incidents VALUES (10, 1, 0), (20, 2, 0), (30, 0, 3), (40, 4, 0)")
+    sql("CREATE MATERIALIZED VIEW incident_input REFRESH POLICY FULL AS SELECT * FROM incidents")
+    sql("""CREATE TEMP VIEW openivm_delta_owners AS
+          |SELECT * FROM VALUES
+          |  (1, 'same', 1D, 'old', -1), (1, 'same', 1D, 'new', 1),
+          |  (2, 'two', 1D, 'one of the duplicates', -1),
+          |  (3, 'three', CAST('0.0' AS DOUBLE), 'old', -1),
+          |  (3, 'three', CAST('-0.0' AS DOUBLE), 'new', 1),
+          |  (4, 'old display', 1D, NULL, -1), (4, 'new display', 1D, NULL, 1)
+          |AS changes(id, display, weight, note, openivm_multiplicity)""".stripMargin)
+    val query = """SELECT i.id, o.display, r.weight
+          |FROM incident_input i
+          |LEFT JOIN owners o ON COALESCE(i.owner, 0) = o.id
+          |LEFT JOIN owners r ON COALESCE(i.resolver, 0) = r.id""".stripMargin
+    val sources  = Seq("default.incident_input", "default.owners")
+    val compiled = LeftJoinRepairSource("", None, "openivm_affected")
+    val repair = NestedLeftJoinAffectedKeys
+      .derive(spark, query, sources, Set(sources(1)), compiled, isCdf = true, lookupRetractions = Set(sources(1)))
+      .get
+    repair.keys.collect().toSeq.map(_.getInt(0)).toSet shouldBe Set(20, 30, 40)
+  }
 }
