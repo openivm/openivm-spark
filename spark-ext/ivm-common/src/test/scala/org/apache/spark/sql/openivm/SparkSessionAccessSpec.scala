@@ -73,6 +73,28 @@ class SparkSessionAccessSpec extends AnyFunSpec with Matchers with BeforeAndAfte
       }
       session.catalog.tableExists("isolated_only") shouldBe false
     }
+    it("forgets the clone's temporary views when the operation ends, even when it fails") {
+      val session = spark.newSession()
+      session.sql("SELECT 1 AS value").createOrReplaceTempView("kept_by_caller")
+      session.catalog.cacheTable("kept_by_caller")
+      var finished: SparkSession = null
+      SparkSessionAccess.withIsolatedSession(session) { clone =>
+        clone.sql("SELECT 2 AS value").createOrReplaceTempView("clone_only")
+        finished = clone
+      }
+      var failed: SparkSession = null
+      intercept[IllegalStateException] {
+        SparkSessionAccess.withIsolatedSession(session) { clone =>
+          clone.sql("SELECT 3 AS value").createOrReplaceTempView("clone_only")
+          failed = clone
+          throw new IllegalStateException("operation failed")
+        }
+      }
+      Seq(finished, failed).foreach(_.sessionState.catalog.listLocalTempViews("*") shouldBe empty)
+      session.sql("SELECT * FROM kept_by_caller").collect().head.getInt(0) shouldBe 1
+      session.catalog.isCached("kept_by_caller") shouldBe true
+      session.catalog.uncacheTable("kept_by_caller")
+    }
   }
 }
 
