@@ -123,8 +123,23 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       if (active(base.source))
         Seq(s"SELECT ${quote(key)} AS openivm_left_key FROM ${delta(base.source)}")
       else Seq.empty
+    val activeLookups = right.filter(lookup => active(lookup._1))
+    // A lookup can supply the preserved key directly. The remaining lookup
+    // predicates still run when rebuilding that key's complete row bag.
+    val directLookups = activeLookups.flatMap { case (source, terms) =>
+      terms
+        .find(term =>
+          resolver(term.left.name, key) && term.left.dataType == term.right.dataType &&
+            CdfNetChangeGrouping.lossless(term.left.dataType)
+        )
+        .map { term =>
+          val column = quote(term.right.name)
+          val filter = if (term.nullSafe) "" else s" WHERE $column IS NOT NULL"
+          source -> s"SELECT $column AS openivm_left_key FROM ${delta(source)}$filter"
+        }
+    }.toMap
     // Lookups with the same preserved key tuple share one scan of the preserved source.
-    val byKey = right.filter(lookup => active(lookup._1)).groupBy { case (_, terms) =>
+    val byKey = activeLookups.filterNot(lookup => directLookups.contains(lookup._1)).groupBy { case (_, terms) =>
       terms.map(term => (term.left.name, term.right.dataType, term.nullSafe))
     }
     val dependent = byKey.values.toSeq.sortBy(_.head._1).map { matching =>
@@ -147,7 +162,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
          |FROM ${compiled.relation} AS openivm_key_base
          |LEFT SEMI JOIN ($deltaKeys) AS openivm_key_delta ON $predicate""".stripMargin
     }
-    val arms = direct ++ dependent
+    val arms = direct ++ activeLookups.flatMap(lookup => directLookups.get(lookup._1)) ++ dependent
     if (arms.isEmpty) None
     else Some(s"SELECT DISTINCT openivm_left_key FROM (${arms.mkString("\nUNION ALL\n")}) openivm_affected_rows")
   } catch {
