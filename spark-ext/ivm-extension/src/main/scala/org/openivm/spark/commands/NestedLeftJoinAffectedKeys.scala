@@ -21,7 +21,13 @@ import org.openivm.spark.common.{
 import scala.util.control.NonFatal
 
 private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with Logging {
-  final case class Repair(baseKey: String, targetKey: String, keys: DataFrame, compactedLookups: Boolean)
+  final case class Repair(
+      baseKey: String,
+      targetKey: String,
+      keys: DataFrame,
+      compactedLookups: Boolean,
+      sharedLookupProbe: Boolean
+  )
 
   def derive(
       spark: SparkSession,
@@ -242,10 +248,63 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       } else Project(Seq(key), replaceLookup(node, source))
     }
 
+    // Consecutive aliases of one lookup can share a semi join. Additional left
+    // joins in the run cannot change an earlier probe key or remove its row.
+    def repeatedLookup(
+        outer: Join,
+        key: Attribute,
+        source: String
+    ): Option[(LogicalPlan, Attribute, LogicalPlan)] = {
+      val run = Iterator
+        .iterate(Option(outer))(
+          _.flatMap(j =>
+            j.left match {
+              case child: Join if lookup(child.right).contains(source) => Some(child)
+              case _                                                   => None
+            }
+          )
+        )
+        .takeWhile(_.isDefined)
+        .flatten
+        .toVector
+      if (run.size < 2) return None
+      val prefix    = run.last.left
+      val prefixKey = prefix.output.find(_.exprId == key.exprId).getOrElse(return None)
+      val right     = outer.right
+      val pairs = run.map { join =>
+        if (!right.sameResult(join.right)) return None
+        val (leftExpr, rightAttr) = join.condition match {
+          case Some(EqualTo(leftExpr, rightAttr: Attribute)) if join.right.outputSet.contains(rightAttr) =>
+            leftExpr -> rightAttr
+          case Some(EqualTo(rightAttr: Attribute, leftExpr)) if join.right.outputSet.contains(rightAttr) =>
+            leftExpr -> rightAttr
+          case _ => return None
+        }
+        if (!leftExpr.references.subsetOf(prefix.outputSet) || leftExpr.dataType != rightAttr.dataType)
+          return None
+        leftExpr -> join.right.output.indexWhere(_.exprId == rightAttr.exprId)
+      }
+      val rightIndex = pairs.head._2
+      if (rightIndex < 0 || !pairs.forall(_._2 == rightIndex)) return None
+      val left      = prune(prefix, AttributeSet(pairs.flatMap(_._1.references) :+ prefixKey))
+      val lookupKey = right.output(rightIndex)
+      val roleKey   = AttributeReference("openivm_lookup_role_key", lookupKey.dataType)()
+      val expanded  = Generate(Explode(CreateArray(pairs.map(_._1))), Nil, false, None, Seq(roleKey), left)
+      val affected = Join(
+        expanded,
+        replaceLookup(right, source),
+        LeftSemi,
+        Some(EqualTo(roleKey, lookupKey)),
+        JoinHint.NONE
+      )
+      Some((prefix, prefixKey, Project(Seq(prefixKey), affected)))
+    }
+
     // If an earlier source changed a key, its own probe already covers that key.
     // For every other key, the current preserved input equals the previous one.
     // Matching either signed image against the current prefix therefore covers
     // both new matches and matches that disappear after a lookup update.
+    var sharedLookupProbe = false
     def probes(node: LogicalPlan, key: Attribute): Seq[LogicalPlan] = sourceOf(node) match {
       case Some(source) if active(source) => Seq(baseProbe(node, key, source))
       case Some(_)                        => Seq.empty
@@ -254,6 +313,14 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           case join: Join =>
             val source  = lookup(join.right).get
             val leftKey = join.left.output.find(_.exprId == key.exprId).get
+            if (isCdf && active(source)) {
+              repeatedLookup(join, key, source) match {
+                case Some((prefix, prefixKey, probe)) =>
+                  sharedLookupProbe = true
+                  return probes(prefix, prefixKey) :+ probe
+                case None =>
+              }
+            }
             val current = if (active(source)) {
               val left = prune(join.left, (join.condition.get.references + leftKey).intersect(join.left.outputSet))
               Seq(
@@ -279,7 +346,15 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     else {
       val rows = if (arms.size == 1) arms.head else Union(arms)
       val keys = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(rows))
-      Some(Repair(baseKey.name, targetKey.name, StreamingDatasetAccess.ofRows(spark, keys), compactedLookups.nonEmpty))
+      Some(
+        Repair(
+          baseKey.name,
+          targetKey.name,
+          StreamingDatasetAccess.ofRows(spark, keys),
+          compactedLookups.nonEmpty,
+          sharedLookupProbe
+        )
+      )
     }
   } catch {
     case NonFatal(error) =>

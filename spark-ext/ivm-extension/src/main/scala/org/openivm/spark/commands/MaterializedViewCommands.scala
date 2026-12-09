@@ -8488,6 +8488,8 @@ case class RefreshMaterializedViewCommand(
                   val probeViewName = s"openivm_left_join_probe_${UUID.randomUUID().toString.replace("-", "")}"
                   if (nested.exists(_._1.compactedLookups))
                     profile.appendStep("left_join_compacted_lookup", "", 0L)
+                  if (nested.exists(_._1.sharedLookupProbe))
+                    profile.appendStep("left_join_shared_lookup_probe", "", 0L)
                   val keys      = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
                   val targetKey = quoteCol(nested.map { case (r, _) => r.targetKey }.getOrElse("openivm_left_key"))
                   val current   = nested.map(_._2).getOrElse(source.body)
