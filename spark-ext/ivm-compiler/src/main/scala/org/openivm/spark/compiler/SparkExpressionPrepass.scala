@@ -643,34 +643,36 @@ private[spark] object SparkExpressionPrepass {
       candidate
     }
 
-    def arraySeed(dataType: DataType): String = dataType match {
-      case array: ArrayType => s"list_value(${arraySeed(array.elementType)})"
+    def arraySeed(dataType: DataType): Option[String] = dataType match {
+      case array: ArrayType => arraySeed(array.elementType).map(seed => s"list_value($seed)")
       case struct: StructType =>
-        struct.fields
-          .map { field =>
-            val name = field.name.replace("\\", "\\\\").replace("'", "''")
-            s"'$name': ${arraySeed(field.dataType)}"
-          }
-          .mkString("{", ", ", "}")
-      case NullType => "CAST(NULL AS INTEGER)"
-      case other    => s"CAST(NULL AS ${OpenIvmCompiler.sparkToDuckdbType(other)})"
+        val fields = struct.fields.map { field =>
+          val name = field.name.replace("\\", "\\\\").replace("'", "''")
+          arraySeed(field.dataType).map(seed => s"'$name': $seed")
+        }
+        if (fields.forall(_.isDefined)) Some(fields.flatten.mkString("{", ", ", "}")) else None
+      case NullType => Some("CAST(NULL AS INTEGER)")
+      case other =>
+        try Some(s"CAST(NULL AS ${OpenIvmCompiler.sparkToDuckdbType(other)})")
+        catch { case _: NotImplementedError => None }
     }
 
     def quote(name: String): String = "`" + name.replace("`", "``") + "`"
 
     def arraySeries(generator: Expression, outer: Boolean = false): Option[(String, Seq[String])] = {
       def emptyAsNullArray(array: String): String = s"IF(SIZE($array) > 0, $array, ARRAY(NULL))"
-      def marker(inputs: Seq[Expression], array: ArrayType)(render: Seq[String] => String): String = {
-        val args = mutable.ArrayBuffer.empty[String]
-        val bodies = inputs.map {
-          case lit: Literal if !hasOrigin(lit) => (_: Seq[String]) => lit.sql
-          case input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, e => e.sql)
+      def marker(inputs: Seq[Expression], array: ArrayType)(render: Seq[String] => String): Option[String] =
+        arraySeed(array).map { seed =>
+          val args = mutable.ArrayBuffer.empty[String]
+          val bodies = inputs.map {
+            case lit: Literal if !hasOrigin(lit) => (_: Seq[String]) => lit.sql
+            case input => template(sql, input, expressionSpan(sql, input), args, caseSensitive, e => e.sql)
+          }
+          markers.encode(if (args.isEmpty) Seq("0") else args.toSeq, GeneratorArray(seed)) { emitted =>
+            val sparkArray = render(bodies.map(_(emitted)))
+            if (outer) emptyAsNullArray(sparkArray) else sparkArray
+          }
         }
-        markers.encode(if (args.isEmpty) Seq("0") else args.toSeq, GeneratorArray(arraySeed(array))) { emitted =>
-          val sparkArray = render(bodies.map(_(emitted)))
-          if (outer) emptyAsNullArray(sparkArray) else sparkArray
-        }
-      }
       def arrayInput(gen: Expression): Option[(Expression, ArrayType)] =
         (generator.children, gen.dataType) match {
           case (Seq(input), array: ArrayType) if canTemplateGeneratorInput(input) => Some(input -> array)
@@ -680,26 +682,28 @@ private[spark] object SparkExpressionPrepass {
       analyzedGenerator(generator)
         .flatMap {
           case gen: Explode =>
-            arrayInput(gen.child).map { case (input, array) =>
+            arrayInput(gen.child).flatMap { case (input, array) =>
               val nativeArray = input match {
                 case attr: UnresolvedAttribute if !outer =>
                   val span = expressionSpan(sql, attr)
-                  sql.substring(span.start, span.end)
+                  Some(sql.substring(span.start, span.end))
                 case _ => marker(Seq(input), array)(_.head)
               }
-              nativeArray -> Seq.empty[String]
+              nativeArray.map(_ -> Seq.empty[String])
             }
           case gen: PosExplode =>
-            arrayInput(gen.child).map { case (input, array) =>
+            arrayInput(gen.child).flatMap { case (input, array) =>
               val fields = StructType(Seq(StructField("pos", IntegerType), StructField("value", array.elementType)))
               marker(Seq(input), ArrayType(fields)) { args =>
                 s"TRANSFORM(${args.head}, (__openivm_value, __openivm_pos) -> " +
                   "NAMED_STRUCT('pos', __openivm_pos, 'value', __openivm_value))"
-              } -> fields.fieldNames.toSeq
+              }.map(_ -> fields.fieldNames.toSeq)
             }
           case gen: Inline =>
-            arrayInput(gen.child).collect { case (input, array @ ArrayType(fields: StructType, _)) =>
-              marker(Seq(input), array)(_.head) -> fields.fieldNames.toSeq
+            arrayInput(gen.child).flatMap {
+              case (input, array @ ArrayType(fields: StructType, _)) =>
+                marker(Seq(input), array)(_.head).map(_ -> fields.fieldNames.toSeq)
+              case _ => None
             }
           case gen: Stack =>
             generator.children match {
@@ -707,7 +711,7 @@ private[spark] object SparkExpressionPrepass {
                   if rows > 0 && inputs.forall(canTemplateGeneratorInput) =>
                 val fields = gen.elementSchema.fields.toSeq
                 val arity  = fields.size
-                Some(marker(inputs, ArrayType(gen.elementSchema)) { args =>
+                marker(inputs, ArrayType(gen.elementSchema)) { args =>
                   def row(values: Seq[String]): String = fields.zipWithIndex
                     .map { case (field, col) =>
                       val value = values.lift(col).getOrElse(s"CAST(NULL AS ${field.dataType.sql})")
@@ -719,7 +723,7 @@ private[spark] object SparkExpressionPrepass {
                   val padding      = rows - explicitRows.size
                   if (padding == 0) explicit
                   else s"CONCAT($explicit, ARRAY_REPEAT(${row(Seq.empty)}, $padding))"
-                } -> fields.map(_.name))
+                }.map(_ -> fields.map(_.name))
               case _ => None
             }
           case _ => None

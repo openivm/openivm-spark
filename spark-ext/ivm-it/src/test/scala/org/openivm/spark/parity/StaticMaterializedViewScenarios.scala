@@ -39,6 +39,27 @@ abstract class StaticMaterializedViewScenarios extends IvmParitySpecBase("static
     assertMvCorrect("stm_consumer", join)
   }
 
+  it("retains strict STATIC no-op behavior after leaving FULL across display-only settings") {
+    val mv       = "stm_policy_static"
+    val query    = "SELECT 1 AS n"
+    val key      = "spark.sql.binaryOutputStyle"
+    val original = spark.conf.getOption(key)
+    try {
+      spark.conf.set(key, "HEX")
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY FULL AS $query").collect()
+      sql(s"ALTER MATERIALIZED VIEW $mv SET REFRESH POLICY INCREMENTAL STRICT").collect()
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+      val meta = MvCatalog.lookup(spark, id).get
+      meta.refreshTypeName shouldBe RefreshTypeCode.StaticName
+      val target = DeltaTable.forPath(spark, meta.location)
+      val before = target.history(1).select("version").head().getLong(0)
+      spark.conf.set(key, "UTF-8")
+      refreshMv(mv)
+      target.history(1).select("version").head().getLong(0) shouldBe before
+      assertMvCorrect(mv, query)
+    } finally original.fold(spark.conf.unset(key))(spark.conf.set(key, _))
+  }
+
   it("does not treat a source-free wall clock as constant") {
     intercept[AnalysisException] {
       sql("CREATE MATERIALIZED VIEW stm_clock REFRESH POLICY INCREMENTAL STRICT AS SELECT CURRENT_TIMESTAMP() AS ts")

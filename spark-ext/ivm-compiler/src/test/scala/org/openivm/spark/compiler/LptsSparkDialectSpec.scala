@@ -111,6 +111,21 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
         "SELECT (TRY_CAST(l.k AS DECIMAL(8, 2)) IN (SELECT r.k FROM r)) AS __mark_join_marker FROM l"
     }
 
+    it("preserves projected membership with duplicate matches and an unmatched NULL") {
+      val spark = SparkSession.builder().master("local[1]").appName("DialectMarkMembershipSpec").getOrCreate()
+      try {
+        val inputs = "WITH l(k) AS (VALUES (1), (2)), r(value) AS (VALUES ('1'), ('1'), (NULL)), "
+        val result = " SELECT k, marked FROM t ORDER BY k"
+        val native = inputs + "t(k, marked) AS (SELECT l.k, __mark_join_marker FROM l JOIN BY (TYPE MARK) r " +
+          "ON ((l.k) = (CAST(value AS INT))))" + result
+        val reference = inputs + "t(k, marked) AS (SELECT k, k IN (SELECT CAST(value AS INT) FROM r) FROM l)" + result
+        val rows      = spark.sql(LptsSparkDialect.translate(native)).collect().toSeq
+        rows.map(_.getInt(0)) shouldBe Seq(1, 2)
+        rows.head.getBoolean(1) shouldBe true
+        rows shouldBe spark.sql(reference).collect().toSeq
+      } finally spark.stop()
+    }
+
     it("does not lower MARK casts that reference the opposite side or combine both sides") {
       Seq("CAST(l.k AS TIMESTAMP)", "CAST(coalesce(r.k, l.k) AS TIMESTAMP)").foreach { rhs =>
         val sql = s"SELECT __mark_join_marker FROM l JOIN BY (TYPE MARK) r ON ((l.k) = ($rhs))"

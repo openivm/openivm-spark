@@ -270,13 +270,19 @@ private[commands] object RefreshPolicyTransition {
       val classification = sourceFreeClassification.get
       if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
         reject(meta, policy, classification.reason)
+      val staticSettingsProperties =
+        if (classification.refreshType == RefreshTypeCode.Static)
+          Map(FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> (!FullSourceSnapshot.usesBinary(plan)).toString)
+        else Map.empty[String, String]
       meta.copy(
         refreshType = classification.refreshType,
         refreshTypeName = classification.refreshTypeName,
         properties = meta.properties -- Seq(
           MvMetadata.CompiledInitialLoadSqlKey,
           SparkExpressionPrepass.RestoredInitialLoadProperty
-        ) ++ requested ++ MvMetadata.cascadeViewDeltaProperties(classification.emitsCascadeViewDelta) ++
+        ) ++ requested ++ staticSettingsProperties ++ MvMetadata.cascadeViewDeltaProperties(
+          classification.emitsCascadeViewDelta
+        ) ++
           MvMetadata.refreshClassificationProperties(classification.compileRefreshTypeName, classification.reason)
       )
     } else if (meta.refreshPolicy != RefreshPolicy.Full) {

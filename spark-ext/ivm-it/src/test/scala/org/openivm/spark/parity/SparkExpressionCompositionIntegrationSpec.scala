@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
@@ -12,6 +13,23 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
   }
 
   describe("Composed Spark expression markers") {
+    it("allows AUTO to refresh a generator with an unsupported native element type") {
+      val source = "expr_comp_ntz_src"
+      val mv     = "expr_comp_ntz_mv"
+      sql(s"CREATE TABLE $source (id INT, ts TIMESTAMP) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, TIMESTAMP '2025-02-03 01:02:03'), (2, NULL)")
+      val query = s"SELECT t.id, CAST(x AS DATE) AS d FROM $source t " +
+        "LATERAL VIEW EXPLODE(ARRAY(CAST(t.ts AS TIMESTAMP_NTZ))) v AS x"
+      intercept[AnalysisException] {
+        sql(s"CREATE MATERIALIZED VIEW ${mv}_strict REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+      }.getMessage should include("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE")
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY AUTO AS $query").collect()
+      assertIncremental(mv, RefreshTypeCode.FullRefresh)
+      sql(s"UPDATE $source SET ts = TIMESTAMP '2026-01-01 01:02:03' WHERE id = 1")
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+    }
+
     it("incrementally maintains COUNT_IF in grouped aggregates and window frames") {
       val source = "expr_comp_count_if_source"
       sql(s"CREATE TABLE $source (id INT, group_id INT, predicate BOOLEAN) USING DELTA")
