@@ -44,6 +44,9 @@ CREATE and the compile-only commands check the syntax and routine names of the
 generated refresh statements before publishing anything. The check does not
 execute those statements or require the refresh-time scratch tables to exist;
 their schemas and argument types are still analyzed at refresh time.
+When replayed, a displayed program that needs an unpinned pre-refresh snapshot
+creates a managed Delta scratch table before updating the view and drops it
+after publishing the signed changes. Displaying the program does not create this table.
 
 ### Switching a filtered or limited view
 

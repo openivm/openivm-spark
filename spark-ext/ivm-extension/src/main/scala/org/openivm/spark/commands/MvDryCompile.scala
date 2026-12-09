@@ -141,9 +141,11 @@ object MvDryCompile {
       sourceSnapshotPinnedPaths = pinnedPathByShort(pinBinding),
       facts = workloadFacts
     )
-    val sourceFreeGenerator = qualNames.isEmpty && hasSparkGenerator(analyzed)
+    val sourceFreeGenerator      = qualNames.isEmpty && hasSparkGenerator(analyzed)
+    val unsupportedMarkerOperand = !sourceFreeGenerator && !expressionBridge.supportsNativeCompile
     val compiled =
-      if (sourceFreeGenerator) CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
+      if (sourceFreeGenerator || unsupportedMarkerOperand)
+        CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
       else compiler.compile(compileRequest)
 
     val location = mvLocation(spark, name)
@@ -175,6 +177,8 @@ object MvDryCompile {
     val classification =
       if (sourceFreeGenerator)
         authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta")
+      else if (unsupportedMarkerOperand)
+        authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed")
       else
         classifyEffectiveRefreshType(
           compiled = compiled,
@@ -361,7 +365,8 @@ object MvDryCompile {
           semiJoinPruneEnabled = FeatureGate.semiJoinPruneEnabled(spark),
           fkTermPruneEnabled = FeatureGate.fkTermPruneEnabled(spark),
           uniqueJoinSimplifyEnabled = FeatureGate.uniqueJoinSimplifyEnabled(spark),
-          windowPartitionSingleDeleteMergeEnabled = FeatureGate.windowPartitionSingleDeleteMergeEnabled(spark)
+          windowPartitionSingleDeleteMergeEnabled = FeatureGate.windowPartitionSingleDeleteMergeEnabled(spark),
+          materializeUnpinnedOldSnapshot = true
         )
         .statements
       expressionBridge.markers.requireAllSeen(

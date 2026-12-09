@@ -721,9 +721,11 @@ object SparkRefreshRewriter {
       sourceSnapshotRelations: Map[String, String] = Map.empty,
       lineageCapture: Option[RewriteLineage.Capture] = None,
       lineagePostProcessRules: Option[Seq[RewriteLineage.RewriteRule]] = None,
-      reusePublishedSnapshotForCascade: Boolean = true
+      reusePublishedSnapshotForCascade: Boolean = true,
+      materializeUnpinnedOldSnapshot: Boolean = false
   ): RewrittenRefresh = {
-    val _ = sourceTempViews // reserved for future passes
+    val _                      = sourceTempViews // reserved for future passes
+    val materializeOldSnapshot = materializeUnpinnedOldSnapshot && mvVersionBeforeRefresh.isEmpty
 
     // Make qualified-name remapping visible to every private rewriter below,
     // so `memory.main.<short>` becomes the correct `<db>.<table>` reference
@@ -851,13 +853,21 @@ object SparkRefreshRewriter {
           case StatementKind.CurrentSnapshotCreate | StatementKind.NewSnapshotCreate =>
             Seq(rewriteSourceSnapshotCreate(stmt))
           case StatementKind.OldSnapshotCreate =>
-            Seq(rewriteOldSnapshotCreate(stmt, viewLogicalName, mvLocation, mvVersionBeforeRefresh))
+            Seq(
+              rewriteOldSnapshotCreate(
+                stmt,
+                viewLogicalName,
+                mvLocation,
+                mvVersionBeforeRefresh,
+                materializeOldSnapshot
+              )
+            )
           case StatementKind.SnapshotDataInsert =>
             Seq(rewriteSnapshotDataInsert(stmt, viewLogicalName, mvName))
           case StatementKind.CurrentSnapshotDrop =>
             Seq(rewriteCurrentSnapshotDrop(viewLogicalName))
           case StatementKind.SnapshotDrop =>
-            Seq(rewriteSnapshotDrop(stmt, viewLogicalName))
+            Seq(rewriteSnapshotDrop(stmt, viewLogicalName, materializeOldSnapshot))
           case StatementKind.Unknown => Nil
         }
         // Only the materialized suffix protocol has independently skippable
@@ -4249,13 +4259,21 @@ object SparkRefreshRewriter {
       stmt: String,
       viewLogicalName: String,
       mvLocation: String,
-      mvVersionBeforeRefresh: Option[Long]
-  ): String =
+      mvVersionBeforeRefresh: Option[Long],
+      materialize: Boolean
+  ): String = {
+    // A copyable program without a version must persist the old rows before modifying the MV.
+    val snapshot = if (materialize) {
+      val name   = s"openivm_old_$viewLogicalName"
+      val prefix = (stageCreatePrefix.regex + s"\\s+`?${java.util.regex.Pattern.quote(name)}`?\\s+AS\\b").r
+      prefix.replaceFirstIn(stmt, java.util.regex.Matcher.quoteReplacement(s"CREATE TABLE `$name` USING DELTA AS"))
+    } else rewriteCreateOrReplaceTempTableAsView(stmt)
     replaceMvDataRef(
-      stripTimestampPredicate(rewriteCreateOrReplaceTempTableAsView(stmt)),
+      stripTimestampPredicate(snapshot),
       viewLogicalName,
       deltaSnapshotRef(mvLocation, mvVersionBeforeRefresh)
     )
+  }
 
   private def deltaSnapshotRef(location: String, version: Option[Long]): String = {
     val table = s"delta.`${location.replace("`", "``")}`"
@@ -4334,14 +4352,12 @@ object SparkRefreshRewriter {
   private def rewriteCurrentSnapshotDrop(viewLogicalName: String): String =
     s"DROP VIEW IF EXISTS `openivm_current_$viewLogicalName`"
 
-  /** Rewrites `DROP TABLE IF EXISTS openivm_old_<view>` / `openivm_new_<view>`
-    * to `DROP VIEW IF EXISTS …` matching the TEMPORARY VIEW materialisation.
-    */
-  private def rewriteSnapshotDrop(stmt: String, viewLogicalName: String): String = {
+  private def rewriteSnapshotDrop(stmt: String, viewLogicalName: String, materializeOldSnapshot: Boolean): String = {
     val upper = stmt.toUpperCase
-    if (upper.contains(s"OPENIVM_OLD_${viewLogicalName.toUpperCase}"))
-      s"DROP VIEW IF EXISTS `openivm_old_$viewLogicalName`"
-    else
+    if (upper.contains(s"OPENIVM_OLD_${viewLogicalName.toUpperCase}")) {
+      val kind = if (materializeOldSnapshot) "TABLE" else "VIEW"
+      s"DROP $kind IF EXISTS `openivm_old_$viewLogicalName`"
+    } else
       s"DROP VIEW IF EXISTS `openivm_new_$viewLogicalName`"
   }
 
@@ -4421,8 +4437,10 @@ object SparkRefreshRewriter {
       viewLogicalName: String,
       mvLocation: String
   ): String = {
-    val target = deltaSnapshotRef(mvLocation, None)
-    val bound  = replaceMvDataRef(stmt, viewLogicalName, target)
+    val target   = deltaSnapshotRef(mvLocation, None)
+    val dataName = java.util.regex.Pattern.quote(s"openivm_data_$viewLogicalName")
+    val prefix   = s"(?i)^INSERT\\s+INTO\\s+`?$dataName`?(?=\\s|\\()".r
+    val bound    = prefix.replaceFirstIn(stmt, java.util.regex.Matcher.quoteReplacement(s"INSERT INTO $target"))
     rewriteExcludeAsExcept(rewriteMemoryMainPrefix(stripTimestampPredicate(bound)))
   }
 

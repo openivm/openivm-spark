@@ -191,6 +191,10 @@ private[spark] object SparkExpressionPrepass {
     "Remainder",
     "UnaryMinus",
     "UnaryPositive",
+    "BitwiseAnd",
+    "BitwiseOr",
+    "BitwiseXor",
+    "BitwiseNot",
     "In",
     "InSet"
   )

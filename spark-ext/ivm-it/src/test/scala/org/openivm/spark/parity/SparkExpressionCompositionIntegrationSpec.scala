@@ -168,7 +168,15 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
         s"SELECT id, TRIM(BOTH 'x' FROM (SELECT MAX(s) FROM $lookup)) AS v FROM $source"
       )
       val views = queries.zipWithIndex.map { case (query, index) =>
-        val mv = s"expr_comp_marker_input_$index"
+        val mv      = s"expr_comp_marker_input_$index"
+        val explain = sql(s"EXPLAIN CREATE MATERIALIZED VIEW ${mv}_explain AS $query").head().getString(0)
+        explain should include("\"eligible\":false")
+        explain should include("\"refresh_type_name\":\"FULL_REFRESH\"")
+        explain should include("\"compile_refresh_type_name\":\"COMPILE_FAILED\"")
+        explain should include("\"reason\":\"compile_failed\"")
+        val program = sql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ${mv}_show AS $query").head().getString(0)
+        program should startWith("INSERT OVERWRITE TABLE")
+        program should include(s"($query)")
         sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY AUTO AS $query")
         assertIncremental(mv, RefreshTypeCode.FullRefresh)
         assertMvCorrect(mv, query)

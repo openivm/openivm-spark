@@ -1503,7 +1503,8 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |CREATE TABLE openivm_affected_mv_r AS SELECT id FROM changed;
           |DELETE FROM openivm_data_mv_r AS openivm_tgt
           |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff WHERE openivm_aff.id = openivm_tgt.id);
-          |INSERT INTO openivm_data_mv_r SELECT * FROM (SELECT id AS id FROM changed) AS openivm_tgt
+          |INSERT INTO openivm_data_mv_r SELECT * FROM
+          |  (SELECT id, 'openivm_data_mv_r' AS label FROM changed) AS openivm_tgt
           |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff WHERE openivm_aff.id = openivm_tgt.id);
           |DROP TABLE IF EXISTS openivm_affected_mv_r;
           |INSERT INTO openivm_delta_mv_r (id, openivm_multiplicity, openivm_timestamp)
@@ -1533,6 +1534,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       delete should be >= 0
       insert should be > delete
       publish should be > insert
+      rewritten(insert) should include("'openivm_data_mv_r' AS label")
       rewritten(publish) should include("EXCEPT ALL SELECT id FROM `mydb`.`mv_r`")
       rewritten(publish) should include("SELECT id FROM `mydb`.`mv_r` EXCEPT ALL")
     }

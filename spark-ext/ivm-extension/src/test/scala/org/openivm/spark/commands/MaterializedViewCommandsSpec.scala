@@ -1225,6 +1225,54 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       }
     }
 
+    it("preserves the pre-write bag in an unpinned diagnostic cascade replay") {
+      val name       = s"dry_replay_${UUID.randomUUID().toString.take(8)}"
+      val old        = s"openivm_old_$name"
+      val targetPath = s"$warehouseDir/_ivm/test/$name"
+      val deltaPath  = s"${targetPath}_delta"
+      val table      = s"delta.`$targetPath`"
+      val data       = s"openivm_data_$name"
+      val sql =
+        s"""CREATE TEMP TABLE $old AS SELECT * FROM $data;
+           |INSERT INTO openivm_delta_$name (id, openivm_multiplicity, openivm_timestamp)
+           |SELECT id, -1, CURRENT_TIMESTAMP FROM (
+           |  SELECT id FROM $old EXCEPT ALL SELECT id FROM $data
+           |) removed UNION ALL SELECT id, 1, CURRENT_TIMESTAMP FROM (
+           |  SELECT id FROM $data EXCEPT ALL SELECT id FROM $old
+           |) added;
+           |DROP TABLE IF EXISTS $old;
+           |""".stripMargin
+      val program = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = sql,
+          mvName = TableIdentifier(name),
+          mvLocation = targetPath,
+          viewLogicalName = name,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = deltaPath,
+          materializeUnpinnedOldSnapshot = true
+        )
+        .statements
+      val priorBypass = IvmDmlInterceptorRule.bypass.get()
+      IvmDmlInterceptorRule.bypass.set(true)
+      try {
+        spark.sql(
+          s"CREATE TABLE `$name` USING DELTA LOCATION '$targetPath' AS SELECT id FROM VALUES (1), (1), (2) t(id)"
+        )
+        spark.sql(program.head).collect()
+        spark.sql(s"INSERT OVERWRITE TABLE $table SELECT id FROM VALUES (1), (2), (3) t(id)").collect()
+        program.tail.foreach(sql => spark.sql(sql).collect())
+        assertSqlBagEqual(
+          s"SELECT id, openivm_multiplicity FROM delta.`$deltaPath`",
+          "SELECT * FROM VALUES (1, -1), (3, 1) t(id, openivm_multiplicity)"
+        )
+      } finally {
+        spark.sql(s"DROP TABLE IF EXISTS `$old`").collect()
+        spark.sql(s"DROP TABLE IF EXISTS `$name`").collect()
+        IvmDmlInterceptorRule.bypass.set(priorBypass)
+      }
+    }
+
     def cascadeFixture(): (String, Long, Seq[String]) = {
       val path           = s"$warehouseDir/_ivm/test/full_refresh_cascade_${UUID.randomUUID().toString.take(8)}"
       val previousBypass = IvmDmlInterceptorRule.bypass.get()

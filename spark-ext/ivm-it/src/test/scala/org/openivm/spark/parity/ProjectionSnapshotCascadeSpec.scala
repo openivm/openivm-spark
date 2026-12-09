@@ -28,7 +28,8 @@ abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("pro
     val id = spark.sessionState.sqlParser.parseTableIdentifier(parent)
     MvCatalog.lookup(spark, id).get.refreshType shouldBe RefreshTypeCode.SimpleProjection
     val dry = sql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ${parent}_dry AS $body").head().getString(0)
-    dry should include("openivm_old_psc_parent_dry")
+    dry should include("CREATE TABLE `openivm_old_psc_parent_dry` USING DELTA AS")
+    dry should include("DROP TABLE IF EXISTS `openivm_old_psc_parent_dry`")
     dry should include("EXCEPT ALL")
 
     def assertParity(): Unit = {
