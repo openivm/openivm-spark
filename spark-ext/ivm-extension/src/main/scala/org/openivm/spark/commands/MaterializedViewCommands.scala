@@ -8237,32 +8237,56 @@ case class RefreshMaterializedViewCommand(
                 appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
                 spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
-                propagation.requiresDmlInterception &&
+                (propagation.requiresDmlInterception ||
+                  (propagation.requiresMvCdf && cdfChangeBatches.size == changeBatches.size)) &&
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
                 executionSnapshotPinsByQualified.isEmpty
               ) {
                 for {
                   source <- SparkRefreshRewriter.leftJoinRepairSource(rewritten.statements, viewDeltaPath)
-                  keys   <- LeftJoinAffectedKeys.query(spark, meta.querySql, meta.sourceTables, byTable.keySet, source)
+                  simple = LeftJoinAffectedKeys.query(spark, meta.querySql, meta.sourceTables, byTable.keySet, source)
+                  nested =
+                    if (simple.isEmpty)
+                      NestedLeftJoinAffectedKeys
+                        .derive(
+                          spark,
+                          meta.querySql,
+                          meta.sourceTables,
+                          byTable.keySet,
+                          source
+                        )
+                        .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
+                    else None
+                  if simple.isDefined || nested.isDefined
                   if meta.lastVersion >= 0L
                 } yield {
-                  val columns  = spark.table(sqlIdent(mergeTargetId)).columns.map(quoteCol).toSeq
-                  val select   = columns.mkString(", ")
-                  val prior    = s"delta.${quoteCol(meta.location)} VERSION AS OF ${meta.lastVersion}"
-                  val delta    = s"delta.${quoteCol(viewDeltaPath)}"
-                  val negative = columns.map(c => s"old.$c").mkString(", ")
+                  val columns       = spark.table(sqlIdent(mergeTargetId)).columns.map(quoteCol).toSeq
+                  val select        = columns.mkString(", ")
+                  val prior         = s"delta.${quoteCol(meta.location)} VERSION AS OF ${meta.lastVersion}"
+                  val delta         = s"delta.${quoteCol(viewDeltaPath)}"
+                  val probeViewName = s"openivm_left_join_probe_${UUID.randomUUID().toString.replace("-", "")}"
+                  val keys          = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
+                  val targetKey     = nested.map { case (r, _) => quoteCol(r.targetKey) }.getOrElse("openivm_left_key")
+                  val current       = nested.map(_._2).getOrElse(source.body)
+                  val negative      = columns.map(c => s"old.$c").mkString(", ")
                   val stage =
                     s"""CREATE OR REPLACE TABLE $delta USING DELTA AS
                      |WITH openivm_affected AS ($keys)
                      |SELECT $negative, CAST(-1 AS BIGINT) AS openivm_multiplicity
                      |FROM $prior AS old
-                     |LEFT SEMI JOIN openivm_affected AS affected ON old.openivm_left_key <=> affected.openivm_left_key
+                     |LEFT SEMI JOIN openivm_affected AS affected ON old.$targetKey <=> affected.openivm_left_key
                      |UNION ALL
                      |SELECT $select, CAST(1 AS BIGINT) AS openivm_multiplicity
-                     |FROM (${source.body}) AS current_rows""".stripMargin
+                     |FROM ($current) AS current_rows""".stripMargin
+                  val delete = nested
+                    .map { _ =>
+                      s"MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (SELECT DISTINCT $targetKey FROM $delta) AS d " +
+                        s"ON v.$targetKey <=> d.$targetKey WHEN MATCHED THEN DELETE"
+                    }
+                    .getOrElse(SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(1)))
                   val insert = s"INSERT INTO ${sqlIdent(mergeTargetId)} ($select) " +
                     s"SELECT $select FROM $delta WHERE openivm_multiplicity > 0"
-                  stage -> insert
+                  (stage, delete, insert, nested.map { case (r, _) => probeViewName -> r.keys })
                 }
               } else None
 
@@ -8443,17 +8467,16 @@ case class RefreshMaterializedViewCommand(
               }
               profile.appendStep("counted_distinct_writes", "", 0L)
             } else if (leftJoinRepair.isDefined) {
-              val (stage, insert) = leftJoinRepair.get
-              withPlanTimeBroadcastDisabled {
-                executeSqlAt(stage, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-affected-keys@1")
-                executeSqlAt(
-                  SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(1)),
-                  1,
-                  sourceIndex = Some(1)
-                )
-                executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
-              }
-              profile.appendStep("left_join_affected_keys", "", 0L)
+              val (stage, delete, insert, probe) = leftJoinRepair.get
+              probe.foreach { case (name, keys) => keys.createOrReplaceTempView(name) }
+              try
+                withPlanTimeBroadcastDisabled {
+                  executeSqlAt(stage, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-affected-keys@1")
+                  executeSqlAt(delete, 1, sourceIndex = Some(1))
+                  executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
+                }
+              finally probe.foreach { case (name, _) => spark.catalog.dropTempView(name) }
+              profile.appendStep("left_join_affected_keys", if (probe.isDefined) "scope=nested" else "", 0L)
             } else if (leadingProjectionDelta.isDefined) {
               // ── Scratch-CTAS fuse fast path ────────────────────────────────────
               //
