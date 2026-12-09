@@ -8,8 +8,11 @@ abstract class DistinctPresenceScenarios extends IvmParitySpecBase("distinct-pre
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.openivm.refresh.distinctPresence.enabled" -> "true",
-    "spark.openivm.queryLog.enabled"                 -> "true"
+    "spark.openivm.refresh.distinctPresence.enabled"          -> "true",
+    "spark.openivm.refresh.countedDistinctWrites.enabled"     -> "true",
+    "spark.openivm.refresh.countedDistinctProjection.enabled" -> "true",
+    "spark.openivm.queryLog.enabled"                          -> "true",
+    "spark.openivm.profile.refresh"                           -> "true"
   )
 
   it("appends new distinct keys and repairs only changed keys when rows retract") {
@@ -49,6 +52,16 @@ abstract class DistinctPresenceScenarios extends IvmParitySpecBase("distinct-pre
     )
     refreshAndCheck("DELETE FROM observations WHERE id IN (3, 5, 7, 8)")
     sql("SELECT count(*) FROM distinct_profiles").head().getLong(0) shouldBe 0L
+
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .filter { row =>
+        row.getAs[String]("view_name").endsWith("distinct_profiles")
+      }
+      .map(_.getAs[String]("step_name"))
+    steps should contain("distinct_presence")
+    steps should not contain "counted_distinct_writes"
+    steps should not contain "counted_distinct_projection"
   }
 }
 

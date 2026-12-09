@@ -8172,7 +8172,9 @@ case class RefreshMaterializedViewCommand(
               }
               val columns       = rows.columns.filterNot(_ == DistinctPresence.SignColumn).map(quoteCol).toSeq
               val targetColumns = (columns :+ quoteCol(DistinctPresence.CountColumn)).mkString(", ")
-              val values        = (columns.map(c => s"d.$c") :+ "CAST(1 AS BIGINT)").mkString(", ")
+              // Presence views store one row per key. A retraction rechecks the key against
+              // the source snapshot in DistinctPresence.changes and never decrements this count.
+              val values = (columns.map(c => s"d.$c") :+ "CAST(1 AS BIGINT)").mkString(", ")
               val write = if (batchInsertOnly) {
                 s"INSERT INTO $target ($targetColumns) SELECT $values FROM $delta d"
               } else {
