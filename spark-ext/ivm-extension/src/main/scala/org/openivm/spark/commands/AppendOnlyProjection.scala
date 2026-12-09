@@ -51,7 +51,7 @@ private[commands] object AppendOnlyProjection {
     "current_timezone"
   )
 
-  private def rowLocal(expression: Expression): Boolean =
+  private[commands] def rowLocal(expression: Expression): Boolean =
     expression.deterministic && !SubqueryExpression.hasSubquery(expression) &&
       !expression.exists(e => ContextExpressions.contains(e.prettyName))
 

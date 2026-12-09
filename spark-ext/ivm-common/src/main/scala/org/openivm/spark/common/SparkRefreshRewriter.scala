@@ -473,7 +473,22 @@ object SparkRefreshRewriter {
 
   private[spark] final case class RecomputeSnapshot(name: String, body: String)
 
-  private[spark] final case class LeftJoinRepairSource(body: String, relation: String, column: String)
+  private[spark] final case class LeftJoinRepairSource(
+      body: String,
+      relation: String,
+      column: String,
+      keyStart: Int,
+      keyEnd: Int
+  ) {
+    def scopedBy(baseKey: String, targetKey: String): Option[String] = {
+      val currentScope = ("(?is)WHERE\\s+EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+openivm_affected\\s+_d\\s+" +
+        "WHERE\\s+_d\\.openivm_left_key\\s*<=>\\s*openivm_lj\\.(openivm_left_key)\\s*\\)\\s*$").r
+      currentScope.findFirstMatchIn(body).filter(_.start > keyEnd).map { m =>
+        body.substring(0, keyStart) + baseKey + body.substring(keyEnd, m.start(1)) + targetKey + body
+          .substring(m.end(1))
+      }
+    }
+  }
 
   /** Fold the counted DISTINCT companion into the initial stage without changing its signed bag.
     * Apply the count update and zero cleanup in one target transaction.
@@ -660,7 +675,7 @@ object SparkRefreshRewriter {
         s"openivm_lj_src\\.($identifier)\\s*<=>\\s*openivm_lj_aff\\.openivm_left_key\\b"
     ).r
     lineage.findAllMatchIn(body).toSeq match {
-      case Seq(m) => Some(LeftJoinRepairSource(body, m.group(1), m.group(2)))
+      case Seq(m) => Some(LeftJoinRepairSource(body, m.group(1), m.group(2), m.start(2), m.end(2)))
       case _      => None
     }
   }
