@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
+import org.apache.spark.sql.catalyst.AliasIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
@@ -27,10 +27,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Project,
   SubqueryAlias,
   Union,
-  UnresolvedWith,
-  View
+  UnresolvedWith
 }
-import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.{col, count, lit, sum}
 import org.apache.spark.sql.types.DecimalType
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -136,7 +134,8 @@ private[commands] object AppendOnlyProjection {
       }
     ) return None
     rewriteInputs(input, allowUnion = true, allowExplode = true) { leaf =>
-      physicalTable(leaf)
+      WindowRefreshSources
+        .identifier(leaf)
         .flatMap { id =>
           refs.collectFirst {
             case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source
@@ -211,7 +210,7 @@ private[commands] object AppendOnlyProjection {
       case f: Filter if rowLocal(f.condition)           => rowLocalUnion(f.child)
       case alias: SubqueryAlias                         => rowLocalUnion(alias.child)
       case union: Union                                 => union.children.forall(rowLocalUnion)
-      case leaf                                         => physicalTable(leaf).isDefined
+      case leaf                                         => WindowRefreshSources.identifier(leaf).isDefined
     }
 
     val supported = unwrap(analyzed) match {
@@ -347,7 +346,7 @@ private[commands] object AppendOnlyProjection {
     val refs    = sources.map(source => spark.sessionState.sqlParser.parseTableIdentifier(source) -> source)
     if (refs.indices.exists(i => refs.take(i).exists(ref => resolve(ref._1.table, refs(i)._1.table)))) return None
     rewriteInputs(input, allowUnion = true) { leaf =>
-      physicalTable(leaf).flatMap { id =>
+      WindowRefreshSources.identifier(leaf).flatMap { id =>
         refs
           .collectFirst {
             case (ref, source) if ref.database == id.database && resolve(ref.table, id.table) => source
@@ -400,12 +399,12 @@ private[commands] object AppendOnlyProjection {
 
   val DateSnapshotKey = "_ivm_calendar_append_snapshot"
 
-  def dateSnapshot(spark: SparkSession): DateSnapshot = {
+  def dateSnapshot(spark: SparkSession, query: LogicalPlan): DateSnapshot = {
     val zone = spark.sessionState.conf.sessionLocalTimeZone
     DateSnapshot(
       LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay.toInt,
       zone,
-      FullSourceSnapshot.settings(spark)
+      FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
     )
   }
 
@@ -460,7 +459,8 @@ private[commands] object AppendOnlyProjection {
     val sourceId = spark.sessionState.sqlParser.parseTableIdentifier(source)
     val resolve  = spark.sessionState.conf.resolver
     rewriteInputs(plan, allowUnion = false, fixedLookup = fixedLookup) { leaf =>
-      physicalTable(leaf)
+      WindowRefreshSources
+        .identifier(leaf)
         .filter(id => id.database == sourceId.database && resolve(id.table, sourceId.table))
         .flatMap(_ => replacement(leaf))
     }
@@ -509,12 +509,6 @@ private[commands] object AppendOnlyProjection {
       case leaf => replacement(leaf)
     }
     replace(plan)
-  }
-
-  private def physicalTable(leaf: LogicalPlan): Option[TableIdentifier] = leaf match {
-    case v: View if MvProjectionSource.isProjection(v) => Some(v.desc.identifier)
-    case r: LogicalRelation                            => r.catalogTable.map(_.identifier)
-    case _                                             => None
   }
 
   private def rebind(expression: Expression, bindings: AttributeMap[Attribute]): Expression =

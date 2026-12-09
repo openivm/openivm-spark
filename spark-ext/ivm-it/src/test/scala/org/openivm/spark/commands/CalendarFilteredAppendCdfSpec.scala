@@ -28,23 +28,28 @@ class CalendarFilteredAppendCdfSpec extends IvmParitySpecBase("calendar-filtered
     meta.refreshType shouldBe RefreshTypeCode.FullRefresh
     meta.properties.contains(AppendOnlyProjection.DateSnapshotKey) shouldBe true
 
-    for (id <- Seq(4, 5)) {
-      sql(s"INSERT INTO $source VALUES ($id, DATE_FORMAT(CURRENT_DATE(), 'yyyyMMdd'), 'new')")
-      val before = mvDataVersion(view)
-      refreshMv(view)
-      val signs = spark.read
-        .format("delta")
-        .option("readChangeFeed", "true")
-        .option("startingVersion", (before + 1).toString)
-        .load(mvDataLocation(view))
-        .groupBy("_change_type")
-        .count()
-        .collect()
-        .map(_.toSeq)
-        .toSeq
-      signs shouldBe Seq(Seq("insert", 1L))
-      assertMvCorrect(view, query)
-    }
+    val binaryStyleKey = "spark.sql.binaryOutputStyle"
+    val initialStyle   = spark.conf.getOption(binaryStyleKey)
+    spark.conf.set(binaryStyleKey, if (initialStyle.contains("UTF-8")) "HEX" else "UTF-8")
+    try
+      for (id <- Seq(4, 5)) {
+        sql(s"INSERT INTO $source VALUES ($id, DATE_FORMAT(CURRENT_DATE(), 'yyyyMMdd'), 'new')")
+        val before = mvDataVersion(view)
+        refreshMv(view)
+        val signs = spark.read
+          .format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", (before + 1).toString)
+          .load(mvDataLocation(view))
+          .groupBy("_change_type")
+          .count()
+          .collect()
+          .map(_.toSeq)
+          .toSeq
+        signs shouldBe Seq(Seq("insert", 1L))
+        assertMvCorrect(view, query)
+      }
+    finally initialStyle.fold(spark.conf.unset(binaryStyleKey))(spark.conf.set(binaryStyleKey, _))
 
     val beforeNoop = mvDataVersion(view)
     refreshMv(view)

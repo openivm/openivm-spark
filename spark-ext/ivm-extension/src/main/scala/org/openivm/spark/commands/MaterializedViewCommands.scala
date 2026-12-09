@@ -4003,7 +4003,7 @@ case class CreateMaterializedViewCommand(
         ) &&
         spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false)
       ) Try {
-        val date = AppendOnlyProjection.dateSnapshot(spark)
+        val date = AppendOnlyProjection.dateSnapshot(spark, physicalInitialPlan)
         AppendOnlyProjection.dateFilteredPlan(spark, physicalInitialPlan, qualNames.head, date).map(_ => date)
       }.toOption.flatten
       else None
@@ -6961,14 +6961,10 @@ case class RefreshMaterializedViewCommand(
             spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false)
           )
             Try {
-              val date = AppendOnlyProjection.dateSnapshot(spark)
+              val query = spark.sql(fullRefreshSql).queryExecution.analyzed
+              val date  = AppendOnlyProjection.dateSnapshot(spark, query)
               AppendOnlyProjection
-                .dateFilteredPlan(
-                  spark,
-                  spark.sql(fullRefreshSql).queryExecution.analyzed,
-                  meta.sourceTables.head,
-                  date
-                )
+                .dateFilteredPlan(spark, query, meta.sourceTables.head, date)
                 .map(date -> _)
             }.toOption.flatten
           else None
@@ -6991,6 +6987,11 @@ case class RefreshMaterializedViewCommand(
         } yield ()).isDefined && Try(DeltaTableVersion.requireLatest(spark, meta.location) == meta.lastVersion)
           .getOrElse(false)
 
+        if (datedQuery.isDefined) {
+          profile.appendStep("calendar_filter_candidate", "", 0L)
+          if (!stableDateBaseline) profile.appendStep("calendar_filter_baseline_mismatch", "", 0L)
+        }
+
         if (stableDateBaseline && changeBatches.isEmpty) {
           enforcePinnedSourceIdentityGate(meta)
           consumeFrozenSourceDeltas()
@@ -7009,6 +7010,8 @@ case class RefreshMaterializedViewCommand(
               }.toOption.flatten
             }
           else None
+        if (stableDateBaseline && dateAppends.isEmpty)
+          profile.appendStep("calendar_filter_delta_ineligible", "", 0L)
         if (dateAppends.isDefined) {
           val batch = appendCdfBatch.get
           calendarRefreshWitness = for {
