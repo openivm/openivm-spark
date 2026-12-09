@@ -60,4 +60,26 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
       row.getAs[String]("step_name") == "left_join_keyed_replace"
     } shouldBe 2
   }
+
+  it("replaces a single lookup's affected keys in one CDF commit") {
+    sql("CREATE TABLE observations (k INT, v STRING) USING DELTA")
+    sql("CREATE TABLE labels (k INT, label STRING) USING DELTA")
+    sql("INSERT INTO observations VALUES (1, 'a'), (1, 'a'), (2, 'b'), (NULL, 'missing')")
+    sql("INSERT INTO labels VALUES (1, 'old'), (1, 'old'), (NULL, 'old')")
+    val query = "SELECT o.k, o.v, l.label FROM observations o LEFT JOIN labels l ON o.k <=> l.k"
+    sql(s"CREATE MATERIALIZED VIEW labeled REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("CREATE MATERIALIZED VIEW label_projection REFRESH POLICY INCREMENTAL STRICT AS SELECT k, label FROM labeled")
+
+    sql("DELETE FROM labels WHERE label = 'old'")
+    sql("INSERT INTO labels VALUES (1, 'new'), (1, 'new'), (NULL, 'new')")
+    refreshMv("labeled")
+    assertMvCorrect("labeled", query)
+    refreshMv("label_projection")
+    assertMvCorrect("label_projection", s"SELECT k, label FROM ($query)")
+
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
+      row.getAs[String]("view_name").endsWith("labeled") &&
+      row.getAs[String]("step_name") == "left_join_keyed_replace"
+    } shouldBe 1
+  }
 }

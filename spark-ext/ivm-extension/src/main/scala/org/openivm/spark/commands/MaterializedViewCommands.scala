@@ -8273,7 +8273,7 @@ case class RefreshMaterializedViewCommand(
                   val delta         = s"delta.${quoteCol(viewDeltaPath)}"
                   val probeViewName = s"openivm_left_join_probe_${UUID.randomUUID().toString.replace("-", "")}"
                   val keys          = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
-                  val targetKey     = nested.map { case (r, _) => quoteCol(r.targetKey) }.getOrElse("openivm_left_key")
+                  val targetKey     = quoteCol(nested.map { case (r, _) => r.targetKey }.getOrElse("openivm_left_key"))
                   val current       = nested.map(_._2).getOrElse(source.body)
                   val negative      = columns.map(c => s"old.$c").mkString(", ")
                   val stage =
@@ -8293,13 +8293,12 @@ case class RefreshMaterializedViewCommand(
                     .getOrElse(SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(1)))
                   val insert = s"INSERT INTO ${sqlIdent(mergeTargetId)} ($select) " +
                     s"SELECT $select FROM $delta WHERE openivm_multiplicity > 0"
-                  val atomic = nested
-                    .filter { _ =>
+                  val atomic =
+                    if (
                       !propagation.requiresDmlInterception && propagation.requiresMvCdf &&
                       cdfRebaselineReasons.isEmpty && !filteredBackingCascade &&
                       CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
-                    }
-                    .map { _ =>
+                    ) {
                       val marker = quoteCol(s"${probeViewName}_insert")
                       val tombstones = columns
                         .map { column =>
@@ -8309,15 +8308,15 @@ case class RefreshMaterializedViewCommand(
                       val values = columns.map(c => s"d.$c").mkString(", ")
                       // Each affected key has one delete marker. Replacement rows
                       // never match the target, so the MERGE preserves duplicates.
-                      s"""MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (
+                      Some(s"""MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (
                        |WITH openivm_affected AS ($keys)
                        |SELECT $tombstones, FALSE AS $marker FROM openivm_affected
                        |UNION ALL
                        |SELECT $select, TRUE AS $marker FROM ($current) AS current_rows
                        |) AS d ON v.$targetKey <=> d.$targetKey AND NOT d.$marker
                        |WHEN MATCHED THEN DELETE
-                       |WHEN NOT MATCHED AND d.$marker THEN INSERT ($select) VALUES ($values)""".stripMargin
-                    }
+                       |WHEN NOT MATCHED AND d.$marker THEN INSERT ($select) VALUES ($values)""".stripMargin)
+                    } else None
                   (stage, delete, insert, nested.map { case (r, _) => probeViewName -> r.keys }, atomic)
                 }
               } else None
