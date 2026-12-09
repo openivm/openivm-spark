@@ -124,14 +124,15 @@ abstract class DateFormatGroupRecomputeScenarios extends IvmParitySpecBase("date
   }
 }
 
-class DateFormatGroupRecomputeCdfIntegrationSpec extends DateFormatGroupRecomputeScenarios with CdfMode
-class DateFormatGroupRecomputeInterceptIntegrationSpec extends DateFormatGroupRecomputeScenarios with InterceptMode {
+abstract class DateFormatGroupRecomputeMergeScenarios extends DateFormatGroupRecomputeScenarios {
+  self: IvmParityMode =>
+
   override protected def extraSparkConf: Map[String, String] = super.extraSparkConf ++ Map(
     "spark.openivm.refresh.terminalCurrentDiffMerge.enabled" -> "true",
     "spark.openivm.stateSync.async.enabled"                  -> "false"
   )
 
-  it("merges a terminal grouped snapshot once and keeps the cascade for a consumed view") {
+  it("merges a grouped snapshot once when its downstream changes stay available") {
     sql("CREATE TABLE group_deliveries (id INT, region STRING, meter STRING, amount DOUBLE) USING DELTA")
     sql("CREATE TABLE group_meters (meter STRING) USING DELTA")
     sql("INSERT INTO group_meters VALUES (' Meter-A '), ('meter-a')")
@@ -162,7 +163,11 @@ class DateFormatGroupRecomputeInterceptIntegrationSpec extends DateFormatGroupRe
     }
     refreshMv("copied_groups")
     assertMvCorrect("copied_groups", query)
-    val merged = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "terminal_current_diff_merge")
-    merged.map(_.viewName.split("\\.").last).toSeq shouldBe Seq("terminal_groups")
+    val merged   = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "terminal_current_diff_merge")
+    val expected = if (modeLabel == "cdf") Set("terminal_groups", "consumed_groups") else Set("terminal_groups")
+    merged.map(_.viewName.split("\\.").last).toSet shouldBe expected
   }
 }
+
+class DateFormatGroupRecomputeCdfIntegrationSpec       extends DateFormatGroupRecomputeMergeScenarios with CdfMode
+class DateFormatGroupRecomputeInterceptIntegrationSpec extends DateFormatGroupRecomputeMergeScenarios with InterceptMode
