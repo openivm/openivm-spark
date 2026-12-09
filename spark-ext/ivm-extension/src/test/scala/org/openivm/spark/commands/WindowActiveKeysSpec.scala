@@ -130,8 +130,8 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
   it("uses both CDF images to derive composite groups through a UNION and stable lookup") {
     withSpark { spark =>
       spark.sql("CREATE TABLE burndown_fact(severity STRING, code INT, opened INT, closed INT) USING DELTA")
-      spark.sql("CREATE TABLE burndown_lookup(code INT, owner STRING) USING DELTA")
-      spark.sql("INSERT INTO burndown_lookup VALUES (1, 'old'), (1, 'secondary'), (2, 'new')")
+      spark.sql("CREATE TABLE burndown_lookup(code INT, owner STRING, note STRING) USING DELTA")
+      spark.sql("INSERT INTO burndown_lookup VALUES (1, 'old', 'a'), (1, 'secondary', 'b'), (2, 'new', 'x')")
       spark.sql("""CREATE TEMP VIEW openivm_delta_burndown_fact AS
         |SELECT * FROM VALUES ('crit', 1, 1, 2, -1), ('crit', 2, 1, 3, 1), ('warn', 3, 1, NULL, 1)
         |AS staged(severity, code, opened, closed, openivm_multiplicity)""".stripMargin)
@@ -150,12 +150,34 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
           |FROM totals""".stripMargin
       val fact   = "default.burndown_fact"
       val lookup = "default.burndown_lookup"
-      def keys(sql: String, changed: String): Option[DataFrame] =
-        WindowActiveKeys.keysFromChangedWindowInput(spark, sql, Seq(fact, lookup), changed, Seq("severity", "owner"))
+      def keys(sql: String, changed: String*): Option[DataFrame] =
+        WindowActiveKeys.keysFromChangedWindowInput(
+          spark,
+          sql,
+          Seq(fact, lookup),
+          changed.toSet,
+          Seq("severity", "owner"),
+          Set(lookup)
+        )
 
       keys(query, fact).get.collect().toSet shouldBe
         Set(Row("crit", "old"), Row("crit", "secondary"), Row("crit", "new"), Row("warn", null))
       keys(query, lookup) shouldBe None
+      spark.sql("""CREATE OR REPLACE TEMP VIEW openivm_delta_burndown_lookup AS
+        |SELECT * FROM VALUES (1, 'old', 'previous', -1), (1, 'old', 'new note', 1)
+        |AS staged(code, owner, note, openivm_multiplicity)""".stripMargin)
+      keys(query, fact, lookup).get.collect().toSet shouldBe keys(query, fact).get.collect().toSet
+      WindowActiveKeys.keysFromChangedWindowInput(
+        spark,
+        query,
+        Seq(fact, lookup),
+        Set(fact, lookup),
+        Seq("severity", "owner")
+      ) shouldBe None
+      spark.sql("""CREATE OR REPLACE TEMP VIEW openivm_delta_burndown_lookup AS
+        |SELECT * FROM VALUES (1, 'old', 'previous', -1), (1, 'changed owner', 'new note', 1)
+        |AS staged(code, owner, note, openivm_multiplicity)""".stripMargin)
+      keys(query, fact, lookup) shouldBe None
       keys(query.replace("PARTITION BY severity, owner ORDER BY", "ORDER BY"), fact) shouldBe None
       keys(
         query.replace(

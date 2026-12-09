@@ -247,8 +247,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       spark: SparkSession,
       querySql: String,
       sources: Seq[String],
-      changed: String,
-      keys: Seq[String]
+      changedSources: Set[String],
+      keys: Seq[String],
+      lockedLookups: Set[String] = Set.empty
   ): Option[DataFrame] = try {
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
     val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
@@ -291,23 +292,24 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       case _                => None
     }
 
-    def signed(node: LogicalPlan): Option[(LogicalPlan, Boolean)] = sourceOf(node) match {
+    def signed(node: LogicalPlan, changed: String): Option[(LogicalPlan, Boolean)] = sourceOf(node) match {
       case Some(source) if source == changed =>
         AppendOnlyProjection.stagedInput(spark, node, Seq(source), appendOnly = false).map(_ -> true)
       case Some(_) => Some(node -> false)
       case None =>
         node match {
-          case p: Project       => signed(p.child).map { case (child, changed) => p.copy(child = child) -> changed }
-          case f: Filter        => signed(f.child).map { case (child, changed) => f.copy(child = child) -> changed }
-          case a: SubqueryAlias => signed(a.child).map { case (child, changed) => a.copy(child = child) -> changed }
+          case p: Project => signed(p.child, changed).map { case (child, changed) => p.copy(child = child) -> changed }
+          case f: Filter  => signed(f.child, changed).map { case (child, changed) => f.copy(child = child) -> changed }
+          case a: SubqueryAlias =>
+            signed(a.child, changed).map { case (child, changed) => a.copy(child = child) -> changed }
           case j: Join if j.joinType == Inner || j.joinType == LeftOuter =>
             for {
-              left  <- signed(j.left)
-              right <- signed(j.right)
+              left  <- signed(j.left, changed)
+              right <- signed(j.right, changed)
               if !(left._2 && right._2) && !(right._2 && j.joinType == LeftOuter)
             } yield j.copy(left = left._1, right = right._1) -> (left._2 || right._2)
           case u: Union if !u.byName && !u.allowMissingCol =>
-            val children = u.children.map(signed)
+            val children = u.children.map(signed(_, changed))
             if (children.exists(_.isEmpty)) None
             else if (!children.flatten.exists(_._2)) Some(u -> false)
             else
@@ -319,11 +321,32 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         }
     }
     for {
-      shape  <- beforeAggregate(window.child, inherited)
-      staged <- signed(shape._1) if staged._2
+      shape <- beforeAggregate(window.child, inherited)
+      primary <- changedSources.iterator
+        .flatMap(source => signed(shape._1, source).collect { case (staged, true) => source -> staged })
+        .take(2)
+        .toSeq match {
+        case Seq(candidate) => Some(candidate)
+        case _              => None
+      }
+      lookups = changedSources - primary._1
+      if lookups.subsetOf(lockedLookups)
+      if lookups.isEmpty || {
+        val columns = CdfNetChangeGrouping.readColumns(shape._1, sourceOf, lookups)
+        lookups.forall(source =>
+          columns
+            .get(source)
+            .exists(names =>
+              CdfNetChangeGrouping.projectionUnchanged(
+                spark.table(quote(StagingDeltaView.deltaViewName(source))),
+                names
+              )
+            )
+        )
+      }
     } yield {
       val cols = shape._2.zip(keys).map { case (input, name) => Alias(input, name)() }
-      StreamingDatasetAccess.ofRows(spark, Distinct(Project(cols, staged._1)))
+      StreamingDatasetAccess.ofRows(spark, Distinct(Project(cols, primary._2)))
     }
   } catch { case NonFatal(_) => None }
 

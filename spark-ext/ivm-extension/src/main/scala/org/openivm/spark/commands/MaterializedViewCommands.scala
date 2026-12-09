@@ -9226,7 +9226,7 @@ case class RefreshMaterializedViewCommand(
                   meta.refreshType == RefreshTypeCode.WindowPartition && propagation.requiresMvCdf &&
                   !propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty && stateLag.isEmpty &&
                   layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty && cdfRebaselineReasons.isEmpty &&
-                  cdfChangeBatches.size == 1 && cdfChangeBatches.size == changeBatches.size &&
+                  cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
                   FeatureGate.windowCascadeMergeEnabled(spark) && !windowStatementFastPath && !windowSuffixSafe &&
                   boundedRankInsertSql.isEmpty && windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty
                 )
@@ -9237,14 +9237,16 @@ case class RefreshMaterializedViewCommand(
                       sqlIdent(mergeTargetId)
                     )
                     .flatMap { plan =>
+                      val changed = cdfChangeBatches.map(_.baseTable).toSet
+                      // The refresh holds the verified upstream MV locks. External
+                      // writes to ordinary tables cannot use the lookup proof.
+                      val lockedLookups = if (changed.size <= 1) Set.empty[String] else changed.filter { source =>
+                        MvCatalog
+                          .lookupForRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+                          .isDefined
+                      }
                       WindowActiveKeys
-                        .keysFromChangedWindowInput(
-                          spark,
-                          meta.querySql,
-                          meta.sourceTables,
-                          cdfChangeBatches.head.baseTable,
-                          plan.columns
-                        )
+                        .keysFromChangedWindowInput(spark, meta.querySql, meta.sourceTables, changed, plan.columns, lockedLookups)
                         .map(rows => plan -> rows)
                     }
                 else None
