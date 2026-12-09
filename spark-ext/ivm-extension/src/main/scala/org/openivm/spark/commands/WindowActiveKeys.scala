@@ -253,7 +253,10 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
     val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
     val resolver = spark.sessionState.conf.resolver
-    if (keys.isEmpty || MvDeterminism.varyingExpressions(root).nonEmpty) return None
+    if (
+      keys.isEmpty || MvDeterminism.varyingExpressions(root).nonEmpty ||
+      root.exists(_.expressions.exists(e => !AppendOnlyProjection.rowLocal(e)))
+    ) return None
 
     def firstWindow(node: LogicalPlan): Option[Window] = node match {
       case w: Window        => Some(w)
@@ -291,8 +294,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     def signed(node: LogicalPlan): Option[(LogicalPlan, Boolean)] = sourceOf(node) match {
       case Some(source) if source == changed =>
         AppendOnlyProjection.stagedInput(spark, node, Seq(source), appendOnly = false).map(_ -> true)
-      case Some(_)                                                         => Some(node -> false)
-      case None if node.expressions.exists(SubqueryExpression.hasSubquery) => None
+      case Some(_) => Some(node -> false)
       case None =>
         node match {
           case p: Project       => signed(p.child).map { case (child, changed) => p.copy(child = child) -> changed }
