@@ -4869,7 +4869,12 @@ case class RefreshMaterializedViewCommand(
       )
     else Seq.empty
 
-  override def run(spark: SparkSession): Seq[Row] = {
+  // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
+  // their dependencies; see RefreshShuffleScope.
+  override def run(spark: SparkSession): Seq[Row] =
+    org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext)(runRefresh(spark))
+
+  private def runRefresh(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
 
     val initialMeta =
