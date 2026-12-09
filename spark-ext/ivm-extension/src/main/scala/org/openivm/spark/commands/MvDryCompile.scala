@@ -116,8 +116,7 @@ object MvDryCompile {
         val statsFacts      = SparkDeltaStatsService.forRefresh().workloadFactsFor(spark, qualNames)
         statsFacts.copy(
           fkRelations = constraintFacts.fkRelations,
-          uniqueKeys = constraintFacts.uniqueKeys,
-          declareRelyFk = FeatureGate.declareRelyFkEnabled(spark)
+          uniqueKeys = constraintFacts.uniqueKeys
         )
       } catch {
         case _: Throwable => WorkloadFacts()
@@ -275,9 +274,7 @@ object MvDryCompile {
           sourceSnapshotPinnedPaths =
             resolvedPins.map(pin => pin.pin.shortName -> pin.operationalSource.deltaLogDataPath).toMap,
           semiJoinPruneEnabled = FeatureGate.semiJoinPruneEnabled(spark),
-          fkTermPruneEnabled = FeatureGate.fkTermPruneEnabled(spark),
-          uniqueJoinSimplifyEnabled = FeatureGate.uniqueJoinSimplifyEnabled(spark),
-          windowPartitionSingleDeleteMergeEnabled = FeatureGate.windowPartitionSingleDeleteMergeEnabled(spark)
+          fkTermPruneEnabled = FeatureGate.fkTermPruneEnabled(spark)
         )
         .statements
       expressionBridge.markers.requireAllSeen()

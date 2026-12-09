@@ -475,82 +475,6 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
   }
 
-  describe("unique-key join simplification") {
-    val joinInput =
-      """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
-        |WITH join_delta AS (
-        |  SELECT f.id, f.amount, f.openivm_multiplicity
-        |  FROM memory.main.openivm_delta_fact_sales f
-        |  JOIN memory.main.dim_customer d ON f.customer_id = d.id
-        |),
-        |left_join_delta AS (
-        |  SELECT f.id, f.amount, f.openivm_multiplicity
-        |  FROM memory.main.openivm_delta_fact_sales f
-        |  LEFT JOIN memory.main.dim_region r ON f.region_id = r.id
-        |)
-        |INSERT INTO openivm_delta_mv_r (id, amount, openivm_multiplicity)
-        |SELECT * FROM join_delta UNION ALL SELECT * FROM left_join_delta;
-        |UPDATE openivm_views SET refresh_in_progress = false WHERE view_name = 'mv_r';
-        |""".stripMargin
-
-    it("demotes unused INNER unique-dimension joins to EXISTS probes and drops unused LEFT joins") {
-      val rewritten = SparkRefreshRewriter.rewrite(
-        compiledSql = joinInput,
-        mvName = mvName,
-        mvLocation = mvLocation,
-        viewLogicalName = viewLogicalName,
-        sourceTempViews = Map.empty,
-        viewDeltaPath = viewDeltaPath,
-        uniqueKeys = Seq(UniqueKey("dim_customer", Seq("id")), UniqueKey("dim_region", Seq("id"))),
-        uniqueJoinSimplifyEnabled = true
-      )
-
-      val stmt = rewritten.statements.head
-      stmt should include("EXISTS (SELECT 1 FROM `dim_customer` d WHERE f.customer_id = d.id)")
-      stmt should not include "JOIN `dim_customer`"
-      stmt should not include "JOIN `dim_region`"
-      stmt should not include "FULL_REFRESH"
-    }
-
-    it("leaves joins unchanged when the gate is off or right columns are projected") {
-      val disabled = SparkRefreshRewriter
-        .rewrite(
-          compiledSql = joinInput,
-          mvName = mvName,
-          mvLocation = mvLocation,
-          viewLogicalName = viewLogicalName,
-          sourceTempViews = Map.empty,
-          viewDeltaPath = viewDeltaPath,
-          uniqueKeys = Seq(UniqueKey("dim_customer", Seq("id")), UniqueKey("dim_region", Seq("id"))),
-          uniqueJoinSimplifyEnabled = false
-        )
-        .statements
-        .head
-
-      val rightUsedInput = joinInput.replace(
-        "SELECT f.id, f.amount, f.openivm_multiplicity",
-        "SELECT f.id, d.name, f.openivm_multiplicity"
-      )
-      val rightUsed = SparkRefreshRewriter
-        .rewrite(
-          compiledSql = rightUsedInput,
-          mvName = mvName,
-          mvLocation = mvLocation,
-          viewLogicalName = viewLogicalName,
-          sourceTempViews = Map.empty,
-          viewDeltaPath = viewDeltaPath,
-          uniqueKeys = Seq(UniqueKey("dim_customer", Seq("id"))),
-          uniqueJoinSimplifyEnabled = true
-        )
-        .statements
-        .head
-
-      disabled should include("JOIN `dim_customer`")
-      disabled should include("LEFT JOIN `dim_region`")
-      rightUsed should include("JOIN `dim_customer`")
-    }
-  }
-
   // ── 4. openivm_data_mv_r → `mydb`.`mv_r` ──────────────────────────────────
   describe("MV identifier rewrite") {
     it("rewrites openivm_data_mv_r to backtick-quoted multi-part MV identifier in statement C") {
@@ -1149,7 +1073,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       result.statements(1) should include("WHEN MATCHED THEN DELETE")
     }
 
-    it("keeps the legacy one-MERGE-per-IN-clause shape when the gate is off") {
+    it("emits one MERGE per partition IN clause") {
       val rewritten = SparkRefreshRewriter
         .rewrite(
           compiledSql = windowDeleteInput,
@@ -1170,28 +1094,6 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       legacyDeletes.head should include("t_id AS trade_id")
       legacyDeletes.head should include("ON v.trade_id IS NOT DISTINCT FROM d.trade_id")
       legacyDeletes.head should not include "d.t_id"
-    }
-
-    it("collapses same-target partition deletes to one MERGE over unioned affected keys when enabled") {
-      val rewritten = SparkRefreshRewriter
-        .rewrite(
-          compiledSql = windowDeleteInput,
-          mvName = TableIdentifier("mv_trh", Some("silver")),
-          mvLocation = "dbfs:/delta/mv_trh",
-          viewLogicalName = "mv_trh",
-          sourceTempViews = Map.empty,
-          viewDeltaPath = "dbfs:/delta/_tmp/mv_trh_delta_uuid",
-          windowPartitionSingleDeleteMergeEnabled = true
-        )
-        .statements
-
-      val deleteMerges = rewritten.filter(_.contains("WHEN MATCHED THEN DELETE"))
-      deleteMerges should have size 1
-      deleteMerges.head should include("UNION ALL")
-      deleteMerges.head should include("SELECT t_id AS trade_id")
-      deleteMerges.head should include("SELECT th_t_id AS trade_id")
-      deleteMerges.head should include("ON v.trade_id IS NOT DISTINCT FROM d.trade_id")
-      deleteMerges.head should not include "openivm_timestamp"
     }
 
     it("splits composite-partition OR EXISTS deletes into Delta-compatible MERGEs") {
@@ -1696,42 +1598,6 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         sql,
         Seq(SparkRefreshRewriter.SelectiveBroadcastTable("dim_customer", "db.dim_customer", 1024L))
       ) shouldBe sql
-    }
-  }
-
-  describe("skew fanout delta broadcast planning") {
-    it("plans and injects a delta BROADCAST hint for narrow min/max overlap") {
-      val facts = WorkloadFacts(
-        columnStats = Map(
-          "db.fact.customer_id" -> WorkloadColumnStats(min = Some("1"), max = Some("100000"), rowCount = Some(1000000L))
-        ),
-        deltaStats = Map(
-          "db.fact" -> WorkloadDeltaStats(
-            rowCount = Some(4L),
-            min = Map("customer_id" -> "42"),
-            max = Map("customer_id" -> "42")
-          )
-        )
-      )
-      val plan = SparkRefreshRewriter.planSkewFanoutDeltaBroadcasts(facts, maxDeltaRows = 100L, maxOverlapRatio = 0.01d)
-      plan should have size 1
-      plan.head.signal should include("min_max_overlap column=customer_id")
-
-      val sql =
-        """SELECT f.id, d.name
-          |FROM memory.main.openivm_delta_fact f
-          |JOIN `db`.`dim_customer` d ON f.customer_id = d.id""".stripMargin
-      val hinted = SparkRefreshRewriter.injectSkewFanoutBroadcastHints(sql, plan)
-
-      hinted should include("SELECT /*+ BROADCAST(f) */ /*OPENIVM_SKEW_FANOUT fact:rows=4:")
-    }
-
-    it("falls back to row-count-only delta broadcast when histogram bins are unavailable") {
-      val facts = WorkloadFacts(deltaStats = Map("db.fact" -> WorkloadDeltaStats(rowCount = Some(5L))))
-      val plan  = SparkRefreshRewriter.planSkewFanoutDeltaBroadcasts(facts, maxDeltaRows = 10L, maxOverlapRatio = 0.05d)
-
-      plan.map(_.shortName) shouldBe Seq("fact")
-      plan.head.signal should include("histogram_bins=unavailable")
     }
   }
 

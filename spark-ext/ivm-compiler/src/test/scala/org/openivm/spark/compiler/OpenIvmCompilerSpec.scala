@@ -131,7 +131,6 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
       Map("a" -> schema, "b"     -> schema),
       Map("a" -> "app.same", "b" -> "app.same"),
       facts = WorkloadFacts(
-        declareRelyFk = true,
         deltaShape = Map("other.a" -> DeltaShape.Unchanged, "app.same" -> DeltaShape.Unchanged),
         fkRelations = Seq(ForeignKeyRelation("other.a", Seq("id"), "b", Seq("id"))),
         uniqueKeys = Seq(UniqueKey("other.a", Seq("id")))
@@ -141,7 +140,6 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     bound.deltaShape shouldBe empty
     bound.fkRelations shouldBe empty
     bound.uniqueKeys shouldBe empty
-    sharedCompiler.declareRelyFkStatements(request) shouldBe empty
   }
 
   it should "keep conflicting short and qualified shapes conservative" in {
@@ -1218,25 +1216,6 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     // The decrement lives in `compile`'s `finally`; a refusal thrown after the
     // increment would strand the gauge one higher per refused view.
     OpenIvmMetrics.CompilerInflight.get() shouldBe baseline
-  }
-
-  it should "emit RELY FK declarations for qualified compile facts when opted in" in {
-    val req = CompileRequest(
-      viewName = "mv_relyfk_script",
-      viewSql = "SELECT e.emp_id, d.dept_name FROM tpcdi.employees e JOIN tpcdi.departments d ON e.dept_id = d.dept_id",
-      sources = Map(
-        "employees"   -> StructType.fromDDL("emp_id INT, dept_id INT"),
-        "departments" -> StructType.fromDDL("dept_id INT")
-      ),
-      sourceQualifiedNames = Map("employees" -> "tpcdi.employees", "departments" -> "tpcdi.departments"),
-      facts = WorkloadFacts(
-        declareRelyFk = true,
-        fkRelations = Seq(ForeignKeyRelation("tpcdi.employees", Seq("dept_id"), "tpcdi.departments", Seq("dept_id")))
-      )
-    )
-
-    sharedCompiler.declareRelyFkStatements(req) should contain only
-      """PRAGMA openivm_declare_rely_fk('employees','["dept_id"]','departments','["dept_id"]');"""
   }
 
   it should "apply qualified source delta shapes to the short DuckDB compiler tables" in {

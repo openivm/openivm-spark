@@ -206,12 +206,6 @@ object SparkRefreshRewriter {
   }
 
   final case class SelectiveBroadcastTable(shortName: String, qualifiedName: String, sizeBytes: Long)
-  final case class SkewFanoutDeltaBroadcast(
-      shortName: String,
-      qualifiedName: String,
-      deltaRows: Long,
-      signal: String
-  )
 
   private final case class SqlRelationRef(relation: String, alias: String)
   private final case class Scd2RangeJoin(
@@ -220,15 +214,6 @@ object SparkRefreshRewriter {
       dimAlias: String,
       effectiveExpr: String,
       endExpr: String
-  )
-  private final case class UniqueJoinKey(shortName: String, columns: Set[String])
-  private final case class UniqueJoinClause(
-      removeStart: Int,
-      removeEnd: Int,
-      joinType: String,
-      relation: String,
-      alias: String,
-      onCondition: String
   )
 
   /** Per-rewrite map of short source-table name → fully-qualified Spark name.
@@ -371,59 +356,6 @@ object SparkRefreshRewriter {
         val aliases  = broadcastAliasesInBlock(block, names)
         if (aliases.isEmpty) None
         else Some(selectIdx + "SELECT".length -> s" /*+ BROADCAST(${aliases.mkString(", ")}) */")
-      }
-      replaceSqlRanges(sql, edits.map { case (offset, text) => (offset, offset, text) })
-    }
-  }
-
-  private[spark] def planSkewFanoutDeltaBroadcasts(
-      facts: WorkloadFacts,
-      maxDeltaRows: Long,
-      maxOverlapRatio: Double
-  ): Seq[SkewFanoutDeltaBroadcast] =
-    facts.deltaStats.toSeq
-      .flatMap { case (table, delta) =>
-        delta.rowCount.filter(rows => rows >= 0L && rows <= maxDeltaRows).map { rows =>
-          val signal = narrowestOverlapSignal(table, delta, facts.columnStats, maxOverlapRatio)
-            .getOrElse(s"delta_rows=$rows<=${maxDeltaRows};histogram_bins=unavailable")
-          SkewFanoutDeltaBroadcast(shortTableName(table), table, rows, signal)
-        }
-      }
-      .sortBy(b => (b.shortName.toLowerCase, b.qualifiedName.toLowerCase))
-
-  private[spark] def injectSkewFanoutBroadcastHints(
-      sql: String,
-      broadcasts: Seq[SkewFanoutDeltaBroadcast]
-  ): String = {
-    if (broadcasts.isEmpty || sql.contains("OPENIVM_SKEW_FANOUT") || !"(?is)\\bJOIN\\b".r.findFirstIn(sql).isDefined)
-      sql
-    else {
-      val deltaNames = broadcasts
-        .flatMap { b =>
-          val deltaShort = s"openivm_delta_${b.shortName}"
-          Seq(deltaShort, s"memory.main.$deltaShort")
-        }
-        .map(normalizeSqlIdentifier)
-        .toSet
-      val byShort = broadcasts.map(b => b.shortName.toLowerCase -> b).toMap
-      val edits = selectKeywordOffsets(sql).flatMap { selectIdx =>
-        val blockEnd = selectBlockEnd(sql, selectIdx)
-        val block    = sql.substring(selectIdx, blockEnd)
-        val aliases  = broadcastAliasesInBlock(block, deltaNames)
-        if (aliases.isEmpty) None
-        else {
-          val observed = relationRefsInBlock(block).flatMap { ref =>
-            deltaSourceShortName(normalizeSqlIdentifier(ref.relation).split("\\.").lastOption.getOrElse(ref.relation))
-              .flatMap(short => byShort.get(short.toLowerCase))
-          }.distinct
-          val signal = observed
-            .map(b => s"${b.shortName}:rows=${b.deltaRows}:${b.signal}")
-            .mkString(";")
-            .replace("*/", "")
-          Some(
-            selectIdx + "SELECT".length -> s" /*+ BROADCAST(${aliases.mkString(", ")}) */ /*OPENIVM_SKEW_FANOUT $signal*/"
-          )
-        }
       }
       replaceSqlRanges(sql, edits.map { case (offset, text) => (offset, offset, text) })
     }
@@ -1199,9 +1131,6 @@ object SparkRefreshRewriter {
       semiJoinPruneEnabled: Boolean = false,
       fkTermPruneEnabled: Boolean = false,
       fkRelations: Seq[ForeignKeyRelation] = Seq.empty,
-      uniqueKeys: Seq[UniqueKey] = Seq.empty,
-      uniqueJoinSimplifyEnabled: Boolean = false,
-      windowPartitionSingleDeleteMergeEnabled: Boolean = false,
       mvVersionBeforeRefresh: Option[Long] = None,
       sourceSnapshotRelations: Map[String, String] = Map.empty,
       lineageCapture: Option[RewriteLineage.Capture] = None,
@@ -1279,8 +1208,6 @@ object SparkRefreshRewriter {
                   semiJoinPruneEnabled,
                   fkTermPruneEnabled,
                   fkRelations,
-                  uniqueKeys,
-                  uniqueJoinSimplifyEnabled,
                   sourceSnapshotVersions ++ sourceSnapshotAdvanceOldVersions,
                   sourceSnapshotAdvanceOldVersions.keySet,
                   sourceSnapshotRelations
@@ -1309,7 +1236,7 @@ object SparkRefreshRewriter {
           case StatementKind.ScalarFullRecomputeInsert =>
             Seq(rewriteScalarFullRecomputeInsert(stmt, viewLogicalName, mvName, mvLocation, viewDeltaPath))
           case StatementKind.PartitionScopedDelete =>
-            rewritePartitionScopedDelete(stmt, viewLogicalName, mvName, windowPartitionSingleDeleteMergeEnabled)
+            rewritePartitionScopedDelete(stmt, viewLogicalName, mvName)
           case StatementKind.PartitionScopedInsert =>
             Seq(rewritePartitionScopedInsert(stmt, viewLogicalName, mvName))
           case StatementKind.RunningWindowTempCreate =>
@@ -1920,8 +1847,6 @@ object SparkRefreshRewriter {
       semiJoinPruneEnabled: Boolean,
       fkTermPruneEnabled: Boolean,
       fkRelations: Seq[ForeignKeyRelation],
-      uniqueKeys: Seq[UniqueKey],
-      uniqueJoinSimplifyEnabled: Boolean,
       sourceSnapshotVersions: Map[String, Long],
       advancingPinnedSources: Set[String],
       sourceSnapshotRelations: Map[String, String]
@@ -1930,7 +1855,6 @@ object SparkRefreshRewriter {
     s = pruneUnchangedDeltaUnionTerms(s, deltaShape)
     s = pruneFkRedundantDeltaUnionTerms(s, deltaShape, semiJoinPruneEnabled && fkTermPruneEnabled, fkRelations)
     s = semiJoinPruneFullSourceCtes(s, deltaShape, semiJoinPruneEnabled)
-    s = simplifyUniqueKeyJoins(s, uniqueKeys, uniqueJoinSimplifyEnabled)
     s = deduplicateCteColumnAliases(s)
     s = stripTimestampPredicate(s)
     s = rewriteRegularOldStateUnions(s, sourceSnapshotVersions, advancingPinnedSources, sourceSnapshotRelations)
@@ -2357,70 +2281,6 @@ object SparkRefreshRewriter {
   private def shortTableName(table: String): String =
     table.split("\\.").last.replace("`", "").replace("\"", "")
 
-  private def narrowestOverlapSignal(
-      table: String,
-      delta: WorkloadDeltaStats,
-      columnStats: Map[String, WorkloadColumnStats],
-      maxOverlapRatio: Double
-  ): Option[String] = {
-    val tableNorm = normalizeSqlIdentifier(table)
-    val candidates = (delta.min.keySet ++ delta.max.keySet).flatMap { column =>
-      for {
-        deltaMin <- delta.min.get(column)
-        deltaMax <- delta.max.get(column)
-        base     <- columnStatsFor(columnStats, tableNorm, column)
-        baseMin  <- base.min
-        baseMax  <- base.max
-        ratio    <- overlapRatio(deltaMin, deltaMax, baseMin, baseMax)
-        if ratio <= maxOverlapRatio
-      } yield s"min_max_overlap column=$column ratio=${"%.6f".formatLocal(java.util.Locale.ROOT, ratio)}<=${maxOverlapRatio}"
-    }
-    candidates.toSeq.sorted.headOption
-  }
-
-  private def columnStatsFor(
-      columnStats: Map[String, WorkloadColumnStats],
-      tableNorm: String,
-      column: String
-  ): Option[WorkloadColumnStats] = {
-    val columnNorm = normalizeSqlIdentifier(column)
-    columnStats
-      .get(s"$tableNorm.$columnNorm")
-      .orElse {
-        columnStats.collectFirst {
-          case (key, stat)
-              if normalizeSqlIdentifier(key) == s"$tableNorm.$columnNorm" ||
-                normalizeSqlIdentifier(key).endsWith(s".$tableNorm.$columnNorm") =>
-            stat
-        }
-      }
-  }
-
-  private def overlapRatio(deltaMin: String, deltaMax: String, baseMin: String, baseMax: String): Option[Double] =
-    (toDecimal(deltaMin), toDecimal(deltaMax), toDecimal(baseMin), toDecimal(baseMax)) match {
-      case (Some(dMin), Some(dMax), Some(bMin), Some(bMax)) =>
-        val deltaLo = dMin.min(dMax)
-        val deltaHi = dMin.max(dMax)
-        val baseLo  = bMin.min(bMax)
-        val baseHi  = bMin.max(bMax)
-        if (deltaHi < baseLo || baseHi < deltaLo) Some(0.0d)
-        else {
-          val baseWidth = baseHi - baseLo
-          if (baseWidth == BigDecimal(0)) Some(if (deltaLo == baseLo && deltaHi == baseHi) 0.0d else 1.0d)
-          else {
-            val overlapLo = deltaLo.max(baseLo)
-            val overlapHi = deltaHi.min(baseHi)
-            Some(((overlapHi - overlapLo) / baseWidth).toDouble.max(0.0d))
-          }
-        }
-      case _ if deltaMin == deltaMax && baseMin <= deltaMin && deltaMin <= baseMax =>
-        Some(0.0d)
-      case _ => None
-    }
-
-  private def toDecimal(value: String): Option[BigDecimal] =
-    scala.util.Try(BigDecimal(value)).toOption
-
   private case class FkTermPruneRelation(
       childShortName: String,
       childColumns: Seq[String],
@@ -2639,153 +2499,6 @@ object SparkRefreshRewriter {
       .map(m => (stripBackticks(m.group(1)), m.group(2), stripBackticks(m.group(3)), m.group(4)))
       .toVector
   }
-
-  private[common] def simplifyUniqueKeyJoins(
-      sql: String,
-      uniqueKeys: Seq[UniqueKey],
-      enabled: Boolean
-  ): String = {
-    val keys = uniqueKeys
-      .filter(k => k.rely && k.columns.nonEmpty)
-      .map(k =>
-        UniqueJoinKey(shortTableName(k.table).toLowerCase, k.columns.map(stripBackticks).map(_.toLowerCase).toSet)
-      )
-    if (!enabled || keys.isEmpty || !"(?is)\\bJOIN\\b".r.findFirstIn(sql).isDefined) sql
-    else rewriteSelectBlocks(sql)(block => simplifyUniqueKeyJoinsInBlock(block, keys))
-  }
-
-  private def simplifyUniqueKeyJoinsInBlock(block: String, uniqueKeys: Seq[UniqueJoinKey]): String = {
-    if (selectListHasWildcard(block)) return block
-    val clauses = uniqueJoinClauses(block).filter { clause =>
-      val shortName = normalizeSqlIdentifier(clause.relation).split("\\.").lastOption.getOrElse("")
-      !shortName.startsWith("openivm_delta_") &&
-      rightAliasUnusedOutsideJoin(block, clause) &&
-      uniqueKeys.exists(key =>
-        key.shortName == shortName && joinConditionCoversKey(clause.alias, clause.onCondition, key)
-      )
-    }
-    if (clauses.isEmpty) block
-    else {
-      val probes = clauses.filter(_.joinType == "inner").map { clause =>
-        val relationAndAlias =
-          if (
-            clause.alias.equalsIgnoreCase(normalizeSqlIdentifier(clause.relation).split("\\.").lastOption.getOrElse(""))
-          )
-            clause.relation
-          else s"${clause.relation} ${clause.alias}"
-        s"EXISTS (SELECT 1 FROM $relationAndAlias WHERE ${clause.onCondition.trim})"
-      }
-      val withoutJoins = clauses.sortBy(-_.removeStart).foldLeft(block) { case (current, clause) =>
-        current.substring(0, clause.removeStart) + current.substring(clause.removeEnd)
-      }
-      probes.foldLeft(withoutJoins)(addTopLevelWhereConjunct)
-    }
-  }
-
-  private def rewriteSelectBlocks(sql: String)(rewrite: String => String): String = {
-    val offsets = selectKeywordOffsets(sql).filter(idx => topLevelSelectFromIdx(sql, idx).isDefined)
-    if (offsets.isEmpty) sql
-    else {
-      val out = new StringBuilder(sql)
-      offsets.sortBy(-_).foreach { selectIdx =>
-        val end     = selectBlockEnd(sql, selectIdx)
-        val block   = sql.substring(selectIdx, end)
-        val updated = rewrite(block)
-        if (updated != block) out.replace(selectIdx, end, updated)
-      }
-      out.toString
-    }
-  }
-
-  private def uniqueJoinClauses(block: String): Seq[UniqueJoinClause] = {
-    val clauses = scala.collection.mutable.ArrayBuffer.empty[UniqueJoinClause]
-    scanSql(block) { (idx, _, depth) =>
-      if (depth == 0 && isKeywordAt(block, idx, "JOIN")) {
-        val (joinType, removeStart) = joinTypeAndStart(block, idx)
-        if (joinType == "inner" || joinType == "left") {
-          val refStart = skipWhitespace(block, idx + "JOIN".length)
-          if (refStart < block.length && block.charAt(refStart) != '(') {
-            val refEnd   = scanSqlTableRef(block, refStart)
-            val relation = block.substring(refStart, refEnd).replaceAll("\\s+", "")
-            var aliasAt  = skipWhitespace(block, refEnd)
-            if (isKeywordAt(block, aliasAt, "AS")) aliasAt = skipWhitespace(block, aliasAt + "AS".length)
-            val aliasEnd = scanBareToken(block, aliasAt)
-            val short    = normalizeSqlIdentifier(relation).split("\\.").lastOption.getOrElse(relation)
-            val alias =
-              if (aliasEnd > aliasAt) block.substring(aliasAt, aliasEnd)
-              else short
-            if (!sqlClauseKeywords.contains(alias.toUpperCase)) {
-              val onIdx = findTopLevelSqlKeyword(block, aliasEnd.max(refEnd), block.length, "ON")
-              onIdx.foreach { onStart =>
-                val onBodyStart = skipWhitespace(block, onStart + "ON".length)
-                val onEnd       = nextJoinBoundary(block, onBodyStart)
-                clauses += UniqueJoinClause(
-                  removeStart,
-                  onEnd,
-                  joinType,
-                  relation,
-                  alias,
-                  block.substring(onBodyStart, onEnd)
-                )
-              }
-            }
-          }
-        }
-      }
-    }
-    clauses.toVector
-  }
-
-  private def joinTypeAndStart(block: String, joinIdx: Int): (String, Int) = {
-    val beforeJoin = block.substring(0, joinIdx)
-    "(?is)(LEFT\\s+OUTER|LEFT|INNER)\\s*$".r.findFirstMatchIn(beforeJoin) match {
-      case Some(m) if m.group(1).toUpperCase.startsWith("LEFT") => "left"  -> m.start
-      case Some(m) if m.group(1).equalsIgnoreCase("INNER")      => "inner" -> m.start
-      case _                                                    => "inner" -> joinIdx
-    }
-  }
-
-  private def nextJoinBoundary(block: String, from: Int): Int = {
-    val keywords = Seq("JOIN", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION")
-    var end      = block.length
-    scanSql(block, from) { (idx, _, depth) =>
-      if (idx > from && depth == 0 && end == block.length && keywords.exists(k => isKeywordAt(block, idx, k))) {
-        end = if (isKeywordAt(block, idx, "JOIN")) {
-          val (_, start) = joinTypeAndStart(block, idx)
-          start
-        } else idx
-      }
-    }
-    end
-  }
-
-  private def rightAliasUnusedOutsideJoin(block: String, clause: UniqueJoinClause): Boolean = {
-    val outside = block.substring(0, clause.removeStart) + " " + block.substring(clause.removeEnd)
-    !referencesAlias(outside, clause.alias)
-  }
-
-  private def joinConditionCoversKey(alias: String, condition: String, key: UniqueJoinKey): Boolean =
-    key.columns.forall(col => conditionHasAliasColumnEquality(condition, alias, col))
-
-  private def conditionHasAliasColumnEquality(condition: String, alias: String, col: String): Boolean = {
-    val a        = java.util.regex.Pattern.quote(alias)
-    val c        = java.util.regex.Pattern.quote(col)
-    val aliasCol = s"`?$a`?\\s*\\.\\s*`?$c`?"
-    val otherCol = """(?:`?[A-Za-z_]\w*`?\s*\.\s*`?[A-Za-z_]\w*`?)"""
-    val re       = (s"(?is)(?:$aliasCol\\s*(?:=|<=>)\\s*$otherCol|$otherCol\\s*(?:=|<=>)\\s*$aliasCol)").r
-    re.findFirstIn(condition).isDefined
-  }
-
-  private def referencesAlias(text: String, alias: String): Boolean = {
-    val a = java.util.regex.Pattern.quote(alias)
-    (s"(?is)(?:^|[^A-Za-z0-9_`])`?$a`?\\s*\\.").r.findFirstIn(text).isDefined
-  }
-
-  private def selectListHasWildcard(block: String): Boolean =
-    topLevelSelectFromIdx(block, 0).exists { fromIdx =>
-      val selectList = block.substring("SELECT".length, fromIdx)
-      "(?is)(^|,)\\s*(?:`?[A-Za-z_]\\w*`?\\s*\\.\\s*)?\\*\\s*(?:,|$)".r.findFirstIn(selectList).isDefined
-    }
 
   private def topLevelSelectFromIdx(block: String, selectIdx: Int): Option[Int] =
     findTopLevelSqlKeyword(block, selectIdx + "SELECT".length, selectBlockEnd(block, selectIdx), "FROM")
@@ -4347,8 +4060,7 @@ object SparkRefreshRewriter {
   private def rewritePartitionScopedDelete(
       stmt: String,
       viewLogicalName: String,
-      mvName: TableIdentifier,
-      singleMergeEnabled: Boolean
+      mvName: TableIdentifier
   ): Seq[String] = {
     val mvRef = backtickMvName(mvName)
     val dataViewRe = ("(?i)\\bopenivm_data_" +
@@ -4363,42 +4075,10 @@ object SparkRefreshRewriter {
       return Seq(s)
     }
 
-    val clauses = splitTopLevelOr(whereBody)
-    if (singleMergeEnabled) {
-      combinedPartitionDeleteMerge(clauses, mvRef)
-        .map(Seq(_))
-        .getOrElse(clauses.flatMap { clause =>
-          inClauseToMerge(clause.trim, mvRef)
-        })
-    } else
-      clauses.flatMap { clause =>
-        val trimmed = clause.trim
-        inClauseToMerge(trimmed, mvRef)
-      }
-  }
-
-  private def combinedPartitionDeleteMerge(clauses: Seq[String], mvRef: String): Option[String] = {
-    val parsed = clauses.flatMap(parseSingleColumnInClause)
-    if (parsed.size != clauses.size || parsed.isEmpty) return None
-
-    val targetCol = parsed.head.targetCol
-    if (!parsed.forall(_.targetCol == targetCol)) return None
-
-    val keyAlias = quoteIfNeeded(targetCol)
-    val unionArms = parsed.zipWithIndex.map { case (p, idx) =>
-      s"SELECT ${p.sourceExpr} AS $keyAlias FROM (${p.subquery}) openivm_key_src_$idx"
+    splitTopLevelOr(whereBody).flatMap { clause =>
+      val trimmed = clause.trim
+      inClauseToMerge(trimmed, mvRef)
     }
-    Some(
-      s"""|MERGE INTO $mvRef AS v
-          |USING (
-          |  SELECT DISTINCT $keyAlias
-          |  FROM (
-          |    ${unionArms.mkString("\n    UNION ALL\n    ")}
-          |  ) openivm_affected_keys
-          |) AS d
-          |ON v.${paddedSqlIdent(targetCol)} IS NOT DISTINCT FROM d.$keyAlias
-          |WHEN MATCHED THEN DELETE""".stripMargin
-    )
   }
 
   private case class ParsedInClause(targetCol: String, sourceExpr: String, subquery: String)
@@ -4430,9 +4110,6 @@ object SparkRefreshRewriter {
   private def stripSqlIdentifier(ident: String): String =
     ident.trim.stripPrefix("`").stripSuffix("`")
 
-  private def paddedSqlIdent(ident: String): String =
-    quoteIfNeeded(stripSqlIdentifier(ident))
-
   private def quoteIfNeeded(ident: String): String = {
     val clean = stripSqlIdentifier(ident)
     if (clean.matches("[A-Za-z_][A-Za-z0-9_]*")) clean
@@ -4460,8 +4137,7 @@ object SparkRefreshRewriter {
     // column (`<src> AS <mvKey>`, e.g. `t_id AS trade_id`) the two differ, so
     // the ON clause's `d.<mvKey>` would reference a column the subquery never
     // exposes (UNRESOLVED_COLUMN).  Alias the source expression to the MV
-    // column name so `d.<mvKey>` resolves — mirroring
-    // `combinedPartitionDeleteMerge`.  This also keeps the shape valid after a
+    // column name so `d.<mvKey>` resolves.  This also keeps the shape valid after a
     // later dedup wrap (`rewriteDeleteMergeWithDedup`), whose outer projection
     // selects the MV key name from this source.
     if (!(lhs.startsWith("(") && lhs.endsWith(")"))) {

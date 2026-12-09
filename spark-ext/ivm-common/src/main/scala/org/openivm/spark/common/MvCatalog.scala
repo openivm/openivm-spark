@@ -233,9 +233,6 @@ object MvMetadata {
   /** CREATE-time refresh classification reason captured for refresh-span correlation. */
   val RefreshReasonKey: String = "_ivm_refresh_reason"
 
-  /** Last observable unified refresh-intelligence decision captured during REFRESH. */
-  val RefreshDecisionKey: String = "_ivm_refresh_decision"
-
   /** CREATE-time [[TimeTravelPinStatus]] of the view's user-authored snapshot
     * pins. Persisted so a REFRESH still reports `APPLIED` even though the
     * generated delta statements carry no temporal clause of their own.
@@ -340,9 +337,8 @@ object MvMetadata {
       deltaStats = Map.empty
     )
     // The native Spark compiler ignores quantitative statistics. Keep all structural wire
-    // fields, plus the bridge-only RELY declaration switch, in the identity.
-    val raw    = s"${structural.toJson}|declareRelyFk=${facts.declareRelyFk}"
-    val digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes("UTF-8"))
+    // fields in the identity.
+    val digest = MessageDigest.getInstance("SHA-256").digest(structural.toJson.getBytes("UTF-8"))
     digest.map("%02x".format(_)).mkString
   }
 
