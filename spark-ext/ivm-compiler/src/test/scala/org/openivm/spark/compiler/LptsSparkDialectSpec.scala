@@ -39,6 +39,21 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("restores native equality ANY subqueries as Spark membership predicates") {
+    val sql = """SELECT (id=ANY(SELECT k FROM matches)) AS ok, '=ANY(SELECT k' AS literal_label,
+                |`=ANY(SELECT k` FROM source WHERE NOT (id = ANY (WITH q AS (SELECT k FROM matches) SELECT k FROM q))
+                |-- id = ANY(SELECT k FROM matches)""".stripMargin
+    val translated = LptsSparkDialect.translate(sql)
+    translated should include("(id IN(SELECT k FROM matches)) AS ok")
+    translated should include("NOT (id IN (WITH q AS")
+    translated should include("'=ANY(SELECT k' AS literal_label")
+    translated should include("`=ANY(SELECT k`")
+    translated should endWith("-- id = ANY(SELECT k FROM matches)")
+    CatalystSqlParser.parsePlan(translated)
+    val notMembership = "SELECT id >= ANY(SELECT k FROM matches), id = any(flag) FROM source"
+    LptsSparkDialect.translate(notMembership) shouldBe notMembership
+  }
+
   it("keeps qualified calls and processes unqualified calls after long SQL whitespace") {
     val gap = " " * 100000
     val sql = s"SELECT other.$gap add(1, 2), $gap add(3, 4)"

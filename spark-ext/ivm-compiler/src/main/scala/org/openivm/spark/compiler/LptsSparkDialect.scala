@@ -124,6 +124,9 @@ object LptsSparkDialect {
   private val MaterializedCteRe =
     """(?i)\bAS\s+(?:NOT\s+)?MATERIALIZED(?=\s*\(\s*(?:SELECT|WITH)\b(?!\s*[,)]))""".r.pattern
 
+  private val EqualityAnySubquery =
+    """(?i)(?<![<>=!:])=\s*ANY(?=\s*\(\s*(?:SELECT|WITH)\b)""".r.pattern
+
   private val BareWhereParenRe = """(?i)WHERE\s+\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)""".r
 
   private val MarkIdentifier = "(?:[a-z_][a-z0-9_$]*|`(?:``|[^`])+`)"
@@ -180,7 +183,22 @@ object LptsSparkDialect {
       SparkFunctionShimSql.restoreNativeOperatorCalls(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
     val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(nativeCalls)))
     val translated  = rewriteBareBackslashLiterals(rewriteTrimTwoArg(rewriteNativeInfinityAndTrim(identifiers)))
-    deduplicateAntiJoinProjectionInputs(rewriteParenthesizedBareWhere(rewriteScalarMarkJoins(translated)))
+    deduplicateAntiJoinProjectionInputs(
+      rewriteParenthesizedBareWhere(rewriteScalarMarkJoins(rewriteEqualityAnySubqueries(translated)))
+    )
+  }
+
+  // Equality ANY over a subquery is IN, including its three-valued NULL semantics.
+  private def rewriteEqualityAnySubqueries(sql: String): String = {
+    val matcher = EqualityAnySubquery.matcher(sql)
+    if (!matcher.find()) return sql
+    matcher.useTransparentBounds(true)
+    SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      if (sql.charAt(i) == '=' && matcher.region(i, sql.length).lookingAt()) {
+        val space = if (i > 0 && sql.charAt(i - 1).isWhitespace) "" else " "
+        Some(matcher.end() -> s"${space}IN")
+      } else None
+    }
   }
 
   private def localMarkOperand(operand: String, relation: String, qualify: Boolean): Option[String] = {
