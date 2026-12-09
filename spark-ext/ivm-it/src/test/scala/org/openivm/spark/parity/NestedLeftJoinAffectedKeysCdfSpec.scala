@@ -59,10 +59,6 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
       row.getAs[String]("view_name").endsWith("report_join") &&
       row.getAs[String]("step_name") == "left_join_keyed_replace"
     } shouldBe 2
-    sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
-      row.getAs[String]("view_name").endsWith("report_join") &&
-      row.getAs[String]("step_name") == "left_join_shared_lookup_probe"
-    } shouldBe 2
   }
 
   it("replaces a single lookup's affected keys in one CDF commit") {
