@@ -158,41 +158,13 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           .toSet
       else Set.empty[String]
 
-    def readColumns(node: LogicalPlan, required: AttributeSet): Seq[(String, String)] = sourceOf(node) match {
-      case Some(source) if lookupsToCompact(source) =>
-        node.output.filter(required.contains).map(a => source -> a.name)
-      case Some(_) => Seq.empty
-      case None =>
-        node match {
-          case p: Project =>
-            readColumns(
-              p.child,
-              AttributeSet(
-                p.projectList
-                  .filter(c => required.contains(c.toAttribute))
-                  .flatMap(_.references)
-              )
-            )
-          case f: Filter => readColumns(f.child, required ++ f.condition.references)
-          case j: Join =>
-            val refs = required ++ j.condition.get.references
-            readColumns(j.left, refs.intersect(j.left.outputSet)) ++ readColumns(
-              j.right,
-              refs.intersect(j.right.outputSet)
-            )
-          case a: SubqueryAlias => readColumns(a.child, required)
-          case d: Distinct      => readColumns(d.child, d.child.outputSet)
-          case _                => Seq.empty
-        }
-    }
-
     val compactedLookups =
       if (lookupsToCompact.isEmpty) Map.empty[String, DataFrame]
       else {
-        readColumns(plan, plan.outputSet).groupBy(_._1).flatMap { case (source, names) =>
+        CdfNetChangeGrouping.readColumns(plan, sourceOf, lookupsToCompact).flatMap { case (source, names) =>
           val signed     = deltaRows(source)
           val fields     = signed.schema.fields.toSeq
-          val projection = fields.filter(f => names.exists { case (_, name) => resolver(f.name, name) })
+          val projection = fields.filter(f => names.exists(name => resolver(f.name, name)))
           if (projection.isEmpty || !projection.forall(f => CdfNetChangeGrouping.supports(f.dataType))) None
           else {
             def available(candidate: String): Boolean = !fields.exists(f => resolver(f.name, candidate))
