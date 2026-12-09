@@ -913,7 +913,8 @@ object SparkRefreshRewriter {
       statements: Seq[String],
       targetName: TableIdentifier,
       view: String,
-      targetLocation: String
+      targetLocation: String,
+      targetColumns: => Seq[String]
   ): Option[String] = {
     import java.util.regex.Pattern.quote
 
@@ -947,11 +948,12 @@ object SparkRefreshRewriter {
     }
     if (keys.isEmpty) return None
 
-    val location = s"delta.`${targetLocation.replace("`", "``")}`"
-    val prefix   = s"(?i)^MERGE INTO ${quote(location)} AS v\\s+USING\\s*\\(".r
-    val append   = insert.trim
-    val open     = prefix.findPrefixMatchOf(append).map(_.end - 1).getOrElse(return None)
-    val close    = findMatchingCloseParen(append, open)
+    val location       = s"delta.`${targetLocation.replace("`", "``")}`"
+    val prefix         = s"(?i)^MERGE INTO ${quote(location)} AS v\\s+USING\\s*\\(".r
+    val originalAppend = insert.trim
+    val append         = rewriteInsertSelectStarFromSubquery(originalAppend, location, location).trim
+    val open           = prefix.findPrefixMatchOf(append).map(_.end - 1).getOrElse(return None)
+    val close          = findMatchingCloseParen(append, open)
     if (close < 0) return None
     val insertTail = ("(?i)^AS d ON false WHEN NOT MATCHED THEN INSERT " +
       s"\\(($identifier(?:, $identifier)*)\\) VALUES \\((.+)\\)$$").r
@@ -962,6 +964,7 @@ object SparkRefreshRewriter {
         names
       case _ => return None
     }
+    if (append != originalAppend && columns != targetColumns.map(c => s"`${c.replace("`", "``")}`")) return None
     val deleteFlag = "`__openivm_replace_delete`"
     val keyFlags =
       if (keys.size == 1) Vector("`__openivm_replace_key`")

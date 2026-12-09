@@ -99,26 +99,33 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
         }
       }
     }
+    val epochDate = "(?i)(?:DATE\\s*'1970-01-01'|CAST\\s*\\(\\s*'1970-01-01'\\s+AS\\s+DATE\\s*\\))"
+    val epochAdd  = s"(?i)(?:$epochDate|\\(\\s*$epochDate\\s*\\))\\s*\\+\\s*(\\(\\s*)?".r
+    def dateSeriesProjection(i: Int): Option[(Int, String)] = {
+      def date(arg: String): Option[String] =
+        parseCall(arg, 0, "date_diff").filter(_.end == arg.length).collect {
+          case Call(_, Seq(unit, epoch, d)) if unit.equalsIgnoreCase("'day'") && epoch.matches(epochDate) => d
+        }
+      val prefix = epochAdd.pattern.matcher(sql).region(i, sql.length)
+      if (!prefix.lookingAt()) return None
+      for {
+        cast   <- parseCall(sql, prefix.end(), "cast")
+        body   <- cast.args.headOption if cast.args.size == 1
+        unnest <- parseCall(body, 0, "unnest") if unnest.args.size == 1
+        if body.substring(unnest.end).trim.matches("(?i)AS\\s+(?:INT|INTEGER)")
+        arg = unnest.args.head
+        seq <- parseCall(arg, 0, "sequence").orElse(parseCall(arg, 0, "generate_series"))
+        if seq.end == arg.length && seq.args.size == 3
+        lo <- date(seq.args.head)
+        hi <- date(seq.args(1))
+        if seq.args(2).matches("(?i)(?:1|CAST\\s*\\(\\s*1\\s+AS\\s+BIGINT\\s*\\))")
+        end = if (prefix.group(1) == null) cast.end else sql.indexWhere(!_.isWhitespace, cast.end) + 1
+        if end >= cast.end && (prefix.group(1) == null || sql.charAt(end - 1) == ')')
+      } yield end -> s"explode(sequence(${restore(lo)}, ${restore(hi)}, INTERVAL 1 DAY))"
+    }
     val hasDateBounds = markers.valuesIterator.exists(_.result == DateBound)
     val out = SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      (if (dateSeries) parseCall(sql, i, "unnest") else None)
-        .flatMap { unnest =>
-          def epochDays(arg: String): Option[String] =
-            parseCall(arg, 0, "date_diff").filter(_.end == arg.length).flatMap {
-              case Call(_, Seq(unit, epoch, d))
-                  if unit == "'day'" &&
-                    epoch.matches("(?i)CAST\\s*\\(\\s*'1970-01-01'\\s+AS\\s+DATE\\s*\\)") =>
-                Some(s"datediff(${restore(d)}, $epoch)")
-              case _ => None
-            }
-          for {
-            arg <- unnest.args.headOption if unnest.args.size == 1
-            seq <- parseCall(arg, 0, "sequence") if seq.end == arg.length && seq.args.size == 3
-            lo  <- epochDays(seq.args.head)
-            hi  <- epochDays(seq.args(1))
-            if seq.args(2).matches("(?i)(?:1|CAST\\s*\\(\\s*1\\s+AS\\s+BIGINT\\s*\\))")
-          } yield unnest.end -> s"explode(sequence($lo, $hi, 1))"
-        }
+      (if (dateSeries) dateSeriesProjection(i) else None)
         .orElse(
           (if (hasDateBounds) parseCall(sql, i, "unnest") else None)
             .flatMap { unnest =>

@@ -8944,7 +8944,6 @@ case class RefreshMaterializedViewCommand(
                 if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
                   SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
-              val recomputeSnapshots = nativeSnapshots ++ reusedSnapshots
               val signedGroupApply =
                 if (
                   spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.signedGroupApply.enabled", false) &&
@@ -8966,13 +8965,26 @@ case class RefreshMaterializedViewCommand(
                     // The signed stage may read native snapshots created before the target write.
                     .filter(plan => nativeSnapshots.keysIterator.forall(_ < plan.writeIndex))
                 else None
+              val signedCurrentSnapshots = signedGroupApply.toSeq.flatMap { plan =>
+                SparkRefreshRewriter
+                  .reusedCurrentRecomputeSnapshot(rewrittenSql, name.table)
+                  .iterator
+                  .filter(_._1 < plan.writeIndex)
+              }.toMap
+              val recomputeSnapshots = nativeSnapshots ++ reusedSnapshots ++ signedCurrentSnapshots
               val terminalUnionApply =
                 if (
                   spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.terminalUnionApply.enabled", false) &&
                   meta.refreshType == RefreshTypeCode.GroupRecompute && provenTerminal &&
                   preparedSourceAdvance.isEmpty && layoutBatches.isEmpty && stateLag.isEmpty
                 )
-                  SparkRefreshRewriter.fuseTerminalUnionApply(rewrittenSql, mergeTargetId, name.table, meta.location)
+                  SparkRefreshRewriter.fuseTerminalUnionApply(
+                    rewrittenSql,
+                    mergeTargetId,
+                    name.table,
+                    meta.location,
+                    spark.table(sqlIdent(mergeTargetId)).columns.toSeq
+                  )
                 else None
               val atomicAggregateApply =
                 if (
@@ -9640,7 +9652,8 @@ case class RefreshMaterializedViewCommand(
                       spark.sparkContext.getConf
                         .getBoolean("spark.openivm.refresh.reuseSignedGroupCascade.enabled", false)
                     profile.appendStep("signed_group_apply", "", 0L)
-                    if (nativeSnapshots.nonEmpty) profile.appendStep("signed_group_apply_native_snapshot", "", 0L)
+                    if (nativeSnapshots.nonEmpty || signedCurrentSnapshots.nonEmpty)
+                      profile.appendStep("signed_group_apply_native_snapshot", "", 0L)
                   } else if (signedGroupApply.exists(_.writeIndex + 1 == idx)) {
                     logSkippedStmt(idx, "signed_group_insert_fused")
                   } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {

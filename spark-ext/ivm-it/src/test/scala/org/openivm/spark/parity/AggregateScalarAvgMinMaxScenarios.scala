@@ -396,14 +396,14 @@ abstract class AggregateScalarAvgMinMaxScenarios extends IvmParitySpecBase("aggr
   }
 
   describe("Outer-join aggregate insert batches") {
-    it("keeps the cascade/recompute pipeline because a match retracts the NULL-padded row") {
+    it("recomputes affected groups because a match retracts the NULL-padded row") {
       sql("CREATE TABLE aggsmm_outer_left (id INT, grp INT) USING DELTA")
       sql("CREATE TABLE aggsmm_outer_right (left_id INT, value INT) USING DELTA")
-      sql("INSERT INTO aggsmm_outer_left VALUES (1, 10), (2, 20)")
+      sql("INSERT INTO aggsmm_outer_left VALUES (1, 10), (2, 20), (3, 30)")
       val viewBody =
         "SELECT l.grp, MIN(r.value) AS min_value, MAX(r.value) AS max_value " +
           "FROM aggsmm_outer_left l LEFT JOIN aggsmm_outer_right r ON l.id = r.left_id GROUP BY l.grp"
-      sql(s"CREATE MATERIALIZED VIEW aggsmm_mv_outer_minmax AS $viewBody")
+      sql(s"CREATE MATERIALIZED VIEW aggsmm_mv_outer_minmax REFRESH POLICY INCREMENTAL STRICT AS $viewBody")
 
       RefreshSqlLogCatalog.ensureTables(spark)
       RefreshSqlLogCatalog.removeAll(spark)
@@ -416,11 +416,24 @@ abstract class AggregateScalarAvgMinMaxScenarios extends IvmParitySpecBase("aggr
         .toSeq
         .filter(_.getString(1).split("\\.").last == "aggsmm_mv_outer_minmax")
         .filter(_.getString(6) == "rewritten_stmt")
-      rewrittenRows.size should be > 1
-      val statements = rewrittenRows.map(_.getString(9).toUpperCase(java.util.Locale.ROOT))
-      statements.exists(sql =>
-        sql.startsWith("CREATE TABLE DELTA.") && sql.contains(" AS SELECT DISTINCT ")
-      ) shouldBe true
+      val statements = rewrittenRows.map(_.getString(9).toUpperCase(java.util.Locale.ROOT).replaceAll("\\s+", " "))
+      val affected   = "OPENIVM_AFFECTED_AGGSMM_MV_OUTER_MINMAX"
+      withClue(statements.mkString("\n")) {
+        statements.exists(
+          _.startsWith(s"CREATE OR REPLACE TEMPORARY VIEW $affected AS SELECT DISTINCT GRP ")
+        ) shouldBe true
+        statements.exists(s =>
+          s.startsWith("MERGE INTO ") && s.contains(
+            s" USING $affected AS D ON D.GRP <=> V.GRP WHEN MATCHED THEN DELETE"
+          )
+        ) shouldBe true
+        statements.exists(s =>
+          s.startsWith("INSERT INTO DELTA.") &&
+            s.contains(
+              s"WHERE EXISTS ( SELECT 1 FROM $affected AS OPENIVM_AFF WHERE OPENIVM_AFF.GRP <=> OPENIVM_TGT.GRP"
+            )
+        ) shouldBe true
+      }
     }
   }
 
