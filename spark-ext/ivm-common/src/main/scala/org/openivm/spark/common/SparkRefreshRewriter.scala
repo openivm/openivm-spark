@@ -816,16 +816,31 @@ object SparkRefreshRewriter {
 
   private[spark] def reusedGroupRecomputeSnapshots(
       statements: Seq[String],
-      view: String
+      view: String,
+      reuseAffectedOnly: Boolean = false
   ): Map[Int, RecomputeSnapshot] = {
-    val union = "(?i)\\bUNION\\b".r
-    // A fan-in with at least three arms can repay the two staging writes.
-    (for {
-      affected <- reusedRecomputeSnapshot(statements, s"openivm_affected_$view")
-      updated  <- reusedRecomputeSnapshot(statements, s"openivm_new_$view")
-      if affected._1 < updated._1
-      if Seq(affected._2.body, updated._2.body).exists(body => union.findAllIn(body).take(2).size == 2)
-    } yield Map(affected, updated)).getOrElse(Map.empty)
+    val union                                    = "(?i)\\bUNION\\b".r
+    def fanIn(stage: RecomputeSnapshot): Boolean = union.findAllIn(stage.body).take(2).size == 2
+    val affected                                 = reusedRecomputeSnapshot(statements, s"openivm_affected_$view")
+    val updated                                  = reusedRecomputeSnapshot(statements, s"openivm_new_$view")
+    // With only the target's CDF, DELETE and INSERT can still share a fan-in
+    // affected view even when no signed cascade reads the updated snapshot.
+    val cdfReplacement = reuseAffectedOnly && (statements.map(stripExecutionMarker) match {
+      case Seq(_, delete, insert, drop) =>
+        delete.trim.toUpperCase(java.util.Locale.ROOT).startsWith("MERGE INTO ") &&
+        delete.trim.toUpperCase(java.util.Locale.ROOT).endsWith("WHEN MATCHED THEN DELETE") &&
+        insert.trim.toUpperCase(java.util.Locale.ROOT).startsWith("INSERT INTO ") &&
+        drop.trim.toUpperCase(java.util.Locale.ROOT).startsWith("DROP VIEW IF EXISTS ")
+      case _ => false
+    })
+    if (cdfReplacement)
+      affected.filter { case (index, snapshot) => index == 0 && fanIn(snapshot) }.toMap
+    else
+      (for {
+        a <- affected
+        n <- updated
+        if a._1 < n._1 && Seq(a._2, n._2).exists(fanIn)
+      } yield Map(a, n)).getOrElse(Map.empty)
   }
 
   private[spark] final case class SignedGroupApply(writeIndex: Int, stage: String, merge: String)
