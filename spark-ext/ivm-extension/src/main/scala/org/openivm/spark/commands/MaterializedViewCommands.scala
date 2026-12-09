@@ -8492,26 +8492,26 @@ case class RefreshMaterializedViewCommand(
                           "fused-cache-weight-statistics@1",
                           "action_descriptor_utf8"
                         )
-                        val owner = actionOwnership(qOrder, "fused_action", actionLineage)
-                        val stats = profile.timeObservedStep(
+                        // The action fills the scratch cache, so its plan summary describes the view delta.
+                        // A global aggregate has one row: collect() runs the action's own plan, which is then
+                        // summarized after the step's timer stops without planning or running anything.
+                        val (stats, _) = profile.timeObservedStepWith(
                           "execute_refresh_sql_attempt",
                           s"statement=1;query_log_order=$qOrder;attempt=0;stmt_kind=view_delta_ctas;" +
                             s"work_class=incremental_sql;segment=fused_action;action_id=$qOrder:0:fused_action;" +
                             "origin_class=unknown;credit_ns=0;credit_reason=mixed_cache_materialization" +
                             actionLineage
                         ) {
-                          GeneratedActionOwnership.withBoundary(spark, owner, "head") {
-                            spark
-                              .table(s"global_temp.$scratchView")
-                              .agg(
-                                count(lit(1)),
-                                count(when(weight.isNull || weight < lit(0), lit(1))),
-                                count(when(weight === lit(0), lit(1))),
-                                count(when(weight =!= lit(1), lit(1)))
-                              )
-                              .head()
-                          }
-                        }
+                          val action = spark
+                            .table(s"global_temp.$scratchView")
+                            .agg(
+                              count(lit(1)),
+                              count(when(weight.isNull || weight < lit(0), lit(1))),
+                              count(when(weight === lit(0), lit(1))),
+                              count(when(weight =!= lit(1), lit(1)))
+                            )
+                          (action.collect().head, action.queryExecution.executedPlan)
+                        } { case (_, executed) => PhysicalPlanSummary.describe(executed) }
                         val rows        = stats.getLong(0)
                         val hasRetracts = stats.getLong(1) != 0L
                         val allPositive = !hasRetracts && stats.getLong(2) == 0L
@@ -9504,8 +9504,6 @@ case class RefreshMaterializedViewCommand(
               } else
                 rewritten.statements.zipWithIndex.foreach { case (stmt, idx) =>
                   val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
-                  val skipDeleteMerge =
-                    SparkRefreshRewriter.isSimpleProjectionDeleteMerge(stmt) && !hasNonAppendRows
                   val skipWindowPartitionAux =
                     windowSuffixSafe && isWindowPartitionAuxSql(sql)
                   val skipWindowPartitionDelete =
@@ -9718,12 +9716,6 @@ case class RefreshMaterializedViewCommand(
                       case None => executeSqlAt(refinedWindowAffectedSql.getOrElse(sql), idx)
                     }
                     activateMaterializedWindowKeys(shape, idx)
-                  } else if (skipDeleteMerge) {
-                    logInfo(
-                      s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                        "outcome='skip_simple_projection_delete_merge' reason='no_negative_rows'"
-                    )
-                    logSkippedStmt(idx, "merge_skipped")
                   } else if (replaceWithWindowSuffixCascadeCtas) {
                     withPlanTimeBroadcastDisabled {
                       executeSqlAt(windowSuffixSql.get.viewDeltaCtasSql, idx)

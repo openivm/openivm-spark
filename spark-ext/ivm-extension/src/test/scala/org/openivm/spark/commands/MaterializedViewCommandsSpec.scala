@@ -32,7 +32,7 @@ import org.openivm.spark.common.{
   TimeTravelPinStatus
 }
 import org.openivm.spark.analyzer.IvmDmlInterceptorRule
-import org.openivm.spark.compiler.CompiledRefresh
+import org.openivm.spark.compiler.{CompiledRefresh, LptsSparkDialect}
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.telemetry.{
   OpenIvmExecutionSpan,
