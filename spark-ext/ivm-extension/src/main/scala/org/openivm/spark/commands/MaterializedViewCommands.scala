@@ -3525,6 +3525,10 @@ case class CreateMaterializedViewCommand(
     import MvCommandHelper._
 
     val propagation = ChangePropagationFactory.forSession(spark)
+    val calendarAtCreate =
+      if (propagation.requiresMvCdf && spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false))
+        Try(AppendOnlyProjection.dateSnapshot(spark)).toOption
+      else None
 
     profile.timeStep("create_mv_system_tables", "scope=mv_and_staging") {
       MvCatalog.ensureTables(spark)
@@ -3995,6 +3999,16 @@ case class CreateMaterializedViewCommand(
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
       spark.sql(viewBodySql).queryExecution.analyzed
     }
+    val calendarCreateWitness =
+      if (
+        !forceFull && effectiveRefreshType == RefreshTypeCode.FullRefresh && qualNames.size == 1 &&
+        pinBinding.resolvedPins.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(viewBodySql)
+      )
+        calendarAtCreate.filter(date =>
+          Try(AppendOnlyProjection.dateFilteredPlan(spark, physicalInitialPlan, qualNames.head, date).isDefined)
+            .getOrElse(false)
+        )
+      else None
     val physicalOutput = physicalInitialPlan.output
     val requiredColumns =
       MvColumnContract.resolve(spark, properties, analyzed.schema, physicalInitialPlan.schema, publicOutputs)
@@ -4673,6 +4687,11 @@ case class CreateMaterializedViewCommand(
                 properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                   witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
                   committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
+                  (for {
+                    date   <- calendarCreateWitness if !reusedDeltaPath && date.stillToday
+                    source <- cdfCreateSnapshots.toSeq.flatMap(_.sources).find(_.tracked)
+                  } yield AppendOnlyProjection.DateSnapshotKey -> date
+                    .atVersion(version, source.version, source.tableId)) ++
                   fullSourceSnapshot
                     .filterNot(_ => reusedDeltaPath)
                     .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
@@ -6467,6 +6486,7 @@ case class RefreshMaterializedViewCommand(
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
+      var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
 
@@ -6505,7 +6525,10 @@ case class RefreshMaterializedViewCommand(
             cleanupMeta.properties - FullSourceSnapshot.Key
           )(snapshot =>
             cleanupMeta.properties + (FullSourceSnapshot.Key -> FullSourceSnapshot.encode(dataVersion, snapshot))
-          )
+          ) - AppendOnlyProjection.DateSnapshotKey ++
+            calendarRefreshWitness.map { case (date, sourceVersion, sourceId) =>
+              AppendOnlyProjection.DateSnapshotKey -> date.atVersion(dataVersion, sourceVersion, sourceId)
+            }
         )
         val replacementMeta = preparedSourceAdvance.map(_.updatedMeta(snapshotMeta, dataVersion)).orElse {
           if (policyChange.isDefined || forcedFull || policyBaselineProperties.nonEmpty)
@@ -6801,12 +6824,6 @@ case class RefreshMaterializedViewCommand(
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
           throw new IllegalStateException(s"INCREMENTAL STRICT refuses a full refresh of ${sqlIdent(name)}: $reason")
         }
-        profile.appendStep(
-          "full_refresh_decision",
-          s"reason_code=$reason;state_lag=${stateLag.nonEmpty};" +
-            s"cdf_rebaseline=${cdfRebaselineReasons.nonEmpty}",
-          0L
-        )
         if (reason == "replacement_or_unavailable_classifier")
           logInfo(
             s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='replace_full_refresh' reason='source_overwritten'"
@@ -6880,6 +6897,90 @@ case class RefreshMaterializedViewCommand(
               )
           }
         }
+        val datedProjection =
+          if (
+            !forcedFull && !initializingPolicy && meta.refreshType == RefreshTypeCode.FullRefresh &&
+            meta.sourceTables.size == 1 && propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
+            preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
+            cdfRebaselineReasons.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(
+              meta.querySql
+            ) && layoutBatches.isEmpty &&
+            spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false)
+          )
+            Try {
+              val date = AppendOnlyProjection.dateSnapshot(spark)
+              AppendOnlyProjection
+                .dateFilteredPlan(
+                  spark,
+                  spark.sql(fullRefreshSql).queryExecution.analyzed,
+                  meta.sourceTables.head,
+                  date
+                )
+                .map(date -> _)
+            }.toOption.flatten
+          else None
+        val dateSource = datedProjection.flatMap { _ =>
+          Try(
+            DeltaTableVersion.deltaLogOption(spark, meta.sourceTables.head).map(log => log -> log.update())
+          ).toOption.flatten
+        }
+        val dateSourceSnapshot = dateSource.map(_._2)
+        val stableDateBaseline = stateLag.isEmpty && (for {
+          date     <- datedProjection.map(_._1)
+          snapshot <- dateSourceSnapshot
+          sourceVersion <- cdfChangeBatches.headOption
+            .map(_.startVersionExclusive)
+            .orElse(sourceWatermarks.get(meta.sourceTables.head).collect { case ChangeWatermark.DeltaVersion(v) => v })
+          if changeBatches.nonEmpty || sourceVersion == snapshot.version
+          if meta.properties
+            .get(AppendOnlyProjection.DateSnapshotKey)
+            .contains(date.atVersion(meta.lastVersion, sourceVersion, snapshot.metadata.id))
+        } yield ()).isDefined && Try(DeltaTableVersion.requireLatest(spark, meta.location) == meta.lastVersion)
+          .getOrElse(false)
+
+        if (stableDateBaseline && changeBatches.isEmpty) {
+          enforcePinnedSourceIdentityGate(meta)
+          consumeFrozenSourceDeltas()
+          decisionReason = Some("calendar_filter_unchanged")
+          emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
+          return Seq.empty
+        }
+        val dateAppends =
+          if (
+            stableDateBaseline && cdfChangeBatches.size == 1 && changeBatches.size == 1 &&
+            batchInsertOnly && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name)) &&
+            Try(CdfChangeAvailability.unavailableReasons(spark, cdfChangeBatches).isEmpty).getOrElse(false)
+          ) {
+            val source = cdfChangeBatches.head.baseTable
+            Try {
+              val batch           = cdfChangeBatches.head
+              val (log, snapshot) = dateSource.get
+              if (log.getSnapshotAt(batch.endVersionInclusive).metadata.id != snapshot.metadata.id) None
+              else {
+                val raw = spark.read
+                  .format("delta")
+                  .option("readChangeFeed", "true")
+                  .option("startingVersion", batch.startVersionExclusive + 1L)
+                  .option("endingVersion", batch.endVersionInclusive)
+                  .load(log.dataPath.toString)
+                  .filter("_change_type = 'insert'")
+                val inserts = MvProjectionSource.project(
+                  raw,
+                  freshSchemas(source),
+                  names = MvProjectionSource.outputNames(spark, source)
+                )
+                AppendOnlyProjection.projectDateAppends(spark, datedProjection.get._2, source, inserts)
+              }
+            }.toOption.flatten
+          } else None
+        if (dateAppends.isEmpty) {
+          profile.appendStep(
+            "full_refresh_decision",
+            s"reason_code=$reason;state_lag=${stateLag.nonEmpty};" +
+              s"cdf_rebaseline=${cdfRebaselineReasons.nonEmpty}",
+            0L
+          )
+        }
         val fullRefreshTarget =
           if (meta.usesBackingDataTable) dataTableId(name) else name
         val input = AssemblyInput(
@@ -6900,7 +7001,9 @@ case class RefreshMaterializedViewCommand(
           .assemble(input)
           .copy(
             statements = Seq(
-              MvCommandHelper.fullRefreshReplaceWhereWriterLog(meta.location, fullRefreshSql)
+              if (dateAppends.isDefined)
+                s"INSERT INTO delta.${quoteCol(meta.location)} -- append from the bounded CDF with a stable date filter"
+              else MvCommandHelper.fullRefreshReplaceWhereWriterLog(meta.location, fullRefreshSql)
             )
           )
         var stmtCounter = 0
@@ -6950,13 +7053,20 @@ case class RefreshMaterializedViewCommand(
           val baseline =
             if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
               Some(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql))
+            else if (datedProjection.isDefined && dateAppends.isEmpty)
+              Try(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql)).toOption
             else None
           policyBaselineProperties = baseline.map(_.properties).getOrElse {
             if (forcedFull && propagation.requiresDmlInterception)
               MvMetadata.changeWatermarkProperties(changeBatches.collect { case b: StagingChangeBatch =>
                 b.baseTable -> b.endWatermark
               }.toMap)
-            else Map.empty
+            else if (dateAppends.isDefined) {
+              val batch = cdfChangeBatches.head
+              MvMetadata.changeWatermarkProperties(
+                Map(batch.baseTable -> ChangeWatermark.DeltaVersion(batch.endVersionInclusive))
+              )
+            } else Map.empty
           }
           policyBaselineProperties ++= staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
           val publicSchema = spark.table(sqlIdent(name)).schema
@@ -7005,8 +7115,9 @@ case class RefreshMaterializedViewCommand(
                             s"action_id=$qOrder:${attempt - 1}:statement;origin_class=executor_helper;credit_ns=0"
                         ) {
                           withPlanTimeBroadcastDisabled {
-                            val df     = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
-                            val writer = df.write.format("delta").mode("overwrite")
+                            val df = dateAppends.orElse(baseline.map(_.rows)).getOrElse(spark.sql(fullRefreshSql))
+                            val writer =
+                              df.write.format("delta").mode(if (dateAppends.isDefined) "append" else "overwrite")
                             val schemaChange = policyChange.nonEmpty &&
                               !DataType.equalsIgnoreNullability(
                                 df.schema,
@@ -7022,7 +7133,7 @@ case class RefreshMaterializedViewCommand(
                                 s"Cannot change the backing schema of $viewLabel without preserving its physical constraints"
                               )
                               writer.option("overwriteSchema", "true")
-                            } else {
+                            } else if (dateAppends.isEmpty) {
                               writer.option("replaceWhere", "true")
                               if (propagation.mode == ChangeFeedMode.Cdf)
                                 writer.option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
@@ -7171,6 +7282,16 @@ case class RefreshMaterializedViewCommand(
                 s"downstream_sources='${cascadeKeys.toSeq.sorted.mkString(",")}'"
             )
           }
+          calendarRefreshWitness = datedProjection.flatMap { case (date, _) =>
+            if (dateAppends.isDefined)
+              dateSourceSnapshot.map(snapshot =>
+                (date, cdfChangeBatches.head.endVersionInclusive, snapshot.metadata.id)
+              )
+            else if (date.stillToday)
+              baseline.flatMap(_.capture.sources.find(_.tracked)).map(source => (date, source.version, source.tableId))
+            else None
+          }
+          if (dateAppends.isDefined) profile.appendStep("calendar_filter_append", "", 0L)
           profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
             RefreshPerf.timePhase(refreshId, viewLabel, "post_cleanup") {
               finalizeRefresh(meta)
@@ -7179,7 +7300,12 @@ case class RefreshMaterializedViewCommand(
           // Full success: identity gate passed, cascade + markConsumed + metadata
           // commit all succeeded -> clear the write-ahead guard.
           clearPinnedGuardOnSuccess()
-          emitEnd("full_refresh_executed", meta.refreshTypeName, changeBatches.size)
+          if (dateAppends.isDefined) decisionReason = Some("calendar_filter_append")
+          emitEnd(
+            if (dateAppends.isDefined) "incremental_executed" else "full_refresh_executed",
+            meta.refreshTypeName,
+            changeBatches.size
+          )
         } catch {
           // A POST-apply pin rebind (detected in finalizeRefresh, after the MV was
           // already RESTORED to its pre-apply version) is a distinct, non-retryable
