@@ -95,6 +95,7 @@ import java.sql.Timestamp
 import java.util.{Collections, LinkedHashMap, UUID}
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, TimeUnit}
 import java.util.concurrent.locks.{Condition, ReentrantLock}
+import scala.util.Try
 import scala.util.control.NonFatal
 
 // ---------------------------------------------------------------------------
@@ -8065,26 +8066,46 @@ case class RefreshMaterializedViewCommand(
                 else None
               } else None
 
-            def terminalCurrentDiffMerge(): Option[String] =
+            def terminalCurrentDiffMerge(): Option[(String, Seq[String])] =
               if (
                 groupSnapshotMergeEnabled && (cdfCurrentDiffMerge || (propagation.requiresDmlInterception && unconsumedCascade))
               ) {
                 SparkRefreshRewriter
                   .terminalCurrentDiff(rewritten.statements, mergeTargetId, name.table, meta.location, meta.lastVersion)
-                  .flatMap { case (snapshot, keys) =>
+                  .flatMap { case (snapshot, keys, affected) =>
                     val current = spark.sql(snapshot.body).queryExecution.optimizedPlan
                     val target  = spark.table(sqlIdent(mergeTargetId)).schema.fields.toSeq
                     val fields  = current.output.map(a => a.name -> a.dataType)
                     val keySet  = current.output.filter(a => keys.contains(a.name))
                     val unique  = current.distinctKeys.exists(_.forall(k => keySet.exists(_.semanticEquals(k))))
                     if (
-                      !unique || keySet.size != keys.size || !keySet
+                      keySet.size != keys.size || !keySet
                         .forall(a => CdfNetChangeGrouping.lossless(a.dataType)) ||
                       fields != target.map(f => f.name -> f.dataType) ||
                       !target.forall(f => CdfNetChangeGrouping.supports(f.dataType)) ||
                       DeltaTableVersion.requireLatest(spark, meta.location) != meta.lastVersion
                     ) None
-                    else {
+                    else if (!unique && cdfCurrentDiffMerge) {
+                      val predicate = keys
+                        .map { key =>
+                          val column = quoteCol(key)
+                          s"n.$column <=> a.$column"
+                        }
+                        .mkString(" AND ")
+                      val replacement = s"SELECT n.* FROM ${quoteCol(snapshot.name)} n LEFT SEMI JOIN " +
+                        s"${quoteCol(affected)} a ON $predicate"
+                      val schema = StructType(target)
+                      Try(
+                        WindowActiveKeys.keyedReplaceMerge(
+                          sqlIdent(mergeTargetId),
+                          schema,
+                          schema,
+                          replacement,
+                          affected,
+                          keys
+                        )
+                      ).toOption.map(_ -> Seq(snapshot.name, affected))
+                    } else if (unique) {
                       val condition = keys
                         .map { key =>
                           val name = quoteCol(key)
@@ -8103,11 +8124,11 @@ case class RefreshMaterializedViewCommand(
                         }
                         .mkString(" OR ")
                       val update = if (changed.isEmpty) "" else s"WHEN MATCHED AND ($changed) THEN UPDATE SET *\n"
-                      Some(
+                      val merge =
                         s"MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (${snapshot.body}) AS d ON $condition\n" +
                           update + "WHEN NOT MATCHED THEN INSERT *\nWHEN NOT MATCHED BY SOURCE THEN DELETE"
-                      )
-                    }
+                      Some(merge -> Seq.empty[String])
+                    } else None
                   }
               } else None
 
@@ -9447,9 +9468,14 @@ case class RefreshMaterializedViewCommand(
               // A keyed MAX_BY refresh avoids the full current snapshot used by the terminal MERGE.
               val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else None
               if (terminalMerge.isDefined) {
+                val (merge, stages) = terminalMerge.get
                 withPlanTimeBroadcastDisabled {
+                  stages.zipWithIndex.foreach { case (stage, index) =>
+                    sourceSnapshotTempViews += stage
+                    executeSqlAt(SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(index)), index)
+                  }
                   executeSqlAt(
-                    terminalMerge.get,
+                    merge,
                     2,
                     sourceIndex = Some(2),
                     sourceDispatchRule = "terminal-current-diff-merge@1"
