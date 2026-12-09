@@ -1128,7 +1128,12 @@ private[spark] object SparkExpressionPrepass {
               name == "unix_timestamp" || name == "raise_error"
             case _ => false
           }
-          val created = markers.encode(inputs, result, rowLocal = rowLocal, publicationHaving = publicationHavingScope.contains(scope))(args => body(args))
+          val created = markers.encode(
+            inputs,
+            result,
+            rowLocal = rowLocal,
+            publicationHaving = publicationHavingScope.contains(scope)
+          )(args => body(args))
           encodedExpressions.update(key, expr -> created)
           created
       }

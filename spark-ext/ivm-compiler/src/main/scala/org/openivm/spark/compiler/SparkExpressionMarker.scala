@@ -14,12 +14,12 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
   import SparkExpressionMarker._
 
   require(stableToken.forall(_.matches("[0-9a-f]{64}")), "Invalid stable Spark expression marker token")
-  private val token          = stableToken.getOrElse(UUID.randomUUID().toString.replace("-", ""))
-  private val prefix         = s"__openivm_expr_${token}_"
-  private val rowLocalPrefix = s"__openivm_row_local_expr_${token}_"
-  private val markers        = mutable.Map.empty[String, Marker]
-  private val seen           = mutable.Set.empty[String]
-  private var dateSeries     = false
+  private val token               = stableToken.getOrElse(UUID.randomUUID().toString.replace("-", ""))
+  private val prefix              = s"__openivm_expr_${token}_"
+  private val rowLocalPrefix      = s"__openivm_row_local_expr_${token}_"
+  private val markers             = mutable.Map.empty[String, Marker]
+  private val seen                = mutable.Set.empty[String]
+  private var dateSeries          = false
   private var generatorProjection = false
 
   def preserveGeneratorProjection(): Unit = generatorProjection = true
