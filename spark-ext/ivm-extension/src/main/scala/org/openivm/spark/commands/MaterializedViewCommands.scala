@@ -9033,7 +9033,11 @@ case class RefreshMaterializedViewCommand(
               val nativeSnapshots = SparkRefreshRewriter.nativeRefreshSnapshots(rewrittenSql)
               val reusedSnapshots =
                 if (meta.refreshType == RefreshTypeCode.GroupRecompute && preparedSourceAdvance.isEmpty)
-                  SparkRefreshRewriter.reusedGroupRecomputeSnapshots(rewrittenSql, name.table)
+                  SparkRefreshRewriter.reusedGroupRecomputeSnapshots(
+                    rewrittenSql,
+                    name.table,
+                    reuseAffectedOnly = propagation.requiresMvCdf && !propagation.requiresDmlInterception
+                  )
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
               val signedGroupApply =
                 if (
