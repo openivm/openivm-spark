@@ -8,6 +8,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   AttributeMap,
   Expression,
+  Explode,
+  Generator,
   NamedExpression,
   SubqueryExpression
 }
@@ -16,6 +18,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
   Filter,
+  Generate,
   LogicalPlan,
   Project,
   SubqueryAlias,
@@ -125,7 +128,7 @@ private[commands] object AppendOnlyProjection {
           .sameResult(stripAliases(spark.sql(sql).queryExecution.optimizedPlan))
       }
     ) return None
-    rewriteInputs(input, allowUnion = true) { leaf =>
+    rewriteInputs(input, allowUnion = true, allowExplode = true) { leaf =>
       physicalTable(leaf)
         .flatMap { id =>
           refs.collectFirst {
@@ -394,7 +397,7 @@ private[commands] object AppendOnlyProjection {
     }
   }
 
-  private def rewriteInputs(plan: LogicalPlan, allowUnion: Boolean)(
+  private def rewriteInputs(plan: LogicalPlan, allowUnion: Boolean, allowExplode: Boolean = false)(
       replacement: LogicalPlan => Option[LogicalPlan]
   ): Option[LogicalPlan] = {
     def replace(node: LogicalPlan): Option[LogicalPlan] = node match {
@@ -408,6 +411,16 @@ private[commands] object AppendOnlyProjection {
       case f: Filter if rowLocal(f.condition) =>
         replace(f.child).map { child =>
           Filter(rebind(f.condition, AttributeMap(f.child.output.zip(child.output))), child)
+        }
+      case g: Generate if allowExplode && g.generator.isInstanceOf[Explode] && rowLocal(g.generator) =>
+        replace(g.child).map { child =>
+          val bindings  = AttributeMap(g.child.output.zip(child.output))
+          val generator = rebind(g.generator, bindings).asInstanceOf[Generator]
+          val generated = g.copy(generator = generator, child = child)
+          // EXPLODE preserves the weight of each input row on every generated row.
+          val visible = generated.requiredChildOutput.take(g.requiredChildOutput.size) ++
+            generated.output.takeRight(g.generatorOutput.size)
+          Project(visible ++ child.output.drop(g.child.output.size), generated)
         }
       case alias: SubqueryAlias => replace(alias.child).map(child => alias.copy(child = child))
       case union: Union if allowUnion && !union.byName && !union.allowMissingCol =>

@@ -8151,13 +8151,15 @@ case class RefreshMaterializedViewCommand(
                 executionSnapshotPinsByQualified.isEmpty
               ) SparkRefreshRewriter.countedDistinctWrites(rewritten.statements, mergeTargetId, viewDeltaPath)
               else None
+            val cdfCountedAggregate = propagation.requiresMvCdf && meta.refreshType == RefreshTypeCode.AggregateGroup
             val countedProjection =
               if (
                 !filteredBackingCascade && preparedSourceAdvance.isEmpty &&
                 stateLag.isEmpty && layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
                 spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) && (
                   (propagation.requiresDmlInterception && changeBatches.forall(_.isInstanceOf[StagingChangeBatch])) ||
-                    (propagation.requiresMvCdf && meta.refreshType == RefreshTypeCode.GroupRecompute &&
+                    (propagation.requiresMvCdf &&
+                      (meta.refreshType == RefreshTypeCode.GroupRecompute || cdfCountedAggregate) &&
                       cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
                       CdfChangePropagation.tableHasCdf(spark, sqlIdent(mergeTargetId)))
                 )
@@ -8166,7 +8168,9 @@ case class RefreshMaterializedViewCommand(
                   if (meta.refreshType == RefreshTypeCode.GroupRecompute)
                     SparkRefreshRewriter.distinctGroupSnapshot(rewritten.statements, name.table)
                   else None
-                if (countedDistinctWrites.isDefined || recomputeSnapshot.isDefined)
+                // For CDF, the aggregate DISTINCT layout stores exact counts and the
+                // target commit itself supplies public changes to downstream views.
+                if (countedDistinctWrites.isDefined || recomputeSnapshot.isDefined || cdfCountedAggregate)
                   DistinctPresence.countChanges(
                     spark,
                     meta.querySql,
