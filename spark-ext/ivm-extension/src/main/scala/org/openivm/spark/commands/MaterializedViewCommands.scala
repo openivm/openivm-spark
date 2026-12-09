@@ -9051,7 +9051,9 @@ case class RefreshMaterializedViewCommand(
                 }
               lazy val derivedWindowKeys =
                 if (
-                  propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
+                  (propagation.requiresDmlInterception ||
+                    (propagation.requiresMvCdf && meta.sourceTables.size == 1 && cdfRebaselineReasons.isEmpty &&
+                      cdfChangeBatches.size == changeBatches.size)) && preparedSourceAdvance.isEmpty &&
                   layoutBatches.isEmpty && stateLag.isEmpty && executionSnapshotPinsByQualified.isEmpty
                 )
                   windowCascadeMergeShape.flatMap { shape =>
@@ -9066,7 +9068,14 @@ case class RefreshMaterializedViewCommand(
                           spark,
                           meta.querySql,
                           meta.sourceTables,
-                          stripSqlIdent(shape.affectedCol)
+                          stripSqlIdent(shape.affectedCol),
+                          if (propagation.requiresDmlInterception) None
+                          else
+                            meta.sourceTables.headOption.filter { source =>
+                              MvCatalog
+                                .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+                                .exists(_.refreshType == RefreshTypeCode.FullRefresh)
+                            }
                         )
                       }
                   }

@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
   Distinct,
   Filter,
   Join,
@@ -38,6 +39,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.functions.{col, lit, sum}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.common.{CdfChangePropagation, StagingDeltaView}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -87,7 +89,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       spark: SparkSession,
       querySql: String,
       sources: Seq[String],
-      keyName: String
+      keyName: String,
+      compactCdfSource: Option[String] = None
   ): Option[DataFrame] = try {
     val query   = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
     val resolve = spark.sessionState.analyzer.resolver
@@ -99,6 +102,20 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
 
     def rebind(expression: Expression, attributes: AttributeMap[Expression]): Expression =
       expression.transform { case attribute: Attribute => attributes.getOrElse(attribute, attribute) }
+
+    def keyUnion(arms: Seq[LogicalPlan]): LogicalPlan = {
+      if (compactCdfSource.isEmpty) return Union(arms)
+      val inputs = arms.flatMap {
+        case union: Union if !union.byName && !union.allowMissingCol => union.children
+        case other                                                   => Seq(other)
+      }
+      val distinct = inputs.foldLeft(Vector.empty[LogicalPlan]) { (seen, plan) =>
+        if (seen.exists(_.sameResult(plan))) seen else seen :+ plan
+      }
+      if (distinct.size == 1) distinct.head else Union(distinct)
+    }
+
+    val cdfSourceOf = compactCdfSource.flatMap(source => WindowRefreshSources.resolve(spark, Seq(source)))
 
     // A changed lookup value can affect several differently spelled keys on the left.
     // Map the signed lookup keys through current left rows. The separate left-delta arm
@@ -142,6 +159,13 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       case alias: SubqueryAlias                                                => projectKey(alias.child, key)
       case sort: Sort                                                          => projectKey(sort.child, key)
       case distinct: Distinct                                                  => projectKey(distinct.child, key)
+      case aggregate: Aggregate =>
+        val grouped = AttributeSet(aggregate.groupingExpressions.collect { case attr: Attribute => attr })
+        val inputs = AttributeMap[Expression](aggregate.aggregateExpressions.collect {
+          case attr: Attribute if grouped.contains(attr)                   => attr              -> attr
+          case alias @ Alias(attr: Attribute, _) if grouped.contains(attr) => alias.toAttribute -> attr
+        })
+        if (key.references.forall(inputs.contains)) projectKey(aggregate.child, rebind(key, inputs)) else None
       case window: Window
           if window.partitionSpec.nonEmpty && key.references.subsetOf(
             AttributeSet(window.partitionSpec.collect { case attr: Attribute => attr })
@@ -151,7 +175,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         val children = union.children.map { child =>
           projectKey(child, rebind(key, AttributeMap(union.output.zip(child.output))))
         }
-        if (children.forall(_.isDefined)) Some(union.copy(children = children.flatten)) else None
+        if (children.forall(_.isDefined)) Some(keyUnion(children.flatten)) else None
       case join: Join
           if (join.joinType == Inner || join.joinType == LeftOuter) && key.isInstanceOf[Attribute] &&
             join.left.outputSet.contains(key.asInstanceOf[Attribute]) =>
@@ -176,17 +200,30 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
           otherKey <- rightKey
           left     <- projectKey(join.left, leftKey)
           right    <- projectKey(join.right, otherKey)
-        } yield Union(Seq(left, right))
+        } yield keyUnion(Seq(left, right))
       case join: Join if join.joinType == LeftAnti => antiJoinKeys(join, key)
       case source
           if (source.isInstanceOf[View] || source.children.isEmpty) &&
             key.deterministic && !SubqueryExpression.hasSubquery(key) && key.references.subsetOf(source.outputSet) =>
-        AppendOnlyProjection.stagedInput(
-          spark,
-          Project(Seq(Alias(key, keyName)()), source),
-          sources,
-          appendOnly = false
-        )
+        if (compactCdfSource.isEmpty)
+          AppendOnlyProjection.stagedInput(
+            spark,
+            Project(Seq(Alias(key, keyName)()), source),
+            sources,
+            appendOnly = false
+          )
+        else
+          for {
+            name <- cdfSourceOf.flatMap(_(source))
+            attr <- key match { case a: Attribute => Some(a); case _ => None }
+          } yield keysFrame(
+            spark,
+            Plan(Seq(keyName), Seq(Arm(name, Seq(attr.name -> keyName)))),
+            StagingDeltaView.deltaViewName,
+            Set(name),
+            CdfChangePropagation.SignColumn,
+            CdfChangePropagation.TimestampColumn
+          ).queryExecution.analyzed
       case _ => None
     }
 
