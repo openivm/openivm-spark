@@ -3,6 +3,10 @@
 The bridge classifies materialized-view queries (via openivm's `PRAGMA
 compile_refresh`) and dispatches to one of several Spark-side rewrite paths:
 
+A qualified source can share the MV's unqualified name when it lives in a
+different schema. OpenIVM keeps the input and MV separate without changing the
+view definition or its Spark table names.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its
@@ -31,6 +35,15 @@ for the next refresh. To inspect the registered policy with a guarded refresh,
 see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` and
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
+
+In Delta CDF mode, a data-only recompute of a materialized view can feed its
+consumers incrementally, even if the parent uses `AUTO` or `FULL`. This requires
+readable change history and no intervening replacement or public layout change.
+
+CREATE and the compile-only commands check the syntax and routine names of the
+generated refresh statements before publishing anything. The check does not
+execute those statements or require the refresh-time scratch tables to exist;
+their schemas and argument types are still analyzed at refresh time.
 
 ### Switching a filtered or limited view
 

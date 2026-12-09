@@ -70,6 +70,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
     def root(node: LogicalPlan): LogicalPlan = node match {
       case Project(_, child) if safe(node) => root(child)
       case Filter(_, child) if safe(node)  => root(child)
+      case sort: Sort if safe(sort)        => root(sort.child)
       case alias: SubqueryAlias            => root(alias.child)
       case _                               => node
     }

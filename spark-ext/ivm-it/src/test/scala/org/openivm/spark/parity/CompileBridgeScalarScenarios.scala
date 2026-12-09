@@ -8,6 +8,28 @@ abstract class CompileBridgeScalarScenarios extends IvmParitySpecBase("compile-b
 
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
 
+  it("keeps Spark regex semantics in a literal UNION seed and observed rows") {
+    val src = s"cbs_${modeLabel}_regex_seed_src"
+    val mv  = s"cbs_${modeLabel}_regex_seed_mv"
+    sql(s"CREATE TABLE $src (id INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 'a1'), (2, 'b1')")
+    val body = s"""WITH seeded AS (
+      |  SELECT 0 AS id,
+      |         regexp_replace(lower(coalesce(nullif(trim(NULL), ''), 'A1')), '(?<=a)1', '\\'') AS label
+      |  UNION ALL
+      |  SELECT id, regexp_replace(label, '(?<=a)1', '_') AS label FROM $src
+      |)
+      |SELECT id, label, ROW_NUMBER() OVER (ORDER BY id) AS pos FROM seeded""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+    assertMvCorrect(mv, body)
+
+    sql(s"INSERT INTO $src VALUES (3, 'a12')")
+    sql(s"UPDATE $src SET label = 'a1a1' WHERE id = 1")
+    sql(s"DELETE FROM $src WHERE id = 2")
+    refreshMv(mv)
+    assertMvCorrect(mv, body)
+  }
+
   it("recomputes multi-CTE grouped views with trim predicates and projections") {
     val src = s"cbs_${modeLabel}_trim_probe_src"
     val mv  = s"cbs_${modeLabel}_trim_probe_mv"
@@ -67,6 +89,40 @@ abstract class CompileBridgeScalarScenarios extends IvmParitySpecBase("compile-b
       refreshMv(name)
       RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
       assertMvCorrect(name, query)
+    }
+  }
+
+  private val functionCases = Seq(
+    "like" -> "SELECT id, LOWER(TRIM(text)) LIKE '%/delete' AS matched, text LIKE 'a!_%' ESCAPE '!' AS escaped FROM @src WHERE text IS NULL OR LOWER(TRIM(text)) LIKE '%/delete' OR text LIKE 'a!_%' ESCAPE '!'",
+    "like_backslash" -> """SELECT id, text LIKE 'a%' ESCAPE r'\' AS explicit_default,
+      |text ILIKE 'a%' ESCAPE r'\' AS insensitive, text LIKE r'a\_%' AS implicit_default FROM @src""".stripMargin,
+    "count_distinct" -> "SELECT g, COUNT(DISTINCT text, n) AS pairs FROM @src GROUP BY g",
+    "encode"         -> "SELECT id, ENCODE(text, 'UTF-8') AS bytes FROM @src",
+    "encode_order" -> "SELECT id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY ENCODE(text, 'UTF-16BE'), id) AS rn FROM @src",
+    "unix_seconds"    -> "SELECT id, UNIX_SECONDS(ts) AS seconds FROM @src",
+    "substring_index" -> "SELECT id, SUBSTRING_INDEX(text, '?', 1) AS path FROM @src",
+    "timestampadd"    -> "SELECT id, TIMESTAMPADD(HOUR, n, ts) AS shifted FROM @src"
+  )
+
+  functionCases.foreach { case (label, template) =>
+    it(s"preserves $label through strict incremental refresh") {
+      val src  = s"cbs_${modeLabel}_${label}_src"
+      val mv   = s"cbs_${modeLabel}_${label}_mv"
+      val body = template.replace("@src", src)
+      sql(s"CREATE TABLE $src (id INT, g INT, text STRING, n INT, ts TIMESTAMP) USING DELTA")
+      sql(s"""INSERT INTO $src VALUES
+        |(1, 1, ' A/Delete ', 1, TIMESTAMP'1969-12-31 23:59:59.900'),
+        |(2, 1, NULL, 2, NULL), (3, 1, 'a_b', NULL, TIMESTAMP'2024-01-01 00:00:00'),
+        |(4, 1, 'aXb', 3, TIMESTAMP'2024-01-01 00:00:00')""".stripMargin)
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $body")
+      assertMvCorrect(mv, body)
+      sql(s"""INSERT INTO $src VALUES
+        |(5, 1, ' A/Delete ', 1, TIMESTAMP'2024-01-01 00:00:00'),
+        |(6, 1, 'z/delete', 4, TIMESTAMP'2024-01-01 00:00:00'),
+        |(7, 1, 'a_b', 5, TIMESTAMP'2024-01-01 00:00:00'),
+        |(8, 1, '😊?a', 1, NULL), (9, 1, 'Ａ?a', 1, NULL)""".stripMargin)
+      refreshMv(mv)
+      assertMvCorrect(mv, body)
     }
   }
 

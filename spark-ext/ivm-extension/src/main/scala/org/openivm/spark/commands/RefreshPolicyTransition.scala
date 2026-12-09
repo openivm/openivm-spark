@@ -7,9 +7,7 @@ import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
   CompileRequest,
   CompiledRefresh,
-  LptsSparkDialect,
   OpenIvmCompileException,
-  OpenIvmCompiler,
   SparkExpressionPrepass,
   SparkTimeTravelSql
 }
@@ -238,6 +236,13 @@ private[commands] object RefreshPolicyTransition {
   def prepare(spark: SparkSession, meta: MvMetadata, policy: RefreshPolicy): MvMetadata = {
     val requested        = MvMetadata.refreshPolicyProperties(policy)
     val needsIncremental = policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict
+    lazy val plan        = spark.sql(meta.querySql).queryExecution.analyzed
+    lazy val sourceFreeClassification =
+      if (meta.refreshType != RefreshTypeCode.FullRefresh || meta.sourceTables.nonEmpty) None
+      else if (FullSourceSnapshot.isConstant(plan)) Some(StaticClassification)
+      else if (hasSparkGenerator(plan))
+        Some(authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta"))
+      else None
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,
@@ -261,6 +266,19 @@ private[commands] object RefreshPolicyTransition {
         properties = retained ++ backing ++ requested ++ MvMetadata.cascadeViewDeltaProperties(true) ++
           MvMetadata.refreshClassificationProperties(RefreshTypeCode.FullRefreshName, "policy_full")
       )
+    } else if (sourceFreeClassification.nonEmpty) {
+      val classification = sourceFreeClassification.get
+      if (needsIncremental && classification.refreshType == RefreshTypeCode.FullRefresh)
+        reject(meta, policy, classification.reason)
+      meta.copy(
+        refreshType = classification.refreshType,
+        refreshTypeName = classification.refreshTypeName,
+        properties = meta.properties -- Seq(
+          MvMetadata.CompiledInitialLoadSqlKey,
+          SparkExpressionPrepass.RestoredInitialLoadProperty
+        ) ++ requested ++ MvMetadata.cascadeViewDeltaProperties(classification.emitsCascadeViewDelta) ++
+          MvMetadata.refreshClassificationProperties(classification.compileRefreshTypeName, classification.reason)
+      )
     } else if (meta.refreshPolicy != RefreshPolicy.Full) {
       if (needsIncremental && meta.refreshType == RefreshTypeCode.FullRefresh)
         reject(
@@ -270,7 +288,6 @@ private[commands] object RefreshPolicyTransition {
         )
       meta.copy(properties = meta.properties ++ requested)
     } else {
-      val plan                                            = spark.sql(meta.querySql).queryExecution.analyzed
       val (sources, schemas, compileSchemas, shortToQual) = collectSourceSchemas(plan)
       require(sources.toSet == meta.sourceTables.toSet, "Source bindings changed since CREATE")
       ChangePropagationFactory.forSession(spark).validateSources(spark, sources)
@@ -316,8 +333,14 @@ private[commands] object RefreshPolicyTransition {
             overrideClass = Some(authoritativeFullRefreshClassification("COMPILE_FAILED", "compile_failed"))
             CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
         }
+      lazy val sparkInitialLoadSql = restoreSparkInitialLoad(compiled, bridge, request)
       val topK =
-        validateTopKViewSpec(spark, extractTopKViewSpec(spark, meta.querySql), compiled, plan.output.map(_.name))
+        validateTopKViewSpec(
+          spark,
+          extractTopKViewSpec(spark, meta.querySql),
+          sparkInitialLoadSql,
+          plan.output.map(_.name)
+        )
       val having =
         if (compiled.refreshType == RefreshTypeCode.AggregateHaving) extractHavingPredicateSql(plan) else None
       val classification = classifyEffectiveRefreshType(
@@ -349,14 +372,9 @@ private[commands] object RefreshPolicyTransition {
       if ((suffix.nonEmpty || havingPred.nonEmpty) && !meta.usesBackingDataTable)
         reject(meta, policy, "this incremental strategy requires a public view over a backing table")
       val initial = if (incremental && compiled.initialLoadSql.nonEmpty) {
-        val restored = bridge.markers.restore(LptsSparkDialect.translate(compiled.initialLoadSql))
-        bridge.markers.requireAllSeen()
         Map(
-          MvMetadata.CompiledInitialLoadSqlKey -> compiled.initialLoadSql,
-          SparkExpressionPrepass.RestoredInitialLoadProperty -> OpenIvmCompiler.reattachBareInitialLoadSources(
-            restored,
-            request
-          )
+          MvMetadata.CompiledInitialLoadSqlKey               -> compiled.initialLoadSql,
+          SparkExpressionPrepass.RestoredInitialLoadProperty -> sparkInitialLoadSql
         )
       } else Map.empty[String, String]
       val properties = meta.properties ++ requested ++ initial ++

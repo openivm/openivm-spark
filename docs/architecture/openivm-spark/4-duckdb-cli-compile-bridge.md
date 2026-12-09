@@ -331,6 +331,11 @@ DuckDB then binds the rewritten function calls successfully.
 OpenIVM's LPTS serializer inlines the macro body into the emitted refresh SQL.
 `LptsSparkDialect` later rewrites those inlinings back into Spark spelling.
 
+`STARTSWITH` and `ENDSWITH` bind as DuckDB `prefix` and `suffix` and are restored to
+Spark calls in the emitted SQL. `XXHASH64` uses a typed opaque planning marker
+instead of a DuckDB hash; Spark evaluates the original call with all its arguments,
+including nulls, and Spark's seed of 42.
+
 ### 6.1 Rename rules
 
 The scanner stores rename rules by top-level comma count.
@@ -375,6 +380,29 @@ DuckDB has its own `to_date`, `to_timestamp`, and formatting behavior.
 Binding the Spark calls directly would either fail or bind to the wrong
 function.
 The bridge therefore renames them to `__sparkfn_*` before DuckDB sees the SQL.
+For two-argument `datediff(end, start)`, the shim casts both arguments to
+dates and binds DuckDB's `date_diff('day', start, end)`, with an integer result.
+Spark-target LPTS emits `datediff(end, start)` for refreshes, and the bridge
+restores the same spelling in the initial load. A moving date such as
+`current_date()` still requires full refresh.
+
+The two-argument scalar `percentile` and `percentile_approx` shims bind
+`quantile_cont` and `reservoir_quantile` respectively for planning only.
+The post-pass restores the original Spark aggregate and double-precision
+probability. The reservoir sample size is not passed to Spark as accuracy.
+
+Text-array accessors are opaque Spark expressions during planning. The
+bridge restores zero-based brackets and one-based `element_at` separately
+in the initial load and refresh SQL, preserving their distinct ANSI errors
+and keeping regex `split` and JSON parsing in Spark.
+
+The `filter` and `transform` text-array lambdas used for token normalization
+stay in Spark SQL, including their `concat_ws` consumer. Only captured input
+columns participate in native planning; lambda-local names stay lexical.
+
+Spark `TRIM` with `FROM`, including explicit `BOTH`, `LEADING`, and
+`TRAILING` directions, also stays in Spark. The bridge keeps the original
+trim characters and direction when restoring the SQL.
 
 ### 6.3 Why macros do not overload by arity
 

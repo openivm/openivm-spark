@@ -11,6 +11,8 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.scheduler.{SparkListener, SparkListenerJobStart}
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.plans.LeftAnti
+import org.apache.spark.sql.catalyst.plans.logical.{InsertIntoStatement, Join}
 import org.apache.spark.sql.types.{ArrayType, IntegerType, MapType, StringType, StructField, StructType}
 import org.openivm.spark.common.{
   BatchVerdict,
@@ -30,7 +32,7 @@ import org.openivm.spark.common.{
   TimeTravelPinStatus
 }
 import org.openivm.spark.analyzer.IvmDmlInterceptorRule
-import org.openivm.spark.compiler.{CompiledRefresh, LptsSparkDialect}
+import org.openivm.spark.compiler.CompiledRefresh
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.telemetry.{
   OpenIvmExecutionSpan,
@@ -71,6 +73,37 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
   }
 
   private var spark: SparkSession = _
+
+  it("matches a legacy bare parent by Delta identity regardless of the current database") {
+    val db        = "cmds_legacy_parent_db"
+    val parent    = "cmds_legacy_parent"
+    val qualified = s"$db.$parent"
+    val original  = spark.catalog.currentDatabase
+    spark.sql(s"CREATE DATABASE $db").collect()
+    spark.sql(s"CREATE TABLE $qualified USING DELTA AS SELECT 1 AS id").collect()
+    spark.sql(s"CREATE TABLE default.$parent USING DELTA AS SELECT 2 AS id").collect()
+    val parentTable = DeltaTable.forName(spark, qualified)
+    val detail      = parentTable.detail().head()
+    val legacy = MvMetadata(
+      name = TableIdentifier(parent),
+      querySql = "SELECT 1 AS id",
+      refreshType = RefreshTypeCode.SimpleProjection,
+      refreshTypeName = "SIMPLE_PROJECTION",
+      lastVersion = 0L,
+      sourceTables = Seq.empty,
+      sourceSchemaFingerprint = "",
+      location = detail.getAs[String]("location"),
+      createdAt = Timestamp.from(Instant.EPOCH),
+      properties = Map(MvMetadata.TargetDeltaTableIdKey -> detail.getAs[String]("id"))
+    )
+    try {
+      Seq(db, "default").foreach { current =>
+        spark.catalog.setCurrentDatabase(current)
+        MvCommandHelper.upstreamMvsByQualifiedSource(spark, Seq(qualified, s"default.$parent"), Seq(legacy)) shouldBe
+          Map(qualified -> legacy)
+      }
+    } finally spark.catalog.setCurrentDatabase(original)
+  }
 
   describe("telemetry source-version resolution") {
     it("does not enumerate the catalog when every source has a valid known version") {
@@ -3077,7 +3110,7 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       spark.sql("CREATE TABLE anti_brokers_t10(id INT, name STRING) USING DELTA")
       spark.sql("CREATE TABLE anti_accounts_t10(id INT, broker_id INT) USING DELTA")
       spark.sql("CREATE TABLE anti_trades_t10(account_id INT) USING DELTA")
-      spark.sql("INSERT INTO anti_brokers_t10 VALUES (1, 'a'), (2, 'b'), (3, 'c'), (3, 'c')")
+      spark.sql("INSERT INTO anti_brokers_t10 VALUES (1, 'a'), (1, 'a'), (2, 'b'), (3, 'c')")
       spark.sql("INSERT INTO anti_accounts_t10 VALUES (10, 1), (11, 1), (20, 2)")
       spark.sql("INSERT INTO anti_trades_t10 VALUES (10), (10), (11)")
 
@@ -3086,10 +3119,21 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
           "SELECT 1 FROM anti_accounts_t10 a JOIN anti_trades_t10 t ON a.id = t.account_id " +
           "WHERE a.broker_id = b.id)"
       spark.sql(s"CREATE MATERIALIZED VIEW anti_mv_t10 AS $query")
-      val refreshSql = MvDryCompile.dryCompile(spark, TableIdentifier("anti_mv_dry_t10"), query).compiled.sql
-      val translated = LptsSparkDialect.translate(refreshSql)
-      val program    = translated.toUpperCase(java.util.Locale.ROOT)
-      (program.contains("ANTI JOIN") || program.contains("OPENIVM_SAJ_DLEFT")) shouldBe true
+      val dry = MvDryCompile.dryCompile(spark, TableIdentifier("anti_mv_dry_t10"), query)
+      dry.compiled.refreshType shouldBe RefreshTypeCode.SemiAntiRecompute
+      dry.classification.refreshType shouldBe RefreshTypeCode.FullRefresh
+      dry.classification.reason shouldBe "no_real_delta"
+      dry.rewrittenStatements should have size 1
+      spark.sql(s"CREATE TABLE anti_mv_dry_t10 USING DELTA AS $query")
+      val dryStatement = dry.rewrittenStatements.head
+      val dryQuery = spark.sessionState.sqlParser.parsePlan(dryStatement) match {
+        case insert: InsertIntoStatement => insert.query
+        case plan                        => fail(s"Expected INSERT OVERWRITE, got ${plan.nodeName}")
+      }
+      spark.sessionState.executePlan(dryQuery).optimizedPlan.exists {
+        case join: Join => join.joinType == LeftAnti
+        case _          => false
+      } shouldBe true
       assertSqlBagEqual("SELECT id, name FROM anti_mv_t10", query)
 
       spark.sql("DELETE FROM anti_trades_t10 WHERE account_id = 11")
@@ -3097,6 +3141,8 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
       spark.sql("UPDATE anti_accounts_t10 SET broker_id = 3 WHERE id = 10")
       spark.sql("REFRESH MATERIALIZED VIEW anti_mv_t10")
       assertSqlBagEqual("SELECT id, name FROM anti_mv_t10", query)
+      spark.sql(dryStatement)
+      assertSqlBagEqual("SELECT id, name FROM anti_mv_dry_t10", query)
     }
 
   }

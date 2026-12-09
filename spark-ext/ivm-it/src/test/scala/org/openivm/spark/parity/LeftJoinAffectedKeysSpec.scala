@@ -1,8 +1,14 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
-class LeftJoinAffectedKeysSpec extends IvmParitySpecBase("left-join-affected-keys") with InterceptMode {
+class LeftJoinAffectedKeysSpec extends LeftJoinAffectedKeysScenarios with InterceptMode
+
+class LeftJoinAffectedKeysCdfSpec extends LeftJoinAffectedKeysScenarios with CdfMode
+
+abstract class LeftJoinAffectedKeysScenarios extends IvmParitySpecBase("left-join-affected-keys") {
+  self: IvmParityMode =>
+
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.refresh.leftJoinAffectedKeys.enabled" -> "true",
     "spark.openivm.queryLog.enabled"                     -> "true",

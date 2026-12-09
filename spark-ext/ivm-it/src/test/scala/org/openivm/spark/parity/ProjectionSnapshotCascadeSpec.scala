@@ -1,0 +1,65 @@
+package org.openivm.spark.parity
+
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
+
+abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("projection-snapshot-cascade") {
+  self: IvmParityMode =>
+
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
+
+  it("replaces affected projection rows before publishing the signed cascade") {
+    sql("CREATE DATABASE psc_views")
+    sql("CREATE TABLE psc_facts (id INT, dim_id INT, amount INT) USING DELTA")
+    sql("CREATE TABLE psc_dim (id INT, label STRING) USING DELTA")
+    sql("CREATE TABLE psc_enabled (id INT) USING DELTA")
+    sql("INSERT INTO psc_facts VALUES (1, 10, 5), (2, 20, 9), (3, 30, 4), (4, NULL, 2)")
+    sql("INSERT INTO psc_dim VALUES (10, 'old'), (10, 'old'), (30, 'untouched')")
+    sql("INSERT INTO psc_enabled VALUES (1), (2), (3), (4), (5), (6)")
+    val body = """WITH projected AS (
+                 |  SELECT f.id, f.amount, d.label
+                 |  FROM psc_facts f LEFT JOIN (SELECT DISTINCT id, label FROM psc_dim) d ON f.dim_id = d.id
+                 |)
+                 |SELECT p.id, p.amount, p.label FROM projected p JOIN psc_enabled e ON p.id = e.id""".stripMargin
+    val parent = "psc_views.psc_parent"
+    val child  = "psc_views.psc_child"
+    sql(s"CREATE MATERIALIZED VIEW $parent REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql(s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS SELECT id, label FROM $parent")
+    val id = spark.sessionState.sqlParser.parseTableIdentifier(parent)
+    MvCatalog.lookup(spark, id).get.refreshType shouldBe RefreshTypeCode.SimpleProjection
+    val dry = sql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ${parent}_dry AS $body").head().getString(0)
+    dry should include("openivm_old_psc_parent_dry")
+    dry should include("EXCEPT ALL")
+
+    def assertParity(): Unit = {
+      assertMvCorrect(parent, body)
+      assertMvCorrect(child, s"SELECT id, label FROM ($body) p")
+    }
+
+    def refreshBoth(): Unit = {
+      Seq(parent, child).foreach { mv =>
+        RefreshProfileCatalog.removeAll(spark)
+        refreshMv(mv)
+        RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+      }
+      assertParity()
+    }
+
+    assertParity()
+    sql("UPDATE psc_facts SET amount = 6 WHERE id = 1")
+    sql("DELETE FROM psc_facts WHERE id = 4")
+    sql("INSERT INTO psc_facts VALUES (5, 40, 8)")
+    sql("DELETE FROM psc_dim WHERE id = 10")
+    sql("INSERT INTO psc_dim VALUES (20, 'added'), (40, 'new')")
+    refreshBoth()
+
+    sql("INSERT INTO psc_dim VALUES (10, 'restored')")
+    sql("UPDATE psc_dim SET label = 'changed' WHERE id = 20")
+    sql("DELETE FROM psc_facts WHERE id = 5")
+    sql("INSERT INTO psc_facts VALUES (6, NULL, 3)")
+    refreshBoth()
+  }
+}
+
+class ProjectionSnapshotCascadeSpec    extends ProjectionSnapshotCascadeScenarios with InterceptMode
+class ProjectionSnapshotCascadeCdfSpec extends ProjectionSnapshotCascadeScenarios with CdfMode

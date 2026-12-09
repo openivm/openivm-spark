@@ -4,11 +4,15 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{
+  Cast,
   CurrentCatalog,
   CurrentDatabase,
   CurrentUser,
   Expression,
-  UserDefinedExpression
+  Sha2,
+  UserDefinedExpression,
+  WindowFrame,
+  WindowSpecDefinition
 }
 import org.apache.spark.sql.catalyst.plans.logical.{
   CTERelationRef,
@@ -16,10 +20,12 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LocalRelation,
   LogicalPlan,
   OneRowRelation,
+  Sample,
   View
 }
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, MapType, StringType, StructType, UserDefinedType}
 import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, SqlSettingsDigestInput}
 
 import java.security.MessageDigest
@@ -30,8 +36,11 @@ import scala.util.control.NonFatal
   * its rows can depend on, recorded after each recompute.
   */
 private[commands] object FullSourceSnapshot {
-  val Key          = "_ivm_full_source_snapshot"
-  private val json = new ObjectMapper()
+  val Key                          = "_ivm_full_source_snapshot"
+  val StaticSettingsKey            = "_ivm_static_settings"
+  val StaticIgnoresBinaryStyleKey  = "_ivm_static_ignores_binary_style"
+  private val BinaryOutputStyleKey = "spark.sql.binaryOutputStyle"
+  private val json                 = new ObjectMapper()
 
   final case class Source(name: String, path: String, tableId: String, version: Long)
   final case class Snapshot(settings: String, sources: Seq[Source])
@@ -44,14 +53,46 @@ private[commands] object FullSourceSnapshot {
     * session time zone, ANSI mode, parser and datetime policies, ...), so changing any of them
     * forces a recompute.
     */
-  private def settings(spark: SparkSession): String = {
+  def settings(spark: SparkSession, ignoreBinaryOutputStyle: Boolean = false): String = {
     val sql = SqlSettingsDigestInput(spark).toVector
       .filter { case (key, _) =>
-        key.startsWith("spark.sql.") && !tuningPrefixes.exists(key.startsWith)
+        key.startsWith("spark.sql.") && !tuningPrefixes.exists(key.startsWith) &&
+        (!ignoreBinaryOutputStyle || key != BinaryOutputStyleKey)
       }
       .sortBy(_._1)
     val encoded = json.writeValueAsBytes(sql.map { case (key, value) => Array(key, value) }.toArray)
     spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
+  }
+
+  // The Spark SQL CLI lazily sets this display knob, but CSV/XML expressions can use it to produce rows.
+  def usesBinary(plan: LogicalPlan): Boolean = {
+    def containsBinary(dataType: DataType): Boolean = dataType match {
+      case BinaryType              => true
+      case ArrayType(element, _)   => containsBinary(element)
+      case MapType(key, value, _)  => containsBinary(key) || containsBinary(value)
+      case struct: StructType      => struct.fields.exists(field => containsBinary(field.dataType))
+      case udt: UserDefinedType[_] => containsBinary(udt.sqlType)
+      case _                       => false
+    }
+    def binaryExpression(expr: Expression): Boolean = expr match {
+      // SHA2 hashes the UTF-8 bytes of a string; the inserted cast does not use binary output formatting.
+      case hash: Sha2 =>
+        val input = hash.left match {
+          case cast: Cast if cast.dataType == BinaryType && cast.child.dataType == StringType => cast.child
+          case other                                                                          => other
+        }
+        binaryExpression(input) || binaryExpression(hash.right)
+      case _: WindowSpecDefinition | _: WindowFrame =>
+        expr.children.exists(binaryExpression)
+      case other =>
+        (other.resolved && containsBinary(other.dataType)) || other.children.exists(binaryExpression)
+    }
+    plan.collectWithSubqueries {
+      case node
+          if node.output.exists(attr => containsBinary(attr.dataType)) ||
+            node.expressions.exists(binaryExpression) =>
+        node
+    }.nonEmpty
   }
 
   /** A user-defined function, or a value Spark reads from the session rather than from a source: its
@@ -61,6 +102,20 @@ private[commands] object FullSourceSnapshot {
     case _: UserDefinedExpression | _: CurrentCatalog | _: CurrentDatabase | _: CurrentUser => true
     case other => other.getClass.getSimpleName == "VariableReference"
   }
+
+  private def literalLeaf(leaf: LeafNode): Boolean = leaf match {
+    case _: LocalRelation | _: OneRowRelation | _: CTERelationRef => true
+    case _                                                        => false
+  }
+
+  private def hasVaryingInputs(plan: LogicalPlan): Boolean =
+    MvDeterminism.varyingExpressions(plan).nonEmpty || plan.collectWithSubqueries {
+      case node @ (_: View | _: Sample)                                           => node
+      case node if node.expressions.exists(_.find(changesWithoutCommit).nonEmpty) => node
+    }.nonEmpty
+
+  def isConstant(plan: LogicalPlan): Boolean =
+    plan.collectWithSubqueries { case leaf: LeafNode => leaf }.forall(literalLeaf) && !hasVaryingInputs(plan)
 
   private def normalize(path: String): String = new Path(path).toUri.normalize().toString.stripSuffix("/")
 
@@ -86,17 +141,8 @@ private[commands] object FullSourceSnapshot {
     try {
       val plan   = analyzed
       val leaves = plan.collectWithSubqueries { case leaf: LeafNode => leaf }
-      val opaque = leaves.exists {
-        case _: LocalRelation | _: OneRowRelation | _: CTERelationRef => false
-        case leaf                                                     => deltaScan(leaf).isEmpty
-      }
-      // A view or function can be redefined, and the session's catalog, namespace, user or variables
-      // can change, without a commit to any table the query reads.
-      val redefinable = plan.collectWithSubqueries {
-        case view: View                                                             => view
-        case node if node.expressions.exists(_.find(changesWithoutCommit).nonEmpty) => node
-      }
-      if (opaque || redefinable.nonEmpty || MvDeterminism.varyingExpressions(plan).nonEmpty) None
+      val opaque = leaves.exists(leaf => !literalLeaf(leaf) && deltaScan(leaf).isEmpty)
+      if (opaque || hasVaryingInputs(plan)) None
       else {
         val tracked = sourceNames.distinct.map { name =>
           val log = DeltaTableVersion

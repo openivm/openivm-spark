@@ -30,6 +30,7 @@ import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Filter,
+  Generate,
   GlobalLimit,
   Join,
   LocalLimit,
@@ -2761,6 +2762,8 @@ private[commands] object MvCommandHelper {
   def extractTopKViewSpec(spark: SparkSession, querySql: String): TopKViewSpec = {
     try {
       val parsed = spark.sessionState.sqlParser.parsePlan(querySql)
+      if (SparkExpressionPrepass.withoutTopLevelLocalSort(querySql, parsed) != querySql)
+        return TopKViewSpec(detected = false, suffixSql = None)
 
       var detected           = false
       var unsupportedWrapper = false
@@ -2807,6 +2810,23 @@ private[commands] object MvCommandHelper {
     } catch { case NonFatal(_) => TopKViewSpec(detected = false, suffixSql = None) }
   }
 
+  def restoreSparkInitialLoad(
+      compiled: CompiledRefresh,
+      bridge: => SparkExpressionPrepass.Prepared,
+      request: => CompileRequest
+  ): String =
+    if (compiled.initialLoadSql.isEmpty) ""
+    else {
+      val translated = org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
+      val markers    = bridge.markers
+      markers.resetSeen()
+      try {
+        val restored = markers.restore(translated)
+        markers.requireAllSeen(excludePublicationHaving = compiled.refreshType == RefreshTypeCode.AggregateHaving)
+        OpenIvmCompiler.reattachBareInitialLoadSources(restored, request)
+      } finally markers.resetSeen()
+    }
+
   /** Verify that the extracted suffix resolves against the compiler's unlimited
     * inner result. Spark SQL permits ordering a query by a non-projected source
     * column, but that column is unavailable to the outer backing-table VIEW.
@@ -2815,15 +2835,15 @@ private[commands] object MvCommandHelper {
   def validateTopKViewSpec(
       spark: SparkSession,
       spec: TopKViewSpec,
-      compiled: CompiledRefresh,
+      sparkInitialLoadSql: => String,
       userOutputColumns: Seq[String]
   ): TopKViewSpec =
     spec.suffixSql match {
-      case None                                       => spec
-      case Some(_) if compiled.initialLoadSql.isEmpty => spec.copy(suffixSql = None)
+      case None => spec
       case Some(suffix) =>
-        val inner = compiled.initialLoadSql
-        val cols  = userOutputColumns.map(c => s"`${c.replace("`", "``")}`").mkString(", ")
+        val inner = sparkInitialLoadSql
+        if (inner.isEmpty) return spec.copy(suffixSql = None)
+        val cols = userOutputColumns.map(c => s"`${c.replace("`", "``")}`").mkString(", ")
         try {
           spark.sql(s"SELECT $cols FROM ($inner) __openivm_topk_preview $suffix").queryExecution.analyzed
           spec
@@ -2973,6 +2993,18 @@ private[commands] object MvCommandHelper {
         compileRefreshTypeName != RefreshTypeCode.FullRefreshName
   }
 
+  val StaticCompileResult: CompiledRefresh = CompiledRefresh(RefreshTypeCode.Static, RefreshTypeCode.StaticName, "", "")
+  val StaticClassification: EffectiveClassification = EffectiveClassification(
+    compileRefreshTypeName = RefreshTypeCode.StaticName,
+    refreshType = RefreshTypeCode.Static,
+    refreshTypeName = RefreshTypeCode.StaticName,
+    reason = "constant_query",
+    emitsCascadeViewDelta = false
+  )
+
+  def hasSparkGenerator(plan: LogicalPlan): Boolean =
+    plan.collectWithSubqueries { case _: Generate => () }.nonEmpty
+
   def authoritativeFullRefreshClassification(
       compileRefreshTypeName: String,
       refreshReason: String
@@ -3045,10 +3077,11 @@ private[commands] object MvCommandHelper {
           compiledSql = compiled.sql,
           mvName = name,
           mvLocation = location,
-          viewLogicalName = name.table,
+          viewLogicalName = compiled.maintenanceViewName(name.table),
           sourceTempViews = Map.empty,
           viewDeltaPath = probeViewDeltaPath,
-          postProcess = org.openivm.spark.compiler.LptsSparkDialect.translate,
+          postProcess = sql =>
+            org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.restoreMaintenanceViewName(sql, name.table)),
           sourceSchemas = qualSchemas.map { case (qual, schema) =>
             qual.split("\\.").last -> schema.fieldNames.toSeq
           },
@@ -3071,11 +3104,36 @@ private[commands] object MvCommandHelper {
     val all: Seq[MvMetadata] =
       try MvCatalog.list(spark)
       catch { case _: Throwable => Seq.empty[MvMetadata] }
-    val byMeta: Map[String, MvMetadata] = all.map(m => metaName(m.name) -> m).toMap
-    qualNames.flatMap { qn =>
-      val short = qn.split("\\.").last
-      byMeta.get(qn).orElse(byMeta.get(short)).map(m => qn -> m)
+    upstreamMvsByQualifiedSource(spark, qualNames, all)
+  }
+
+  private[commands] def upstreamMvsByQualifiedSource(
+      spark: SparkSession,
+      sources: Seq[String],
+      views: Seq[MvMetadata]
+  ): Map[String, MvMetadata] = {
+    def nameKey(name: String): String =
+      if (spark.sessionState.conf.caseSensitiveAnalysis) name else name.toLowerCase(java.util.Locale.ROOT)
+    val (qualifiedViews, legacyViews) = views.partition(_.name.database.nonEmpty)
+    val qualified = qualifiedViews.iterator.map(m => qualifiedSourceKey(spark, metaName(m.name)) -> m).toMap
+    val legacy    = legacyViews.iterator.map(m => nameKey(m.name.table) -> m).toMap
+    sources.iterator.flatMap { source =>
+      qualified
+        .get(qualifiedSourceKey(spark, source))
+        .orElse {
+          if (legacy.isEmpty) None
+          else {
+            val id = MvCatalog.qualifiedName(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+            legacy.get(nameKey(id.table)).filter(meta => MvCatalog.legacyMatches(spark, id, meta).contains(true))
+          }
+        }
+        .map(source -> _)
     }.toMap
+  }
+
+  private[commands] def qualifiedSourceKey(spark: SparkSession, name: String): String = {
+    val qualified = if (name.contains(".")) name else s"${spark.catalog.currentDatabase}.$name"
+    if (spark.sessionState.conf.caseSensitiveAnalysis) qualified else qualified.toLowerCase(java.util.Locale.ROOT)
   }
 
   /** `Some(detail)` when any upstream MV cannot feed a downstream-consumable
@@ -3100,7 +3158,7 @@ private[commands] object MvCommandHelper {
   def computeUpstreamSnapshotTriggerDetail(upstreamMvByQual: Map[String, MvMetadata]): Option[String] = {
     val triggerUpstreams: Seq[(String, String)] =
       upstreamMvByQual.toSeq.collect {
-        case (q, m) if !m.emitsCascadeViewDelta => q -> "snapshot_trigger"
+        case (q, m) if m.refreshType != RefreshTypeCode.Static && !m.emitsCascadeViewDelta => q -> "snapshot_trigger"
         // Deliberately NOT demoting on `upstream is AGGREGATE_GROUP` or
         // `upstream MV count >= 2`: two historical guards
         // (`aggregate_group_into_simple_projection`, `multi_mv_simple_projection`)
@@ -3153,7 +3211,7 @@ private[commands] object MvCommandHelper {
             .exists(pred => aggregateHavingDataColumns.forall(cols => !havingPredicateIsSafe(pred, cols)))
         )
           (RefreshTypeCode.FullRefresh, "having_pred_hidden_agg")
-        else if (!SparkRefreshRewriter.hasRealDelta(compiled.sql, viewShortName))
+        else if (!SparkRefreshRewriter.hasRealDelta(compiled.sql, compiled.maintenanceViewName(viewShortName)))
           (RefreshTypeCode.FullRefresh, "no_real_delta")
         else if (topKViewSpec.detected) (compiled.refreshType, "top_k_kept")
         else (compiled.refreshType, "kept")
@@ -3167,7 +3225,7 @@ private[commands] object MvCommandHelper {
       val emitsCascadeViewDelta =
         !topKViewSpec.detected &&
           RefreshTypeCode.mayEmitCascadeViewDelta(effectiveRefreshType) &&
-          SparkRefreshRewriter.hasRealDelta(compiled.sql, viewShortName)
+          SparkRefreshRewriter.hasRealDelta(compiled.sql, compiled.maintenanceViewName(viewShortName))
       // A view openivm ITSELF classified FULL_REFRESH (a `current_date()` /
       // `current_timestamp()` predicate, an unsupported set operation, …) that
       // carries the verified signed companion is not a degraded incremental
@@ -3626,6 +3684,14 @@ case class CreateMaterializedViewCommand(
           .copy(emitsCascadeViewDelta = true)
       )
       CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
+    } else if (qualNames.isEmpty && FullSourceSnapshot.isConstant(analyzed)) {
+      authoritativeClassification = Some(StaticClassification)
+      StaticCompileResult
+    } else if (qualNames.isEmpty && hasSparkGenerator(analyzed)) {
+      authoritativeClassification = Some(
+        authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta")
+      )
+      CompiledRefresh(RefreshTypeCode.FullRefresh, RefreshTypeCode.FullRefreshName, "", "")
     } else
       profile.timeStep(
         "create_compile_classification",
@@ -3726,6 +3792,8 @@ case class CreateMaterializedViewCommand(
     // persisting the new signed view-delta. See CLAUDE.md: "Do not fix OpenIVM
     // correctness bugs by avoiding incrementalization."
     //
+    lazy val sparkInitialLoadSql = restoreSparkInitialLoad(compiled, expressionBridge, originalCreateCompileRequest)
+
     // Top-K views mirror OpenIVM's table/view split: the compiler classifies and
     // maintains the unlimited inner query, while Spark exposes a user-facing VIEW
     // that applies ORDER BY/LIMIT/OFFSET. Keeping rows outside the current K in the
@@ -3734,7 +3802,7 @@ case class CreateMaterializedViewCommand(
     lazy val topKViewSpec = validateTopKViewSpec(
       spark,
       extractTopKViewSpec(spark, originalQueryText),
-      compiled,
+      sparkInitialLoadSql,
       analyzed.output.map(_.name)
     )
     // For AGGREGATE_HAVING (type 4) we need to extract the HAVING predicate up
@@ -3892,24 +3960,37 @@ case class CreateMaterializedViewCommand(
       }
     }
 
+    lazy val fullQuery = MvCommandHelper.pathBindUserFullQuery(
+      name,
+      originalQueryText,
+      pinBinding,
+      qualNames,
+      pinBinding.resolvedPins
+    )
+    profile.timeStep("create_validate_refresh_sql") {
+      val program = MvDryCompile.dryRewrite(
+        spark,
+        name,
+        location,
+        compiled,
+        classification,
+        topKViewSpec,
+        originalQueryText,
+        qualSchemas,
+        pinBinding.friendlyByShort,
+        pinBinding.resolvedPins,
+        expressionBridge,
+        fullQuery
+      )
+      MvDryCompile.validateRefreshStatements(spark, name, program)
+    }
+
     // Analyze the physical initial load, not column-name prefixes: user projections
     // can legitimately use openivm_* names, while native maintenance adds counts,
     // join keys and null state that must never become public result columns.
     val viewBodySql =
-      if (effectiveRefreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty)
-        MvCommandHelper.pathBindUserFullQuery(
-          name,
-          originalQueryText,
-          pinBinding,
-          qualNames,
-          pinBinding.resolvedPins
-        )
-      else {
-        val translated = org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
-        val restored   = expressionBridge.markers.restore(translated)
-        expressionBridge.markers.requireAllSeen()
-        OpenIvmCompiler.reattachBareInitialLoadSources(restored, originalCreateCompileRequest)
-      }
+      if (effectiveRefreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty) fullQuery
+      else sparkInitialLoadSql
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
       spark.sql(viewBodySql).queryExecution.analyzed
     }
@@ -3929,7 +4010,9 @@ case class CreateMaterializedViewCommand(
     // `openivm_data_<v>` + user-facing VIEW pattern in `CompileAggregateGroups`.
     val isHavingViewIncremental = effectiveRefreshType == RefreshTypeCode.AggregateHaving
     val topKViewSuffix =
-      if (effectiveRefreshType != RefreshTypeCode.FullRefresh) topKViewSpec.suffixSql else None
+      if (effectiveRefreshType != RefreshTypeCode.FullRefresh && effectiveRefreshType != RefreshTypeCode.Static)
+        topKViewSpec.suffixSql
+      else None
     val requiresCasePreservingView =
       analyzed.output.exists { column =>
         val public = publicOutputs.publicName(column.name)
@@ -4016,7 +4099,10 @@ case class CreateMaterializedViewCommand(
            else Map.empty[String, String])
       else Map.empty[String, String]
     val cacheCompiledProps =
-      if (!FeatureGate.compileClassificationCacheEnabled(spark) || effectiveRefreshType == RefreshTypeCode.FullRefresh)
+      if (
+        !FeatureGate.compileClassificationCacheEnabled(spark) || effectiveRefreshType == RefreshTypeCode.FullRefresh ||
+        effectiveRefreshType == RefreshTypeCode.Static
+      )
         Map.empty[String, String]
       else
         MvMetadata.withCompileCacheGeneration(Map.empty, compiler.cacheGeneration) ++
@@ -4028,6 +4114,12 @@ case class CreateMaterializedViewCommand(
             compiled.refreshType,
             compiled.refreshTypeName
           )
+    val staticIgnoresBinaryStyle = effectiveRefreshType == RefreshTypeCode.Static &&
+      !FullSourceSnapshot.usesBinary(analyzed) && !FullSourceSnapshot.usesBinary(physicalInitialPlan)
+    val staticSettings =
+      if (effectiveRefreshType == RefreshTypeCode.Static)
+        Some(FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = staticIgnoresBinaryStyle))
+      else None
     val compiledProps = initialLoadProps ++ cacheCompiledProps
     val fullSourceSnapshot =
       if (forceFull) FullSourceSnapshot.capture(spark, qualNames, physicalInitialPlan) else None
@@ -4141,7 +4233,8 @@ case class CreateMaterializedViewCommand(
       userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++ clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
-        publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy)
+        publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
+        staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString)
     val now = new Timestamp(System.currentTimeMillis())
 
     val meta = MvMetadata(
@@ -4187,7 +4280,8 @@ case class CreateMaterializedViewCommand(
          ) Map("delta.enableChangeDataFeed" -> "true")
          else Map.empty[String, String]) ++
         watermarkProps +
-        (CreateRecoveryWatermarksMarker -> "true")
+        (CreateRecoveryWatermarksMarker -> "true") ++
+        staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
     val requiredDataTablePropKeys =
       requiredDataTableProps.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
     val dataTableProps =
@@ -4246,6 +4340,7 @@ case class CreateMaterializedViewCommand(
     var dataWriteDetail                 = ""
     var catalogPublicationMs            = 0L
     var reusedDeltaPath                 = false
+    var committedStaticSettings         = staticSettings
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String]      = None
@@ -4408,16 +4503,18 @@ case class CreateMaterializedViewCommand(
           if (reusedDeltaPath) CdfCreateSnapshots.verifyRecovered(spark, watermarkProps, qualNames)
           groupedInitial.foreach(_.verifySources(spark))
 
-          writtenDataTableId = Some(
-            deltaIdentityAt(spark, dataLocation)
-              .flatMap(_._1)
-              .filter(_.nonEmpty)
-              .getOrElse(
-                throw new IllegalStateException(
-                  s"Committed MV Delta path $dataLocation has no readable table ID; refusing catalog publication"
-                )
+          val (dataTableId, committedProperties) = deltaIdentityAt(spark, dataLocation)
+            .filter(_._1.exists(_.nonEmpty))
+            .getOrElse {
+              throw new IllegalStateException(
+                s"Committed MV Delta path $dataLocation has no readable table ID; refusing catalog publication"
               )
-          )
+            }
+          writtenDataTableId = dataTableId
+          // Reusing committed rows does not prove they were written under the retry's settings.
+          if (reusedDeltaPath)
+            committedStaticSettings =
+              staticSettings.flatMap(_ => committedProperties.get(FullSourceSnapshot.StaticSettingsKey))
           replaced.foreach { old =>
             replaceJournal = Some(
               MaterializedViewReplacement.detach(spark, name, old, Seq(location, dataLocation).distinct)
@@ -4574,6 +4671,7 @@ case class CreateMaterializedViewCommand(
                 lastVersion = version,
                 properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                   witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
+                  committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
                   fullSourceSnapshot
                     .filterNot(_ => reusedDeltaPath)
                     .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
@@ -6173,10 +6271,25 @@ case class RefreshMaterializedViewCommand(
         changeBatches.groupBy(_.baseTable).map { case (source, batches) => source -> batches.size }
       )
 
+      val staticSettings =
+        if (meta.refreshType == RefreshTypeCode.Static)
+          Some(
+            FullSourceSnapshot.settings(
+              spark,
+              ignoreBinaryOutputStyle =
+                meta.properties.get(FullSourceSnapshot.StaticIgnoresBinaryStyleKey).contains("true")
+            )
+          )
+        else None
+      val staticSettingsChanged = staticSettings.exists { settings =>
+        !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
+      }
+
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
       if (
-        !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty && stateLag.isEmpty
+        !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty &&
+        stateLag.isEmpty && !staticSettingsChanged
       ) {
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
@@ -6467,12 +6580,8 @@ case class RefreshMaterializedViewCommand(
               source -> schema
             }.toMap
             val identityMap: Map[String, String] = {
-              val all                             = allMvsCached
-              val byMeta: Map[String, MvMetadata] = all.map(m => metaName(m.name) -> m).toMap
-              meta.sourceTables.flatMap { qn =>
-                val short = qn.split("\\.").last
-                byMeta.get(qn).orElse(byMeta.get(short)).map(m => qn -> MvCatalog.mvIdentity(m))
-              }.toMap
+              upstreamMvsByQualifiedSource(spark, meta.sourceTables, allMvsCached)
+                .map { case (source, upstream) => source -> MvCatalog.mvIdentity(upstream) }
             }
             val fp = MvCatalog.schemaFingerprint(schemas, identityMap)
             (schemas, fp, relations.result())
@@ -6541,12 +6650,11 @@ case class RefreshMaterializedViewCommand(
 
       def downstreamSourceKeysForThisMv: Set[String] = {
         if (forcedFull || initializingPolicy) return RefreshPolicyTransition.consumers(spark, previous, allMvsCached)
-        val mvShortName = name.identifier
+        val target = qualifiedSourceKey(spark, metaName(name))
         allMvsCached
           .filterNot(_.refreshPolicy == RefreshPolicy.Full)
-          .filter(other => metaName(other.name) != metaName(name))
-          .filter(_.sourceTables.exists(_.split("\\.").last == mvShortName))
-          .flatMap(_.sourceTables.filter(_.split("\\.").last == mvShortName))
+          .filter(other => qualifiedSourceKey(spark, metaName(other.name)) != target)
+          .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
           .toSet
       }
 
@@ -6716,6 +6824,7 @@ case class RefreshMaterializedViewCommand(
           val recompileBridge =
             if (
               !initializingPolicy && meta.refreshType != RefreshTypeCode.FullRefresh &&
+              meta.refreshType != RefreshTypeCode.Static &&
               (restoredInitialLoad.isEmpty || refreshResolvedPins.nonEmpty) &&
               (expressionBridge.sql != meta.querySql || refreshResolvedPins.nonEmpty)
             )
@@ -6731,7 +6840,9 @@ case class RefreshMaterializedViewCommand(
               val restored = bridge.markers.restore(
                 org.openivm.spark.compiler.LptsSparkDialect.translate(compiled.initialLoadSql)
               )
-              bridge.markers.requireAllSeen()
+              bridge.markers.requireAllSeen(excludePublicationHaving =
+                meta.refreshType == RefreshTypeCode.AggregateHaving
+              )
               val bound        = OpenIvmCompiler.reattachBareInitialLoadSources(restored, compileRequest)
               val resultSchema = spark.sql(bound).schema
               val targetSchema = spark.read.format("delta").load(meta.location).schema
@@ -6802,8 +6913,8 @@ case class RefreshMaterializedViewCommand(
           // .buildMvDataTblProperties), so Delta already records the recompute
           // as the old snapshot deleted and the new snapshot inserted — the
           // same signed pair, durably, without a second write. Every consumer
-          // discovers the recompute through that change feed (a recompute
-          // commit classifies as `Replace` there).
+          // discovers the recompute through that change feed; a tagged data-only
+          // commit can be consumed without treating it as a replacement.
           val emitsSignedDelta: Boolean =
             propagation.requiresDmlInterception && meta.emitsCascadeViewDelta
           val cascadeKeys: Set[String] =
@@ -6836,6 +6947,7 @@ case class RefreshMaterializedViewCommand(
               }.toMap)
             else Map.empty
           }
+          policyBaselineProperties ++= staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
           // HAVING and Top-K change the public view's filter or limit together with the backing rows.
@@ -6899,9 +7011,11 @@ case class RefreshMaterializedViewCommand(
                                 s"Cannot change the backing schema of $viewLabel without preserving its physical constraints"
                               )
                               writer.option("overwriteSchema", "true")
-                            } else writer.option("replaceWhere", "true")
-                            if (forcedFull && propagation.mode == ChangeFeedMode.Cdf)
-                              writer.option("userMetadata", DeltaCommitClassifier.FullPolicyCdfCommit)
+                            } else {
+                              writer.option("replaceWhere", "true")
+                              if (propagation.mode == ChangeFeedMode.Cdf)
+                                writer.option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+                            }
                             writer.save(meta.location)
                             policyLayoutChanged = schemaChange
                             sqlLog.recordExecutedStatement(fullRefreshSql)
@@ -7097,12 +7211,14 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
       if (
-        forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh || replaceBatch || stateLag.nonEmpty
+        forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh || replaceBatch ||
+        stateLag.nonEmpty || staticSettingsChanged
       ) {
         val reason =
           if (forcedFull) "policy_full"
           else if (initializingPolicy) "policy_initialization"
           else if (stateLag.nonEmpty) "state_lag"
+          else if (staticSettingsChanged) "static_settings_changed"
           else if (meta.refreshType == RefreshTypeCode.FullRefresh) "persisted_full_refresh"
           else if (cdfRebaselineReasons.nonEmpty) "cdf_rebaseline"
           else "replacement_or_unavailable_classifier"
@@ -7151,7 +7267,8 @@ case class RefreshMaterializedViewCommand(
             sql = sql,
             initialLoadSql = MvMetadata
               .cachedInitialLoadSql(refreshProperties, meta.sourceSchemaFingerprint, compileCacheTier)
-              .getOrElse("")
+              .getOrElse(""),
+            planningViewAlias = compileRequest.planningViewAlias
           )
         else None
       // With the persisted cache enabled, its exact request tier is authoritative:
@@ -7245,7 +7362,7 @@ case class RefreshMaterializedViewCommand(
       if (
         preparedSourceAdvance.nonEmpty &&
         (compiled.refreshType == RefreshTypeCode.FullRefresh ||
-          !SparkRefreshRewriter.hasRealDelta(compiled.sql, name.table))
+          !SparkRefreshRewriter.hasRealDelta(compiled.sql, compiled.maintenanceViewName(name.table)))
       )
         throw new IllegalStateException(
           s"Cannot advance source versions for ${sqlIdent(name)}: the current compile does not expose an " +
@@ -7593,7 +7710,7 @@ case class RefreshMaterializedViewCommand(
             }
 
           def refreshPostProcess(sql: String): String = {
-            val translated = LptsSparkDialect.translate(sql)
+            val translated = LptsSparkDialect.translate(compiled.restoreMaintenanceViewName(sql, name.table))
             val withSelectiveBroadcast =
               SparkRefreshRewriter.injectSelectiveBroadcastHints(translated, selectiveBroadcastTables)
             val processed =
@@ -7644,7 +7761,7 @@ case class RefreshMaterializedViewCommand(
                 compiledSql = compiled.sql,
                 mvName = mergeTargetId,
                 mvLocation = meta.location,
-                viewLogicalName = name.table,
+                viewLogicalName = compiled.maintenanceViewName(name.table),
                 sourceTempViews = tempViewShortNames.map(n => n -> s"openivm_delta_$n").toMap,
                 viewDeltaPath = viewDeltaPath,
                 postProcess = refreshPostProcess,
@@ -7706,7 +7823,9 @@ case class RefreshMaterializedViewCommand(
               )
             }
           }
-          expressionBridge.markers.requireAllSeen()
+          expressionBridge.markers.requireAllSeen(excludePublicationHaving =
+            meta.refreshType == RefreshTypeCode.AggregateHaving
+          )
           var literalPruneApplied = false
           val rewrittenLiteral =
             if (FeatureGate.regularNtermLiteralPruneEnabled(spark)) {
@@ -7751,13 +7870,19 @@ case class RefreshMaterializedViewCommand(
           val recomputeSnapshotPaths = scala.collection.mutable.ArrayBuffer.empty[String]
           preparedSourceAdvance.foreach(_.begin(spark, meta.copy(properties = refreshProperties)))
 
+          // Snapshot companions write the cascade delta after target mutation, not before it.
+          val leadingProjectionDelta =
+            if (meta.refreshType == RefreshTypeCode.SimpleProjection)
+              rewritten.statements.headOption.flatMap(stmt =>
+                SparkRefreshRewriter
+                  .extractViewDeltaCtasBody(SparkRefreshRewriter.stripExecutionMarker(stmt), viewDeltaPath)
+              )
+            else None
           val fuseEligible =
-            meta.refreshType == RefreshTypeCode.SimpleProjection && preparedSourceAdvance.isEmpty &&
-              rewritten.statements.nonEmpty &&
-              (!propagation.requiresDmlInterception || FeatureGate.fuseScratchEnabled(spark))
+            (FeatureGate.fuseScratchEnabled(spark) || !propagation.requiresDmlInterception) &&
+              preparedSourceAdvance.isEmpty
 
           try {
-            lazy val hasNonAppendRows = hasNonAppendSimpleProjectionRows(spark, viewDeltaPath)
 
             val directAggregateMerge: Option[String] =
               if (insertOnlyAggregate && rewritten.statements.size == 2)
@@ -8109,7 +8234,8 @@ case class RefreshMaterializedViewCommand(
                 appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
                 spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
-                propagation.requiresDmlInterception &&
+                (propagation.requiresDmlInterception ||
+                  (propagation.requiresMvCdf && cdfChangeBatches.size == changeBatches.size)) &&
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
                 executionSnapshotPinsByQualified.isEmpty
               ) {
@@ -8326,7 +8452,7 @@ case class RefreshMaterializedViewCommand(
                 executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
               }
               profile.appendStep("left_join_affected_keys", "", 0L)
-            } else if (meta.refreshType == RefreshTypeCode.SimpleProjection && rewritten.statements.nonEmpty) {
+            } else if (leadingProjectionDelta.isDefined) {
               // ── Scratch-CTAS fuse fast path ────────────────────────────────────
               //
               // openivm emits stmt[0] as `CREATE OR REPLACE TABLE delta.\`<path>\`
@@ -8341,12 +8467,7 @@ case class RefreshMaterializedViewCommand(
               // still readable without writing the scratch to disk.
               val fusedScratch =
                 if (fuseEligible)
-                  SparkRefreshRewriter
-                    .extractViewDeltaCtasBody(
-                      SparkRefreshRewriter.stripExecutionMarker(rewritten.statements.head),
-                      viewDeltaPath
-                    )
-                    .flatMap { selectBody =>
+                  leadingProjectionDelta.flatMap { selectBody =>
                       val scratchView = s"openivm_scratch_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
                       val qOrder      = qlogOrder.getAndIncrement()
                       val t0          = System.nanoTime()
@@ -8457,7 +8578,7 @@ case class RefreshMaterializedViewCommand(
 
               val fusedView = fusedScratch.map(_.viewName)
               lazy val hasNonAppendRowsHere =
-                fusedScratch.fold(hasNonAppendRows)(_.hasNonAppendRows)
+                fusedScratch.fold(hasNonAppendSimpleProjectionRows(spark, viewDeltaPath))(_.hasNonAppendRows)
 
               if (fusedView.isEmpty) {
                 withPlanTimeBroadcastDisabled {
@@ -9389,8 +9510,6 @@ case class RefreshMaterializedViewCommand(
               } else
                 rewritten.statements.zipWithIndex.foreach { case (stmt, idx) =>
                   val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
-                  val skipDeleteMerge =
-                    SparkRefreshRewriter.isSimpleProjectionDeleteMerge(stmt) && !hasNonAppendRows
                   val skipWindowPartitionAux =
                     windowSuffixSafe && isWindowPartitionAuxSql(sql)
                   val skipWindowPartitionDelete =
@@ -9603,12 +9722,6 @@ case class RefreshMaterializedViewCommand(
                       case None => executeSqlAt(refinedWindowAffectedSql.getOrElse(sql), idx)
                     }
                     activateMaterializedWindowKeys(shape, idx)
-                  } else if (skipDeleteMerge) {
-                    logInfo(
-                      s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
-                        "outcome='skip_simple_projection_delete_merge' reason='no_negative_rows'"
-                    )
-                    logSkippedStmt(idx, "merge_skipped")
                   } else if (replaceWithWindowSuffixCascadeCtas) {
                     withPlanTimeBroadcastDisabled {
                       executeSqlAt(windowSuffixSql.get.viewDeltaCtasSql, idx)
@@ -11339,31 +11452,32 @@ case class RefreshMaterializedViewCommand(
   private def parseWindowDeleteMerge(sql: String): Option[WindowDeleteMerge] = {
     val ident     = """(?:`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)"""
     val usingOpen = "(?is)\\bUSING\\s*\\(".r.findFirstMatchIn(sql)
-    val (sourceAlias, subquery, directSource, tail) = usingOpen match {
+    val (sourceAlias, subquery, directSource, predicateAndAction) = usingOpen match {
       case Some(using) =>
         val openIdx  = using.end - 1
         val closeIdx = matchingCloseParen(sql, openIdx)
         if (closeIdx < 0) return None
         val after   = sql.substring(closeIdx + 1)
         val aliasRe = ("(?is)^\\s+(?:AS\\s+)?(" + ident + ")\\s+ON\\s+").r
-        val alias   = aliasRe.findFirstMatchIn(after).map(_.group(1)).getOrElse(return None)
-        (stripSqlIdent(alias), sql.substring(openIdx + 1, closeIdx).trim, None, after)
+        val alias   = aliasRe.findFirstMatchIn(after).getOrElse(return None)
+        (stripSqlIdent(alias.group(1)), sql.substring(openIdx + 1, closeIdx).trim, None, after.substring(alias.end))
       case None =>
         val directRe = ("(?is)\\bUSING\\s+(" + ident + ")\\s+(?:AS\\s+)?(" + ident + ")\\s+ON\\s+").r
         val direct   = directRe.findFirstMatchIn(sql).getOrElse(return None)
         val source   = direct.group(1)
-        (stripSqlIdent(direct.group(2)), "", Some(source), sql.substring(direct.start))
+        (stripSqlIdent(direct.group(2)), "", Some(source), sql.substring(direct.end))
     }
 
+    // These write plans can replace only one key; taking the first conjunct would delete unrelated partitions.
     val comparisonRe =
       ("(?is)(" + ident + ")\\.\\s*(" + ident + ")\\s*(?:<=>|IS\\s+NOT\\s+DISTINCT\\s+FROM)\\s*(" +
         ident + ")\\.\\s*(" + ident + ")").r
     val singleComparisonOn =
-      ("(?is)\\bON\\s+" + comparisonRe.regex.stripPrefix(
+      ("(?is)^\\s*" + comparisonRe.regex.stripPrefix(
         "(?is)"
       ) + "\\s+WHEN\\s+MATCHED\\s+THEN\\s+DELETE\\s*;?\\s*$").r
-    val singleKey = singleComparisonOn.findFirstMatchIn(tail).isDefined
-    comparisonRe.findFirstMatchIn(tail).flatMap { m =>
+    val singleKey = singleComparisonOn.findFirstMatchIn(predicateAndAction).isDefined
+    comparisonRe.findFirstMatchIn(predicateAndAction).flatMap { m =>
       val leftAlias  = stripSqlIdent(m.group(1))
       val rightAlias = stripSqlIdent(m.group(3))
       val columns =
@@ -11933,11 +12047,11 @@ case class RefreshMaterializedViewCommand(
       }
 
       if (!meta.emitsCascadeViewDelta && !suppressNonCascadeTrigger) {
-        val upstreamShortName = name.identifier
+        val target = qualifiedSourceKey(spark, viewNameStr)
         val downstreamSourceKeys = allMvs
           .filterNot(_.refreshPolicy == RefreshPolicy.Full)
-          .filterNot(m => metaName(m.name) == viewNameStr)
-          .flatMap(_.sourceTables.filter(_.split("\\.").last == upstreamShortName))
+          .filterNot(m => qualifiedSourceKey(spark, metaName(m.name)) == target)
+          .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
           .distinct
 
         if (downstreamSourceKeys.nonEmpty) {

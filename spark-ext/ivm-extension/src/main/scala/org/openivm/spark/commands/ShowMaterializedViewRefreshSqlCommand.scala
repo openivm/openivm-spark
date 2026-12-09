@@ -38,7 +38,9 @@ case class ShowMaterializedViewRefreshSqlCommand(
 
     val statements = result.rewrittenStatements.map(_.trim).filter(_.nonEmpty)
     val refreshSql =
-      if (statements.isEmpty)
+      if (result.classification.refreshType == org.openivm.spark.common.RefreshTypeCode.Static)
+        "-- no refresh statements: the view has no changing inputs"
+      else if (statements.isEmpty)
         "-- no refresh statements: openivm emitted an empty delta program"
       else
         statements.mkString(";\n") + ";"

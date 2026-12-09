@@ -1399,6 +1399,46 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   }
 
   describe("indexed GROUP_RECOMPUTE rewrites") {
+    it("keeps affected projection inserts and binds old and newly published snapshot reads") {
+      val input =
+        """CREATE TABLE openivm_old_mv_r AS SELECT * FROM openivm_data_mv_r;
+          |CREATE TABLE openivm_affected_mv_r AS SELECT id FROM changed;
+          |DELETE FROM openivm_data_mv_r AS openivm_tgt
+          |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff WHERE openivm_aff.id = openivm_tgt.id);
+          |INSERT INTO openivm_data_mv_r SELECT * FROM (SELECT id AS id FROM changed) AS openivm_tgt
+          |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff WHERE openivm_aff.id = openivm_tgt.id);
+          |DROP TABLE IF EXISTS openivm_affected_mv_r;
+          |INSERT INTO openivm_delta_mv_r (id, openivm_multiplicity, openivm_timestamp)
+          |SELECT id, -1, CURRENT_TIMESTAMP FROM (
+          |  SELECT id FROM openivm_old_mv_r EXCEPT ALL SELECT id FROM openivm_data_mv_r
+          |) old_rows UNION ALL SELECT id, 1, CURRENT_TIMESTAMP FROM (
+          |  SELECT id FROM `openivm_data_mv_r` EXCEPT ALL SELECT id FROM openivm_old_mv_r
+          |) new_rows;
+          |DROP TABLE IF EXISTS openivm_old_mv_r;
+          |""".stripMargin
+      val rewritten = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = input,
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          mvVersionBeforeRefresh = Some(23L)
+        )
+        .statements
+
+      rewritten.head should include(s"delta.`$mvLocation` VERSION AS OF 23")
+      val delete  = rewritten.indexWhere(_.contains("WHEN MATCHED THEN DELETE"))
+      val insert  = rewritten.indexWhere(_.startsWith(s"INSERT INTO delta.`$mvLocation`"))
+      val publish = rewritten.indexWhere(_.startsWith(s"CREATE OR REPLACE TABLE delta.`$viewDeltaPath`"))
+      delete should be >= 0
+      insert should be > delete
+      publish should be > insert
+      rewritten(publish) should include("EXCEPT ALL SELECT id FROM `mydb`.`mv_r`")
+      rewritten(publish) should include("SELECT id FROM `mydb`.`mv_r` EXCEPT ALL")
+    }
+
     it("stages only expensive affected snapshots reused by the target and signed cascade") {
       val affected = "SELECT k FROM a UNION SELECT k FROM b UNION SELECT k FROM c"
       val updated  = "SELECT k FROM current_rows SEMI JOIN `openivm_affected_mv_r` USING (k)"
@@ -1824,9 +1864,9 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       val currentDiffInput =
         """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
           |CREATE OR REPLACE TEMP TABLE openivm_current_mv_r AS
-          |SELECT region, total FROM memory.main.sales;
+          |SELECT region, total, total AS observation_end FROM memory.main.sales;
           |CREATE OR REPLACE TEMP TABLE openivm_affected_mv_r AS
-          |SELECT DISTINCT region
+          |SELECT DISTINCT region, total, observation_end, `total`, total
           |FROM (
           |  (SELECT * FROM openivm_current_mv_r EXCEPT ALL SELECT * FROM openivm_data_mv_r)
           |  UNION ALL
@@ -1858,6 +1898,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       rewritten.statements.head should startWith("CREATE OR REPLACE TEMPORARY VIEW openivm_current_mv_r")
       rewritten.statements.head should include("`sales`")
       rewritten.statements(1) should include(s"delta.`$mvLocation` VERSION AS OF 7")
+      rewritten.statements(1) should include("SELECT DISTINCT region, total, observation_end FROM (")
       rewritten.statements(1) should not include "openivm_data_mv_r"
       rewritten.statements(2) should include("WHEN MATCHED THEN DELETE")
       rewritten.statements(3) should startWith("INSERT INTO `mydb`.`mv_r`")
@@ -2196,6 +2237,12 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |UPDATE openivm_views SET refresh_in_progress = false WHERE view_name = 'mv_r';
           |""".stripMargin
       SparkRefreshRewriter.hasRealDelta(bareInsertSql, viewLogicalName) shouldBe true
+    }
+
+    it("recognizes a real delta with a trailing empty UNION arm") {
+      val sql = "INSERT INTO openivm_delta_mv_r SELECT * FROM openivm_delta_src " +
+        "UNION ALL SELECT NULL WHERE FALSE"
+      SparkRefreshRewriter.hasRealDelta(sql, viewLogicalName) shouldBe true
     }
 
     it("returns false for an empty-placeholder delta (NULL WHERE false — multi-source JOIN)") {
@@ -3214,6 +3261,30 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   }
 
   describe("stripTimestampPredicate") {
+    it("removes only aliased horizons projected from a native delta scan") {
+      val nativeCutoff    = "((t15_openivm_timestamp) >= (CAST('2026-12-08 15:31:00' AS TIMESTAMP)))"
+      val qualifiedCutoff = "n.delta_openivm_timestamp > TIMESTAMP '2026-12-08 15:31:00'"
+      val qualifiedUser   = "u.delta_openivm_timestamp > TIMESTAMP '2026-12-08 15:30:00'"
+      val userCutoff      = "((t21_openivm_timestamp) >= (CAST('2026-12-08 15:30:00' AS TIMESTAMP)))"
+      val sql =
+        """WITH t1_scan (t15_openivm_timestamp, t15_openivm_multiplicity) AS (
+          |  SELECT openivm_timestamp, openivm_multiplicity FROM openivm_delta_source
+          |), d (delta_openivm_timestamp) AS (
+          |  SELECT openivm_timestamp FROM openivm_delta_other
+          |), t2_filter AS (
+          |  SELECT * FROM t1_scan WHERE """.stripMargin +
+          s"$nativeCutoff AND t15_openivm_multiplicity < 0), " +
+          "next_filter AS (SELECT * FROM d n CROSS JOIN user_data u " +
+          s"WHERE $qualifiedCutoff AND $qualifiedUser) " +
+          s"SELECT * FROM t2_filter, next_filter, user_data WHERE $userCutoff"
+      val result = SparkRefreshRewriter.stripTimestampPredicate(sql)
+      result should not include nativeCutoff
+      result should not include qualifiedCutoff
+      result should include("WHERE t15_openivm_multiplicity < 0")
+      result should include(userCutoff)
+      result should include(s"WHERE $qualifiedUser")
+    }
+
     it("strips standalone, leading-AND, and trailing-AND timestamp predicates") {
       SparkRefreshRewriter.stripTimestampPredicate(
         "SELECT * FROM t WHERE openivm_timestamp >= '2024-01-01'::TIMESTAMP"
