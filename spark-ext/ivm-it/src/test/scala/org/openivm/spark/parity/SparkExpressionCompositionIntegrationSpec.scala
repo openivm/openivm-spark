@@ -30,6 +30,46 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
       assertMvCorrect(mv, query)
     }
 
+    it("reports the same AUTO fallback for unsupported generator seeds in dry compile") {
+      val source = "expr_comp_ntz_dry_src"
+      val mv     = "expr_comp_ntz_dry"
+      sql(s"CREATE TABLE $source (id INT, ts TIMESTAMP) USING DELTA")
+      val query = s"SELECT t.id, CAST(x AS DATE) AS d FROM $source t " +
+        "LATERAL VIEW EXPLODE(ARRAY(CAST(t.ts AS TIMESTAMP_NTZ))) v AS x"
+      val explain = sql(s"EXPLAIN CREATE MATERIALIZED VIEW ${mv}_explain AS $query").head().getString(0)
+      explain should include("\"refresh_type_name\":\"FULL_REFRESH\"")
+      explain should include("\"compile_refresh_type_name\":\"COMPILE_FAILED\"")
+      val program = sql(s"SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW ${mv}_show AS $query").head().getString(0)
+      program should startWith("INSERT OVERWRITE TABLE")
+      program should include(s"($query)")
+    }
+
+    it("preserves backslashes in folded SUBSTRING_INDEX literals") {
+      val source = "expr_comp_folded_escape_src"
+      val mv     = "expr_comp_folded_escape"
+      sql(s"CREATE TABLE $source (id INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1)")
+      val query = s"SELECT id, SUBSTRING_INDEX(CONCAT(CHR(92), 'q:tail'), ':', 1) AS label FROM $source"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(mv, query)
+      sql(s"INSERT INTO $source VALUES (2)")
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+    }
+
+    it("keeps lateral generator rows distinct from an input using the generated alias") {
+      val source = "expr_comp_generator_shadow_src"
+      val mv     = "expr_comp_generator_shadow"
+      sql(s"CREATE TABLE $source (__openivm_gen_row_14 INT, items ARRAY<INT>) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (-999, ARRAY(1, 2))")
+      val query = s"SELECT x FROM $source LATERAL VIEW EXPLODE(items) g AS x"
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(mv, query)
+      sql(s"INSERT INTO $source VALUES (-888, ARRAY(2, 2, 3))")
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+    }
+
     it("incrementally maintains COUNT_IF in grouped aggregates and window frames") {
       val source = "expr_comp_count_if_source"
       sql(s"CREATE TABLE $source (id INT, group_id INT, predicate BOOLEAN) USING DELTA")

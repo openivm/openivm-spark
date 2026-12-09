@@ -228,17 +228,17 @@ private[spark] object SparkExpressionPrepass {
       stableToken: Option[String] = None,
       analyzedPlan: => Option[LogicalPlan] = None
   ): Prepared = {
-    val originalPlan                 = CatalystSqlParser.parsePlan(originalSql)
-    val sql                          = withoutTopLevelLocalSort(originalSql, originalPlan)
-    val parsed                       = if (sql == originalSql) originalPlan else CatalystSqlParser.parsePlan(sql)
-    val markers                      = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
-    val targets                      = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
-    val structuralEdits              = mutable.LinkedHashMap.empty[Span, String]
-    val generators                   = mutable.LinkedHashMap.empty[Span, String]
-    val lateralGenerators            = mutable.LinkedHashMap.empty[Span, LateralEdit]
-    val seedLiterals                 = mutable.Map.empty[Span, String]
-    var hasGlobalAggregate           = false
-    var unsupportedRelationalOperand = false
+    val originalPlan             = CatalystSqlParser.parsePlan(originalSql)
+    val sql                      = withoutTopLevelLocalSort(originalSql, originalPlan)
+    val parsed                   = if (sql == originalSql) originalPlan else CatalystSqlParser.parsePlan(sql)
+    val markers                  = new SparkExpressionMarker(opaque = true, stableToken = stableToken)
+    val targets                  = mutable.ArrayBuffer.empty[(Expression, ResultType, Int)]
+    val structuralEdits          = mutable.LinkedHashMap.empty[Span, String]
+    val generators               = mutable.LinkedHashMap.empty[Span, String]
+    val lateralGenerators        = mutable.LinkedHashMap.empty[Span, LateralEdit]
+    val seedLiterals             = mutable.Map.empty[Span, String]
+    var hasGlobalAggregate       = false
+    var unsupportedNativeCompile = false
     lazy val sparkGenerators = {
       val spans   = mutable.Map.empty[(Int, Int), Generator]
       val inputs  = mutable.Map.empty[(Int, Int), Seq[Attribute]]
@@ -661,8 +661,10 @@ private[spark] object SparkExpressionPrepass {
 
     def arraySeries(generator: Expression, outer: Boolean = false): Option[(String, Seq[String])] = {
       def emptyAsNullArray(array: String): String = s"IF(SIZE($array) > 0, $array, ARRAY(NULL))"
-      def marker(inputs: Seq[Expression], array: ArrayType)(render: Seq[String] => String): Option[String] =
-        arraySeed(array).map { seed =>
+      def marker(inputs: Seq[Expression], array: ArrayType)(render: Seq[String] => String): Option[String] = {
+        val nativeSeed = arraySeed(array)
+        if (nativeSeed.isEmpty) unsupportedNativeCompile = true
+        nativeSeed.map { seed =>
           val args = mutable.ArrayBuffer.empty[String]
           val bodies = inputs.map {
             case lit: Literal if !hasOrigin(lit) => (_: Seq[String]) => lit.sql
@@ -673,6 +675,7 @@ private[spark] object SparkExpressionPrepass {
             if (outer) emptyAsNullArray(sparkArray) else sparkArray
           }
         }
+      }
       def arrayInput(gen: Expression): Option[(Expression, ArrayType)] =
         (generator.children, gen.dataType) match {
           case (Seq(input), array: ArrayType) if canTemplateGeneratorInput(input) => Some(input -> array)
@@ -768,7 +771,11 @@ private[spark] object SparkExpressionPrepass {
         (series, fields) = expansion
         if names.size == (if (fields.isEmpty) 1 else fields.size)
       } yield {
-        val row = quote(s"__openivm_gen_row_$start")
+        val usedNames = (inputNames ++ aliases).map(_.toLowerCase(Locale.ROOT))
+        val rowBase   = s"__openivm_gen_row_$start"
+        val row = quote(
+          (Iterator.single(rowBase) ++ Iterator.from(1).map(n => s"${rowBase}_$n")).find(!usedNames(_)).get
+        )
         val namespaces =
           if (shadowed) Seq.empty else sources.map(name => s"${quote(name)} AS ${quote(name)}")
         val outputAlias = quote(if (shadowed) sources.head else s"__openivm_gen_output_$start")
@@ -871,7 +878,7 @@ private[spark] object SparkExpressionPrepass {
       case _ =>
         targetCandidate(expr) match {
           case Some(_) if hasRelationalOperand(expr) =>
-            unsupportedRelationalOperand = true
+            unsupportedNativeCompile = true
           case Some(result) =>
             targets += ((expr, result, scope))
             expr.children.foreach(child => expressions(child, scope))
@@ -1089,7 +1096,7 @@ private[spark] object SparkExpressionPrepass {
     }
 
     plans(parsed)
-    if (unsupportedRelationalOperand) return Prepared(originalSql, markers, supportsNativeCompile = false)
+    if (unsupportedNativeCompile) return Prepared(originalSql, markers, supportsNativeCompile = false)
     val uniqueTargets = mutable.LinkedHashMap.empty[Span, (Expression, ResultType, Int)]
     targets.foreach { case (expr, result, scope) =>
       val span = expressionSpan(sql, expr)
@@ -1403,7 +1410,7 @@ private[spark] object SparkExpressionPrepass {
       value <- scala.util.Try(bound.eval()).toOption if value != null
       sql <- (bound.dataType, value) match {
         case (org.apache.spark.sql.types.StringType, s) =>
-          Some("'" + s.toString.replace("'", "''") + "'")
+          Some("'" + s.toString.replace("\\", "\\\\").replace("'", "''") + "'")
         case (org.apache.spark.sql.types.BooleanType, b: Boolean) => Some(if (b) "TRUE" else "FALSE")
         case (org.apache.spark.sql.types.IntegerType, i: Int)     => Some(s"CAST($i AS INTEGER)")
         case (org.apache.spark.sql.types.LongType, l: Long)       => Some(s"CAST($l AS BIGINT)")
