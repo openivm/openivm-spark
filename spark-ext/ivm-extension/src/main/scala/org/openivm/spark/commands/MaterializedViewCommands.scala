@@ -8279,7 +8279,8 @@ case class RefreshMaterializedViewCommand(
                           meta.sourceTables,
                           byTable.keySet,
                           source,
-                          isCdf = !propagation.requiresDmlInterception
+                          isCdf = !propagation.requiresDmlInterception,
+                          lookupRetractions = sourceDeltaShape.collect { case (source, DeltaShape.General) => source }.toSet
                         )
                         .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                     else None
@@ -8291,6 +8292,8 @@ case class RefreshMaterializedViewCommand(
                   val prior         = s"delta.${quoteCol(meta.location)} VERSION AS OF ${meta.lastVersion}"
                   val delta         = s"delta.${quoteCol(viewDeltaPath)}"
                   val probeViewName = s"openivm_left_join_probe_${UUID.randomUUID().toString.replace("-", "")}"
+                  if (nested.exists(_._1.compactedLookups))
+                    profile.appendStep("left_join_compacted_lookup", "", 0L)
                   val keys          = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
                   val targetKey     = quoteCol(nested.map { case (r, _) => r.targetKey }.getOrElse("openivm_left_key"))
                   val current       = nested.map(_._2).getOrElse(source.body)

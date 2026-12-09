@@ -6,15 +6,22 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.functions.{col, lit, sum}
+import org.apache.spark.sql.functions.{col, first, lit, struct, sum}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{CdfChangePropagation, MvCatalog, MvProjectionSource, RefreshTypeCode, SparkRefreshRewriter, StagingDeltaView}
+import org.openivm.spark.common.{
+  CdfChangePropagation,
+  MvCatalog,
+  MvProjectionSource,
+  RefreshTypeCode,
+  SparkRefreshRewriter,
+  StagingDeltaView
+}
 
 import scala.util.control.NonFatal
 
 private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with Logging {
-  final case class Repair(baseKey: String, targetKey: String, keys: DataFrame)
+  final case class Repair(baseKey: String, targetKey: String, keys: DataFrame, compactedLookups: Boolean)
 
   def derive(
       spark: SparkSession,
@@ -22,7 +29,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       sources: Seq[String],
       active: Set[String],
       compiled: SparkRefreshRewriter.LeftJoinRepairSource,
-      isCdf: Boolean
+      isCdf: Boolean,
+      lookupRetractions: Set[String] = Set.empty
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -89,11 +97,13 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val observed = inputs(plan).getOrElse(return None)
     if (observed.tail.contains(observed.head) || observed.toSet != sources.toSet || !active.subsetOf(observed.toSet))
       return None
-    val base         = parser.parseTableIdentifier(observed.head)
-    if (!compiled.lineage.forall { key =>
+    val base = parser.parseTableIdentifier(observed.head)
+    if (
+      !compiled.lineage.forall { key =>
         val compiledBase = parser.parseTableIdentifier(key.relation)
         resolver(base.table, compiledBase.table) && base.database == compiledBase.database
-      }) return None
+      }
+    ) return None
 
     // A native-bounded scan can keep its lookup grain. For an unbounded scan
     // after a full replacement, use the leading preserved output as the repair
@@ -106,15 +116,15 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       case other if unary(other) => firstLookup(other.children.head)
       case _                     => None
     }
-    val first = firstLookup(plan).getOrElse(return None)
-    val joinKeys = first.condition.toSeq
+    val firstJoin = firstLookup(plan).getOrElse(return None)
+    val joinKeys = firstJoin.condition.toSeq
       .flatMap(splitConjunctivePredicates)
       .flatMap {
         case EqualTo(a: Attribute, b: Attribute)       => Seq(a, b)
         case EqualNullSafe(a: Attribute, b: Attribute) => Seq(a, b)
         case _                                         => Seq.empty
       }
-      .flatMap(baseAttribute(first.left, _))
+      .flatMap(baseAttribute(firstJoin.left, _))
       .map(_.exprId)
       .toSet
     val (targetKey, baseKey) = plan.output.iterator
@@ -131,9 +141,84 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     def deltaRows(source: String): DataFrame =
       spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`")
 
+    // A repeated lookup can publish before/after images for columns no
+    // occurrence reads. Use one projected multiset per such source, so those
+    // pairs do not send the preserved input through every role's repair probe.
+    val repeatedLookups =
+      if (isCdf)
+        observed.tail
+          .groupBy(identity)
+          .collect {
+            case (source, uses) if uses.size > 1 && active(source) && lookupRetractions(source) => source
+          }
+          .toSet
+      else Set.empty[String]
+
+    def readColumns(node: LogicalPlan, required: AttributeSet): Seq[(String, String)] = sourceOf(node) match {
+      case Some(source) if repeatedLookups(source) =>
+        node.output.filter(required.contains).map(a => source -> a.name)
+      case Some(_) => Seq.empty
+      case None =>
+        node match {
+          case p: Project =>
+            readColumns(
+              p.child,
+              AttributeSet(
+                p.projectList
+                  .filter(c => required.contains(c.toAttribute))
+                  .flatMap(_.references)
+              )
+            )
+          case f: Filter => readColumns(f.child, required ++ f.condition.references)
+          case j: Join =>
+            val refs = required ++ j.condition.get.references
+            readColumns(j.left, refs.intersect(j.left.outputSet)) ++ readColumns(
+              j.right,
+              refs.intersect(j.right.outputSet)
+            )
+          case a: SubqueryAlias => readColumns(a.child, required)
+          case d: Distinct      => readColumns(d.child, d.child.outputSet)
+          case _                => Seq.empty
+        }
+    }
+
+    val compactedLookups =
+      if (repeatedLookups.isEmpty) Map.empty[String, DataFrame]
+      else {
+        readColumns(plan, plan.outputSet).groupBy(_._1).flatMap { case (source, names) =>
+          val signed     = deltaRows(source)
+          val fields     = signed.schema.fields.toSeq
+          val projection = fields.filter(f => names.exists { case (_, name) => resolver(f.name, name) })
+          if (projection.isEmpty || !projection.forall(f => CdfNetChangeGrouping.supports(f.dataType))) None
+          else {
+            def available(candidate: String): Boolean = !fields.exists(f => resolver(f.name, candidate))
+            val aliases = Iterator.from(0).map(i => s"openivm_lookup_$i").filter(available)
+            val net     = aliases.next()
+            val row     = aliases.next()
+            val sourceColumns = fields
+              .filterNot(f =>
+                resolver(f.name, CdfChangePropagation.SignColumn) || resolver(
+                  f.name,
+                  CdfChangePropagation.TimestampColumn
+                )
+              )
+              .map(f => signed.col("`" + f.name.replace("`", "``") + "`"))
+            val compacted = signed
+              .groupBy(projection.map(CdfNetChangeGrouping.key): _*)
+              .agg(
+                sum(col(CdfChangePropagation.SignColumn).cast("long")).as(net),
+                first(struct(sourceColumns: _*)).as(row)
+              )
+              .filter(col(net) =!= lit(0L))
+              .select(s"$row.*")
+            Some(source -> compacted)
+          }
+        }
+      }
+
     def replaceLookup(node: LogicalPlan, source: String): LogicalPlan = {
       if (sourceOf(node).contains(source)) {
-        val delta = deltaRows(source).queryExecution.analyzed
+        val delta = compactedLookups.getOrElse(source, deltaRows(source)).queryExecution.analyzed
         Project(
           node.output.map { a =>
             val candidate = delta.output.find(c => resolver(c.name, a.name) && c.dataType == a.dataType).get
@@ -169,12 +254,15 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
         fields.nonEmpty && fields.forall(f => CdfNetChangeGrouping.supports(f.dataType)) &&
         signed.schema.fields.exists(f => resolver(f.name, CdfChangePropagation.SignColumn))
       ) {
-        val net = Iterator.from(0).map(i => s"openivm_left_net_$i").find(n => !fields.exists(f => resolver(f.name, n))).get
-        signed.groupBy(fields.map(CdfNetChangeGrouping.key): _*)
+        val net =
+          Iterator.from(0).map(i => s"openivm_left_net_$i").find(n => !fields.exists(f => resolver(f.name, n))).get
+        signed
+          .groupBy(fields.map(CdfNetChangeGrouping.key): _*)
           .agg(sum(col(CdfChangePropagation.SignColumn).cast("long")).as(net))
           .filter(col(net) =!= lit(0L))
           .select(col(s"`${key.name.replace("`", "``")}`"))
-          .queryExecution.analyzed
+          .queryExecution
+          .analyzed
       } else Project(Seq(key), replaceLookup(node, source))
     }
 
@@ -215,7 +303,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     else {
       val rows = if (arms.size == 1) arms.head else Union(arms)
       val keys = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(rows))
-      Some(Repair(baseKey.name, targetKey.name, StreamingDatasetAccess.ofRows(spark, keys)))
+      Some(Repair(baseKey.name, targetKey.name, StreamingDatasetAccess.ofRows(spark, keys), compactedLookups.nonEmpty))
     }
   } catch {
     case NonFatal(error) =>
