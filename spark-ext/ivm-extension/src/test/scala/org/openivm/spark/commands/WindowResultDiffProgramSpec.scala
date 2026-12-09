@@ -60,4 +60,21 @@ class WindowResultDiffProgramSpec extends AnyFunSpec with Matchers {
       WindowResultDiffProgram.wholeTarget(program, "w", target) shouldBe None
     }
   }
+
+  describe("WindowResultDiffProgram.compositeKeys") {
+    it("recognizes the shared key tuple in both snapshots and the delete") {
+      WindowResultDiffProgram.compositeKeys(program, "v", target) shouldBe
+        Some(WindowResultDiffProgram.CompositeKeys(0, 3, "openivm_affected_v", Seq("d", "k")))
+    }
+
+    it("rejects mismatched key predicates and nonstandard inserts") {
+      def rejects(statements: Seq[String]): Unit =
+        WindowResultDiffProgram.compositeKeys(statements, "v", target) shouldBe None
+
+      rejects(program.updated(1, program(1).replace(" AND openivm_aff.k  <=>  openivm_target.k", "")))
+      rejects(program.updated(2, program(2).replace("openivm_target.k", "openivm_target.d")))
+      rejects(program.updated(3, program(3).replace(" AND d.k  <=>  v.k", "")))
+      rejects(program.updated(4, program(4) + " WHERE k IS NOT NULL"))
+    }
+  }
 }

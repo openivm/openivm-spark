@@ -127,6 +127,45 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("uses both CDF images to derive composite groups through a UNION and stable lookup") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE burndown_fact(severity STRING, code INT, opened INT, closed INT) USING DELTA")
+      spark.sql("CREATE TABLE burndown_lookup(code INT, owner STRING) USING DELTA")
+      spark.sql("INSERT INTO burndown_lookup VALUES (1, 'old'), (1, 'secondary'), (2, 'new')")
+      spark.sql("""CREATE TEMP VIEW openivm_delta_burndown_fact AS
+        |SELECT * FROM VALUES ('crit', 1, 1, 2, -1), ('crit', 2, 1, 3, 1), ('warn', 3, 1, NULL, 1)
+        |AS staged(severity, code, opened, closed, openivm_multiplicity)""".stripMargin)
+      val query =
+        """WITH changes AS (
+          |  SELECT severity, owner, opened AS day, 1 AS weight
+          |  FROM burndown_fact LEFT JOIN burndown_lookup USING (code)
+          |  UNION ALL
+          |  SELECT severity, owner, closed AS day, -1 AS weight
+          |  FROM burndown_fact LEFT JOIN burndown_lookup USING (code)
+          |  WHERE closed IS NOT NULL
+          |), totals AS (
+          |  SELECT severity, owner, day, SUM(weight) AS total FROM changes GROUP BY severity, owner, day
+          |)
+          |SELECT severity, owner, day, SUM(total) OVER (PARTITION BY severity, owner ORDER BY day) AS running
+          |FROM totals""".stripMargin
+      val fact   = "default.burndown_fact"
+      val lookup = "default.burndown_lookup"
+      def keys(sql: String, changed: String): Option[DataFrame] =
+        WindowActiveKeys.keysFromChangedWindowInput(spark, sql, Seq(fact, lookup), changed, Seq("severity", "owner"))
+
+      keys(query, fact).get.collect().toSet shouldBe
+        Set(Row("crit", "old"), Row("crit", "secondary"), Row("crit", "new"), Row("warn", null))
+      keys(query, lookup) shouldBe None
+      keys(query.replace("PARTITION BY severity, owner ORDER BY", "ORDER BY"), fact) shouldBe None
+      keys(
+        query
+          .replace("SELECT severity, owner, day, SUM(weight)", "SELECT severity, MAX(owner) AS owner, day, SUM(weight)")
+          .replace("GROUP BY severity, owner, day", "GROUP BY severity, day"),
+        fact
+      ) shouldBe None
+    }
+  }
+
   private def multiset(df: DataFrame): Map[Row, Int] =
     df.collect().toSeq.groupBy(identity).map { case (row, rows) => row -> rows.size }
 
