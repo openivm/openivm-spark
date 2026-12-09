@@ -95,6 +95,38 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("derives changed groups from CDF through nested ranks and a grouped aggregate") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE deployments (service STRING, region STRING, version INT) USING DELTA")
+      spark.sql("""CREATE TEMP VIEW openivm_delta_deployments AS
+        |SELECT * FROM VALUES ('changed', 'a', 2, 1), ('same', 'b', 1, -1), ('same', 'b', 1, 1),
+        |  ('removed', 'a', 2, -1), (NULL, 'a', 3, 1)
+        |AS staged(service, region, version, openivm_multiplicity)""".stripMargin)
+      val query =
+        """WITH initial AS (
+          |  SELECT *, ROW_NUMBER() OVER (PARTITION BY service, region ORDER BY version DESC) AS rn
+          |  FROM deployments
+          |), latest AS (SELECT service, region, version FROM initial WHERE rn = 1), seen AS (
+          |  SELECT service, version, MAX(version) AS last_seen FROM latest GROUP BY service, version
+          |), ranked AS (
+          |  SELECT service, version, ROW_NUMBER() OVER (PARTITION BY service ORDER BY last_seen) AS rnk FROM seen
+          |)
+          |SELECT l.service, l.region, r.rnk FROM latest l LEFT JOIN ranked r
+          |ON l.service = r.service AND l.version = r.version""".stripMargin
+      val source = "default.deployments"
+      def keys(sql: String): Option[DataFrame] =
+        WindowActiveKeys.deriveFromStagedRows(spark, sql, Seq(source), "service", Some(source))
+
+      keys(query).get.collect().toSet shouldBe Set(Row("changed"), Row("removed"), Row(null))
+      keys(query.replace("PARTITION BY service ORDER BY last_seen", "ORDER BY last_seen")) shouldBe None
+      keys(
+        query
+          .replace("SELECT service, version, MAX(version)", "SELECT MAX(service) AS service, version, MAX(version)")
+          .replace("GROUP BY service, version", "GROUP BY version")
+      ) shouldBe None
+    }
+  }
+
   private def multiset(df: DataFrame): Map[Row, Int] =
     df.collect().toSeq.groupBy(identity).map { case (row, rows) => row -> rows.size }
 
