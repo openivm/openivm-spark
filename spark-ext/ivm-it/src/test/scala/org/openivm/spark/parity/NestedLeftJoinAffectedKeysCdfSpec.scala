@@ -28,6 +28,7 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
         |LEFT JOIN owners o ON LOWER(TRIM(j.owner)) = o.alias
         |LEFT JOIN owners a ON LOWER(TRIM(COALESCE(j.assigned, 'missing'))) = a.alias""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW report_join REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("CREATE MATERIALIZED VIEW report_assignees REFRESH POLICY INCREMENTAL STRICT AS SELECT id, assignee FROM report_join")
 
     // When just the repeated lookup changes, its delta still reaches the key
     // through the previous assignment even for a NULL id.
@@ -35,6 +36,8 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
     sql("INSERT INTO owners VALUES ('missing', 'Missing')")
     refreshMv("report_join")
     assertMvCorrect("report_join", query)
+    refreshMv("report_assignees")
+    assertMvCorrect("report_assignees", s"SELECT id, assignee FROM ($query)")
 
     sql("DELETE FROM reports WHERE id = 1")
     sql("UPDATE reports SET owner = 'missing' WHERE id = 2")
@@ -42,11 +45,17 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
     sql("DELETE FROM owners WHERE alias = 'missing'")
     refreshMv("report_join")
     assertMvCorrect("report_join", query)
+    refreshMv("report_assignees")
+    assertMvCorrect("report_assignees", s"SELECT id, assignee FROM ($query)")
 
     sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
       row.getAs[String]("view_name").endsWith("report_join") &&
       row.getAs[String]("step_name") == "left_join_affected_keys" &&
       row.toSeq.contains("scope=nested")
+    } shouldBe 2
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
+      row.getAs[String]("view_name").endsWith("report_join") &&
+        row.getAs[String]("step_name") == "left_join_keyed_replace"
     } shouldBe 2
   }
 }

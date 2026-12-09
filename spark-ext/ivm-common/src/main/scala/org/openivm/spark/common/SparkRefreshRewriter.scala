@@ -473,19 +473,24 @@ object SparkRefreshRewriter {
 
   private[spark] final case class RecomputeSnapshot(name: String, body: String)
 
+  private[spark] final case class LeftJoinLineage(relation: String, column: String, keyStart: Int, keyEnd: Int)
+
   private[spark] final case class LeftJoinRepairSource(
-      body: String,
-      relation: String,
-      column: String,
-      keyStart: Int,
-      keyEnd: Int
+      body: String, lineage: Option[LeftJoinLineage], affectedRelation: String
   ) {
     def scopedBy(baseKey: String, targetKey: String): Option[String] = {
-      val currentScope = ("(?is)WHERE\\s+EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+openivm_affected\\s+_d\\s+" +
+      val relation = java.util.regex.Pattern.quote(affectedRelation)
+      val currentScope = (s"(?is)WHERE\\s+EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+($relation)\\s+_d\\s+" +
         "WHERE\\s+_d\\.openivm_left_key\\s*<=>\\s*openivm_lj\\.(openivm_left_key)\\s*\\)\\s*$").r
-      currentScope.findFirstMatchIn(body).filter(_.start > keyEnd).map { m =>
-        body.substring(0, keyStart) + baseKey + body.substring(keyEnd, m.start(1)) + targetKey + body
-          .substring(m.end(1))
+      val references = (if (affectedRelation == "openivm_affected") s"(?i)\\b$relation\\b" else relation).r
+      currentScope.findFirstMatchIn(body).filter(_ => references.findAllIn(body).size == lineage.size + 1).flatMap { m =>
+        val suffix = "openivm_affected" + body.substring(m.end(1), m.start(2)) + targetKey + body.substring(m.end(2))
+        lineage match {
+          case Some(key) if key.keyEnd < m.start =>
+            Some(body.substring(0, key.keyStart) + baseKey + body.substring(key.keyEnd, m.start(1)) + suffix)
+          case None => Some(body.substring(0, m.start(1)) + suffix)
+          case _    => None
+        }
       }
     }
   }
@@ -642,32 +647,34 @@ object SparkRefreshRewriter {
       case _                         => return None
     }
     if (extractViewDeltaCtasBody(ctas, viewDeltaPath).isEmpty) return None
-    val path = java.util.regex.Pattern.quote(s"delta.`${viewDeltaPath.replace("`", "``")}`")
+    val delta = s"delta.`${viewDeltaPath.replace("`", "``")}`"
+    val path  = java.util.regex.Pattern.quote(delta)
     val affected = (
       "(?is)^\\s*WITH\\s+openivm_affected\\s+AS\\s*\\(\\s*" +
         s"SELECT\\s+DISTINCT\\s+openivm_left_key\\s+FROM\\s+$path\\s*\\)\\s*"
     ).r
-    val deleteUsing = findMergeUsingOpenParen(delete, 0).getOrElse(return None)
-    val deleteClose = findMatchingCloseParen(delete, deleteUsing)
-    if (deleteClose < 0) return None
-    val deleteBody  = delete.substring(deleteUsing + 1, deleteClose)
-    val deleteShape = "(?is)^SELECT\\s+\\*\\s+FROM\\s+openivm_affected\\s*$".r
-    val deleteTail = (
-      "(?is)^\\s*AS d\\s+ON\\s+d\\.openivm_left_key\\s*<=>\\s*" +
-        "v\\.openivm_left_key\\s+WHEN MATCHED THEN DELETE\\s*$"
-    ).r
-    val knownDelete = affected
-      .findPrefixMatchOf(deleteBody)
-      .exists(m => deleteShape.pattern.matcher(deleteBody.substring(m.end)).matches())
-    if (!knownDelete || !deleteTail.pattern.matcher(delete.substring(deleteClose + 1)).matches()) return None
+    val deleteTail = "\\s*AS d\\s+ON\\s+d\\.openivm_left_key\\s*<=>\\s*" +
+      "v\\.openivm_left_key\\s+WHEN MATCHED THEN DELETE\\s*$"
+    val direct = s"(?is)^\\s*MERGE\\s+INTO\\s+.+?\\bUSING\\s+$path$deleteTail".r
+      .pattern.matcher(delete).matches()
+    if (!direct) {
+      val deleteUsing = findMergeUsingOpenParen(delete, 0).getOrElse(return None)
+      val deleteClose = findMatchingCloseParen(delete, deleteUsing)
+      if (deleteClose < 0) return None
+      val deleteBody  = delete.substring(deleteUsing + 1, deleteClose)
+      val deleteShape = "(?is)^SELECT\\s+\\*\\s+FROM\\s+openivm_affected\\s*$".r
+      val knownDelete = affected.findPrefixMatchOf(deleteBody)
+        .exists(m => deleteShape.pattern.matcher(deleteBody.substring(m.end)).matches())
+      if (!knownDelete || !delete.substring(deleteClose + 1).matches("(?is)^" + deleteTail)) return None
+    }
     val insertUsing = findMergeUsingOpenParen(insert, 0).getOrElse(return None)
     val insertClose = findMatchingCloseParen(insert, insertUsing)
     if (insertClose < 0) return None
     val insertTail = "(?is)^\\s*AS d\\s+ON\\s+false\\s+WHEN NOT MATCHED THEN INSERT\\s*\\(".r
     if (insertTail.findPrefixMatchOf(insert.substring(insertClose + 1)).isEmpty) return None
     val source     = insert.substring(insertUsing + 1, insertClose)
-    val prefix     = affected.findPrefixMatchOf(source).getOrElse(return None)
-    val body       = source.substring(prefix.end)
+    val body = if (direct) source else source.substring(affected.findPrefixMatchOf(source).getOrElse(return None).end)
+    val affectedRelation = if (direct) delta else "openivm_affected"
     val identifier = "(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"
     val qualified  = s"$identifier(?:\\.$identifier)*"
     val lineage = (
@@ -675,7 +682,9 @@ object SparkRefreshRewriter {
         s"openivm_lj_src\\.($identifier)\\s*<=>\\s*openivm_lj_aff\\.openivm_left_key\\b"
     ).r
     lineage.findAllMatchIn(body).toSeq match {
-      case Seq(m) => Some(LeftJoinRepairSource(body, m.group(1), m.group(2), m.start(2), m.end(2)))
+      case Seq(m) if !direct =>
+        Some(LeftJoinRepairSource(body, Some(LeftJoinLineage(m.group(1), m.group(2), m.start(2), m.end(2))), affectedRelation))
+      case Seq() => Some(LeftJoinRepairSource(body, None, affectedRelation))
       case _      => None
     }
   }

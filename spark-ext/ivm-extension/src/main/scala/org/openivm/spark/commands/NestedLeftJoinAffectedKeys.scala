@@ -88,8 +88,10 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     if (observed.tail.contains(observed.head) || observed.toSet != sources.toSet || !active.subsetOf(observed.toSet))
       return None
     val base         = parser.parseTableIdentifier(observed.head)
-    val compiledBase = parser.parseTableIdentifier(compiled.relation)
-    if (!resolver(base.table, compiledBase.table) || base.database != compiledBase.database) return None
+    if (!compiled.lineage.forall { key =>
+        val compiledBase = parser.parseTableIdentifier(key.relation)
+        resolver(base.table, compiledBase.table) && base.database == compiledBase.database
+      }) return None
 
     // The innermost lookup often joins on a projected fact identifier. Use it
     // for the repair even if the native maintenance column holds another key.
