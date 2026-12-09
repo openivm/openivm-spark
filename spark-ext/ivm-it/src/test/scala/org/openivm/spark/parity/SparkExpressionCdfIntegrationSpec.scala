@@ -385,9 +385,7 @@ abstract class SparkExpressionIntegrationScenarios extends IvmParitySpecBase("ex
         if (!ansi) {
           val meta = MvCatalog.lookup(spark, identifier).get
           val tier = detail.split(";").find(_.startsWith("compile_cache_tier=")).get.stripPrefix("compile_cache_tier=")
-          val cached      = MvMetadata.cachedCompiledSql(meta.properties, meta.sourceSchemaFingerprint, tier).get
-          val token       = "__openivm_expr_([0-9a-f]{64})_[0-9]+__".r.findFirstMatchIn(cached).get.group(1)
-          val legacyTier  = tier.takeWhile(_ != ':') + ":" + token
+          val legacyTier  = tier.takeWhile(_ != ':') + ":" + ("0" * 64)
           val fingerprint = meta.sourceSchemaFingerprint
           val currentKeys = Seq(
             MvMetadata.compileCacheSqlKey(fingerprint, tier),

@@ -44,9 +44,11 @@ private[spark] final class GroupedDistinctState(
     ),
     "reserved grouped-state field"
   )
-  private val mapper      = new ObjectMapper()
-  private val path        = OpenIvmStatePaths.perMvDbPath(spark, view)
-  private val db          = OpenIvmRocksDBRegistry.getOrOpen(spark, path, OpenIvmStatePaths.PerMvColumnFamilies)
+  private val mapper = new ObjectMapper()
+  private val path   = OpenIvmStatePaths.perMvDbPath(spark, view)
+  // Opened on first use. A CREATE opens this shard on a background thread
+  // while the bootstrap's Spark job runs; opening it here would wait for that.
+  private lazy val db     = OpenIvmRocksDBRegistry.getOrOpen(spark, path, OpenIvmStatePaths.PerMvColumnFamilies)
   private val Cf          = "default"
   private val GroupPrefix = RocksDBCodec.utf8("grouped_distinct:v1:g:")
   private val GroupEnd    = RocksDBCodec.utf8("grouped_distinct:v1:g;")
@@ -174,7 +176,9 @@ private[spark] final class GroupedDistinctState(
     rows
   }
   def prepareBootstrap(summary: DataFrame, epoch: String): Bootstrap = {
-    requireSettings(); new Bootstrap(encodeRows(summary), epoch, db.get(Cf, Header))
+    requireSettings()
+    val rows = encodeRows(summary) // before the shard is first touched
+    new Bootstrap(rows, epoch, db.get(Cf, Header))
   }
   final class Bootstrap private[GroupedDistinctState] (
       rows: Vector[(String, String)],

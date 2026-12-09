@@ -118,6 +118,36 @@ class RefreshProfileCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with M
   }
 
   describe("RefreshProfileCatalog.record + scanAll") {
+    it("records without a WAL sync or catalog version and keeps rows across a reopen") {
+      RefreshProfileCatalog.ensureTables(spark)
+      RefreshProfileCatalog.removeAll(spark)
+      val db =
+        OpenIvmRocksDBRegistry.getOrOpen(
+          spark,
+          RefreshProfileCatalog.dbPath(spark),
+          RefreshProfileCatalog.ColumnFamilies
+        )
+      val version = db.currentVersion
+      val syncs   = new java.util.concurrent.atomic.AtomicInteger(0)
+      val rows = Seq(
+        row("view_u_1", "default.view_u", 1700000020000L, 0, "acquire_locks", 1L, ""),
+        row("view_u_1", "default.view_u", 1700000020001L, 1, "total_refresh", 9L, "outcome=ok")
+      )
+      try {
+        db.setBeforeSyncWalHookForTesting(() => syncs.incrementAndGet())
+        RefreshProfileCatalog.record(spark, rows)
+      } finally db.setBeforeSyncWalHookForTesting(() => ())
+      syncs.get() shouldBe 0
+      db.currentVersion shouldBe version
+
+      OpenIvmRocksDBRegistry.close(RefreshProfileCatalog.dbPath(spark))
+      val out = RefreshProfileCatalog.scanAll(spark)
+      out should have size 2
+      out.zip(rows).foreach { case (actual, expected) => assertRowRoundTrips(actual, expected) }
+      RefreshProfileCatalog.removeAll(spark)
+      RefreshProfileCatalog.scanAll(spark) shouldBe Seq.empty
+    }
+
     it("round-trips a single refresh field-for-field") {
       RefreshProfileCatalog.ensureTables(spark)
       RefreshProfileCatalog.removeAll(spark)

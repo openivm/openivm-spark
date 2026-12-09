@@ -14,10 +14,12 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
   import SparkExpressionMarker._
 
   require(stableToken.forall(_.matches("[0-9a-f]{64}")), "Invalid stable Spark expression marker token")
-  private val prefix     = "__openivm_expr_" + stableToken.getOrElse(UUID.randomUUID().toString.replace("-", "")) + "_"
-  private val markers    = mutable.Map.empty[String, Marker]
-  private val seen       = mutable.Set.empty[String]
-  private var dateSeries = false
+  private val token          = stableToken.getOrElse(UUID.randomUUID().toString.replace("-", ""))
+  private val prefix         = s"__openivm_expr_${token}_"
+  private val rowLocalPrefix = s"__openivm_row_local_expr_${token}_"
+  private val markers        = mutable.Map.empty[String, Marker]
+  private val seen           = mutable.Set.empty[String]
+  private var dateSeries     = false
 
   def dailyDateSeries(lo: String, hi: String): String = {
     dateSeries = true
@@ -26,10 +28,13 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
     s"($epoch + CAST(UNNEST(GENERATE_SERIES(${days(lo)}, ${days(hi)}, 1)) AS INTEGER))"
   }
 
-  def encode(args: Seq[String], result: ResultType)(render: Seq[String] => String): String = {
+  def encode(args: Seq[String], result: ResultType, rowLocal: Boolean = false)(
+      render: Seq[String] => String
+  ): String = {
     require(args.nonEmpty, "A marker must carry at least one argument")
     require(!opaque || !args.exists(hasStructConstructor), "Opaque marker struct arguments must be flattened")
-    val id = prefix + markers.size + "__"
+    val markerPrefix = if (opaque && rowLocal) rowLocalPrefix else prefix
+    val id           = s"$markerPrefix${markers.size}__"
     markers.put(id, Marker(args.size, result, render))
     if (opaque) {
       val seed = result match {
@@ -191,7 +196,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
           }
         }
     }
-    if (out.contains(prefix))
+    if (out.contains(prefix) || out.contains(rowLocalPrefix))
       throw new IllegalStateException("Unresolved Spark expression marker in native SQL")
     out
   }

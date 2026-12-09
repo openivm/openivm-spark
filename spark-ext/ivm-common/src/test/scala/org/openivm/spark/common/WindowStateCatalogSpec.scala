@@ -416,6 +416,32 @@ class WindowStateCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       } finally state.close()
     }
 
+    it("collects the bootstrap rows before opening the view's shard") {
+      import org.apache.spark.sql.Row
+      import org.apache.spark.sql.functions._
+      import org.apache.spark.sql.types._
+      val view    = "default.deferred_shard_open"
+      val path    = OpenIvmStatePaths.perMvDbPath(spark, view)
+      val schema  = new StructType().add("g", LongType).add("v", LongType)
+      val input   = spark.createDataFrame(Seq(Row(1L, 1L), Row(1L, 2L)).asJava, schema)
+      def summary = input.groupBy("g").agg(count(lit(1L)).as("n"), countDistinct("v").as("d"))
+      val state =
+        new GroupedDistinctState(spark, view, "deferred", schema, summary.schema, Vector("g"), "n", Vector("v" -> "d"))
+      try {
+        new File(path).exists() shouldBe false
+        // local[1] runs tasks in this JVM, so the job sees whether the shard exists yet.
+        val openedDuringJob = new java.util.concurrent.atomic.AtomicBoolean(false)
+        val probe = udf { () =>
+          if (new File(path, "CURRENT").isFile) openedDuringJob.set(true)
+          true
+        }.asNondeterministic()
+        state.prepareBootstrap(summary.filter(probe()), "0").publish(Array[Byte](0))
+        openedDuringJob.get() shouldBe false
+        state.cachedSize("0") shouldBe 0L
+        GroupedDistinctState.checkpoint(spark, view).map(_.toVector) shouldBe Some(Vector[Byte](0))
+      } finally state.close()
+    }
+
     it("reuses an already-open MV shard without creating a cache column family") {
       val view = "default.no_extra_family"
       val path = OpenIvmStatePaths.perMvDbPath(spark, view)

@@ -233,9 +233,6 @@ object MvMetadata {
   /** CREATE-time refresh classification reason captured for refresh-span correlation. */
   val RefreshReasonKey: String = "_ivm_refresh_reason"
 
-  /** Last observable unified refresh-intelligence decision captured during REFRESH. */
-  val RefreshDecisionKey: String = "_ivm_refresh_decision"
-
   /** CREATE-time [[TimeTravelPinStatus]] of the view's user-authored snapshot
     * pins. Persisted so a REFRESH still reports `APPLIED` even though the
     * generated delta statements carry no temporal clause of their own.
@@ -340,9 +337,8 @@ object MvMetadata {
       deltaStats = Map.empty
     )
     // The native Spark compiler ignores quantitative statistics. Keep all structural wire
-    // fields, plus the bridge-only RELY declaration switch, in the identity.
-    val raw    = s"${structural.toJson}|declareRelyFk=${facts.declareRelyFk}"
-    val digest = MessageDigest.getInstance("SHA-256").digest(raw.getBytes("UTF-8"))
+    // fields in the identity.
+    val digest = MessageDigest.getInstance("SHA-256").digest(structural.toJson.getBytes("UTF-8"))
     digest.map("%02x".format(_)).mkString
   }
 
@@ -679,6 +675,31 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     ()
   }
 
+  /** Publishes the reverse-index entries [[upsert]] would write, ahead of the
+    * view's metadata. viewsForSource validates entries against per-MV metadata,
+    * so an entry whose CREATE later fails stays invisible. A source shard created
+    * here first adopts every dependent the legacy scan in [[dependentViewNames]]
+    * would discover, so creating it early never hides an unindexed view.
+    */
+  override def publishDependencies(spark: SparkSession, name: TableIdentifier, sources: Seq[String]): Unit = {
+    val serializedName = serializeName(name)
+    sources.distinct.sorted.foreach { sourceTable =>
+      val legacy =
+        if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable))) Seq.empty
+        else list(spark).filter(_.sourceTables.contains(sourceTable)).map(meta => serializeName(meta.name))
+      putDependents(openSourceDependencyDb(spark, sourceTable), legacy :+ serializedName)
+    }
+  }
+
+  /** Each write is a synced RocksDB commit, so entries already present are not rewritten. */
+  private def putDependents(db: OpenIvmRocksDB, serializedNames: Seq[String]): Unit = {
+    val missing = serializedNames.distinct.filter(name => db.get(DependentMvsCf, dependentMvKey(name)).isEmpty)
+    if (missing.nonEmpty)
+      db.withBatch { batch =>
+        missing.foreach(name => OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes))
+      }
+  }
+
   def upsert(spark: SparkSession, meta: MvMetadata): Unit = {
     val serializedName = serializeName(meta.name)
     val perMvDb        = openPerMvDb(spark, serializedName)
@@ -691,10 +712,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     // them against authoritative per-MV metadata, so an interrupted update
     // can leave a harmless extra entry but cannot hide a real dependency.
     newSources.toSeq.sorted.foreach { sourceTable =>
-      val db = openSourceDependencyDb(spark, sourceTable)
-      db.withBatch { batch =>
-        OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(serializedName), EmptyBytes)
-      }
+      putDependents(openSourceDependencyDb(spark, sourceTable), Seq(serializedName))
     }
 
     perMvDb.withSession {
@@ -783,19 +801,50 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   ): Unit = {
     val serializedName = serializeName(name)
     openExistingPerMvDbAt(spark, perMvDbPath(spark, serializedName)).foreach { perMvDb =>
-      perMvDb.withBatch { batch =>
-        val latest = getLong(perMvDb, MetaCf, LastVersionMetaKey).getOrElse(-1L)
-        if (newVersion > latest) {
-          OpenIvmRocksDBBatchOps.put(perMvDb, batch, MetaCf, LastVersionMetaKey, RocksDBCodec.utf8(newVersion.toString))
-          watermarks.foreach { case (source, version) =>
-            val key = RocksDBCodec.utf8(s"${MvMetadata.WatermarkKeyPrefix}$source")
-            val previous = getUtf8(perMvDb, PropertiesCf, key)
-              .flatMap(ChangeWatermark.decodeDeltaVersion)
-              .map(_.version)
-            val value = ChangeWatermark.DeltaVersion(previous.fold(version)(math.max(_, version))).encode
-            OpenIvmRocksDBBatchOps.put(perMvDb, batch, PropertiesCf, key, RocksDBCodec.utf8(value))
-          }
+      perMvDb.withBatch(batch => stageCdfAdvance(perMvDb, batch, newVersion, watermarks))
+    }
+  }
+
+  /** [[advanceWithCdfWatermarks]] plus [[RocksDbCdfWatermarkBackend.putAll]] for
+    * `consumedViewName` as one commit, when both address this view's existing
+    * shard. Returns false, having written nothing, otherwise.
+    */
+  def advanceWithCdfWatermarksAndConsumed(
+      spark: SparkSession,
+      name: TableIdentifier,
+      consumedViewName: String,
+      newVersion: Long,
+      watermarks: Map[String, Long],
+      consumed: Map[String, Long]
+  ): Boolean = {
+    val path = perMvDbPath(spark, serializeName(name))
+    if (canonicalLocalPath(path) != canonicalLocalPath(perMvDbPath(spark, consumedViewName))) false
+    else
+      openExistingPerMvDbAt(spark, path).exists { perMvDb =>
+        perMvDb.withBatch { batch =>
+          stageCdfAdvance(perMvDb, batch, newVersion, watermarks)
+          RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, consumed)
         }
+        true
+      }
+  }
+
+  private def stageCdfAdvance(
+      perMvDb: OpenIvmRocksDB,
+      batch: org.rocksdb.WriteBatch,
+      newVersion: Long,
+      watermarks: Map[String, Long]
+  ): Unit = {
+    val latest = getLong(perMvDb, MetaCf, LastVersionMetaKey).getOrElse(-1L)
+    if (newVersion > latest) {
+      OpenIvmRocksDBBatchOps.put(perMvDb, batch, MetaCf, LastVersionMetaKey, RocksDBCodec.utf8(newVersion.toString))
+      watermarks.foreach { case (source, version) =>
+        val key = RocksDBCodec.utf8(s"${MvMetadata.WatermarkKeyPrefix}$source")
+        val previous = getUtf8(perMvDb, PropertiesCf, key)
+          .flatMap(ChangeWatermark.decodeDeltaVersion)
+          .map(_.version)
+        val value = ChangeWatermark.DeltaVersion(previous.fold(version)(math.max(_, version))).encode
+        OpenIvmRocksDBBatchOps.put(perMvDb, batch, PropertiesCf, key, RocksDBCodec.utf8(value))
       }
     }
   }
@@ -1043,6 +1092,70 @@ object MvCatalog {
     else backend(spark).prepareCreate(spark, name)
   }
 
+  /** A CREATE's metadata-shard preparation, running beside its initial data write. */
+  final class PreparedCreate private[MvCatalog] (task: java.util.concurrent.Future[Long]) {
+
+    /** Waits for the preparation and returns how long it ran, in milliseconds.
+      * The wait ignores interrupts: the work is a bounded local RocksDB open, and
+      * returning early would let it recreate state that failure cleanup deletes.
+      */
+    def await(): Long = {
+      var interrupted = false
+      try {
+        while (true) {
+          try return task.get()
+          catch {
+            case _: InterruptedException                          => interrupted = true
+            case failure: java.util.concurrent.ExecutionException => throw failure.getCause
+          }
+        }
+        throw new IllegalStateException("unreachable")
+      } finally if (interrupted) Thread.currentThread().interrupt()
+    }
+
+    /** Waits after the CREATE already failed, so cleanup never races the preparation. */
+    def awaitAfter(failure: Throwable): Unit =
+      try await()
+      catch { case error: Throwable => if (error ne failure) failure.addSuppressed(error) }
+  }
+
+  private lazy val createPreparationPool = java.util.concurrent.Executors.newCachedThreadPool { runnable =>
+    val thread = new Thread(runnable, "openivm-create-metadata")
+    thread.setDaemon(true)
+    thread
+  }
+
+  /** Starts [[prepareCreate]] plus early publication of the reverse-dependency
+    * entries on a background thread. Creating a RocksDB shard costs a dozen
+    * fsyncs, which stall for seconds behind the disk writeback of a large CTAS;
+    * started before the CTAS, that latency overlaps the data write instead of
+    * adding to it. Callers must [[PreparedCreate.await]] before publication or
+    * cleanup, and must not hold the state barrier while waiting.
+    */
+  def prepareCreateAsync(spark: SparkSession, name: TableIdentifier, sources: Seq[String]): PreparedCreate = {
+    def prepare(): Long = {
+      val started = System.nanoTime()
+      prepareCreate(spark, name)
+      OpenIvmStateBarrier.withMutation(spark) { backend(spark).publishDependencies(spark, name, sources) }
+      (System.nanoTime() - started) / 1000000L
+    }
+    // The Delta catalog prepares under a consumption lock the CREATE may hold.
+    if (FeatureGate.deltaCatalogEnabled(spark)) {
+      val task = new java.util.concurrent.FutureTask[Long](() => prepare())
+      task.run()
+      new PreparedCreate(task)
+    } else {
+      val task = new java.util.concurrent.FutureTask[Long](() => {
+        val active = SparkSession.getActiveSession
+        SparkSession.setActiveSession(spark)
+        try prepare()
+        finally active.fold(SparkSession.clearActiveSession())(SparkSession.setActiveSession)
+      })
+      createPreparationPool.execute(task)
+      new PreparedCreate(task)
+    }
+  }
+
   def upsert(spark: SparkSession, meta: MvMetadata): Unit =
     OpenIvmStateBarrier.withMutation(spark) { backend(spark).upsert(spark, meta) }
 
@@ -1097,6 +1210,33 @@ object MvCatalog {
       newVersion: Long,
       watermarks: Map[String, Long]
   ): Unit = backend(spark).advanceWithCdfWatermarks(spark, storedName, newVersion, watermarks)
+
+  /** One RocksDB commit for a CDF refresh's finalize: [[advanceStoredWithCdfWatermarks]]
+    * plus `CdfWatermarkCatalog.putAll(spark, consumedViewName, consumed)`, when both
+    * live in the view's existing shard. Each separate commit pays a WAL fsync, and
+    * one batch is also atomic. Returns false, having written nothing, when the
+    * stores differ; the caller then performs the two writes separately.
+    */
+  private[spark] def advanceStoredWithCdfWatermarksAndConsumed(
+      spark: SparkSession,
+      storedName: TableIdentifier,
+      consumedViewName: String,
+      newVersion: Long,
+      watermarks: Map[String, Long],
+      consumed: Map[String, Long]
+  ): Boolean =
+    backend(spark) match {
+      case RocksDbMvCatalogBackend if CdfWatermarkBackend.forSession(spark) == RocksDbCdfWatermarkBackend =>
+        RocksDbMvCatalogBackend.advanceWithCdfWatermarksAndConsumed(
+          spark,
+          storedName,
+          consumedViewName,
+          newVersion,
+          watermarks,
+          consumed
+        )
+      case _ => false
+    }
 
   def updateProperties(
       spark: SparkSession,

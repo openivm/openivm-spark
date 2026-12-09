@@ -23,6 +23,32 @@ class StreamingMaterializedViewCaptureSpec extends AnyFunSpec with StreamingSqlT
   }
 
   describe("a materialized view over an availableNow streaming table") {
+    it("refreshes a consumed mixed-type DISTINCT projection from streaming appends") {
+      val source = "capture_distinct_source"
+      val stream = "capture_distinct_target"
+      val view   = "mv_migration_source_assessment_arc_databases"
+      createDeltaSource(source, "id INT, value STRING, amount DOUBLE, cost DECIMAL(18,2), observed TIMESTAMP")
+      insertRows(source, "(1, 'one', 5.2, 1.15, TIMESTAMP '2026-01-02 00:00:00')")
+      val declare = s"CREATE STREAMING TABLE $stream OPTIONS ('trigger' = 'availableNow', 'outputMode' = 'append') " +
+        s"AS SELECT id, value, amount, cost, observed FROM STREAM $source"
+      createStreamingSqlToCompletion(declare)
+      val query = s"SELECT DISTINCT id, value, amount, cost, observed FROM $stream"
+      spark.sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+      spark.sql(s"CREATE MATERIALIZED VIEW distinct_consumer AS SELECT * FROM $view").collect()
+      val sources = MvCatalog.lookup(spark, TableIdentifier(view)).get.sourceTables
+      insertRows(source, "(1, 'one', 5.2, 1.15, TIMESTAMP '2026-01-02 00:00:00'), (2, 'two', 8.0, 7.24, NULL)")
+      createStreamingSqlToCompletion(declare).inputRows shouldBe 2L
+      SourceChangeLedger.reconcile(spark, sources)
+      spark.sql(s"REFRESH MATERIALIZED VIEW $view").collect()
+      spark.sql("REFRESH MATERIALIZED VIEW distinct_consumer").collect()
+      val expected = spark.sql(query)
+      Seq(view, "distinct_consumer").foreach { name =>
+        val actual = spark.table(name)
+        actual.exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(actual).count() shouldBe 0L
+      }
+    }
+
     it("applies rows appended by later streaming runs as incremental inserts") {
       val source = "capture_stream_source"
       val stream = "capture_stream_target"

@@ -475,82 +475,6 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
   }
 
-  describe("unique-key join simplification") {
-    val joinInput =
-      """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
-        |WITH join_delta AS (
-        |  SELECT f.id, f.amount, f.openivm_multiplicity
-        |  FROM memory.main.openivm_delta_fact_sales f
-        |  JOIN memory.main.dim_customer d ON f.customer_id = d.id
-        |),
-        |left_join_delta AS (
-        |  SELECT f.id, f.amount, f.openivm_multiplicity
-        |  FROM memory.main.openivm_delta_fact_sales f
-        |  LEFT JOIN memory.main.dim_region r ON f.region_id = r.id
-        |)
-        |INSERT INTO openivm_delta_mv_r (id, amount, openivm_multiplicity)
-        |SELECT * FROM join_delta UNION ALL SELECT * FROM left_join_delta;
-        |UPDATE openivm_views SET refresh_in_progress = false WHERE view_name = 'mv_r';
-        |""".stripMargin
-
-    it("demotes unused INNER unique-dimension joins to EXISTS probes and drops unused LEFT joins") {
-      val rewritten = SparkRefreshRewriter.rewrite(
-        compiledSql = joinInput,
-        mvName = mvName,
-        mvLocation = mvLocation,
-        viewLogicalName = viewLogicalName,
-        sourceTempViews = Map.empty,
-        viewDeltaPath = viewDeltaPath,
-        uniqueKeys = Seq(UniqueKey("dim_customer", Seq("id")), UniqueKey("dim_region", Seq("id"))),
-        uniqueJoinSimplifyEnabled = true
-      )
-
-      val stmt = rewritten.statements.head
-      stmt should include("EXISTS (SELECT 1 FROM `dim_customer` d WHERE f.customer_id = d.id)")
-      stmt should not include "JOIN `dim_customer`"
-      stmt should not include "JOIN `dim_region`"
-      stmt should not include "FULL_REFRESH"
-    }
-
-    it("leaves joins unchanged when the gate is off or right columns are projected") {
-      val disabled = SparkRefreshRewriter
-        .rewrite(
-          compiledSql = joinInput,
-          mvName = mvName,
-          mvLocation = mvLocation,
-          viewLogicalName = viewLogicalName,
-          sourceTempViews = Map.empty,
-          viewDeltaPath = viewDeltaPath,
-          uniqueKeys = Seq(UniqueKey("dim_customer", Seq("id")), UniqueKey("dim_region", Seq("id"))),
-          uniqueJoinSimplifyEnabled = false
-        )
-        .statements
-        .head
-
-      val rightUsedInput = joinInput.replace(
-        "SELECT f.id, f.amount, f.openivm_multiplicity",
-        "SELECT f.id, d.name, f.openivm_multiplicity"
-      )
-      val rightUsed = SparkRefreshRewriter
-        .rewrite(
-          compiledSql = rightUsedInput,
-          mvName = mvName,
-          mvLocation = mvLocation,
-          viewLogicalName = viewLogicalName,
-          sourceTempViews = Map.empty,
-          viewDeltaPath = viewDeltaPath,
-          uniqueKeys = Seq(UniqueKey("dim_customer", Seq("id"))),
-          uniqueJoinSimplifyEnabled = true
-        )
-        .statements
-        .head
-
-      disabled should include("JOIN `dim_customer`")
-      disabled should include("LEFT JOIN `dim_region`")
-      rightUsed should include("JOIN `dim_customer`")
-    }
-  }
-
   // ── 4. openivm_data_mv_r → `mydb`.`mv_r` ──────────────────────────────────
   describe("MV identifier rewrite") {
     it("rewrites openivm_data_mv_r to backtick-quoted multi-part MV identifier in statement C") {
@@ -1149,7 +1073,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       result.statements(1) should include("WHEN MATCHED THEN DELETE")
     }
 
-    it("keeps the legacy one-MERGE-per-IN-clause shape when the gate is off") {
+    it("emits one MERGE per partition IN clause") {
       val rewritten = SparkRefreshRewriter
         .rewrite(
           compiledSql = windowDeleteInput,
@@ -1170,28 +1094,6 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       legacyDeletes.head should include("t_id AS trade_id")
       legacyDeletes.head should include("ON v.trade_id IS NOT DISTINCT FROM d.trade_id")
       legacyDeletes.head should not include "d.t_id"
-    }
-
-    it("collapses same-target partition deletes to one MERGE over unioned affected keys when enabled") {
-      val rewritten = SparkRefreshRewriter
-        .rewrite(
-          compiledSql = windowDeleteInput,
-          mvName = TableIdentifier("mv_trh", Some("silver")),
-          mvLocation = "dbfs:/delta/mv_trh",
-          viewLogicalName = "mv_trh",
-          sourceTempViews = Map.empty,
-          viewDeltaPath = "dbfs:/delta/_tmp/mv_trh_delta_uuid",
-          windowPartitionSingleDeleteMergeEnabled = true
-        )
-        .statements
-
-      val deleteMerges = rewritten.filter(_.contains("WHEN MATCHED THEN DELETE"))
-      deleteMerges should have size 1
-      deleteMerges.head should include("UNION ALL")
-      deleteMerges.head should include("SELECT t_id AS trade_id")
-      deleteMerges.head should include("SELECT th_t_id AS trade_id")
-      deleteMerges.head should include("ON v.trade_id IS NOT DISTINCT FROM d.trade_id")
-      deleteMerges.head should not include "openivm_timestamp"
     }
 
     it("splits composite-partition OR EXISTS deletes into Delta-compatible MERGEs") {
@@ -1518,6 +1420,94 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       ) shouldBe empty
     }
 
+    it("fuses a GROUP_RECOMPUTE replacement that reads a backticked native stage") {
+      val stage = "openivm_recompute___openivm_mv_6d656d6f7279_6d61696e_6d765f72__13"
+      val delta = s"delta.`$viewDeltaPath`"
+      val recompute =
+        s"""CREATE OR REPLACE TEMPORARY VIEW `$stage` AS SELECT * FROM (SELECT region, MAX(amount) AS top
+           |FROM `sales` GROUP BY region) openivm_recompute
+           |WHERE EXISTS (
+           |  SELECT 1 FROM (
+           |  select distinct region from $delta
+           |) AS openivm_aff WHERE openivm_aff.region  <=>  openivm_recompute.region
+           |)""".stripMargin
+      val delete =
+        s"""MERGE INTO `mydb`.`mv_r` AS v
+           |USING (
+           |select distinct region from $delta
+           |) AS d
+           |ON d.region  <=>  v.region
+           |WHEN MATCHED THEN DELETE""".stripMargin
+      val upsert =
+        s"""MERGE INTO `mydb`.`mv_r` v USING $stage d ON v.region  <=>  d.region
+           |WHEN MATCHED THEN UPDATE SET top = d.top
+           |WHEN NOT MATCHED THEN INSERT (region, top) VALUES (d.region, d.top)""".stripMargin
+      val apply = SparkRefreshRewriter
+        .atomicGroupApply(recompute, delete, upsert, mvName, viewDeltaPath)
+        .getOrElse(fail("expected the native stage replacement to fuse"))
+      apply.sql should include(s"FROM `$stage` r")
+      apply.sql should include("WHEN MATCHED AND d.__openivm_aggregate_present IS NULL THEN DELETE")
+    }
+
+    it("keeps the GROUP_RECOMPUTE re-insert that reads a native refresh stage") {
+      val current  = "openivm_current___openivm_mv_6d656d6f7279_6d61696e_6d765f72__11"
+      val affected = "openivm_affected___openivm_mv_6d656d6f7279_6d61696e_6d765f72__12"
+      val input =
+        s"""CREATE TABLE $current AS
+           |SELECT region, SUM(amount) AS total FROM memory.main.sales GROUP BY region;
+           |CREATE TABLE `memory`.`main`.`$affected` AS
+           |SELECT DISTINCT region FROM $current;
+           |DELETE FROM openivm_data_mv_r AS openivm_tgt
+           |WHERE EXISTS (SELECT 1 FROM $affected AS openivm_aff WHERE openivm_aff.region <=> openivm_tgt.region);
+           |INSERT INTO openivm_data_mv_r
+           |SELECT * FROM (SELECT * FROM $current) AS openivm_tgt
+           |WHERE EXISTS (SELECT 1 FROM memory.main.$affected AS openivm_aff WHERE openivm_aff.region <=> openivm_tgt.region);
+           |DROP TABLE IF EXISTS $affected;
+           |DROP TABLE IF EXISTS $current;""".stripMargin
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = input,
+        mvName = mvName,
+        mvLocation = mvLocation,
+        viewLogicalName = viewLogicalName,
+        sourceTempViews = Map.empty,
+        viewDeltaPath = viewDeltaPath
+      )
+      val inserts = rewritten.statements.filter(_.startsWith("INSERT INTO"))
+      inserts should have size 1
+      inserts.head should startWith("INSERT INTO `mydb`.`mv_r`")
+      inserts.head should include(s"FROM `$current`")
+      inserts.head should include(s"FROM `$affected` AS openivm_aff")
+      inserts.head should not include "memory.main"
+      rewritten.statements.indexWhere(_.startsWith("INSERT INTO")) should be >
+        rewritten.statements.indexWhere(_.startsWith("MERGE INTO"))
+    }
+
+    it("preserves a named Spark-native refresh stage through its merge and cleanup") {
+      val stage          = "openivm_recompute___openivm_mv_6d61696e_6d765f72__1234"
+      val qualifiedStage = s"`memory`.`main`.`$stage`"
+      val input =
+        s"""CREATE TABLE $qualifiedStage AS
+           |SELECT region, MAX(amount) AS total FROM memory.main.sales GROUP BY region;
+           |MERGE INTO memory.main.openivm_data_mv_r v USING $qualifiedStage d
+           |ON v.region IS NOT DISTINCT FROM d.region
+           |WHEN MATCHED THEN UPDATE SET total = d.total;
+           |DROP TABLE IF EXISTS $qualifiedStage;""".stripMargin
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = input,
+        mvName = mvName,
+        mvLocation = mvLocation,
+        viewLogicalName = viewLogicalName,
+        sourceTempViews = Map.empty,
+        viewDeltaPath = viewDeltaPath
+      )
+      val snapshots = SparkRefreshRewriter.nativeRefreshSnapshots(rewritten.statements)
+      snapshots.keySet shouldBe Set(0)
+      snapshots(0).name shouldBe stage
+      snapshots(0).body should include("FROM `sales`")
+      rewritten.statements(1) should include(stage)
+      rewritten.statements.last shouldBe s"DROP VIEW IF EXISTS `$stage`"
+    }
+
     it("materializes recomputed rows and replaces DuckDB's guarded upsert with delete plus insert") {
       val input =
         """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
@@ -1608,42 +1598,6 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         sql,
         Seq(SparkRefreshRewriter.SelectiveBroadcastTable("dim_customer", "db.dim_customer", 1024L))
       ) shouldBe sql
-    }
-  }
-
-  describe("skew fanout delta broadcast planning") {
-    it("plans and injects a delta BROADCAST hint for narrow min/max overlap") {
-      val facts = WorkloadFacts(
-        columnStats = Map(
-          "db.fact.customer_id" -> WorkloadColumnStats(min = Some("1"), max = Some("100000"), rowCount = Some(1000000L))
-        ),
-        deltaStats = Map(
-          "db.fact" -> WorkloadDeltaStats(
-            rowCount = Some(4L),
-            min = Map("customer_id" -> "42"),
-            max = Map("customer_id" -> "42")
-          )
-        )
-      )
-      val plan = SparkRefreshRewriter.planSkewFanoutDeltaBroadcasts(facts, maxDeltaRows = 100L, maxOverlapRatio = 0.01d)
-      plan should have size 1
-      plan.head.signal should include("min_max_overlap column=customer_id")
-
-      val sql =
-        """SELECT f.id, d.name
-          |FROM memory.main.openivm_delta_fact f
-          |JOIN `db`.`dim_customer` d ON f.customer_id = d.id""".stripMargin
-      val hinted = SparkRefreshRewriter.injectSkewFanoutBroadcastHints(sql, plan)
-
-      hinted should include("SELECT /*+ BROADCAST(f) */ /*OPENIVM_SKEW_FANOUT fact:rows=4:")
-    }
-
-    it("falls back to row-count-only delta broadcast when histogram bins are unavailable") {
-      val facts = WorkloadFacts(deltaStats = Map("db.fact" -> WorkloadDeltaStats(rowCount = Some(5L))))
-      val plan  = SparkRefreshRewriter.planSkewFanoutDeltaBroadcasts(facts, maxDeltaRows = 10L, maxOverlapRatio = 0.05d)
-
-      plan.map(_.shortName) shouldBe Seq("fact")
-      plan.head.signal should include("histogram_bins=unavailable")
     }
   }
 
@@ -1878,6 +1832,13 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |  UNION ALL
           |  (SELECT * FROM openivm_data_mv_r EXCEPT ALL SELECT * FROM openivm_current_mv_r)
           |) openivm_changed;
+          |DELETE FROM openivm_data_mv_r AS openivm_tgt
+          |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff
+          |  WHERE openivm_aff.region IS NOT DISTINCT FROM openivm_tgt.region);
+          |INSERT INTO openivm_data_mv_r
+          |SELECT * FROM (SELECT * FROM openivm_current_mv_r) openivm_recompute
+          |WHERE EXISTS (SELECT 1 FROM openivm_affected_mv_r AS openivm_aff
+          |  WHERE openivm_aff.region IS NOT DISTINCT FROM openivm_recompute.region);
           |DROP TABLE IF EXISTS openivm_affected_mv_r;
           |DROP TABLE IF EXISTS openivm_current_mv_r;
           |UPDATE openivm_views SET refresh_in_progress = false WHERE view_name = 'mv_r';
@@ -1893,11 +1854,21 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         mvVersionBeforeRefresh = Some(7L)
       )
 
-      rewritten.statements should have size 4
+      rewritten.statements should have size 6
       rewritten.statements.head should startWith("CREATE OR REPLACE TEMPORARY VIEW openivm_current_mv_r")
       rewritten.statements.head should include("`sales`")
       rewritten.statements(1) should include(s"delta.`$mvLocation` VERSION AS OF 7")
       rewritten.statements(1) should not include "openivm_data_mv_r"
+      rewritten.statements(2) should include("WHEN MATCHED THEN DELETE")
+      rewritten.statements(3) should startWith("INSERT INTO `mydb`.`mv_r`")
+      rewritten.statements(3) should include("FROM openivm_current_mv_r")
+      val reusableCurrent = SparkRefreshRewriter.reusedCurrentRecomputeSnapshot(rewritten.statements, viewLogicalName)
+      reusableCurrent.keys.toSeq shouldBe Seq(0)
+      reusableCurrent(0).body should include("FROM `sales`")
+      SparkRefreshRewriter.reusedCurrentRecomputeSnapshot(
+        rewritten.statements.patch(3, Nil, 1),
+        viewLogicalName
+      ) shouldBe empty
       rewritten.statements.takeRight(2) shouldBe Seq(
         "DROP VIEW IF EXISTS `openivm_affected_mv_r`",
         "DROP VIEW IF EXISTS `openivm_current_mv_r`"
