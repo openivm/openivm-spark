@@ -8132,7 +8132,8 @@ case class RefreshMaterializedViewCommand(
                           meta.querySql,
                           meta.sourceTables,
                           byTable.keySet,
-                          source
+                          source,
+                          isCdf = !propagation.requiresDmlInterception
                         )
                         .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                     else None
