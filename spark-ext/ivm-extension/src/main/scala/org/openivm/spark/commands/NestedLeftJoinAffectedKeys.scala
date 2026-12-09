@@ -6,9 +6,17 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.functions.{col, lit, sum}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{MvProjectionSource, SparkRefreshRewriter, StagingDeltaView}
+import org.openivm.spark.common.{
+  CdfChangePropagation,
+  MvCatalog,
+  MvProjectionSource,
+  RefreshTypeCode,
+  SparkRefreshRewriter,
+  StagingDeltaView
+}
 
 import scala.util.control.NonFatal
 
@@ -20,7 +28,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       query: String,
       sources: Seq[String],
       active: Set[String],
-      compiled: SparkRefreshRewriter.LeftJoinRepairSource
+      compiled: SparkRefreshRewriter.LeftJoinRepairSource,
+      isCdf: Boolean
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -95,8 +104,12 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       }
     ) return None
 
-    // The innermost lookup often joins on a projected fact identifier. Use it
-    // for the repair even if the native maintenance column holds another key.
+    // A native-bounded scan can keep its lookup grain. For an unbounded scan
+    // after a full replacement, use the leading preserved output as the repair
+    // key after cancelling identical before/after rows. A lookup's key can
+    // have few values and make a sparse change rewrite unrelated base rows.
+    val compactBase = compiled.lineage.isEmpty && isCdf &&
+      MvCatalog.lookup(spark, base).exists(_.refreshType == RefreshTypeCode.FullRefresh)
     def firstLookup(node: LogicalPlan): Option[Join] = node match {
       case join: Join            => firstLookup(join.left).orElse(Some(join))
       case other if unary(other) => firstLookup(other.children.head)
@@ -116,7 +129,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val (targetKey, baseKey) = plan.output.iterator
       .flatMap { output =>
         baseAttribute(plan, output)
-          .filter(a => joinKeys(a.exprId) && CdfNetChangeGrouping.lossless(a.dataType))
+          .filter(a => (compactBase || joinKeys(a.exprId)) && CdfNetChangeGrouping.lossless(a.dataType))
           .map(output -> _)
       }
       .take(1)
@@ -124,10 +137,12 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .headOption
       .getOrElse(return None)
 
+    def deltaRows(source: String): DataFrame =
+      spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`")
+
     def replaceLookup(node: LogicalPlan, source: String): LogicalPlan = {
       if (sourceOf(node).contains(source)) {
-        val delta =
-          spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`").queryExecution.analyzed
+        val delta = deltaRows(source).queryExecution.analyzed
         Project(
           node.output.map { a =>
             val candidate = delta.output.find(c => resolver(c.name, a.name) && c.dataType == a.dataType).get
@@ -153,12 +168,34 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       case other                => other
     }
 
+    def baseProbe(node: LogicalPlan, key: Attribute, source: String): LogicalPlan = {
+      if (!compactBase) return Project(Seq(key), replaceLookup(node, source))
+      val signed = deltaRows(source)
+      val fields = signed.schema.fields.toSeq.filterNot(f =>
+        resolver(f.name, CdfChangePropagation.SignColumn) || resolver(f.name, CdfChangePropagation.TimestampColumn)
+      )
+      if (
+        fields.nonEmpty && fields.forall(f => CdfNetChangeGrouping.supports(f.dataType)) &&
+        signed.schema.fields.exists(f => resolver(f.name, CdfChangePropagation.SignColumn))
+      ) {
+        val net =
+          Iterator.from(0).map(i => s"openivm_left_net_$i").find(n => !fields.exists(f => resolver(f.name, n))).get
+        signed
+          .groupBy(fields.map(CdfNetChangeGrouping.key): _*)
+          .agg(sum(col(CdfChangePropagation.SignColumn).cast("long")).as(net))
+          .filter(col(net) =!= lit(0L))
+          .select(col(s"`${key.name.replace("`", "``")}`"))
+          .queryExecution
+          .analyzed
+      } else Project(Seq(key), replaceLookup(node, source))
+    }
+
     // If an earlier source changed a key, its own probe already covers that key.
     // For every other key, the current preserved input equals the previous one.
     // Matching either signed image against the current prefix therefore covers
     // both new matches and matches that disappear after a lookup update.
     def probes(node: LogicalPlan, key: Attribute): Seq[LogicalPlan] = sourceOf(node) match {
-      case Some(source) if active(source) => Seq(Project(Seq(key), replaceLookup(node, source)))
+      case Some(source) if active(source) => Seq(baseProbe(node, key, source))
       case Some(_)                        => Seq.empty
       case None =>
         node match {
