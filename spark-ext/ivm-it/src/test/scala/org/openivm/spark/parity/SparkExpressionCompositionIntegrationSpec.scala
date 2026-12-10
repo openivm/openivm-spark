@@ -508,7 +508,7 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
       |  WHERE ${lower("d")}
       |),
       |daily_winners AS (
-      |  SELECT id, WINDOW(eventtime, '1 day') AS event_day, MAX_BY(payload, eventtime) AS winner
+      |  SELECT id, WINDOW(eventtime, '1 day') AS event_day, MAX_BY(NAMED_STRUCT('payload', payload), STRUCT(CAST(eventtime AS TIMESTAMP) AS ts, CAST(id AS INT) AS id)) AS winner
       |  FROM change_candidates
       |  GROUP BY id, WINDOW(eventtime, '1 day')
       |)
