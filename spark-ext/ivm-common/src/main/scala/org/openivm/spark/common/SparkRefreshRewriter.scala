@@ -3187,11 +3187,10 @@ object SparkRefreshRewriter {
         val lastCteName = m.group(2).trim
         val ctePrefix   = stmt.substring(0, m.start).trim
 
-        val cteColRe = ("(?i)\\b" + java.util.regex.Pattern.quote(lastCteName) +
-          "\\s*+\\((" + SqlColumnList + ")\\)\\s++AS\\s++\\(").r
-        val cteCols = cteColRe
-          .findFirstMatchIn(ctePrefix)
-          .map(m => splitTopLevelCsv(m.group(1)).map(translateNativeIdentifier))
+        val cteCols = cteHeaders(ctePrefix)
+          .find(header => header.depth == 0 && header.name.equalsIgnoreCase(unquoteSqlIdentifier(lastCteName)))
+          .map(header => splitTopLevelCsv(ctePrefix.substring(header.columnsStart, header.columnsEnd)))
+          .map(_.map(translateNativeIdentifier))
           .getOrElse(insertCols)
 
         val selectCols = cteCols
@@ -5026,21 +5025,34 @@ object SparkRefreshRewriter {
     * them is safe.
     */
   private[common] def deduplicateCteColumnAliases(sql: String): String = {
-    val cteHeader = ("(?is)" + SqlColumnIdentifier + """\s*+(?:\((""" + SqlColumnList +
+    val replacements = cteHeaders(sql).flatMap { header =>
+      val original = splitTopLevelCsv(sql.substring(header.columnsStart, header.columnsEnd))
+      val renamed  = uniqueCteColumnAliases(original)
+      if (renamed == original) None
+      else Some((header.columnsStart, header.columnsEnd, renamed.mkString(", ")))
+    }
+    replaceSqlRanges(sql, replacements.sortBy(_._1))
+  }
+
+  private final case class CteHeader(name: String, depth: Int, columnsStart: Int, columnsEnd: Int)
+
+  private def cteHeaders(sql: String): Seq[CteHeader] = {
+    val cteHeader = ("(?is)(" + SqlColumnIdentifier + """)\s*+(?:\((""" + SqlColumnList +
       """)\)\s*+)?AS\b\s*+(?:(?:NOT\s+)?MATERIALIZED\s++)?\(""").r.pattern.matcher(sql)
-    val replacements = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
-    scanSql(sql) { (offset, c, _) =>
+    val headers = scala.collection.mutable.ArrayBuffer.empty[CteHeader]
+    scanSql(sql) { (offset, c, depth) =>
       if ((c == 'W' || c == 'w') && startsWithSqlKeyword(sql, offset, "WITH")) {
         var next = skipWhitespace(sql, offset + 4)
         if (startsWithSqlKeyword(sql, next, "RECURSIVE"))
           next = skipWhitespace(sql, next + "RECURSIVE".length)
         while (next < sql.length && cteHeader.region(next, sql.length).lookingAt()) {
-          if (cteHeader.start(1) >= 0) {
-            val original = splitTopLevelCsv(cteHeader.group(1))
-            val renamed  = uniqueCteColumnAliases(original)
-            if (renamed != original)
-              replacements += ((cteHeader.start(1), cteHeader.end(1), renamed.mkString(", ")))
-          }
+          if (cteHeader.start(2) >= 0)
+            headers += CteHeader(
+              unquoteSqlIdentifier(cteHeader.group(1)),
+              depth,
+              cteHeader.start(2),
+              cteHeader.end(2)
+            )
           val bodyEnd   = findMatchingCloseParen(sql, cteHeader.end() - 1)
           val separator = if (bodyEnd < 0) sql.length else skipWhitespace(sql, bodyEnd + 1)
           next =
@@ -5049,15 +5061,16 @@ object SparkRefreshRewriter {
         }
       }
     }
-    replaceSqlRanges(sql, replacements.toSeq.sortBy(_._1))
+    headers.toVector
   }
 
+  private def unquoteSqlIdentifier(token: String): String =
+    if (token.startsWith("`")) token.substring(1, token.length - 1).replace("``", "`")
+    else if (token.startsWith("\"")) token.substring(1, token.length - 1).replace("\"\"", "\"")
+    else token
+
   private def uniqueCteColumnAliases(columns: Seq[String]): Seq[String] = {
-    def name(token: String): String =
-      if (token.startsWith("`")) token.substring(1, token.length - 1).replace("``", "`")
-      else if (token.startsWith("\"")) token.substring(1, token.length - 1).replace("\"\"", "\"")
-      else token
-    val names      = columns.map(name)
+    val names      = columns.map(unquoteSqlIdentifier)
     val used       = scala.collection.mutable.Set(names: _*)
     val nextSuffix = scala.collection.mutable.Map.empty[String, Int]
     columns.zip(names).map { case (token, column) =>

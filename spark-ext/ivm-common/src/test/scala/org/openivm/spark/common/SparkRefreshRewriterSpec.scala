@@ -3473,6 +3473,15 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   }
 
   describe("rewriteInsertToCtas") {
+    it("uses the top-level source CTE header to preserve positional staging columns") {
+      val sql = """WITH first AS (SELECT 'incoming ("b)", a, w) AS (' AS text),
+                  |nested AS (WITH incoming ("b)", a, w) AS (SELECT 2, 1, 1) SELECT * FROM incoming),
+                  |incoming (a, "b)", w) AS (SELECT 1, 2, 1)
+                  |INSERT INTO openivm_delta_mv (x, y, w) SELECT * FROM incoming""".stripMargin
+      val out = SparkRefreshRewriter.rewriteInsertToCtas(sql, "mv", "target/openivm-view-delta")
+      out should include("SELECT a AS x, `b)` AS y, w AS w FROM incoming")
+    }
+
     it("rewrites the INSERT column-list CTAS form after a long non-match prefix without hanging") {
       val sql = "a" * 500000 +
         " WITH scan_0 (c, m) AS (SELECT c, m FROM src) INSERT INTO openivm_delta_mv (c, m) SELECT * FROM scan_0"

@@ -101,6 +101,10 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
       )
       spark.conf.set(defaults, "none")
 
+      val missing = new File(warehouseDir, "missing-backing").getAbsolutePath
+      intercept[IllegalStateException] {
+        DeltaTableVersion.committedColumnMappingMode(spark, missing)
+      }.getMessage should include("no committed Delta version")
       val mapping = DeltaTableVersion.committedColumnMappingMode(spark, backingPath)
       val stages  = Seq("mapped-delta-stage" -> "CREATE OR REPLACE TABLE", "mapped-recompute-stage" -> "CREATE TABLE")
       stages.foreach { case (directory, create) =>

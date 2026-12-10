@@ -9005,7 +9005,7 @@ case class RefreshMaterializedViewCommand(
                         deltaRows.filter("openivm_multiplicity IS NULL OR openivm_multiplicity <= 0").head(1).isEmpty
                       )(_.allPositive))
                     ) {
-                      val colList = mvCols.map(c => s"`$c`").mkString(", ")
+                      val colList = mvCols.map(quoteCol).mkString(", ")
                       val hint    = fusedScratch.flatMap(_.appendPartitions).fold("")(n => s"/*+ COALESCE($n) */ ")
                       val marker  = if (reusePositiveBag) "/* openivm_positive_projection */ " else ""
                       Some(
