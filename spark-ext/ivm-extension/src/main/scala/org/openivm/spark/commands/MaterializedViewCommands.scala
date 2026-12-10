@@ -8635,17 +8635,22 @@ case class RefreshMaterializedViewCommand(
                   false
                 ) && cdfCurrentDiffMerge && !meta.usesBackingDataTable
               ) {
-                val result = WindowActiveKeys.projectionGroup(
-                  spark,
-                  meta.querySql,
-                  meta.sourceTables,
-                  cdfChangeBatches.map(_.baseTable).toSet
-                )
-                val target = spark.table(sqlIdent(mergeTargetId)).schema
-                result.toOption.filter { case (_, replacement) =>
-                  replacement.schema.fields.map(f => f.name -> f.dataType).toSeq ==
-                    target.fields.map(f => f.name -> f.dataType).toSeq
+                val result = profile.timeStep("group_projection_affected_keys_analysis") {
+                  WindowActiveKeys
+                    .projectionGroup(
+                      spark,
+                      meta.querySql,
+                      meta.sourceTables,
+                      cdfChangeBatches.map(_.baseTable).toSet
+                    )
+                    .flatMap { case candidate @ (_, replacement) =>
+                      val target                     = spark.table(sqlIdent(mergeTargetId)).schema
+                      def fields(schema: StructType) = schema.fields.map(f => f.name -> f.dataType).toSeq
+                      if (fields(replacement.schema) == fields(target)) Right(candidate) else Left("target_schema")
+                    }
                 }
+                result.left.foreach(reason => profile.appendStep("group_projection_affected_keys_rejected", reason, 0L))
+                result.toOption
               } else None
 
             val groupedWindowRefresh =
