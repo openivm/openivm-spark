@@ -77,8 +77,8 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
     val consumer     = "union_append_consumer"
     val query =
       s"""WITH bag AS (
-         |  SELECT id, k FROM $first UNION ALL SELECT id, k FROM $second
-         |  UNION ALL SELECT id, k FROM $third UNION ALL SELECT id, k FROM $first
+         |  SELECT id, k FROM default.$first UNION ALL SELECT id, k FROM $second
+         |  UNION ALL SELECT id, k FROM default.$third UNION ALL SELECT id, k FROM default.$first
          |)
          |SELECT f.id, d.value FROM bag f LEFT JOIN $dimension d ON f.k = d.k""".stripMargin
     for (source <- Seq(first, second, third)) {
@@ -117,6 +117,7 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
       .filter(_.getAs[String]("view_name").endsWith(target))
       .map(_.getAs[String]("step_name"))
     steps.count(_ == "direct_cdf_union_append") shouldBe 2
+    steps should contain("cdf_union_reuse_analysis")
   }
 
 }

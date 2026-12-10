@@ -7478,7 +7478,12 @@ case class RefreshMaterializedViewCommand(
               val physical =
                 meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
               val query = profile.timeStep("cdf_union_analyze_query") {
-                spark.sql(physical).queryExecution.analyzed
+                val rebound =
+                  if (parallelCdfUnionPreflight)
+                    AppendOnlyProjection.analyzeCdfUnion(spark, physical, currentSourceRelations)
+                  else None
+                rebound.foreach(_ => profile.appendStep("cdf_union_reuse_analysis", "", 0L))
+                rebound.getOrElse(spark.sql(physical).queryExecution.analyzed)
               }
               val changed = cdfChangeBatches.map(_.baseTable).toSet
               val lookups = meta.sourceTables
