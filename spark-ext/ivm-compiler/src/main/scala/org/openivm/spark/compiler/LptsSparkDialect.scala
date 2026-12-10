@@ -757,46 +757,17 @@ object LptsSparkDialect {
     * This handles openivm/lpts output where DuckDB reserved words used as
     * column names (like `name`, `user`, `value`) are double-quoted.
     */
-  private[compiler] def rewriteDoubleQuotedIdentifiers(sql: String): String = {
-    // Step 1: replace single-quoted string literals with numbered placeholders
-    val literals = scala.collection.mutable.ArrayBuffer[String]()
-    val withPlaceholders: String = {
-      val sb = new StringBuilder
-      var i  = 0
-      while (i < sql.length) {
-        if (sql(i) == '\'') {
-          val start = i
-          i += 1
-          var closed = false
-          while (i < sql.length && !closed) {
-            if (sql(i) == '\'') {
-              i += 1
-              if (i >= sql.length || sql(i) != '\'') closed = true
-              else i += 1
-            } else i += 1
-          }
-          val ph = s"__STRLIT_${literals.size}__"
-          literals += sql.substring(start, i)
-          sb ++= ph
-        } else {
-          sb += sql(i)
-          i += 1
+  private[compiler] def rewriteDoubleQuotedIdentifiers(sql: String): String =
+    SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { i =>
+      if (sql.charAt(i) != '"') None
+      else {
+        val end = SparkFunctionShimSql.consumeDoubleQuoted(sql, i)
+        sql.substring(i, end) match {
+          case DblQuoteIdentRe(name) => Some(end -> s"`$name`")
+          case _                     => None
         }
       }
-      sb.toString
     }
-
-    // Step 2: rewrite `"identifier"` → `` `identifier` `` on placeholder string
-    val rewritten = DblQuoteIdentRe.replaceAllIn(
-      withPlaceholders,
-      m => java.util.regex.Matcher.quoteReplacement(s"`${m.group(1)}`")
-    )
-
-    // Step 3: restore placeholders
-    literals.zipWithIndex.foldLeft(rewritten) { case (s, (literal, idx)) =>
-      s.replace(s"__STRLIT_${idx}__", literal)
-    }
-  }
 
   /** Rewrites every single-quoted string literal in the final emitted
     * refresh SQL that contains a backslash or an escaped quote into an

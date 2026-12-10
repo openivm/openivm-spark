@@ -45,9 +45,9 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
 
   it should "restore a marker from the schema-only initial-load archive" in {
     compile(
-      "SELECT reverse(lo) AS label FROM (SELECT min(s) AS lo FROM src) bounds",
+      "SELECT lower(reverse(lo)) AS label FROM (SELECT min(s) AS lo FROM src) bounds",
       "SIMPLE_AGGREGATE",
-      Seq("reverse(")
+      Seq("lower(", "reverse(", "min(")
     )
   }
 
@@ -94,6 +94,31 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     rewritten should include("-- first\n),")
     rewritten should include("-- original filter\n) AND")
     CatalystSqlParser.parsePlan(LptsSparkDialect.translate(rewritten))
+  }
+
+  it should "rewrite a composite DISTINCT count followed only by trivia or the end of SQL" in {
+    Seq("", "  ", " -- end of query").foreach { tail =>
+      val query     = "SELECT g FROM src GROUP BY g HAVING COUNT(*) > COUNT(DISTINCT a, b)" + tail
+      val rewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(query)
+      rewritten should include("FILTER (WHERE")
+      rewritten should not include "COUNT(DISTINCT a, b)"
+      CatalystSqlParser.parsePlan(LptsSparkDialect.translate(rewritten))
+    }
+  }
+
+  it should "rewrite composite DISTINCT counts inside an aggregate filter" in {
+    val query = "SELECT COUNT(DISTINCT a, b) FILTER (WHERE a > (SELECT COUNT(DISTINCT x, y) FROM thresholds)) FROM src"
+    val rewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(query)
+    rewritten should not include "COUNT(DISTINCT x, y)"
+    rewritten.split("""FILTER \(WHERE""", -1).length shouldBe 3
+    CatalystSqlParser.parsePlan(LptsSparkDialect.translate(rewritten))
+  }
+
+  it should "translate native double quotes without editing Spark identifiers, literals, or comments" in {
+    val native = """SELECT "payload$id", `price"2026"`, '"quoted"', "2026$amount" FROM src -- "leave_me" """
+    val spark  = """SELECT `payload$id`, `price"2026"`, '"quoted"', `2026$amount` FROM src -- "leave_me" """
+    LptsSparkDialect.rewriteDoubleQuotedIdentifiers(native) shouldBe spark
+    CatalystSqlParser.parsePlan(spark)
   }
 
   it should "give native tuples the same field names in every CASE branch" in {

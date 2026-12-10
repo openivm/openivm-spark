@@ -536,7 +536,7 @@ private[compiler] object SparkFunctionShimSql {
         else
           splitTopLevelArgs(sql, call).map { ranges =>
             val args = ranges.zipWithIndex.map { case ((from, to), index) =>
-              sql.substring(if (index == 0) end else from, to)
+              rewriteMultiArgumentDistinctCount(sql.substring(if (index == 0) end else from, to))
             }
             val afterCount = call.closeParen + 1
             val filter = parseFunctionCallAt(sql, skipTriviaForward(sql, afterCount, sql.length), "filter")
@@ -546,8 +546,9 @@ private[compiler] object SparkFunctionShimSql {
                   Some(clause.closeParen + 1 -> sql.substring(where + "where".length, clause.closeParen))
                 else None
               }
-            val predicates = filter.map { case (_, predicate) => s"($predicate)" }.toSeq ++
-              args.map(arg => s"($arg) IS NOT NULL")
+            val predicates = filter.map { case (_, predicate) =>
+              s"(${rewriteMultiArgumentDistinctCount(predicate)})"
+            }.toSeq ++ args.map(arg => s"($arg) IS NOT NULL")
             val tuple = args.map(arg => s"($arg)").mkString("row(", ", ", ")")
             filter.fold(afterCount)(_._1) ->
               s"count(DISTINCT $tuple) FILTER (WHERE ${predicates.mkString(" AND ")})"
@@ -1769,7 +1770,8 @@ private[compiler] object SparkFunctionShimSql {
   }
 
   private def parseFunctionCallAt(sql: String, start: Int, expectedName: String): Option[FunctionCall] = {
-    if (!isIdentifierStart(sql.charAt(start)) || !hasLeftIdentifierBoundary(sql, start)) return None
+    if (start >= sql.length || !isIdentifierStart(sql.charAt(start)) || !hasLeftIdentifierBoundary(sql, start))
+      return None
     val nameEnd = start + expectedName.length
     if (nameEnd > sql.length || !sql.regionMatches(true, start, expectedName, 0, expectedName.length)) return None
     if (!hasRightIdentifierBoundary(sql, nameEnd)) return None

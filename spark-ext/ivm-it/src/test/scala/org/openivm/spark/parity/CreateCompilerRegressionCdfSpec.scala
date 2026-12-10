@@ -63,19 +63,50 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
     try {
       spark.conf.set(zoneKey, "+14:00")
       createClockView("live_calendar", query)
+      val fixedDate = sql("SELECT CURRENT_DATE()").head().getDate(0)
+      val fixed     = query.replace("CURRENT_DATE()", s"DATE '$fixedDate'")
+      sql(s"CREATE MATERIALIZED VIEW fixed_calendar REFRESH POLICY INCREMENTAL STRICT AS $fixed")
+      assertMvCorrect("fixed_calendar", fixed)
+
       sql("INSERT INTO calendar_input_a SELECT CAST(DATE_FORMAT(DATE_SUB(CURRENT_DATE(), 4), 'yyyyMMdd') AS INT)")
       sql("INSERT INTO calendar_input_b SELECT CAST(DATE_FORMAT(DATE_ADD(CURRENT_DATE(), 2), 'yyyyMMdd') AS INT)")
       refreshMv("live_calendar")
       assertMvCorrect("live_calendar", query)
+      refreshMv("fixed_calendar")
+      assertMvCorrect("fixed_calendar", fixed)
 
       sql("DELETE FROM calendar_input_b")
       refreshMv("live_calendar")
       assertMvCorrect("live_calendar", query)
+      refreshMv("fixed_calendar")
+      assertMvCorrect("fixed_calendar", fixed)
 
       spark.conf.set(zoneKey, "-12:00")
       refreshMv("live_calendar")
       assertMvCorrect("live_calendar", query)
     } finally spark.conf.set(zoneKey, previousZone)
+  }
+
+  it("uses the fallback for an invalid date in a lateral generator under ANSI mode") {
+    val ansiKey      = "spark.sql.ansi.enabled"
+    val previousAnsi = spark.conf.get(ansiKey)
+    try {
+      spark.conf.set(ansiKey, "true")
+      sql("CREATE TABLE lateral_dates (raw STRING, hi DATE) USING DELTA")
+      sql("INSERT INTO lateral_dates VALUES ('invalid', DATE '2026-12-03'), ('2026-12-02', DATE '2026-12-04')")
+      val query =
+        """SELECT v.d FROM lateral_dates t
+          |LATERAL VIEW EXPLODE(SEQUENCE(
+          |  DATE_ADD(COALESCE(TRY_CAST(t.raw AS DATE), DATE '2026-12-01'), 1),
+          |  t.hi, INTERVAL 1 DAY)) v AS d""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW lateral_calendar REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect("lateral_calendar", query)
+
+      sql("UPDATE lateral_dates SET hi = DATE '2026-12-05' WHERE raw = 'invalid'")
+      sql("DELETE FROM lateral_dates WHERE raw = '2026-12-02'")
+      refreshMv("lateral_calendar")
+      assertMvCorrect("lateral_calendar", query)
+    } finally spark.conf.set(ansiKey, previousAnsi)
   }
 
   it("compiles reused publication aggregates with filtered composite distinct keys") {

@@ -899,6 +899,9 @@ class OpenIvmCompiler private (
   }
 
   private def parseCompileResult(stdout: String, viewName: String, stderr: String): CompiledRefresh = {
+    if (stderr.contains("unrecognized configuration parameter \"openivm_spark_schema_only\""))
+      throw new OpenIvmCompileException(s"Native compiler lacks schema-only CREATE support:\n$stderr", null)
+
     // openivm_compile_with_facts is a table function that returns ONE ROW
     // PER TOP-LEVEL STATEMENT in the refresh program. Each row has the
     // same `refresh_type` / `refresh_type_name`; the `sql` payload is one
