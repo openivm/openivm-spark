@@ -9501,6 +9501,11 @@ case class RefreshMaterializedViewCommand(
                       }
                   }
                 else None
+              lazy val compiledCompositeKeys = WindowResultDiffProgram.compositeKeys(
+                rewrittenSql.map(SparkRefreshRewriter.stripExecutionMarker),
+                name.table,
+                sqlIdent(mergeTargetId)
+              )
               val compositeKeys =
                 if (
                   meta.refreshType == RefreshTypeCode.WindowPartition && propagation.requiresMvCdf &&
@@ -9510,12 +9515,7 @@ case class RefreshMaterializedViewCommand(
                   FeatureGate.windowCascadeMergeEnabled(spark) && !windowStatementFastPath && !windowSuffixSafe &&
                   boundedRankInsertSql.isEmpty && windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty
                 )
-                  WindowResultDiffProgram
-                    .compositeKeys(
-                      rewrittenSql.map(SparkRefreshRewriter.stripExecutionMarker),
-                      name.table,
-                      sqlIdent(mergeTargetId)
-                    )
+                  compiledCompositeKeys
                     .flatMap { plan =>
                       val changed = cdfChangeBatches.map(_.baseTable).toSet
                       // The refresh holds the verified upstream MV locks. External
@@ -10308,8 +10308,43 @@ case class RefreshMaterializedViewCommand(
                           sourceIndex = Some(idx),
                           sourceDispatchRule = "stage-window-current-snapshot@1"
                         )
+                        profile.appendStep("window_result_diff_shared_current", "", 0L)
                       }
-                      val snapshotSql = shared.map(_.affectedSql).getOrElse(snapshot.body)
+                      val signedDiff = for {
+                        plan     <- shared
+                        previous <- plan.previousQuery
+                        keys     <- compiledCompositeKeys.map(_.columns).filter(_.toSet == previous._2.toSet)
+                        rows <- Try {
+                          val current  = spark.sql(s"SELECT * FROM $windowCurrentRef")
+                          val stored   = spark.sql(previous._1)
+                          val fields   = current.schema.fields.map(f => f.name -> f.dataType).toSeq
+                          val expected = stored.schema.fields.map(f => f.name -> f.dataType).toSeq
+                          require(
+                            fields == expected && WindowActiveKeys.comparable(current.schema, keys) &&
+                              !fields.exists { case (name, _) =>
+                                name.equalsIgnoreCase("openivm_active_sign") || name.equalsIgnoreCase(
+                                  "openivm_active_net"
+                                )
+                              },
+                            "Window diff snapshots require comparable, matching schemas"
+                          )
+                          profile.timeStep("window_result_diff_range_probe") {
+                            WindowActiveKeys.changedSnapshotKeys(current, stored, keys)
+                          }
+                        }.toOption
+                      } yield {
+                        val (affected, disjoint) = rows
+                        val signedView           = s"${snapshot.name}_signed"
+                        affected.createOrReplaceTempView(signedView)
+                        sourceSnapshotTempViews += signedView
+                        profile.appendStep(
+                          if (disjoint) "window_result_diff_disjoint" else "window_result_diff_signed_keys",
+                          "",
+                          0L
+                        )
+                        s"SELECT * FROM ${quoteCol(signedView)}"
+                      }
+                      val snapshotSql = signedDiff.orElse(shared.map(_.affectedSql)).getOrElse(snapshot.body)
                       executeSqlAt(
                         s"CREATE TABLE $relation USING DELTA AS $snapshotSql",
                         idx,

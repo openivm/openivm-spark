@@ -37,8 +37,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   Window
 }
-import org.apache.spark.sql.functions.{col, lit, sum}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.functions.{col, count, lit, max, min, sum}
+import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{CdfChangePropagation, StagingDeltaView}
 import org.openivm.spark.compiler.SparkTimeTravelSql
@@ -739,6 +739,31 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       .filter(col(net) =!= lit(0L))
       .select(keyCols: _*)
       .distinct()
+  }
+
+  /** One disjoint, non-null timestamp range proves that no old row can cancel a new row. */
+  def changedSnapshotKeys(recomputed: DataFrame, stored: DataFrame, keys: Seq[String]): (DataFrame, Boolean) = {
+    val times = recomputed.schema.fields.collect {
+      case field if field.dataType == TimestampType || field.dataType == TimestampNTZType => col(quote(field.name))
+    }
+    if (times.isEmpty) return changedKeys(recomputed, stored, keys) -> false
+    def bounds(rows: DataFrame, side: String): DataFrame = {
+      val stats = times.zipWithIndex.flatMap { case (time, i) =>
+        Seq(min(time).as(s"${side}_min_$i"), max(time).as(s"${side}_max_$i"), count(time).as(s"${side}_count_$i"))
+      }
+      rows.agg(count(lit(1)).as(s"${side}_rows"), stats.toSeq: _*)
+    }
+    val disjoint = times.indices
+      .map { i =>
+        (col(s"old_count_$i") === col("old_rows")) && (col(s"new_count_$i") === col("new_rows")) &&
+        ((col(s"old_max_$i") < col(s"new_min_$i")) || (col(s"new_max_$i") < col(s"old_min_$i")))
+      }
+      .reduce(_ || _)
+    val ranges = bounds(stored, "old").crossJoin(bounds(recomputed, "new"))
+    if (ranges.filter(disjoint).take(1).nonEmpty) {
+      val columns = keys.map(k => col(quote(k)))
+      stored.select(columns: _*).unionByName(recomputed.select(columns: _*)).distinct() -> true
+    } else changedKeys(recomputed, stored, keys) -> false
   }
 
   /** One MERGE that deletes every stored row of the changed keys and inserts their recomputed rows.

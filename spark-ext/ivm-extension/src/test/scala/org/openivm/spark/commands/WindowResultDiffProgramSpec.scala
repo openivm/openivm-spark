@@ -85,6 +85,7 @@ class WindowResultDiffProgramSpec extends AnyFunSpec with Matchers {
       shared.replacement shouldBe 2
       shared.affectedSql should include(s"openivm_window_current AS (SELECT * FROM $snapshot)")
       shared.replacementSql shouldBe program(2).replace(s"($query)", snapshot)
+      shared.previousQuery shouldBe Some(s"SELECT * FROM $previous openivm_target" -> Seq("d", "k"))
     }
 
     it("keeps the diff's value identity projection and rejects a different query") {
@@ -93,6 +94,9 @@ class WindowResultDiffProgramSpec extends AnyFunSpec with Matchers {
       val augmented = program.updated(0, program(0).replace(s"AS ($query)", s"AS ($current)"))
       val shared    = WindowResultDiffProgram.shareCurrent(augmented, "v", target, snapshot).get
       shared.affectedSql should include(current.replace(s"($query)", snapshot))
+      val changed =
+        augmented.updated(0, augmented(0).replace(s"$previous openivm_old_rows", "`other` openivm_old_rows"))
+      WindowResultDiffProgram.shareCurrent(changed, "v", target, snapshot).get.previousQuery shouldBe None
       WindowResultDiffProgram.shareCurrent(
         program.updated(2, program(2).replace("note = ')'", "note = '('")),
         "v",

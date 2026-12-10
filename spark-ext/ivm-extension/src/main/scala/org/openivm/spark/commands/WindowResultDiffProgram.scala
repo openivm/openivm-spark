@@ -58,8 +58,36 @@ private[commands] object WindowResultDiffProgram {
       replacement: Int,
       query: String,
       affectedSql: String,
-      replacementSql: String
+      replacementSql: String,
+      previousQuery: Option[(String, Seq[String])]
   )
+
+  /** Both arms of the native EXCEPT ALL share these input bags. */
+  private def previousBag(diff: String, afterCurrent: Int, unscopedOld: String): Option[(String, Seq[String])] = {
+    val prefix     = """(?is)\s*,\s*openivm_window_previous\s+AS\s*\(""".r
+    val current    = """SELECT \* FROM openivm_window_current"""
+    val prior      = """SELECT \* FROM openivm_window_previous"""
+    val identifier = """`?[A-Za-z_][A-Za-z_0-9]*`?"""
+    val tail = (
+      raw"""(?is)^\s*SELECT DISTINCT ($identifier(?:\s*,\s*$identifier)*)\s+FROM\s*\(""" +
+        raw"""\($current EXCEPT ALL $prior\)\s+UNION ALL\s+\($prior EXCEPT ALL $current\)""" +
+        """\)\s+openivm_changed_rows\s*$"""
+    ).r
+    val select = "SELECT * FROM "
+    val query  = unscopedOld.substring(unscopedOld.indexOf('\n') + 1)
+    if (!query.startsWith(select) || !query.endsWith(" openivm_target")) return None
+    val relation = query.stripPrefix(select).stripSuffix(" openivm_target")
+    val source   = s" FROM $relation openivm_old_rows"
+    for {
+      p <- prefix.findPrefixMatchOf(diff.substring(afterCurrent))
+      from = afterCurrent + p.end
+      end  = closingParen(diff, from - 1)
+      if end >= 0
+      keys <- tail.findFirstMatchIn(diff.substring(end + 1))
+      prev = diff.substring(from, end)
+      if prev == s"SELECT *$source" || (prev.startsWith("SELECT *, ") && prev.endsWith(source))
+    } yield query -> keys.group(1).split(",").toSeq.map(_.trim.stripPrefix("`").stripSuffix("`"))
+  }
 
   /** Reuse one evaluation when the diff and the replacement contain the same query. */
   def shareCurrent(
@@ -96,7 +124,8 @@ private[commands] object WindowResultDiffProgram {
       plan.current._1,
       query,
       diff.substring(0, x.end) + current + diff.substring(diffEnd),
-      replacement.substring(0, q.end - 1) + snapshot + replacement.substring(end + 1)
+      replacement.substring(0, q.end - 1) + snapshot + replacement.substring(end + 1),
+      previousBag(diff, diffEnd + 1, plan.old._2)
     )
   }
 
