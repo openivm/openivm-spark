@@ -225,10 +225,12 @@ object LptsSparkDialect {
     }
     // Struct restoration reads the decoded names to construct Spark field-name literals.
     val structs = SparkFunctionShimSql.restoreStructAggregateInputs(SparkFunctionShimSql.restoreStructMaxBy(offsets))
-    preserveDelimitedNames(structs) { input =>
-      val functions   = rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(input))
-      val expressions = rewriteStructExtract(rewriteTimestampWithTimeZone(functions))
-      val casts       = rewriteBareHugeIntCast(rewriteBareVarcharCast(rewritePostfixCasts(expressions)))
+    val functions = preserveDelimitedNames(structs) { input =>
+      rewriteTimestampWithTimeZone(rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(input)))
+    }
+    val extracted = rewriteStructExtract(functions)
+    preserveDelimitedNames(extracted) { expressions =>
+      val casts = rewriteBareHugeIntCast(rewriteBareVarcharCast(rewritePostfixCasts(expressions)))
       val intervals = rewriteIntervalLiterals(
         rewriteToTemporalUnit(
           SparkFunctionShimSql.rewriteNativeAddCalls(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))

@@ -147,6 +147,10 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     translated shouldBe expected
     LptsSparkDialect.translate(translated) shouldBe translated
     CatalystSqlParser.parsePlan(translated)
+    val fields =
+      LptsSparkDialect.translate("SELECT struct_extract(s, 'metric::INT'), struct_extract(s, 'count()') FROM src")
+    fields shouldBe "SELECT s.`metric::INT`, s.`count()` FROM src"
+    CatalystSqlParser.parsePlan(fields)
   }
 
   it should "give native tuples the same field names in every CASE branch" in {

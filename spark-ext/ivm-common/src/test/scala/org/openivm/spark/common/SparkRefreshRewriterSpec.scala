@@ -1201,6 +1201,14 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       bagInsert should include("WHERE __openivm_src.__openivm_to_insert > 0")
     }
 
+    it("deduplicates real CTE columns and preserves CTE-like string literals") {
+      val query = """WITH first AS (SELECT '"q" (x, x) AS (' AS text),
+        |`q` (`a$id`, `a$id`) AS (SELECT text, text FROM first)
+        |SELECT * FROM `q`""".stripMargin
+      SparkRefreshRewriter.deduplicateCteColumnAliases(query) shouldBe
+        query.replace("(`a$id`, `a$id`) AS", "(`a$id`, `a$id_1`) AS")
+    }
+
     it("preserves delimited SIMPLE_PROJECTION columns in the staging CTAS, net view, and delete MERGE") {
       val columns       = """`payload$id`, `O'Brien;,``tick)`, `with"quote`, `label from openivm_net`"""
       val nativeColumns = columns.replace("""`with"quote`""", """"with""quote"""")
@@ -3331,8 +3339,8 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   describe("deduplicateCteColumnAliases") {
     it("renames duplicate CTE column aliases while leaving unique ones intact") {
       val sql =
-        "prefix scan_0 (t3_mul, t3_mul, t3_region) AS (SELECT openivm_multiplicity, " +
-          "openivm_multiplicity, region FROM x)"
+        "WITH scan_0 (t3_mul, t3_mul, t3_region) AS (SELECT openivm_multiplicity, " +
+          "openivm_multiplicity, region FROM x) SELECT * FROM scan_0"
       val out = SparkRefreshRewriter.deduplicateCteColumnAliases(sql)
       out should include("scan_0 (t3_mul, t3_mul_1, t3_region) AS (")
     }
@@ -3351,7 +3359,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
 
     it("is a no-op when there are no duplicate column aliases") {
-      val sql = "cte_a (c1, c2, c3) AS (SELECT 1, 2, 3)"
+      val sql = "WITH cte_a (c1, c2, c3) AS (SELECT 1, 2, 3) SELECT * FROM cte_a"
       SparkRefreshRewriter.deduplicateCteColumnAliases(sql) shouldBe sql
     }
 
@@ -3361,7 +3369,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       // A single multi-MB compiled openivm SQL drove one has-data-probe rewrite
       // to 4+ minutes. A token-boundary lookbehind + possessive quantifiers make
       // this linear.
-      val huge          = "a" * 500000 + " scan_0 (c, c) AS (SELECT 1)"
+      val huge = "WITH " + ("a" * 500000) + " AS (SELECT 1), scan_0 (c, c) AS (SELECT 1, 2) SELECT * FROM scan_0"
       val deadlineNanos = System.nanoTime() + 5000000000L // 5s ceiling
       val out           = SparkRefreshRewriter.deduplicateCteColumnAliases(huge)
       assert(

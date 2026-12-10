@@ -474,11 +474,13 @@ object SparkRefreshRewriter {
   private[spark] def viewDeltaCtasWithColumnMapping(
       statement: String,
       viewDeltaPath: String,
-      mode: String
+      mode: => Option[String]
   ): Option[String] =
-    extractViewDeltaCtasBody(statement, viewDeltaPath).map { body =>
-      s"CREATE OR REPLACE TABLE delta.${quoteColumnName(viewDeltaPath)} USING DELTA " +
-        s"TBLPROPERTIES ('delta.columnMapping.mode' = '$mode') AS $body"
+    extractViewDeltaCtasBody(statement, viewDeltaPath).flatMap { body =>
+      mode.map { mapping =>
+        s"CREATE OR REPLACE TABLE delta.${quoteColumnName(viewDeltaPath)} USING DELTA " +
+          s"TBLPROPERTIES ('delta.columnMapping.mode' = '$mapping') AS $body"
+      }
     }
 
   private[spark] final case class RecomputeSnapshot(name: String, body: String)
@@ -4925,8 +4927,10 @@ object SparkRefreshRewriter {
     var i     = openIdx
     while (i < s.length) {
       s(i) match {
-        case '`' => i = skipDelimited(s, i, '`')
-        case '"' => i = skipDelimited(s, i, '"')
+        case '`'                                               => i = skipDelimited(s, i, '`')
+        case '"'                                               => i = skipDelimited(s, i, '"')
+        case '-' if i + 1 < s.length && s.charAt(i + 1) == '-' => i = consumeSqlLineComment(s, i)
+        case '/' if i + 1 < s.length && s.charAt(i + 1) == '*' => i = consumeSqlBlockComment(s, i)
         case '\'' =>
           i += 1
           var done = false
@@ -5020,32 +5024,53 @@ object SparkRefreshRewriter {
     * them is safe.
     */
   private[common] def deduplicateCteColumnAliases(sql: String): String = {
-    val cteColListRe = ("""(?<![\w$])(""" + SqlColumnIdentifier + """)\s*+\((""" + SqlColumnList +
-      """)\)\s++AS\s++\(""").r
-    cteColListRe.replaceAllIn(
-      sql,
-      mm => {
-        val rawCols = splitTopLevelCsv(mm.group(2))
-        def name(token: String): String =
-          if (token.startsWith("`")) token.substring(1, token.length - 1).replace("``", "`")
-          else if (token.startsWith("\"")) token.substring(1, token.length - 1).replace("\"\"", "\"")
-          else token
-        val names = rawCols.map(name)
-        val used  = scala.collection.mutable.Set(names: _*)
-        val seen  = scala.collection.mutable.Set.empty[String]
-        val newCols = rawCols.zip(names).map { case (token, column) =>
-          if (seen.add(column)) token
-          else {
-            var suffix = 1
-            while (!used.add(s"${column}_$suffix")) suffix += 1
-            val renamed = s"${column}_$suffix"
-            if (token.startsWith("`") || token.startsWith("\"")) quoteColumnName(renamed) else renamed
+    val cteHeader = ("(?is)" + SqlColumnIdentifier + """\s*+(?:\((""" + SqlColumnList +
+      """)\)\s*+)?AS\b\s*+(?:(?:NOT\s+)?MATERIALIZED\s++)?\(""").r.pattern.matcher(sql)
+    val replacements = scala.collection.mutable.ArrayBuffer.empty[(Int, Int, String)]
+    scanSql(sql) { (offset, c, _) =>
+      if ((c == 'W' || c == 'w') && startsWithSqlKeyword(sql, offset, "WITH")) {
+        var next = skipWhitespace(sql, offset + 4)
+        if (startsWithSqlKeyword(sql, next, "RECURSIVE"))
+          next = skipWhitespace(sql, next + "RECURSIVE".length)
+        while (next < sql.length && cteHeader.region(next, sql.length).lookingAt()) {
+          if (cteHeader.start(1) >= 0) {
+            val original = splitTopLevelCsv(cteHeader.group(1))
+            val renamed  = uniqueCteColumnAliases(original)
+            if (renamed != original)
+              replacements += ((cteHeader.start(1), cteHeader.end(1), renamed.mkString(", ")))
           }
+          val bodyEnd   = findMatchingCloseParen(sql, cteHeader.end() - 1)
+          val separator = if (bodyEnd < 0) sql.length else skipWhitespace(sql, bodyEnd + 1)
+          next =
+            if (separator < sql.length && sql.charAt(separator) == ',') skipWhitespace(sql, separator + 1)
+            else sql.length
         }
-        val replacement = if (newCols == rawCols) mm.matched else s"${mm.group(1)} (${newCols.mkString(", ")}) AS ("
-        java.util.regex.Matcher.quoteReplacement(replacement)
       }
-    )
+    }
+    replaceSqlRanges(sql, replacements.toSeq.sortBy(_._1))
+  }
+
+  private def uniqueCteColumnAliases(columns: Seq[String]): Seq[String] = {
+    def name(token: String): String =
+      if (token.startsWith("`")) token.substring(1, token.length - 1).replace("``", "`")
+      else if (token.startsWith("\"")) token.substring(1, token.length - 1).replace("\"\"", "\"")
+      else token
+    val names      = columns.map(name)
+    val used       = scala.collection.mutable.Set(names: _*)
+    val nextSuffix = scala.collection.mutable.Map.empty[String, Int]
+    columns.zip(names).map { case (token, column) =>
+      val first = !nextSuffix.contains(column)
+      if (first) {
+        nextSuffix(column) = 1
+        token
+      } else {
+        var suffix = nextSuffix(column)
+        while (!used.add(s"${column}_$suffix")) suffix += 1
+        nextSuffix(column) = suffix + 1
+        val renamed = s"${column}_$suffix"
+        if (token.startsWith("`") || token.startsWith("\"")) quoteColumnName(renamed) else renamed
+      }
+    }
   }
 
   private val BareEmptyDeltaInsert =
@@ -5783,27 +5808,12 @@ object SparkRefreshRewriter {
       val c = sql.charAt(i)
       if (i >= start) f(i, c, depth)
       c match {
-        case '\'' =>
-          i += 1
-          var done = false
-          while (i < sql.length && !done) {
-            if (sql.charAt(i) == '\'' && i + 1 < sql.length && sql.charAt(i + 1) == '\'') i += 2
-            else if (sql.charAt(i) == '\'') {
-              done = true
-              i += 1
-            } else i += 1
-          }
-        case '`' =>
-          i += 1
-          while (i < sql.length && sql.charAt(i) != '`') i += 1
-          if (i < sql.length) i += 1
+        case quote @ ('\'' | '"' | '`') =>
+          i = skipDelimited(sql, i, quote)
         case '-' if i + 1 < sql.length && sql.charAt(i + 1) == '-' =>
-          i += 2
-          while (i < sql.length && sql.charAt(i) != '\n') i += 1
+          i = consumeSqlLineComment(sql, i)
         case '/' if i + 1 < sql.length && sql.charAt(i + 1) == '*' =>
-          i += 2
-          while (i + 1 < sql.length && !(sql.charAt(i) == '*' && sql.charAt(i + 1) == '/')) i += 1
-          if (i + 1 < sql.length) i += 2
+          i = consumeSqlBlockComment(sql, i)
         case '(' =>
           depth += 1
           i += 1

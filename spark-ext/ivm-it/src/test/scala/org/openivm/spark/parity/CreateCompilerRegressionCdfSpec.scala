@@ -3,8 +3,8 @@ package org.openivm.spark.parity
 import java.io.File
 
 import org.apache.spark.sql.AnalysisException
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode, SparkRefreshRewriter}
-import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, RefreshTypeCode, SparkRefreshRewriter}
+import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler-regression") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map("spark.sql.ansi.enabled" -> "false")
@@ -89,16 +89,36 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
     } finally spark.conf.set(zoneKey, previousZone)
   }
 
-  it("stores delimited column names in a mapped Delta refresh stage") {
-    val stagePath = new File(warehouseDir, "mapped-delta-stage").getAbsolutePath
-    val columns   = Seq("payload, (item)", "O'Brien; note")
-    val stage = s"""CREATE OR REPLACE TABLE delta.`$stagePath` USING DELTA AS
-                   |SELECT 1 AS `${columns.head}`, 'value' AS `${columns(1)}`""".stripMargin
-    val mapped = SparkRefreshRewriter.viewDeltaCtasWithColumnMapping(stage, stagePath, "name").get
-    spark.sql(mapped)
-    val rows = spark.read.format("delta").load(stagePath)
-    rows.columns.toSeq shouldBe columns
-    rows.collect().toSeq shouldBe Seq(org.apache.spark.sql.Row(1, "value"))
+  it("stores delimited refresh columns using the backing table's committed mapping") {
+    val backingPath = new File(warehouseDir, "mapped-backing").getAbsolutePath
+    val stagePath   = new File(warehouseDir, "mapped-delta-stage").getAbsolutePath
+    val columns     = Seq("payload, (item)", "O'Brien; note")
+    val defaults    = "spark.databricks.delta.properties.defaults.columnMapping.mode"
+    val previous    = spark.conf.getOption(defaults)
+    try {
+      spark.conf.set(defaults, "name")
+      spark.sql(
+        s"CREATE TABLE delta.`$backingPath` USING DELTA AS SELECT 1 AS `${columns.head}`, 'value' AS `${columns(1)}`"
+      )
+      spark.conf.set(defaults, "none")
+
+      val stage = s"CREATE OR REPLACE TABLE delta.`$stagePath` USING DELTA AS SELECT * FROM delta.`$backingPath`"
+      val mapped = SparkRefreshRewriter
+        .viewDeltaCtasWithColumnMapping(
+          stage,
+          stagePath,
+          DeltaTableVersion.committedColumnMappingMode(spark, backingPath)
+        )
+        .get
+      spark.sql(mapped)
+      val rows = spark.read.format("delta").load(stagePath)
+      rows.columns.toSeq shouldBe columns
+      rows.collect().toSeq shouldBe Seq(org.apache.spark.sql.Row(1, "value"))
+    } finally
+      previous match {
+        case Some(mode) => spark.conf.set(defaults, mode)
+        case None       => spark.conf.unset(defaults)
+      }
   }
 
   it("uses the fallback for an invalid date in a lateral generator under ANSI mode") {
@@ -158,5 +178,26 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
     assertMvCorrect("publication_status", query)
     refreshMv("fixed_publication_status")
     assertMvCorrect("fixed_publication_status", fixed)
+  }
+}
+
+class MappedFullRefreshCascadeSpec extends IvmParitySpecBase("mapped-full-refresh") with InterceptMode {
+  it("publishes mapped columns from a full refresh to its downstream view") {
+    sql("CREATE TABLE mapped_full_source (amount INT) USING DELTA")
+    sql("INSERT INTO mapped_full_source VALUES (1), (2)")
+    val query = "SELECT amount AS `a,b`, CURRENT_DATE() AS day FROM mapped_full_source"
+    sql(
+      s"CREATE MATERIALIZED VIEW mapped_full_root TBLPROPERTIES ('delta.columnMapping.mode'='name') " +
+        s"REFRESH POLICY FULL AS $query"
+    )
+    sql("CREATE MATERIALIZED VIEW mapped_full_leaf REFRESH POLICY FULL AS SELECT `a,b` AS value FROM mapped_full_root")
+
+    sql("UPDATE mapped_full_source SET amount = 3 WHERE amount = 1")
+    sql("DELETE FROM mapped_full_source WHERE amount = 2")
+    sql("INSERT INTO mapped_full_source VALUES (4)")
+    refreshMv("mapped_full_root")
+    refreshMv("mapped_full_leaf")
+    assertMvCorrect("mapped_full_root", query)
+    assertMvCorrect("mapped_full_leaf", "SELECT amount AS value FROM mapped_full_source")
   }
 }

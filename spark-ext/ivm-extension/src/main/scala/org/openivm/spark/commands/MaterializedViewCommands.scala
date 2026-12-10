@@ -7256,6 +7256,12 @@ case class RefreshMaterializedViewCommand(
               preRefreshVersion = preVersion,
               exactDiff = exactDiff
             )
+            val mapping = DeltaTableVersion.committedColumnMappingMode(spark, meta.location)
+            def writeCascade(rows: DataFrame): Unit = {
+              val writer = rows.write.format("delta").mode("overwrite")
+              mapping.foreach(mode => writer.option("delta.columnMapping.mode", mode))
+              writer.save(cascadePath)
+            }
             var cascadeOpType = StagingDelta.OpTypes.MvViewDelta
             profile.timeStep(
               "full_refresh_cascade_snapshot",
@@ -7272,10 +7278,7 @@ case class RefreshMaterializedViewCommand(
                     val newRows = spark.table(sqlIdent(name))
                     RefreshPolicyTransition.signedRows(oldRows, newRows)
                   } else spark.sql(cascadeSelect)
-                  signed.write
-                    .format("delta")
-                    .mode("overwrite")
-                    .save(cascadePath)
+                  writeCascade(signed)
                 } catch {
                   // The lagging recorded version may no longer be readable (e.g. vacuumed); an
                   // empty OVERWRITE makes every consumer recompute instead.
@@ -7285,12 +7288,7 @@ case class RefreshMaterializedViewCommand(
                         s"$preVersion; consumers refresh fully",
                       unreadable
                     )
-                    spark
-                      .sql(s"SELECT * FROM ${sqlIdent(fullRefreshTarget)} WHERE 1 = 0")
-                      .write
-                      .format("delta")
-                      .mode("overwrite")
-                      .save(cascadePath)
+                    writeCascade(spark.sql(s"SELECT * FROM ${sqlIdent(fullRefreshTarget)} WHERE 1 = 0"))
                     cascadeOpType = StagingDelta.OpTypes.Overwrite
                 }
                 cascadeSucceeded = true
@@ -8204,7 +8202,8 @@ case class RefreshMaterializedViewCommand(
                 sourceIndex: Option[Int],
                 executed: String,
                 dispatchRule: String = "strip-execution-marker@1",
-                digestKind: String = "sql_utf8"
+                digestKind: String = "sql_utf8",
+                extraRules: Seq[String] = Nil
             ): String =
               sourceIndex
                 .flatMap { index =>
@@ -8212,7 +8211,7 @@ case class RefreshMaterializedViewCommand(
                     lineage.outputs.lift(index).map { source =>
                       val pipeline = source.additionalRewriteRules.map(rule => s"${rule.name}@${rule.version}") ++
                         (if (literalPruneApplied) Seq("regular-nterm-literal-prune@1") else Seq.empty) ++
-                        Seq(dispatchRule)
+                        Seq(dispatchRule) ++ extraRules
                       s";compiler_program_digest=${lineage.compilerProgramDigest};" +
                         s"compiler_program_digest_kind=${lineage.compilerProgramDigestKind};" +
                         s"normalized_program_digest=${lineage.normalizedProgramDigest};" +
@@ -8256,15 +8255,9 @@ case class RefreshMaterializedViewCommand(
                 }
                 .getOrElse("")
 
-            // The refresh Delta stages store the backing table's logical output names.
-            val viewDeltaColumnMapping = meta.properties.collectFirst {
-              case (key, mode)
-                  if key.equalsIgnoreCase("delta.columnMapping.mode") && Set("name", "id").contains(
-                    mode.toLowerCase(java.util.Locale.ROOT)
-                  ) =>
-                mode.toLowerCase(java.util.Locale.ROOT)
-            }
-            val viewDeltaPaths = viewDeltaPath +: rewritten.aggregateInputPath.toSeq
+            // Durable stages inherit the backing table's committed mapping, even if it came from session defaults.
+            lazy val viewDeltaColumnMapping = DeltaTableVersion.committedColumnMappingMode(spark, meta.location)
+            val viewDeltaPaths              = viewDeltaPath +: rewritten.aggregateInputPath.toSeq
             def executeSqlAt(
                 sql: String,
                 stmtIdx: Int,
@@ -8282,19 +8275,21 @@ case class RefreshMaterializedViewCommand(
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1"
             ): Array[Row] = {
-              val sql = viewDeltaColumnMapping
-                .flatMap { mode =>
-                  viewDeltaPaths.iterator
-                    .map(path => SparkRefreshRewriter.viewDeltaCtasWithColumnMapping(plannedSql, path, mode))
-                    .collectFirst { case Some(mapped) => mapped }
-                }
-                .getOrElse(plannedSql)
+              val mappedSql = viewDeltaPaths.iterator
+                .map(path =>
+                  SparkRefreshRewriter.viewDeltaCtasWithColumnMapping(plannedSql, path, viewDeltaColumnMapping)
+                )
+                .collectFirst { case Some(mapped) => mapped }
+              val sql = mappedSql.getOrElse(plannedSql)
               advanceStmtCounterPast(stmtIdx)
               val kind   = RefreshPerf.classify(sql, viewDeltaPath)
               val origin = "origin_class=unknown;credit_reason=unverified_mixed_interval"
               val lineage =
                 if (fusedAggregateSources.nonEmpty) fusedAggregateLineageDetail(fusedAggregateSources, sql)
-                else lineageDetail(sourceIndex, sql, sourceDispatchRule)
+                else {
+                  val mappingRule = mappedSql.toSeq.map(_ => "delta-stage-column-mapping@1")
+                  lineageDetail(sourceIndex, sql, sourceDispatchRule, extraRules = mappingRule)
+                }
               val sqlBytes = sql.length
               val qOrder   = qlogOrder.getAndIncrement()
               val traceAction =

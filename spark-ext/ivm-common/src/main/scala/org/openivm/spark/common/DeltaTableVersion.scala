@@ -94,6 +94,13 @@ object DeltaTableVersion {
     }
   }
 
+  /** Column mapping recorded in the committed Delta log, including inherited defaults. */
+  private[spark] def committedColumnMappingMode(spark: SparkSession, tableNameOrPath: String): Option[String] =
+    deltaLogOption(spark, tableNameOrPath)
+      .flatMap(_.update().metadata.configuration.get("delta.columnMapping.mode"))
+      .map(_.toLowerCase(java.util.Locale.ROOT))
+      .filter(mode => mode == "name" || mode == "id")
+
   /** Resolve a registered Delta table through the analyzer without computing
     * file statistics. A VIEW over a Delta table is not a table registration.
     * Unexpected metadata read failures propagate instead of implying absence.
