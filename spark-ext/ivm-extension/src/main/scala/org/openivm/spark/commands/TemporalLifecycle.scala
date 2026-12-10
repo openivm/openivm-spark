@@ -5,7 +5,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Path, Paths}
 import java.security.MessageDigest
 import java.time.{Instant, LocalDate, ZoneId}
-import java.util.UUID
+import java.util.{Locale, UUID}
 
 import scala.util.DynamicVariable
 import scala.util.control.NonFatal
@@ -44,10 +44,15 @@ private[spark] object TemporalLifecycle {
     throw new IllegalStateException(s"OPENIVM_TEMPORAL_UNAVAILABLE ${sqlIdent(name)}: $reason")
 
   private def anchor(spark: SparkSession, name: TableIdentifier): Option[Path] = {
-    val uri = new URI(spark.sessionState.conf.warehousePath)
-    if (uri.getScheme != "file") None
-    else
-      Some(Paths.get(uri).resolve("_ivm_temporal_control").resolve(sha(metaName(MvCatalog.qualifiedName(spark, name)))))
+    val uri     = new URI(spark.sessionState.conf.warehousePath)
+    val catalog = name.catalog.getOrElse(spark.catalog.currentCatalog())
+    if (uri.getScheme != "file" || catalog != "spark_catalog") None
+    else {
+      val qualifiedName = metaName(MvCatalog.qualifiedName(spark, name))
+      val key =
+        if (spark.sessionState.conf.caseSensitiveAnalysis) qualifiedName else qualifiedName.toLowerCase(Locale.ROOT)
+      Some(Paths.get(uri).toAbsolutePath.normalize().resolve("_ivm_temporal_control").resolve(sha(key)))
+    }
   }
 
   private def catalogProps(spark: SparkSession, name: TableIdentifier): Map[String, String] =
@@ -59,12 +64,18 @@ private[spark] object TemporalLifecycle {
       unavailable(name, "automatic temporal maintenance requires Delta CDF")
     if (
       spark.conf.getOption("spark.openivm.managedTablesRoot").exists(_.trim.nonEmpty) ||
-      name.catalog.exists(_ != "spark_catalog")
-    ) unavailable(name, "unsupported temporal warehouse or catalog")
+      name.catalog.getOrElse(spark.catalog.currentCatalog()) != "spark_catalog" ||
+      !spark.sparkContext.isLocal
+    ) unavailable(name, "temporal maintenance requires a local Spark runtime and warehouse")
   }
 
-  def bindingSql(meta: MvMetadata): MvMetadata =
-    meta.properties.get(BoundSql).fold(meta)(sql => meta.copy(querySql = sql))
+  def bindingSql(meta: MvMetadata): MvMetadata = meta.properties.get(Marker) match {
+    case None => meta
+    case Some(gen) =>
+      if (!mayAccess(gen)) unavailable(meta.name, "temporal definition is outside its active generation")
+      val sql = meta.properties.getOrElse(BoundSql, unavailable(meta.name, "temporal query binding is missing"))
+      meta.copy(querySql = sql)
+  }
   def bindingProperty(sql: String): Map[String, String] = Map(BoundSql -> sql)
   def isInternal(name: TableIdentifier): Boolean        = name.database.exists(_.equalsIgnoreCase(Namespace))
   def mayAccess(generation: String): Boolean            = owner.value.contains(generation)
@@ -189,6 +200,8 @@ private[spark] object TemporalLifecycle {
     if (owner.value.nonEmpty) return None
     val target = qualified(spark, cmd.name)
     if (isInternal(target)) unavailable(target, "reserved temporal namespace")
+    if (cmd.properties.keysIterator.exists(_.toLowerCase(Locale.ROOT).startsWith("_ivm_temporal_")))
+      unavailable(target, "reserved temporal metadata property")
     val dir      = anchor(spark, target)
     val existing = dir.flatMap(TemporalFence.read)
     if (existing.exists(_._2.phase != "removed")) {

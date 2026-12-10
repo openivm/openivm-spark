@@ -155,6 +155,7 @@ object StreamingTableManager {
     val runtime       = StreamingRuntimeOptions.parse(spec.options)
     val expandedQuery = StreamingViewResolver.expand(spark, spec.query)
     val frame         = StreamingDatasetAccess.ofRows(spark, expandedQuery)
+    org.openivm.spark.commands.TemporalLifecycle.rejectManagedSources(frame.queryExecution.analyzed)
     validateStreamingQuery(spark, frame, spec, runtime)
 
     val identity = StreamingTableMetadata.canonicalIdentity(spark, spec.name)
@@ -2079,6 +2080,7 @@ object StreamingTableManager {
       status: String,
       operationId: String
   ): StreamingTableStatus = {
+    org.openivm.spark.commands.TemporalLifecycle.rejectManagedSources(frame.queryExecution.analyzed)
     val key       = StreamingTableRegistry.targetKey(target)
     val queryName = target.queryName(runtime.displayName)
     StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))

@@ -121,6 +121,27 @@ redefinition and fails if that redefinition retired the table, and a
 redefinition waits for such a `CREATE` to finish. A source that is a non-Delta
 V2 table counts as reading every materialized view's Delta table.
 
+## Strict rolling-date eligibility
+
+On local Spark with Delta CDF and a local POSIX warehouse, OpenIVM recognizes the
+Legacy Raw daily-winner query's paired rolling `CURRENT_DATE()` eligibility
+filters. Use ordinary `CREATE MATERIALIZED VIEW ... REFRESH POLICY INCREMENTAL
+STRICT` and `REFRESH MATERIALIZED VIEW`; the stored definition remains the SQL
+you supplied. A refresh samples the date in the creation session's time zone,
+updates the internal Delta clock only when its date differs, and incrementally
+refreshes the eligibility and visible results in that order. Both forward and
+backward date changes produce signed CDF changes. Event changes still refresh
+on the same date.
+
+An interrupted generation is quarantined: a subsequent named query or refresh
+reports `OPENIVM_TEMPORAL_UNAVAILABLE`, rather than replaying the operation or
+substituting a full refresh. Preserve the warehouse's `_ivm_temporal_control`
+directory with the managed state. The backing tables and internal namespace are
+not user models. Raw Delta access, Spark-persisted or externally cached results,
+managed downstream MVs and streams, replacement, and policy or source-version
+changes are not supported for these temporal views. A successful ordinary DROP
+removes the owned objects; it does not clear an interrupted generation.
+
 ## Supported RefreshTypes
 
 | RefreshType            | Code | Strategy                                         | Reference spec         |

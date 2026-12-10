@@ -17,6 +17,10 @@ private[commands] object TemporalFence {
 
   def read(directory: Path): Option[(Long, Record)] = {
     if (Files.notExists(directory)) return None
+    require(
+      Files.isDirectory(directory) && !Files.isSymbolicLink(directory),
+      s"Invalid temporal fence directory $directory"
+    )
     val files = Files.list(directory)
     val last =
       try {
@@ -24,7 +28,10 @@ private[commands] object TemporalFence {
         var newest   = Option.empty[String]
         while (iterator.hasNext) {
           val name = iterator.next().getFileName.toString
-          if (name.matches("[0-9]{20}\\.record") && newest.forall(_ < name)) newest = Some(name)
+          if (name.endsWith(".record")) {
+            require(name.matches("[0-9]{20}\\.record"), s"Invalid temporal fence revision $name in $directory")
+            if (newest.forall(_ < name)) newest = Some(name)
+          }
         }
         newest
       } finally files.close()
@@ -42,10 +49,18 @@ private[commands] object TemporalFence {
     }
   }
 
+  private def syncDirectory(path: Path): Unit = {
+    val channel = FileChannel.open(path, StandardOpenOption.READ)
+    try channel.force(true)
+    finally channel.close()
+  }
+
   // A forced temporary inode and an atomic create-if-absent hard link form a compare-and-set
   // on the next revision. Never fall back to overwrite/rename or steal an unfinished token.
   def write(directory: Path, expected: Option[(Long, Record)], next: Record): Unit = {
     Files.createDirectories(directory)
+    syncDirectory(directory.getParent.getParent)
+    syncDirectory(directory.getParent)
     require(read(directory) == expected, s"OpenIVM temporal fence changed at $directory")
     val revision = expected.fold(0L)(_._1 + 1L)
     val record =
@@ -63,9 +78,7 @@ private[commands] object TemporalFence {
         case e: FileAlreadyExistsException =>
           throw new IllegalStateException(s"OpenIVM temporal writer conflict at $directory", e)
       }
-      val dir = FileChannel.open(directory, StandardOpenOption.READ)
-      try dir.force(true)
-      finally dir.close()
+      syncDirectory(directory)
       require(read(directory).contains(revision -> next), s"Cannot verify OpenIVM temporal fence at $directory")
     } finally Files.deleteIfExists(temp)
   }
