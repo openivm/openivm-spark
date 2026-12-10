@@ -1492,13 +1492,38 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         "DROP VIEW IF EXISTS openivm_affected_mv_r"
       )
       SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r") shouldBe empty
-      val staged = SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r", reuseAffectedOnly = true)
+      val staged = SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r", reuseCdfStages = true)
       staged.keys.toSeq shouldBe Seq(0)
       staged(0).body shouldBe affected
       SparkRefreshRewriter.reusedGroupRecomputeSnapshots(
         statements.updated(2, "INSERT INTO mv_r SELECT k FROM current_rows"),
         "mv_r",
-        reuseAffectedOnly = true
+        reuseCdfStages = true
+      ) shouldBe empty
+    }
+
+    it("materializes CDF current-diff stages whose native names were restored") {
+      val current = "SELECT k, MAX_BY(value, ts) AS latest FROM events GROUP BY k"
+      val affected =
+        "SELECT DISTINCT k FROM ((SELECT * FROM openivm_current_mv_r EXCEPT ALL SELECT * FROM old_rows) " +
+          "UNION ALL (SELECT * FROM old_rows EXCEPT ALL SELECT * FROM openivm_current_mv_r)) changed"
+      val statements = Seq(
+        s"CREATE OR REPLACE TEMPORARY VIEW openivm_current_mv_r AS $current",
+        s"CREATE OR REPLACE TEMPORARY VIEW openivm_affected_mv_r AS $affected",
+        "MERGE INTO mv_r USING openivm_affected_mv_r a ON a.k = mv_r.k WHEN MATCHED THEN DELETE",
+        "INSERT INTO mv_r SELECT c.* FROM openivm_current_mv_r c SEMI JOIN openivm_affected_mv_r USING (k)",
+        "DROP VIEW IF EXISTS openivm_affected_mv_r",
+        "DROP VIEW IF EXISTS openivm_current_mv_r"
+      )
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r") shouldBe empty
+      val snapshots = SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r", reuseCdfStages = true)
+      snapshots.keys.toSet shouldBe Set(0, 1)
+      snapshots(0).body shouldBe current
+      snapshots(1).body shouldBe affected
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(
+        statements.updated(3, "INSERT INTO mv_r SELECT * FROM openivm_current_mv_r"),
+        "mv_r",
+        reuseCdfStages = true
       ) shouldBe empty
     }
 

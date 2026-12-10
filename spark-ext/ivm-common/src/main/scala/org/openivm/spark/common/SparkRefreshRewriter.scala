@@ -826,15 +826,24 @@ object SparkRefreshRewriter {
   private[spark] def reusedGroupRecomputeSnapshots(
       statements: Seq[String],
       view: String,
-      reuseAffectedOnly: Boolean = false
+      reuseCdfStages: Boolean = false
   ): Map[Int, RecomputeSnapshot] = {
     val union                                    = "(?i)\\bUNION\\b".r
     def fanIn(stage: RecomputeSnapshot): Boolean = union.findAllIn(stage.body).take(2).size == 2
     val affected                                 = reusedRecomputeSnapshot(statements, s"openivm_affected_$view")
     val updated                                  = reusedRecomputeSnapshot(statements, s"openivm_new_$view")
+    // The compiler can rename native CTAS stages to logical MV names.
+    // Materialize the current and affected snapshots when both CDF writes reuse them.
+    val currentDiff =
+      if (reuseCdfStages)
+        for {
+          (currentIndex, current, keyStage) <- currentDiffStages(statements, view, Map.empty)
+          keys <- affected.filter { case (index, snapshot) => index == currentIndex + 1 && snapshot.name == keyStage }
+        } yield Map(currentIndex -> current, keys)
+      else None
     // With only the target's CDF, DELETE and INSERT can still share a fan-in
     // affected view even when no signed cascade reads the updated snapshot.
-    val cdfReplacement = reuseAffectedOnly && (statements.map(stripExecutionMarker) match {
+    val cdfReplacement = reuseCdfStages && (statements.map(stripExecutionMarker) match {
       case Seq(_, delete, insert, drop) =>
         delete.trim.toUpperCase(java.util.Locale.ROOT).startsWith("MERGE INTO ") &&
         delete.trim.toUpperCase(java.util.Locale.ROOT).endsWith("WHEN MATCHED THEN DELETE") &&
@@ -842,14 +851,16 @@ object SparkRefreshRewriter {
         drop.trim.toUpperCase(java.util.Locale.ROOT).startsWith("DROP VIEW IF EXISTS ")
       case _ => false
     })
-    if (cdfReplacement)
-      affected.filter { case (index, snapshot) => index == 0 && fanIn(snapshot) }.toMap
-    else
-      (for {
-        a <- affected
-        n <- updated
-        if a._1 < n._1 && Seq(a._2, n._2).exists(fanIn)
-      } yield Map(a, n)).getOrElse(Map.empty)
+    currentDiff.getOrElse {
+      if (cdfReplacement)
+        affected.filter { case (index, snapshot) => index == 0 && fanIn(snapshot) }.toMap
+      else
+        (for {
+          a <- affected
+          n <- updated
+          if a._1 < n._1 && Seq(a._2, n._2).exists(fanIn)
+        } yield Map(a, n)).getOrElse(Map.empty)
+    }
   }
 
   private[spark] final case class SignedGroupApply(writeIndex: Int, stage: String, merge: String)
