@@ -74,6 +74,7 @@ import org.apache.spark.sql.types.{
   DataType,
   CalendarIntervalType,
   DateType,
+  DecimalType,
   DayTimeIntervalType,
   IntegerType,
   LongType,
@@ -903,6 +904,13 @@ private[spark] object SparkExpressionPrepass {
     }
 
     def expressions(expr: Expression, scope: Int): Unit = expr match {
+      case c: Cast if c.dataType.isInstanceOf[ArrayType] && c.child == Literal(null, NullType) =>
+        arraySeed(c.dataType).foreach(seed => targets += ((c, GeneratorArray(seed), scope)))
+      case f: UnresolvedFunction
+          if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("max_by") &&
+            f.arguments.size == 2 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls =>
+        computedRankSeed(f.arguments(1)).foreach(seed => targets += ((f.arguments(1), Struct(seed), scope)))
+        f.children.foreach(child => expressions(child, scope))
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
         val span = expressionSpan(sql, alias.child)
         SparkFunctionShimSql.namedStructTypeSeed(sql.substring(span.start, span.end)) match {
@@ -1012,6 +1020,47 @@ private[spark] object SparkExpressionPrepass {
 
     def quoted(name: String): String = "`" + name.replace("`", "``") + "`"
 
+    def computedRankSeed(expr: Expression): Option[String] = {
+      def castType(c: Cast): Option[DataType] =
+        c.dataType match {
+          case StringType | TimestampType | _: DecimalType
+              if c.child.isInstanceOf[UnresolvedAttribute] || isSparkConstant(c.child) => Some(c.dataType)
+          case _ => None
+        }
+
+      def rankType(e: Expression): Option[DataType] = e match {
+        case c: Cast => castType(c)
+        case f: UnresolvedFunction
+            if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("coalesce") &&
+              f.arguments.size == 2 && isTemplateFunction(f, inLambda = false) =>
+          (f.arguments.head, f.arguments.last) match {
+            case (c: Cast, d: Cast) => castType(c).filter(t => castType(d).contains(t) && isSparkConstant(d))
+            case (c: Cast, Literal(_, StringType)) => castType(c).filter(_ == StringType)
+            case _ => None
+          }
+        case _ => None
+      }
+
+      expr match {
+        case f: UnresolvedFunction
+            if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("named_struct") &&
+              f.arguments.nonEmpty && f.arguments.size % 2 == 0 && canTemplate(f) && hasCompleteSpan(f) =>
+          val fields = f.arguments.grouped(2).map {
+            case Seq(Literal(name, StringType), value) if name != null && name.toString.nonEmpty =>
+              rankType(value).map(name.toString -> _)
+            case _ => None
+          }.toVector
+          val typed = fields.flatten
+          if (typed.size == fields.size && typed.map(_._1.toLowerCase(Locale.ROOT)).distinct.size == typed.size) {
+            val ddl = typed.map { case (name, dataType) =>
+              s"${OpenIvmCompiler.quoteDuckdbIdent(name)} := CAST(NULL AS ${OpenIvmCompiler.sparkToDuckdbType(dataType)})"
+            }
+            Some(s"struct_pack(${ddl.mkString(", ")})")
+          } else None
+        case _ => None
+      }
+    }
+
     def expandStructStar(aggregate: Aggregate): Unit = {
       aggregate.aggregateExpressions
         .collect {
@@ -1099,7 +1148,7 @@ private[spark] object SparkExpressionPrepass {
           }
           if (verified) query.optimizedPlan match {
             case Project(Seq(Alias(lit: Literal, _)), _: OneRowRelation)
-                if Option(lit.value).forall(!_.toString.contains('\u0000')) =>
+                if Option(lit.value).forall(!_.toString.contains('^@')) =>
               seedLiterals.update(expressionSpan(sql, f), lit.sql)
             case _ =>
           }

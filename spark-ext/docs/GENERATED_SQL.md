@@ -41,6 +41,10 @@ use the original Spark query for AUTO full refresh and SHOW.
 
 Struct ordering keys are bridged only for bounded `MAX_BY` shapes;
 this is not a general translation of Spark struct ordering to DuckDB.
+An inline `NAMED_STRUCT` ranking key may use explicit string, timestamp, and
+decimal casts and same-type `COALESCE` defaults. Spark evaluates those fields,
+including `TRY_CAST` and decimal ordering, from the original expressions.
+Typed NULL arrays in payloads also retain their original Spark array type.
 The compiler expands `MAX_BY(STRUCT(*), ...)` row fields and struct projections
 using the analyzed Spark schema. Direct `MAX(NAMED_STRUCT(...))` and
 `COUNT(DISTINCT NAMED_STRUCT(...))` use native structs for planning when

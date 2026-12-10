@@ -16,6 +16,37 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
   }
 
   describe("Composed Spark expression markers") {
+    it("incrementally maintains computed struct ranks and typed null array payloads") {
+      val source = "expr_comp_computed_rank_src"
+      val mv     = "expr_comp_computed_rank_mv"
+      sql(s"""CREATE TABLE $source
+        |(id INT, g INT, ts TIMESTAMP, seq STRING, part STRING, items ARRAY<STRUCT<item_name:STRING>>) USING DELTA
+        |""".stripMargin)
+      sql(s"""INSERT INTO $source VALUES
+        |(1, 1, timestamp_micros(-1), 'not a number', NULL, ARRAY(NAMED_STRUCT('item_name', 'old'))),
+        |(2, 1, timestamp_micros(-1), '9007199254740993', NULL, ARRAY(NAMED_STRUCT('item_name', 'new'))),
+        |(3, 2, timestamp_micros(0), NULL, NULL, ARRAY(NAMED_STRUCT('item_name', 'ignored')))""".stripMargin)
+      val query = s"""WITH candidates AS (
+        | SELECT g, ts, seq, part, items FROM $source WHERE g = 1
+        | UNION ALL
+        | SELECT g, ts, seq, part, CAST(NULL AS ARRAY<STRUCT<item_name:STRING>>) AS items FROM $source WHERE g <> 1
+        |) SELECT g, WINDOW(ts, '1 day') AS event_day,
+        | MAX_BY(NAMED_STRUCT('seq', seq, 'items', items), NAMED_STRUCT(
+        |   'time', CAST(ts AS TIMESTAMP),
+        |   'position', COALESCE(CAST(part AS STRING), ''),
+        |   'sequence', COALESCE(TRY_CAST(seq AS DECIMAL(38, 0)), CAST(-1 AS DECIMAL(38, 0)))
+        | )) AS winner
+        | FROM candidates GROUP BY g, WINDOW(ts, '1 day')""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(mv, query)
+      sql(s"DELETE FROM $source WHERE id = 2")
+      sql(s"INSERT INTO $source VALUES (4, 2, timestamp_micros(0), '2', 'part', NULL)")
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv(mv)
+      RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+      assertMvCorrect(mv, query)
+    }
+
     it("incrementally maintains fixed daily window winners at epoch microsecond boundaries") {
       val source       = "expr_comp_daily_window_src"
       val mv           = "expr_comp_daily_window_mv"
