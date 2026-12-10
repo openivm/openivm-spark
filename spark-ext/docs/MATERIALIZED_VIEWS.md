@@ -137,10 +137,16 @@ An interrupted generation is quarantined: a subsequent named query or refresh
 reports `OPENIVM_TEMPORAL_UNAVAILABLE`, rather than replaying the operation or
 substituting a full refresh. Preserve the warehouse's `_ivm_temporal_control`
 directory with the managed state. The backing tables and internal namespace are
-not user models. Raw Delta access, Spark-persisted or externally cached results,
-managed downstream MVs and streams, replacement, and policy or source-version
-changes are not supported for these temporal views. A successful ordinary DROP
-removes the owned objects; it does not clear an interrupted generation.
+not user models. Downstream `FULL` MVs read the completed named snapshot, and
+`INCREMENTAL STRICT` MVs consume CDF only through its completed Delta version.
+Refresh upstream MVs before their consumers. Pending or changed temporal root
+generations block dependent reads and refreshes, including indirect consumers.
+The query-hash and table-ID guards apply before a temporal refresh starts.
+
+Raw Delta access, Spark-persisted or externally cached results, managed streams,
+replacement, and policy or source-version changes are not supported for these
+temporal views. A successful ordinary DROP removes the owned objects; it does
+not clear an interrupted generation.
 
 ## Supported RefreshTypes
 

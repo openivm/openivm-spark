@@ -465,6 +465,7 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
   import java.time.Instant
 
   import org.openivm.spark.commands.TemporalLifecycle
+  import org.openivm.spark.common.CdfChangePropagation
 
   override protected def extraSparkConf: Map[String, String] =
     Map("spark.sql.session.timeZone" -> "America/Los_Angeles", "spark.openivm.stateSync.async.enabled" -> "false")
@@ -514,19 +515,22 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
       |)
       |SELECT id, event_day, winner FROM daily_winners""".stripMargin
     val queryHash = "dbt.fabricspark.materialized_view.query_hash"
-    val hash      = "1" * 64
+    val hash      = "1" * 32
     def create(): Unit = at(before) {
       run(
         s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('$queryHash'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $query"
       )
     }
+    val oracle = "rolling_date_oracle"
     def parity(day: String): Unit = {
-      val oracle = "rolling_date_oracle"
-      val fixed  = query.replace("CURRENT_DATE()", s"DATE '$day'")
+      val fixed = query.replace("CURRENT_DATE()", s"DATE '$day'")
       run(s"DROP TABLE IF EXISTS $oracle")
       run(s"CREATE TABLE $oracle USING DELTA AS $fixed")
-      val actual   = spark.table(mv)
-      val expected = spark.table(oracle)
+      assertParity(mv, oracle)
+    }
+    def assertParity(actualName: String, expectedName: String): Unit = {
+      val actual   = spark.table(actualName)
+      val expected = spark.table(expectedName)
       val schema =
         (df: org.apache.spark.sql.DataFrame) => df.schema.fields.toSeq.map(f => (f.name, f.dataType, f.nullable))
       schema(actual) shouldBe schema(expected)
@@ -534,6 +538,34 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
       actual.exceptAll(expected).count() shouldBe 0L
       expected.exceptAll(actual).count() shouldBe 0L
     }
+    val full                                  = "rolling_date_full"
+    val strict                                = "rolling_date_strict"
+    val chain                                 = "rolling_date_chain"
+    def chainQuery(source: String): String    = s"SELECT id, SUM(n) AS total FROM $source GROUP BY id"
+    def consumerQuery(source: String): String = s"SELECT id, COUNT(*) AS n FROM $source GROUP BY id"
+    def createConsumers(): Unit = {
+      run(s"CREATE MATERIALIZED VIEW $full REFRESH POLICY FULL AS ${consumerQuery(mv)}")
+      run(s"CREATE MATERIALIZED VIEW $strict REFRESH POLICY INCREMENTAL STRICT AS ${consumerQuery(mv)}")
+      run(s"CREATE MATERIALIZED VIEW $chain REFRESH POLICY INCREMENTAL STRICT AS ${chainQuery(strict)}")
+    }
+    def refreshConsumers(): Unit = Seq(full, strict, chain).foreach { name =>
+      run(s"REFRESH MATERIALIZED VIEW $name")
+    }
+    def consumersParity(): Unit = {
+      val expected = "rolling_date_consumer_oracle"
+      run(s"DROP TABLE IF EXISTS $expected")
+      run(s"CREATE TABLE $expected USING DELTA AS ${consumerQuery(oracle)}")
+      assertParity(full, expected)
+      assertParity(strict, expected)
+      val expectedChain = "rolling_date_chain_oracle"
+      run(s"DROP TABLE IF EXISTS $expectedChain")
+      run(s"CREATE TABLE $expectedChain USING DELTA AS ${chainQuery(expected)}")
+      assertParity(chain, expectedChain)
+    }
+    def guard(expectedHash: String = hash): org.apache.spark.sql.Row =
+      sql(s"SHOW OPENIVM REFRESH ELIGIBILITY $mv EXPECT QUERY HASH '$expectedHash'").collect().head
+    def guardedRefresh(tableId: String): String =
+      s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' EXPECT TABLE ID '$tableId' IF EXISTS"
     val id   = spark.sessionState.sqlParser.parseTableIdentifier(mv)
     def meta = MvCatalog.lookupForRelation(spark, id).get
     create()
@@ -541,19 +573,38 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
     meta.properties(queryHash) shouldBe hash
     parity("2026-01-31")
     val generation = meta.properties(TemporalLifecycle.Marker)
+    createConsumers()
+    consumersParity()
+    val eligible = guard()
+    eligible.getString(0) shouldBe "eligible"
+    val tableId = eligible.getString(3)
+    guard("0" * 32).getString(0) shouldBe "lifecycle_required"
+    intercept[Exception](
+      at(after) { run(guardedRefresh("00000000-0000-0000-0000-000000000000")) }
+    ).getMessage should include("expected table ID mismatch")
     spark.conf.set(zoneKey, "UTC")
-    try at(after) { run(s"REFRESH MATERIALIZED VIEW $mv") }
+    try at(after) { sql(guardedRefresh(tableId)).collect().head.getString(0) shouldBe "refreshed" }
     finally spark.conf.set(zoneKey, "America/Los_Angeles")
     parity("2026-02-01")
+    refreshConsumers()
+    consumersParity()
     meta.querySql shouldBe query
     spark.sessionState.catalog.getTableMetadata(id).properties(queryHash) shouldBe hash
     at(before) { run(s"REFRESH MATERIALIZED VIEW $mv") }
     parity("2026-01-31")
-    run(s"DROP MATERIALIZED VIEW $mv")
+    refreshConsumers()
+    consumersParity()
+    run("INSERT INTO rolling_date_live VALUES (5, TIMESTAMP '2026-02-01 00:00:00', '202602', 'mixed')")
+    at(after) { run(guardedRefresh(tableId)) }
+    refreshConsumers()
+    parity("2026-02-01")
+    consumersParity()
+    Seq(chain, strict, full, mv).foreach(name => run(s"DROP MATERIALIZED VIEW $name"))
     spark.catalog.tableExists(s"${TemporalLifecycle.PrivateNamespace}.eligible_$generation") shouldBe false
     spark.catalog.tableExists(s"${TemporalLifecycle.PrivateNamespace}.clock_$generation") shouldBe false
 
     create()
+    createConsumers()
     meta.properties(TemporalLifecycle.Marker) should not be generation
     val persisted = spark.table(mv).cache()
     try intercept[Exception](persisted.collect()).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
@@ -568,6 +619,16 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
     failure.getMessage should include("injected clock failure")
     intercept[Exception](run(s"SELECT * FROM $mv")).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
     intercept[Exception](existing.collect()).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
+    Seq(full, strict, chain).foreach { name =>
+      intercept[Exception](run(s"SELECT * FROM $name")).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
+      intercept[Exception](run(s"REFRESH MATERIALIZED VIEW $name")).getMessage should include(
+        "OPENIVM_TEMPORAL_UNAVAILABLE"
+      )
+      intercept[Exception](CdfChangePropagation.tableLatestVersion(spark, name)).getMessage should include(
+        "OPENIVM_TEMPORAL_UNAVAILABLE"
+      )
+    }
+    intercept[Exception](guard()).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
     intercept[Exception](at(after) { run(s"REFRESH MATERIALIZED VIEW $mv") }).getMessage should include(
       "OPENIVM_TEMPORAL_UNAVAILABLE"
     )

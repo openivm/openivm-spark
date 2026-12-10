@@ -2700,7 +2700,9 @@ private[commands] object MvCommandHelper {
     // resolution and becomes a severe metastore bottleneck across concurrent drivers.
     def collectAllSources(plan: LogicalPlan): Seq[(String, String, StructType)] =
       plan match {
-        case view: View if MvProjectionSource.isProjection(view) =>
+        case current if MvProjectionSource.projection(current).isDefined =>
+          MvProjectionSource.publication(current).foreach(_.checkPublication())
+          val view = MvProjectionSource.projection(current).get
           // Keep the public MV alias and schema as the compiler/change-feed
           // source; descending into its backing table loses the query's name
           // and leaks maintenance state into downstream source contracts.
@@ -3410,15 +3412,15 @@ case class CreateMaterializedViewCommand(
             if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
               (Seq.empty[String], Seq.empty[String])
             else {
-              val analyzed = isolated.sql(originalQueryText).queryExecution.analyzed
-              TemporalLifecycle.rejectManagedSources(analyzed)
+              val analyzed    = isolated.sql(originalQueryText).queryExecution.analyzed
               val sourceNames = collectSourceSchemas(analyzed)._1
               (
-                computeUpstreamMvByQual(isolated, sourceNames).values
-                  .map(meta => metaName(meta.name))
-                  .toSeq
-                  .distinct
-                  .sorted,
+                (computeUpstreamMvByQual(isolated, sourceNames).values.map(meta => metaName(meta.name)).toSeq ++
+                  TemporalLifecycle
+                    .readGenerations(analyzed)
+                    .map(ref =>
+                      metaName(isolated.sessionState.sqlParser.parseTableIdentifier(ref.relation))
+                    )).distinct.sorted,
                 deltaPathLockKeys(isolated, analyzed).toSeq.sorted
               )
             }
@@ -3826,7 +3828,10 @@ case class CreateMaterializedViewCommand(
     val upstreamMvByQual: Map[String, MvMetadata] = profile.timeStep("create_resolve_upstream_mvs") {
       computeUpstreamMvByQual(spark, qualNames)
     }
-    val actualUpstreamMvLockKeys = upstreamMvByQual.values.map(meta => metaName(meta.name)).toSet
+    val temporalRoots = TemporalLifecycle.readGenerations(analyzed)
+    val actualUpstreamMvLockKeys = upstreamMvByQual.values.map(meta => metaName(meta.name)).toSet ++
+      temporalRoots.map(ref => metaName(spark.sessionState.sqlParser.parseTableIdentifier(ref.relation)))
+    temporalRoots.foreach(_.check())
     if (actualUpstreamMvLockKeys != expectedUpstreamMvLockKeys)
       throw new AnalysisException(
         "_LEGACY_ERROR_TEMP_2273",
@@ -4201,7 +4206,8 @@ case class CreateMaterializedViewCommand(
       )
     }
     val userProps =
-      properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey - DistinctPresence.Property
+      (properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey - DistinctPresence.Property -
+        TemporalLifecycle.DependencyProperty) ++ TemporalLifecycle.dependencyProperties(analyzed)
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
     // persist a strict, versioned map so REFRESH/ADVANCE can take the upstream
@@ -4885,13 +4891,21 @@ case class ShowRefreshEligibilityCommand(name: TableIdentifier, expectedQueryHas
     def decline(reason: String, policy: String): Seq[Row] =
       Seq(Row("lifecycle_required", expectedQueryHash, target, null, reason, policy))
 
-    val lockKeys = mvLockKeys(spark, name, MvCatalog.lookupReadOnly(spark, name))
-    RefreshMutex.withLocks(lockKeys, Seq.empty) {
+    val initial  = MvCatalog.lookupReadOnly(spark, name)
+    val lockKeys = mvLockKeys(spark, name, initial)
+    val roots    = initial.toSeq.flatMap(meta => TemporalLifecycle.dependencyKeys(spark, meta.properties))
+    RefreshMutex.withLocks(lockKeys ++ roots, Seq.empty) {
       MvCatalog.lookupReadOnly(spark, name) match {
         case None => decline("registration_missing", null)
         case Some(meta) =>
           if (!lockKeys.contains(metaName(meta.name)))
             throw new IllegalStateException(s"Materialized view $target changed while acquiring locks")
+          require(
+            TemporalLifecycle.dependencyKeys(spark, meta.properties) == roots,
+            s"Temporal sources changed for $target"
+          )
+          TemporalLifecycle.admitDependencies(spark, meta.properties)
+          TemporalLifecycle.validatePublishedTarget(spark, meta)
           val ownership =
             MaterializedViewLifecycle.liveOwnership(
               spark,
@@ -5021,6 +5035,7 @@ case class RefreshMaterializedViewCommand(
       // legacy map; the parsed deps are re-verified by physical identity UNDER the
       // acquired locks (validateUpstreamMvDependenciesUnderLock).
       val (upstreamMvSourceKeys, upstreamMvDeps) = resolveUpstreamMvDependencyLockKeys(spark, name)
+      val temporalSources = initialMeta.toSeq.flatMap(meta => TemporalLifecycle.dependencyKeys(spark, meta.properties))
       val downstreamWriteKeys = sourceVersionAdvance
         .map { _ =>
           // The advance path additionally holds its downstream consumer keys so the
@@ -5044,7 +5059,7 @@ case class RefreshMaterializedViewCommand(
         .getOrElse(Seq.empty)
       val writeKeys = viewLockKeys ++ downstreamWriteKeys
       val rows = RefreshMutex.withLocks(
-        upstreamMvSourceKeys,
+        upstreamMvSourceKeys ++ temporalSources,
         writeKeys,
         viewLockKeys,
         metaName(MvCatalog.qualifiedName(spark, name))
@@ -5053,6 +5068,13 @@ case class RefreshMaterializedViewCommand(
         val currentMeta = MvCatalog.lookupForRelation(spark, name)
         if (currentMeta.exists(meta => !viewLockKeys.contains(metaName(meta.name))))
           throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} changed while acquiring locks")
+        currentMeta.foreach { meta =>
+          require(
+            TemporalLifecycle.dependencyKeys(spark, meta.properties) == temporalSources,
+            s"Temporal sources changed for $name"
+          )
+          TemporalLifecycle.admitDependencies(spark, meta.properties)
+        }
         if (interceptWitnessEnabled(spark)) {
           currentMeta.filterNot(_.properties.contains(StagingCatalog.CompletedRefreshTokenKey)).foreach { legacy =>
             val id = deltaIdentityAt(spark, legacy.location)
@@ -5523,6 +5545,45 @@ case class RefreshMaterializedViewCommand(
     recovered
   }
 
+  private[commands] def guardedTargetId(
+      spark: SparkSession,
+      loadedMeta: MvMetadata,
+      hash: String,
+      profile: Option[RefreshProfile] = None
+  ): String = {
+    import MvCommandHelper._
+    val ownership =
+      MaterializedViewLifecycle.liveOwnership(
+        spark,
+        name,
+        loadedMeta,
+        reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark)
+      )
+    if (!ownership.owned)
+      throw new IllegalStateException(
+        s"Materialized view ${sqlIdent(name)} is not the registered live target: ${ownership.reason}"
+      )
+    val key      = MaterializedViewLifecycle.QueryHashKey
+    val path     = if (ownership.resolvedDelta.isDefined) "direct_delta" else "catalog"
+    def live     = MaterializedViewLifecycle.liveQueryHash(spark, name, ownership)
+    val liveHash = profile.fold(live)(_.timeObservedStep("guard_query_hash", s"resolution=$path")(live))
+    if (!loadedMeta.properties.get(key).contains(hash) || !liveHash.contains(hash))
+      throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} query hash mismatch")
+    val tableId = ownership.dataTableId.getOrElse {
+      throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} has no physical Delta table ID")
+    }
+    if (!loadedMeta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId))
+      throw new IllegalStateException(
+        s"Materialized view ${sqlIdent(name)} has no matching persisted physical Delta table ID; " +
+          "guarded refresh cannot verify this target"
+      )
+    expectedTableId.foreach { expected =>
+      if (expected != tableId)
+        throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} expected table ID mismatch")
+    }
+    tableId
+  }
+
   private def runUnderLock(
       spark: SparkSession,
       lockAcqMs: Long,
@@ -5711,37 +5772,7 @@ case class RefreshMaterializedViewCommand(
         }
       expectedQueryHash.foreach { hash =>
         profile.timeObservedStep("ensure_refresh_validation") {
-          val ownership =
-            MaterializedViewLifecycle.liveOwnership(
-              spark,
-              name,
-              loadedMeta,
-              reuseResolution = FeatureGate.guardResolutionReuseEnabled(spark)
-            )
-          if (!ownership.owned)
-            throw new IllegalStateException(
-              s"Materialized view ${sqlIdent(name)} is not the registered live target: ${ownership.reason}"
-            )
-          val key  = MaterializedViewLifecycle.QueryHashKey
-          val path = if (ownership.resolvedDelta.isDefined) "direct_delta" else "catalog"
-          val liveHash = profile.timeObservedStep("guard_query_hash", s"resolution=$path") {
-            MaterializedViewLifecycle.liveQueryHash(spark, name, ownership)
-          }
-          if (!loadedMeta.properties.get(key).contains(hash) || !liveHash.contains(hash))
-            throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} query hash mismatch")
-          val tableId = ownership.dataTableId.getOrElse {
-            throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} has no physical Delta table ID")
-          }
-          if (!loadedMeta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId))
-            throw new IllegalStateException(
-              s"Materialized view ${sqlIdent(name)} has no matching persisted physical Delta table ID; " +
-                "guarded refresh cannot verify this target"
-            )
-          expectedTableId.foreach { expected =>
-            if (expected != tableId)
-              throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} expected table ID mismatch")
-          }
-          recordTargetId(tableId)
+          recordTargetId(guardedTargetId(spark, loadedMeta, hash, Some(profile)))
         }
       }
       val recoveredMeta = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)

@@ -10,11 +10,20 @@ import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.openivm.spark.commands.TemporalLifecycle
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, MvProjectionSource}
 
 private[spark] final class TemporalReadGuard(session: SparkSession) extends Rule[LogicalPlan] {
   override def apply(plan: LogicalPlan): LogicalPlan = if (!FeatureGate.enabled(session)) plan
-  else
+  else {
+    def dependencies(node: LogicalPlan, props: Map[String, String]): LogicalPlan = {
+      val roots = TemporalLifecycle.admitDependencies(session, props)
+      if (roots.isEmpty) node
+      else if (plan.isStreaming)
+        throw new IllegalStateException(
+          "OPENIVM_TEMPORAL_UNAVAILABLE temporal materialized views are not stream sources"
+        )
+      else TemporalDependencyRead(node, roots)
+    }
     plan.transformUpWithSubqueries {
       case alias: SubqueryAlias
           if alias.identifier.qualifier.exists(_.equalsIgnoreCase(TemporalLifecycle.PrivateNamespace)) &&
@@ -29,39 +38,59 @@ private[spark] final class TemporalReadGuard(session: SparkSession) extends Rule
           )
         val generation = view.desc.properties(TemporalLifecycle.Marker)
         val anchor     = view.desc.properties.getOrElse(TemporalLifecycle.Anchor, "")
-        val revision   = TemporalLifecycle.admitRead(session, view.desc.identifier, anchor, generation)
-        TemporalRead(view, anchor, generation, revision)
+        val id         = view.desc.identifier
+        val relation = id.database.map(db => s"`${db.replace("`", "``")}`.").getOrElse("") +
+          s"`${id.table.replace("`", "``")}`"
+        val (revision, snapshot) = TemporalLifecycle.admitRead(session, id, anchor, generation)
+        TemporalRead(view, TemporalLifecycle.ReadGeneration(relation, generation, anchor, revision), snapshot)
       case view: View if !view.isTempView && !view.desc.properties.contains(TemporalLifecycle.Marker) =>
         TemporalLifecycle.verifyUnmarkedRead(session, view.desc.identifier)
-        view
+        dependencies(view, view.desc.properties)
       case alias: SubqueryAlias
           if alias.identifier.qualifier.nonEmpty &&
-            !alias.child.isInstanceOf[TemporalRead] && !alias.child.isInstanceOf[View] =>
+            MvProjectionSource.barrier(alias.child).isEmpty && !alias.child.isInstanceOf[View] =>
         val qualifier = alias.identifier.qualifier
-        TemporalLifecycle.verifyUnmarkedRead(
-          session,
-          TableIdentifier(alias.identifier.name, qualifier.lastOption, qualifier.dropRight(1).lastOption)
-        )
-        alias
+        val id        = TableIdentifier(alias.identifier.name, qualifier.lastOption, qualifier.dropRight(1).lastOption)
+        TemporalLifecycle.verifyUnmarkedRead(session, id)
+        if (id.catalog.forall(_ == "spark_catalog")) dependencies(alias, TemporalLifecycle.catalogProps(session, id))
+        else alias
     }
+  }
 }
 
-private[spark] final case class TemporalRead(child: LogicalPlan, anchor: String, generation: String, revision: Long)
-    extends UnaryNode {
+private[spark] final case class TemporalRead(
+    child: LogicalPlan,
+    guard: TemporalLifecycle.ReadGeneration,
+    snapshot: MvProjectionSource.PublishedSnapshot
+) extends UnaryNode
+    with MvProjectionSource.PublicationRead {
+  override def checkPublication(): Unit                                            = guard.check()
+  override def guardPublication(plan: LogicalPlan): LogicalPlan                    = copy(child = plan)
+  override def publicationChild: LogicalPlan                                       = child
   override def output: Seq[Attribute]                                              = child.output
   override protected def withNewChildInternal(newChild: LogicalPlan): TemporalRead = copy(child = newChild)
 }
 
-private[spark] final case class TemporalReadExec(child: SparkPlan, anchor: String, generation: String, revision: Long)
+private[spark] final case class TemporalDependencyRead(
+    child: LogicalPlan,
+    guards: Seq[TemporalLifecycle.ReadGeneration]
+) extends UnaryNode
+    with MvProjectionSource.ReadBarrier {
+  override def checkPublication(): Unit                                                      = guards.foreach(_.check())
+  override def guardPublication(plan: LogicalPlan): LogicalPlan                              = copy(child = plan)
+  override def publicationChild: LogicalPlan                                                 = child
+  override def output: Seq[Attribute]                                                        = child.output
+  override protected def withNewChildInternal(newChild: LogicalPlan): TemporalDependencyRead = copy(child = newChild)
+}
+
+private[spark] final case class TemporalReadExec(child: SparkPlan, guards: Seq[TemporalLifecycle.ReadGeneration])
     extends UnaryExecNode {
   override def output: Seq[Attribute] = child.output
   override protected def doExecute(): RDD[InternalRow] = {
-    TemporalLifecycle.checkRead(anchor, generation, revision)
-    val locator = anchor
-    val id      = generation
-    val version = revision
+    guards.foreach(_.check())
+    val fences = guards
     child.execute().mapPartitions { rows =>
-      TemporalLifecycle.checkRead(locator, id, version)
+      fences.foreach(_.check())
       rows
     }
   }
@@ -70,9 +99,9 @@ private[spark] final case class TemporalReadExec(child: SparkPlan, anchor: Strin
 
 private[spark] object TemporalReadStrategy extends SparkStrategyCompat {
   override def apply(plan: LogicalPlan): Seq[SparkPlan] = plan match {
-    case TemporalRead(child, anchor, generation, revision) =>
-      TemporalReadExec(planLater(child), anchor, generation, revision) :: Nil
-    case _ => Nil
+    case TemporalRead(child, guard, _)         => TemporalReadExec(planLater(child), Seq(guard)) :: Nil
+    case TemporalDependencyRead(child, guards) => TemporalReadExec(planLater(child), guards) :: Nil
+    case _                                     => Nil
   }
 }
 

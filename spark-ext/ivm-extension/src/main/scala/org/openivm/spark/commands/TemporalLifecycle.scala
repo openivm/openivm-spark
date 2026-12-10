@@ -19,7 +19,7 @@ import org.openivm.spark.common._
 private[spark] object TemporalLifecycle {
   import MvCommandHelper._
 
-  val Marker                           = "_ivm_temporal_generation_v1"
+  val Marker                           = MvProjectionSource.TemporalGenerationProperty
   val Anchor                           = "_ivm_temporal_fence_v1"
   val Internal                         = "_ivm_temporal_private_v1"
   private val BoundSql                 = "_ivm_temporal_bound_sql_v1"
@@ -56,7 +56,7 @@ private[spark] object TemporalLifecycle {
     }
   }
 
-  private def catalogProps(spark: SparkSession, name: TableIdentifier): Map[String, String] =
+  def catalogProps(spark: SparkSession, name: TableIdentifier): Map[String, String] =
     if (spark.sessionState.catalog.tableExists(name)) spark.sessionState.catalog.getTableMetadata(name).properties
     else Map.empty
 
@@ -91,20 +91,23 @@ private[spark] object TemporalLifecycle {
       unavailable(name, "reserved temporal publication marker is missing")
   }
 
-  def admitRead(spark: SparkSession, name: TableIdentifier, location: String, generation: String): Long = {
+  def admitRead(
+      spark: SparkSession,
+      name: TableIdentifier,
+      location: String,
+      generation: String
+  ): (Long, MvProjectionSource.PublishedSnapshot) = {
     val path = anchor(spark, name)
       .filter(_.toString == location)
       .getOrElse(unavailable(name, "invalid temporal publication location"))
     val row = TemporalFence.read(path).getOrElse(unavailable(name, "temporal fence is absent"))
     if (!row._2.readable || row._2.generation != generation)
       unavailable(name, s"generation $generation is not readable (${row._2.phase})")
-    val gen = Generation(generation, row._2.binding)
-    if (
-      withZone(spark, gen)(scoped => receipt(scoped, name, gen)) != row._2.receipt ||
-      !TemporalFence.read(path).contains(row)
-    )
+    val gen               = Generation(generation, row._2.binding)
+    val (proof, snapshot) = withZone(spark, gen)(scoped => receipt(scoped, name, gen))
+    if (proof != row._2.receipt || !TemporalFence.read(path).contains(row))
       unavailable(name, "published generation no longer matches its committed state")
-    row._1
+    row._1 -> snapshot
   }
 
   def checkRead(location: String, generation: String, revision: Long): Unit = {
@@ -119,13 +122,66 @@ private[spark] object TemporalLifecycle {
   }
 
   def rejectManagedSources(plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan): Unit = {
-    if (
-      plan
-        .collectWithSubqueries { case v: org.apache.spark.sql.catalyst.plans.logical.View => v }
-        .exists(v => v.desc.properties.get(Marker).exists(gen => !mayAccess(gen)))
-    )
+    if (readGenerations(plan).nonEmpty)
       throw new IllegalStateException("OPENIVM_TEMPORAL_UNAVAILABLE temporal views are not managed sources")
   }
+
+  final case class ReadGeneration(relation: String, generation: String, location: String, revision: Long) {
+    def check(): Unit = checkRead(location, generation, revision)
+  }
+
+  val DependencyProperty = MvProjectionSource.TemporalSourceProperty
+  private val json       = new com.fasterxml.jackson.databind.ObjectMapper()
+
+  def readGenerations(plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan): Seq[ReadGeneration] =
+    plan
+      .collectWithSubqueries {
+        case read: org.openivm.spark.analyzer.TemporalRead           => Seq(read.guard)
+        case read: org.openivm.spark.analyzer.TemporalDependencyRead => read.guards
+      }
+      .flatten
+      .distinct
+
+  def dependencyProperties(plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan): Map[String, String] = {
+    val refs = readGenerations(plan)
+    if (refs.isEmpty) Map.empty
+    else {
+      val encoded = json.createObjectNode()
+      refs.sortBy(_.relation).foreach { ref =>
+        if (encoded.has(ref.relation) && encoded.get(ref.relation).asText() != ref.generation)
+          throw new IllegalStateException("OPENIVM_TEMPORAL_UNAVAILABLE inconsistent source generations")
+        encoded.put(ref.relation, ref.generation)
+      }
+      Map(DependencyProperty -> json.writeValueAsString(encoded))
+    }
+  }
+
+  private def dependencyRefs(properties: Map[String, String]): Seq[(String, String)] =
+    properties.get(DependencyProperty).toSeq.flatMap { encoded =>
+      val value = json.readTree(encoded)
+      require(value.isObject && value.size() > 0, "OPENIVM_TEMPORAL_UNAVAILABLE invalid source generations")
+      val fields  = value.fields()
+      val entries = Vector.newBuilder[(String, String)]
+      while (fields.hasNext) {
+        val field = fields.next()
+        require(field.getValue.isTextual, "OPENIVM_TEMPORAL_UNAVAILABLE invalid source generation")
+        entries += field.getKey -> field.getValue.asText()
+      }
+      entries.result().sortBy(_._1)
+    }
+
+  def dependencyKeys(spark: SparkSession, properties: Map[String, String]): Seq[String] =
+    dependencyRefs(properties).map { case (key, _) => metaName(spark.sessionState.sqlParser.parseTableIdentifier(key)) }
+
+  def admitDependencies(spark: SparkSession, properties: Map[String, String]): Seq[ReadGeneration] =
+    dependencyRefs(properties).map { case (key, generation) =>
+      val name  = spark.sessionState.sqlParser.parseTableIdentifier(key)
+      val props = catalogProps(spark, name)
+      if (!props.get(Marker).contains(generation)) unavailable(name, "upstream temporal generation changed")
+      val location      = props.getOrElse(Anchor, "")
+      val (revision, _) = admitRead(spark, name, location, generation)
+      ReadGeneration(key, generation, location, revision)
+    }
 
   private def managed(spark: SparkSession, name: TableIdentifier): MvMetadata =
     MvCatalog.lookupForRelation(spark, name).getOrElse(unavailable(name, "managed metadata is missing"))
@@ -136,7 +192,11 @@ private[spark] object TemporalLifecycle {
     rows.head.getDate(1).toLocalDate
   }
 
-  private def mvReceipt(spark: SparkSession, name: TableIdentifier, gen: Generation): String = {
+  private def mvReceipt(
+      spark: SparkSession,
+      name: TableIdentifier,
+      gen: Generation
+  ): (String, MvProjectionSource.PublishedSnapshot) = {
     val meta = managed(spark, name)
     val key  = if (isInternal(name)) Internal else Marker
     require(meta.properties.get(key).contains(gen.id), s"Changed temporal ownership for ${sqlIdent(name)}")
@@ -160,25 +220,35 @@ private[spark] object TemporalLifecycle {
       sha(meta.properties.getOrElse(BoundSql, "")),
       consumed.mkString("|"),
       seeded.mkString("|")
-    ).mkString("\n")
+    ).mkString("\n") -> MvProjectionSource.PublishedSnapshot(
+      log.dataPath.toString,
+      snapshot.metadata.id,
+      snapshot.version
+    )
   }
 
-  private def receipt(spark: SparkSession, name: TableIdentifier, gen: Generation): String = {
+  private def receipt(
+      spark: SparkSession,
+      name: TableIdentifier,
+      gen: Generation
+  ): (String, MvProjectionSource.PublishedSnapshot) = {
     val log = DeltaTableVersion
       .deltaLogOption(spark, sqlIdent(gen.clock))
       .filter(_.tableExists)
       .getOrElse(unavailable(name, "clock Delta table is missing"))
-    val snapshot = log.update()
+    val snapshot             = log.update()
+    val helper               = mvReceipt(spark, gen.helper, gen)._1
+    val (visible, published) = mvReceipt(spark, name, gen)
     require(snapshot.metadata.configuration.get(Internal).contains(gen.id), "Changed temporal clock ownership")
     sha(
       Seq(
         snapshot.metadata.id,
         snapshot.version.toString,
         spark.sessionState.catalog.getTableMetadata(name).viewText.getOrElse(""),
-        mvReceipt(spark, gen.helper, gen),
-        mvReceipt(spark, name, gen)
+        helper,
+        visible
       ).mkString("\n")
-    )
+    ) -> published
   }
 
   private def qualified(spark: SparkSession, name: TableIdentifier): TableIdentifier =
@@ -261,7 +331,7 @@ private[spark] object TemporalLifecycle {
             temporalUserSql = Some(cmd.originalQueryText)
           )
           .run(scoped)
-        val state = receipt(scoped, target, gen)
+        val state = receipt(scoped, target, gen)._1
         val revision = TemporalFence
           .read(directory)
           .filter(_._2 == pending)
@@ -310,7 +380,7 @@ private[spark] object TemporalLifecycle {
       val props = catalogProps(scoped, name)
       if (
         !props.get(Marker).contains(gen.id) || !props.get(Anchor).contains(path.toString) ||
-        receipt(scoped, name, gen) != row.receipt || TemporalFence.read(path) != Some(entry._2)
+        receipt(scoped, name, gen)._1 != row.receipt || TemporalFence.read(path) != Some(entry._2)
       )
         unavailable(name, "completed generation no longer matches its published state")
       val owned        = Seq(name, gen.helper)
@@ -318,7 +388,7 @@ private[spark] object TemporalLifecycle {
       val writes = owned.flatMap(view => mvLockKeys(scoped, view, MvCatalog.lookupForRelation(scoped, view))) :+
         metaName(gen.clock)
       RefreshMutex.withLocks(dependencies.flatMap(_._2._1), writes) {
-        if (TemporalFence.read(path) != Some(entry._2) || receipt(scoped, name, gen) != row.receipt)
+        if (TemporalFence.read(path) != Some(entry._2) || receipt(scoped, name, gen)._1 != row.receipt)
           unavailable(name, "generation changed while acquiring dependency locks")
         dependencies.foreach { case (view, (_, deps)) =>
           validateUpstreamMvDependenciesUnderLock(scoped, view, deps)
@@ -328,14 +398,25 @@ private[spark] object TemporalLifecycle {
     }
   }
 
+  def validatePublishedTarget(spark: SparkSession, meta: MvMetadata): Unit = {
+    meta.properties.get(Marker).filterNot(mayAccess).foreach { generation =>
+      val name  = qualified(spark, meta.name)
+      val props = catalogProps(spark, name)
+      if (!props.get(Marker).contains(generation)) unavailable(name, "temporal publication marker changed")
+      admitRead(spark, name, props.getOrElse(Anchor, ""), generation)
+    }
+  }
+
   def refresh(spark: SparkSession, cmd: RefreshMaterializedViewCommand): Option[Seq[Row]] = {
     if (owner.value.nonEmpty) return None
     val target = qualified(spark, cmd.name)
     if (isInternal(target)) unavailable(target, "private temporal helper")
     withComplete(spark, target) { (scoped, gen, entry) =>
       validateClockMode(scoped, target)
-      if (cmd.sourceVersionAdvance.nonEmpty || cmd.policyChange.nonEmpty || cmd.expectedQueryHash.nonEmpty)
-        unavailable(target, "only ordinary temporal REFRESH is supported")
+      if (cmd.sourceVersionAdvance.nonEmpty || cmd.policyChange.nonEmpty)
+        unavailable(target, "temporal REFRESH cannot change policy or advance source pins")
+      val bound = cmd.copy(name = target)
+      bound.expectedQueryHash.foreach(hash => bound.guardedTargetId(scoped, managed(scoped, target), hash))
       val (directory, previous) = entry
       val pending               = previous._2.copy(token = token(), phase = "pending")
       TemporalFence.write(directory, Some(previous), pending)
@@ -347,12 +428,12 @@ private[spark] object TemporalLifecycle {
       afterClockPublish.value()
       RefreshMaterializedViewCommand(gen.helper).run(scoped)
       val before      = managed(scoped, target).lastVersion
-      val rows        = cmd.copy(name = target).run(scoped)
+      val rows        = bound.run(scoped)
       val meta        = managed(scoped, target)
       val visibleHead = DeltaTableVersion.requireLatest(scoped, meta.location)
       if (visibleHead != before)
         RefreshPolicyTransition.pinView(scoped, target, meta, scoped.table(sqlIdent(target)).schema, visibleHead)
-      val state = receipt(scoped, target, gen)
+      val state = receipt(scoped, target, gen)._1
       TemporalFence.write(
         directory,
         Some((previous._1 + 1L) -> pending),

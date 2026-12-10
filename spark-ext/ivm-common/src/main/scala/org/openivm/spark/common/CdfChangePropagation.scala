@@ -247,6 +247,6 @@ object CdfChangePropagation {
 
   /** Current Delta `version` of `name`, or `None` if the table cannot be loaded as Delta. */
   def tableLatestVersion(spark: SparkSession, name: String): Option[Long] =
-    DeltaTableVersion.latestOption(spark, name)
+    MvProjectionSource.completedSnapshot(spark, name).map(_.version).orElse(DeltaTableVersion.latestOption(spark, name))
 
 }

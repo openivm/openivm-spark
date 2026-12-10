@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
@@ -54,6 +54,13 @@ private[spark] object CdfCreateSnapshots {
         throw new IllegalStateException(s"CREATE source '${source.name}' no longer resolves to a Delta table")
       }
       val snapshot = log.update()
+      if (source.tracked) MvProjectionSource.completedSnapshot(spark, source.name).foreach { published =>
+        require(
+          published.path == log.dataPath.toString && published.tableId == snapshot.metadata.id &&
+            snapshot.version == published.version && source.version <= published.version,
+          s"OPENIVM_TEMPORAL_UNAVAILABLE ${source.name}: CREATE snapshot changed"
+        )
+      }
       if (
         path(log.dataPath.toString) != path(source.dataPath) ||
         snapshot.metadata.id != source.tableId || snapshot.version < source.version
@@ -63,7 +70,12 @@ private[spark] object CdfCreateSnapshots {
 
     def initialRows(spark: SparkSession, plan: LogicalPlan): DataFrame = {
       val frames = sources.map { source =>
-        val raw = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
+        val options = Map("versionAsOf" -> source.version.toString)
+        val temporal =
+          if (source.tracked && MvProjectionSource.completedSnapshot(spark, source.name).nonEmpty)
+            Some(MvProjectionSource.read(spark, source.name, options))
+          else None
+        val raw = temporal.getOrElse(spark.read.format("delta").options(options).load(source.dataPath))
         val indexes = raw.queryExecution.analyzed.collect { case logical: LogicalRelation =>
           logical.relation match {
             case relation: HadoopFsRelation =>
@@ -87,10 +99,12 @@ private[spark] object CdfCreateSnapshots {
           !schemaChanged || MvProjectionSource.isProjection(spark, source.name),
           s"CREATE source '${source.name}' schema changed while capturing its snapshot"
         )
-        source.name -> MvProjectionSource.project(
-          raw,
-          source.schema,
-          names = MvProjectionSource.outputNames(spark, source.name)
+        source.name -> temporal.getOrElse(
+          MvProjectionSource.project(
+            raw,
+            source.schema,
+            names = MvProjectionSource.outputNames(spark, source.name)
+          )
         )
       }.toMap
       val used = scala.collection.mutable.Set.empty[String]
@@ -109,12 +123,15 @@ private[spark] object CdfCreateSnapshots {
         Project(columns, replacement)
       }
       def bind(current: LogicalPlan): LogicalPlan = current match {
-        case view: View if MvProjectionSource.isProjection(view) =>
-          val identifier = view.desc.identifier
+        case node if MvProjectionSource.projection(node).isDefined =>
+          MvProjectionSource.publication(node).foreach(_.checkPublication())
+          val identifier = MvProjectionSource.projection(node).get.desc.identifier
           val name       = identifier.database.fold(identifier.table)(db => s"$db.${identifier.table}")
           val matches    = sources.filter(_.name.equalsIgnoreCase(name))
           require(matches.size == 1, s"CREATE public projection '$name' has no unique source snapshot")
-          replace(view, matches.head)
+          val bound = replace(node, matches.head)
+          if (MvProjectionSource.publication(node).isDefined) bound
+          else MvProjectionSource.barrier(node).fold(bound)(_.guardPublication(bound))
         case logical: LogicalRelation =>
           val matches = logical.relation match {
             case relation: HadoopFsRelation =>
@@ -181,6 +198,13 @@ private[spark] object CdfCreateSnapshots {
           throw new IllegalStateException(s"Recovered CREATE source '$name' no longer resolves to a Delta table")
         }
         val snapshot = log.update()
+        if (tracked) MvProjectionSource.completedSnapshot(spark, name).foreach { published =>
+          require(
+            published.path == log.dataPath.toString && published.tableId == snapshot.metadata.id &&
+              snapshot.version == published.version && version <= published.version,
+            s"OPENIVM_TEMPORAL_UNAVAILABLE ${name}: CREATE snapshot changed"
+          )
+        }
         require(
           path(log.dataPath.toString) == path(node.get("path").asText()) &&
             snapshot.metadata.id == node.get("tableId").asText() && version >= 0L && snapshot.version >= version &&
@@ -235,6 +259,13 @@ private[spark] object CdfCreateSnapshots {
         throw new IllegalStateException(s"CREATE source '$name' has no readable Delta log")
       }
       val snapshot = log.update()
+      MvProjectionSource.completedSnapshot(spark, name).foreach { published =>
+        require(
+          published.path == log.dataPath.toString && published.tableId == snapshot.metadata.id &&
+            snapshot.version == published.version && snapshot.version <= published.version,
+          s"OPENIVM_TEMPORAL_UNAVAILABLE ${name}: CREATE snapshot changed"
+        )
+      }
       require(snapshot.version >= 0L, s"CREATE source '$name' has no committed Delta snapshot")
       val sourcePins = pins.filter(_.emitsResolved == name)
       sourcePins.foreach { pin =>
