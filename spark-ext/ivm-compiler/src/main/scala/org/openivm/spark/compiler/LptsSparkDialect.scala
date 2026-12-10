@@ -317,18 +317,24 @@ object LptsSparkDialect {
     }
 
   private val NativeBuiltinQualifier =
-    """(?i)(?:"system"|system)\s*\.\s*(?:"main"|main)\s*\.\s*(?=(?:[a-z_][a-z0-9_$]*|"[a-z_][a-z0-9_$]*")\s*\()""".r.pattern
+    """(?i)(?:`system`|"system"|system)\s*\.\s*(?:`main`|"main"|main)\s*\.\s*(`[a-z_][a-z0-9_$]*`|"[a-z_][a-z0-9_$]*"|[a-z_][a-z0-9_$]*)(?=\s*\()""".r.pattern
 
   /** DuckDB 2 qualifies bound builtins with its private system catalog. */
   private[compiler] def stripNativeBuiltinQualification(sql: String): String =
-    SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { index =>
+    SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = false, protectDoubleQuotes = false) { index =>
       var before = index - 1
       while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
       val boundary = (index == 0 || !(sql.charAt(index - 1).isLetterOrDigit ||
         sql.charAt(index - 1) == '_' || sql.charAt(index - 1) == '$')) &&
         (before < 0 || sql.charAt(before) != '.')
       val matcher = NativeBuiltinQualifier.matcher(sql).region(index, sql.length)
-      if (boundary && matcher.lookingAt()) Some(matcher.end() -> "") else None
+      if (boundary && matcher.lookingAt()) {
+        val name = matcher.group(1).stripPrefix("`").stripSuffix("`").stripPrefix("\"").stripSuffix("\"")
+        Some(matcher.end() -> name)
+      } else if (sql.charAt(index) == '`') {
+        val end = SparkFunctionShimSql.consumeBacktickQuoted(sql, index)
+        Some(end -> sql.substring(index, end))
+      } else None
     }
 
   private val NativeMainTrim = """(?i)main\s*\.\s*(`trim`|trim)\s*(?=\()""".r.pattern

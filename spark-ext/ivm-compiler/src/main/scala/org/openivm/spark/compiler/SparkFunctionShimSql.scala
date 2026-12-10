@@ -1963,7 +1963,7 @@ private[compiler] object SparkFunctionShimSql {
     sql.length
   }
 
-  private def consumeBacktickQuoted(sql: String, start: Int): Int = {
+  private[compiler] def consumeBacktickQuoted(sql: String, start: Int): Int = {
     var i = start + 1
     while (i < sql.length) {
       if (sql.charAt(i) == '`') {

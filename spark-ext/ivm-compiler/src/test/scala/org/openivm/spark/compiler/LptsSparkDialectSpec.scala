@@ -281,6 +281,24 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
   }
 
   describe("DuckDB system builtin qualification") {
+    it("unqualifies native Spark-dialect builtins while preserving other quoted identifiers") {
+      val query = """SELECT `system`.`main`.`max`(x) OVER (), `system`.`main`.`count_star`(),
+        |`system`.main.`__openivm_spark_expression`('id', NULL, x),
+        |other.`system`.`main`.`max`(x), `contains system.main.sum(x)`,
+        |'`system`.`main`.`max`(x)' FROM t""".stripMargin
+      val translated = LptsSparkDialect.translate(query)
+      translated should include("SELECT max(x) OVER (), COUNT(*)")
+      translated should include("__openivm_spark_expression('id', NULL, x)")
+      translated should include("other.`system`.`main`.`max`(x), `contains system.main.sum(x)`")
+      translated should include("'`system`.`main`.`max`(x)'")
+      LptsSparkDialect.translate(translated) shouldBe translated
+
+      val marker     = new SparkExpressionMarker(opaque = true)
+      val expression = marker.encode(Seq("x"), SparkExpressionMarker.Text)(args => s"upper(${args.head})")
+      val qualified  = expression.replace("__openivm_spark_expression", "`system`.`main`.`__openivm_spark_expression`")
+      marker.restore(LptsSparkDialect.translate(qualified)) shouldBe "upper(x)"
+    }
+
     it("unqualifies function calls without changing literals, comments, columns, or other catalogs") {
       val sql = """SELECT "system".main.sum(x), system."main".count_star(),
         |"system".main.__openivm_spark_expression('id', NULL, x),
