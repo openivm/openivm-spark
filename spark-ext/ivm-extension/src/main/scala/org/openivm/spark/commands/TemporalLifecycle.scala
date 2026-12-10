@@ -85,6 +85,11 @@ private[spark] object TemporalLifecycle {
       table.equalsIgnoreCase(s"eligible_${gen}__ivm_data")
   )
 
+  def verifyUnmarkedRead(spark: SparkSession, name: TableIdentifier): Unit = {
+    if (owner.value.isEmpty && anchor(spark, name).flatMap(TemporalFence.read).exists(_._2.phase != "removed"))
+      unavailable(name, "reserved temporal publication marker is missing")
+  }
+
   def admitRead(spark: SparkSession, name: TableIdentifier, location: String, generation: String): Long = {
     val path = anchor(spark, name)
       .filter(_.toString == location)

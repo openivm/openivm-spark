@@ -2,7 +2,7 @@ package org.openivm.spark.analyzer
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.{InternalRow, TableIdentifier}
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, UnaryNode, View}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -29,6 +29,18 @@ private[spark] final class TemporalReadGuard(session: SparkSession) extends Rule
         val anchor     = view.desc.properties.getOrElse(TemporalLifecycle.Anchor, "")
         val revision   = TemporalLifecycle.admitRead(session, view.desc.identifier, anchor, generation)
         TemporalRead(view, anchor, generation, revision)
+      case view: View if !view.isTempView && !view.desc.properties.contains(TemporalLifecycle.Marker) =>
+        TemporalLifecycle.verifyUnmarkedRead(session, view.desc.identifier)
+        view
+      case alias: SubqueryAlias
+          if alias.identifier.qualifier.nonEmpty &&
+            !alias.child.isInstanceOf[TemporalRead] && !alias.child.isInstanceOf[View] =>
+        val qualifier = alias.identifier.qualifier
+        TemporalLifecycle.verifyUnmarkedRead(
+          session,
+          TableIdentifier(alias.identifier.name, qualifier.lastOption, qualifier.dropRight(1).lastOption)
+        )
+        alias
     }
 }
 

@@ -460,3 +460,104 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
 
 class SparkExpressionCompositionCdfSpec       extends SparkExpressionCompositionScenarios with CdfMode
 class SparkExpressionCompositionInterceptSpec extends SparkExpressionCompositionScenarios with InterceptMode
+
+class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") with CdfMode {
+  import java.time.Instant
+
+  import org.openivm.spark.commands.TemporalLifecycle
+
+  override protected def extraSparkConf: Map[String, String] =
+    Map("spark.sql.session.timeZone" -> "America/Los_Angeles", "spark.openivm.stateSync.async.enabled" -> "false")
+
+  it("refreshes a private clock and helper before the public CDF repair and quarantines interruptions") {
+    val mv                           = "default.rolling_date_mv"
+    val zoneKey                      = "spark.sql.session.timeZone"
+    def run(statement: String): Unit = { sql(statement).collect(); () }
+    def at[A](instant: String)(body: => A): A =
+      TemporalLifecycle.currentInstant.withValue(() => Instant.parse(instant))(body)
+    val before = "2026-02-01T07:30:00Z"
+    val after  = "2026-02-01T08:30:00Z"
+
+    Seq("rolling_date_live", "rolling_date_gone").foreach { source =>
+      run(s"CREATE TABLE $source (id INT, eventtime TIMESTAMP, ym STRING, payload STRING) USING DELTA")
+    }
+    run("""INSERT INTO rolling_date_live VALUES
+      | (1, TIMESTAMP '2026-01-31 12:00:00', '202601', 'stable'),
+      | (2, TIMESTAMP '2026-01-31 12:00:00', '202508', 'expires'),
+      | (3, TIMESTAMP '2026-02-01 00:00:00', '202602', 'enters')""".stripMargin)
+    run("""INSERT INTO rolling_date_gone VALUES
+      | (4, TIMESTAMP '2026-01-30 08:00:00', '202601', 'deleted')""".stripMargin)
+    def lower(a: String): String =
+      s"(TRUE) AND (CAST($a.ym AS STRING) RLIKE '^[0-9]{6}$$' AND " +
+        s"CAST($a.ym AS STRING) >= DATE_FORMAT(ADD_MONTHS(CURRENT_DATE(), -5), 'yyyyMM') AND " +
+        s"CAST($a.ym AS STRING) <= DATE_FORMAT(CURRENT_DATE(), 'yyyyMM')) AND " +
+        s"($a.ym >= DATE_FORMAT(DATE_SUB(CURRENT_DATE(), 179), 'yyyyMM') AND " +
+        s"$a.eventtime >= CAST(DATE_SUB(CURRENT_DATE(), 179) AS TIMESTAMP) AND " +
+        s"$a.eventtime < CAST(DATE_ADD(CURRENT_DATE(), 1) AS TIMESTAMP))"
+    val query = s"""WITH source_rows AS (
+      |  SELECT s.id, s.eventtime, s.payload
+      |  FROM `default`.`rolling_date_live` AS s
+      |  WHERE ${lower("s")}
+      |), upsert_payload_rows AS (SELECT * FROM source_rows),
+      |upsert_candidates AS (SELECT * FROM upsert_payload_rows),
+      |change_candidates AS (
+      |  SELECT * FROM upsert_candidates
+      |  UNION ALL
+      |  SELECT d.id, d.eventtime, d.payload
+      |  FROM `default`.`rolling_date_gone` AS d
+      |  WHERE ${lower("d")}
+      |),
+      |daily_winners AS (
+      |  SELECT id, WINDOW(eventtime, '1 day') AS event_day, MAX_BY(payload, eventtime) AS winner
+      |  FROM change_candidates
+      |  GROUP BY id, WINDOW(eventtime, '1 day')
+      |)
+      |SELECT id, event_day, winner FROM daily_winners""".stripMargin
+    def create(): Unit = at(before) {
+      run(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    def parity(day: String): Unit = {
+      val oracle = "rolling_date_oracle"
+      val fixed  = query.replace("CURRENT_DATE()", s"DATE '$day'")
+      run(s"DROP TABLE IF EXISTS $oracle")
+      run(s"CREATE TABLE $oracle USING DELTA AS $fixed")
+      val actual   = spark.table(mv)
+      val expected = spark.table(oracle)
+      actual.schema shouldBe expected.schema
+      expected.take(1).nonEmpty shouldBe true
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    }
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    def meta = MvCatalog.lookupForRelation(spark, id).get
+    create()
+    meta.querySql shouldBe query
+    parity("2026-01-31")
+    val generation = meta.properties(TemporalLifecycle.Marker)
+    spark.conf.set(zoneKey, "UTC")
+    try at(after) { run(s"REFRESH MATERIALIZED VIEW $mv") }
+    finally spark.conf.set(zoneKey, "America/Los_Angeles")
+    parity("2026-02-01")
+    at(before) { run(s"REFRESH MATERIALIZED VIEW $mv") }
+    parity("2026-01-31")
+    run(s"DROP MATERIALIZED VIEW $mv")
+    spark.catalog.tableExists(s"${TemporalLifecycle.PrivateNamespace}.eligible_$generation") shouldBe false
+    spark.catalog.tableExists(s"${TemporalLifecycle.PrivateNamespace}.clock_$generation") shouldBe false
+
+    create()
+    meta.properties(TemporalLifecycle.Marker) should not be generation
+    val existing = spark.table(mv)
+    existing.collect().nonEmpty shouldBe true
+    val failure = intercept[Exception] {
+      TemporalLifecycle.afterClockPublish.withValue(() => throw new IllegalStateException("injected clock failure")) {
+        at(after) { run(s"REFRESH MATERIALIZED VIEW $mv") }
+      }
+    }
+    failure.getMessage should include("injected clock failure")
+    intercept[Exception](run(s"SELECT * FROM $mv")).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
+    intercept[Exception](existing.collect()).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
+    intercept[Exception](at(after) { run(s"REFRESH MATERIALIZED VIEW $mv") }).getMessage should include(
+      "OPENIVM_TEMPORAL_UNAVAILABLE"
+    )
+  }
+}
