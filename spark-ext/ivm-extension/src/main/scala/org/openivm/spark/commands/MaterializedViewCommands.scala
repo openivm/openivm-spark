@@ -77,7 +77,7 @@ import org.openivm.spark.compiler.{
   SparkTimeTravelSql
 }
 import org.openivm.spark.insights.OpenIvmInsightsBroker
-import org.openivm.spark.optimizer.{RankLimitBeforeLookups, SharedMaxByAggregateRule}
+import org.openivm.spark.optimizer.{DistinctCountPredicates, RankLimitBeforeLookups, SharedMaxByAggregateRule}
 import org.openivm.spark.streaming.{
   StreamingInsightEvents,
   StreamingLifecycleSettings,
@@ -3995,6 +3995,9 @@ case class CreateMaterializedViewCommand(
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
       spark.sql(viewBodySql).queryExecution.analyzed
     }
+    val initialCountPlan =
+      if (DistinctCountPredicates.enabled(spark)) DistinctCountPredicates.rewrite(physicalInitialPlan)
+      else physicalInitialPlan
     val calendarCreateWitness =
       if (
         !forceFull && effectiveRefreshType == RefreshTypeCode.FullRefresh && qualNames.size == 1 &&
@@ -4409,9 +4412,20 @@ case class CreateMaterializedViewCommand(
                 }
                 if (groupedInitial.isEmpty) cdfCreateSnapshots.foreach { snapshots =>
                   val temp = "openivm_cdf_initial_" + UUID.randomUUID().toString.replace("-", "")
-                  snapshots.initialRows(spark, physicalInitialPlan).createOrReplaceTempView(temp)
+                  snapshots.initialRows(spark, initialCountPlan).createOrReplaceTempView(temp)
                   cdfInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
+                }
+                if (groupedInitial.isEmpty && (initialCountPlan ne physicalInitialPlan)) {
+                  if (cdfInitialView.isEmpty) {
+                    val temp = "openivm_initial_count_" + UUID.randomUUID().toString.replace("-", "")
+                    org.apache.spark.sql.openivm.StreamingDatasetAccess
+                      .ofRows(spark, initialCountPlan)
+                      .createOrReplaceTempView(temp)
+                    cdfInitialView = Some(temp)
+                    initialQuery = s"SELECT * FROM `$temp`"
+                  }
+                  profile.appendStep("create_distinct_count_predicates", "", 0L)
                 }
                 val ctasStmtKind = RefreshPerf.classify(dataWriteSql, "")
                 val loadShape    = CreateLoadShape.parallelismDetail(spark)
@@ -7165,8 +7179,10 @@ case class RefreshMaterializedViewCommand(
                         ) {
                           withPlanTimeBroadcastDisabled {
                             val original = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
-                            val df       = RankLimitBeforeLookups(spark, original)
-                            if (df ne original) profile.appendStep("full_refresh_lookup_rank_limit", "", 0L)
+                            val ranked   = RankLimitBeforeLookups(spark, original)
+                            if (ranked ne original) profile.appendStep("full_refresh_lookup_rank_limit", "", 0L)
+                            val df = DistinctCountPredicates(spark, ranked)
+                            if (df ne ranked) profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
                             val writer = df.write.format("delta").mode("overwrite")
                             val schemaChange = policyChange.nonEmpty &&
                               !DataType.equalsIgnoreNullability(
