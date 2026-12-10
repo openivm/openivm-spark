@@ -12,6 +12,7 @@ import scala.util.control.NonFatal
 
 import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.openivm.spark.common._
 
@@ -217,8 +218,9 @@ private[spark] object TemporalLifecycle {
       unavailable(target, "generation already reserved; use explicit DROP for a completed generation")
     }
     if (cmd.refreshPolicy != RefreshPolicy.IncrementalStrict) return None
-    val gen   = Generation(token(), spark.sessionState.conf.sessionLocalTimeZone)
-    val bound = TemporalEligibility.bind(cmd.originalQueryText, sqlIdent(gen.clock), sqlIdent(gen.helper))
+    val creationZone = DateTimeUtils.getZoneId(spark.sessionState.conf.sessionLocalTimeZone).getId
+    val gen          = Generation(token(), creationZone)
+    val bound        = TemporalEligibility.bind(cmd.originalQueryText, sqlIdent(gen.clock), sqlIdent(gen.helper))
     if (bound.isEmpty) return None
     validateClockMode(spark, target)
     if (cmd.orReplace) unavailable(target, "temporal CREATE OR REPLACE is unsupported")

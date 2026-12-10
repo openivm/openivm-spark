@@ -7,6 +7,8 @@ import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, UnaryNode, View}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.openivm.spark.commands.TemporalLifecycle
 import org.openivm.spark.common.FeatureGate
 
@@ -71,5 +73,22 @@ private[spark] object TemporalReadStrategy extends SparkStrategyCompat {
     case TemporalRead(child, anchor, generation, revision) =>
       TemporalReadExec(planLater(child), anchor, generation, revision) :: Nil
     case _ => Nil
+  }
+}
+
+private[spark] object TemporalCacheGuard extends Rule[LogicalPlan] {
+  private def includesTemporalRead(plan: SparkPlan): Boolean = plan.exists {
+    case _: TemporalReadExec             => true
+    case adaptive: AdaptiveSparkPlanExec => includesTemporalRead(adaptive.inputPlan)
+    case _                               => false
+  }
+
+  override def apply(plan: LogicalPlan): LogicalPlan = {
+    val temporalCaches = plan.collectWithSubqueries {
+      case cached: InMemoryRelation if includesTemporalRead(cached.cacheBuilder.cachedPlan) => cached
+    }
+    if (temporalCaches.nonEmpty)
+      throw new IllegalStateException("OPENIVM_TEMPORAL_UNAVAILABLE persisted Spark results are not temporal reads")
+    plan
   }
 }

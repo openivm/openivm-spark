@@ -555,6 +555,9 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
 
     create()
     meta.properties(TemporalLifecycle.Marker) should not be generation
+    val persisted = spark.table(mv).cache()
+    try intercept[Exception](persisted.collect()).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
+    finally persisted.unpersist()
     val existing = spark.table(mv)
     existing.collect().nonEmpty shouldBe true
     val failure = intercept[Exception] {
