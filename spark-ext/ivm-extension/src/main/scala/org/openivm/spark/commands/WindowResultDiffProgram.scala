@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.SparkRefreshRewriter.RecomputeSnapshot
+
 /** Native result-diff window programs rewritten as whole-target recomputes.
   *
   * When the native compiler cannot prove which source columns determine a window's
@@ -26,7 +28,7 @@ package org.openivm.spark.commands
 private[commands] object WindowResultDiffProgram {
 
   private case class Scope(
-      affected: Int,
+      affected: (Int, RecomputeSnapshot),
       old: (Int, String),
       current: (Int, String),
       delete: Int
@@ -36,13 +38,20 @@ private[commands] object WindowResultDiffProgram {
   def wholeTarget(statements: Seq[String], view: String, target: String): Option[Seq[String]] =
     scope(statements, view, target).map { plan =>
       statements.indices.flatMap { i =>
-        if (i == plan.affected) None
+        if (i == plan.affected._1) None
         else if (i == plan.old._1) Some(plan.old._2)
         else if (i == plan.current._1) Some(plan.current._2)
         else if (i == plan.delete) Some(s"DELETE FROM $target")
         else Some(statements(i))
       }
     }
+
+  /** Both target writes use the same result-diff key set. */
+  def affectedSnapshot(
+      statements: Seq[String],
+      view: String,
+      target: String
+  ): Option[(Int, RecomputeSnapshot)] = scope(statements, view, target).map(_.affected)
 
   final case class CompositeKeys(index: Int, delete: Int, view: String, columns: Seq[String])
 
@@ -75,7 +84,7 @@ private[commands] object WindowResultDiffProgram {
             .exists(_.toSet == keys.toSet)
         }
         if statements.lift(plan.delete + 1).exists(insert.pattern.matcher(_).matches())
-      } yield CompositeKeys(plan.affected, plan.delete, affected, keys)
+      } yield CompositeKeys(plan.affected._1, plan.delete, affected, keys)
     }
 
   private def scope(statements: Seq[String], view: String, target: String): Option[Scope] = {
@@ -86,15 +95,19 @@ private[commands] object WindowResultDiffProgram {
     def created(sql: String): Option[(String, String)] =
       createRe.findFirstMatchIn(sql).map(m => name(m.group(1)) -> m.group(2))
 
-    val affectedIdx = statements.indices.filter { i =>
-      created(statements(i)).exists { case (viewName, body) =>
-        viewName.equalsIgnoreCase(affected) &&
-        """(?is)^WITH\s+openivm_window_current\s+AS\s*\(""".r.findFirstIn(body).isDefined &&
-        body.contains("openivm_window_previous") && body.contains("EXCEPT ALL") &&
-        """(?is)\)\s*openivm_changed_rows\s*$""".r.findFirstIn(body).isDefined
+    val affectedStages = statements.zipWithIndex.flatMap { case (sql, index) =>
+      created(sql).collect {
+        case (viewName, body)
+            if viewName.equalsIgnoreCase(affected) &&
+              """(?is)^WITH\s+openivm_window_current\s+AS\s*\(""".r.findFirstIn(body).isDefined &&
+              body.contains("openivm_window_previous") && body.contains("EXCEPT ALL") &&
+              """(?is)\)\s*openivm_changed_rows\s*$""".r.findFirstIn(body).isDefined =>
+          index -> RecomputeSnapshot(viewName, body)
       }
     }
-    if (affectedIdx.size != 1) return None
+    if (affectedStages.size != 1) return None
+    val affectedStage = affectedStages.head
+    val affectedIndex = affectedStage._1
 
     // `SELECT * FROM <relation> openivm_target WHERE EXISTS (... openivm_affected_v ...)`, with the
     // EXISTS predicate as the whole top-level WHERE clause.
@@ -130,7 +143,7 @@ private[commands] object WindowResultDiffProgram {
     if (deletes.size != 1) return None
 
     // Only those statements and DROPs may name the key view: nothing else depends on it.
-    val rewritten = Set(affectedIdx.head, oldIdx, newIdx, deletes.head)
+    val rewritten = Set(affectedIndex, oldIdx, newIdx, deletes.head)
     val dropRe    = """(?is)^\s*DROP\s+VIEW\s+IF\s+EXISTS\s+""".r
     if (
       statements.indices.exists { i =>
@@ -138,9 +151,9 @@ private[commands] object WindowResultDiffProgram {
         statements(i).toLowerCase(java.util.Locale.ROOT).contains(affected.toLowerCase(java.util.Locale.ROOT))
       }
     ) return None
-    if (!(affectedIdx.head < oldIdx && oldIdx < deletes.head && newIdx < deletes.head)) return None
+    if (!(affectedIndex < oldIdx && oldIdx < deletes.head && newIdx < deletes.head)) return None
 
-    Some(Scope(affectedIdx.head, oldIdx -> oldSql, newIdx -> newSql, deletes.head))
+    Some(Scope(affectedStage, oldIdx -> oldSql, newIdx -> newSql, deletes.head))
   }
 
   /** Index of the parenthesis closing the one at `open`, skipping quoted text; -1 if unbalanced. */

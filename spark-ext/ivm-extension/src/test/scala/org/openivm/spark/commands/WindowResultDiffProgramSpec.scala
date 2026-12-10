@@ -61,6 +61,20 @@ class WindowResultDiffProgramSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("WindowResultDiffProgram.affectedSnapshot") {
+    it("reuses a result-diff key stage for both writes") {
+      val (index, snapshot) = WindowResultDiffProgram.affectedSnapshot(program, "v", target).get
+      index shouldBe 0
+      snapshot.name shouldBe "openivm_affected_v"
+      program(index) shouldBe s"CREATE OR REPLACE TEMPORARY VIEW ${snapshot.name} AS ${snapshot.body}"
+      WindowResultDiffProgram.affectedSnapshot(
+        program.updated(0, "CREATE OR REPLACE TEMPORARY VIEW openivm_affected_v AS SELECT DISTINCT k FROM d"),
+        "v",
+        target
+      ) shouldBe None
+    }
+  }
+
   describe("WindowResultDiffProgram.compositeKeys") {
     it("recognizes the shared key tuple in both snapshots and the delete") {
       WindowResultDiffProgram.compositeKeys(program, "v", target) shouldBe

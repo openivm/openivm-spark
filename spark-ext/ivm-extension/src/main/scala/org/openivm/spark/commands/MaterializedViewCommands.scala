@@ -9237,6 +9237,19 @@ case class RefreshMaterializedViewCommand(
                     name.table,
                     reuseCdfStages = propagation.requiresMvCdf && !propagation.requiresDmlInterception
                   )
+                else if (
+                  meta.refreshType == RefreshTypeCode.WindowPartition &&
+                  propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
+                  preparedSourceAdvance.isEmpty && !windowStatementFastPath && !windowSuffixSafe &&
+                  boundedRankInsertSql.isEmpty && FeatureGate.windowSnapshotCacheEnabled(spark)
+                )
+                  WindowResultDiffProgram
+                    .affectedSnapshot(
+                      rewrittenSql.map(SparkRefreshRewriter.stripExecutionMarker),
+                      name.table,
+                      sqlIdent(mergeTargetId)
+                    )
+                    .toMap
                 else Map.empty[Int, SparkRefreshRewriter.RecomputeSnapshot]
               val signedGroupApply =
                 if (
@@ -10215,7 +10228,12 @@ case class RefreshMaterializedViewCommand(
                         s"CREATE TABLE $relation USING DELTA AS ${snapshot.body}",
                         idx,
                         sourceIndex = Some(idx),
-                        sourceDispatchRule = "stage-group-recompute-snapshot@1"
+                        sourceDispatchRule =
+                          if (
+                            meta.refreshType == RefreshTypeCode.WindowPartition &&
+                            reusedSnapshots.contains(idx)
+                          ) "stage-window-result-diff-keys@1"
+                          else "stage-group-recompute-snapshot@1"
                       )
                     }
                     executeSqlAt(

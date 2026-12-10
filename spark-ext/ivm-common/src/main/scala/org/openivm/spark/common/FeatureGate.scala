@@ -406,10 +406,9 @@ object FeatureGate {
   /** Reuse stored winners for insert-only terminal rank-one refreshes. */
   val WindowTopOneAppendEnabledKey: String = "spark.openivm.refresh.windowTopOneAppend.enabled"
 
-  /** Cache WINDOW_PARTITION's post-refresh snapshot when the single-pass
-    * `REPLACE WHERE` fallback will consume it twice. Default OFF: eligible raw
-    * signed-cascade programs instead materialize the cascade first and reuse
-    * its positive rows for the target write.
+  /** Cache a WINDOW_PARTITION snapshot when both target writes read the
+    * result-diff key set or a single-pass `REPLACE WHERE` program reads the
+    * new rows twice. Default OFF.
     */
   val WindowSnapshotCacheEnabledKey: String = "spark.openivm.refresh.windowSnapshotCache.enabled"
 
