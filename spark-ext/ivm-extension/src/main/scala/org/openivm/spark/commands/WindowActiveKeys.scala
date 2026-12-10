@@ -93,8 +93,10 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   ): Either[String, (DataFrame, DataFrame)] = try {
     // Prove the key for all occurrences, including unchanged lookups, so both
     // UNION arms and nullable join inputs can be restricted before recomputation.
-    analyze(spark, querySql, sources, sources, projectionGroup = true).flatMap { plan =>
-      val sourceOf = WindowRefreshSources.resolve(spark, sources).get
+    if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
+    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    analyzePlan(root, sourceOf, sources, projectionGroup = true).flatMap { plan =>
       val bySource = plan.arms.groupBy(_.source)
       val active   = plan.arms.filter(a => changed(a.source))
       if (active.map(_.source).toSet != changed || bySource.exists(_._2.size != 1)) Left("ambiguous_source_key")
@@ -109,7 +111,6 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         )
         val keyPlan  = keys.queryExecution.analyzed
         val resolver = spark.sessionState.conf.resolver
-        val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
         def restrict(node: LogicalPlan, mapping: Seq[(String, String)]): LogicalPlan = {
           val terms = mapping.map { case (source, output) =>
             val left  = node.output.filter(a => resolver(a.name, source))
@@ -403,15 +404,21 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       spark: SparkSession,
       querySql: String,
       sources: Seq[String],
-      changedSources: Seq[String],
-      projectionGroup: Boolean = false
+      changedSources: Seq[String]
   ): Either[String, Plan] = {
     if (changedSources.isEmpty) return Left("no_changed_sources")
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
+    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    analyzePlan(root, sourceOf, changedSources, projectionGroup = false)
+  }
 
-    val root = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
-
+  private def analyzePlan(
+      root: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      changedSources: Seq[String],
+      projectionGroup: Boolean
+  ): Either[String, Plan] = {
     // A UNION arm can establish equalities that are false in every other arm.
     // Record the enclosing UNION choices for each operator and source occurrence.
     val leaves    = mutable.ArrayBuffer.empty[(String, LogicalPlan, Map[Int, Int])]
