@@ -660,6 +660,29 @@ private[spark] object SparkExpressionPrepass {
         catch { case _: NotImplementedError => None }
     }
 
+    def stringFieldTransformSeed(f: UnresolvedFunction): Option[String] = f.arguments match {
+      case Seq(_: UnresolvedAttribute, lambda: LambdaFunction) if canTemplate(f) && hasCompleteSpan(f) =>
+        (lambda.arguments, lambda.function) match {
+          case (Seq(variable: UnresolvedNamedLambdaVariable), struct: UnresolvedFunction)
+              if struct.nameParts.size == 1 && struct.nameParts.head.equalsIgnoreCase("named_struct") =>
+            struct.arguments match {
+              case Seq(Literal(name, StringType), cast: Cast)
+                  if name != null && name.toString.nonEmpty && cast.dataType == StringType =>
+                cast.child match {
+                  case field: UnresolvedNamedLambdaVariable
+                      if field.nameParts.size == 2 && normalized(field.nameParts.head) == normalized(
+                        variable.nameParts.head
+                      ) =>
+                    arraySeed(ArrayType(StructType(Seq(StructField(name.toString, StringType)))))
+                  case _ => None
+                }
+              case _ => None
+            }
+          case _ => None
+        }
+      case _ => None
+    }
+
     def quote(name: String): String = "`" + name.replace("`", "``") + "`"
 
     def arraySeries(generator: Expression, outer: Boolean = false): Option[(String, Seq[String])] = {
@@ -904,6 +927,9 @@ private[spark] object SparkExpressionPrepass {
     }
 
     def expressions(expr: Expression, scope: Int): Unit = expr match {
+      case f: UnresolvedFunction if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("transform") =>
+        stringFieldTransformSeed(f).foreach(seed => targets += ((f, GeneratorArray(seed), scope)))
+        f.children.foreach(child => expressions(child, scope))
       case c: Cast if c.dataType.isInstanceOf[ArrayType] && c.child == Literal(null, NullType) =>
         arraySeed(c.dataType).foreach(seed => targets += ((c, GeneratorArray(seed), scope)))
       case f: UnresolvedFunction

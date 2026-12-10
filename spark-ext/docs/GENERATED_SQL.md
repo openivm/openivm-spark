@@ -45,6 +45,9 @@ An inline `NAMED_STRUCT` ranking key may use explicit string, timestamp, and
 decimal casts and same-type `COALESCE` defaults. Spark evaluates those fields,
 including `TRY_CAST` and decimal ordering, from the original expressions.
 Typed NULL arrays in payloads also retain their original Spark array type.
+A single-argument `TRANSFORM` lambda that projects a cast of a struct field
+to a one-field string struct uses Spark's original expression, including its
+null-element and empty-array behavior.
 The compiler expands `MAX_BY(STRUCT(*), ...)` row fields and struct projections
 using the analyzed Spark schema. Direct `MAX(NAMED_STRUCT(...))` and
 `COUNT(DISTINCT NAMED_STRUCT(...))` use native structs for planning when

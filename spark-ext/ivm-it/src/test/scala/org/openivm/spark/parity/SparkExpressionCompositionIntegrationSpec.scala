@@ -16,6 +16,33 @@ abstract class SparkExpressionCompositionScenarios extends IvmParitySpecBase("ex
   }
 
   describe("Composed Spark expression markers") {
+    it("incrementally transforms struct arrays in a max_by payload") {
+      val source = "expr_comp_transform_members_src"
+      val mv     = "expr_comp_transform_members_mv"
+      sql(s"""CREATE TABLE $source
+        |(id INT, g INT, items ARRAY<STRUCT<member_id:INT>>) USING DELTA
+        |""".stripMargin)
+      sql(s"""INSERT INTO $source VALUES
+        |(1, 1, ARRAY(NAMED_STRUCT('member_id', 42), NULL, NAMED_STRUCT('member_id', CAST(NULL AS INT)))),
+        |(2, 2, NULL), (3, 3, ARRAY())""".stripMargin)
+      val query = s"""WITH candidates AS (
+        | SELECT g, id, TRANSFORM(items, x -> NAMED_STRUCT('member', CAST(x.member_id AS STRING))) AS members
+        | FROM $source
+        |) SELECT g, MAX_BY(NAMED_STRUCT('members', members), id) AS winner FROM candidates GROUP BY g
+        |""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val reference = "expr_comp_transform_members_reference"
+      sql(s"CREATE TABLE $reference USING DELTA AS $query")
+      spark.table(mv).schema("winner") shouldBe spark.table(reference).schema("winner")
+      assertMvCorrect(mv, query)
+      sql(s"DELETE FROM $source WHERE id = 1")
+      sql(s"INSERT INTO $source VALUES (4, 2, ARRAY(NAMED_STRUCT('member_id', 7)))")
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv(mv)
+      RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+      assertMvCorrect(mv, query)
+    }
+
     it("incrementally maintains computed struct ranks and typed null array payloads") {
       val source = "expr_comp_computed_rank_src"
       val mv     = "expr_comp_computed_rank_mv"
