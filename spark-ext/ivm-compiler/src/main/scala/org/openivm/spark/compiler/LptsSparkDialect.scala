@@ -18,12 +18,7 @@ object LptsSparkDialect {
     */
   private val NowTsRe = """(?i)now\s*\(\s*\)\s*::\s*timestamp""".r
 
-  /** `"identifier"` — DuckDB double-quoted identifiers. Rewritten to Spark
-    * backtick-quoted identifiers (`` `identifier` ``).
-    * Only matches if the content looks like a SQL identifier (letters, digits,
-    * underscores, dollar signs). Skipped inside single-quoted string literals.
-    */
-  private val DblQuoteIdentRe = """"([a-zA-Z0-9_$]+)"""".r
+  private val DblQuoteIdentRe = """"((?:[^"]|"")*)"""".r
 
   /** `generate_series(` — word-boundary anchored so partial matches
     * (e.g. `my_generate_series(`) are not rewritten.
@@ -749,13 +744,8 @@ object LptsSparkDialect {
     re.replaceAllIn(sql, _ => "AS BIGINT")
   }
 
-  /** Rewrites DuckDB double-quoted identifiers (e.g. `"name"`) to Spark
-    * backtick-quoted identifiers (e.g. `` `name` ``).  Only matches tokens
-    * that contain valid SQL identifier characters; skips occurrences that
-    * appear inside single-quoted SQL string literals.
-    *
-    * This handles openivm/lpts output where DuckDB reserved words used as
-    * column names (like `name`, `user`, `value`) are double-quoted.
+  /** Converts DuckDB identifiers to Spark delimiters, preserving the decoded
+    * name and leaving Spark backticks, literals, and comments intact.
     */
   private[compiler] def rewriteDoubleQuotedIdentifiers(sql: String): String =
     SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { i =>
@@ -763,8 +753,10 @@ object LptsSparkDialect {
       else {
         val end = SparkFunctionShimSql.consumeDoubleQuoted(sql, i)
         sql.substring(i, end) match {
-          case DblQuoteIdentRe(name) => Some(end -> s"`$name`")
-          case _                     => None
+          case DblQuoteIdentRe(name) =>
+            val escaped = name.replace("\"\"", "\"").replace("`", "``")
+            Some(end -> s"`$escaped`")
+          case _ => None
         }
       }
     }

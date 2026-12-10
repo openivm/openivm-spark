@@ -121,6 +121,23 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     CatalystSqlParser.parsePlan(spark)
   }
 
+  it should "parse punctuation and escaped identifier delimiters from the native initial-load archive" in {
+    val compiler = OpenIvmCompiler.build()
+    try {
+      val compiled = compiler.compile(
+        CompileRequest(
+          "delimited_initial_load",
+          """SELECT `order-item$id` AS id, `with"quote` AS detail, `with``tick` AS tick FROM src""",
+          Map("src" -> StructType.fromDDL("""`order-item$id` INT, `with"quote` INT, `with``tick` INT"""))
+        )
+      )
+      compiled.initialLoadSql should include("`order-item$id`")
+      compiled.initialLoadSql should include("""`with"quote`""")
+      compiled.initialLoadSql should include("`with``tick`")
+      CatalystSqlParser.parsePlan(compiled.initialLoadSql)
+    } finally compiler.close()
+  }
+
   it should "give native tuples the same field names in every CASE branch" in {
     val translated = LptsSparkDialect.translate(
       """SELECT COUNT(DISTINCT CASE WHEN keep THEN "system".main."row"(a, b)

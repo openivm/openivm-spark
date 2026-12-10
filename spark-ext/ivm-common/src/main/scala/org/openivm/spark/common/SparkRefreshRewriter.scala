@@ -3139,6 +3139,11 @@ object SparkRefreshRewriter {
     if (pathMap.isEmpty) None
     else pathMap.collectFirst { case (name, path) if name.equalsIgnoreCase(short) => path }
 
+  private val SqlDelimitedIdentifier = """(?:`(?:``|[^`])*+`|"(?:[^"]|"")*+")"""
+  private val SqlColumnIdentifier    = s"(?:$SqlDelimitedIdentifier|[\\w$$]++)"
+  private val SqlColumnList = """\s*+""" + SqlColumnIdentifier +
+    ("""(?:\s*+,\s*+""" + SqlColumnIdentifier + """)*+\s*+""")
+
   /** Transform openivm's `WITH ... INSERT INTO openivm_delta_<view> (cols) SELECT * FROM <lastCte>`
     * tail into a Spark CTAS that materialises the view delta to a per-refresh
     * Delta scratch path:
@@ -3157,27 +3162,21 @@ object SparkRefreshRewriter {
   ): String = {
     val insertRe = ("(?is)\\bINSERT\\s+INTO\\s+(?:`?openivm_delta_" +
       java.util.regex.Pattern.quote(viewLogicalName) +
-      "`?)\\s*+\\(([^)]++)\\)\\s++SELECT\\s++\\*\\s++FROM\\s++(\\w++)\\s*+$").r
+      "`?)\\s*+\\((" + SqlColumnList + ")\\)\\s++SELECT\\s++\\*\\s++FROM\\s++(\\w++)\\s*+$").r
 
     insertRe.findFirstMatchIn(stmt) match {
       case None =>
         rewriteInsertToCtasFallback(stmt, viewLogicalName, viewDeltaPath)
       case Some(m) =>
-        val rawInsertCols = m.group(1).split(",").map(_.trim).toSeq
-        // Normalise DuckDB double-quoted column names ("name") → backtick (`name`)
-        val insertCols = rawInsertCols.map { col =>
-          if (col.startsWith("\"") && col.endsWith("\""))
-            s"`${col.substring(1, col.length - 1)}`"
-          else col
-        }
+        val insertCols  = splitTopLevelCsv(m.group(1)).map(translateNativeIdentifier)
         val lastCteName = m.group(2).trim
         val ctePrefix   = stmt.substring(0, m.start).trim
 
         val cteColRe = ("(?i)\\b" + java.util.regex.Pattern.quote(lastCteName) +
-          "\\s*+\\(([^)]++)\\)\\s++AS\\s++\\(").r
+          "\\s*+\\((" + SqlColumnList + ")\\)\\s++AS\\s++\\(").r
         val cteCols = cteColRe
           .findFirstMatchIn(ctePrefix)
-          .map(_.group(1).split(",").map(_.trim).toSeq)
+          .map(m => splitTopLevelCsv(m.group(1)).map(translateNativeIdentifier))
           .getOrElse(insertCols)
 
         val selectCols = cteCols
@@ -3210,17 +3209,12 @@ object SparkRefreshRewriter {
   ): String = {
     val fallbackRe = ("(?is)^\\s*INSERT\\s+INTO\\s+(?:`?openivm_delta_" +
       java.util.regex.Pattern.quote(viewLogicalName) +
-      "`?)\\s*+\\(([^)]++)\\)\\s++(SELECT\\b.++)$").r
+      "`?)\\s*+\\((" + SqlColumnList + ")\\)\\s++(SELECT\\b.++)$").r
 
     fallbackRe.findFirstMatchIn(stmt) match {
       case None => stmt
       case Some(m) =>
-        val rawInsertCols = m.group(1).split(",").map(_.trim).toSeq
-        val insertCols = rawInsertCols.map { col =>
-          if (col.startsWith("\"") && col.endsWith("\""))
-            s"`${col.substring(1, col.length - 1)}`"
-          else col
-        }
+        val insertCols  = splitTopLevelCsv(m.group(1)).map(translateNativeIdentifier)
         val selectBody  = m.group(2).trim
         val colList     = insertCols.mkString(", ")
         val escapedPath = viewDeltaPath.replace("`", "``")
@@ -3508,20 +3502,18 @@ object SparkRefreshRewriter {
     // Extract user columns from the SIMPLE_PROJECTION apply statement. Older
     // openivm emitted FROM openivm_delta_<view> directly; current openivm first
     // materialises an openivm_net CTE and inserts from that net relation.
-    val insertSelectPrefix = "(?is)\\bINSERT\\s+INTO\\s+openivm_data_" +
-      java.util.regex.Pattern.quote(viewLogicalName) +
-      "\\b\\s+SELECT\\s+(.*?)\\s*\\bFROM\\s+"
-    val selectRes = Seq(
-      (insertSelectPrefix + "(?:`?openivm_delta_" +
-        java.util.regex.Pattern.quote(viewLogicalName) +
-        "`?)").r,
-      (insertSelectPrefix + "(?:`?openivm_net`?)\\b").r
-    )
-
-    val userCols: Seq[String] = selectRes.view.flatMap(_.findFirstMatchIn(stmt)).headOption match {
-      case None    => Nil
-      case Some(m) => splitTopLevelCsv(m.group(1)).map(normalizeColumnRef)
-    }
+    val insertSelectPrefix = (
+      "(?is)^INSERT\\s+INTO\\s+openivm_data_" + java.util.regex.Pattern.quote(viewLogicalName) + "\\s+SELECT\\b"
+    ).r
+    val sourceName = "openivm_net|openivm_delta_" + java.util.regex.Pattern.quote(viewLogicalName)
+    val source     = ("(?is)^FROM\\s+(?:`(?:" + sourceName + ")`|(?:" + sourceName + "))(?=\\s|[,;]|$)").r
+    val userCols = (for {
+      insert <- findTopLevelSqlKeyword(stmt, 0, stmt.length, "INSERT")
+      prefix <- insertSelectPrefix.findPrefixMatchOf(stmt.substring(insert))
+      start = insert + prefix.end
+      from <- findTopLevelSqlKeyword(stmt, start, stmt.length, "FROM")
+      if source.findPrefixMatchOf(stmt.substring(from)).nonEmpty
+    } yield splitTopLevelCsv(stmt.substring(start, from)).map(normalizeColumnRef)).getOrElse(Nil)
 
     if (userCols.isEmpty) return Nil
 
@@ -3859,6 +3851,7 @@ object SparkRefreshRewriter {
           i = consumeSqlBlockComment(sql, i).min(endExclusive)
         case '\'' => i = consumeSqlSingleQuoted(sql, i).min(endExclusive)
         case '"'  => i = consumeSqlDoubleQuoted(sql, i).min(endExclusive)
+        case '`'  => i = skipDelimited(sql, i, '`').min(endExclusive)
         case '('  => depth += 1; i += 1
         case ')'  => depth -= 1; i += 1
         case _ if depth == 0 && startsWithSqlKeyword(sql, i, keyword) => return Some(i)
@@ -4022,13 +4015,16 @@ object SparkRefreshRewriter {
   }
 
   private def normalizeColumnRef(col: String): String = {
-    val token = col.trim
-    if (token.startsWith("`") && token.endsWith("`")) return token
-    val name =
-      if (token.startsWith("\"") && token.endsWith("\"")) token.substring(1, token.length - 1).replace("\"\"", "\"")
-      else token
-    s"`${name.replace("`", "``")}`"
+    val token = translateNativeIdentifier(col.trim)
+    if (token.startsWith("`") && token.endsWith("`")) token else quoteColumnName(token)
   }
+
+  private def translateNativeIdentifier(token: String): String =
+    if (token.length >= 2 && token.startsWith("\"") && token.endsWith("\""))
+      quoteColumnName(token.substring(1, token.length - 1).replace("\"\"", "\""))
+    else token
+
+  private def quoteColumnName(name: String): String = s"`${name.replace("`", "``")}`"
 
   /** Rewrites the AGGREGATE_GROUP+minmax `DELETE FROM <mv> AS openivm_tgt
     * WHERE EXISTS (SELECT 1 FROM (<inner>) AS openivm_aff WHERE <match>)` form
@@ -5032,7 +5028,8 @@ object SparkRefreshRewriter {
   }
 
   private val BareEmptyDeltaInsert =
-    """(?is)^INSERT\s+INTO\s+openivm_delta_\w+\s*(?:\([^)]*\))?\s+SELECT\s+(.+)\s+WHERE\s+FALSE\s*$""".r
+    ("""(?is)^INSERT\s+INTO\s+openivm_delta_\w+\s*(?:\(""" + SqlColumnList +
+      """\))?\s+SELECT\s+(.+)\s+WHERE\s+FALSE\s*$""").r
 
   /** Returns `true` if the compiled openivm SQL contains at least one
     * [[StatementKind.ViewDeltaInsert]] that reads from real staging data
@@ -5218,28 +5215,16 @@ object SparkRefreshRewriter {
             val close = findMatchingCloseParen(stmt, afterUsing)
             if (close < 0) return stmt
             close + 1
-          } else {
-            // Match up to whitespace, but respect backticked identifiers like delta.`<path>`
-            var i          = afterUsing
-            var inBacktick = false
-            while (i < stmt.length && (inBacktick || !Character.isWhitespace(stmt(i)))) {
-              if (stmt(i) == '`') inBacktick = !inBacktick
-              i += 1
-            }
-            i
-          }
+          } else scanSqlTableRef(stmt, afterUsing)
         val source = stmt.substring(afterUsing, srcEnd)
 
         // Parse "[AS] <alias> ON <on-predicate> WHEN <when-body>"
-        val tailRe = """(?is)^\s*(?:AS\s+)?(\w+)\s+ON\s+(.+?)\s+WHEN\s+""".r
-        val tailMatch = tailRe.findFirstMatchIn(stmt.substring(srcEnd)) match {
-          case Some(tm) => tm
-          case None     => return stmt
-        }
+        val tailRe         = """(?is)^\s*(?:AS\s+)?(\w+)\s+ON\s+""".r
+        val tailMatch      = tailRe.findPrefixMatchOf(stmt.substring(srcEnd)).getOrElse(return stmt)
         val usingAlias     = tailMatch.group(1)
-        val onPredicate    = tailMatch.group(2)
-        val onPredicateEnd = srcEnd + tailMatch.end(2)
-        val whenBodyStart  = srcEnd + tailMatch.end - "WHEN ".length
+        val predicateStart = srcEnd + tailMatch.end
+        val whenBodyStart  = findTopLevelSqlKeyword(stmt, predicateStart, stmt.length, "WHEN").getOrElse(return stmt)
+        val onPredicate    = stmt.substring(predicateStart, whenBodyStart)
         val whenBody       = stmt.substring(whenBodyStart)
 
         // Gate 1: NULL-safe predicate is the trigger we care about.
@@ -5256,8 +5241,8 @@ object SparkRefreshRewriter {
         // Match `<alias>.<col>` where col is either an unquoted identifier or
         // a backticked identifier.
         val aliasColRe = ("(?i)\\b" + java.util.regex.Pattern.quote(usingAlias) +
-          "\\s*\\.\\s*(`[^`]+`|\\w+)").r
-        val keyCols = aliasColRe.findAllMatchIn(onPredicate).map(_.group(1)).toList.distinct
+          "\\s*\\.\\s*(" + SqlColumnIdentifier + ")|" + SqlDelimitedIdentifier + "|'(?:''|[^'])*+'").r
+        val keyCols = aliasColRe.findAllMatchIn(onPredicate).flatMap(m => Option(m.group(1))).toList.distinct
         if (keyCols.isEmpty) return stmt
 
         // Build the deduped source.  Wrap the original source in a derived
@@ -5271,9 +5256,8 @@ object SparkRefreshRewriter {
 
         // Rebuild the statement: original head up to USING, dedupedSource,
         // " AS <usingAlias> ON ", onPredicate, trailing.
-        val head     = stmt.substring(0, afterUsing)
-        val trailing = stmt.substring(onPredicateEnd)
-        s"$head$dedupedSource AS $usingAlias ON $onPredicate$trailing"
+        val head = stmt.substring(0, afterUsing)
+        s"$head$dedupedSource AS $usingAlias ON $onPredicate$whenBody"
     }
   }
 

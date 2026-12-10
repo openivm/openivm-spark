@@ -1195,24 +1195,43 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       bagInsert should include("WHERE __openivm_src.__openivm_to_insert > 0")
     }
 
-    it("preserves delimited column names in the SIMPLE_PROJECTION apply statement") {
-      val compiledSql = currentSimpleProjectionInput.replace(
-        "SELECT name, age FROM openivm_net",
-        """SELECT `payload$id`, `with,``tick`, "with""quote" FROM openivm_net"""
-      )
-      val rewritten = SparkRefreshRewriter.rewrite(
-        compiledSql = compiledSql,
-        mvName = mvName,
-        mvLocation = mvLocation,
-        viewLogicalName = viewLogicalName,
-        sourceTempViews = Map("users" -> "openivm_delta_users"),
-        viewDeltaPath = viewDeltaPath,
-        mvVersionBeforeRefresh = Some(42L)
-      )
+    it("preserves delimited SIMPLE_PROJECTION columns in the staging CTAS, net view, and delete MERGE") {
+      val columns       = """`payload$id`, `with,``tick)`, `with"quote`, `label from openivm_net`"""
+      val nativeColumns = columns.replace("""`with"quote`""", """"with""quote"""")
+      val cteColumns    = """`src, payload`, `src``tick)`, `src"quote`, `src label`, weight"""
+      val aliases = """`src, payload` AS `payload$id`, `src``tick)` AS `with,``tick)`, """ +
+        """`src"quote` AS `with"quote`, `src label` AS `label from openivm_net`, weight AS openivm_multiplicity"""
+      val direct = s"""INSERT INTO openivm_delta_mv_r ($nativeColumns, openivm_multiplicity)
+                     |SELECT $columns, openivm_multiplicity FROM memory.main.openivm_delta_users""".stripMargin
+      val cte = s"""WITH incoming ($cteColumns) AS (
+                   |  SELECT $columns, openivm_multiplicity FROM memory.main.openivm_delta_users
+                   |) INSERT INTO openivm_delta_mv_r ($nativeColumns, openivm_multiplicity) SELECT * FROM incoming""".stripMargin
+      val oldStageStart = currentSimpleProjectionInput.indexOf("INSERT INTO openivm_delta_mv_r")
+      val oldStageEnd   = currentSimpleProjectionInput.indexOf(';', oldStageStart)
+      val prefix        = currentSimpleProjectionInput.substring(0, oldStageStart)
+      val apply         = currentSimpleProjectionInput.substring(oldStageEnd).replace("name, age", columns)
 
-      val columns = """`payload$id`, `with,``tick`, `with"quote`"""
-      rewritten.statements(1) should include(s"SELECT $columns,")
-      rewritten.statements(1) should include(s"GROUP BY $columns")
+      Seq(direct -> s"__openivm_placeholder ($columns, openivm_multiplicity)", cte -> s"SELECT $aliases").foreach {
+        case (stage, expectedStage) =>
+          val rewritten = SparkRefreshRewriter.rewrite(
+            compiledSql = prefix + stage + apply,
+            mvName = mvName,
+            mvLocation = mvLocation,
+            viewLogicalName = viewLogicalName,
+            sourceTempViews = Map("users" -> "openivm_delta_users"),
+            viewDeltaPath = viewDeltaPath,
+            mvVersionBeforeRefresh = Some(42L)
+          )
+
+          rewritten.statements should have size 4
+          rewritten.statements.head should include(expectedStage)
+          rewritten.statements(1) should include(s"SELECT $columns,")
+          rewritten.statements(1) should include(s"GROUP BY $columns")
+          val delete = SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(2))
+          delete should include(s"SELECT DISTINCT $columns FROM")
+          delete should include("v.`with,``tick)` IS NOT DISTINCT FROM d.`with,``tick)`")
+          rewritten.statements(3) should include("v.`label from openivm_net`")
+      }
     }
 
     it("recognizes current openivm_net SIMPLE_PROJECTION apply statements") {
