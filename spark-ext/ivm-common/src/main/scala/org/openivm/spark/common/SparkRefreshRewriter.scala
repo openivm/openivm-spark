@@ -3190,18 +3190,24 @@ object SparkRefreshRewriter {
         val cteCols = cteHeaders(ctePrefix)
           .find(header => header.depth == 0 && header.name.equalsIgnoreCase(unquoteSqlIdentifier(lastCteName)))
           .map(header => splitTopLevelCsv(ctePrefix.substring(header.columnsStart, header.columnsEnd)))
-          .map(_.map(translateNativeIdentifier))
-          .getOrElse(insertCols)
-
-        val selectCols = cteCols
-          .zip(insertCols)
-          .map { case (src, tgt) => s"$src AS $tgt" }
-          .mkString(", ")
+          .filter(_.size == insertCols.size)
+        val select = cteCols match {
+          case Some(columns) =>
+            val selectCols = columns
+              .map(translateNativeIdentifier)
+              .zip(insertCols)
+              .map { case (src, tgt) => s"$src AS $tgt" }
+              .mkString(", ")
+            s"SELECT $selectCols FROM $lastCteName"
+          case None =>
+            // INSERT assigns names by position even when the source has only inferred column names.
+            s"SELECT * FROM $lastCteName AS openivm_stage (${insertCols.mkString(", ")})"
+        }
 
         val escapedPath = viewDeltaPath.replace("`", "``")
         s"""CREATE OR REPLACE TABLE delta.`$escapedPath` USING DELTA AS
            |$ctePrefix
-           |SELECT $selectCols FROM $lastCteName""".stripMargin
+           |$select""".stripMargin
     }
   }
 

@@ -3,6 +3,7 @@ package org.openivm.spark.parity
 import java.io.File
 
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, RefreshTypeCode, SparkRefreshRewriter}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
@@ -122,6 +123,29 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
         case Some(mode) => spark.conf.set(defaults, mode)
         case None       => spark.conf.unset(defaults)
       }
+  }
+
+  it("stages INSERT values by position when the final CTE header cannot supply aliases") {
+    val inputs = Seq(
+      "commented" -> "WITH /* stage */ incoming (b, a) AS (SELECT 1, 2)",
+      "inferred"  -> "WITH incoming AS (SELECT 1 AS b, 2 AS a)"
+    )
+    inputs.foreach { case (suffix, input) =>
+      val path = new File(warehouseDir, s"positional-stage-$suffix").getAbsolutePath
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = s"$input INSERT INTO openivm_delta_positional_stage (a, b) SELECT * FROM incoming",
+        mvName = TableIdentifier("positional_stage"),
+        mvLocation = path,
+        viewLogicalName = "positional_stage",
+        sourceTempViews = Map.empty,
+        viewDeltaPath = path
+      )
+      rewritten.statements should have size 1
+      spark.sql(rewritten.statements.head)
+      val rows = spark.read.format("delta").load(path)
+      rows.columns.toSeq shouldBe Seq("a", "b")
+      rows.collect().toSeq shouldBe Seq(org.apache.spark.sql.Row(1, 2))
+    }
   }
 
   it("uses the fallback for an invalid date in a lateral generator under ANSI mode") {
