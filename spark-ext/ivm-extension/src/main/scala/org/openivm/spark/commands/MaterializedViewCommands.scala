@@ -8628,6 +8628,26 @@ case class RefreshMaterializedViewCommand(
                 }
               } else None
 
+            val groupProjectionRepair =
+              if (
+                spark.sparkContext.getConf.getBoolean(
+                  "spark.openivm.refresh.groupProjectionAffectedKeys.enabled",
+                  false
+                ) && cdfCurrentDiffMerge && !meta.usesBackingDataTable
+              ) {
+                val result = WindowActiveKeys.projectionGroup(
+                  spark,
+                  meta.querySql,
+                  meta.sourceTables,
+                  cdfChangeBatches.map(_.baseTable).toSet
+                )
+                val target = spark.table(sqlIdent(mergeTargetId)).schema
+                result.toOption.filter { case (_, replacement) =>
+                  replacement.schema.fields.map(f => f.name -> f.dataType).toSeq ==
+                    target.fields.map(f => f.name -> f.dataType).toSeq
+                }
+              } else None
+
             val groupedWindowRefresh =
               if (
                 FeatureGate.groupedWindowStateEnabled(spark) && meta.refreshType == RefreshTypeCode.WindowPartition &&
@@ -8684,6 +8704,28 @@ case class RefreshMaterializedViewCommand(
               }
               executeSqlAt(write, if (staged) 1 else 0)
               profile.appendStep("distinct_presence", s"append_only=$batchInsertOnly;staged=$staged", 0L)
+            } else if (groupProjectionRepair.nonEmpty) {
+              val (keys, replacement) = groupProjectionRepair.get
+              val suffix              = UUID.randomUUID().toString.replace("-", "_")
+              val affected            = s"openivm_group_keys_$suffix"
+              val current             = s"openivm_group_rows_$suffix"
+              keys.createOrReplaceTempView(affected)
+              sourceSnapshotTempViews += affected
+              replacement.createOrReplaceTempView(current)
+              sourceSnapshotTempViews += current
+              val merge = WindowActiveKeys.keyedReplaceMerge(
+                sqlIdent(mergeTargetId),
+                spark.table(sqlIdent(mergeTargetId)).schema,
+                keys.schema,
+                s"SELECT * FROM ${quoteCol(current)}",
+                affected,
+                keys.columns.toSeq
+              )
+              withPlanTimeBroadcastDisabled {
+                executeSqlAt(merge, 0, sourceIndex = Some(0), sourceDispatchRule = "group-projection-keyed-replace@1")
+              }
+              cascadeProducedChanges = false
+              profile.appendStep("group_projection_affected_keys", "", 0L)
             } else if (groupedWindowRefresh.nonEmpty) {
               val update = groupedWindowRefresh.get
               val select = update.register(); sourceSnapshotTempViews += update.temporaryView

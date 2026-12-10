@@ -85,6 +85,52 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     try analyze(spark, querySql, sources, changedSources)
     catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
 
+  def projectionGroup(
+      spark: SparkSession,
+      querySql: String,
+      sources: Seq[String],
+      changed: Set[String]
+  ): Either[String, (DataFrame, DataFrame)] = try {
+    // Prove the key for all occurrences, including unchanged lookups, so both
+    // UNION arms and nullable join inputs can be restricted before recomputation.
+    analyze(spark, querySql, sources, sources, projectionGroup = true).flatMap { plan =>
+      val sourceOf = WindowRefreshSources.resolve(spark, sources).get
+      val bySource = plan.arms.groupBy(_.source)
+      val active   = plan.arms.filter(a => changed(a.source))
+      if (active.map(_.source).toSet != changed || bySource.exists(_._2.size != 1)) Left("ambiguous_source_key")
+      else {
+        val keys = keysFrame(
+          spark,
+          plan.copy(arms = active),
+          StagingDeltaView.deltaViewName,
+          Set.empty,
+          CdfChangePropagation.SignColumn,
+          CdfChangePropagation.TimestampColumn
+        )
+        val keyPlan  = keys.queryExecution.analyzed
+        val resolver = spark.sessionState.conf.resolver
+        val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+        def restrict(node: LogicalPlan, mapping: Seq[(String, String)]): LogicalPlan = {
+          val terms = mapping.map { case (source, output) =>
+            val left  = node.output.filter(a => resolver(a.name, source))
+            val right = keyPlan.output.filter(a => resolver(a.name, output))
+            require(left.size == 1 && right.size == 1 && left.head.dataType == right.head.dataType)
+            EqualNullSafe(left.head, right.head): Expression
+          }
+          Join(node, keyPlan, LeftSemi, Some(terms.reduce(And(_, _))), JoinHint.NONE)
+        }
+        def scope(node: LogicalPlan): LogicalPlan = sourceOf(node) match {
+          case Some(source) => restrict(node, bySource(source).head.columns)
+          case None         => node.mapChildren(scope)
+        }
+        // Retain the output check as well. A scoped input is not a substitute
+        // for restricting the rows emitted by each set-operation arm.
+        val replacement = restrict(scope(root), plan.keys.map(key => key -> key))
+        Right(keys -> StreamingDatasetAccess.ofRows(spark, replacement))
+      }
+    }
+  } catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
+
   /** Derive repair keys from signed inputs when each window partition determines the key.
     * The key can be a deterministic normalization of a partition. Equality on a preserved
     * join key also bounds changes from a lookup, including one with its own window.
@@ -357,7 +403,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       spark: SparkSession,
       querySql: String,
       sources: Seq[String],
-      changedSources: Seq[String]
+      changedSources: Seq[String],
+      projectionGroup: Boolean = false
   ): Either[String, Plan] = {
     if (changedSources.isEmpty) return Left("no_changed_sources")
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
@@ -384,7 +431,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val internal = operators.map(_._1)
 
     def allowed(node: LogicalPlan): Boolean = node match {
-      case _: Project | _: Filter | _: Sort | _: SubqueryAlias | _: Window | _: Union => true
+      case _: Project | _: Filter | _: Sort | _: SubqueryAlias | _: Union => true
+      case _: Window                                                      => !projectionGroup
+      case _: Distinct                                                    => projectionGroup
       case join: Join => join.joinType == Inner || join.joinType == LeftOuter
       case _          => false
     }
@@ -412,26 +461,6 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     if (internal.exists { case u: Union => u.byName || u.allowMissingCol; case _ => false })
       return Left("union_by_name")
 
-    val windows = internal.collect { case w: Window => w }
-    if (windows.size != 1) return Left(s"windows=${windows.size}")
-    val window = windows.head
-    val partitionAttrs = window.partitionSpec.map {
-      case attr: Attribute => attr
-      case _               => return Left("expression_partition_key")
-    }
-    if (partitionAttrs.isEmpty) return Left("global_window")
-
-    // Each partition attribute must reach the output by pass-through only, and never
-    // through the nullable side of a left outer join (NULL padding would invent keys).
-    val outputKeys = partitionAttrs.map { attr =>
-      root.output.find(out => toWindow(window, root, out.exprId).contains(attr.exprId)) match {
-        case Some(out) => attr.exprId -> out.name
-        case None      => return Left(s"partition_key_not_projected:${attr.name}")
-      }
-    }
-    if (outputKeys.map(_._2.toLowerCase(java.util.Locale.ROOT)).distinct.size != outputKeys.size)
-      return Left("duplicate_output_key")
-
     // A partition attribute fed by the nullable side of an outer join is NULL for
     // unmatched rows, so a lookup change would move rows into the NULL partition.
     def originNullable(node: LogicalPlan, id: ExprId): Boolean = node match {
@@ -451,7 +480,37 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       case other if sourceOf(other).isDefined => false
       case other => other.children.exists(c => c.output.exists(_.exprId == id) && originNullable(c, id))
     }
-    if (partitionAttrs.exists(a => originNullable(window.child, a.exprId))) return Left("nullable_partition_key")
+    val (partitionAttrs, outputKeys) = if (projectionGroup) {
+      if (
+        !internal.exists(_.isInstanceOf[Distinct]) || !internal.exists(_.isInstanceOf[Union]) ||
+        !internal.exists(_.isInstanceOf[Join]) || MvDeterminism.varyingExpressions(root).nonEmpty
+      )
+        return Left("not_distinct_union_join")
+      val candidates =
+        root.output.filter(a => CdfNetChangeGrouping.lossless(a.dataType) && !originNullable(root, a.exprId))
+      candidates -> candidates.map(a => a.exprId -> a.name)
+    } else {
+      val windows = internal.collect { case w: Window => w }
+      if (windows.size != 1) return Left(s"windows=${windows.size}")
+      val window = windows.head
+      val attrs = window.partitionSpec.map {
+        case attr: Attribute => attr
+        case _               => return Left("expression_partition_key")
+      }
+      if (attrs.isEmpty) return Left("global_window")
+
+      // Pass-through keys cannot come from a nullable join side, which would invent NULL keys.
+      val keys = attrs.map { attr =>
+        root.output.find(out => toWindow(window, root, out.exprId).contains(attr.exprId)) match {
+          case Some(out) => attr.exprId -> out.name
+          case None      => return Left(s"partition_key_not_projected:${attr.name}")
+        }
+      }
+      if (attrs.exists(a => originNullable(window.child, a.exprId))) return Left("nullable_partition_key")
+      attrs -> keys
+    }
+    if (outputKeys.map(_._2.toLowerCase(java.util.Locale.ROOT)).distinct.size != outputKeys.size)
+      return Left("duplicate_output_key")
 
     val changedLeaves = leaves.toSeq.filter { case (source, _, _) =>
       changed.contains(source.toLowerCase(java.util.Locale.ROOT))
