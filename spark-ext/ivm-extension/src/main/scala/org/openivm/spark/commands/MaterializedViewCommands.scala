@@ -3335,11 +3335,14 @@ case class CreateMaterializedViewCommand(
     partitionColumns: Seq[String] = Seq.empty,
     refreshPolicy: RefreshPolicy = RefreshPolicy.Auto,
     orReplace: Boolean = false,
-    replacing: Option[MaterializedViewReplacement.Intent] = None
+    replacing: Option[MaterializedViewReplacement.Intent] = None,
+    temporalUserSql: Option[String] = None
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
-    if (orReplace) MaterializedViewReplacement.run(spark, this) else runStatement(spark)
+    TemporalLifecycle.create(spark, this).getOrElse {
+      if (orReplace) MaterializedViewReplacement.run(spark, this) else runStatement(spark)
+    }
 
   private def runStatement(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
@@ -3407,7 +3410,8 @@ case class CreateMaterializedViewCommand(
             if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
               (Seq.empty[String], Seq.empty[String])
             else {
-              val analyzed    = isolated.sql(originalQueryText).queryExecution.analyzed
+              val analyzed = isolated.sql(originalQueryText).queryExecution.analyzed
+              TemporalLifecycle.rejectManagedSources(analyzed)
               val sourceNames = collectSourceSchemas(analyzed)._1
               (
                 computeUpstreamMvByQual(isolated, sourceNames).values
@@ -4021,7 +4025,7 @@ case class CreateMaterializedViewCommand(
     // A policy switch may add hidden maintenance columns. Keep the public schema
     // stable across switches without a second materialization or a new Delta ID.
     val usesBackingDataTable =
-      forceFull || isHavingViewIncremental || topKViewSuffix.nonEmpty || requiresPublicProjection ||
+      temporalUserSql.nonEmpty || forceFull || isHavingViewIncremental || topKViewSuffix.nonEmpty || requiresPublicProjection ||
         requiresCasePreservingView || publicOutputs.nonEmpty
     val dataIdent: TableIdentifier =
       if (usesBackingDataTable) dataTableId(name) else name
@@ -4234,12 +4238,13 @@ case class CreateMaterializedViewCommand(
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
+        temporalUserSql.toSeq.flatMap(_ => TemporalLifecycle.bindingProperty(originalQueryText)) ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString)
     val now = new Timestamp(System.currentTimeMillis())
 
     val meta = MvMetadata(
       name = name,
-      querySql = originalQueryText,
+      querySql = temporalUserSql.getOrElse(originalQueryText),
       refreshType = effectiveRefreshType,
       refreshTypeName = effectiveRefreshTypeName,
       lastVersion = -1L,
@@ -4610,7 +4615,7 @@ case class CreateMaterializedViewCommand(
             val whereClause  = havingPred.map(pred => s" WHERE ($pred)").getOrElse("")
             val suffixClause = topKViewSuffix.map(sql => s" $sql").getOrElse("")
             val projectionProperties =
-              if (havingPred.isEmpty && topKViewSuffix.isEmpty)
+              if (temporalUserSql.isEmpty && havingPred.isEmpty && topKViewSuffix.isEmpty)
                 Map(MvProjectionSource.CatalogProperty -> "true")
               else Map.empty[String, String]
             val publicViewProperties = userProps ++ projectionProperties ++ publicOutputs.properties
@@ -4618,9 +4623,11 @@ case class CreateMaterializedViewCommand(
               if (publicViewProperties.nonEmpty)
                 s"TBLPROPERTIES (${renderTableProperties(publicViewProperties).mkString(", ")}) "
               else ""
+            val publishedVersion =
+              temporalUserSql.fold("")(_ => s" VERSION AS OF ${DeltaTableVersion.latest(spark, dataLocation)}")
             val viewSql =
               s"CREATE VIEW ${sqlIdent(name)} ${publicViewPropertiesClause}AS " +
-                s"SELECT $colList FROM ${sqlIdent(dataIdent)}$whereClause$suffixClause"
+                s"SELECT $colList FROM ${sqlIdent(dataIdent)}$publishedVersion$whereClause$suffixClause"
             val t0            = System.nanoTime()
             var viewSucceeded = false
             try {
@@ -4969,6 +4976,11 @@ case class RefreshMaterializedViewCommand(
 
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
+
+    TemporalLifecycle.refresh(spark, this) match {
+      case Some(rows) => return rows
+      case None       => ()
+    }
 
     val initialMeta =
       MaterializedViewReplacement.recoverInterrupted(spark, name, MvCatalog.lookupForRelation(spark, name))
@@ -5766,7 +5778,9 @@ case class RefreshMaterializedViewCommand(
         emitEnd("policy_unchanged", previous.refreshTypeName, 0)
         return Seq.empty
       }
-      val meta = policyChange.map(RefreshPolicyTransition.prepare(spark, previous, _)).getOrElse(previous)
+      val meta = TemporalLifecycle.bindingSql(
+        policyChange.map(RefreshPolicyTransition.prepare(spark, previous, _)).getOrElse(previous)
+      )
       // `spark` is the per-refresh clone, so this only covers this refresh's writes.
       deletionVectorColumnConflictConf(spark, meta.location).foreach { case (k, v) => spark.conf.set(k, v) }
       val forcedFull         = meta.refreshPolicy == RefreshPolicy.Full
@@ -12514,6 +12528,11 @@ case class DropMaterializedViewCommand(
 
   override def run(spark: SparkSession): Seq[Row] = {
     import MvCommandHelper._
+
+    TemporalLifecycle.drop(spark, this) match {
+      case Some(rows) => return rows
+      case None       => ()
+    }
 
     val initialMeta =
       MaterializedViewReplacement.recoverInterrupted(spark, name, MvCatalog.lookupForRelation(spark, name))

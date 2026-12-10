@@ -46,6 +46,8 @@ class OpenIvmSparkExtensions extends (SparkSessionExtensions => Unit) {
       else
         new NoOpRule
     }
+    ext.injectPostHocResolutionRule(session => new analyzer.TemporalReadGuard(session))
+    ext.injectPlannerStrategy(_ => analyzer.TemporalReadStrategy)
     ext.injectOptimizerRule(session => new optimizer.RuntimeDeltaSizeRule(session))
     ext.injectOptimizerRule(session => new optimizer.DistinctJoinReductionRule(session))
     ext.injectOptimizerRule(session => new optimizer.DeltaFirstOuterJoinRule(session))
