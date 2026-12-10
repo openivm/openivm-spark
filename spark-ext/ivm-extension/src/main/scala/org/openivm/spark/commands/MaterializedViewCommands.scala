@@ -9600,7 +9600,7 @@ case class RefreshMaterializedViewCommand(
               lazy val sharedWindowCurrent =
                 if (
                   meta.refreshType == RefreshTypeCode.WindowPartition && reusedSnapshots.nonEmpty &&
-                  windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty && compositeMerge.isEmpty
+                  windowSinglePassPlan.isEmpty && compositeMerge.isEmpty
                 )
                   WindowResultDiffProgram.shareCurrent(
                     rewrittenSql.map(SparkRefreshRewriter.stripExecutionMarker),
@@ -9609,6 +9609,29 @@ case class RefreshMaterializedViewCommand(
                     windowCurrentRef
                   )
                 else None
+              def stageSharedWindowCurrent(idx: Int): Option[WindowResultDiffProgram.SharedCurrent] =
+                sharedWindowCurrent
+                  .filter(_.affected == idx)
+                  .filter { plan =>
+                    Try {
+                      val query = spark.sql(plan.query).queryExecution.analyzed
+                      MvDeterminism.varyingExpressions(query).isEmpty &&
+                      !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+                    }.getOrElse(false)
+                  }
+                  .map { plan =>
+                    recomputeSnapshotPaths += windowCurrentPath
+                    withPlanTimeBroadcastDisabled {
+                      executeSqlAt(
+                        s"CREATE TABLE $windowCurrentRef USING DELTA AS ${plan.query}",
+                        idx,
+                        sourceIndex = Some(idx),
+                        sourceDispatchRule = "stage-window-current-snapshot@1"
+                      )
+                    }
+                    profile.appendStep("window_result_diff_shared_current", "", 0L)
+                    plan
+                  }
               var windowCascadeMergePlan: Option[WindowCascadeMergePlan] = None
               var disjointWindowDelete: Option[Int]                      = None
               val globalWindowSnapshotTarget =
@@ -10114,6 +10137,7 @@ case class RefreshMaterializedViewCommand(
                     isWindowNewSnapshotCreateSql(sql) &&
                       windowSinglePassPlan.isDefined &&
                       !useCascadeFirstWindowPlan &&
+                      !recomputeSnapshotPaths.contains(windowCurrentPath) &&
                       FeatureGate.windowSnapshotCacheEnabled(spark)
 
                   val atomicApply = atomicAggregateApply.filter(_._1 == idx).map(_._2).filter { candidate =>
@@ -10305,7 +10329,13 @@ case class RefreshMaterializedViewCommand(
                       case Some(keys) =>
                         keys.createOrReplaceTempView(shape.affectedViewName)
                         profile.appendStep("window_derived_affected_keys", "", 0L)
-                      case None => executeSqlAt(refinedWindowAffectedSql.getOrElse(sql), idx)
+                      case None =>
+                        val affected = refinedWindowAffectedSql.orElse {
+                          stageSharedWindowCurrent(idx).map { plan =>
+                            s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(shape.affectedViewName)} AS\n${plan.affectedSql}"
+                          }
+                        }
+                        executeSqlAt(affected.getOrElse(sql), idx)
                     }
                     activateMaterializedWindowKeys(shape, idx)
                   } else if (replaceWithWindowSuffixCascadeCtas) {
@@ -10409,25 +10439,9 @@ case class RefreshMaterializedViewCommand(
                     val snapshot = recomputeSnapshots(idx)
                     val path     = s"$viewDeltaPath-recompute-$idx"
                     val relation = s"delta.${quoteCol(path)}"
-                    val shared = sharedWindowCurrent.filter(_.affected == idx).filter { plan =>
-                      Try {
-                        val query = spark.sql(plan.query).queryExecution.analyzed
-                        MvDeterminism.varyingExpressions(query).isEmpty &&
-                        !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-                      }.getOrElse(false)
-                    }
+                    val shared   = stageSharedWindowCurrent(idx)
                     recomputeSnapshotPaths += path
                     withPlanTimeBroadcastDisabled {
-                      shared.foreach { plan =>
-                        recomputeSnapshotPaths += windowCurrentPath
-                        executeSqlAt(
-                          s"CREATE TABLE $windowCurrentRef USING DELTA AS ${plan.query}",
-                          idx,
-                          sourceIndex = Some(idx),
-                          sourceDispatchRule = "stage-window-current-snapshot@1"
-                        )
-                        profile.appendStep("window_result_diff_shared_current", "", 0L)
-                      }
                       val signedDiff = for {
                         plan     <- shared
                         previous <- plan.previousQuery

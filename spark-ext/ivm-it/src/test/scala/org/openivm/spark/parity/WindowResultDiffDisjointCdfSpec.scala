@@ -87,4 +87,40 @@ class WindowResultDiffDisjointCdfSpec extends IvmParitySpecBase("window-result-d
       .map(_.detail)
       .exists(_.contains("view_delta_ctas")) shouldBe true
   }
+
+  it("reuses one result snapshot for a single-key diff and scoped replacement") {
+    sql("CREATE TABLE single_key_candidates(id INT, region STRING, score INT) USING DELTA")
+    sql("CREATE TABLE single_key_labels(id INT, label STRING) USING DELTA")
+    sql("CREATE TABLE single_key_regions(region STRING, label STRING) USING DELTA")
+    sql("INSERT INTO single_key_candidates VALUES (1, 'east', 10), (2, 'east', 20), (3, 'west', 30)")
+    sql("INSERT INTO single_key_labels VALUES (2, 'old'), (3, 'west')")
+    sql("INSERT INTO single_key_regions VALUES ('east', 'east region'), ('west', 'west region')")
+    val query =
+      """SELECT ranked.region, l.label, r.label AS region_label
+        |FROM (
+        |  SELECT id, region, ROW_NUMBER() OVER (PARTITION BY region ORDER BY score DESC, id) AS rn
+        |  FROM single_key_candidates
+        |) AS ranked LEFT JOIN single_key_labels l ON COALESCE(ranked.id, -1) = l.id
+        |LEFT JOIN single_key_regions r ON LOWER(ranked.region) = r.region
+        |WHERE ranked.rn = 1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW single_key_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val downstream = "SELECT region, label, region_label FROM single_key_mv WHERE region = 'east'"
+    sql(s"CREATE MATERIALIZED VIEW single_key_child REFRESH POLICY INCREMENTAL STRICT AS $downstream")
+
+    sql("UPDATE single_key_labels SET label = NULL WHERE id = 2")
+    sql("INSERT INTO single_key_labels VALUES (2, 'duplicate'), (2, 'duplicate')")
+    refreshMv("single_key_mv")
+    assertMvCorrect("single_key_mv", query)
+    refreshMv("single_key_child")
+    assertMvCorrect("single_key_child", s"SELECT * FROM ($query) WHERE region = 'east'")
+
+    val profile = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split('.').last == "single_key_mv")
+    withClue(profile.map(row => s"${row.stepName}:${row.detail}").mkString("\n")) {
+      profile.count(_.stepName == "window_result_diff_shared_current") shouldBe 1
+    }
+    profile.count(row =>
+      row.stepName == "execute_refresh_sql_stmt" &&
+        row.detail.contains("stmt_kind=replace_where_overwrite")
+    ) shouldBe 1
+  }
 }
