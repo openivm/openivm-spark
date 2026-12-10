@@ -19,7 +19,7 @@ jobs:
     runs-on: [self-hosted, openivm-spark-azure]
     timeout-minutes: 350
     container:
-      image: ghcr.io/openivm/openivm-spark-devcontainer:ace02262d2ab652a8df009eb58a12599878306f5b5106dcc7ad1b8b13c0260e7
+      image: ghcr.io/openivm/openivm-spark-devcontainer:a46249fe034a9ce520775ae1c8ad52b53a637ed9481297a8b7c114bef8bd868d
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -71,7 +71,7 @@ jobs:
     needs: verify
     runs-on: [self-hosted, openivm-spark-azure]
     container:
-      image: ghcr.io/openivm/openivm-spark-devcontainer:ace02262d2ab652a8df009eb58a12599878306f5b5106dcc7ad1b8b13c0260e7
+      image: ghcr.io/openivm/openivm-spark-devcontainer:a46249fe034a9ce520775ae1c8ad52b53a637ed9481297a8b7c114bef8bd868d
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
