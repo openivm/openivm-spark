@@ -7434,47 +7434,60 @@ case class RefreshMaterializedViewCommand(
       }
 
       val unionCdfAppend =
-        if (
-          meta.refreshType == RefreshTypeCode.SimpleProjection && !filteredBackingCascade &&
-          spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
-          cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
-          cdfChangeBatches.map(_.baseTable).distinct.size == cdfChangeBatches.size &&
-          cdfChangeBatches.forall(batch =>
-            batch.hasBaseline && meta.sourceTables.contains(batch.baseTable) &&
-              cdfBatchVerdicts.get(batch.baseTable).exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Noop)
-          ) &&
-          cdfAppendEligible
-        ) Try {
-          val physical = meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
-          val query    = spark.sql(physical).queryExecution.analyzed
-          val changed  = cdfChangeBatches.map(_.baseTable).toSet
-          val lookups = meta.sourceTables
-            .filterNot(changed)
-            .filter(source =>
-              MvCatalog.lookupForRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source)).isDefined
-            )
-          if (
-            MvDeterminism.varyingExpressions(query).nonEmpty ||
-            query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-          ) None
-          else {
-            val inputs = cdfChangeBatches.flatMap { batch =>
-              DeltaTableVersion
-                .deltaLogOption(spark, batch.baseTable)
-                .flatMap(log => readCdfAppends(batch, log, log.update().metadata.id).map(batch.baseTable -> _))
-            }
-            if (inputs.size != cdfChangeBatches.size) None
-            else
-              AppendOnlyProjection
-                .projectCdfUnionAppends(spark, query, meta.sourceTables, inputs.toMap, lookups)
-                .filter { rows =>
-                  val target = spark.read.format("delta").load(meta.location).schema
-                  rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
-                    target.fields.map(f => f.name -> f.dataType).toSeq
-                }
+        if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false)) {
+          def refused(reason: String): Option[DataFrame] = {
+            if (AppendOnlyProjection.hasUnionAll(meta.querySql))
+              profile.appendStep(s"direct_cdf_union_refused_$reason", "", 0L)
+            None
           }
-        }.toOption.flatten
-        else None
+          if (meta.refreshType != RefreshTypeCode.SimpleProjection || filteredBackingCascade) refused("projection")
+          else if (
+            cdfChangeBatches.isEmpty || cdfChangeBatches.size != changeBatches.size ||
+            cdfChangeBatches.map(_.baseTable).distinct.size != cdfChangeBatches.size ||
+            !cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
+          ) refused("feed_coverage")
+          else if (
+            !cdfChangeBatches.forall(batch =>
+              cdfBatchVerdicts.get(batch.baseTable).exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Noop)
+            )
+          ) refused("feed_shape")
+          else if (!cdfAppendEligible) refused("safety")
+          else
+            Try {
+              val physical =
+                meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
+              val query   = spark.sql(physical).queryExecution.analyzed
+              val changed = cdfChangeBatches.map(_.baseTable).toSet
+              val lookups = meta.sourceTables
+                .filterNot(changed)
+                .filter(source =>
+                  MvCatalog
+                    .lookupForRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
+                    .isDefined
+                )
+              if (
+                MvDeterminism.varyingExpressions(query).nonEmpty ||
+                query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+              ) refused("varying_expression")
+              else {
+                val inputs = cdfChangeBatches.flatMap { batch =>
+                  DeltaTableVersion
+                    .deltaLogOption(spark, batch.baseTable)
+                    .flatMap(log => readCdfAppends(batch, log, log.update().metadata.id).map(batch.baseTable -> _))
+                }
+                if (inputs.size != cdfChangeBatches.size) refused("feed_read")
+                else
+                  AppendOnlyProjection
+                    .projectCdfUnionAppends(spark, query, meta.sourceTables, inputs.toMap, lookups)
+                    .filter { rows =>
+                      val target = spark.read.format("delta").load(meta.location).schema
+                      rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
+                        target.fields.map(f => f.name -> f.dataType).toSeq
+                    }
+                    .orElse(refused("query_shape_or_schema"))
+              }
+            }.getOrElse(refused("analysis"))
+        } else None
       if (unionCdfAppend.isDefined)
         return applyBoundedCdf(cdfChangeBatches, "direct_cdf_union_append") {
           unionCdfAppend.get.write.format("delta").mode("append").save(meta.location)

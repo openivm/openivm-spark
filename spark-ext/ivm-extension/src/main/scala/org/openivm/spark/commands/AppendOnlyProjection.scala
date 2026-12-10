@@ -42,8 +42,12 @@ import org.apache.spark.sql.types.DateType
 import scala.util.control.NonFatal
 
 private[commands] object AppendOnlyProjection {
-  val EnabledKey              = "spark.openivm.refresh.appendOnlyProjection.enabled"
-  val CdfUnionEnabledKey      = "spark.openivm.refresh.appendOnlyUnionProjection.enabled"
+  val EnabledKey         = "spark.openivm.refresh.appendOnlyProjection.enabled"
+  val CdfUnionEnabledKey = "spark.openivm.refresh.appendOnlyUnionProjection.enabled"
+  private val UnionAll   = """(?is)\bUNION\s+ALL\b""".r
+
+  def hasUnionAll(sql: String): Boolean = UnionAll.findFirstIn(sql).isDefined
+
   val DistinctUnionEnabledKey = "spark.openivm.refresh.appendDistinctUnion.enabled"
   val UnionNetZeroEnabledKey  = "spark.openivm.refresh.unionProjectedNetZero.enabled"
   val SignedUnionEnabledKey   = "spark.openivm.refresh.appendSignedDistinctUnion.enabled"
