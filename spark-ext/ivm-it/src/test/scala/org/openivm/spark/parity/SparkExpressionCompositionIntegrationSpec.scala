@@ -513,8 +513,12 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
       |  GROUP BY id, WINDOW(eventtime, '1 day')
       |)
       |SELECT id, event_day, winner FROM daily_winners""".stripMargin
+    val queryHash = "dbt.fabricspark.materialized_view.query_hash"
+    val hash      = "1" * 64
     def create(): Unit = at(before) {
-      run(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+      run(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('$queryHash'='$hash') REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
     }
     def parity(day: String): Unit = {
       val oracle = "rolling_date_oracle"
@@ -523,7 +527,9 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
       run(s"CREATE TABLE $oracle USING DELTA AS $fixed")
       val actual   = spark.table(mv)
       val expected = spark.table(oracle)
-      actual.schema shouldBe expected.schema
+      val schema =
+        (df: org.apache.spark.sql.DataFrame) => df.schema.fields.toSeq.map(f => (f.name, f.dataType, f.nullable))
+      schema(actual) shouldBe schema(expected)
       expected.take(1).nonEmpty shouldBe true
       actual.exceptAll(expected).count() shouldBe 0L
       expected.exceptAll(actual).count() shouldBe 0L
@@ -532,12 +538,15 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
     def meta = MvCatalog.lookupForRelation(spark, id).get
     create()
     meta.querySql shouldBe query
+    meta.properties(queryHash) shouldBe hash
     parity("2026-01-31")
     val generation = meta.properties(TemporalLifecycle.Marker)
     spark.conf.set(zoneKey, "UTC")
     try at(after) { run(s"REFRESH MATERIALIZED VIEW $mv") }
     finally spark.conf.set(zoneKey, "America/Los_Angeles")
     parity("2026-02-01")
+    meta.querySql shouldBe query
+    spark.sessionState.catalog.getTableMetadata(id).properties(queryHash) shouldBe hash
     at(before) { run(s"REFRESH MATERIALIZED VIEW $mv") }
     parity("2026-01-31")
     run(s"DROP MATERIALIZED VIEW $mv")
