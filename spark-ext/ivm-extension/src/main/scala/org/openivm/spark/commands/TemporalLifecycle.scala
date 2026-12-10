@@ -159,13 +159,17 @@ private[spark] object TemporalLifecycle {
   private def dependencyRefs(properties: Map[String, String]): Seq[(String, String)] =
     properties.get(DependencyProperty).toSeq.flatMap { encoded =>
       val value = json.readTree(encoded)
-      require(value.isObject && value.size() > 0, "OPENIVM_TEMPORAL_UNAVAILABLE invalid source generations")
-      val fields  = value.fields()
+      require(
+        value != null && value.isObject && value.size() > 0,
+        "OPENIVM_TEMPORAL_UNAVAILABLE invalid source generations"
+      )
+      val fields  = value.fieldNames()
       val entries = Vector.newBuilder[(String, String)]
       while (fields.hasNext) {
-        val field = fields.next()
-        require(field.getValue.isTextual, "OPENIVM_TEMPORAL_UNAVAILABLE invalid source generation")
-        entries += field.getKey -> field.getValue.asText()
+        val key        = fields.next()
+        val generation = value.get(key)
+        require(generation.isTextual, "OPENIVM_TEMPORAL_UNAVAILABLE invalid source generation")
+        entries += key -> generation.asText()
       }
       entries.result().sortBy(_._1)
     }

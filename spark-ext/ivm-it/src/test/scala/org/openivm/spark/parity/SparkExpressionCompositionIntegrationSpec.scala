@@ -465,7 +465,7 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
   import java.time.Instant
 
   import org.openivm.spark.commands.TemporalLifecycle
-  import org.openivm.spark.common.CdfChangePropagation
+  import org.openivm.spark.common.{CdfChangePropagation, MvProjectionSource}
 
   override protected def extraSparkConf: Map[String, String] =
     Map("spark.sql.session.timeZone" -> "America/Los_Angeles", "spark.openivm.stateSync.async.enabled" -> "false")
@@ -588,6 +588,17 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
     parity("2026-02-01")
     refreshConsumers()
     consumersParity()
+    val published = CdfChangePropagation.tableLatestVersion(spark, mv).get
+    val wrongRange = Map(
+      "readChangeFeed"  -> "true",
+      "startingVersion" -> published.toString,
+      "endingVersion"   -> (published + 1L).toString
+    )
+    intercept[Exception](MvProjectionSource.read(spark, mv, wrongRange)).getMessage should include(
+      "not bounded by the published version"
+    )
+    at(after) { sql(guardedRefresh(tableId)).collect().head.getString(5) shouldBe "no_pending_deltas" }
+    CdfChangePropagation.tableLatestVersion(spark, mv).get shouldBe published
     meta.querySql shouldBe query
     spark.sessionState.catalog.getTableMetadata(id).properties(queryHash) shouldBe hash
     at(before) { run(s"REFRESH MATERIALIZED VIEW $mv") }
@@ -620,13 +631,15 @@ class StrictRollingDateCdfSpec extends IvmParitySpecBase("strict-rolling-date") 
     intercept[Exception](run(s"SELECT * FROM $mv")).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
     intercept[Exception](existing.collect()).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
     Seq(full, strict, chain).foreach { name =>
-      intercept[Exception](run(s"SELECT * FROM $name")).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
-      intercept[Exception](run(s"REFRESH MATERIALIZED VIEW $name")).getMessage should include(
-        "OPENIVM_TEMPORAL_UNAVAILABLE"
-      )
-      intercept[Exception](CdfChangePropagation.tableLatestVersion(spark, name)).getMessage should include(
-        "OPENIVM_TEMPORAL_UNAVAILABLE"
-      )
+      withClue(s"$name: ") {
+        intercept[Exception](run(s"SELECT * FROM $name")).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
+        intercept[Exception](run(s"REFRESH MATERIALIZED VIEW $name")).getMessage should include(
+          "OPENIVM_TEMPORAL_UNAVAILABLE"
+        )
+        intercept[Exception](CdfChangePropagation.tableLatestVersion(spark, name)).getMessage should include(
+          "OPENIVM_TEMPORAL_UNAVAILABLE"
+        )
+      }
     }
     intercept[Exception](guard()).getMessage should include("OPENIVM_TEMPORAL_UNAVAILABLE")
     intercept[Exception](at(after) { run(s"REFRESH MATERIALIZED VIEW $mv") }).getMessage should include(

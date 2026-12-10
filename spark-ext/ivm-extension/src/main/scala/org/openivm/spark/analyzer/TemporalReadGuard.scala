@@ -9,6 +9,10 @@ import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{SparkPlan, UnaryExecNode}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
+import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.delta.files.TahoeFileIndex
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.openivm.spark.commands.TemporalLifecycle
 import org.openivm.spark.common.{FeatureGate, MvProjectionSource}
 
@@ -46,6 +50,23 @@ private[spark] final class TemporalReadGuard(session: SparkSession) extends Rule
       case view: View if !view.isTempView && !view.desc.properties.contains(TemporalLifecycle.Marker) =>
         TemporalLifecycle.verifyUnmarkedRead(session, view.desc.identifier)
         dependencies(view, view.desc.properties)
+      case relation: LogicalRelation =>
+        relation.relation match {
+          case fs: HadoopFsRelation =>
+            fs.location match {
+              case index: TahoeFileIndex => dependencies(relation, index.metadata.configuration)
+              case _                     => relation
+            }
+          case _ => relation
+        }
+      case relation: DataSourceV2Relation =>
+        relation.table match {
+          case table: DeltaTableV2 =>
+            val key   = TemporalLifecycle.DependencyProperty
+            val props = Option(table.properties().get(key)).map(key -> _).toMap
+            dependencies(relation, props)
+          case _ => relation
+        }
       case alias: SubqueryAlias
           if alias.identifier.qualifier.nonEmpty &&
             MvProjectionSource.barrier(alias.child).isEmpty && !alias.child.isInstanceOf[View] =>

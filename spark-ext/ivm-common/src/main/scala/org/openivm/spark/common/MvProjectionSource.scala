@@ -50,7 +50,11 @@ object MvProjectionSource {
     id.filter(catalog.tableExists).flatMap { name =>
       val props     = catalog.getTableMetadata(name).properties
       val publishes = props.contains(TemporalGenerationProperty)
-      if (!publishes && !props.contains(TemporalSourceProperty)) None
+      val dependsOnPublication = props.contains(TemporalSourceProperty) ||
+        (!publishes && DeltaTableVersion.deltaLogOption(spark, source).exists { log =>
+          log.update().metadata.configuration.contains(TemporalSourceProperty)
+        })
+      if (!publishes && !dependsOnPublication) None
       else {
         val analyzed = spark.table(source).queryExecution.analyzed
         barrier(analyzed)
