@@ -27,7 +27,7 @@ REFRESH MATERIALIZED VIEW sales_summary;
 | `AUTO` | Use the engine's normal classification and fallback rules. Older registrations without a policy also use `AUTO`. |
 | `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. A later refresh skips the recompute and reports no pending deltas when the query is deterministic, reads no views, user-defined functions or session values (the current catalog, database or user, or a session variable), every source is a Delta table with the identity and version that the last recompute read, and the SQL session settings that can affect its rows (such as the session time zone, ANSI mode and the Spark version) match the last recompute's. |
 | `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
-| `INCREMENTAL STRICT` | Require an incrementalizable definition and fail a refresh rather than silently switching to full recomputation. |
+| `INCREMENTAL STRICT` | Require an incrementalizable definition and fail rather than falling back to the full-refresh policy. See the window scope exception below. |
 
 The initial load still materializes the view. `ALTER ... SET REFRESH POLICY`
 changes the policy on the existing registration; it is not a one-time override
@@ -157,11 +157,19 @@ not clear an interrupted generation.
 | `SIMPLE_PROJECTION`    | 2    | Rowid-keyed signed MERGE                         | `SimpleProjectionSpec` |
 | `FULL_REFRESH`         | 3    | `INSERT OVERWRITE`                               | `FullRefreshSpec`      |
 | `AGGREGATE_HAVING`     | 4    | MERGE on data table + view wrapper               | `AggregateHavingSpec`  |
-| `WINDOW_PARTITION`     | 5    | Partition-scoped DELETE+INSERT                   | `WindowPartitionSpec`  |
+| `WINDOW_PARTITION`     | 5    | Partition-scoped DELETE+INSERT or whole-window recompute | `WindowPartitionSpec`  |
 | `GROUP_RECOMPUTE`      | 6    | Affected-keys DELETE+INSERT                      | `GroupRecomputeSpec`   |
 | `TOP_K`                | 7    | Explicit demote to `FULL_REFRESH`                | `TopKSpec`             |
 | `DISTINCT_INCREMENTAL` | 8    | COUNT(\*)-monoid MERGE                           | `DistinctSpec`         |
 | `SEMI_ANTI_RECOMPUTE`  | 9    | Currently fallbacks to FULL_REFRESH (documented) | `SemiAntiSpec`         |
+
+`WINDOW_PARTITION` does not guarantee a partition-scoped refresh. Even for a
+query with `PARTITION BY`, the native compiler can emit a whole-target delete
+when it cannot derive a safe affected-partition scope. In that case Spark
+recomputes the full current result and republishes the whole target under
+`INCREMENTAL STRICT`. This is a window maintenance strategy, not a switch to
+the `FULL` policy. An `incremental_executed` receipt alone does not establish
+that only affected partitions were maintained.
 
 MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 (`AggregateMinMaxSpec`). N-way INNER/LEFT/RIGHT/FULL OUTER joins ride on the
