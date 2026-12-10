@@ -91,7 +91,6 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
 
   it("stores delimited refresh columns using the backing table's committed mapping") {
     val backingPath = new File(warehouseDir, "mapped-backing").getAbsolutePath
-    val stagePath   = new File(warehouseDir, "mapped-delta-stage").getAbsolutePath
     val columns     = Seq("payload, (item)", "O'Brien; note")
     val defaults    = "spark.databricks.delta.properties.defaults.columnMapping.mode"
     val previous    = spark.conf.getOption(defaults)
@@ -102,18 +101,18 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
       )
       spark.conf.set(defaults, "none")
 
-      val stage = s"CREATE OR REPLACE TABLE delta.`$stagePath` USING DELTA AS SELECT * FROM delta.`$backingPath`"
-      val mapped = SparkRefreshRewriter
-        .viewDeltaCtasWithColumnMapping(
-          stage,
-          stagePath,
-          DeltaTableVersion.committedColumnMappingMode(spark, backingPath)
-        )
-        .get
-      spark.sql(mapped)
-      val rows = spark.read.format("delta").load(stagePath)
-      rows.columns.toSeq shouldBe columns
-      rows.collect().toSeq shouldBe Seq(org.apache.spark.sql.Row(1, "value"))
+      val mapping = DeltaTableVersion.committedColumnMappingMode(spark, backingPath)
+      val stages  = Seq("mapped-delta-stage" -> "CREATE OR REPLACE TABLE", "mapped-recompute-stage" -> "CREATE TABLE")
+      stages.foreach { case (directory, create) =>
+        val stagePath = new File(warehouseDir, directory).getAbsolutePath
+        val stage     = s"$create delta.`$stagePath` USING DELTA AS SELECT * FROM delta.`$backingPath`"
+        val mapped    = SparkRefreshRewriter.scratchDeltaCtasWithColumnMapping(stage, _ == stagePath, mapping).get
+        mapped should startWith(s"$create delta.")
+        spark.sql(mapped)
+        val rows = spark.read.format("delta").load(stagePath)
+        rows.columns.toSeq shouldBe columns
+        rows.collect().toSeq shouldBe Seq(org.apache.spark.sql.Row(1, "value"))
+      }
     } finally
       previous match {
         case Some(mode) => spark.conf.set(defaults, mode)

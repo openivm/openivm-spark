@@ -432,16 +432,28 @@ object LptsSparkDialect {
         }
     }
 
+  private def rewriteCodeMatches(sql: String, pattern: scala.util.matching.Regex)(
+      replacement: scala.util.matching.Regex.Match => String
+  ): String = {
+    val matches = pattern.findAllMatchIn(sql).buffered
+    if (!matches.hasNext) sql
+    else
+      SparkFunctionShimSql.rewriteOutsideProtected(sql, protectBackticks = true) { index =>
+        while (matches.hasNext && matches.head.start < index) matches.next()
+        if (matches.hasNext && matches.head.start == index) {
+          val matched = matches.next()
+          Some(matched.end -> replacement(matched))
+        } else None
+      }
+  }
+
   /** Removes the spurious `CAST(<string-literal> AS DOUBLE)` wrapper that
     * openivm inserts around `to_timestamp('<date-string>')` arguments due to
     * a DuckDB function-binder collision. See [[ToTimestampDoubleCastRe]]
     * for details. Idempotent; numeric/column args are untouched.
     */
   private[compiler] def rewriteToTimestampDoubleCast(sql: String): String =
-    ToTimestampDoubleCastRe.replaceAllIn(
-      sql,
-      m => java.util.regex.Matcher.quoteReplacement(s"to_timestamp(${m.group(1)})")
-    )
+    rewriteCodeMatches(sql, ToTimestampDoubleCastRe)(m => s"to_timestamp(${m.group(1)})")
 
   /** Reverse the inlining of Spark-function shim macros registered by
     * [[org.openivm.spark.compiler.OpenIvmCompiler.sparkFunctionShimsPrologue]].
@@ -473,7 +485,7 @@ object LptsSparkDialect {
     // — undo that here so Spark's analyzer binds against the built-in.
     val regexpMatches = """(?i)\bregexp_matches\s*\(""".r
     SparkFunctionShimSql.rewriteInlinedSparkShimCalls(
-      regexpMatches.replaceAllIn(sql, "regexp_like(")
+      rewriteCodeMatches(sql, regexpMatches)(_ => "regexp_like(")
     )
   }
 
@@ -543,12 +555,8 @@ object LptsSparkDialect {
     * available since Spark 3.4 but openivm-emitted SQL never targets it.
     */
   private[compiler] def rewriteTimestampWithTimeZone(sql: String): String = {
-    val withTz    = """(?i)\bTIMESTAMP\s+WITH\s+TIME\s+ZONE\b""".r
-    val withoutTz = """(?i)\bTIMESTAMP\s+WITHOUT\s+TIME\s+ZONE\b""".r
-    withTz.replaceAllIn(
-      withoutTz.replaceAllIn(sql, java.util.regex.Matcher.quoteReplacement("TIMESTAMP")),
-      java.util.regex.Matcher.quoteReplacement("TIMESTAMP")
-    )
+    val timezone = """(?i)\bTIMESTAMP\s+WITH(?:OUT)?\s+TIME\s+ZONE\b""".r
+    rewriteCodeMatches(sql, timezone)(_ => "TIMESTAMP")
   }
 
   /** Rewrites DuckDB's `struct_extract(<struct_expr>, '<field>')` →
@@ -598,11 +606,11 @@ object LptsSparkDialect {
     * Must run before [[rewritePostfixCasts]].
     */
   private[compiler] def rewriteNowTimestamp(sql: String): String =
-    NowTsRe.replaceAllIn(sql, "current_timestamp()")
+    rewriteCodeMatches(sql, NowTsRe)(_ => "current_timestamp()")
 
   /** Rewrites `generate_series(a, b[, c])` to `sequence(a, b[, c])`. */
   private[compiler] def rewriteGenerateSeries(sql: String): String =
-    GenSeriesRe.replaceAllIn(sql, "sequence(")
+    rewriteCodeMatches(sql, GenSeriesRe)(_ => "sequence(")
 
   /** Rewrites DuckDB postfix casts (`<expr>::TYPE`) to Spark
     * `CAST(<expr> AS TYPE)`, skipping occurrences that are inside
@@ -734,11 +742,11 @@ object LptsSparkDialect {
     * `INTERVAL <N> <UNIT>` syntax.
     */
   private[compiler] def rewriteIntervalLiterals(sql: String): String =
-    IntervalRe.replaceAllIn(sql, m => s"INTERVAL ${m.group(1)} ${m.group(2).toUpperCase}")
+    rewriteCodeMatches(sql, IntervalRe)(m => s"INTERVAL ${m.group(1)} ${m.group(2).toUpperCase}")
 
   /** Rewrites DuckDB's `count_star()` to standard SQL `COUNT(*)`. */
   private[compiler] def rewriteCountStar(sql: String): String =
-    CountEmptyRe.replaceAllIn(CountStarRe.replaceAllIn(sql, "COUNT(*)"), "COUNT(*)")
+    rewriteCodeMatches(rewriteCodeMatches(sql, CountStarRe)(_ => "COUNT(*)"), CountEmptyRe)(_ => "COUNT(*)")
 
   /** Rewrites bare `error(...)` to Spark's `raise_error(...)`.
     *
@@ -793,7 +801,7 @@ object LptsSparkDialect {
     */
   private[compiler] def rewriteBareVarcharCast(sql: String): String = {
     val re = """(?i)\bAS\s+(VARCHAR|CHAR|TEXT)\b(?!\s*\()""".r
-    re.replaceAllIn(sql, _ => "AS STRING")
+    rewriteCodeMatches(sql, re)(_ => "AS STRING")
   }
 
   /** Rewrites bare `CAST(<expr> AS HUGEINT|UHUGEINT)` to `CAST(<expr> AS BIGINT)`.
@@ -804,7 +812,7 @@ object LptsSparkDialect {
     */
   private[compiler] def rewriteBareHugeIntCast(sql: String): String = {
     val re = """(?i)\bAS\s+(UHUGEINT|HUGEINT)\b""".r
-    re.replaceAllIn(sql, _ => "AS BIGINT")
+    rewriteCodeMatches(sql, re)(_ => "AS BIGINT")
   }
 
   /** Converts DuckDB identifiers to Spark delimiters, preserving the decoded

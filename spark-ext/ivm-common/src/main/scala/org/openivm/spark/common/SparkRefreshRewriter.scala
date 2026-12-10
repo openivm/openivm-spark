@@ -471,16 +471,18 @@ object SparkRefreshRewriter {
     ctasRe.findFirstMatchIn(stripExecutionMarker(stmt)).map(_.group(1).trim)
   }
 
-  private[spark] def viewDeltaCtasWithColumnMapping(
+  private val ScratchDeltaCtas =
+    """(?is)^\s*(CREATE\s+(?:OR\s+REPLACE\s+)?TABLE\s+delta\.`((?:``|[^`])*)`\s+USING\s+DELTA)\s+(AS\s+.+)$""".r
+
+  private[spark] def scratchDeltaCtasWithColumnMapping(
       statement: String,
-      viewDeltaPath: String,
+      ownsScratchPath: String => Boolean,
       mode: => Option[String]
   ): Option[String] =
-    extractViewDeltaCtasBody(statement, viewDeltaPath).flatMap { body =>
-      mode.map { mapping =>
-        s"CREATE OR REPLACE TABLE delta.${quoteColumnName(viewDeltaPath)} USING DELTA " +
-          s"TBLPROPERTIES ('delta.columnMapping.mode' = '$mapping') AS $body"
-      }
+    stripExecutionMarker(statement) match {
+      case ScratchDeltaCtas(create, path, body) if ownsScratchPath(path.replace("``", "`")) =>
+        mode.map(mapping => s"$create TBLPROPERTIES ('delta.columnMapping.mode' = '$mapping') $body")
+      case _ => None
     }
 
   private[spark] final case class RecomputeSnapshot(name: String, body: String)

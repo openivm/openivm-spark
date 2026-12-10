@@ -6878,6 +6878,14 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
+      lazy val scratchColumnMapping = DeltaTableVersion.committedColumnMappingMode(spark, meta.location)
+      def writeDeltaStage(rows: DataFrame, path: String, overwriteSchema: Boolean = false): Unit = {
+        val writer = rows.write.format("delta").mode("overwrite")
+        scratchColumnMapping.foreach(mode => writer.option("delta.columnMapping.mode", mode))
+        if (overwriteSchema) writer.option("overwriteSchema", "true")
+        writer.save(path)
+      }
+
       def executeFull(reason: String): Seq[Row] = {
         decisionReason = Some(reason)
         if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy) {
@@ -7256,12 +7264,6 @@ case class RefreshMaterializedViewCommand(
               preRefreshVersion = preVersion,
               exactDiff = exactDiff
             )
-            val mapping = DeltaTableVersion.committedColumnMappingMode(spark, meta.location)
-            def writeCascade(rows: DataFrame): Unit = {
-              val writer = rows.write.format("delta").mode("overwrite")
-              mapping.foreach(mode => writer.option("delta.columnMapping.mode", mode))
-              writer.save(cascadePath)
-            }
             var cascadeOpType = StagingDelta.OpTypes.MvViewDelta
             profile.timeStep(
               "full_refresh_cascade_snapshot",
@@ -7278,7 +7280,7 @@ case class RefreshMaterializedViewCommand(
                     val newRows = spark.table(sqlIdent(name))
                     RefreshPolicyTransition.signedRows(oldRows, newRows)
                   } else spark.sql(cascadeSelect)
-                  writeCascade(signed)
+                  writeDeltaStage(signed, cascadePath)
                 } catch {
                   // The lagging recorded version may no longer be readable (e.g. vacuumed); an
                   // empty OVERWRITE makes every consumer recompute instead.
@@ -7288,7 +7290,7 @@ case class RefreshMaterializedViewCommand(
                         s"$preVersion; consumers refresh fully",
                       unreadable
                     )
-                    writeCascade(spark.sql(s"SELECT * FROM ${sqlIdent(fullRefreshTarget)} WHERE 1 = 0"))
+                    writeDeltaStage(spark.sql(s"SELECT * FROM ${sqlIdent(fullRefreshTarget)} WHERE 1 = 0"), cascadePath)
                     cascadeOpType = StagingDelta.OpTypes.Overwrite
                 }
                 cascadeSucceeded = true
@@ -8255,9 +8257,10 @@ case class RefreshMaterializedViewCommand(
                 }
                 .getOrElse("")
 
-            // Durable stages inherit the backing table's committed mapping, even if it came from session defaults.
-            lazy val viewDeltaColumnMapping = DeltaTableVersion.committedColumnMappingMode(spark, meta.location)
-            val viewDeltaPaths              = viewDeltaPath +: rewritten.aggregateInputPath.toSeq
+            def ownsScratchPath(path: String): Boolean =
+              path == viewDeltaPath || rewritten.aggregateInputPath.contains(path) || recomputeSnapshotPaths.contains(
+                path
+              )
             def executeSqlAt(
                 sql: String,
                 stmtIdx: Int,
@@ -8275,11 +8278,11 @@ case class RefreshMaterializedViewCommand(
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1"
             ): Array[Row] = {
-              val mappedSql = viewDeltaPaths.iterator
-                .map(path =>
-                  SparkRefreshRewriter.viewDeltaCtasWithColumnMapping(plannedSql, path, viewDeltaColumnMapping)
-                )
-                .collectFirst { case Some(mapped) => mapped }
+              val mappedSql = SparkRefreshRewriter.scratchDeltaCtasWithColumnMapping(
+                plannedSql,
+                ownsScratchPath,
+                scratchColumnMapping
+              )
               val sql = mappedSql.getOrElse(plannedSql)
               advanceStmtCounterPast(stmtIdx)
               val kind   = RefreshPerf.classify(sql, viewDeltaPath)
@@ -10753,12 +10756,7 @@ case class RefreshMaterializedViewCommand(
                         )
                         StagingDeltaView.CachedViewDeltaRef.encode(view)
                       case Some(view) if triggerKeys.nonEmpty =>
-                        spark
-                          .table(s"global_temp.$view")
-                          .write
-                          .format("delta")
-                          .mode("overwrite")
-                          .save(viewDeltaPath)
+                        writeDeltaStage(spark.table(s"global_temp.$view"), viewDeltaPath)
                         viewDeltaPath
                       case Some(_) => viewDeltaPath
                       case None    => viewDeltaPath
@@ -10801,13 +10799,8 @@ case class RefreshMaterializedViewCommand(
                     ) {
                       val names   = PublicOutputNames.of(meta.properties)
                       val oldRows = RefreshPolicyTransition.publicSnapshot(spark, meta, userSchema, names, oldVersion)
-                      RefreshPolicyTransition
-                        .signedRows(oldRows, spark.table(sqlIdent(name)))
-                        .write
-                        .format("delta")
-                        .mode("overwrite")
-                        .option("overwriteSchema", "true")
-                        .save(viewDeltaPath)
+                      val signedRows = RefreshPolicyTransition.signedRows(oldRows, spark.table(sqlIdent(name)))
+                      writeDeltaStage(signedRows, viewDeltaPath, overwriteSchema = true)
                     }
                   } else if (publicAggregateVersionBeforeRefresh.nonEmpty) {
                     val endVersion = DeltaTableVersion.requireLatest(spark, meta.location)
@@ -10823,13 +10816,7 @@ case class RefreshMaterializedViewCommand(
                         SourceVersionChangeBatch(source, oldVersion, endVersion),
                         userSchema
                       )
-                      spark
-                        .table(deltaView)
-                        .write
-                        .format("delta")
-                        .mode("overwrite")
-                        .option("overwriteSchema", "true")
-                        .save(viewDeltaPath)
+                      writeDeltaStage(spark.table(deltaView), viewDeltaPath, overwriteSchema = true)
                     }
                   } else {
                     val exactDiff   = supportsExactDiffCascade(userSchema)
@@ -10844,12 +10831,7 @@ case class RefreshMaterializedViewCommand(
                       "source_version_advance_cascade",
                       s"pre_version=$oldVersion;exact_diff=$exactDiff;consumers=${triggerKeys.size}"
                     ) {
-                      spark
-                        .sql(cascadeSelect)
-                        .write
-                        .format("delta")
-                        .mode("overwrite")
-                        .save(viewDeltaPath)
+                      writeDeltaStage(spark.sql(cascadeSelect), viewDeltaPath)
                     }
                   }
                   val txnTs = new Timestamp(System.currentTimeMillis())

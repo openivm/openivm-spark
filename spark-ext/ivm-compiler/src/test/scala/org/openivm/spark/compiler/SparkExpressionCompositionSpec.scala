@@ -153,6 +153,17 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     CatalystSqlParser.parsePlan(fields)
   }
 
+  it should "rewrite SQL functions without changing values or struct field names" in {
+    val native =
+      """SELECT struct_extract(s, 'regexp_matches(x)'), struct_extract(s, 'now()::TIMESTAMP'),
+        | 'generate_series(1,2)', 'count()', 'TIMESTAMP WITH TIME ZONE', regexp_matches(value, 'a+') FROM src""".stripMargin
+    val expected =
+      """SELECT s.`regexp_matches(x)`, s.`now()::TIMESTAMP`,
+        | 'generate_series(1,2)', 'count()', 'TIMESTAMP WITH TIME ZONE', regexp_like(value, 'a+') FROM src""".stripMargin
+    LptsSparkDialect.translate(native) shouldBe expected
+    CatalystSqlParser.parsePlan(expected)
+  }
+
   it should "give native tuples the same field names in every CASE branch" in {
     val translated = LptsSparkDialect.translate(
       """SELECT COUNT(DISTINCT CASE WHEN keep THEN "system".main."row"(a, b)
