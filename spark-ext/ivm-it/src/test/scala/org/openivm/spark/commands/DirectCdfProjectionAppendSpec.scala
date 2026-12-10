@@ -4,9 +4,10 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projection-append") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.openivm.profile.refresh" -> "true",
-    AppendOnlyProjection.EnabledKey -> "true",
-    LeftJoinAffectedKeys.EnabledKey -> "true"
+    "spark.openivm.profile.refresh"         -> "true",
+    AppendOnlyProjection.EnabledKey         -> "true",
+    AppendOnlyProjection.CdfUnionEnabledKey -> "true",
+    LeftJoinAffectedKeys.EnabledKey         -> "true"
   )
   it("appends bounded inserts to a public backing projection without compiling or duplicating consumed rows") {
     val source = "projection_src"
@@ -64,6 +65,58 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
       row.getAs[String]("view_name").endsWith(target) &&
       row.getAs[String]("step_name") == "direct_cdf_projection_append"
     } shouldBe 1
+  }
+
+  it("appends changed UNION ALL arms once and retains lookup and retraction repairs") {
+    val first        = "union_append_first"
+    val second       = "union_append_second"
+    val third        = "union_append_third"
+    val rawDimension = "union_append_raw_dim"
+    val dimension    = "union_append_dim"
+    val target       = "union_append_target"
+    val consumer     = "union_append_consumer"
+    val query =
+      s"""WITH bag AS (
+         |  SELECT id, k FROM $first UNION ALL SELECT id, k FROM $second
+         |  UNION ALL SELECT id, k FROM $third UNION ALL SELECT id, k FROM $first
+         |)
+         |SELECT f.id, d.value FROM bag f LEFT JOIN $dimension d ON f.k = d.k""".stripMargin
+    for (source <- Seq(first, second, third)) {
+      sql(s"CREATE TABLE $source (id BIGINT, k INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, 1)")
+    }
+    sql(s"CREATE TABLE $rawDimension (k INT, value STRING) USING DELTA")
+    sql(s"INSERT INTO $rawDimension VALUES (1, 'a'), (1, 'b')")
+    sql(s"CREATE MATERIALIZED VIEW $dimension REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $rawDimension")
+    sql(s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"CREATE MATERIALIZED VIEW $consumer REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $target")
+
+    def refreshBoth(): Unit = {
+      refreshMv(target)
+      refreshMv(consumer)
+      assertMvCorrect(target, query)
+      assertMvCorrect(consumer, s"SELECT id FROM ($query)")
+    }
+
+    sql(s"INSERT INTO $first VALUES (2, 1), (2, 1), (3, NULL)")
+    sql(s"INSERT INTO $third VALUES (2, 1), (4, 2)")
+    refreshBoth()
+    sql(s"INSERT INTO $second VALUES (5, 1)")
+    refreshBoth()
+
+    sql(s"INSERT INTO $rawDimension VALUES (2, 'new lookup')")
+    refreshMv(dimension)
+    sql(s"INSERT INTO $first VALUES (6, 2)")
+    refreshBoth()
+
+    sql(s"DELETE FROM $third WHERE id = 4")
+    refreshBoth()
+
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .filter(_.getAs[String]("view_name").endsWith(target))
+      .map(_.getAs[String]("step_name"))
+    steps.count(_ == "direct_cdf_union_append") shouldBe 2
   }
 
 }

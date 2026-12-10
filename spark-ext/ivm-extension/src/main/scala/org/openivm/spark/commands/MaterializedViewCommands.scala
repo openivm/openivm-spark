@@ -6821,16 +6821,18 @@ case class RefreshMaterializedViewCommand(
       // FULL_REFRESH at CREATE.
       lazy val replaceBatch: Boolean =
         hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
+      lazy val cdfAppendEligible =
+        !forcedFull && !initializingPolicy && policyChange.isEmpty &&
+          propagation.requiresMvCdf && !propagation.requiresDmlInterception && batchInsertOnly &&
+          cdfRebaselineReasons.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+          preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
+          !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+
       lazy val appendCdfBatch =
         if (
-          !forcedFull && !initializingPolicy && policyChange.isEmpty &&
-          propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
           spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false) &&
-          cdfChangeBatches.size == 1 && changeBatches.size == 1 && batchInsertOnly &&
-          cdfChangeBatches.head.hasBaseline && cdfRebaselineReasons.isEmpty && stateLag.isEmpty &&
-          layoutBatches.isEmpty && preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
-          !SparkTimeTravelSql
-            .hasSnapshotPin(meta.querySql) && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name)) &&
+          cdfChangeBatches.size == 1 && changeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
+          cdfAppendEligible &&
           (meta.refreshType != RefreshTypeCode.FullRefresh ||
             Try(CdfChangeAvailability.unavailableReasons(spark, cdfChangeBatches).isEmpty).getOrElse(false))
         ) Some(cdfChangeBatches.head)
@@ -6856,7 +6858,7 @@ case class RefreshMaterializedViewCommand(
           )
         }
 
-      def applyBoundedCdf(batch: CdfChangeBatch, step: String)(write: => Unit): Seq[Row] = {
+      def applyBoundedCdf(batches: Seq[CdfChangeBatch], step: String)(write: => Unit): Seq[Row] = {
         beginPinnedGuardBeforeMutation()
         profile.timeStep(step) {
           CommandLocalState.withDmlBypass {
@@ -6867,7 +6869,7 @@ case class RefreshMaterializedViewCommand(
         }
         enforcePinnedSourceIdentityGate(meta)
         policyBaselineProperties = MvMetadata.changeWatermarkProperties(
-          Map(batch.baseTable -> ChangeWatermark.DeltaVersion(batch.endVersionInclusive))
+          batches.map(batch => batch.baseTable -> ChangeWatermark.DeltaVersion(batch.endVersionInclusive)).toMap
         )
         profile.timeStep("metadata_post_sql", "phase=post_cleanup") { finalizeRefresh(meta) }
         clearPinnedGuardOnSuccess()
@@ -7023,7 +7025,7 @@ case class RefreshMaterializedViewCommand(
             date     <- datedQuery.map(_._1)
             snapshot <- dateSourceSnapshot
           } yield (date, batch.endVersionInclusive, snapshot.metadata.id)
-          return applyBoundedCdf(batch, "calendar_filter_append") {
+          return applyBoundedCdf(Seq(batch), "calendar_filter_append") {
             dateAppends.get.write.format("delta").mode("append").save(meta.location)
           }
         }
@@ -7426,10 +7428,57 @@ case class RefreshMaterializedViewCommand(
         else None
       if (directCdfAppend.isDefined) {
         val (batch, rows) = directCdfAppend.get
-        return applyBoundedCdf(batch, "direct_cdf_projection_append") {
+        return applyBoundedCdf(Seq(batch), "direct_cdf_projection_append") {
           rows.write.format("delta").mode("append").save(meta.location)
         }
       }
+
+      val unionCdfAppend =
+        if (
+          meta.refreshType == RefreshTypeCode.SimpleProjection && !filteredBackingCascade &&
+          spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
+          cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
+          cdfChangeBatches.map(_.baseTable).distinct.size == cdfChangeBatches.size &&
+          cdfChangeBatches.forall(batch =>
+            batch.hasBaseline && meta.sourceTables.contains(batch.baseTable) &&
+              cdfBatchVerdicts.get(batch.baseTable).exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Noop)
+          ) &&
+          cdfAppendEligible
+        ) Try {
+          val physical = meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
+          val query    = spark.sql(physical).queryExecution.analyzed
+          val changed  = cdfChangeBatches.map(_.baseTable).toSet
+          val lookups = meta.sourceTables
+            .filterNot(changed)
+            .filter(source =>
+              MvCatalog.lookupForRelation(spark, spark.sessionState.sqlParser.parseTableIdentifier(source)).isDefined
+            )
+          if (
+            MvDeterminism.varyingExpressions(query).nonEmpty ||
+            query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+          ) None
+          else {
+            val inputs = cdfChangeBatches.flatMap { batch =>
+              DeltaTableVersion
+                .deltaLogOption(spark, batch.baseTable)
+                .flatMap(log => readCdfAppends(batch, log, log.update().metadata.id).map(batch.baseTable -> _))
+            }
+            if (inputs.size != cdfChangeBatches.size) None
+            else
+              AppendOnlyProjection
+                .projectCdfUnionAppends(spark, query, meta.sourceTables, inputs.toMap, lookups)
+                .filter { rows =>
+                  val target = spark.read.format("delta").load(meta.location).schema
+                  rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
+                    target.fields.map(f => f.name -> f.dataType).toSeq
+                }
+          }
+        }.toOption.flatten
+        else None
+      if (unionCdfAppend.isDefined)
+        return applyBoundedCdf(cdfChangeBatches, "direct_cdf_union_append") {
+          unionCdfAppend.get.write.format("delta").mode("append").save(meta.location)
+        }
 
       // -----------------------------------------------------------------------
       // Incremental path — recompile, register source temp views, rewrite the

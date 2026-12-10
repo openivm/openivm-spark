@@ -23,6 +23,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Filter,
   Generate,
   Join,
+  LocalRelation,
   LogicalPlan,
   Project,
   SubqueryAlias,
@@ -42,6 +43,7 @@ import scala.util.control.NonFatal
 
 private[commands] object AppendOnlyProjection {
   val EnabledKey              = "spark.openivm.refresh.appendOnlyProjection.enabled"
+  val CdfUnionEnabledKey      = "spark.openivm.refresh.appendOnlyUnionProjection.enabled"
   val DistinctUnionEnabledKey = "spark.openivm.refresh.appendDistinctUnion.enabled"
   val UnionNetZeroEnabledKey  = "spark.openivm.refresh.unionProjectedNetZero.enabled"
   val SignedUnionEnabledKey   = "spark.openivm.refresh.appendSignedDistinctUnion.enabled"
@@ -437,18 +439,59 @@ private[commands] object AppendOnlyProjection {
       rows: DataFrame,
       lockedLookups: Seq[String] = Seq.empty
   ): Option[DataFrame] = {
-    val lookupOf = WindowRefreshSources.resolve(spark, lockedLookups).getOrElse(return None)
-    def fixedLookup(plan: LogicalPlan): Boolean = lookupOf(plan).isDefined || (plan match {
-      case p: Project       => p.projectList.forall(rowLocal) && fixedLookup(p.child)
-      case f: Filter        => rowLocal(f.condition) && fixedLookup(f.child)
-      case a: SubqueryAlias => fixedLookup(a.child)
-      case _                => false
-    })
-    replaceSource(spark, InlineCTE(alwaysInline = true)(query), source, fixedLookup) { leaf =>
+    val lookup = fixedLookup(spark, lockedLookups).getOrElse(return None)
+    replaceSource(spark, InlineCTE(alwaysInline = true)(query), source, lookup) { leaf =>
       val replacement = rows.select(leaf.output.map(a => rows.col(quoteIdent(a.name))): _*).queryExecution.analyzed
       if (replacement.output.map(_.dataType) == leaf.output.map(_.dataType)) Some(replacement) else None
     }.map(StreamingDatasetAccess.ofRows(spark, _))
   }
+
+  /** UNION ALL, projections, filters and joins to unchanged right-hand lookups
+    * preserve the multiplicity of each append. Unchanged driving arms contribute
+    * an empty input rather than reading their stored rows.
+    */
+  def projectCdfUnionAppends(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      rowsBySource: Map[String, DataFrame],
+      lockedLookups: Seq[String]
+  ): Option[DataFrame] = {
+    val plan = InlineCTE(alwaysInline = true)(query)
+    if (!plan.exists(_.isInstanceOf[Union])) return None
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
+    val lookup   = fixedLookup(spark, lockedLookups).getOrElse(return None)
+    val rebound  = scala.collection.mutable.Set.empty[String]
+    rewriteInputs(plan, allowUnion = true, fixedLookup = lookup) { leaf =>
+      sourceOf(leaf).flatMap { source =>
+        rowsBySource.get(source) match {
+          case Some(rows) =>
+            val columns     = leaf.output.map(a => rows.col(quoteIdent(a.name)).as(a.name))
+            val replacement = rows.select(columns: _*).queryExecution.analyzed
+            if (replacement.output.map(_.dataType) != leaf.output.map(_.dataType)) None
+            else {
+              rebound += source
+              Some(replacement)
+            }
+          case None => Some(LocalRelation(leaf.output))
+        }
+      }
+    }.filter(_ => rebound.toSet == rowsBySource.keySet).map(StreamingDatasetAccess.ofRows(spark, _))
+  }
+
+  private def fixedLookup(
+      spark: SparkSession,
+      lockedLookups: Seq[String]
+  ): Option[LogicalPlan => Boolean] =
+    WindowRefreshSources.resolve(spark, lockedLookups).map { lookupOf =>
+      def fixed(plan: LogicalPlan): Boolean = lookupOf(plan).isDefined || (plan match {
+        case p: Project       => p.projectList.forall(rowLocal) && fixed(p.child)
+        case f: Filter        => rowLocal(f.condition) && fixed(f.child)
+        case a: SubqueryAlias => fixed(a.child)
+        case _                => false
+      })
+      fixed
+    }
 
   private def replaceSource(
       spark: SparkSession,
