@@ -6361,8 +6361,6 @@ case class RefreshMaterializedViewCommand(
       lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
       lazy val wrapperResets = RefreshPolicyTransition.wrapperResets(spark, cdfChangeBatches, allMvsCached)
       lazy val ordinaryCdf   = cdfChangeBatches.filterNot(b => layoutBatches.contains(b.baseTable))
-      lazy val cdfUnionAppendEnabled =
-        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false)
 
       // A CDF source whose change rows cannot be applied on top of the view's rows -- no consumed
       // version is known, or Delta no longer holds the range (VACUUM, log cleanup) -- routes this
@@ -6378,12 +6376,7 @@ case class RefreshMaterializedViewCommand(
             s"phase=cdf_change_availability;source_count=${cdfChangeBatches.map(_.baseTable).distinct.size}"
           ) {
             RefreshPerf.timePhase(refreshId, viewLabel, "cdf_change_availability") {
-              CdfChangeAvailability.unavailableReasons(
-                spark,
-                ordinaryCdf,
-                cacheCommitSummaries = meta.refreshType == RefreshTypeCode.SimpleProjection && cdfUnionAppendEnabled &&
-                  AppendOnlyProjection.hasUnionAll(meta.querySql)
-              )
+              CdfChangeAvailability.unavailableReasons(spark, ordinaryCdf)
             }
           }
       if (cdfRebaselineReasons.nonEmpty) {
@@ -7443,7 +7436,7 @@ case class RefreshMaterializedViewCommand(
       }
 
       val unionCdfAppend =
-        if (cdfUnionAppendEnabled) {
+        if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false)) {
           def refused(reason: String): Option[DataFrame] = {
             if (AppendOnlyProjection.hasUnionAll(meta.querySql))
               profile.appendStep(s"direct_cdf_union_refused_$reason", "", 0L)

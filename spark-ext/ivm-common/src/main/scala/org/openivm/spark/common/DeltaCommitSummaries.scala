@@ -55,19 +55,15 @@ private[spark] object DeltaCommitSummaries {
     if (known.forall(_._2 != null)) known
     else {
       reads.incrementAndGet()
-      summarizeAndRemember(tableId, log.getChanges(start, failOnDataLoss = false).takeWhile(_._1 <= end))
+      val read = log
+        .getChanges(start, failOnDataLoss = false)
+        .takeWhile(_._1 <= end)
+        .map { case (version, actions) =>
+          version -> Summary(DeltaCommitClassifier.classifyCommit(actions), changeFeedBytes(actions))
+        }
+        .toVector
+      summaries.synchronized(read.foreach { case (version, summary) => summaries.put((tableId, version), summary) })
+      read
     }
-  }
-
-  /** Reuse a log walk already performed by change-feed availability checks. */
-  private[common] def summarizeAndRemember(
-      tableId: String,
-      commits: Iterator[(Long, Seq[Action])]
-  ): Vector[(Long, Summary)] = {
-    val read = commits.map { case (version, actions) =>
-      version -> Summary(DeltaCommitClassifier.classifyCommit(actions), changeFeedBytes(actions))
-    }.toVector
-    summaries.synchronized(read.foreach { case (version, summary) => summaries.put((tableId, version), summary) })
-    read
   }
 }
