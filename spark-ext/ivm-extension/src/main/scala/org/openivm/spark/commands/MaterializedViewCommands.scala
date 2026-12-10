@@ -6039,6 +6039,11 @@ case class RefreshMaterializedViewCommand(
         if (propagation.mode == ChangeFeedMode.Cdf)
           meta.sourceTables.filter(source => !frozenSources.contains(source.toLowerCase))
         else meta.sourceTables
+      val parallelCdfUnionPreflight =
+        propagation.mode == ChangeFeedMode.Cdf && !forcedFull && preparedSourceAdvance.isEmpty &&
+          frozenSources.isEmpty && meta.refreshType == RefreshTypeCode.SimpleProjection &&
+          spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
+          AppendOnlyProjection.hasUnionAll(meta.querySql)
       val executionSnapshotPinsByQualified: Map[String, String] =
         preparedSourceAdvance
           .map(_.repin.targetVersions.map { case (source, version) => source -> s"VERSION AS OF $version" })
@@ -6115,12 +6120,12 @@ case class RefreshMaterializedViewCommand(
                 advance.retainFrozenStaging(pendingRegular)
                 advance.changeBatches
               case None =>
-                propagation.collectChanges(
-                  spark,
-                  viewNameStr,
-                  changeFeedSources,
-                  sourceWatermarks
-                )
+                propagation match {
+                  case cdf: CdfChangePropagation if parallelCdfUnionPreflight =>
+                    cdf.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks, parallel = true)
+                  case _ =>
+                    propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
+                }
             }
         }
       }
@@ -6376,7 +6381,7 @@ case class RefreshMaterializedViewCommand(
             s"phase=cdf_change_availability;source_count=${cdfChangeBatches.map(_.baseTable).distinct.size}"
           ) {
             RefreshPerf.timePhase(refreshId, viewLabel, "cdf_change_availability") {
-              CdfChangeAvailability.unavailableReasons(spark, ordinaryCdf)
+              CdfChangeAvailability.unavailableReasons(spark, ordinaryCdf, parallelCdfUnionPreflight)
             }
           }
       if (cdfRebaselineReasons.nonEmpty) {
@@ -6419,22 +6424,34 @@ case class RefreshMaterializedViewCommand(
           sourceWatermarks
         }
 
-      lazy val cdfBatchVerdicts: Map[String, BatchVerdict] =
-        cdfChangeBatches
-          .groupBy(_.baseTable)
-          .map { case (source, batches) =>
-            val startVersion = batches.map(_.startVersionExclusive).min
-            val verdict =
-              if (layoutBatches.contains(source)) BatchVerdict.Mutating
-              else if (cdfRebaselineReasons.contains(source) || wrapperResets.contains(source)) BatchVerdict.Replace
-              else
-                try
+      lazy val cdfBatchVerdicts: Map[String, BatchVerdict] = {
+        val sources     = cdfChangeBatches.groupBy(_.baseTable).toSeq
+        val layout      = layoutBatches
+        lazy val resets = wrapperResets
+        def classify(entry: (String, Seq[CdfChangeBatch])): (String, BatchVerdict) = {
+          val (source, batches) = entry
+          val startVersion      = batches.map(_.startVersionExclusive).min
+          val verdict =
+            if (layout.contains(source)) BatchVerdict.Mutating
+            else if (cdfRebaselineReasons.contains(source) || resets.contains(source)) BatchVerdict.Replace
+            else
+              try {
+                if (parallelCdfUnionPreflight) DeltaCommitClassifier.classify(spark, source, startVersion)
+                else
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
                     DeltaCommitClassifier.classify(spark, source, startVersion)
                   }
-                catch { case _: Throwable => BatchVerdict.Replace }
-            source -> verdict
+              } catch { case NonFatal(_) => BatchVerdict.Replace }
+          source -> verdict
+        }
+        if (parallelCdfUnionPreflight) {
+          // Resolve the shared catalog checks on the command thread before reading independent logs.
+          val _ = resets
+          profile.timeStep("cdf_union_classify_sources") {
+            CdfChangeAvailability.mapSources(spark, sources, parallel = true)(classify).toMap
           }
+        } else sources.map(classify).toMap
+      }
 
       val canConsumeCdfWithoutWrite =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty &&
@@ -6591,27 +6608,26 @@ case class RefreshMaterializedViewCommand(
       val (freshSchemas, freshFingerprint, currentSourceRelations) =
         profile.timeStep("metadata_pre_sql", "phase=schema_resolve") {
           RefreshPerf.timePhase(refreshId, viewLabel, "schema_resolve") {
-            val relations = Map.newBuilder[String, DataFrame]
-            val schemas = meta.sourceTables.map { source =>
-              val schema = preparedSourceAdvance
-                .flatMap(_.batchFor(source))
-                .map { batch =>
-                  val expected = SourceVersionDelta.schemaAt(spark, source, batch.startVersionInclusive)
-                  SourceVersionDelta.validate(spark, batch, expected)
+            val resolved = CdfChangeAvailability.mapSources(spark, meta.sourceTables, parallelCdfUnionPreflight) {
+              source =>
+                val value = preparedSourceAdvance.flatMap(_.batchFor(source)) match {
+                  case Some(batch) =>
+                    val expected = SourceVersionDelta.schemaAt(spark, source, batch.startVersionInclusive)
+                    SourceVersionDelta.validate(spark, batch, expected) -> None
+                  case None =>
+                    val relation = spark.table(source)
+                    relation.schema -> Some(relation)
                 }
-                .getOrElse {
-                  val relation = spark.table(source)
-                  relations += source -> relation
-                  relation.schema
-                }
-              source -> schema
-            }.toMap
+                source -> value
+            }
+            val schemas   = resolved.map { case (source, (schema, _)) => source -> schema }.toMap
+            val relations = resolved.collect { case (source, (_, Some(relation))) => source -> relation }.toMap
             val identityMap: Map[String, String] = {
               upstreamMvsByQualifiedSource(spark, meta.sourceTables, allMvsCached)
                 .map { case (source, upstream) => source -> MvCatalog.mvIdentity(upstream) }
             }
             val fp = MvCatalog.schemaFingerprint(schemas, identityMap)
-            (schemas, fp, relations.result())
+            (schemas, fp, relations)
           }
         }
       if (freshFingerprint != meta.sourceSchemaFingerprint) {
