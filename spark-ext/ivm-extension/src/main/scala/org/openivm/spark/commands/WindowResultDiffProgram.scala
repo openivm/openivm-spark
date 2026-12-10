@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.SparkRefreshRewriter.RecomputeSnapshot
+
 /** Native result-diff window programs rewritten as whole-target recomputes.
   *
   * When the native compiler cannot prove which source columns determine a window's
@@ -25,8 +27,143 @@ package org.openivm.spark.commands
   */
 private[commands] object WindowResultDiffProgram {
 
+  private case class Scope(
+      affected: (Int, RecomputeSnapshot),
+      old: (Int, String),
+      current: (Int, String),
+      delete: Int
+  )
+
   /** The whole-target program, or None unless the statements are exactly one result-diff scope. */
-  def wholeTarget(statements: Seq[String], view: String, target: String): Option[Seq[String]] = {
+  def wholeTarget(statements: Seq[String], view: String, target: String): Option[Seq[String]] =
+    scope(statements, view, target).map { plan =>
+      statements.indices.flatMap { i =>
+        if (i == plan.affected._1) None
+        else if (i == plan.old._1) Some(plan.old._2)
+        else if (i == plan.current._1) Some(plan.current._2)
+        else if (i == plan.delete) Some(s"DELETE FROM $target")
+        else Some(statements(i))
+      }
+    }
+
+  /** Both target writes use the same result-diff key set. */
+  def affectedSnapshot(
+      statements: Seq[String],
+      view: String,
+      target: String
+  ): Option[(Int, RecomputeSnapshot)] = scope(statements, view, target).map(_.affected)
+
+  final case class SharedCurrent(
+      affected: Int,
+      replacement: Int,
+      query: String,
+      affectedSql: String,
+      replacementSql: String,
+      previousQuery: Option[(String, Seq[String])]
+  )
+
+  /** Both arms of the native EXCEPT ALL share these input bags. */
+  private def previousBag(diff: String, afterCurrent: Int, unscopedOld: String): Option[(String, Seq[String])] = {
+    val prefix     = """(?is)\s*,\s*openivm_window_previous\s+AS\s*\(""".r
+    val current    = """SELECT \* FROM openivm_window_current"""
+    val prior      = """SELECT \* FROM openivm_window_previous"""
+    val identifier = """`?[A-Za-z_][A-Za-z_0-9]*`?"""
+    val tail = (
+      raw"""(?is)^\s*SELECT DISTINCT ($identifier(?:\s*,\s*$identifier)*)\s+FROM\s*\(""" +
+        raw"""\($current EXCEPT ALL $prior\)\s+UNION ALL\s+\($prior EXCEPT ALL $current\)""" +
+        """\)\s+openivm_changed_rows\s*$"""
+    ).r
+    val select = "SELECT * FROM "
+    val query  = unscopedOld.substring(unscopedOld.indexOf('\n') + 1)
+    if (!query.startsWith(select) || !query.endsWith(" openivm_target")) return None
+    val relation = query.stripPrefix(select).stripSuffix(" openivm_target")
+    val source   = s" FROM $relation openivm_old_rows"
+    for {
+      p <- prefix.findPrefixMatchOf(diff.substring(afterCurrent))
+      from = afterCurrent + p.end
+      end  = closingParen(diff, from - 1)
+      if end >= 0
+      keys <- tail.findFirstMatchIn(diff.substring(end + 1))
+      prev = diff.substring(from, end)
+      if prev == s"SELECT *$source" || (prev.startsWith("SELECT *, ") && prev.endsWith(source))
+    } yield query -> keys.group(1).split(",").toSeq.map(_.trim.stripPrefix("`").stripSuffix("`"))
+  }
+
+  /** Reuse one evaluation when the diff and the replacement contain the same query. */
+  def shareCurrent(
+      statements: Seq[String],
+      view: String,
+      target: String,
+      snapshot: String
+  ): Option[SharedCurrent] = scope(statements, view, target).flatMap { plan =>
+    val replacement = statements(plan.current._1)
+    val start       = """(?is)\bAS\s+SELECT\s+\*\s+FROM\s*\(""".r
+    val diffStart   = """(?is)^WITH\s+openivm_window_current\s+AS\s*\(""".r
+    val diff        = plan.affected._2.body
+    for {
+      q <- start.findFirstMatchIn(replacement)
+      end = closingParen(replacement, q.end - 1)
+      if end >= 0
+      x <- diffStart.findPrefixMatchOf(diff)
+      diffEnd = closingParen(diff, x.end - 1)
+      if diffEnd >= 0
+      query = replacement.substring(q.end, end)
+      from  = diff.substring(x.end, diffEnd)
+      // The native diff may add representation columns, such as the sign of zero.
+      shared =
+        if (from == query) Some(s"SELECT * FROM ${snapshot}")
+        else {
+          val source = s"($query) openivm_current_rows"
+          if (from.startsWith("SELECT ") && from.endsWith(source) && from.indexOf(source) == from.lastIndexOf(source))
+            Some(from.stripSuffix(source) + s"${snapshot} openivm_current_rows")
+          else None
+        }
+      current <- shared
+    } yield SharedCurrent(
+      plan.affected._1,
+      plan.current._1,
+      query,
+      diff.substring(0, x.end) + current + diff.substring(diffEnd),
+      replacement.substring(0, q.end - 1) + snapshot + replacement.substring(end + 1),
+      previousBag(diff, diffEnd + 1, plan.old._2)
+    )
+  }
+
+  final case class CompositeKeys(index: Int, delete: Int, view: String, columns: Seq[String])
+
+  /** The same composite key must constrain both snapshots and the target DELETE. */
+  def compositeKeys(statements: Seq[String], view: String, target: String): Option[CompositeKeys] =
+    scope(statements, view, target).flatMap { plan =>
+      import java.util.regex.Pattern.quote
+      val affected   = s"openivm_affected_$view"
+      val current    = s"openivm_new_$view"
+      val identifier = "`?([A-Za-z_][A-Za-z_0-9_]*)`?"
+      def columns(predicate: String, left: String, right: String): Option[Seq[String]] = {
+        val comparison = s"(?i)^$left\\.$identifier\\s*<=>\\s*$right\\.$identifier$$".r
+        val terms      = predicate.trim.split("(?i)\\s+AND\\s+").toSeq
+        val keys       = terms.collect { case comparison(a, b) if a == b => b }
+        if (keys.size > 1 && keys.size == terms.size && keys.distinct.size == keys.size) Some(keys) else None
+      }
+      val delete = """(?is)\bON\s+(.+)\s+WHEN\s+MATCHED\s+THEN\s+DELETE\s*;?\s*$""".r
+      val filter =
+        (s"(?is)\\bopenivm_target\\s+WHERE\\s+EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+`?${quote(affected)}`?\\s+" +
+          "(?:AS\\s+)?openivm_aff\\s+WHERE\\s+(.+?)\\s*\\)\\s*;?\\s*$").r
+      val insert =
+        (s"(?is)^\\s*INSERT\\s+INTO\\s+${quote(target)}\\s+SELECT\\s+\\*\\s+FROM\\s+`?${quote(current)}`?\\s*;?\\s*$$").r
+      for {
+        d    <- delete.findFirstMatchIn(statements(plan.delete))
+        keys <- columns(d.group(1), "d", "v")
+        if Seq(plan.old._1, plan.current._1).forall { index =>
+          filter
+            .findFirstMatchIn(statements(index))
+            .flatMap(m => columns(m.group(1), "openivm_aff", "openivm_target"))
+            .exists(_.toSet == keys.toSet)
+        }
+        if statements.lift(plan.delete + 1).exists(insert.pattern.matcher(_).matches())
+      } yield CompositeKeys(plan.affected._1, plan.delete, affected, keys)
+    }
+
+  private def scope(statements: Seq[String], view: String, target: String): Option[Scope] = {
     val affected                  = s"openivm_affected_$view"
     def name(raw: String): String = raw.stripPrefix("`").stripSuffix("`").replace("``", "`")
     val createRe =
@@ -34,15 +171,19 @@ private[commands] object WindowResultDiffProgram {
     def created(sql: String): Option[(String, String)] =
       createRe.findFirstMatchIn(sql).map(m => name(m.group(1)) -> m.group(2))
 
-    val affectedIdx = statements.indices.filter { i =>
-      created(statements(i)).exists { case (viewName, body) =>
-        viewName.equalsIgnoreCase(affected) &&
-        """(?is)^WITH\s+openivm_window_current\s+AS\s*\(""".r.findFirstIn(body).isDefined &&
-        body.contains("openivm_window_previous") && body.contains("EXCEPT ALL") &&
-        """(?is)\)\s*openivm_changed_rows\s*$""".r.findFirstIn(body).isDefined
+    val affectedStages = statements.zipWithIndex.flatMap { case (sql, index) =>
+      created(sql).collect {
+        case (viewName, body)
+            if viewName.equalsIgnoreCase(affected) &&
+              """(?is)^WITH\s+openivm_window_current\s+AS\s*\(""".r.findFirstIn(body).isDefined &&
+              body.contains("openivm_window_previous") && body.contains("EXCEPT ALL") &&
+              """(?is)\)\s*openivm_changed_rows\s*$""".r.findFirstIn(body).isDefined =>
+          index -> RecomputeSnapshot(viewName, body)
       }
     }
-    if (affectedIdx.size != 1) return None
+    if (affectedStages.size != 1) return None
+    val affectedStage = affectedStages.head
+    val affectedIndex = affectedStage._1
 
     // `SELECT * FROM <relation> openivm_target WHERE EXISTS (... openivm_affected_v ...)`, with the
     // EXISTS predicate as the whole top-level WHERE clause.
@@ -78,7 +219,7 @@ private[commands] object WindowResultDiffProgram {
     if (deletes.size != 1) return None
 
     // Only those statements and DROPs may name the key view: nothing else depends on it.
-    val rewritten = Set(affectedIdx.head, oldIdx, newIdx, deletes.head)
+    val rewritten = Set(affectedIndex, oldIdx, newIdx, deletes.head)
     val dropRe    = """(?is)^\s*DROP\s+VIEW\s+IF\s+EXISTS\s+""".r
     if (
       statements.indices.exists { i =>
@@ -86,15 +227,9 @@ private[commands] object WindowResultDiffProgram {
         statements(i).toLowerCase(java.util.Locale.ROOT).contains(affected.toLowerCase(java.util.Locale.ROOT))
       }
     ) return None
-    if (!(affectedIdx.head < oldIdx && oldIdx < deletes.head && newIdx < deletes.head)) return None
+    if (!(affectedIndex < oldIdx && oldIdx < deletes.head && newIdx < deletes.head)) return None
 
-    Some(statements.indices.flatMap { i =>
-      if (i == affectedIdx.head) None
-      else if (i == oldIdx) Some(oldSql)
-      else if (i == newIdx) Some(newSql)
-      else if (i == deletes.head) Some(s"DELETE FROM $target")
-      else Some(statements(i))
-    })
+    Some(Scope(affectedStage, oldIdx -> oldSql, newIdx -> newSql, deletes.head))
   }
 
   /** Index of the parenthesis closing the one at `open`, skipping quoted text; -1 if unbalanced. */

@@ -14,6 +14,27 @@ import org.scalatest.matchers.should.Matchers
   * and assert each rewrite invariant in isolation.
   */
 class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
+  it("scopes a left-join replacement whose original key has no source lineage") {
+    val path   = "/bench/view_delta"
+    val delta  = s"delta.`$path`"
+    val create = s"CREATE OR REPLACE TABLE $delta USING DELTA AS SELECT id, openivm_left_key FROM changes"
+    val delete =
+      s"MERGE INTO target AS v USING $delta AS d ON d.openivm_left_key <=> v.openivm_left_key WHEN MATCHED THEN DELETE"
+    val insert = s"""MERGE INTO target AS v USING (
+                   |SELECT * FROM (SELECT id, LOWER(category) AS openivm_left_key FROM reports) openivm_lj
+                   |WHERE EXISTS (SELECT 1 FROM $delta _d WHERE _d.openivm_left_key <=> openivm_lj.openivm_left_key)
+                   |) AS d ON false WHEN NOT MATCHED THEN INSERT (id, openivm_left_key) VALUES (d.id, d.openivm_left_key)""".stripMargin
+    val repair = SparkRefreshRewriter.leftJoinRepairSource(Seq(create, delete, insert), path).get
+    repair.lineage shouldBe None
+    val scoped = repair.scopedBy("`id`", "`id`").get
+    scoped should include("FROM openivm_affected _d WHERE _d.openivm_left_key <=> openivm_lj.`id`")
+    scoped should include("LOWER(category) AS openivm_left_key")
+    SparkRefreshRewriter.leftJoinRepairSource(
+      Seq(create, delete.replace("WHEN MATCHED THEN DELETE", "WHEN MATCHED THEN UPDATE SET *"), insert),
+      path
+    ) shouldBe None
+  }
+
   it("encodes target string keys as exact binary literals and refuses invalid UTF-8") {
     for (key <- Seq("", "quote'key", "back\\slash\\n", "München☃")) {
       val bytes   = key.getBytes(java.nio.charset.StandardCharsets.UTF_8)
@@ -1459,6 +1480,50 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       SparkRefreshRewriter.reusedGroupRecomputeSnapshots(
         statements.updated(0, "CREATE OR REPLACE TEMPORARY VIEW openivm_affected_mv_r AS SELECT k FROM a"),
         "mv_r"
+      ) shouldBe empty
+    }
+
+    it("stages a fan-in affected view reused by both CDF target writes") {
+      val affected = "SELECT k FROM a UNION SELECT k FROM b UNION SELECT k FROM c"
+      val statements = Seq(
+        s"CREATE OR REPLACE TEMPORARY VIEW openivm_affected_mv_r AS $affected",
+        "MERGE INTO mv_r USING openivm_affected_mv_r a ON a.k = mv_r.k WHEN MATCHED THEN DELETE",
+        "INSERT INTO mv_r SELECT current_rows.* FROM current_rows SEMI JOIN openivm_affected_mv_r USING (k)",
+        "DROP VIEW IF EXISTS openivm_affected_mv_r"
+      )
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r") shouldBe empty
+      val staged = SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r", reuseCdfStages = true)
+      staged.keys.toSeq shouldBe Seq(0)
+      staged(0).body shouldBe affected
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(
+        statements.updated(2, "INSERT INTO mv_r SELECT k FROM current_rows"),
+        "mv_r",
+        reuseCdfStages = true
+      ) shouldBe empty
+    }
+
+    it("materializes CDF current-diff stages whose native names were restored") {
+      val current = "SELECT k, MAX_BY(value, ts) AS latest FROM events GROUP BY k"
+      val affected =
+        "SELECT DISTINCT k FROM ((SELECT * FROM openivm_current_mv_r EXCEPT ALL SELECT * FROM old_rows) " +
+          "UNION ALL (SELECT * FROM old_rows EXCEPT ALL SELECT * FROM openivm_current_mv_r)) changed"
+      val statements = Seq(
+        s"CREATE OR REPLACE TEMPORARY VIEW openivm_current_mv_r AS $current",
+        s"CREATE OR REPLACE TEMPORARY VIEW openivm_affected_mv_r AS $affected",
+        "MERGE INTO mv_r USING openivm_affected_mv_r a ON a.k = mv_r.k WHEN MATCHED THEN DELETE",
+        "INSERT INTO mv_r SELECT c.* FROM openivm_current_mv_r c SEMI JOIN openivm_affected_mv_r USING (k)",
+        "DROP VIEW IF EXISTS openivm_affected_mv_r",
+        "DROP VIEW IF EXISTS openivm_current_mv_r"
+      )
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r") shouldBe empty
+      val snapshots = SparkRefreshRewriter.reusedGroupRecomputeSnapshots(statements, "mv_r", reuseCdfStages = true)
+      snapshots.keys.toSet shouldBe Set(0, 1)
+      snapshots(0).body shouldBe current
+      snapshots(1).body shouldBe affected
+      SparkRefreshRewriter.reusedGroupRecomputeSnapshots(
+        statements.updated(3, "INSERT INTO mv_r SELECT * FROM openivm_current_mv_r"),
+        "mv_r",
+        reuseCdfStages = true
       ) shouldBe empty
     }
 

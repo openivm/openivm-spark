@@ -8,7 +8,8 @@ abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.refresh.countedDistinctWrites.enabled" -> "true",
     "spark.openivm.refresh.appendOnlyProjection.enabled"  -> "true",
-    "spark.openivm.queryLog.enabled"                      -> "true"
+    "spark.openivm.queryLog.enabled"                      -> "true",
+    FeatureGate.ProfileRefreshKey                         -> "true"
   )
 
   it("retains the backing counts and the cascaded output while folding writes") {
@@ -37,9 +38,11 @@ abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted
       assertMvCorrect("profile_counts", s"SELECT site, COUNT(*) AS n FROM ($query) q GROUP BY site")
     }
     val dispatched = sql("SHOW OPENIVM QUERY LOG").collect().filter(_.getAs[String]("category") == "rewritten_stmt")
-    val projection = dispatched.filter(_.getAs[String]("view_name").endsWith("projected_profiles"))
     val distinct   = dispatched.filter(_.getAs[String]("view_name").endsWith("distinct_profiles"))
-    projection.count(_.getAs[String]("sql_text").contains("openivm_append_")) shouldBe 1
+    val appendStep = if (modeLabel == "cdf") "direct_cdf_projection_append" else "append_only_projection"
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
+      row.getAs[String]("view_name").endsWith("projected_profiles") && row.getAs[String]("step_name") == appendStep
+    } shouldBe 1
     // The existing insert-only CDF program is already shorter than the signed program.
     val foldedRefreshes = if (modeLabel == "cdf") 2 else 3
     distinct.count(_.getAs[String]("sql_text").contains("openivm_already_present")) shouldBe foldedRefreshes
@@ -136,4 +139,39 @@ class CountedDistinctProjectionSpec extends CountedDistinctProjectionScenarios w
   }
 }
 
-class CountedDistinctProjectionCdfSpec extends CountedDistinctProjectionScenarios with CdfMode
+class CountedDistinctProjectionCdfSpec extends CountedDistinctProjectionScenarios with CdfMode {
+  it("maintains counts through an explode over a rewritten Delta source") {
+    sql("CREATE TABLE cve_input (id INT, lo DATE, hi DATE) USING DELTA")
+    sql("""INSERT INTO cve_input VALUES
+          |(1, DATE '2024-01-01', DATE '2024-01-03'), (1, DATE '2024-01-01', DATE '2024-01-02'),
+          |(2, DATE '2024-01-01', DATE '2024-01-01'), (3, NULL, DATE '2024-01-01')""".stripMargin)
+    sql("CREATE MATERIALIZED VIEW cve_staged REFRESH POLICY FULL AS SELECT * FROM cve_input")
+    val query = """SELECT DISTINCT expanded.cve FROM cve_staged p
+                  |LATERAL VIEW EXPLODE(SEQUENCE(p.lo, TO_DATE(p.hi), INTERVAL 1 DAY)) expanded AS cve""".stripMargin
+    val view = "cves"
+    val hash = "0123456789abcdef0123456789abcdef"
+    sql(s"""CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
+           |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin)
+    sql(
+      s"CREATE MATERIALIZED VIEW cve_counts REFRESH POLICY INCREMENTAL STRICT AS SELECT COUNT(*) n FROM $view"
+    )
+
+    for (
+      mutation <- Seq(
+        "UPDATE cve_input SET hi = DATE '2024-01-04' WHERE id = 1 AND hi = DATE '2024-01-03'",
+        "DELETE FROM cve_input WHERE id = 2"
+      )
+    ) {
+      sql(mutation)
+      refreshMv("cve_staged")
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
+      steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
+      val statements = steps.filter(_.stepName == "execute_refresh_sql_stmt")
+      statements.map(_.detail.contains("stmt_kind=merge")) shouldBe Seq(true)
+      assertMvCorrect(view, query)
+      refreshMv("cve_counts")
+      assertMvCorrect("cve_counts", s"SELECT COUNT(*) n FROM ($query) q")
+    }
+  }
+}

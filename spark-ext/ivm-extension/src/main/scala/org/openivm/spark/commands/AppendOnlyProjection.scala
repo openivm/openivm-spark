@@ -1,39 +1,53 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
+import org.apache.spark.sql.catalyst.AliasIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
   AttributeMap,
+  CurrentDate,
   Expression,
+  Explode,
+  Generator,
+  Literal,
   NamedExpression,
   SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
   Filter,
+  Generate,
+  Join,
+  LocalRelation,
   LogicalPlan,
   Project,
   SubqueryAlias,
   Union,
-  UnresolvedWith,
-  View
+  UnresolvedWith
 }
-import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.{col, count, lit, sum}
 import org.apache.spark.sql.types.DecimalType
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{ChangeBatch, MvProjectionSource, StagingChangeBatch, StagingDelta, StagingDeltaView}
 import org.openivm.spark.parser.SparkParserCompat
 
+import java.time.{LocalDate, ZoneId}
+import org.apache.spark.sql.types.DateType
+
 import scala.util.control.NonFatal
 
 private[commands] object AppendOnlyProjection {
-  val EnabledKey              = "spark.openivm.refresh.appendOnlyProjection.enabled"
+  val EnabledKey         = "spark.openivm.refresh.appendOnlyProjection.enabled"
+  val CdfUnionEnabledKey = "spark.openivm.refresh.appendOnlyUnionProjection.enabled"
+  private val UnionAll   = """(?is)\bUNION\s+ALL\b""".r
+
+  def hasUnionAll(sql: String): Boolean = UnionAll.findFirstIn(sql).isDefined
+
   val DistinctUnionEnabledKey = "spark.openivm.refresh.appendDistinctUnion.enabled"
   val UnionNetZeroEnabledKey  = "spark.openivm.refresh.unionProjectedNetZero.enabled"
   val SignedUnionEnabledKey   = "spark.openivm.refresh.appendSignedDistinctUnion.enabled"
@@ -51,7 +65,7 @@ private[commands] object AppendOnlyProjection {
     "current_timezone"
   )
 
-  private def rowLocal(expression: Expression): Boolean =
+  private[commands] def rowLocal(expression: Expression): Boolean =
     expression.deterministic && !SubqueryExpression.hasSubquery(expression) &&
       !expression.exists(e => ContextExpressions.contains(e.prettyName))
 
@@ -125,8 +139,9 @@ private[commands] object AppendOnlyProjection {
           .sameResult(stripAliases(spark.sql(sql).queryExecution.optimizedPlan))
       }
     ) return None
-    rewriteInputs(input, allowUnion = true) { leaf =>
-      physicalTable(leaf)
+    rewriteInputs(input, allowUnion = true, allowExplode = true) { leaf =>
+      WindowRefreshSources
+        .identifier(leaf)
         .flatMap { id =>
           refs.collectFirst {
             case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source
@@ -201,7 +216,7 @@ private[commands] object AppendOnlyProjection {
       case f: Filter if rowLocal(f.condition)           => rowLocalUnion(f.child)
       case alias: SubqueryAlias                         => rowLocalUnion(alias.child)
       case union: Union                                 => union.children.forall(rowLocalUnion)
-      case leaf                                         => physicalTable(leaf).isDefined
+      case leaf                                         => WindowRefreshSources.identifier(leaf).isDefined
     }
 
     val supported = unwrap(analyzed) match {
@@ -337,7 +352,7 @@ private[commands] object AppendOnlyProjection {
     val refs    = sources.map(source => spark.sessionState.sqlParser.parseTableIdentifier(source) -> source)
     if (refs.indices.exists(i => refs.take(i).exists(ref => resolve(ref._1.table, refs(i)._1.table)))) return None
     rewriteInputs(input, allowUnion = true) { leaf =>
-      physicalTable(leaf).flatMap { id =>
+      WindowRefreshSources.identifier(leaf).flatMap { id =>
         refs
           .collectFirst {
             case (ref, source) if ref.database == id.database && resolve(ref.table, id.table) => source
@@ -382,21 +397,128 @@ private[commands] object AppendOnlyProjection {
     case NonFatal(_) => None
   }
 
-  private def replaceSource(spark: SparkSession, plan: LogicalPlan, source: String)(
-      replacement: LogicalPlan => Option[LogicalPlan]
+  final case class DateSnapshot(day: Int, zone: String, settings: String) {
+    def atVersion(version: Long, sourceVersion: Long, sourceId: String): String =
+      s"$version:$sourceVersion:$sourceId:$day:$settings"
+    def stillToday: Boolean = LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay == day
+  }
+
+  val DateSnapshotKey = "_ivm_calendar_append_snapshot"
+
+  def dateSnapshot(spark: SparkSession, query: LogicalPlan): DateSnapshot = {
+    val zone = spark.sessionState.conf.sessionLocalTimeZone
+    DateSnapshot(
+      LocalDate.now(ZoneId.of(zone, ZoneId.SHORT_IDS)).toEpochDay.toInt,
+      zone,
+      FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
+    )
+  }
+
+  /** Allow CURRENT_DATE only in a row-local predicate whose day can be replayed. */
+  def dateFilteredPlan(
+      spark: SparkSession,
+      query: LogicalPlan,
+      source: String,
+      date: DateSnapshot
   ): Option[LogicalPlan] = {
+    var found = false
+    val fixed = query.transformDown { case filter: Filter =>
+      filter.copy(condition = filter.condition.transform {
+        case current: CurrentDate if current.timeZoneId.forall(_ == date.zone) =>
+          found = true
+          Literal(date.day, DateType)
+      })
+    }
+    if (
+      found && MvDeterminism.varyingExpressions(fixed).isEmpty &&
+      !fixed.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+    ) replaceSource(spark, fixed, source)(Some(_))
+    else None
+  }
+
+  def projectCdfAppends(
+      spark: SparkSession,
+      query: LogicalPlan,
+      source: String,
+      rows: DataFrame,
+      lockedLookups: Seq[String] = Seq.empty
+  ): Option[DataFrame] = {
+    val lookup = fixedLookup(spark, lockedLookups).getOrElse(return None)
+    replaceSource(spark, InlineCTE(alwaysInline = true)(query), source, lookup) { leaf =>
+      val replacement = rows.select(leaf.output.map(a => rows.col(quoteIdent(a.name))): _*).queryExecution.analyzed
+      if (replacement.output.map(_.dataType) == leaf.output.map(_.dataType)) Some(replacement) else None
+    }.map(StreamingDatasetAccess.ofRows(spark, _))
+  }
+
+  /** UNION ALL, projections, filters and joins to unchanged right-hand lookups
+    * preserve the multiplicity of each append. Unchanged driving arms contribute
+    * an empty input rather than reading their stored rows.
+    */
+  def projectCdfUnionAppends(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      rowsBySource: Map[String, DataFrame],
+      lockedLookups: Seq[String]
+  ): Option[DataFrame] = {
+    val plan = InlineCTE(alwaysInline = true)(query)
+    if (!plan.exists(_.isInstanceOf[Union])) return None
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
+    val lookup   = fixedLookup(spark, lockedLookups).getOrElse(return None)
+    val rebound  = scala.collection.mutable.Set.empty[String]
+    rewriteInputs(plan, allowUnion = true, fixedLookup = lookup) { leaf =>
+      sourceOf(leaf).flatMap { source =>
+        rowsBySource.get(source) match {
+          case Some(rows) =>
+            val columns     = leaf.output.map(a => rows.col(quoteIdent(a.name)).as(a.name))
+            val replacement = rows.select(columns: _*).queryExecution.analyzed
+            if (replacement.output.map(_.dataType) != leaf.output.map(_.dataType)) None
+            else {
+              rebound += source
+              Some(replacement)
+            }
+          case None => Some(LocalRelation(leaf.output))
+        }
+      }
+    }.filter(_ => rebound.toSet == rowsBySource.keySet).map(StreamingDatasetAccess.ofRows(spark, _))
+  }
+
+  private def fixedLookup(
+      spark: SparkSession,
+      lockedLookups: Seq[String]
+  ): Option[LogicalPlan => Boolean] =
+    WindowRefreshSources.resolve(spark, lockedLookups).map { lookupOf =>
+      def fixed(plan: LogicalPlan): Boolean = lookupOf(plan).isDefined || (plan match {
+        case p: Project       => p.projectList.forall(rowLocal) && fixed(p.child)
+        case f: Filter        => rowLocal(f.condition) && fixed(f.child)
+        case a: SubqueryAlias => fixed(a.child)
+        case _                => false
+      })
+      fixed
+    }
+
+  private def replaceSource(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      source: String,
+      fixedLookup: LogicalPlan => Boolean = _ => false
+  )(replacement: LogicalPlan => Option[LogicalPlan]): Option[LogicalPlan] = {
     val sourceId = spark.sessionState.sqlParser.parseTableIdentifier(source)
     val resolve  = spark.sessionState.conf.resolver
-    rewriteInputs(plan, allowUnion = false) { leaf =>
-      physicalTable(leaf)
+    rewriteInputs(plan, allowUnion = false, fixedLookup = fixedLookup) { leaf =>
+      WindowRefreshSources
+        .identifier(leaf)
         .filter(id => id.database == sourceId.database && resolve(id.table, sourceId.table))
         .flatMap(_ => replacement(leaf))
     }
   }
 
-  private def rewriteInputs(plan: LogicalPlan, allowUnion: Boolean)(
-      replacement: LogicalPlan => Option[LogicalPlan]
-  ): Option[LogicalPlan] = {
+  private def rewriteInputs(
+      plan: LogicalPlan,
+      allowUnion: Boolean,
+      allowExplode: Boolean = false,
+      fixedLookup: LogicalPlan => Boolean = _ => false
+  )(replacement: LogicalPlan => Option[LogicalPlan]): Option[LogicalPlan] = {
     def replace(node: LogicalPlan): Option[LogicalPlan] = node match {
       case p: Project if p.projectList.forall(rowLocal) =>
         replace(p.child).map { child =>
@@ -409,6 +531,24 @@ private[commands] object AppendOnlyProjection {
         replace(f.child).map { child =>
           Filter(rebind(f.condition, AttributeMap(f.child.output.zip(child.output))), child)
         }
+      case g: Generate if allowExplode && g.generator.isInstanceOf[Explode] && rowLocal(g.generator) =>
+        replace(g.child).map { child =>
+          val bindings  = AttributeMap(g.child.output.zip(child.output))
+          val generator = rebind(g.generator, bindings).asInstanceOf[Generator]
+          val generated = g.copy(generator = generator, child = child)
+          // EXPLODE preserves the weight of each input row on every generated row.
+          val visible = generated.requiredChildOutput.take(g.requiredChildOutput.size) ++
+            generated.output.takeRight(g.generatorOutput.size)
+          Project(visible ++ child.output.drop(g.child.output.size), generated)
+        }
+      case j: Join
+          if (j.joinType == LeftOuter || j.joinType == Inner) &&
+            fixedLookup(j.right) && j.condition.forall(rowLocal) =>
+        replace(j.left).map { left =>
+          val bindings  = AttributeMap(j.left.output.zip(left.output))
+          val condition = j.condition.map(_.transform { case a: Attribute => bindings.getOrElse(a, a) })
+          j.copy(left = left, condition = condition)
+        }
       case alias: SubqueryAlias => replace(alias.child).map(child => alias.copy(child = child))
       case union: Union if allowUnion && !union.byName && !union.allowMissingCol =>
         val children = union.children.map(replace)
@@ -416,12 +556,6 @@ private[commands] object AppendOnlyProjection {
       case leaf => replacement(leaf)
     }
     replace(plan)
-  }
-
-  private def physicalTable(leaf: LogicalPlan): Option[TableIdentifier] = leaf match {
-    case v: View if MvProjectionSource.isProjection(v) => Some(v.desc.identifier)
-    case r: LogicalRelation                            => r.catalogTable.map(_.identifier)
-    case _                                             => None
   }
 
   private def rebind(expression: Expression, bindings: AttributeMap[Attribute]): Expression =

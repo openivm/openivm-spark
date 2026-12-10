@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   ExprId,
   Expression,
   Literal,
+  NamedExpression,
   Not,
   PredicateHelper,
   SubqueryExpression
@@ -21,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
   Distinct,
   Filter,
   Join,
@@ -35,9 +37,10 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   Window
 }
-import org.apache.spark.sql.functions.{col, lit, sum}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.functions.{col, count, lit, max, min, sum}
+import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.common.{CdfChangePropagation, StagingDeltaView}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -87,7 +90,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       spark: SparkSession,
       querySql: String,
       sources: Seq[String],
-      keyName: String
+      keyName: String,
+      compactCdfSource: Option[String] = None
   ): Option[DataFrame] = try {
     val query   = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
     val resolve = spark.sessionState.analyzer.resolver
@@ -99,6 +103,20 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
 
     def rebind(expression: Expression, attributes: AttributeMap[Expression]): Expression =
       expression.transform { case attribute: Attribute => attributes.getOrElse(attribute, attribute) }
+
+    def keyUnion(arms: Seq[LogicalPlan]): LogicalPlan = {
+      if (compactCdfSource.isEmpty) return Union(arms)
+      val inputs = arms.flatMap {
+        case union: Union if !union.byName && !union.allowMissingCol => union.children
+        case other                                                   => Seq(other)
+      }
+      val distinct = inputs.foldLeft(Vector.empty[LogicalPlan]) { (seen, plan) =>
+        if (seen.exists(_.sameResult(plan))) seen else seen :+ plan
+      }
+      if (distinct.size == 1) distinct.head else Union(distinct)
+    }
+
+    val cdfSourceOf = compactCdfSource.flatMap(source => WindowRefreshSources.resolve(spark, Seq(source)))
 
     // A changed lookup value can affect several differently spelled keys on the left.
     // Map the signed lookup keys through current left rows. The separate left-delta arm
@@ -142,6 +160,13 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       case alias: SubqueryAlias                                                => projectKey(alias.child, key)
       case sort: Sort                                                          => projectKey(sort.child, key)
       case distinct: Distinct                                                  => projectKey(distinct.child, key)
+      case aggregate: Aggregate =>
+        val grouped = AttributeSet(aggregate.groupingExpressions.collect { case attr: Attribute => attr })
+        val inputs = AttributeMap[Expression](aggregate.aggregateExpressions.collect {
+          case attr: Attribute if grouped.contains(attr)                   => attr              -> attr
+          case alias @ Alias(attr: Attribute, _) if grouped.contains(attr) => alias.toAttribute -> attr
+        })
+        if (key.references.forall(inputs.contains)) projectKey(aggregate.child, rebind(key, inputs)) else None
       case window: Window
           if window.partitionSpec.nonEmpty && key.references.subsetOf(
             AttributeSet(window.partitionSpec.collect { case attr: Attribute => attr })
@@ -151,7 +176,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         val children = union.children.map { child =>
           projectKey(child, rebind(key, AttributeMap(union.output.zip(child.output))))
         }
-        if (children.forall(_.isDefined)) Some(union.copy(children = children.flatten)) else None
+        if (children.forall(_.isDefined)) Some(keyUnion(children.flatten)) else None
       case join: Join
           if (join.joinType == Inner || join.joinType == LeftOuter) && key.isInstanceOf[Attribute] &&
             join.left.outputSet.contains(key.asInstanceOf[Attribute]) =>
@@ -176,17 +201,30 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
           otherKey <- rightKey
           left     <- projectKey(join.left, leftKey)
           right    <- projectKey(join.right, otherKey)
-        } yield Union(Seq(left, right))
+        } yield keyUnion(Seq(left, right))
       case join: Join if join.joinType == LeftAnti => antiJoinKeys(join, key)
       case source
           if (source.isInstanceOf[View] || source.children.isEmpty) &&
             key.deterministic && !SubqueryExpression.hasSubquery(key) && key.references.subsetOf(source.outputSet) =>
-        AppendOnlyProjection.stagedInput(
-          spark,
-          Project(Seq(Alias(key, keyName)()), source),
-          sources,
-          appendOnly = false
-        )
+        if (compactCdfSource.isEmpty)
+          AppendOnlyProjection.stagedInput(
+            spark,
+            Project(Seq(Alias(key, keyName)()), source),
+            sources,
+            appendOnly = false
+          )
+        else
+          for {
+            name <- cdfSourceOf.flatMap(_(source))
+            attr <- key match { case a: Attribute => Some(a); case _ => None }
+          } yield keysFrame(
+            spark,
+            Plan(Seq(keyName), Seq(Arm(name, Seq(attr.name -> keyName)))),
+            StagingDeltaView.deltaViewName,
+            Set(name),
+            CdfChangePropagation.SignColumn,
+            CdfChangePropagation.TimestampColumn
+          ).queryExecution.analyzed
       case _ => None
     }
 
@@ -200,6 +238,116 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
     val decorrelated = if (hasNotExists) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
     projectKey(decorrelated, keys.head).map(plan => StreamingDatasetAccess.ofRows(spark, plan).distinct())
+  } catch { case NonFatal(_) => None }
+
+  /** A grouped window over row-local inputs and one changed fact source.
+    * Every changed output partition contains a group reached by one of that source's signed rows.
+    */
+  def keysFromChangedWindowInput(
+      spark: SparkSession,
+      querySql: String,
+      sources: Seq[String],
+      changedSources: Set[String],
+      keys: Seq[String],
+      lockedLookups: Set[String] = Set.empty
+  ): Option[DataFrame] = try {
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
+    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    val resolver = spark.sessionState.conf.resolver
+    if (
+      keys.isEmpty || MvDeterminism.varyingExpressions(root).nonEmpty ||
+      root.exists(_.expressions.exists(e => !AppendOnlyProjection.rowLocal(e)))
+    ) return None
+
+    def firstWindow(node: LogicalPlan): Option[Window] = node match {
+      case w: Window        => Some(w)
+      case p: Project       => firstWindow(p.child)
+      case a: SubqueryAlias => firstWindow(a.child)
+      case _                => None
+    }
+    val window    = firstWindow(root).getOrElse(return None)
+    val partition = window.partitionSpec.collect { case attr: Attribute => attr }
+    val inherited = keys.map { key =>
+      val out = root.output.filter(a => resolver(a.name, key))
+      if (out.size != 1) return None
+      val id = toWindow(window, root, out.head.exprId).getOrElse(return None)
+      partition.find(_.exprId == id).filter(a => CdfNetChangeGrouping.lossless(a.dataType)).getOrElse(return None)
+    }
+    def origin(columns: Seq[NamedExpression], attr: Attribute): Option[Attribute] =
+      columns.find(_.exprId == attr.exprId).flatMap {
+        case a: Attribute           => Some(a)
+        case Alias(a: Attribute, _) => Some(a)
+        case _                      => None
+      }
+    def beforeAggregate(node: LogicalPlan, attrs: Seq[Attribute]): Option[(LogicalPlan, Seq[Attribute])] = node match {
+      case a: Aggregate =>
+        val input = attrs.map(origin(a.aggregateExpressions, _)).flatten
+        if (input.size == attrs.size && input.forall(k => a.groupingExpressions.exists(_.semanticEquals(k))))
+          Some(a.child -> input)
+        else None
+      case p: Project =>
+        val input = attrs.map(origin(p.projectList, _)).flatten
+        if (input.size == attrs.size) beforeAggregate(p.child, input) else None
+      case a: SubqueryAlias => beforeAggregate(a.child, attrs)
+      case _                => None
+    }
+
+    def signed(node: LogicalPlan, changed: String): Option[(LogicalPlan, Boolean)] = sourceOf(node) match {
+      case Some(source) if source == changed =>
+        AppendOnlyProjection.stagedInput(spark, node, Seq(source), appendOnly = false).map(_ -> true)
+      case Some(_) => Some(node -> false)
+      case None =>
+        node match {
+          case p: Project => signed(p.child, changed).map { case (child, changed) => p.copy(child = child) -> changed }
+          case f: Filter  => signed(f.child, changed).map { case (child, changed) => f.copy(child = child) -> changed }
+          case a: SubqueryAlias =>
+            signed(a.child, changed).map { case (child, changed) => a.copy(child = child) -> changed }
+          case j: Join if j.joinType == Inner || j.joinType == LeftOuter =>
+            for {
+              left  <- signed(j.left, changed)
+              right <- signed(j.right, changed)
+              if !(left._2 && right._2) && !(right._2 && j.joinType == LeftOuter)
+            } yield j.copy(left = left._1, right = right._1) -> (left._2 || right._2)
+          case u: Union if !u.byName && !u.allowMissingCol =>
+            val children = u.children.map(signed(_, changed))
+            if (children.exists(_.isEmpty)) None
+            else if (!children.flatten.exists(_._2)) Some(u -> false)
+            else
+              Some(u.copy(children = children.flatten.map {
+                case (child, true)  => child
+                case (child, false) => LocalRelation(child.output)
+              }) -> true)
+          case _ => None
+        }
+    }
+    for {
+      shape <- beforeAggregate(window.child, inherited)
+      primary <- changedSources.iterator
+        .flatMap(source => signed(shape._1, source).collect { case (staged, true) => source -> staged })
+        .take(2)
+        .toSeq match {
+        case Seq(candidate) => Some(candidate)
+        case _              => None
+      }
+      lookups = changedSources - primary._1
+      if lookups.subsetOf(lockedLookups)
+      if lookups.isEmpty || {
+        val columns = CdfNetChangeGrouping.readColumns(shape._1, sourceOf, lookups)
+        lookups.forall(source =>
+          columns
+            .get(source)
+            .exists(names =>
+              CdfNetChangeGrouping.projectionUnchanged(
+                spark.table(quote(StagingDeltaView.deltaViewName(source))),
+                names
+              )
+            )
+        )
+      }
+    } yield {
+      val cols = shape._2.zip(keys).map { case (input, name) => Alias(input, name)() }
+      StreamingDatasetAccess.ofRows(spark, Distinct(Project(cols, primary._2)))
+    }
   } catch { case NonFatal(_) => None }
 
   private def analyze(
@@ -591,6 +739,31 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       .filter(col(net) =!= lit(0L))
       .select(keyCols: _*)
       .distinct()
+  }
+
+  /** One disjoint, non-null timestamp range proves that no old row can cancel a new row. */
+  def changedSnapshotKeys(recomputed: DataFrame, stored: DataFrame, keys: Seq[String]): (DataFrame, Boolean) = {
+    val times = recomputed.schema.fields.collect {
+      case field if field.dataType == TimestampType || field.dataType == TimestampNTZType => col(quote(field.name))
+    }
+    if (times.isEmpty) return changedKeys(recomputed, stored, keys) -> false
+    def bounds(rows: DataFrame, side: String): DataFrame = {
+      val stats = times.zipWithIndex.flatMap { case (time, i) =>
+        Seq(min(time).as(s"${side}_min_$i"), max(time).as(s"${side}_max_$i"), count(time).as(s"${side}_count_$i"))
+      }
+      rows.agg(count(lit(1)).as(s"${side}_rows"), stats.toSeq: _*)
+    }
+    val disjoint = times.indices
+      .map { i =>
+        (col(s"old_count_$i") === col("old_rows")) && (col(s"new_count_$i") === col("new_rows")) &&
+        ((col(s"old_max_$i") < col(s"new_min_$i")) || (col(s"new_max_$i") < col(s"old_min_$i")))
+      }
+      .reduce(_ || _)
+    val ranges = bounds(stored, "old").crossJoin(bounds(recomputed, "new"))
+    if (ranges.filter(disjoint).take(1).nonEmpty) {
+      val columns = keys.map(k => col(quote(k)))
+      stored.select(columns: _*).unionByName(recomputed.select(columns: _*)).distinct() -> true
+    } else changedKeys(recomputed, stored, keys) -> false
   }
 
   /** One MERGE that deletes every stored row of the changed keys and inserts their recomputed rows.

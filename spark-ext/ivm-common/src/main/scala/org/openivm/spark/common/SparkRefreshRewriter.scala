@@ -473,7 +473,30 @@ object SparkRefreshRewriter {
 
   private[spark] final case class RecomputeSnapshot(name: String, body: String)
 
-  private[spark] final case class LeftJoinRepairSource(body: String, relation: String, column: String)
+  private[spark] final case class LeftJoinLineage(relation: String, column: String, keyStart: Int, keyEnd: Int)
+
+  private[spark] final case class LeftJoinRepairSource(
+      body: String,
+      lineage: Option[LeftJoinLineage],
+      affectedRelation: String
+  ) {
+    def scopedBy(baseKey: String, targetKey: String): Option[String] = {
+      val relation = java.util.regex.Pattern.quote(affectedRelation)
+      val currentScope = (s"(?is)WHERE\\s+EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+($relation)\\s+_d\\s+" +
+        "WHERE\\s+_d\\.openivm_left_key\\s*<=>\\s*openivm_lj\\.(openivm_left_key)\\s*\\)\\s*$").r
+      val references = (if (affectedRelation == "openivm_affected") s"(?i)\\b$relation\\b" else relation).r
+      currentScope.findFirstMatchIn(body).filter(_ => references.findAllIn(body).size == lineage.size + 1).flatMap {
+        m =>
+          val suffix = "openivm_affected" + body.substring(m.end(1), m.start(2)) + targetKey + body.substring(m.end(2))
+          lineage match {
+            case Some(key) if key.keyEnd < m.start =>
+              Some(body.substring(0, key.keyStart) + baseKey + body.substring(key.keyEnd, m.start(1)) + suffix)
+            case None => Some(body.substring(0, m.start(1)) + suffix)
+            case _    => None
+          }
+      }
+    }
+  }
 
   /** Fold the counted DISTINCT companion into the initial stage without changing its signed bag.
     * Apply the count update and zero cleanup in one target transaction.
@@ -627,41 +650,51 @@ object SparkRefreshRewriter {
       case _                         => return None
     }
     if (extractViewDeltaCtasBody(ctas, viewDeltaPath).isEmpty) return None
-    val path = java.util.regex.Pattern.quote(s"delta.`${viewDeltaPath.replace("`", "``")}`")
+    val delta = s"delta.`${viewDeltaPath.replace("`", "``")}`"
+    val path  = java.util.regex.Pattern.quote(delta)
     val affected = (
       "(?is)^\\s*WITH\\s+openivm_affected\\s+AS\\s*\\(\\s*" +
         s"SELECT\\s+DISTINCT\\s+openivm_left_key\\s+FROM\\s+$path\\s*\\)\\s*"
     ).r
-    val deleteUsing = findMergeUsingOpenParen(delete, 0).getOrElse(return None)
-    val deleteClose = findMatchingCloseParen(delete, deleteUsing)
-    if (deleteClose < 0) return None
-    val deleteBody  = delete.substring(deleteUsing + 1, deleteClose)
-    val deleteShape = "(?is)^SELECT\\s+\\*\\s+FROM\\s+openivm_affected\\s*$".r
-    val deleteTail = (
-      "(?is)^\\s*AS d\\s+ON\\s+d\\.openivm_left_key\\s*<=>\\s*" +
-        "v\\.openivm_left_key\\s+WHEN MATCHED THEN DELETE\\s*$"
-    ).r
-    val knownDelete = affected
-      .findPrefixMatchOf(deleteBody)
-      .exists(m => deleteShape.pattern.matcher(deleteBody.substring(m.end)).matches())
-    if (!knownDelete || !deleteTail.pattern.matcher(delete.substring(deleteClose + 1)).matches()) return None
+    val deleteTail = "\\s*AS d\\s+ON\\s+d\\.openivm_left_key\\s*<=>\\s*" +
+      "v\\.openivm_left_key\\s+WHEN MATCHED THEN DELETE\\s*$"
+    val direct = s"(?is)^\\s*MERGE\\s+INTO\\s+.+?\\bUSING\\s+$path$deleteTail".r.pattern.matcher(delete).matches()
+    if (!direct) {
+      val deleteUsing = findMergeUsingOpenParen(delete, 0).getOrElse(return None)
+      val deleteClose = findMatchingCloseParen(delete, deleteUsing)
+      if (deleteClose < 0) return None
+      val deleteBody  = delete.substring(deleteUsing + 1, deleteClose)
+      val deleteShape = "(?is)^SELECT\\s+\\*\\s+FROM\\s+openivm_affected\\s*$".r
+      val knownDelete = affected
+        .findPrefixMatchOf(deleteBody)
+        .exists(m => deleteShape.pattern.matcher(deleteBody.substring(m.end)).matches())
+      if (!knownDelete || !delete.substring(deleteClose + 1).matches("(?is)^" + deleteTail)) return None
+    }
     val insertUsing = findMergeUsingOpenParen(insert, 0).getOrElse(return None)
     val insertClose = findMatchingCloseParen(insert, insertUsing)
     if (insertClose < 0) return None
     val insertTail = "(?is)^\\s*AS d\\s+ON\\s+false\\s+WHEN NOT MATCHED THEN INSERT\\s*\\(".r
     if (insertTail.findPrefixMatchOf(insert.substring(insertClose + 1)).isEmpty) return None
-    val source     = insert.substring(insertUsing + 1, insertClose)
-    val prefix     = affected.findPrefixMatchOf(source).getOrElse(return None)
-    val body       = source.substring(prefix.end)
-    val identifier = "(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"
-    val qualified  = s"$identifier(?:\\.$identifier)*"
+    val source = insert.substring(insertUsing + 1, insertClose)
+    val body   = if (direct) source else source.substring(affected.findPrefixMatchOf(source).getOrElse(return None).end)
+    val affectedRelation = if (direct) delta else "openivm_affected"
+    val identifier       = "(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"
+    val qualified        = s"$identifier(?:\\.$identifier)*"
     val lineage = (
       s"(?is)\\bFROM\\s+($qualified)\\s+openivm_lj_src\\s+INNER JOIN\\s+openivm_affected\\s+openivm_lj_aff\\s+ON\\s+" +
         s"openivm_lj_src\\.($identifier)\\s*<=>\\s*openivm_lj_aff\\.openivm_left_key\\b"
     ).r
     lineage.findAllMatchIn(body).toSeq match {
-      case Seq(m) => Some(LeftJoinRepairSource(body, m.group(1), m.group(2)))
-      case _      => None
+      case Seq(m) if !direct =>
+        Some(
+          LeftJoinRepairSource(
+            body,
+            Some(LeftJoinLineage(m.group(1), m.group(2), m.start(2), m.end(2))),
+            affectedRelation
+          )
+        )
+      case Seq() => Some(LeftJoinRepairSource(body, None, affectedRelation))
+      case _     => None
     }
   }
 
@@ -743,7 +776,7 @@ object SparkRefreshRewriter {
       view: String,
       path: String,
       version: Long
-  ): Option[(RecomputeSnapshot, Seq[String])] = {
+  ): Option[(RecomputeSnapshot, Seq[String], String)] = {
     import java.util.regex.Pattern.quote
     def ref(name: String): String = s"(?:${quote(name)}|${quote(s"`${name.replace("`", "``")}`")})"
     def normalize(sql: String): String = stripExecutionMarker(sql).trim
@@ -785,23 +818,49 @@ object SparkRefreshRewriter {
           csv.split(",").map(k => unquote(k.trim)).toSeq != keys ||
           !insertShape.pattern.matcher(insert).matches()
         ) None
-        else Some(snapshot -> keys)
+        else Some((snapshot, keys, affected))
       case _ => None
     }
   }
 
   private[spark] def reusedGroupRecomputeSnapshots(
       statements: Seq[String],
-      view: String
+      view: String,
+      reuseCdfStages: Boolean = false
   ): Map[Int, RecomputeSnapshot] = {
-    val union = "(?i)\\bUNION\\b".r
-    // A fan-in with at least three arms can repay the two staging writes.
-    (for {
-      affected <- reusedRecomputeSnapshot(statements, s"openivm_affected_$view")
-      updated  <- reusedRecomputeSnapshot(statements, s"openivm_new_$view")
-      if affected._1 < updated._1
-      if Seq(affected._2.body, updated._2.body).exists(body => union.findAllIn(body).take(2).size == 2)
-    } yield Map(affected, updated)).getOrElse(Map.empty)
+    val union                                    = "(?i)\\bUNION\\b".r
+    def fanIn(stage: RecomputeSnapshot): Boolean = union.findAllIn(stage.body).take(2).size == 2
+    val affected                                 = reusedRecomputeSnapshot(statements, s"openivm_affected_$view")
+    val updated                                  = reusedRecomputeSnapshot(statements, s"openivm_new_$view")
+    // The compiler can rename native CTAS stages to logical MV names.
+    // Materialize the current and affected snapshots when both CDF writes reuse them.
+    val currentDiff =
+      if (reuseCdfStages)
+        for {
+          (currentIndex, current, keyStage) <- currentDiffStages(statements, view, Map.empty)
+          keys <- affected.filter { case (index, snapshot) => index == currentIndex + 1 && snapshot.name == keyStage }
+        } yield Map(currentIndex -> current, keys)
+      else None
+    // With only the target's CDF, DELETE and INSERT can still share a fan-in
+    // affected view even when no signed cascade reads the updated snapshot.
+    val cdfReplacement = reuseCdfStages && (statements.map(stripExecutionMarker) match {
+      case Seq(_, delete, insert, drop) =>
+        delete.trim.toUpperCase(java.util.Locale.ROOT).startsWith("MERGE INTO ") &&
+        delete.trim.toUpperCase(java.util.Locale.ROOT).endsWith("WHEN MATCHED THEN DELETE") &&
+        insert.trim.toUpperCase(java.util.Locale.ROOT).startsWith("INSERT INTO ") &&
+        drop.trim.toUpperCase(java.util.Locale.ROOT).startsWith("DROP VIEW IF EXISTS ")
+      case _ => false
+    })
+    currentDiff.getOrElse {
+      if (cdfReplacement)
+        affected.filter { case (index, snapshot) => index == 0 && fanIn(snapshot) }.toMap
+      else
+        (for {
+          a <- affected
+          n <- updated
+          if a._1 < n._1 && Seq(a._2, n._2).exists(fanIn)
+        } yield Map(a, n)).getOrElse(Map.empty)
+    }
   }
 
   private[spark] final case class SignedGroupApply(writeIndex: Int, stage: String, merge: String)

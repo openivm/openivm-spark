@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 abstract class AppendOnlyProjectionScenarios extends IvmParitySpecBase("append-only-projection") {
@@ -7,7 +8,7 @@ abstract class AppendOnlyProjectionScenarios extends IvmParitySpecBase("append-o
 
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.refresh.appendOnlyProjection.enabled" -> "true",
-    "spark.openivm.queryLog.enabled"                     -> "true"
+    FeatureGate.ProfileRefreshKey                        -> "true"
   )
 
   it("appends duplicate projected rows, cascades them, and keeps normal retraction handling") {
@@ -26,17 +27,15 @@ abstract class AppendOnlyProjectionScenarios extends IvmParitySpecBase("append-o
       "SELECT UPPER(label) AS label FROM observations WHERE active AND label IS NOT NULL"
     )
 
-    def inserts = sql("SHOW OPENIVM QUERY LOG").collect().filter { row =>
-      row.getAs[String]("category") == "rewritten_stmt" && row.getAs[String]("stmt_kind") == "insert_into" &&
-      (row.getAs[String]("view_name").endsWith("projected_observations") ||
-        row.getAs[String]("view_name").endsWith("projected_consumer"))
+    val appendStep = if (modeLabel == "cdf") "direct_cdf_projection_append" else "append_only_projection"
+    val fastAppends = sql("SHOW OPENIVM REFRESH PROFILE").collect().filter { row =>
+      row.getAs[String]("step_name") == appendStep
     }
-    val fastInserts = inserts
-    fastInserts should have size 2
-    fastInserts
-      .find(_.getAs[String]("view_name").endsWith("projected_consumer"))
-      .get
-      .getAs[String]("sql_text") should include("openivm_append_")
+    fastAppends
+      .map(_.getAs[String]("view_name").split("\\.").last.stripPrefix("`").stripSuffix("`"))
+      .toSeq
+      .sorted shouldBe
+      Seq("projected_consumer", "projected_observations")
 
     sql("DELETE FROM observations WHERE id = 4")
     refreshMv("projected_observations")

@@ -95,6 +95,106 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  it("derives changed groups from CDF through nested ranks and a grouped aggregate") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE deployments (service STRING, region STRING, version INT) USING DELTA")
+      spark.sql("""CREATE TEMP VIEW openivm_delta_deployments AS
+        |SELECT * FROM VALUES ('changed', 'a', 2, 1), ('same', 'b', 1, -1), ('same', 'b', 1, 1),
+        |  ('removed', 'a', 2, -1), (NULL, 'a', 3, 1)
+        |AS staged(service, region, version, openivm_multiplicity)""".stripMargin)
+      val query =
+        """WITH initial AS (
+          |  SELECT *, ROW_NUMBER() OVER (PARTITION BY service, region ORDER BY version DESC) AS rn
+          |  FROM deployments
+          |), latest AS (SELECT service, region, version FROM initial WHERE rn = 1), seen AS (
+          |  SELECT service, version, MAX(version) AS last_seen FROM latest GROUP BY service, version
+          |), ranked AS (
+          |  SELECT service, version, ROW_NUMBER() OVER (PARTITION BY service ORDER BY last_seen) AS rnk FROM seen
+          |)
+          |SELECT l.service, l.region, r.rnk FROM latest l LEFT JOIN ranked r
+          |ON l.service = r.service AND l.version = r.version""".stripMargin
+      val source = "default.deployments"
+      def keys(sql: String): Option[DataFrame] =
+        WindowActiveKeys.deriveFromStagedRows(spark, sql, Seq(source), "service", Some(source))
+
+      keys(query).get.collect().toSet shouldBe Set(Row("changed"), Row("removed"), Row(null))
+      keys(query.replace("PARTITION BY service ORDER BY last_seen", "ORDER BY last_seen")) shouldBe None
+      keys(
+        query
+          .replace("SELECT service, version, MAX(version)", "SELECT MAX(service) AS service, version, MAX(version)")
+          .replace("GROUP BY service, version", "GROUP BY version")
+      ) shouldBe None
+    }
+  }
+
+  it("uses both CDF images to derive composite groups through a UNION and stable lookup") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE burndown_fact(severity STRING, code INT, opened INT, closed INT) USING DELTA")
+      spark.sql("CREATE TABLE burndown_lookup(code INT, owner STRING, note STRING) USING DELTA")
+      spark.sql("INSERT INTO burndown_lookup VALUES (1, 'old', 'a'), (1, 'secondary', 'b'), (2, 'new', 'x')")
+      spark.sql("""CREATE TEMP VIEW openivm_delta_burndown_fact AS
+        |SELECT * FROM VALUES ('crit', 1, 1, 2, -1), ('crit', 2, 1, 3, 1), ('warn', 3, 1, NULL, 1)
+        |AS staged(severity, code, opened, closed, openivm_multiplicity)""".stripMargin)
+      val query =
+        """WITH changes AS (
+          |  SELECT severity, owner, opened AS day, 1 AS weight
+          |  FROM burndown_fact LEFT JOIN burndown_lookup USING (code)
+          |  UNION ALL
+          |  SELECT severity, owner, closed AS day, -1 AS weight
+          |  FROM burndown_fact LEFT JOIN burndown_lookup USING (code)
+          |  WHERE closed IS NOT NULL
+          |), totals AS (
+          |  SELECT severity, owner, day, SUM(weight) AS total FROM changes GROUP BY severity, owner, day
+          |)
+          |SELECT severity, owner, day, SUM(total) OVER (PARTITION BY severity, owner ORDER BY day) AS running
+          |FROM totals""".stripMargin
+      val fact   = "default.burndown_fact"
+      val lookup = "default.burndown_lookup"
+      def keys(sql: String, changed: String*): Option[DataFrame] =
+        WindowActiveKeys.keysFromChangedWindowInput(
+          spark,
+          sql,
+          Seq(fact, lookup),
+          changed.toSet,
+          Seq("severity", "owner"),
+          Set(lookup)
+        )
+
+      keys(query, fact).get.collect().toSet shouldBe
+        Set(Row("crit", "old"), Row("crit", "secondary"), Row("crit", "new"), Row("warn", null))
+      keys(query, lookup) shouldBe None
+      spark.sql("""CREATE OR REPLACE TEMP VIEW openivm_delta_burndown_lookup AS
+        |SELECT * FROM VALUES (1, 'old', 'previous', -1), (1, 'old', 'new note', 1)
+        |AS staged(code, owner, note, openivm_multiplicity)""".stripMargin)
+      keys(query, fact, lookup).get.collect().toSet shouldBe keys(query, fact).get.collect().toSet
+      WindowActiveKeys.keysFromChangedWindowInput(
+        spark,
+        query,
+        Seq(fact, lookup),
+        Set(fact, lookup),
+        Seq("severity", "owner")
+      ) shouldBe None
+      spark.sql("""CREATE OR REPLACE TEMP VIEW openivm_delta_burndown_lookup AS
+        |SELECT * FROM VALUES (1, 'old', 'previous', -1), (1, 'changed owner', 'new note', 1)
+        |AS staged(code, owner, note, openivm_multiplicity)""".stripMargin)
+      keys(query, fact, lookup) shouldBe None
+      keys(query.replace("PARTITION BY severity, owner ORDER BY", "ORDER BY"), fact) shouldBe None
+      keys(
+        query.replace(
+          "SELECT severity, owner, day, SUM(total) OVER",
+          "SELECT severity, owner, day, current_user() AS reader, SUM(total) OVER"
+        ),
+        fact
+      ) shouldBe None
+      keys(
+        query
+          .replace("SELECT severity, owner, day, SUM(weight)", "SELECT severity, MAX(owner) AS owner, day, SUM(weight)")
+          .replace("GROUP BY severity, owner, day", "GROUP BY severity, day"),
+        fact
+      ) shouldBe None
+    }
+  }
+
   private def multiset(df: DataFrame): Map[Row, Int] =
     df.collect().toSeq.groupBy(identity).map { case (row, rows) => row -> rows.size }
 

@@ -1,0 +1,122 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projection-append") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.openivm.profile.refresh"         -> "true",
+    AppendOnlyProjection.EnabledKey         -> "true",
+    AppendOnlyProjection.CdfUnionEnabledKey -> "true",
+    LeftJoinAffectedKeys.EnabledKey         -> "true"
+  )
+  it("appends bounded inserts to a public backing projection without compiling or duplicating consumed rows") {
+    val source = "projection_src"
+    val parent = "projection_parent"
+    val child  = "projection_child"
+    val query  = s"SELECT id, lower(payload) AS value FROM $source WHERE included"
+    sql(s"CREATE TABLE $source (id BIGINT, payload STRING, included BOOLEAN) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1, 'INITIAL', true)")
+    sql(s"CREATE MATERIALIZED VIEW $parent REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $parent")
+    for (id <- 2 to 3) {
+      sql(s"INSERT INTO $source VALUES ($id, 'NEW', true), ($id, 'FILTERED', false)")
+      refreshMv(parent)
+      refreshMv(child)
+      assertMvCorrect(parent, query)
+      assertMvCorrect(child, s"SELECT id FROM ($query)")
+    }
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE").collect().filter { row =>
+      row.getAs[String]("view_name").endsWith(parent)
+    }
+    steps.count(_.getAs[String]("step_name") == "direct_cdf_projection_append") shouldBe 2
+    steps.count(_.getAs[String]("step_name") == "generate_refresh_sql.compile") shouldBe 0
+
+    sql(s"DELETE FROM $source WHERE id = 2")
+    refreshMv(parent)
+    refreshMv(child)
+    assertMvCorrect(parent, query)
+    assertMvCorrect(child, s"SELECT id FROM ($query)")
+  }
+
+  it("appends the preserved side with locked lookup snapshots and repairs lookup changes normally") {
+    val facts        = "lookup_append_facts"
+    val rawDimension = "lookup_append_raw_dim"
+    val dimension    = "lookup_append_dim"
+    val target       = "lookup_append_target"
+    val query        = s"SELECT f.id, d.value FROM $facts f LEFT JOIN $dimension d ON f.k = d.k"
+    sql(s"CREATE TABLE $facts (id BIGINT, k INT) USING DELTA")
+    sql(s"CREATE TABLE $rawDimension (k INT, value STRING) USING DELTA")
+    sql(s"INSERT INTO $facts VALUES (1, 1)")
+    sql(s"INSERT INTO $rawDimension VALUES (1, 'a'), (1, 'b')")
+    sql(s"CREATE MATERIALIZED VIEW $dimension REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $rawDimension")
+    sql(s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS $query")
+
+    sql(s"INSERT INTO $facts VALUES (2, 1), (3, 2), (4, NULL)")
+    refreshMv(target)
+    assertMvCorrect(target, query)
+
+    sql(s"INSERT INTO $rawDimension VALUES (2, 'new lookup')")
+    refreshMv(dimension)
+    sql(s"INSERT INTO $facts VALUES (5, 2)")
+    refreshMv(target)
+    assertMvCorrect(target, query)
+
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
+      row.getAs[String]("view_name").endsWith(target) &&
+      row.getAs[String]("step_name") == "direct_cdf_projection_append"
+    } shouldBe 1
+  }
+
+  it("appends changed UNION ALL arms once and retains lookup and retraction repairs") {
+    val first        = "union_append_first"
+    val second       = "union_append_second"
+    val third        = "union_append_third"
+    val rawDimension = "union_append_raw_dim"
+    val dimension    = "union_append_dim"
+    val target       = "union_append_target"
+    val consumer     = "union_append_consumer"
+    val query =
+      s"""WITH bag AS (
+         |  SELECT id, k FROM $first UNION ALL SELECT id, k FROM $second
+         |  UNION ALL SELECT id, k FROM $third UNION ALL SELECT id, k FROM $first
+         |)
+         |SELECT f.id, d.value FROM bag f LEFT JOIN $dimension d ON f.k = d.k""".stripMargin
+    for (source <- Seq(first, second, third)) {
+      sql(s"CREATE TABLE $source (id BIGINT, k INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (1, 1)")
+    }
+    sql(s"CREATE TABLE $rawDimension (k INT, value STRING) USING DELTA")
+    sql(s"INSERT INTO $rawDimension VALUES (1, 'a'), (1, 'b')")
+    sql(s"CREATE MATERIALIZED VIEW $dimension REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $rawDimension")
+    sql(s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"CREATE MATERIALIZED VIEW $consumer REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $target")
+
+    def refreshBoth(): Unit = {
+      refreshMv(target)
+      refreshMv(consumer)
+      assertMvCorrect(target, query)
+      assertMvCorrect(consumer, s"SELECT id FROM ($query)")
+    }
+
+    sql(s"INSERT INTO $first VALUES (2, 1), (2, 1), (3, NULL)")
+    sql(s"INSERT INTO $third VALUES (2, 1), (4, 2)")
+    refreshBoth()
+    sql(s"INSERT INTO $second VALUES (5, 1)")
+    refreshBoth()
+
+    sql(s"INSERT INTO $rawDimension VALUES (2, 'new lookup')")
+    refreshMv(dimension)
+    sql(s"INSERT INTO $first VALUES (6, 2)")
+    refreshBoth()
+
+    sql(s"DELETE FROM $third WHERE id = 4")
+    refreshBoth()
+
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .filter(_.getAs[String]("view_name").endsWith(target))
+      .map(_.getAs[String]("step_name"))
+    steps.count(_ == "direct_cdf_union_append") shouldBe 2
+  }
+
+}

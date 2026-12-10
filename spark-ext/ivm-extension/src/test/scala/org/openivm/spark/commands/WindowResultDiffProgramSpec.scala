@@ -60,4 +60,66 @@ class WindowResultDiffProgramSpec extends AnyFunSpec with Matchers {
       WindowResultDiffProgram.wholeTarget(program, "w", target) shouldBe None
     }
   }
+
+  describe("WindowResultDiffProgram.affectedSnapshot") {
+    it("reuses a result-diff key stage for both writes") {
+      val (index, snapshot) = WindowResultDiffProgram.affectedSnapshot(program, "v", target).get
+      index shouldBe 0
+      snapshot.name shouldBe "openivm_affected_v"
+      program(index) shouldBe s"CREATE OR REPLACE TEMPORARY VIEW ${snapshot.name} AS ${snapshot.body}"
+      WindowResultDiffProgram.affectedSnapshot(
+        program.updated(0, "CREATE OR REPLACE TEMPORARY VIEW openivm_affected_v AS SELECT DISTINCT k FROM d"),
+        "v",
+        target
+      ) shouldBe None
+    }
+  }
+
+  describe("WindowResultDiffProgram.shareCurrent") {
+    val snapshot = "delta.`file:/w/current`"
+
+    it("reuses the current query in the diff and the scoped replacement") {
+      val shared = WindowResultDiffProgram.shareCurrent(program, "v", target, snapshot).get
+      shared.query shouldBe query
+      shared.affected shouldBe 0
+      shared.replacement shouldBe 2
+      shared.affectedSql should include(s"openivm_window_current AS (SELECT * FROM $snapshot)")
+      shared.replacementSql shouldBe program(2).replace(s"($query)", snapshot)
+      shared.previousQuery shouldBe Some(s"SELECT * FROM $previous openivm_target" -> Seq("d", "k"))
+    }
+
+    it("keeps the diff's value identity projection and rejects a different query") {
+      val current =
+        s"SELECT *, CASE WHEN d = 0 THEN concat(d, '') LIKE '-%' ELSE FALSE END FROM ($query) openivm_current_rows"
+      val augmented = program.updated(0, program(0).replace(s"AS ($query)", s"AS ($current)"))
+      val shared    = WindowResultDiffProgram.shareCurrent(augmented, "v", target, snapshot).get
+      shared.affectedSql should include(current.replace(s"($query)", snapshot))
+      val changed =
+        augmented.updated(0, augmented(0).replace(s"$previous openivm_old_rows", "`other` openivm_old_rows"))
+      WindowResultDiffProgram.shareCurrent(changed, "v", target, snapshot).get.previousQuery shouldBe None
+      WindowResultDiffProgram.shareCurrent(
+        program.updated(2, program(2).replace("note = ')'", "note = '('")),
+        "v",
+        target,
+        snapshot
+      ) shouldBe None
+    }
+  }
+
+  describe("WindowResultDiffProgram.compositeKeys") {
+    it("recognizes the shared key tuple in both snapshots and the delete") {
+      WindowResultDiffProgram.compositeKeys(program, "v", target) shouldBe
+        Some(WindowResultDiffProgram.CompositeKeys(0, 3, "openivm_affected_v", Seq("d", "k")))
+    }
+
+    it("rejects mismatched key predicates and nonstandard inserts") {
+      def rejects(statements: Seq[String]): Unit =
+        WindowResultDiffProgram.compositeKeys(statements, "v", target) shouldBe None
+
+      rejects(program.updated(1, program(1).replace(" AND openivm_aff.k  <=>  openivm_target.k", "")))
+      rejects(program.updated(2, program(2).replace("openivm_target.k", "openivm_target.d")))
+      rejects(program.updated(3, program(3).replace(" AND d.k  <=>  v.k", "")))
+      rejects(program.updated(4, program(4) + " WHERE k IS NOT NULL"))
+    }
+  }
 }

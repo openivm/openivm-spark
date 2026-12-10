@@ -85,12 +85,13 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
     if (lookups.isEmpty) return None
     val base       = input(left).getOrElse(return None)
     val baseId     = ids.find(_._1 == base.source).get._2
-    val compiledId = parser.parseTableIdentifier(compiled.relation)
+    val lineage    = compiled.lineage.getOrElse(return None)
+    val compiledId = parser.parseTableIdentifier(lineage.relation)
     val sameBase   = resolver(compiledId.table, baseId.table) && compiledId.database == baseId.database
     val pinnedBase =
       compiledId.database.isEmpty && resolver(compiledId.table, s"openivm_source_snapshot_${baseId.table}")
     if (!sameBase && !pinnedBase) return None
-    val key = parser.parseExpression(compiled.column) match {
+    val key = parser.parseExpression(lineage.column) match {
       case attr: UnresolvedAttribute if attr.nameParts.size == 1 => attr.nameParts.head
       case _                                                     => return None
     }
@@ -159,7 +160,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
         }
         .mkString(" AND ")
       s"""SELECT openivm_key_base.${quote(key)} AS openivm_left_key
-         |FROM ${compiled.relation} AS openivm_key_base
+         |FROM ${lineage.relation} AS openivm_key_base
          |LEFT SEMI JOIN ($deltaKeys) AS openivm_key_delta ON $predicate""".stripMargin
     }
     val arms = direct ++ activeLookups.flatMap(lookup => directLookups.get(lookup._1)) ++ dependent

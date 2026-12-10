@@ -1,0 +1,67 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.SparkRefreshRewriter.LeftJoinRepairSource
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-keys") with CdfMode {
+  it("keeps only changed preserved keys after an overwrite, including a signed-zero change") {
+    sql("CREATE TABLE events (id INT, severity INT, score DOUBLE) USING DELTA")
+    sql("CREATE TABLE severity (id INT, priority STRING) USING DELTA")
+    sql("CREATE MATERIALIZED VIEW event_stage REFRESH POLICY FULL AS SELECT * FROM events")
+    sql("""CREATE TEMP VIEW openivm_delta_event_stage AS
+          |SELECT * FROM VALUES
+          |  (1, 1, CAST('0.0' AS DOUBLE), -1), (1, 1, CAST('-0.0' AS DOUBLE), 1),
+          |  (2, 1, 0D, -1), (2, 1, 0D, 1), (3, 1, NULL, -1), (3, 1, NULL, 1)
+          |AS changes(id, severity, score, openivm_multiplicity)""".stripMargin)
+    val query = """SELECT e.id, e.score, s.priority
+          |FROM event_stage e LEFT JOIN severity s ON COALESCE(e.severity, 0) = s.id""".stripMargin
+    val sources  = Seq("default.event_stage", "default.severity")
+    val compiled = LeftJoinRepairSource("", None, "openivm_affected")
+    val repair = NestedLeftJoinAffectedKeys.derive(spark, query, sources, Set(sources.head), compiled, isCdf = true).get
+    repair.targetKey shouldBe "id"
+    repair.keys.collect().toSeq.map(_.getInt(0)) shouldBe Seq(1)
+  }
+
+  it("cancels changes to unused repeated lookup columns without losing signed-zero changes or duplicate retractions") {
+    sql("CREATE TABLE incidents (id INT, owner INT, resolver INT) USING DELTA")
+    sql("CREATE TABLE owners (id INT, display STRING, weight DOUBLE, note STRING) USING DELTA")
+    sql("INSERT INTO incidents VALUES (10, 1, 0), (20, 2, 0), (30, 0, 3), (40, 4, 0)")
+    sql("CREATE MATERIALIZED VIEW incident_input REFRESH POLICY FULL AS SELECT * FROM incidents")
+    sql("""CREATE TEMP VIEW openivm_delta_owners AS
+          |SELECT * FROM VALUES
+          |  (1, 'same', 1D, 'old', -1), (1, 'same', 1D, 'new', 1),
+          |  (2, 'two', 1D, 'one of the duplicates', -1),
+          |  (3, 'three', CAST('0.0' AS DOUBLE), 'old', -1),
+          |  (3, 'three', CAST('-0.0' AS DOUBLE), 'new', 1),
+          |  (4, 'old display', 1D, NULL, -1), (4, 'new display', 1D, NULL, 1)
+          |AS changes(id, display, weight, note, openivm_multiplicity)""".stripMargin)
+    val query = """SELECT i.id, o.display, r.weight
+          |FROM incident_input i
+          |LEFT JOIN owners o ON COALESCE(i.owner, 0) = o.id
+          |LEFT JOIN owners r ON COALESCE(i.resolver, 0) = r.id""".stripMargin
+    val sources  = Seq("default.incident_input", "default.owners")
+    val compiled = LeftJoinRepairSource("", None, "openivm_affected")
+    val repair = NestedLeftJoinAffectedKeys
+      .derive(spark, query, sources, Set(sources(1)), compiled, isCdf = true, lookupRetractions = Set(sources(1)))
+      .get
+    repair.keys.collect().toSeq.map(_.getInt(0)).toSet shouldBe Set(20, 30, 40)
+
+    sql("CREATE MATERIALIZED VIEW owner_snapshot REFRESH POLICY FULL AS SELECT * FROM owners")
+    sql("CREATE TEMP VIEW openivm_delta_owner_snapshot AS SELECT * FROM openivm_delta_owners")
+    val singleLookup = """SELECT i.id, o.display
+          |FROM incident_input i LEFT JOIN owner_snapshot o ON COALESCE(i.owner, 0) = o.id""".stripMargin
+    val snapshot = "default.owner_snapshot"
+    val projectedRepair = NestedLeftJoinAffectedKeys
+      .derive(
+        spark,
+        singleLookup,
+        Seq(sources.head, snapshot),
+        Set(snapshot),
+        compiled,
+        isCdf = true,
+        lookupRetractions = Set(snapshot)
+      )
+      .get
+    projectedRepair.keys.collect().toSeq.map(_.getInt(0)).toSet shouldBe Set(20, 40)
+  }
+}
