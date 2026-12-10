@@ -57,7 +57,8 @@ class RefreshShuffleScopeSpec extends AnyFunSpec with Matchers with BeforeAndAft
 
   describe("RefreshShuffleScope") {
     it("deletes the shuffle files written in a scope when it ends") {
-      val (_, inside) = written(RefreshShuffleScope(spark.sparkContext)(grouped(0).collect()))
+      val df     = grouped(0)
+      val inside = RefreshShuffleScope(spark.sparkContext) { written(df.collect())._2 }
       inside should not be empty
       drain()
       (shufflesOnDisk() intersect inside) shouldBe empty

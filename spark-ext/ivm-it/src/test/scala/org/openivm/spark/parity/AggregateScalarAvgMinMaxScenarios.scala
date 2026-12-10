@@ -419,9 +419,16 @@ abstract class AggregateScalarAvgMinMaxScenarios extends IvmParitySpecBase("aggr
       val statements = rewrittenRows.map(_.getString(9).toUpperCase(java.util.Locale.ROOT).replaceAll("\\s+", " "))
       val affected   = "OPENIVM_AFFECTED_AGGSMM_MV_OUTER_MINMAX"
       withClue(statements.mkString("\n")) {
-        statements.exists(
-          _.startsWith(s"CREATE OR REPLACE TEMPORARY VIEW $affected AS SELECT DISTINCT GRP ")
-        ) shouldBe true
+        val affectedView = s"CREATE OR REPLACE TEMPORARY VIEW $affected AS "
+        val stagedView   = s"CREATE OR REPLACE TEMPORARY VIEW `$affected` AS SELECT * FROM "
+        val hasAffectedGroups = statements.exists { statement =>
+          statement.startsWith(s"${affectedView}SELECT DISTINCT GRP ") ||
+          (statement.startsWith(stagedView) && statements.exists { create =>
+            val stage = statement.stripPrefix(stagedView)
+            create.startsWith(s"CREATE TABLE $stage USING DELTA AS SELECT DISTINCT GRP ")
+          })
+        }
+        hasAffectedGroups shouldBe true
         statements.exists(s =>
           s.startsWith("MERGE INTO ") && s.contains(
             s" USING $affected AS D ON D.GRP <=> V.GRP WHEN MATCHED THEN DELETE"

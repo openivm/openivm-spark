@@ -8,7 +8,8 @@ abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.refresh.countedDistinctWrites.enabled" -> "true",
     "spark.openivm.refresh.appendOnlyProjection.enabled"  -> "true",
-    "spark.openivm.queryLog.enabled"                      -> "true"
+    "spark.openivm.queryLog.enabled"                      -> "true",
+    FeatureGate.ProfileRefreshKey                         -> "true"
   )
 
   it("retains the backing counts and the cascaded output while folding writes") {
@@ -37,9 +38,11 @@ abstract class CountedDistinctWritesScenarios extends IvmParitySpecBase("counted
       assertMvCorrect("profile_counts", s"SELECT site, COUNT(*) AS n FROM ($query) q GROUP BY site")
     }
     val dispatched = sql("SHOW OPENIVM QUERY LOG").collect().filter(_.getAs[String]("category") == "rewritten_stmt")
-    val projection = dispatched.filter(_.getAs[String]("view_name").endsWith("projected_profiles"))
     val distinct   = dispatched.filter(_.getAs[String]("view_name").endsWith("distinct_profiles"))
-    projection.count(_.getAs[String]("sql_text").contains("openivm_append_")) shouldBe 1
+    val appendStep = if (modeLabel == "cdf") "direct_cdf_projection_append" else "append_only_projection"
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
+      row.getAs[String]("view_name").endsWith("projected_profiles") && row.getAs[String]("step_name") == appendStep
+    } shouldBe 1
     // The existing insert-only CDF program is already shorter than the signed program.
     val foldedRefreshes = if (modeLabel == "cdf") 2 else 3
     distinct.count(_.getAs[String]("sql_text").contains("openivm_already_present")) shouldBe foldedRefreshes
