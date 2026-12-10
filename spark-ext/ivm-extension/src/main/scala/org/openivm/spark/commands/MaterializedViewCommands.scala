@@ -6854,7 +6854,12 @@ case class RefreshMaterializedViewCommand(
         ) Some(cdfChangeBatches.head)
         else None
 
-      def readCdfAppends(batch: CdfChangeBatch, log: DeltaLog, tableId: String): Option[DataFrame] =
+      def readCdfAppends(
+          batch: CdfChangeBatch,
+          log: DeltaLog,
+          tableId: String,
+          outputNames: Option[PublicOutputNames] = None
+      ): Option[DataFrame] =
         if (log.getSnapshotAt(batch.endVersionInclusive).metadata.id != tableId) None
         else {
           val raw = spark.read
@@ -6869,7 +6874,7 @@ case class RefreshMaterializedViewCommand(
             MvProjectionSource.project(
               raw,
               freshSchemas(source),
-              names = MvProjectionSource.outputNames(spark, source)
+              names = outputNames.getOrElse(MvProjectionSource.outputNames(spark, source))
             )
           )
         }
@@ -7472,7 +7477,9 @@ case class RefreshMaterializedViewCommand(
             Try {
               val physical =
                 meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
-              val query   = spark.sql(physical).queryExecution.analyzed
+              val query = profile.timeStep("cdf_union_analyze_query") {
+                spark.sql(physical).queryExecution.analyzed
+              }
               val changed = cdfChangeBatches.map(_.baseTable).toSet
               val lookups = meta.sourceTables
                 .filterNot(changed)
@@ -7486,21 +7493,35 @@ case class RefreshMaterializedViewCommand(
                 query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
               ) refused("varying_expression")
               else {
-                val inputs = cdfChangeBatches.flatMap { batch =>
-                  DeltaTableVersion
-                    .deltaLogOption(spark, batch.baseTable)
-                    .flatMap(log => readCdfAppends(batch, log, log.update().metadata.id).map(batch.baseTable -> _))
+                val inputs = profile.timeStep("cdf_union_prepare_feeds") {
+                  CdfChangeAvailability
+                    .mapSources(spark, cdfChangeBatches, parallelCdfUnionPreflight) { batch =>
+                      val source = batch.baseTable
+                      val plan   = currentSourceRelations.get(source).map(_.queryExecution.analyzed)
+                      val names = plan.map(p =>
+                        MvProjectionSource
+                          .projection(p)
+                          .fold(PublicOutputNames.Empty)(view => PublicOutputNames.of(view.desc.properties))
+                      )
+                      plan
+                        .flatMap(DeltaTableVersion.deltaLogFromPlan)
+                        .orElse(DeltaTableVersion.deltaLogOption(spark, source))
+                        .flatMap(log => readCdfAppends(batch, log, log.update().metadata.id, names).map(source -> _))
+                    }
+                    .flatten
                 }
                 if (inputs.size != cdfChangeBatches.size) refused("feed_read")
                 else
-                  AppendOnlyProjection
-                    .projectCdfUnionAppends(spark, query, meta.sourceTables, inputs.toMap, lookups)
-                    .filter { rows =>
-                      val target = spark.read.format("delta").load(meta.location).schema
-                      rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
-                        target.fields.map(f => f.name -> f.dataType).toSeq
-                    }
-                    .orElse(refused("query_shape_or_schema"))
+                  profile.timeStep("cdf_union_bind_projection") {
+                    AppendOnlyProjection
+                      .projectCdfUnionAppends(spark, query, meta.sourceTables, inputs.toMap, lookups)
+                      .filter { rows =>
+                        val target = spark.read.format("delta").load(meta.location).schema
+                        rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
+                          target.fields.map(f => f.name -> f.dataType).toSeq
+                      }
+                      .orElse(refused("query_shape_or_schema"))
+                  }
               }
             }.getOrElse(refused("analysis"))
         } else None
