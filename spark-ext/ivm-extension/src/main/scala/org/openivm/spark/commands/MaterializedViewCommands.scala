@@ -77,7 +77,7 @@ import org.openivm.spark.compiler.{
   SparkTimeTravelSql
 }
 import org.openivm.spark.insights.OpenIvmInsightsBroker
-import org.openivm.spark.optimizer.SharedMaxByAggregateRule
+import org.openivm.spark.optimizer.{DistinctCountSetReuse, SharedMaxByAggregateRule}
 import org.openivm.spark.streaming.{
   StreamingInsightEvents,
   StreamingLifecycleSettings,
@@ -7162,7 +7162,9 @@ case class RefreshMaterializedViewCommand(
                             s"action_id=$qOrder:${attempt - 1}:statement;origin_class=executor_helper;credit_ns=0"
                         ) {
                           withPlanTimeBroadcastDisabled {
-                            val df     = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
+                            val original = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
+                            val df       = DistinctCountSetReuse(spark, original)
+                            if (df ne original) profile.appendStep("full_refresh_distinct_count_set_reuse", "", 0L)
                             val writer = df.write.format("delta").mode("overwrite")
                             val schemaChange = policyChange.nonEmpty &&
                               !DataType.equalsIgnoreNullability(
