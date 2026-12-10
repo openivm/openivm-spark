@@ -5136,7 +5136,8 @@ case class RefreshMaterializedViewCommand(
                       lockAcqMs,
                       id => targetTableId = Some(id),
                       (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
-                      spark
+                      spark,
+                      upstreamMvDeps
                     )
                   }
                 }
@@ -5539,7 +5540,8 @@ case class RefreshMaterializedViewCommand(
       lockAcqMs: Long,
       recordTargetId: String => Unit,
       recordOutcome: (String, String, Option[String]) => Unit,
-      compilerSession: SparkSession
+      compilerSession: SparkSession,
+      lockedUpstreams: Seq[MvCommandHelper.DirectMvDependency]
   ): Seq[Row] = {
     import MvCommandHelper._
     import org.openivm.spark.compiler.LptsSparkDialect
@@ -9844,6 +9846,75 @@ case class RefreshMaterializedViewCommand(
               val windowCascadeCtasIdx =
                 rewrittenSql.indexWhere(isRawWindowSnapshotCtas(_, viewDeltaPath, globalWindowSnapshotTarget))
               val windowInsertIdx = rewrittenSql.indexWhere(isWindowNewSnapshotInsertSql(_, mergeTargetId))
+              lazy val earlyDisjointWindow =
+                if (
+                  lockedUpstreams.isEmpty || stateLag.nonEmpty || layoutBatches.nonEmpty ||
+                  cdfRebaselineReasons.nonEmpty || executionSnapshotPinsByQualified.nonEmpty ||
+                  !spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.windowUpstreamDisjoint.enabled", false)
+                ) None
+                else
+                  for {
+                    shared    <- sharedWindowCurrent
+                    previous  <- shared.previousQuery
+                    composite <- compiledCompositeKeys.filter(_.columns.toSet == previous._2.toSet)
+                    if composite.index == shared.affected && composite.delete + 1 == windowInsertIdx
+                    stages = Set(shared.affected, shared.old, shared.replacement, composite.delete)
+                    // Only the recognized snapshots, two writes, and CDF-owned cascade may be skipped.
+                    if rewrittenSql.indices.forall { i =>
+                      stages.contains(i) || i == windowInsertIdx || i == windowCascadeCtasIdx ||
+                      (i > windowInsertIdx && rewrittenSql(i).trim
+                        .toUpperCase(java.util.Locale.ROOT)
+                        .startsWith("DROP VIEW IF EXISTS "))
+                    }
+                    current <- profile.timeStep("window_upstream_disjoint_probe") {
+                      Try {
+                        val rows    = spark.sql(shared.query)
+                        val current = rows.queryExecution.analyzed
+                        val stored  = spark.sql(previous._1)
+                        val disjoint = current.output.map(a => a.name -> a.dataType) ==
+                          stored.schema.fields.toSeq.map(f => f.name -> f.dataType) &&
+                          MvDeterminism.varyingExpressions(current).isEmpty &&
+                          !current.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit))) &&
+                          WindowActiveKeys.disjointUpstreamTimestamps(
+                            spark,
+                            current,
+                            stored,
+                            lockedUpstreams.map(_.deltaLogDataPath).toSet
+                          )
+                        if (disjoint) Some(rows) else None
+                      }.toOption.flatten
+                    }
+                  } yield (shared.query, stages, current)
+
+              def writeDisjointWindow(idx: Int, read: String)(rows: => DataFrame): Unit = {
+                advanceStmtCounterPast(idx)
+                val kind      = "replace_where_overwrite"
+                val log       = fullRefreshReplaceWhereWriterLog(meta.location, read)
+                val order     = qlogOrder.getAndIncrement()
+                val started   = System.nanoTime()
+                var succeeded = false
+                try {
+                  profile.timeStep("execute_refresh_sql_stmt", s"statement=${idx + 1};stmt_kind=$kind") {
+                    RefreshPerf.timeStmt(refreshId, viewLabel, idx, kind) {
+                      withPlanTimeBroadcastDisabled {
+                        // The Delta writer preserves clustering metadata on a full replace.
+                        rows.write
+                          .format("delta")
+                          .mode("overwrite")
+                          .option("replaceWhere", "true")
+                          .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+                          .save(meta.location)
+                      }
+                    }
+                  }
+                  succeeded = true
+                  OpenIvmMetrics.recordWriterMetricsUnavailable(kind)
+                  profile.appendStep("window_result_diff_disjoint_replace", "", 0L)
+                } finally {
+                  val ms = (System.nanoTime() - started) / 1000000L
+                  sqlLog.record("rewritten_stmt", order, 0, kind, log, ms, succeeded = succeeded)
+                }
+              }
               // A direct target write can read the recomputed rows without writing a signed
               // snapshot first when no downstream view or statement consumes that snapshot.
               lazy val unconsumedWindowCascade =
@@ -10217,39 +10288,17 @@ case class RefreshMaterializedViewCommand(
                   } else if (compositeMerge.isDefined && compositeKeys.exists(_._1.delete + 1 == idx)) {
                     withPlanTimeBroadcastDisabled { executeCdfWindowWrite(compositeMerge.get, idx) }
                     profile.appendStep("window_composite_merge", "cascade=cdf", 0L)
+                  } else if (earlyDisjointWindow.exists(_._2.contains(idx))) {
+                    logSkippedStmt(idx, "window_upstream_disjoint_skips_stage")
+                  } else if (earlyDisjointWindow.isDefined && idx == windowInsertIdx) {
+                    val (read, _, rows) = earlyDisjointWindow.get
+                    writeDisjointWindow(idx, read)(rows)
+                    profile.appendStep("window_upstream_disjoint_replace", "", 0L)
                   } else if (disjointWindowDelete.contains(idx)) {
                     logSkippedStmt(idx, "window_disjoint_replace_skips_delete")
                   } else if (disjointWindowDelete.exists(_ + 1 == idx)) {
-                    advanceStmtCounterPast(idx)
-                    val kind      = "replace_where_overwrite"
-                    val read      = s"SELECT * FROM $windowCurrentRef"
-                    val log       = fullRefreshReplaceWhereWriterLog(meta.location, read)
-                    val order     = qlogOrder.getAndIncrement()
-                    val started   = System.nanoTime()
-                    var succeeded = false
-                    try {
-                      profile.timeStep("execute_refresh_sql_stmt", s"statement=${idx + 1};stmt_kind=$kind") {
-                        RefreshPerf.timeStmt(refreshId, viewLabel, idx, kind) {
-                          withPlanTimeBroadcastDisabled {
-                            // Unlike a literal REPLACE WHERE true SQL command, the writer keeps clustering metadata.
-                            spark
-                              .sql(read)
-                              .write
-                              .format("delta")
-                              .mode("overwrite")
-                              .option("replaceWhere", "true")
-                              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-                              .save(meta.location)
-                          }
-                        }
-                      }
-                      succeeded = true
-                      OpenIvmMetrics.recordWriterMetricsUnavailable(kind)
-                      profile.appendStep("window_result_diff_disjoint_replace", "", 0L)
-                    } finally {
-                      val ms = (System.nanoTime() - started) / 1000000L
-                      sqlLog.record("rewritten_stmt", order, 0, kind, log, ms, succeeded = succeeded)
-                    }
+                    val read = s"SELECT * FROM $windowCurrentRef"
+                    writeDisjointWindow(idx, read)(spark.sql(read))
                   } else if (materializeWindowAffectedKeys) {
                     val shape = windowCascadeMergeShape.get
                     derivedWindowKeys match {

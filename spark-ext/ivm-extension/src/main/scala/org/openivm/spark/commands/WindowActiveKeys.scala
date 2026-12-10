@@ -20,11 +20,12 @@ import org.apache.spark.sql.catalyst.expressions.{
   SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
   Filter,
+  Generate,
   Join,
   JoinHint,
   LocalRelation,
@@ -37,10 +38,12 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   Window
 }
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, max, min, sum}
 import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{CdfChangePropagation, StagingDeltaView}
+import org.openivm.spark.common.{CdfChangePropagation, MvProjectionSource, StagingDeltaView}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -742,11 +745,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   }
 
   /** One disjoint, non-null timestamp range proves that no old row can cancel a new row. */
-  def changedSnapshotKeys(recomputed: DataFrame, stored: DataFrame, keys: Seq[String]): (DataFrame, Boolean) = {
-    val times = recomputed.schema.fields.collect {
-      case field if field.dataType == TimestampType || field.dataType == TimestampNTZType => col(quote(field.name))
-    }
-    if (times.isEmpty) return changedKeys(recomputed, stored, keys) -> false
+  private def disjointTimestampRanges(current: DataFrame, stored: DataFrame, columns: Seq[String]): Boolean = {
+    val times = columns.map(name => col(quote(name)))
+    if (times.isEmpty) return false
     def bounds(rows: DataFrame, side: String): DataFrame = {
       val stats = times.zipWithIndex.flatMap { case (time, i) =>
         Seq(min(time).as(s"${side}_min_$i"), max(time).as(s"${side}_max_$i"), count(time).as(s"${side}_count_$i"))
@@ -759,11 +760,72 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         ((col(s"old_max_$i") < col(s"new_min_$i")) || (col(s"new_max_$i") < col(s"old_min_$i")))
       }
       .reduce(_ || _)
-    val ranges = bounds(stored, "old").crossJoin(bounds(recomputed, "new"))
-    if (ranges.filter(disjoint).take(1).nonEmpty) {
+    bounds(stored, "old").crossJoin(bounds(current, "new")).filter(disjoint).take(1).nonEmpty
+  }
+
+  def changedSnapshotKeys(recomputed: DataFrame, stored: DataFrame, keys: Seq[String]): (DataFrame, Boolean) = {
+    val times = recomputed.schema.fields.collect {
+      case field if field.dataType == TimestampType || field.dataType == TimestampNTZType => field.name
+    }.toSeq
+    if (disjointTimestampRanges(recomputed, stored, times)) {
       val columns = keys.map(k => col(quote(k)))
       stored.select(columns: _*).unionByName(recomputed.select(columns: _*)).distinct() -> true
     } else changedKeys(recomputed, stored, keys) -> false
+  }
+
+  /** A timestamp copied from a locked upstream MV can be bounded before evaluating the window query.
+    * Filters and joins may remove or repeat its values. Follow only inputs that cannot be null-extended.
+    */
+  def disjointUpstreamTimestamps(
+      spark: SparkSession,
+      current: LogicalPlan,
+      stored: DataFrame,
+      lockedPaths: Set[String]
+  ): Boolean = {
+    def lockedUpstream(plan: LogicalPlan): Boolean = plan match {
+      case _: LogicalRelation | _: DataSourceV2Relation | _: View =>
+        (plan match {
+          case v: View => MvProjectionSource.isProjection(v)
+          case _       => true
+        }) && MvCommandHelper.readDeltaPaths(plan).exists { paths =>
+          paths.size == 1 && paths.subsetOf(lockedPaths)
+        }
+      case _ => false
+    }
+    def origin(plan: LogicalPlan, output: Attribute): Option[(LogicalPlan, Attribute)] = {
+      if (!plan.outputSet.contains(output)) return None
+      if (lockedUpstream(plan)) return plan.output.find(_.exprId == output.exprId).map(plan -> _)
+      plan match {
+        case Project(columns, child) =>
+          columns.find(_.exprId == output.exprId).flatMap {
+            case attribute: Attribute   => origin(child, attribute)
+            case Alias(a: Attribute, _) => origin(child, a)
+            case Alias(cast: Cast, _) if cast.child.dataType == cast.dataType =>
+              cast.child match {
+                case a: Attribute => origin(child, a)
+                case _            => None
+              }
+            case _ => None
+          }
+        case Join(left, right, Inner | Cross, _, _)               => origin(left, output).orElse(origin(right, output))
+        case Join(left, _, LeftOuter | LeftSemi | LeftAnti, _, _) => origin(left, output)
+        case alias: SubqueryAlias                                 => origin(alias.child, output)
+        case filter: Filter                                       => origin(filter.child, output)
+        case generate: Generate                                   => origin(generate.child, output)
+        case _                                                    => None
+      }
+    }
+    val inlined = InlineCTE(alwaysInline = true)(current)
+    val candidates = inlined.output.flatMap { output =>
+      if (output.dataType != TimestampType && output.dataType != TimestampNTZType) None
+      else origin(inlined, output).map { case (source, input) => (source, input, output.name) }
+    }
+    // One source projection lets Spark read all candidate timestamp bounds in one scan.
+    candidates.headOption.exists { case (source, _, _) =>
+      val columns = candidates.collect { case (plan, input, name) if plan eq source => Alias(input, name)() }
+      val input   = StreamingDatasetAccess.ofRows(spark, Project(columns, source))
+      disjointTimestampRanges(input, stored, columns.map(_.name))
+    }
   }
 
   /** One MERGE that deletes every stored row of the changed keys and inserts their recomputed rows.
