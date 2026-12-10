@@ -9599,6 +9599,7 @@ case class RefreshMaterializedViewCommand(
                   )
                 else None
               var windowCascadeMergePlan: Option[WindowCascadeMergePlan] = None
+              var disjointWindowDelete: Option[Int]                      = None
               val globalWindowSnapshotTarget =
                 if (windowSinglePassPlan.isDefined && rewrittenSql.exists(isWholeWindowDeleteSql(_, mergeTargetId)))
                   Some(mergeTargetId)
@@ -10207,6 +10208,39 @@ case class RefreshMaterializedViewCommand(
                   } else if (compositeMerge.isDefined && compositeKeys.exists(_._1.delete + 1 == idx)) {
                     withPlanTimeBroadcastDisabled { executeCdfWindowWrite(compositeMerge.get, idx) }
                     profile.appendStep("window_composite_merge", "cascade=cdf", 0L)
+                  } else if (disjointWindowDelete.contains(idx)) {
+                    logSkippedStmt(idx, "window_disjoint_replace_skips_delete")
+                  } else if (disjointWindowDelete.exists(_ + 1 == idx)) {
+                    advanceStmtCounterPast(idx)
+                    val kind      = "replace_where_overwrite"
+                    val read      = s"SELECT * FROM $windowCurrentRef"
+                    val log       = fullRefreshReplaceWhereWriterLog(meta.location, read)
+                    val order     = qlogOrder.getAndIncrement()
+                    val started   = System.nanoTime()
+                    var succeeded = false
+                    try {
+                      profile.timeStep("execute_refresh_sql_stmt", s"statement=${idx + 1};stmt_kind=$kind") {
+                        RefreshPerf.timeStmt(refreshId, viewLabel, idx, kind) {
+                          withPlanTimeBroadcastDisabled {
+                            // Unlike a literal REPLACE WHERE true SQL command, the writer keeps clustering metadata.
+                            spark
+                              .sql(read)
+                              .write
+                              .format("delta")
+                              .mode("overwrite")
+                              .option("replaceWhere", "true")
+                              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+                              .save(meta.location)
+                          }
+                        }
+                      }
+                      succeeded = true
+                      OpenIvmMetrics.recordWriterMetricsUnavailable(kind)
+                      profile.appendStep("window_result_diff_disjoint_replace", "", 0L)
+                    } finally {
+                      val ms = (System.nanoTime() - started) / 1000000L
+                      sqlLog.record("rewritten_stmt", order, 0, kind, log, ms, succeeded = succeeded)
+                    }
                   } else if (materializeWindowAffectedKeys) {
                     val shape = windowCascadeMergeShape.get
                     derivedWindowKeys match {
@@ -10363,6 +10397,9 @@ case class RefreshMaterializedViewCommand(
                         val signedView           = s"${snapshot.name}_signed"
                         affected.createOrReplaceTempView(signedView)
                         sourceSnapshotTempViews += signedView
+                        // Every stored row has a retraction and every current row has an insertion.
+                        // Keep the candidate snapshot and publish that same signed update in one commit.
+                        if (disjoint) disjointWindowDelete = compiledCompositeKeys.map(_.delete)
                         profile.appendStep(
                           if (disjoint) "window_result_diff_disjoint" else "window_result_diff_signed_keys",
                           "",
