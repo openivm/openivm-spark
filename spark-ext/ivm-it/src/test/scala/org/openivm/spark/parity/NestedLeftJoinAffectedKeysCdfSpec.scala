@@ -5,6 +5,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-join-affected-keys") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.refresh.leftJoinAffectedKeys.enabled" -> "true",
+    "spark.openivm.refresh.leftJoinPhysicalKeys.enabled" -> "true",
     "spark.openivm.profile.refresh"                      -> "true"
   )
 
@@ -80,6 +81,37 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
     sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
       row.getAs[String]("view_name").endsWith("labeled") &&
       row.getAs[String]("step_name") == "left_join_keyed_replace"
+    } shouldBe 1
+  }
+
+  it("uses the compiled base key when the public projection exposes only a derived identifier") {
+    sql("CREATE TABLE events (id INT, owner STRING) USING DELTA")
+    sql("CREATE TABLE aliases (name STRING, label STRING) USING DELTA")
+    sql("CREATE TABLE event_labels (id INT, label STRING) USING DELTA")
+    sql("INSERT INTO events VALUES (1, 'AB'), (2, 'missing'), (2, 'missing'), (NULL, 'missing')")
+    sql("INSERT INTO aliases VALUES ('ab', 'Original')")
+    sql("INSERT INTO event_labels VALUES (1, 'First'), (NULL, 'Unknown')")
+    val query =
+      """SELECT concat('event-', e.id) AS event_id, a.label AS owner, l.label
+        |FROM events e
+        |LEFT JOIN aliases a ON lower(e.owner) = a.name
+        |LEFT JOIN event_labels l ON e.id <=> l.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW event_join REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(
+      "CREATE MATERIALIZED VIEW event_owners REFRESH POLICY INCREMENTAL STRICT AS SELECT event_id, owner FROM event_join"
+    )
+
+    sql("INSERT INTO aliases VALUES ('missing', 'Second'), ('missing', 'Second')")
+    sql("UPDATE event_labels SET label = 'None' WHERE id IS NULL")
+    sql("DELETE FROM events WHERE id = 1")
+    refreshMv("event_join")
+    refreshMv("event_owners")
+    assertMvCorrect("event_join", query)
+    assertMvCorrect("event_owners", s"SELECT event_id, owner FROM ($query)")
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
+      row.getAs[String]("view_name").endsWith("event_join") &&
+      row.getAs[String]("step_name") == "left_join_affected_keys" &&
+      row.getAs[String]("detail") == "scope=nested"
     } shouldBe 1
   }
 }

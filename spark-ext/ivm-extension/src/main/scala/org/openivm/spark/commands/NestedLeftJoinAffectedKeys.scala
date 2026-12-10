@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
@@ -21,6 +22,8 @@ import org.openivm.spark.common.{
 import scala.util.control.NonFatal
 
 private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with Logging {
+  val PhysicalKeysEnabled = "spark.openivm.refresh.leftJoinPhysicalKeys.enabled"
+
   final case class Repair(baseKey: String, targetKey: String, keys: DataFrame, compactedLookups: Boolean)
 
   def derive(
@@ -30,7 +33,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       active: Set[String],
       compiled: SparkRefreshRewriter.LeftJoinRepairSource,
       isCdf: Boolean,
-      lookupRetractions: Set[String] = Set.empty
+      lookupRetractions: Set[String] = Set.empty,
+      physicalProjection: Boolean = false
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -127,10 +131,24 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .flatMap(baseAttribute(firstJoin.left, _))
       .map(_.exprId)
       .toSet
+    // The restored physical projection can expose the native repair key even
+    // when the public query projects only a hash or a cast of the key.
+    val physicalKey =
+      if (physicalProjection)
+        compiled.lineage.flatMap { lineage =>
+          parser.parseExpression(lineage.column) match {
+            case attr: UnresolvedAttribute if attr.nameParts.size == 1 => attr.nameParts.headOption
+            case _                                                     => None
+          }
+        }
+      else None
     val (targetKey, baseKey) = plan.output.iterator
       .flatMap { output =>
         baseAttribute(plan, output)
-          .filter(a => (compactBase || joinKeys(a.exprId)) && CdfNetChangeGrouping.lossless(a.dataType))
+          .filter(a =>
+            (compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))) &&
+              CdfNetChangeGrouping.lossless(a.dataType)
+          )
           .map(output -> _)
       }
       .take(1)

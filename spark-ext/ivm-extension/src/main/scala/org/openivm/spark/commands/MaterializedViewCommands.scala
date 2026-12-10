@@ -8531,20 +8531,33 @@ case class RefreshMaterializedViewCommand(
                   source <- SparkRefreshRewriter.leftJoinRepairSource(rewritten.statements, viewDeltaPath)
                   simple = LeftJoinAffectedKeys.query(spark, meta.querySql, meta.sourceTables, byTable.keySet, source)
                   nested =
-                    if (simple.isEmpty)
-                      NestedLeftJoinAffectedKeys
-                        .derive(
-                          spark,
-                          meta.querySql,
-                          meta.sourceTables,
-                          byTable.keySet,
-                          source,
-                          isCdf = !propagation.requiresDmlInterception,
-                          lookupRetractions =
-                            sourceDeltaShape.collect { case (source, DeltaShape.General) => source }.toSet
+                    if (simple.isEmpty) {
+                      val isCdf       = !propagation.requiresDmlInterception
+                      val retractions = sourceDeltaShape.collect { case (source, DeltaShape.General) => source }.toSet
+                      def repair(query: String, physicalProjection: Boolean) =
+                        NestedLeftJoinAffectedKeys
+                          .derive(
+                            spark,
+                            query,
+                            meta.sourceTables,
+                            byTable.keySet,
+                            source,
+                            isCdf,
+                            retractions,
+                            physicalProjection
+                          )
+                          .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
+                      repair(meta.querySql, physicalProjection = false).orElse {
+                        if (
+                          isCdf && source.lineage.nonEmpty &&
+                          spark.sparkContext.getConf.getBoolean(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled, false)
                         )
-                        .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
-                    else None
+                          meta.properties
+                            .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+                            .flatMap(repair(_, physicalProjection = true))
+                        else None
+                      }
+                    } else None
                   if simple.isDefined || nested.isDefined
                   if meta.lastVersion >= 0L
                 } yield {
