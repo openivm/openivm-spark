@@ -548,10 +548,19 @@ private[spark] object SparkExpressionPrepass {
         Some(sql.substring(span.start, span.end))
       case c: Cast if c.dataType == DateType =>
         nativeDateBound(c.child).map(arg => s"CAST($arg AS DATE)")
-      case f: UnresolvedFunction
-          if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("to_date") && f.arguments.size == 1 &&
-            !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls =>
-        nativeDateBound(f.arguments.head).map(arg => s"CAST($arg AS DATE)")
+      case l: Literal if l.dataType == DateType => Some(l.sql)
+      case f: UnresolvedFunction if f.nameParts.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls =>
+        val name = f.nameParts.head.toLowerCase(Locale.ROOT)
+        (name, f.arguments.toList) match {
+          case ("to_date", arg :: Nil) => nativeDateBound(arg).map(date => s"CAST($date AS DATE)")
+          case ("current_date", Nil)   => Some("current_date()")
+          case ("date_add" | "date_sub", arg :: (offset: Literal) :: Nil) if offset.dataType == IntegerType =>
+            nativeDateBound(arg).map(date => s"$name($date, ${offset.sql})")
+          case ("least" | "greatest" | "coalesce", args) if args.nonEmpty =>
+            val bounds = args.flatMap(nativeDateBound)
+            if (bounds.size == args.size) Some(s"$name(${bounds.mkString(", ")})") else None
+          case _ => None
+        }
       case _ => None
     }
 

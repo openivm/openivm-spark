@@ -521,8 +521,8 @@ private[compiler] object SparkFunctionShimSql {
       }
     }
 
-  /** DuckDB only accepts one distinct argument. A nullable tuple preserves
-    * Spark's rule that any null component excludes the complete key.
+  /** DuckDB only accepts one distinct argument. Filter null components outside
+    * the tuple so LPTS can render the aggregate for either refresh policy.
     */
   def rewriteMultiArgumentDistinctCount(sql: String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
@@ -538,8 +538,19 @@ private[compiler] object SparkFunctionShimSql {
             val args = ranges.zipWithIndex.map { case ((from, to), index) =>
               sql.substring(if (index == 0) end else from, to)
             }
-            val missing = args.map(arg => s"($arg) IS NULL").mkString(" OR ")
-            call.closeParen + 1 -> s"count(DISTINCT CASE WHEN $missing THEN NULL ELSE row(${args.mkString(", ")}) END)"
+            val afterCount = call.closeParen + 1
+            val filter = parseFunctionCallAt(sql, skipTriviaForward(sql, afterCount, sql.length), "filter")
+              .flatMap { clause =>
+                val where = skipTriviaForward(sql, clause.openParen + 1, clause.closeParen)
+                if (isKeywordAt(sql, where, "where"))
+                  Some(clause.closeParen + 1 -> sql.substring(where + "where".length, clause.closeParen))
+                else None
+              }
+            val predicates = filter.map { case (_, predicate) => s"($predicate)" }.toSeq ++
+              args.map(arg => s"($arg) IS NOT NULL")
+            val tuple = args.map(arg => s"($arg)").mkString("row(", ", ", ")")
+            filter.fold(afterCount)(_._1) ->
+              s"count(DISTINCT $tuple) FILTER (WHERE ${predicates.mkString(" AND ")})"
           }
       }
     }
@@ -632,7 +643,16 @@ private[compiler] object SparkFunctionShimSql {
               case "suffix" if call.topLevelCommaCount == 1    => Some((if (quoted) end + 1 else end) -> "endswith")
               case "list_sort" if call.topLevelCommaCount == 0 => Some((if (quoted) end + 1 else end) -> "sort_array")
               case "list" if call.topLevelCommaCount == 0      => Some((if (quoted) end + 1 else end) -> "collect_list")
-              case "row"                                       => Some((if (quoted) end + 1 else end) -> "struct")
+              case "row"                                       =>
+                // Native tuples have positional fields. Spark's struct(...) would
+                // instead infer names from column references and make CASE types disagree.
+                splitTopLevelArgs(sql, call).map { ranges =>
+                  val fields = ranges.zipWithIndex.map { case ((from, to), index) =>
+                    val value = restoreNativeOperatorCalls(sql.substring(from, to).dropWhile(_.isWhitespace))
+                    s"'col${index + 1}', $value"
+                  }
+                  call.closeParen + 1 -> fields.mkString("named_struct(", ", ", ")")
+                }
               case "add" =>
                 splitTopLevelArgs(sql, call).collect { case Seq((left, comma), (right, close)) =>
                   val lhs = restoreNativeOperatorCalls(sql.substring(left, comma).trim)

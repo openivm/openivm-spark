@@ -1,0 +1,117 @@
+package org.openivm.spark.parity
+
+import org.apache.spark.sql.AnalysisException
+import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler-regression") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map("spark.sql.ansi.enabled" -> "false")
+
+  private def createClockView(name: String, query: String): Unit = {
+    val error = intercept[AnalysisException] {
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    error.getMessage should include("signed_delta_recompute_verified")
+    sql(s"CREATE MATERIALIZED VIEW $name AS $query")
+    val id = spark.sessionState.sqlParser.parseTableIdentifier(name)
+    MvCatalog.lookup(spark, id).map(_.refreshType) should contain(RefreshTypeCode.FullRefresh)
+    assertMvCorrect(name, query)
+  }
+
+  it("preserves dollar signs in retained columns with live and fixed month cutoffs") {
+    sql("CREATE TABLE retention_months (`payload$id` STRING, region STRING, YearMonth STRING) USING DELTA")
+    sql(
+      "INSERT INTO retention_months VALUES ('one', 'east', '202612'), ('two', 'east', '202605'), " +
+        "('missing', 'east', NULL)"
+    )
+    val query = "SELECT * FROM retention_months WHERE region IN ('east', 'north') AND " +
+      "TO_TIMESTAMP(YEARMONTH, 'yyyyMM') BETWEEN CURRENT_DATE() - INTERVAL 180 DAYS AND CURRENT_DATE()"
+    val fixed = query.replace("CURRENT_DATE()", "DATE '2026-12-10'")
+    createClockView("live_retention", query)
+    sql(s"CREATE MATERIALIZED VIEW fixed_retention REFRESH POLICY INCREMENTAL STRICT AS $fixed")
+    spark.table("fixed_retention").columns.toSeq shouldBe Seq("payload$id", "region", "YearMonth")
+    assertMvCorrect("fixed_retention", fixed)
+
+    sql("UPDATE retention_months SET YearMonth = '202611' WHERE `payload$id` = 'two'")
+    sql("DELETE FROM retention_months WHERE `payload$id` = 'one'")
+    sql("INSERT INTO retention_months SELECT 'current', 'east', DATE_FORMAT(CURRENT_DATE(), 'yyyyMM')")
+    refreshMv("fixed_retention")
+    assertMvCorrect("fixed_retention", fixed)
+    refreshMv("live_retention")
+    assertMvCorrect("live_retention", query)
+  }
+
+  it("generates a calendar from changing extrema and the session date") {
+    sql("CREATE TABLE calendar_input_a (date_key INT) USING DELTA")
+    sql("CREATE TABLE calendar_input_b (date_key INT) USING DELTA")
+    val query =
+      """WITH keys AS (
+        |  SELECT date_key FROM calendar_input_a UNION SELECT date_key FROM calendar_input_b
+        |), bounds AS (
+        |  SELECT TO_DATE(CAST(MIN(date_key) AS STRING), 'yyyyMMdd') AS first_day,
+        |         TO_DATE(CAST(MAX(date_key) AS STRING), 'yyyyMMdd') AS last_day
+        |  FROM keys WHERE date_key IS NOT NULL
+        |), days AS (
+        |  SELECT EXPLODE(SEQUENCE(
+        |    LEAST(DATE_ADD(CURRENT_DATE(), -2), COALESCE(first_day, DATE_ADD(CURRENT_DATE(), -2))),
+        |    GREATEST(CURRENT_DATE(), COALESCE(last_day, CURRENT_DATE())), INTERVAL 1 DAY
+        |  )) AS day FROM bounds
+        |)
+        |SELECT day, CAST(DATE_FORMAT(day, 'yyyyMMdd') AS INT) AS date_key FROM days""".stripMargin
+    val zoneKey      = "spark.sql.session.timeZone"
+    val previousZone = spark.conf.get(zoneKey)
+    try {
+      spark.conf.set(zoneKey, "+14:00")
+      createClockView("live_calendar", query)
+      sql("INSERT INTO calendar_input_a SELECT CAST(DATE_FORMAT(DATE_SUB(CURRENT_DATE(), 4), 'yyyyMMdd') AS INT)")
+      sql("INSERT INTO calendar_input_b SELECT CAST(DATE_FORMAT(DATE_ADD(CURRENT_DATE(), 2), 'yyyyMMdd') AS INT)")
+      refreshMv("live_calendar")
+      assertMvCorrect("live_calendar", query)
+
+      sql("DELETE FROM calendar_input_b")
+      refreshMv("live_calendar")
+      assertMvCorrect("live_calendar", query)
+
+      spark.conf.set(zoneKey, "-12:00")
+      refreshMv("live_calendar")
+      assertMvCorrect("live_calendar", query)
+    } finally spark.conf.set(zoneKey, previousZone)
+  }
+
+  it("compiles reused publication aggregates with filtered composite distinct keys") {
+    sql("CREATE TABLE publication_rows (publisher STRING, metric STRING, region STRING, enabled BOOLEAN) USING DELTA")
+    sql(
+      "INSERT INTO publication_rows VALUES ('one', 'm', 'east', true), ('one', 'm', 'east', true), " +
+        "('one', 'm', NULL, true), ('one', 'n', 'east', false)"
+    )
+    val query =
+      """WITH declared AS (SELECT * FROM VALUES ('one'), ('two') AS p(publisher)),
+        |summary AS (
+        |  SELECT publisher, COUNT(*) AS n,
+        |    COUNT(DISTINCT metric, region) FILTER (WHERE enabled) AS scopes
+        |  FROM publication_rows GROUP BY publisher
+        |), duplicates AS (
+        |  SELECT publisher, COUNT(*) AS duplicate_keys FROM (
+        |    SELECT publisher, metric, region FROM publication_rows
+        |    GROUP BY publisher, metric, region HAVING COUNT(*) > 1
+        |  ) grouped GROUP BY publisher
+        |)
+        |SELECT p.publisher, COALESCE(s.scopes, 0) AS scopes,
+        |  CASE WHEN s.n IS NULL THEN 'missing' WHEN d.duplicate_keys > 0 THEN 'duplicate'
+        |       WHEN CURRENT_TIMESTAMP() >= TIMESTAMP '2000-01-01 00:00:00' THEN 'ready' ELSE 'future' END AS status
+        |FROM declared p LEFT JOIN summary s ON p.publisher = s.publisher
+        |LEFT JOIN duplicates d ON p.publisher = d.publisher""".stripMargin
+    createClockView("publication_status", query)
+    val fixed = query.replace("CURRENT_TIMESTAMP()", "TIMESTAMP '2026-12-10 12:00:00'")
+    sql(s"CREATE MATERIALIZED VIEW fixed_publication_status REFRESH POLICY INCREMENTAL STRICT AS $fixed")
+    assertMvCorrect("fixed_publication_status", fixed)
+
+    sql("UPDATE publication_rows SET region = 'west' WHERE metric = 'n'")
+    sql("DELETE FROM publication_rows WHERE metric = 'm' AND region IS NOT NULL")
+    sql("INSERT INTO publication_rows VALUES ('two', 'n', 'west', true)")
+    refreshMv("publication_status")
+    assertMvCorrect("publication_status", query)
+    refreshMv("fixed_publication_status")
+    assertMvCorrect("fixed_publication_status", fixed)
+  }
+}

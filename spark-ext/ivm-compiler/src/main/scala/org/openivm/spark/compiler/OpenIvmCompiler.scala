@@ -963,8 +963,10 @@ class OpenIvmCompiler private (
       } else None
     }
     if (!terminated) return ""
+    // The compiler's CTAS binds the schema without loading synthetic rows. Spark runs the SELECT itself.
+    val query = "(?i)\\s+WITH\\s+NO\\s+DATA\\z".r.replaceFirstIn(statement.trim, "")
     // The marker restorer strips system.main; retain its built-in identity long enough to rewrite qualified add.
-    val extracted = restore(SparkFunctionShimSql.rewriteQualifiedSystemIntervals(statement.trim))
+    val extracted = restore(SparkFunctionShimSql.rewriteQualifiedSystemIntervals(query))
 
     // openivm uses `rowid` (a DuckDB-internal hidden column) in the initial-load
     // plan for COUNT(*) aggregates. That column does not exist in Spark/Delta

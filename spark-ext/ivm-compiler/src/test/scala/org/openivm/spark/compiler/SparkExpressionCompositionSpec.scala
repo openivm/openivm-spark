@@ -78,13 +78,25 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     val rewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(
       """SELECT COUNT(DISTINCT a -- first
         |, b -- last
+        |) FILTER (WHERE keep -- original filter
         |) FROM src""".stripMargin
     )
-    rewritten should include("-- first\n) IS NULL")
-    rewritten should include("-- last\n) IS NULL")
-    rewritten should include("-- first\n,")
-    rewritten should include("-- last\n)")
-    CatalystSqlParser.parsePlan(rewritten)
+    rewritten should include("-- first\n) IS NOT NULL")
+    rewritten should include("-- last\n) IS NOT NULL")
+    rewritten should include("-- first\n),")
+    rewritten should include("-- original filter\n) AND")
+    CatalystSqlParser.parsePlan(LptsSparkDialect.translate(rewritten))
+  }
+
+  it should "give native tuples the same field names in every CASE branch" in {
+    val translated = LptsSparkDialect.translate(
+      """SELECT COUNT(DISTINCT CASE WHEN keep THEN "system".main."row"(a, b)
+        | ELSE CASE WHEN false THEN "system".main."row"(CAST(NULL AS VARCHAR), CAST(NULL AS VARCHAR))
+        | ELSE NULL END END) FROM src""".stripMargin
+    )
+    translated should include("named_struct('col1', a, 'col2', b)")
+    translated should include("named_struct('col1', CAST(NULL AS STRING), 'col2', CAST(NULL AS STRING))")
+    CatalystSqlParser.parsePlan(translated)
   }
 
   it should "reject a native column spelling that would capture a lambda parameter" in {
