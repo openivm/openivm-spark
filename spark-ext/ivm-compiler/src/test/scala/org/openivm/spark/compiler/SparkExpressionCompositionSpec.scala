@@ -43,6 +43,14 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "restore a marker from the schema-only initial-load archive" in {
+    compile(
+      "SELECT reverse(lo) AS label FROM (SELECT min(s) AS lo FROM src) bounds",
+      "SIMPLE_AGGREGATE",
+      Seq("reverse(")
+    )
+  }
+
   it should "restore a bitwise operand of XXHASH64 in initial and refresh SQL" in {
     compile("SELECT XXHASH64(g & 255) AS k FROM src", "SIMPLE_PROJECTION", Seq("xxhash64(", "& 255"))
   }

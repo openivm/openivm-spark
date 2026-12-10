@@ -381,6 +381,7 @@ class OpenIvmCompiler private (
     if (disabledOptimizers.nonEmpty)
       sb ++= s"SET disabled_optimizers='${disabledOptimizers.mkString(",")}';\n"
     sb ++= "SET GLOBAL openivm_spark_expression_markers=true;\n"
+    sb ++= "SET SESSION openivm_spark_schema_only=true;\n"
     // Nested CTEs expand during binding; keep a finite limit while allowing deeper Spark definitions.
     sb ++= "SET max_expression_depth=2048;\n"
     // Bind omitted NULL ordering with Spark's defaults before serializing refresh SQL.

@@ -21,9 +21,9 @@ object LptsSparkDialect {
   /** `"identifier"` — DuckDB double-quoted identifiers. Rewritten to Spark
     * backtick-quoted identifiers (`` `identifier` ``).
     * Only matches if the content looks like a SQL identifier (letters, digits,
-    * underscores). Skipped inside single-quoted string literals.
+    * underscores, dollar signs). Skipped inside single-quoted string literals.
     */
-  private val DblQuoteIdentRe = """"([a-zA-Z_$][a-zA-Z0-9_$]*)"""".r
+  private val DblQuoteIdentRe = """"([a-zA-Z0-9_$]+)"""".r
 
   /** `generate_series(` — word-boundary anchored so partial matches
     * (e.g. `my_generate_series(`) are not rewritten.
