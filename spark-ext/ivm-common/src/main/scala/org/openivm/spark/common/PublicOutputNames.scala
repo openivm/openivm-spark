@@ -207,6 +207,13 @@ object PublicOutputNames {
       case w: WithCTE => w.copy(plan = unaliasProject(w.plan))
       case other      => other
     }
+    def normalizeCteIds(plan: LogicalPlan): LogicalPlan = {
+      val ids = plan.collect { case definition: CTERelationDef => definition.id }.zipWithIndex.toMap
+      plan.transformUp {
+        case definition: CTERelationDef                     => definition.copy(id = ids(definition.id).toLong)
+        case ref: CTERelationRef if ids.contains(ref.cteId) => ref.copy(cteId = ids(ref.cteId).toLong)
+      }
+    }
     for {
       start <- star.origin.startIndex
       stop  <- star.origin.stopIndex
@@ -215,7 +222,7 @@ object PublicOutputNames {
       after     = spark.sql(rewritten).queryExecution.analyzed
       if after.output.map(_.name) == output.map(names.physical)
       if after.output.map(a => a.dataType -> a.nullable) == before.output.map(a => a.dataType -> a.nullable)
-      if unaliasProject(after).sameResult(before)
+      if normalizeCteIds(unaliasProject(after)).sameResult(normalizeCteIds(before))
     } yield Plan(rewritten, names)
   }
 
