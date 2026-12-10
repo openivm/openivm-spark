@@ -9558,6 +9558,20 @@ case class RefreshMaterializedViewCommand(
                     )
                   ).toOption
               }
+              val windowCurrentPath = s"$viewDeltaPath-window-current"
+              val windowCurrentRef  = s"delta.${quoteCol(windowCurrentPath)}"
+              lazy val sharedWindowCurrent =
+                if (
+                  meta.refreshType == RefreshTypeCode.WindowPartition && reusedSnapshots.nonEmpty &&
+                  windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty && compositeMerge.isEmpty
+                )
+                  WindowResultDiffProgram.shareCurrent(
+                    rewrittenSql.map(SparkRefreshRewriter.stripExecutionMarker),
+                    name.table,
+                    sqlIdent(mergeTargetId),
+                    windowCurrentRef
+                  )
+                else None
               var windowCascadeMergePlan: Option[WindowCascadeMergePlan] = None
               val globalWindowSnapshotTarget =
                 if (windowSinglePassPlan.isDefined && rewrittenSql.exists(isWholeWindowDeleteSql(_, mergeTargetId)))
@@ -9946,7 +9960,13 @@ case class RefreshMaterializedViewCommand(
                 )
               } else
                 rewritten.statements.zipWithIndex.foreach { case (stmt, idx) =>
-                  val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
+                  val sql =
+                    if (recomputeSnapshotPaths.contains(windowCurrentPath))
+                      sharedWindowCurrent
+                        .filter(_.replacement == idx)
+                        .map(_.replacementSql)
+                        .getOrElse(SparkRefreshRewriter.stripExecutionMarker(stmt))
+                    else SparkRefreshRewriter.stripExecutionMarker(stmt)
                   val skipWindowPartitionAux =
                     windowSuffixSafe && isWindowPartitionAuxSql(sql)
                   val skipWindowPartitionDelete =
@@ -10271,10 +10291,27 @@ case class RefreshMaterializedViewCommand(
                     val snapshot = recomputeSnapshots(idx)
                     val path     = s"$viewDeltaPath-recompute-$idx"
                     val relation = s"delta.${quoteCol(path)}"
+                    val shared = sharedWindowCurrent.filter(_.affected == idx).filter { plan =>
+                      Try {
+                        val query = spark.sql(plan.query).queryExecution.analyzed
+                        MvDeterminism.varyingExpressions(query).isEmpty &&
+                        !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+                      }.getOrElse(false)
+                    }
                     recomputeSnapshotPaths += path
                     withPlanTimeBroadcastDisabled {
+                      shared.foreach { plan =>
+                        recomputeSnapshotPaths += windowCurrentPath
+                        executeSqlAt(
+                          s"CREATE TABLE $windowCurrentRef USING DELTA AS ${plan.query}",
+                          idx,
+                          sourceIndex = Some(idx),
+                          sourceDispatchRule = "stage-window-current-snapshot@1"
+                        )
+                      }
+                      val snapshotSql = shared.map(_.affectedSql).getOrElse(snapshot.body)
                       executeSqlAt(
-                        s"CREATE TABLE $relation USING DELTA AS ${snapshot.body}",
+                        s"CREATE TABLE $relation USING DELTA AS $snapshotSql",
                         idx,
                         sourceIndex = Some(idx),
                         sourceDispatchRule =

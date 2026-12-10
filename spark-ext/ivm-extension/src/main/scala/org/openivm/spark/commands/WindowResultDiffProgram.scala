@@ -53,6 +53,53 @@ private[commands] object WindowResultDiffProgram {
       target: String
   ): Option[(Int, RecomputeSnapshot)] = scope(statements, view, target).map(_.affected)
 
+  final case class SharedCurrent(
+      affected: Int,
+      replacement: Int,
+      query: String,
+      affectedSql: String,
+      replacementSql: String
+  )
+
+  /** Reuse one evaluation when the diff and the replacement contain the same query. */
+  def shareCurrent(
+      statements: Seq[String],
+      view: String,
+      target: String,
+      snapshot: String
+  ): Option[SharedCurrent] = scope(statements, view, target).flatMap { plan =>
+    val replacement = statements(plan.current._1)
+    val start       = """(?is)\bAS\s+SELECT\s+\*\s+FROM\s*\(""".r
+    val diffStart   = """(?is)^WITH\s+openivm_window_current\s+AS\s*\(""".r
+    val diff        = plan.affected._2.body
+    for {
+      q <- start.findFirstMatchIn(replacement)
+      end = closingParen(replacement, q.end - 1)
+      if end >= 0
+      x <- diffStart.findPrefixMatchOf(diff)
+      diffEnd = closingParen(diff, x.end - 1)
+      if diffEnd >= 0
+      query = replacement.substring(q.end, end)
+      from  = diff.substring(x.end, diffEnd)
+      // The native diff may add representation columns, such as the sign of zero.
+      shared =
+        if (from == query) Some(s"SELECT * FROM ${snapshot}")
+        else {
+          val source = s"($query) openivm_current_rows"
+          if (from.startsWith("SELECT ") && from.endsWith(source) && from.indexOf(source) == from.lastIndexOf(source))
+            Some(from.stripSuffix(source) + s"${snapshot} openivm_current_rows")
+          else None
+        }
+      current <- shared
+    } yield SharedCurrent(
+      plan.affected._1,
+      plan.current._1,
+      query,
+      diff.substring(0, x.end) + current + diff.substring(diffEnd),
+      replacement.substring(0, q.end - 1) + snapshot + replacement.substring(end + 1)
+    )
+  }
+
   final case class CompositeKeys(index: Int, delete: Int, view: String, columns: Seq[String])
 
   /** The same composite key must constrain both snapshots and the target DELETE. */

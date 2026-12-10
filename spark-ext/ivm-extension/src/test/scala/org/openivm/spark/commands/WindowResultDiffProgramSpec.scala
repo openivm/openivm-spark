@@ -75,6 +75,33 @@ class WindowResultDiffProgramSpec extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("WindowResultDiffProgram.shareCurrent") {
+    val snapshot = "delta.`file:/w/current`"
+
+    it("reuses the current query in the diff and the scoped replacement") {
+      val shared = WindowResultDiffProgram.shareCurrent(program, "v", target, snapshot).get
+      shared.query shouldBe query
+      shared.affected shouldBe 0
+      shared.replacement shouldBe 2
+      shared.affectedSql should include(s"openivm_window_current AS (SELECT * FROM $snapshot)")
+      shared.replacementSql shouldBe program(2).replace(s"($query)", snapshot)
+    }
+
+    it("keeps the diff's value identity projection and rejects a different query") {
+      val current =
+        s"SELECT *, CASE WHEN d = 0 THEN concat(d, '') LIKE '-%' ELSE FALSE END FROM ($query) openivm_current_rows"
+      val augmented = program.updated(0, program(0).replace(s"AS ($query)", s"AS ($current)"))
+      val shared    = WindowResultDiffProgram.shareCurrent(augmented, "v", target, snapshot).get
+      shared.affectedSql should include(current.replace(s"($query)", snapshot))
+      WindowResultDiffProgram.shareCurrent(
+        program.updated(2, program(2).replace("note = ')'", "note = '('")),
+        "v",
+        target,
+        snapshot
+      ) shouldBe None
+    }
+  }
+
   describe("WindowResultDiffProgram.compositeKeys") {
     it("recognizes the shared key tuple in both snapshots and the delete") {
       WindowResultDiffProgram.compositeKeys(program, "v", target) shouldBe
