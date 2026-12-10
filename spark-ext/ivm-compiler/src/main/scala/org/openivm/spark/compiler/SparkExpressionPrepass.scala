@@ -1024,7 +1024,8 @@ private[spark] object SparkExpressionPrepass {
       def castType(c: Cast): Option[DataType] =
         c.dataType match {
           case StringType | TimestampType | _: DecimalType
-              if c.child.isInstanceOf[UnresolvedAttribute] || isSparkConstant(c.child) => Some(c.dataType)
+              if c.child.isInstanceOf[UnresolvedAttribute] || isSparkConstant(c.child) =>
+            Some(c.dataType)
           case _ => None
         }
 
@@ -1036,7 +1037,7 @@ private[spark] object SparkExpressionPrepass {
           (f.arguments.head, f.arguments.last) match {
             case (c: Cast, d: Cast) => castType(c).filter(t => castType(d).contains(t) && isSparkConstant(d))
             case (c: Cast, Literal(_, StringType)) => castType(c).filter(_ == StringType)
-            case _ => None
+            case _                                 => None
           }
         case _ => None
       }
@@ -1045,11 +1046,14 @@ private[spark] object SparkExpressionPrepass {
         case f: UnresolvedFunction
             if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("named_struct") &&
               f.arguments.nonEmpty && f.arguments.size % 2 == 0 && canTemplate(f) && hasCompleteSpan(f) =>
-          val fields = f.arguments.grouped(2).map {
-            case Seq(Literal(name, StringType), value) if name != null && name.toString.nonEmpty =>
-              rankType(value).map(name.toString -> _)
-            case _ => None
-          }.toVector
+          val fields = f.arguments
+            .grouped(2)
+            .map {
+              case Seq(Literal(name, StringType), value) if name != null && name.toString.nonEmpty =>
+                rankType(value).map(name.toString -> _)
+              case _ => None
+            }
+            .toVector
           val typed = fields.flatten
           if (typed.size == fields.size && typed.map(_._1.toLowerCase(Locale.ROOT)).distinct.size == typed.size) {
             val ddl = typed.map { case (name, dataType) =>
@@ -1148,7 +1152,7 @@ private[spark] object SparkExpressionPrepass {
           }
           if (verified) query.optimizedPlan match {
             case Project(Seq(Alias(lit: Literal, _)), _: OneRowRelation)
-                if Option(lit.value).forall(!_.toString.contains('^@')) =>
+                if Option(lit.value).forall(!_.toString.contains('\u0000')) =>
               seedLiterals.update(expressionSpan(sql, f), lit.sql)
             case _ =>
           }
