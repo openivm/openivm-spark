@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.DeltaCommitSummaries
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projection-append") with CdfMode {
@@ -91,8 +92,10 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
     sql(s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS $query")
     sql(s"CREATE MATERIALIZED VIEW $consumer REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $target")
 
-    def refreshBoth(): Unit = {
+    def refreshBoth(append: Boolean = false): Unit = {
+      val readsBefore = DeltaCommitSummaries.logReads
       refreshMv(target)
+      if (append) DeltaCommitSummaries.logReads shouldBe readsBefore
       refreshMv(consumer)
       assertMvCorrect(target, query)
       assertMvCorrect(consumer, s"SELECT id FROM ($query)")
@@ -100,9 +103,9 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
 
     sql(s"INSERT INTO $first VALUES (2, 1), (2, 1), (3, NULL)")
     sql(s"INSERT INTO $third VALUES (2, 1), (4, 2)")
-    refreshBoth()
+    refreshBoth(append = true)
     sql(s"INSERT INTO $second VALUES (5, 1)")
-    refreshBoth()
+    refreshBoth(append = true)
 
     sql(s"INSERT INTO $rawDimension VALUES (2, 'new lookup')")
     refreshMv(dimension)

@@ -82,18 +82,29 @@ object CdfChangeAvailability {
       spark: SparkSession,
       tableNameOrPath: String,
       startVersionExclusive: Long,
-      endVersionInclusive: Long
+      endVersionInclusive: Long,
+      cacheCommitSummaries: Boolean = false
   ): Option[String] =
     if (endVersionInclusive <= startVersionExclusive) None
     else
-      try inspect(DeltaTableVersion.deltaLogFor(spark, tableNameOrPath), startVersionExclusive, endVersionInclusive)
+      try
+        inspect(
+          DeltaTableVersion.deltaLogFor(spark, tableNameOrPath),
+          startVersionExclusive,
+          endVersionInclusive,
+          cacheCommitSummaries
+        )
       catch {
         case NonFatal(failure) if isChangeDataUnavailable(failure) =>
           Some(s"change feed unreadable: ${describe(failure)}")
       }
 
   /** Check independent source ranges before any refresh statement is applied. */
-  def unavailableReasons(spark: SparkSession, batches: Seq[CdfChangeBatch]): Map[String, String] =
+  def unavailableReasons(
+      spark: SparkSession,
+      batches: Seq[CdfChangeBatch],
+      cacheCommitSummaries: Boolean = false
+  ): Map[String, String] =
     batches
       .groupBy(_.baseTable)
       .toSeq
@@ -104,7 +115,8 @@ object CdfChangeAvailability {
             spark,
             source,
             sourceBatches.map(_.startVersionExclusive).min,
-            sourceBatches.map(_.endVersionInclusive).max
+            sourceBatches.map(_.endVersionInclusive).max,
+            cacheCommitSummaries
           ).map(detail => source -> s"cdf_change_data_unavailable ($detail)")
       }
       .toMap
@@ -120,7 +132,12 @@ object CdfChangeAvailability {
       Option(cause.getMessage).exists(message => UnavailableMarkers.exists(message.contains))
     }
 
-  private def inspect(deltaLog: DeltaLog, startVersionExclusive: Long, endVersionInclusive: Long): Option[String] = {
+  private def inspect(
+      deltaLog: DeltaLog,
+      startVersionExclusive: Long,
+      endVersionInclusive: Long,
+      cacheCommitSummaries: Boolean
+  ): Option[String] = {
     val first    = startVersionExclusive + 1L
     val snapshot = deltaLog.update()
     val commits = deltaLog
@@ -150,8 +167,16 @@ object CdfChangeAvailability {
       case None =>
         val files   = range.flatMap { case (_, actions) => filesRead(actions, deltaLog.dataPath) }.distinct
         val missing = missingFiles(files, deltaLog.newDeltaHadoopConf())
-        if (missing.isEmpty) None
-        else Some(s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}")
+        if (missing.nonEmpty)
+          Some(s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}")
+        else {
+          if (cacheCommitSummaries) {
+            // Classification can still read the log itself if it cannot use these summaries.
+            try DeltaCommitSummaries.summarizeAndRemember(snapshot.metadata.id, commits.iterator)
+            catch { case NonFatal(_) => () }
+          }
+          None
+        }
     }
   }
 
