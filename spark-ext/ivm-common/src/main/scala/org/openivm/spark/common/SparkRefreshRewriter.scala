@@ -3519,19 +3519,8 @@ object SparkRefreshRewriter {
     )
 
     val userCols: Seq[String] = selectRes.view.flatMap(_.findFirstMatchIn(stmt)).headOption match {
-      case None => Nil
-      case Some(m) =>
-        m.group(1)
-          .split(",")
-          .map(_.trim)
-          .map { col =>
-            // Normalise DuckDB double-quoted identifiers: "name" -> `name`
-            if (col.startsWith("\"") && col.endsWith("\""))
-              s"`${col.substring(1, col.length - 1)}`"
-            else
-              s"`${col.replace("`", "``")}`"
-          }
-          .toSeq
+      case None    => Nil
+      case Some(m) => splitTopLevelCsv(m.group(1)).map(normalizeColumnRef)
     }
 
     if (userCols.isEmpty) return Nil
@@ -4033,8 +4022,12 @@ object SparkRefreshRewriter {
   }
 
   private def normalizeColumnRef(col: String): String = {
-    val trimmed = col.trim.stripPrefix("`").stripSuffix("`").stripPrefix("\"").stripSuffix("\"")
-    s"`${trimmed.replace("`", "``")}`"
+    val token = col.trim
+    if (token.startsWith("`") && token.endsWith("`")) return token
+    val name =
+      if (token.startsWith("\"") && token.endsWith("\"")) token.substring(1, token.length - 1).replace("\"\"", "\"")
+      else token
+    s"`${name.replace("`", "``")}`"
   }
 
   /** Rewrites the AGGREGATE_GROUP+minmax `DELETE FROM <mv> AS openivm_tgt

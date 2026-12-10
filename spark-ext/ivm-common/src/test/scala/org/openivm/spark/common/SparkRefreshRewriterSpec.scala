@@ -1195,6 +1195,26 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       bagInsert should include("WHERE __openivm_src.__openivm_to_insert > 0")
     }
 
+    it("preserves delimited column names in the SIMPLE_PROJECTION apply statement") {
+      val compiledSql = currentSimpleProjectionInput.replace(
+        "SELECT name, age FROM openivm_net",
+        """SELECT `payload$id`, `with,``tick`, "with""quote" FROM openivm_net"""
+      )
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = compiledSql,
+        mvName = mvName,
+        mvLocation = mvLocation,
+        viewLogicalName = viewLogicalName,
+        sourceTempViews = Map("users" -> "openivm_delta_users"),
+        viewDeltaPath = viewDeltaPath,
+        mvVersionBeforeRefresh = Some(42L)
+      )
+
+      val columns = """`payload$id`, `with,``tick`, `with"quote`"""
+      rewritten.statements(1) should include(s"SELECT $columns,")
+      rewritten.statements(1) should include(s"GROUP BY $columns")
+    }
+
     it("recognizes current openivm_net SIMPLE_PROJECTION apply statements") {
       val rewritten = SparkRefreshRewriter.rewrite(
         compiledSql = currentSimpleProjectionInput,
