@@ -32,6 +32,8 @@ private[commands] object TemporalEligibility {
   }
 
   private def eligibilityPredicate(alias: String, predicate: String): Boolean = {
+    val literals = "'[^']*'".r.findAllIn(predicate).toList
+    if (literals != List("'^[0-9]{6}$'", "'yyyyMM'", "'yyyyMM'", "'yyyyMM'")) return false
     val normalized = predicate.toLowerCase(Locale.ROOT).replace("`", "").replaceAll("\\s+", "")
     val month      = s"$alias.($Identifier)"
     val isoMonth   = "'yyyymm'"
@@ -77,9 +79,11 @@ private[commands] object TemporalEligibility {
       case withCte: UnresolvedWith => withCte.cteRelations.map(_._1.toLowerCase(Locale.ROOT))
       case _                       => return None
     }
+    val head  = Seq("source_rows", "upsert_payload_rows", "upsert_candidates")
+    val split = Seq("change_candidates", "daily_winners")
     if (
-      ctes.take(4) != Seq("source_rows", "upsert_payload_rows", "upsert_candidates", "change_candidates") ||
-      !ctes.drop(4).headOption.contains("daily_winners")
+      !ctes.startsWith(head ++ split) &&
+      !ctes.startsWith(head ++ Seq("raw_delete_candidates", "delete_candidates") ++ split)
     ) return None
     val splits = Daily.findAllMatchIn(sql).toVector
     if (splits.size != 1 || currentDateCalls(parsed) != 10) return None
@@ -98,8 +102,9 @@ private[commands] object TemporalEligibility {
       !tail.toLowerCase(Locale.ROOT).contains("window(")
     ) return None
     val helper = branches.reverse.foldLeft(prefix) { (body, branch) =>
-      val predicate   = DateCall.replaceAllIn(branch.group(4), s"$ClockAlias.day_value")
-      val replacement = s"${branch.group(1)}\n${branch.group(3)}JOIN $clockIdent AS $ClockAlias ON $predicate"
+      val predicate = DateCall.replaceAllIn(branch.group(4), s"$ClockAlias.day_value")
+      val replacement =
+        s"${branch.group(1)}\n${branch.group(3)}JOIN $clockIdent AS $ClockAlias ON $predicate\n${branch.group(3)}WHERE TRUE"
       body.patch(branch.start, replacement, branch.end - branch.start)
     } + "\nSELECT * FROM change_candidates"
     val reference = references.head

@@ -81,6 +81,12 @@ private[spark] object TemporalLifecycle {
     val row = TemporalFence.read(path).getOrElse(unavailable(name, "temporal fence is absent"))
     if (!row._2.readable || row._2.generation != generation)
       unavailable(name, s"generation $generation is not readable (${row._2.phase})")
+    val gen = Generation(generation, row._2.binding)
+    if (
+      withZone(spark, gen)(scoped => receipt(scoped, name, gen)) != row._2.receipt ||
+      !TemporalFence.read(path).contains(row)
+    )
+      unavailable(name, "published generation no longer matches its committed state")
     row._1
   }
 
@@ -151,7 +157,7 @@ private[spark] object TemporalLifecycle {
       Seq(
         snapshot.metadata.id,
         snapshot.version.toString,
-        clockDay(spark, gen).toString,
+        spark.sessionState.catalog.getTableMetadata(name).viewText.getOrElse(""),
         mvReceipt(spark, gen.helper, gen),
         mvReceipt(spark, name, gen)
       ).mkString("\n")
@@ -287,7 +293,18 @@ private[spark] object TemporalLifecycle {
         receipt(scoped, name, gen) != row.receipt || TemporalFence.read(path) != Some(entry._2)
       )
         unavailable(name, "completed generation no longer matches its published state")
-      body(scoped, gen, entry)
+      val owned        = Seq(name, gen.helper)
+      val dependencies = owned.map(view => view -> resolveUpstreamMvDependencyLockKeys(scoped, view))
+      val writes = owned.flatMap(view => mvLockKeys(scoped, view, MvCatalog.lookupForRelation(scoped, view))) :+
+        metaName(gen.clock)
+      RefreshMutex.withLocks(dependencies.flatMap(_._2._1), writes) {
+        if (TemporalFence.read(path) != Some(entry._2) || receipt(scoped, name, gen) != row.receipt)
+          unavailable(name, "generation changed while acquiring dependency locks")
+        dependencies.foreach { case (view, (_, deps)) =>
+          validateUpstreamMvDependenciesUnderLock(scoped, view, deps)
+        }
+        body(scoped, gen, entry)
+      }
     }
   }
 
@@ -303,19 +320,18 @@ private[spark] object TemporalLifecycle {
       val pending               = previous._2.copy(token = token(), phase = "pending")
       TemporalFence.write(directory, Some(previous), pending)
       val day = currentDay(gen)
-      if (clockDay(scoped, gen) != day)
+      if (clockDay(scoped, gen) != day) {
         scoped.sql(s"UPDATE ${sqlIdent(gen.clock)} SET day_value = DATE '$day' WHERE singleton = 1")
+        require(clockDay(scoped, gen) == day, "Temporal clock publication changed unexpectedly")
+      }
       afterClockPublish.value()
       RefreshMaterializedViewCommand(gen.helper).run(scoped)
-      val rows = cmd.copy(name = target).run(scoped)
-      val meta = managed(scoped, target)
-      RefreshPolicyTransition.pinView(
-        scoped,
-        target,
-        meta,
-        scoped.table(sqlIdent(target)).schema,
-        DeltaTableVersion.latest(scoped, meta.location)
-      )
+      val before      = managed(scoped, target).lastVersion
+      val rows        = cmd.copy(name = target).run(scoped)
+      val meta        = managed(scoped, target)
+      val visibleHead = DeltaTableVersion.requireLatest(scoped, meta.location)
+      if (visibleHead != before)
+        RefreshPolicyTransition.pinView(scoped, target, meta, scoped.table(sqlIdent(target)).schema, visibleHead)
       val state = receipt(scoped, target, gen)
       TemporalFence.write(
         directory,
