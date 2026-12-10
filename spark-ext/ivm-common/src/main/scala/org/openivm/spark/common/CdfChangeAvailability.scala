@@ -13,7 +13,6 @@ import org.apache.spark.sql.delta.actions.{
   Metadata,
   RemoveFile
 }
-import org.apache.spark.sql.openivm.SparkSessionAccess
 
 import java.io.FileNotFoundException
 import java.net.URI
@@ -59,34 +58,12 @@ object CdfChangeAvailability {
       new ThreadFactory {
         private val count = new AtomicInteger()
         override def newThread(runnable: Runnable): Thread = {
-          val thread = new Thread(null, runnable, s"openivm-cdf-availability-${count.incrementAndGet()}", 0L, false)
+          val thread = new Thread(runnable, s"openivm-cdf-availability-${count.incrementAndGet()}")
           thread.setDaemon(true)
           thread
         }
       }
     )
-
-  // Source checks can wait for file probes. Give them a separate bounded pool.
-  private lazy val sourcePool: ExecutorService =
-    Executors.newFixedThreadPool(
-      math.min(8, Runtime.getRuntime.availableProcessors()),
-      new ThreadFactory {
-        private val count = new AtomicInteger()
-        override def newThread(runnable: Runnable): Thread = {
-          val thread = new Thread(null, runnable, s"openivm-cdf-source-${count.incrementAndGet()}", 0L, false)
-          thread.setDaemon(true)
-          thread
-        }
-      }
-    )
-
-  private[spark] def mapSources[A, B](spark: SparkSession, sources: Seq[A], parallel: Boolean)(read: A => B): Seq[B] =
-    if (!parallel || sources.size <= 1) sources.map(read)
-    else {
-      val reads = sources.map(source => SparkSessionAccess.submit(spark, sourcePool)(read(source)))
-      try reads.map(awaitProbe(_))
-      finally reads.filterNot(_.isDone).foreach(_.cancel(true))
-    }
 
   /** Why the change rows of `(startVersionExclusive, endVersionInclusive]` can no longer be read,
     * or `None` when they can.
@@ -116,21 +93,21 @@ object CdfChangeAvailability {
       }
 
   /** Check independent source ranges before any refresh statement is applied. */
-  def unavailableReasons(
-      spark: SparkSession,
-      batches: Seq[CdfChangeBatch],
-      parallel: Boolean = false
-  ): Map[String, String] =
-    mapSources(spark, batches.groupBy(_.baseTable).toSeq, parallel) { case (source, sourceBatches) =>
-      if (!sourceBatches.forall(_.hasBaseline)) Some(source -> "cdf_watermark_missing")
-      else
-        unavailableReason(
-          spark,
-          source,
-          sourceBatches.map(_.startVersionExclusive).min,
-          sourceBatches.map(_.endVersionInclusive).max
-        ).map(detail => source -> s"cdf_change_data_unavailable ($detail)")
-    }.flatten.toMap
+  def unavailableReasons(spark: SparkSession, batches: Seq[CdfChangeBatch]): Map[String, String] =
+    batches
+      .groupBy(_.baseTable)
+      .toSeq
+      .flatMap { case (source, sourceBatches) =>
+        if (!sourceBatches.forall(_.hasBaseline)) Some(source -> "cdf_watermark_missing")
+        else
+          unavailableReason(
+            spark,
+            source,
+            sourceBatches.map(_.startVersionExclusive).min,
+            sourceBatches.map(_.endVersionInclusive).max
+          ).map(detail => source -> s"cdf_change_data_unavailable ($detail)")
+      }
+      .toMap
 
   /** Whether `failure`, or any of its causes, reports change rows or commits that no longer exist.
     *
@@ -224,14 +201,9 @@ object CdfChangeAvailability {
         .collect { case (path, probe) if awaitProbe(probe) => path }
   }
 
-  private def awaitProbe[A](probe: Future[A]): A =
+  private def awaitProbe(probe: Future[Boolean]): Boolean =
     try probe.get()
-    catch {
-      case interrupted: InterruptedException =>
-        Thread.currentThread().interrupt()
-        throw interrupted
-      case failure: ExecutionException if failure.getCause != null => throw failure.getCause
-    }
+    catch { case failure: ExecutionException if failure.getCause != null => throw failure.getCause }
 
   private def causes(failure: Throwable): Seq[Throwable] =
     Iterator.iterate(failure)(_.getCause).takeWhile(_ != null).take(32).toSeq

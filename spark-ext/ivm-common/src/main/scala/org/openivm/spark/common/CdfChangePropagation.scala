@@ -59,26 +59,16 @@ final class CdfChangePropagation extends ChangePropagation {
       viewName: String,
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark]
-  ): Seq[ChangeBatch] = collectChanges(spark, viewName, sources, persisted, parallel = false)
-
-  private[spark] def collectChanges(
-      spark: SparkSession,
-      viewName: String,
-      sources: Seq[String],
-      persisted: Map[String, ChangeWatermark],
-      parallel: Boolean
   ): Seq[ChangeBatch] = {
     val effective = effectivePersistedVersions(spark, viewName, sources, persisted)
-    CdfChangeAvailability
-      .mapSources(spark, sources.distinct, parallel) { src =>
-        val currentOpt = CdfChangePropagation.tableLatestVersion(spark, src)
-        currentOpt.flatMap { cur =>
-          val from = effective.getOrElse(src, CdfChangeBatch.NoBaseline)
-          if (cur > from) Some(CdfChangeBatch(src, startVersionExclusive = from, endVersionInclusive = cur))
-          else None
-        }
+    sources.distinct.flatMap { src =>
+      val currentOpt = CdfChangePropagation.tableLatestVersion(spark, src)
+      currentOpt.flatMap { cur =>
+        val from = effective.getOrElse(src, CdfChangeBatch.NoBaseline)
+        if (cur > from) Some(CdfChangeBatch(src, startVersionExclusive = from, endVersionInclusive = cur))
+        else None
       }
-      .flatten
+    }
   }
 
   override def buildSourceDeltaViewSql(

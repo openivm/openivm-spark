@@ -27,13 +27,9 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
       CdfChangeBatch("cpsp_b", b0, DeltaCommitClassifier.latestVersion(spark, "cpsp_b")),
       CdfChangeBatch("missing_baseline", CdfChangeBatch.NoBaseline, 1)
     )
-    for (parallel <- Seq(false, true)) {
-      CdfChangeAvailability.unavailableReasons(spark, checks, parallel) shouldBe Map(
-        "missing_baseline" -> "cdf_watermark_missing"
-      )
-      intercept[Exception] {
-        CdfChangeAvailability.unavailableReasons(spark, checks :+ CdfChangeBatch("cpsp_!invalid", 0, 1), parallel)
-      }
+    CdfChangeAvailability.unavailableReasons(spark, checks) shouldBe Map("missing_baseline" -> "cdf_watermark_missing")
+    intercept[Exception] {
+      CdfChangeAvailability.unavailableReasons(spark, checks :+ CdfChangeBatch("cpsp_!invalid", 0, 1))
     }
   }
 

@@ -454,35 +454,6 @@ private[commands] object AppendOnlyProjection {
     * preserve the multiplicity of each append. Unchanged driving arms contribute
     * an empty input rather than reading their stored rows.
     */
-  /** Reuse already resolved relations for explicitly qualified sources in the same refresh. */
-  def analyzeCdfUnion(
-      spark: SparkSession,
-      sql: String,
-      sources: Map[String, DataFrame]
-  ): Option[LogicalPlan] = try {
-    val parser = spark.sessionState.sqlParser
-    val plans = sources.iterator.map { case (name, relation) =>
-      parser.parseMultipartIdentifier(name) -> relation.queryExecution.analyzed
-    }.toMap
-    var rebound = false
-    def bind(plan: LogicalPlan): LogicalPlan = plan match {
-      case withCtes: UnresolvedWith =>
-        SparkParserCompat.rebindCtes(withCtes, bind).copy(child = bind(withCtes.child))
-      case relation: UnresolvedRelation
-          if relation.multipartIdentifier.size > 1 && relation.options.isEmpty && !relation.isStreaming =>
-        val name = relation.multipartIdentifier
-        plans.get(name).fold[LogicalPlan](relation) { source =>
-          rebound = true
-          SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), source)
-        }
-      case other => other.mapChildren(bind)
-    }
-    val plan = bind(parser.parsePlan(sql))
-    if (rebound) Some(StreamingDatasetAccess.ofRows(spark, plan).queryExecution.analyzed) else None
-  } catch {
-    case NonFatal(_) => None
-  }
-
   def projectCdfUnionAppends(
       spark: SparkSession,
       query: LogicalPlan,

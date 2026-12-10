@@ -12,14 +12,9 @@ package org.apache.spark.sql.openivm
 
 import org.apache.spark.sql.SparkSession
 
-import java.util.concurrent.{ExecutorService, Future}
 import scala.util.control.NonFatal
 
 object SparkSessionAccess {
-
-  /** Run an independent read with the caller's Spark session and job properties. */
-  def submit[A](spark: SparkSession, executor: ExecutorService)(read: => A): Future[A] =
-    SparkSessionCloneCompatibility.submit(spark, executor)(read)
 
   /** Returns a cloned SparkSession that shares this one's SparkContext and
     * table cache while copying its SQLConf, registered temp views, UDFs,
