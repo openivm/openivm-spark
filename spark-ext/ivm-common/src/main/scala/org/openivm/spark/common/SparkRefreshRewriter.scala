@@ -471,6 +471,16 @@ object SparkRefreshRewriter {
     ctasRe.findFirstMatchIn(stripExecutionMarker(stmt)).map(_.group(1).trim)
   }
 
+  private[spark] def viewDeltaCtasWithColumnMapping(
+      statement: String,
+      viewDeltaPath: String,
+      mode: String
+  ): Option[String] =
+    extractViewDeltaCtasBody(statement, viewDeltaPath).map { body =>
+      s"CREATE OR REPLACE TABLE delta.${quoteColumnName(viewDeltaPath)} USING DELTA " +
+        s"TBLPROPERTIES ('delta.columnMapping.mode' = '$mode') AS $body"
+    }
+
   private[spark] final case class RecomputeSnapshot(name: String, body: String)
 
   private[spark] final case class LeftJoinLineage(relation: String, column: String, keyStart: Int, keyEnd: Int)
@@ -2828,8 +2838,9 @@ object SparkRefreshRewriter {
   private def skipDelimited(sql: String, start: Int, delimiter: Char): Int = {
     var i = start + 1
     while (i < sql.length) {
-      if (sql.charAt(i) == delimiter) return i + 1
-      i += 1
+      if (sql.charAt(i) != delimiter) i += 1
+      else if (i + 1 < sql.length && sql.charAt(i + 1) == delimiter) i += 2
+      else return i + 1
     }
     sql.length
   }
@@ -5009,20 +5020,30 @@ object SparkRefreshRewriter {
     * them is safe.
     */
   private[common] def deduplicateCteColumnAliases(sql: String): String = {
-    val cteColListRe = ("""(?<![\w])(\w++)\s*\(([^)]++)\)\s+AS\s+\(""").r
+    val cteColListRe = ("""(?<![\w$])(""" + SqlColumnIdentifier + """)\s*+\((""" + SqlColumnList +
+      """)\)\s++AS\s++\(""").r
     cteColListRe.replaceAllIn(
       sql,
       mm => {
-        val cteName = mm.group(1)
-        val rawCols = mm.group(2).split(",").map(_.trim)
-        val seen    = scala.collection.mutable.Map[String, Int]()
-        val newCols = rawCols.map { col =>
-          val count = seen.getOrElse(col, 0)
-          seen(col) = count + 1
-          if (count == 0) col else s"${col}_$count"
+        val rawCols = splitTopLevelCsv(mm.group(2))
+        def name(token: String): String =
+          if (token.startsWith("`")) token.substring(1, token.length - 1).replace("``", "`")
+          else if (token.startsWith("\"")) token.substring(1, token.length - 1).replace("\"\"", "\"")
+          else token
+        val names = rawCols.map(name)
+        val used  = scala.collection.mutable.Set(names: _*)
+        val seen  = scala.collection.mutable.Set.empty[String]
+        val newCols = rawCols.zip(names).map { case (token, column) =>
+          if (seen.add(column)) token
+          else {
+            var suffix = 1
+            while (!used.add(s"${column}_$suffix")) suffix += 1
+            val renamed = s"${column}_$suffix"
+            if (token.startsWith("`") || token.startsWith("\"")) quoteColumnName(renamed) else renamed
+          }
         }
-        if (newCols sameElements rawCols) mm.matched
-        else java.util.regex.Matcher.quoteReplacement(s"$cteName (${newCols.mkString(", ")}) AS (")
+        val replacement = if (newCols == rawCols) mm.matched else s"${mm.group(1)} (${newCols.mkString(", ")}) AS ("
+        java.util.regex.Matcher.quoteReplacement(replacement)
       }
     )
   }
@@ -5073,47 +5094,28 @@ object SparkRefreshRewriter {
     }
   }
 
-  /** Split SQL on `;` boundaries, respecting single-quoted string literals
-    * (with `''` as the escape for an embedded quote).
-    *
-    * Does not attempt to handle block comments or double-dollar-quoted
-    * strings — openivm-emitted SQL never uses either.
-    */
+  /** Split SQL on semicolons outside quoted tokens and comments. */
   def splitStatements(sql: String): Seq[String] = {
-    val stmts = scala.collection.mutable.ArrayBuffer[String]()
-    val sb    = new StringBuilder
-    var i     = 0
+    val statements = scala.collection.mutable.ArrayBuffer.empty[String]
+    var start      = 0
+    var i          = 0
     while (i < sql.length) {
-      val c = sql(i)
-      if (c == '\'') {
-        sb += c
-        i += 1
-        var closed = false
-        while (i < sql.length && !closed) {
-          val sc = sql(i)
-          sb += sc
+      sql.charAt(i) match {
+        case quote @ ('\'' | '"' | '`') => i = skipDelimited(sql, i, quote)
+        case '-' if i + 1 < sql.length && sql.charAt(i + 1) == '-' =>
+          i = consumeSqlLineComment(sql, i)
+        case '/' if i + 1 < sql.length && sql.charAt(i + 1) == '*' =>
+          i = consumeSqlBlockComment(sql, i)
+        case ';' =>
+          statements += sql.substring(start, i)
           i += 1
-          if (sc == '\'') {
-            if (i < sql.length && sql(i) == '\'') {
-              sb += sql(i)
-              i += 1
-            } else {
-              closed = true
-            }
-          }
-        }
-      } else if (c == ';') {
-        stmts += sb.toString
-        sb.clear()
-        i += 1
-      } else {
-        sb += c
-        i += 1
+          start = i
+        case _ => i += 1
       }
     }
-    val tail = sb.toString.trim
-    if (tail.nonEmpty) stmts += tail
-    stmts.toSeq
+    val tail = sql.substring(start).trim
+    if (tail.nonEmpty) statements += tail
+    statements.toSeq
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────────

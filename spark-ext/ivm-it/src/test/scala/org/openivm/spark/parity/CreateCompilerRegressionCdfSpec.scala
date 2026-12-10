@@ -1,7 +1,9 @@
 package org.openivm.spark.parity
 
+import java.io.File
+
 import org.apache.spark.sql.AnalysisException
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{MvCatalog, RefreshTypeCode, SparkRefreshRewriter}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler-regression") with CdfMode {
@@ -85,6 +87,18 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
       refreshMv("live_calendar")
       assertMvCorrect("live_calendar", query)
     } finally spark.conf.set(zoneKey, previousZone)
+  }
+
+  it("stores delimited column names in a mapped Delta refresh stage") {
+    val stagePath = new File(warehouseDir, "mapped-delta-stage").getAbsolutePath
+    val columns   = Seq("payload, (item)", "O'Brien; note")
+    val stage = s"""CREATE OR REPLACE TABLE delta.`$stagePath` USING DELTA AS
+                   |SELECT 1 AS `${columns.head}`, 'value' AS `${columns(1)}`""".stripMargin
+    val mapped = SparkRefreshRewriter.viewDeltaCtasWithColumnMapping(stage, stagePath, "name").get
+    spark.sql(mapped)
+    val rows = spark.read.format("delta").load(stagePath)
+    rows.columns.toSeq shouldBe columns
+    rows.collect().toSeq shouldBe Seq(org.apache.spark.sql.Row(1, "value"))
   }
 
   it("uses the fallback for an invalid date in a lateral generator under ANSI mode") {

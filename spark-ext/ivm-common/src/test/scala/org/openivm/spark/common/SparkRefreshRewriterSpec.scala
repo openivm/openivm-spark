@@ -227,6 +227,12 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       stmts.head should include("'a;b;c'")
     }
 
+    it("keeps semicolons and apostrophes inside delimited identifiers") {
+      val first  = """SELECT `O'Brien;``x`, "a;""b" FROM src"""
+      val second = "SELECT 2"
+      SparkRefreshRewriter.splitStatements(s"$first; $second;").map(_.trim) shouldBe Seq(first, second)
+    }
+
     it("handles '' escape inside a string literal correctly") {
       val sql   = "SELECT 'it''s ok' AS s; SELECT 2;"
       val stmts = SparkRefreshRewriter.splitStatements(sql).map(_.trim).filter(_.nonEmpty)
@@ -1196,10 +1202,10 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
 
     it("preserves delimited SIMPLE_PROJECTION columns in the staging CTAS, net view, and delete MERGE") {
-      val columns       = """`payload$id`, `with,``tick)`, `with"quote`, `label from openivm_net`"""
+      val columns       = """`payload$id`, `O'Brien;,``tick)`, `with"quote`, `label from openivm_net`"""
       val nativeColumns = columns.replace("""`with"quote`""", """"with""quote"""")
-      val cteColumns    = """`src, payload`, `src``tick)`, `src"quote`, `src label`, weight"""
-      val aliases = """`src, payload` AS `payload$id`, `src``tick)` AS `with,``tick)`, """ +
+      val cteColumns    = """`src$payload`, `src``tick)`, `src"quote`, `src label`, weight"""
+      val aliases = """`src$payload` AS `payload$id`, `src``tick)` AS `O'Brien;,``tick)`, """ +
         """`src"quote` AS `with"quote`, `src label` AS `label from openivm_net`, weight AS openivm_multiplicity"""
       val direct = s"""INSERT INTO openivm_delta_mv_r ($nativeColumns, openivm_multiplicity)
                      |SELECT $columns, openivm_multiplicity FROM memory.main.openivm_delta_users""".stripMargin
@@ -1229,7 +1235,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           rewritten.statements(1) should include(s"GROUP BY $columns")
           val delete = SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(2))
           delete should include(s"SELECT DISTINCT $columns FROM")
-          delete should include("v.`with,``tick)` IS NOT DISTINCT FROM d.`with,``tick)`")
+          delete should include("v.`O'Brien;,``tick)` IS NOT DISTINCT FROM d.`O'Brien;,``tick)`")
           rewritten.statements(3) should include("v.`label from openivm_net`")
       }
     }

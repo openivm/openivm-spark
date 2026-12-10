@@ -138,6 +138,17 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     } finally compiler.close()
   }
 
+  it should "preserve SQL-like text inside delimited identifiers while lowering real expressions" in {
+    val native =
+      """SELECT "metric::INT", "count()", `generate_series(1,2)`, "O'Brien;""value", n::INT, count_star() FROM src"""
+    val expected =
+      """SELECT `metric::INT`, `count()`, `generate_series(1,2)`, `O'Brien;"value`, CAST(n AS INT), COUNT(*) FROM src"""
+    val translated = LptsSparkDialect.translate(native)
+    translated shouldBe expected
+    LptsSparkDialect.translate(translated) shouldBe translated
+    CatalystSqlParser.parsePlan(translated)
+  }
+
   it should "give native tuples the same field names in every CASE branch" in {
     val translated = LptsSparkDialect.translate(
       """SELECT COUNT(DISTINCT CASE WHEN keep THEN "system".main."row"(a, b)

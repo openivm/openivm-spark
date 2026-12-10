@@ -1734,18 +1734,8 @@ private[compiler] object SparkFunctionShimSql {
         else if (startsBlockComment(sql, i)) Some(consumeBlockComment(sql, i))
         else if (protectSingleQuotes && sql.charAt(i) == '\'') Some(consumeSingleQuoted(sql, i))
         else if (protectDoubleQuotes && sql.charAt(i) == '"') Some(consumeDoubleQuoted(sql, i))
-        else if (protectBackticks && sql.charAt(i) == '`') {
-          var end    = i + 1
-          var closed = false
-          while (end < sql.length && !closed) {
-            if (sql.charAt(end) == '`') {
-              end += 1
-              if (end < sql.length && sql.charAt(end) == '`') end += 1
-              else closed = true
-            } else end += 1
-          }
-          Some(end)
-        } else None
+        else if (protectBackticks && sql.charAt(i) == '`') Some(consumeBacktickQuoted(sql, i))
+        else None
 
       next match {
         case Some(end) =>
@@ -1985,7 +1975,7 @@ private[compiler] object SparkFunctionShimSql {
     sql.length
   }
 
-  private def consumeBacktickQuoted(sql: String, start: Int): Int = {
+  private[compiler] def consumeBacktickQuoted(sql: String, start: Int): Int = {
     var i = start + 1
     while (i < sql.length) {
       if (sql.charAt(i) == '`') {

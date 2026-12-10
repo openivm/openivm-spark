@@ -18,7 +18,8 @@ object LptsSparkDialect {
     */
   private val NowTsRe = """(?i)now\s*\(\s*\)\s*::\s*timestamp""".r
 
-  private val DblQuoteIdentRe = """"((?:[^"]|"")*)"""".r
+  private val DblQuoteIdentRe = """"((?:[^"]|"")*+)"""".r
+  private val BacktickIdentRe = """`(?:``|[^`])*+`""".r
 
   /** `generate_series(` — word-boundary anchored so partial matches
     * (e.g. `my_generate_series(`) are not rewritten.
@@ -140,6 +141,62 @@ object LptsSparkDialect {
 
   // ── Public API ───────────────────────────────────────────────────────────────
 
+  // Legacy token rewrites can match SQL-like text inside an identifier. Keep those
+  // names opaque while retaining identifier delimiters for the surrounding SQL.
+  private def preserveDelimitedNames(sql: String)(rewrite: String => String): String = {
+    if (sql.indexOf('"') < 0 && sql.indexOf('`') < 0) return rewrite(sql)
+    var prefix = "__openivm_quoted_ident_"
+    val lower  = sql.toLowerCase(Locale.ROOT)
+    while (lower.contains(prefix)) prefix += "_"
+    val names        = scala.collection.mutable.ArrayBuffer.empty[(String, String)]
+    val placeholders = scala.collection.mutable.Map.empty[String, Int]
+    val protectedSql = SparkFunctionShimSql.rewriteOutsideProtected(sql, protectDoubleQuotes = false) { start =>
+      val delimiter = sql.charAt(start)
+      val end = delimiter match {
+        case '"' => SparkFunctionShimSql.consumeDoubleQuoted(sql, start)
+        case '`' => SparkFunctionShimSql.consumeBacktickQuoted(sql, start)
+        case _   => start
+      }
+      if (end == start) None
+      else {
+        val token = sql.substring(start, end)
+        val name = token match {
+          case DblQuoteIdentRe(content) =>
+            Some(content -> quoteSparkIdentifier(content.replace("\"\"", "\"")))
+          case BacktickIdentRe() => Some(token.substring(1, token.length - 1) -> token)
+          case _                 => None
+        }
+        name.collect {
+          case (content, sparkToken) if !content.forall(c => c.isLetterOrDigit || c == '_' || c == '$') =>
+            val index = placeholders.getOrElseUpdate(
+              token, {
+                names += ((token, sparkToken))
+                names.size - 1
+              }
+            )
+            end -> s"$delimiter$prefix${index}__$delimiter"
+        } match {
+          case Some(replacement) => Some(replacement)
+          case None              => Some(end -> token)
+        }
+      }
+    }
+    val translated = rewrite(protectedSql)
+    if (names.isEmpty) translated
+    else {
+      val placeholder = ("""(["`])""" + prefix + """(\d+)__\1""").r
+      placeholder.replaceAllIn(
+        translated,
+        m => {
+          val (native, spark) = names(m.group(2).toInt)
+          java.util.regex.Matcher.quoteReplacement(if (m.group(1) == "`") spark else native)
+        }
+      )
+    }
+  }
+
+  private def quoteSparkIdentifier(name: String): String = s"`${name.replace("`", "``")}`"
+
   /** Run all post-processing passes in order.
     *
     * Pass order matters:
@@ -156,31 +213,35 @@ object LptsSparkDialect {
     *     sees the exact string-literal content Spark's parser will receive.
     */
   def translate(sql: String): String = {
-    val qualified   = SparkFunctionShimSql.rewriteQualifiedSystemIntervals(stripMaterializedCteHints(sql))
-    val predicates  = rewriteWhereBooleanColumn(qualified)
-    val unqualified = stripNativeBuiltinQualification(predicates)
-    val counts      = SparkFunctionShimSql.restoreCountIf(unqualified)
-    val castTypes   = rewriteQuotedCastTypes(SparkFunctionShimSql.restorePositionalExtrema(counts))
-    val windows     = SparkFunctionShimSql.rewriteOffsetWindowFrames(castTypes)
-    val operators   = rewriteNowTimestamp(rewriteLikeOperators(windows))
-    val offsets =
+    val offsets = preserveDelimitedNames(sql) { input =>
+      val qualified   = SparkFunctionShimSql.rewriteQualifiedSystemIntervals(stripMaterializedCteHints(input))
+      val predicates  = rewriteWhereBooleanColumn(qualified)
+      val unqualified = stripNativeBuiltinQualification(predicates)
+      val counts      = SparkFunctionShimSql.restoreCountIf(unqualified)
+      val castTypes   = rewriteQuotedCastTypes(SparkFunctionShimSql.restorePositionalExtrema(counts))
+      val windows     = SparkFunctionShimSql.rewriteOffsetWindowFrames(castTypes)
+      val operators   = rewriteNowTimestamp(rewriteLikeOperators(windows))
       SparkFunctionShimSql.restoreRowsFrameLiterals(SparkFunctionShimSql.restoreWindowOffsetLiterals(operators))
-    val structs   = SparkFunctionShimSql.restoreStructAggregateInputs(SparkFunctionShimSql.restoreStructMaxBy(offsets))
-    val functions = rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(structs))
-    val expressions = rewriteStructExtract(rewriteTimestampWithTimeZone(functions))
-    val casts       = rewriteBareHugeIntCast(rewriteBareVarcharCast(rewritePostfixCasts(expressions)))
-    val intervals = rewriteIntervalLiterals(
-      rewriteToTemporalUnit(
-        SparkFunctionShimSql.rewriteNativeAddCalls(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
+    }
+    // Struct restoration reads the decoded names to construct Spark field-name literals.
+    val structs = SparkFunctionShimSql.restoreStructAggregateInputs(SparkFunctionShimSql.restoreStructMaxBy(offsets))
+    preserveDelimitedNames(structs) { input =>
+      val functions   = rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(input))
+      val expressions = rewriteStructExtract(rewriteTimestampWithTimeZone(functions))
+      val casts       = rewriteBareHugeIntCast(rewriteBareVarcharCast(rewritePostfixCasts(expressions)))
+      val intervals = rewriteIntervalLiterals(
+        rewriteToTemporalUnit(
+          SparkFunctionShimSql.rewriteNativeAddCalls(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
+        )
       )
-    )
-    val nativeCalls =
-      SparkFunctionShimSql.restoreNativeOperatorCalls(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
-    val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(nativeCalls)))
-    val translated  = rewriteBareBackslashLiterals(rewriteTrimTwoArg(rewriteNativeInfinityAndTrim(identifiers)))
-    deduplicateAntiJoinProjectionInputs(
-      rewriteParenthesizedBareWhere(rewriteScalarMarkJoins(rewriteEqualityAnySubqueries(translated)))
-    )
+      val nativeCalls =
+        SparkFunctionShimSql.restoreNativeOperatorCalls(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
+      val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(nativeCalls)))
+      val translated  = rewriteBareBackslashLiterals(rewriteTrimTwoArg(rewriteNativeInfinityAndTrim(identifiers)))
+      deduplicateAntiJoinProjectionInputs(
+        rewriteParenthesizedBareWhere(rewriteScalarMarkJoins(rewriteEqualityAnySubqueries(translated)))
+      )
+    }
   }
 
   // Equality ANY over a subquery is IN, including its three-valued NULL semantics.
@@ -753,10 +814,8 @@ object LptsSparkDialect {
       else {
         val end = SparkFunctionShimSql.consumeDoubleQuoted(sql, i)
         sql.substring(i, end) match {
-          case DblQuoteIdentRe(name) =>
-            val escaped = name.replace("\"\"", "\"").replace("`", "``")
-            Some(end -> s"`$escaped`")
-          case _ => None
+          case DblQuoteIdentRe(name) => Some(end -> quoteSparkIdentifier(name.replace("\"\"", "\"")))
+          case _                     => None
         }
       }
     }

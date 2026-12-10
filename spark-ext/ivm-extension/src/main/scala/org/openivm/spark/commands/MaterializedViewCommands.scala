@@ -8256,6 +8256,15 @@ case class RefreshMaterializedViewCommand(
                 }
                 .getOrElse("")
 
+            // The refresh Delta stages store the backing table's logical output names.
+            val viewDeltaColumnMapping = meta.properties.collectFirst {
+              case (key, mode)
+                  if key.equalsIgnoreCase("delta.columnMapping.mode") && Set("name", "id").contains(
+                    mode.toLowerCase(java.util.Locale.ROOT)
+                  ) =>
+                mode.toLowerCase(java.util.Locale.ROOT)
+            }
+            val viewDeltaPaths = viewDeltaPath +: rewritten.aggregateInputPath.toSeq
             def executeSqlAt(
                 sql: String,
                 stmtIdx: Int,
@@ -8267,12 +8276,19 @@ case class RefreshMaterializedViewCommand(
               ()
             }
             def executeSqlRowsAt(
-                sql: String,
+                plannedSql: String,
                 stmtIdx: Int,
                 sourceIndex: Option[Int] = None,
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1"
             ): Array[Row] = {
+              val sql = viewDeltaColumnMapping
+                .flatMap { mode =>
+                  viewDeltaPaths.iterator
+                    .map(path => SparkRefreshRewriter.viewDeltaCtasWithColumnMapping(plannedSql, path, mode))
+                    .collectFirst { case Some(mapped) => mapped }
+                }
+                .getOrElse(plannedSql)
               advanceStmtCounterPast(stmtIdx)
               val kind   = RefreshPerf.classify(sql, viewDeltaPath)
               val origin = "origin_class=unknown;credit_reason=unverified_mixed_interval"
