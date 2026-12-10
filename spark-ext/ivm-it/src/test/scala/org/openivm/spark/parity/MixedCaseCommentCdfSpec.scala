@@ -80,4 +80,34 @@ class MixedCaseCommentCdfSpec extends IvmParitySpecBase("mixed-case-comment") wi
     assertMvCorrect("mcc_line", projection)
     assertMvCorrect("mcc_block", window)
   }
+
+  it("preserves inherited underscore aliases and their values across a strict CDF cascade") {
+    sql("CREATE TABLE mcc_alias_source (id INT, amount INT, other INT) USING DELTA")
+    sql("INSERT INTO mcc_alias_source VALUES (1, 2, 90), (2, NULL, 80)")
+    val helper = """WITH eligible AS (
+                   |  SELECT id, amount AS _amount, other AS amount FROM mcc_alias_source
+                   |) SELECT * FROM eligible""".stripMargin
+    val visible = "SELECT id, SUM(_amount) AS total, MAX(amount) AS unrelated FROM mcc_alias_helper GROUP BY id"
+    sql(s"CREATE MATERIALIZED VIEW mcc_alias_helper REFRESH POLICY INCREMENTAL STRICT AS $helper")
+    sql(s"CREATE MATERIALIZED VIEW mcc_alias_visible REFRESH POLICY INCREMENTAL STRICT AS $visible")
+    sql(s"CREATE TABLE mcc_alias_ctas USING DELTA AS $helper")
+    spark.table("mcc_alias_helper").schema.fields.map(f => (f.name, f.dataType, f.nullable)).toSeq shouldBe
+      spark.table("mcc_alias_ctas").schema.fields.map(f => (f.name, f.dataType, f.nullable)).toSeq
+
+    def assertParity(): Unit = {
+      assertMvCorrect("mcc_alias_helper", helper)
+      assertMvCorrect("mcc_alias_visible", visible.replace("mcc_alias_helper", s"($helper) expected"))
+    }
+    assertParity()
+    sql("UPDATE mcc_alias_source SET amount = 15, other = 44 WHERE id = 1")
+    sql("INSERT INTO mcc_alias_source VALUES (3, 8, 70)")
+    Seq("mcc_alias_helper", "mcc_alias_visible").foreach { name =>
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv(name)
+      RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "command_span").head.detail should
+        include("outcome=incremental_executed")
+    }
+    assertParity()
+  }
+
 }

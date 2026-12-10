@@ -6,12 +6,12 @@ import scala.util.Try
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedHaving}
+import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedHaving, UnresolvedStar}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, NamedExpression}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical._
 
-/** Public output names of an MV whose user aliases fall in native OpenIVM's reserved `openivm_` namespace.
+/** Public output names of an MV whose user aliases need stable native identifiers.
   *
   * Native OpenIVM rejects explicit output aliases starting with `openivm_` (openivm/openivm#193) because its
   * column hider owns that namespace. Spark MVs keep accepting such user names: the compiled query and backing
@@ -134,7 +134,11 @@ object PublicOutputNames {
     }
 
   private def physicalName(ordinal: Int, public: String, taken: String => Boolean): String = {
-    val rest = public.drop(ReservedPrefix.length).toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_")
+    val rest = public
+      .toLowerCase(Locale.ROOT)
+      .stripPrefix(ReservedPrefix)
+      .dropWhile(_ == '_')
+      .replaceAll("[^a-z0-9_]", "_")
     val base =
       if (rest.isEmpty || rest.contains("openivm")) s"$PhysicalPrefix$ordinal" else s"$PhysicalPrefix${ordinal}_$rest"
     Iterator.from(1).map(n => if (n == 1) base else s"${base}_$n").find(candidate => !taken(candidate)).get
@@ -147,9 +151,72 @@ object PublicOutputNames {
     val parsed = Try(CatalystSqlParser.parsePlan(sql)).toOption
     parsed.flatMap { tree =>
       val aliases = outputs(tree).collect { case alias: Alias if reserved(alias.name) => alias }
-      if (aliases.isEmpty) None
-      else Try(build(spark, sql, tree, aliases)).toOption.flatten
+      if (aliases.nonEmpty) Try(build(spark, sql, tree, aliases)).toOption.flatten
+      else
+        tree match {
+          case withCte: UnresolvedWith =>
+            withCte.child match {
+              case Project(Seq(star: UnresolvedStar), _)
+                  if star.target.isEmpty &&
+                    IdentifierToken.findAllIn(sql).exists(needsStableNativeName) =>
+                Try(mapCteStar(spark, sql, star)).toOption.flatten
+              case _ => None
+            }
+          case _ => None
+        }
     }
+  }
+
+  private def needsStableNativeName(name: String): Boolean = name.startsWith("_") && name.length > 1
+
+  private def quoted(name: String): String = s"`${name.replace("`", "``")}`"
+
+  // The native deparser strips leading underscores from inherited star output labels. Keep its full
+  // maintenance program and backing schema on stable names, then undo the mapping at publication.
+  private def mapCteStar(spark: SparkSession, sql: String, star: UnresolvedStar): Option[Plan] = {
+    val before = spark.sql(sql).queryExecution.analyzed
+    val output = before.output.map(_.name)
+    if (output.map(_.toLowerCase(Locale.ROOT)).distinct.size != output.size) return None
+    val known =
+      scala.collection.mutable.Set.empty[String] ++ IdentifierToken.findAllIn(sql).map(_.toLowerCase(Locale.ROOT)) ++
+        before.collectWithSubqueries { case node => node.output.map(_.name.toLowerCase(Locale.ROOT)) }.flatten
+    val pairs = output.zipWithIndex.collect {
+      case (name, i) if needsStableNativeName(name) =>
+        val physical = physicalName(i + 1, name, known.contains)
+        known += physical
+        name -> physical
+    }
+    if (pairs.isEmpty) return None
+    val names = PublicOutputNames(pairs)
+    val projection = output
+      .map { name =>
+        names.physicalFor(name).fold(quoted(name))(target => s"${quoted(name)} AS ${quoted(target)}")
+      }
+      .mkString(", ")
+    val physicalNames = pairs.map(_._2).toSet
+    def unaliasProject(plan: LogicalPlan): LogicalPlan = plan match {
+      case p: Project =>
+        p.copy(projectList = p.projectList.map {
+          case a: Alias if physicalNames(a.name) =>
+            a.child match {
+              case attr: NamedExpression => attr
+              case _                     => a
+            }
+          case other => other
+        })
+      case w: WithCTE => w.copy(plan = unaliasProject(w.plan))
+      case other      => other
+    }
+    for {
+      start <- star.origin.startIndex
+      stop  <- star.origin.stopIndex
+      if start == stop && start >= 0 && start < sql.length && sql.charAt(start) == '*'
+      rewritten = sql.patch(start, projection, 1)
+      after     = spark.sql(rewritten).queryExecution.analyzed
+      if after.output.map(_.name) == output.map(names.physical)
+      if after.output.map(a => a.dataType -> a.nullable) == before.output.map(a => a.dataType -> a.nullable)
+      if unaliasProject(after).sameResult(before)
+    } yield Plan(rewritten, names)
   }
 
   private def build(spark: SparkSession, sql: String, tree: LogicalPlan, aliases: Seq[Alias]): Option[Plan] = {
