@@ -451,7 +451,7 @@ private[commands] object AppendOnlyProjection {
   }
 
   /** Reuse already resolved relations for explicitly qualified sources in the same refresh. */
-  def analyzeCdfUnion(
+  def analyzeWithResolvedSources(
       spark: SparkSession,
       sql: String,
       sources: Map[String, DataFrame]

@@ -24,9 +24,9 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM ${name}_source")
 
     val query = """SELECT f.id, f.item, p.part, r.route
-                  |FROM typed_facts f
-                  |LEFT JOIN (SELECT DISTINCT part FROM typed_parts WHERE part IS NOT NULL) p ON f.part = p.part
-                  |LEFT JOIN (SELECT DISTINCT route FROM typed_routes WHERE route IS NOT NULL) r ON f.route = r.route""".stripMargin
+                  |FROM default.typed_facts f
+                  |LEFT JOIN (SELECT DISTINCT part FROM default.typed_parts WHERE part IS NOT NULL) p ON f.part = p.part
+                  |LEFT JOIN (SELECT DISTINCT route FROM default.typed_routes WHERE route IS NOT NULL) r ON f.route = r.route""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW typed_parent REFRESH POLICY INCREMENTAL STRICT AS $query")
     sql(
       "CREATE MATERIALIZED VIEW typed_child REFRESH POLICY INCREMENTAL STRICT AS SELECT id, item, part, route FROM typed_parent"
@@ -54,6 +54,7 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       .select("step_name")
       .collect()
       .map(_.getString(0))
+    steps.count(_ == "left_join_typed_reuse_analysis") shouldBe 2
     steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
     steps should not contain "generate_refresh_sql.compile"
   }
