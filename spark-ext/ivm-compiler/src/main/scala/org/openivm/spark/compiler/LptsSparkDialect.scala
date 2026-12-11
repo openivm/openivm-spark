@@ -170,8 +170,8 @@ object LptsSparkDialect {
     val operators   = rewriteNowTimestamp(rewriteLikeOperators(windows))
     val offsets =
       SparkFunctionShimSql.restoreRowsFrameLiterals(SparkFunctionShimSql.restoreWindowOffsetLiterals(operators))
-    val structs   = SparkFunctionShimSql.restoreStructAggregateInputs(SparkFunctionShimSql.restoreStructMaxBy(offsets))
-    val functions = rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(structs))
+    val structs     = SparkFunctionShimSql.restoreStructAggregateInputs(SparkFunctionShimSql.restoreArgExtrema(offsets))
+    val functions   = rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(structs))
     val expressions = rewriteStructExtract(rewriteTimestampWithTimeZone(functions))
     val casts       = rewriteBareHugeIntCast(rewriteBareVarcharCast(rewritePostfixCasts(expressions)))
     val intervals = rewriteIntervalLiterals(

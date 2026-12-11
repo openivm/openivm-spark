@@ -378,6 +378,20 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       .replace("ROWS CAST(27 AS BIGINT)", "ROWS 27")
   }
 
+  describe("arg extrema native translation") {
+    it("restores the original Spark scalar and window function names") {
+      val sql = """SELECT `system`.`main`.`arg_max`(payload, score) OVER (PARTITION BY k),
+                  |arg_min(payload, other_score), arg_max(payload, score, 3),
+                  |'arg_max(payload, score)', custom.arg_max(payload, score) FROM t""".stripMargin
+      val restored = LptsSparkDialect.translate(sql)
+      restored should include("max_by(payload, score) OVER (PARTITION BY k)")
+      restored should include("min_by(payload, other_score)")
+      restored should include("arg_max(payload, score, 3)")
+      restored should include("'arg_max(payload, score)'")
+      restored should include("custom.arg_max(payload, score)")
+    }
+  }
+
   describe("struct max_by native translation") {
     it("round-trips explicit field names without touching strings or unrelated structs") {
       val sql = """SELECT max_by(struct(t.a AS f1, t.b AS "Mixed Name"), struct(t.k AS f1)),

@@ -863,23 +863,26 @@ private[compiler] object SparkFunctionShimSql {
       }
     }
 
-  private[compiler] def restoreStructMaxBy(sql: String): String =
-    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      parseFunctionCallAt(sql, i, "arg_max").flatMap { call =>
-        splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
-          val structs = ranges.map { case (start, end) => sql.substring(start, end).trim }
-          if (
-            structs.exists(arg =>
-              arg.nonEmpty && parseFunctionCallAt(arg, 0, "struct_pack").exists(_.closeParen == arg.length - 1)
-            )
+  // DuckDB serializes Spark's two-argument MAX_BY and MIN_BY aliases as arg_max and arg_min.
+  // Restore the original Spark operations, including their treatment of a winning NULL payload.
+  private[compiler] def restoreArgExtrema(sql: String): String = {
+    def restoreAt(i: Int, native: String, spark: String): Option[(Int, String)] =
+      parseFunctionCallAt(sql, i, native)
+        .filter(call => call.topLevelCommaCount == 1 && !hasDotQualifier(sql, i))
+        .map { call =>
+          val opening = sql.substring(i + native.length, call.openParen + 1)
+          val args = SparkExpressionMarker.restoreStructPacks(
+            restoreArgExtrema(sql.substring(call.openParen + 1, call.closeParen))
           )
-            Some(
-              (call.closeParen + 1, s"max_by(${structs.map(SparkExpressionMarker.restoreStructPacks).mkString(", ")})")
-            )
-          else None
+          call.closeParen + 1 -> s"$spark$opening$args)"
         }
-      }
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      val c = sql.charAt(i)
+      if (c == 'a' || c == 'A')
+        restoreAt(i, "arg_max", "max_by").orElse(restoreAt(i, "arg_min", "min_by"))
+      else None
     }
+  }
 
   /** Post-pass for the LPTS serializer: reverse the inlined DuckDB macro bodies
     * back to Spark's original shim spellings.
