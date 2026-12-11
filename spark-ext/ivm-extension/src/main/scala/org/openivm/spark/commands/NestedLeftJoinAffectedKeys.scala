@@ -4,7 +4,6 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{col, first, lit, struct, sum}
@@ -28,7 +27,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
 
   def derive(
       spark: SparkSession,
-      query: String,
+      analyzed: => LogicalPlan,
       sources: Seq[String],
       active: Set[String],
       compiled: SparkRefreshRewriter.LeftJoinRepairSource,
@@ -97,7 +96,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           case _                                               => None
         }
 
-    val plan     = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+    val plan     = analyzed
     val observed = inputs(plan).getOrElse(return None)
     if (observed.tail.contains(observed.head) || observed.toSet != sources.toSet || !active.subsetOf(observed.toSet))
       return None
