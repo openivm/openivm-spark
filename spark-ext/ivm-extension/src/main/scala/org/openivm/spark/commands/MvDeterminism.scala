@@ -52,7 +52,7 @@ private[commands] object MvDeterminism {
     s"${expression.prettyName} ($sql)"
   }
 
-  private def introducesVariance(expression: Expression): Boolean =
+  private[commands] def introducesVariance(expression: Expression): Boolean =
     expression match {
       case _: SubqueryExpression                                                                          => false
       case _: WindowFunction                                                                              => false

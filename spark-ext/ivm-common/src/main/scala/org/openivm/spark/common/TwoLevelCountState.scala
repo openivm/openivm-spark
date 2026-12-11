@@ -1,0 +1,107 @@
+package org.openivm.spark.common
+
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets.UTF_8
+
+import org.apache.spark.sql.SparkSession
+import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry}
+
+import scala.collection.mutable
+
+/** Group-presence state for a sum of row counts, a count of groups, and sums of binary predicates.
+  * The cursor describes an immutable source snapshot, so publishing it before an MV write is
+  * safe: a retry can reuse the same snapshot, and an older one must take the ordinary path.
+  */
+private[spark] object TwoLevelCountState {
+  final case class Cursor(identity: String, version: Long)
+  final case class Delta(grain: Array[Byte], group: String, hasNullKey: Boolean, rows: Long, flagged: Long)
+  final case class Totals(rows: Long, groups: Long, flagged: Long, nullRows: Long) {
+    def +(that: Totals): Totals = Totals(
+      Math.addExact(rows, that.rows),
+      Math.addExact(groups, that.groups),
+      Math.addExact(flagged, that.flagged),
+      Math.addExact(nullRows, that.nullRows)
+    )
+    def bytes: Array[Byte] =
+      ByteBuffer.allocate(32).putLong(rows).putLong(groups).putLong(flagged).putLong(nullRows).array()
+    def validate(): Unit = require(
+      rows >= 0L && groups >= 0L && groups <= rows && flagged >= 0L && flagged <= rows &&
+        nullRows >= 0L && nullRows <= rows,
+      "inconsistent grouped counts"
+    )
+  }
+  private object Totals {
+    def decode(bytes: Array[Byte]): Totals = {
+      val buffer = ByteBuffer.wrap(bytes)
+      require(bytes.length == 32, "invalid grouped counts")
+      Totals(buffer.getLong(), buffer.getLong(), buffer.getLong(), buffer.getLong())
+    }
+  }
+  private val Zero         = Totals(0L, 0L, 0L, 0L)
+  private val ColumnFamily = "default"
+  private val Header       = "two_level_count:v1:header".getBytes(UTF_8)
+  private val Grain        = "two_level_count:v1:grain:".getBytes(UTF_8)
+  private val GrainEnd     = "two_level_count:v1:grain;".getBytes(UTF_8)
+  private val Group        = "two_level_count:v1:group:".getBytes(UTF_8)
+  private val GroupEnd     = "two_level_count:v1:group;".getBytes(UTF_8)
+
+  final class Store(spark: SparkSession, view: String) {
+    private lazy val db = OpenIvmRocksDBRegistry.getOrOpen(
+      spark,
+      OpenIvmStatePaths.perMvDbPath(spark, view),
+      OpenIvmStatePaths.PerMvColumnFamilies
+    )
+    def cursor: Option[Cursor] = db.get(ColumnFamily, Header).map { value =>
+      val buffer   = ByteBuffer.wrap(value)
+      val version  = buffer.getLong()
+      val identity = new String(value, java.lang.Long.BYTES, buffer.remaining(), UTF_8)
+      Cursor(identity, version)
+    }
+
+    def applyChanges(identity: String, version: Long, previous: Option[Cursor], bootstrap: Boolean)(
+        deltas: => Iterator[Delta]
+    ): Vector[(String, Totals)] = db.withSession {
+      require(cursor == previous, "grouped state changed while preparing source changes")
+      val current = Cursor(identity, version)
+      require(previous.forall(p => p.identity != identity || p.version <= version), "older source snapshot")
+      if (!previous.contains(current)) {
+        require(bootstrap || previous.exists(p => p.identity == identity && p.version < version))
+        db.withBatch { batch =>
+          import OpenIvmRocksDBBatchOps.{delete, deleteRange, put}
+          if (bootstrap) {
+            deleteRange(db, batch, ColumnFamily, Grain, GrainEnd)
+            deleteRange(db, batch, ColumnFamily, Group, GroupEnd)
+          }
+          val changes = mutable.Map.empty[String, Totals]
+          deltas.foreach { delta =>
+            val key    = Grain ++ delta.grain
+            val before = if (bootstrap) Zero else db.get(ColumnFamily, key).fold(Zero)(Totals.decode)
+            val after  = before + Totals(delta.rows, 0L, delta.flagged, 0L)
+            after.validate()
+            if (after.rows == 0L) delete(db, batch, ColumnFamily, key)
+            else put(db, batch, ColumnFamily, key, after.bytes)
+            val groupDelta   = java.lang.Boolean.compare(after.rows > 0L, before.rows > 0L).toLong
+            val contribution = Totals(delta.rows, groupDelta, delta.flagged, if (delta.hasNullKey) delta.rows else 0L)
+            changes.update(delta.group, changes.getOrElse(delta.group, Zero) + contribution)
+          }
+          changes.foreach { case (group, delta) =>
+            val key    = Group ++ group.getBytes(UTF_8)
+            val before = if (bootstrap) Zero else db.get(ColumnFamily, key).fold(Zero)(Totals.decode)
+            val after  = before + delta
+            after.validate()
+            if (after.rows == 0L) delete(db, batch, ColumnFamily, key)
+            else put(db, batch, ColumnFamily, key, after.bytes)
+          }
+          val signature = identity.getBytes(UTF_8)
+          val encoded   = ByteBuffer.allocate(java.lang.Long.BYTES + signature.length).putLong(version).put(signature)
+          put(db, batch, ColumnFamily, Header, encoded.array())
+        }
+      }
+      val totals = Vector.newBuilder[(String, Totals)]
+      db.foreachPrefix(ColumnFamily, Group) { (key, value) =>
+        totals += new String(key, Group.length, key.length - Group.length, UTF_8) -> Totals.decode(value)
+      }
+      totals.result()
+    }
+  }
+}

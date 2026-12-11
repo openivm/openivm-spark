@@ -143,7 +143,8 @@ private[commands] object AppendOnlyProjection {
       spark: SparkSession,
       input: LogicalPlan,
       sources: Seq[String],
-      requireLosslessInput: Boolean
+      requireLosslessInput: Boolean,
+      boundRows: Option[Map[String, DataFrame]] = None
   ): Option[DataFrame] = try {
     val resolver = spark.sessionState.conf.resolver
     val parser   = spark.sessionState.sqlParser
@@ -161,7 +162,9 @@ private[commands] object AppendOnlyProjection {
             }
           }
           .flatMap { source =>
-            val delta = changeRows(spark, source)
+            boundRows.fold(Option(changeRows(spark, source)))(_.get(source))
+          }
+          .flatMap { delta =>
             val columns = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
               delta.col(quoteIdent(weight)).cast(DecimalType(38, 0)).as(weight)
             val plan = delta.select(columns: _*).queryExecution.analyzed

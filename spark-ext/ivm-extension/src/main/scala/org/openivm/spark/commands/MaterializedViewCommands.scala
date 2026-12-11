@@ -4219,7 +4219,8 @@ case class CreateMaterializedViewCommand(
       )
     }
     val userProps =
-      properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey - DistinctPresence.Property
+      (properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey - DistinctPresence.Property)
+        .filterNot { case (key, _) => key.equalsIgnoreCase(FullRefreshInputWitness.Property) }
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
     // persist a strict, versioned map so REFRESH/ADVANCE can take the upstream
@@ -4293,8 +4294,24 @@ case class CreateMaterializedViewCommand(
           .map(cols => s"CLUSTER BY (${cols.map(c => s"`${c.replace("`", "``")}`").mkString(", ")}) ")
           .getOrElse("")
 
+    val inputWitnessProps =
+      if (
+        effectiveRefreshType == RefreshTypeCode.FullRefresh && requiredColumns.isEmpty &&
+        cdfCreateSnapshots.isDefined && pinBinding.resolvedPins.isEmpty &&
+        spark.sparkContext.getConf.getBoolean(ClockedUnionInputs.EnabledKey, false) &&
+        AppendOnlyProjection.hasUnionAll(viewBodySql) &&
+        ClockedUnionInputs.eligible(spark, initialCountPlan, qualNames)
+      )
+        cdfCreateSnapshots
+          .filter(_.sources.forall(_.tracked))
+          .flatMap { snapshot =>
+            Try(ClockedUnionInputs.witness(spark, originalQueryText, snapshot).encoded).toOption
+          }
+          .map(FullRefreshInputWitness.Property -> _)
+          .toMap
+      else Map.empty[String, String]
     val requiredDataTableProps =
-      FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
+      FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++ inputWitnessProps ++
         (if (
            effectiveRefreshType == RefreshTypeCode.AggregateGroup &&
            usesBackingDataTable && havingPred.isEmpty && topKViewSuffix.isEmpty &&
@@ -4428,8 +4445,27 @@ case class CreateMaterializedViewCommand(
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
                 if (groupedInitial.isEmpty) cdfCreateSnapshots.foreach { snapshots =>
-                  val temp = "openivm_cdf_initial_" + UUID.randomUUID().toString.replace("-", "")
-                  snapshots.initialRows(spark, initialCountPlan).createOrReplaceTempView(temp)
+                  val temp   = "openivm_cdf_initial_" + UUID.randomUUID().toString.replace("-", "")
+                  val pinned = snapshots.initialRows(spark, initialCountPlan)
+                  val prepared =
+                    if (
+                      effectiveRefreshType == RefreshTypeCode.FullRefresh && requiredColumns.isEmpty &&
+                      createPinnedIdentities.isEmpty &&
+                      spark.sparkContext.getConf.getBoolean(ClockedUnionInputs.EnabledKey, false) &&
+                      TwoLevelCountRefresh.supported(initialCountPlan)
+                    )
+                      profile.timeStep("create_two_level_count") {
+                        TwoLevelCountRefresh.rewrite(
+                          spark,
+                          pinned,
+                          snapshots,
+                          metaName(name),
+                          originalQueryText,
+                          outcome => profile.appendStep("two_level_count", outcome, 0L)
+                        )
+                      }
+                    else None
+                  prepared.getOrElse(pinned).createOrReplaceTempView(temp)
                   cdfInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
@@ -7238,8 +7274,68 @@ case class RefreshMaterializedViewCommand(
                             s"action_id=$qOrder:${attempt - 1}:statement;origin_class=executor_helper;credit_ns=0"
                         ) {
                           withPlanTimeBroadcastDisabled {
-                            val original = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
-                            val ranked   = RankLimitBeforeLookups(spark, original)
+                            val boundInput =
+                              if (
+                                propagation.mode == ChangeFeedMode.Cdf && policyChange.isEmpty &&
+                                stateLag.isEmpty && executionPins.isEmpty &&
+                                spark.sparkContext.getConf.getBoolean(ClockedUnionInputs.EnabledKey, false) &&
+                                AppendOnlyProjection.hasUnionAll(fullRefreshSql)
+                              ) profile.timeStep("full_refresh_input_witness") {
+                                Try {
+                                  val plan = spark.sql(fullRefreshSql).queryExecution.analyzed
+                                  if (ClockedUnionInputs.eligible(spark, plan, meta.sourceTables)) {
+                                    val captured = baseline
+                                      .map(_.capture)
+                                      .getOrElse(
+                                        CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, Nil, plan)
+                                      )
+                                    require(captured.sources.forall(_.tracked))
+                                    val tag  = ClockedUnionInputs.witness(spark, meta.querySql, captured).commitTag
+                                    val rows = baseline.map(_.rows).getOrElse(captured.initialRows(spark, plan))
+                                    captured.verify(spark)
+                                    Some(rows -> tag)
+                                  } else None
+                                }.toOption.flatten
+                              }
+                              else None
+                            val original =
+                              boundInput.map(_._1).orElse(baseline.map(_.rows)).getOrElse(spark.sql(fullRefreshSql))
+                            val countedInput =
+                              if (
+                                propagation.mode == ChangeFeedMode.Cdf && policyChange.isEmpty &&
+                                stateLag.isEmpty && executionPins.isEmpty &&
+                                spark.sparkContext.getConf.getBoolean(ClockedUnionInputs.EnabledKey, false) &&
+                                TwoLevelCountRefresh.supported(original.queryExecution.analyzed)
+                              )
+                                profile.timeStep("refresh_two_level_count") {
+                                  Try {
+                                    val captured = baseline
+                                      .map(_.capture)
+                                      .getOrElse(
+                                        CdfCreateSnapshots.capture(
+                                          spark,
+                                          meta.sourceTables,
+                                          freshSchemas,
+                                          Nil,
+                                          original.queryExecution.analyzed
+                                        )
+                                      )
+                                    val pinned = baseline
+                                      .map(_.rows)
+                                      .getOrElse(captured.initialRows(spark, original.queryExecution.analyzed))
+                                    captured.verify(spark)
+                                    TwoLevelCountRefresh.rewrite(
+                                      spark,
+                                      pinned,
+                                      captured,
+                                      metaName(name),
+                                      meta.querySql,
+                                      outcome => profile.appendStep("two_level_count", outcome, 0L)
+                                    )
+                                  }.toOption.flatten
+                                }
+                              else None
+                            val ranked = RankLimitBeforeLookups(spark, countedInput.getOrElse(original))
                             if (ranked ne original) profile.appendStep("full_refresh_lookup_rank_limit", "", 0L)
                             val df = DistinctCountPredicates(spark, ranked)
                             if (df ne ranked) profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
@@ -7262,7 +7358,10 @@ case class RefreshMaterializedViewCommand(
                             } else {
                               writer.option("replaceWhere", "true")
                               if (propagation.mode == ChangeFeedMode.Cdf)
-                                writer.option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+                                writer.option(
+                                  "userMetadata",
+                                  boundInput.map(_._2).getOrElse(DeltaCommitClassifier.FullRecomputeCdfCommit)
+                                )
                             }
                             writer.save(meta.location)
                             policyLayoutChanged = schemaChange

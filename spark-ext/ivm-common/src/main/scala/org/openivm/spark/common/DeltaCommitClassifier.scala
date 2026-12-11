@@ -124,7 +124,11 @@ object DeltaCommitClassifier {
       // transactions; the consumer separately checks CDF file availability.
       val signedRefreshWrite =
         operation == "WRITE" &&
-          commitInfo.flatMap(_.userMetadata).exists(tag => tag == WindowCdfCommit || tag == FullRecomputeCdfCommit) &&
+          commitInfo
+            .flatMap(_.userMetadata)
+            .exists(tag =>
+              tag == WindowCdfCommit || tag == FullRecomputeCdfCommit || FullRefreshInputWitness.isRefreshTag(tag)
+            ) &&
           !actions.exists {
             case _: Metadata | _: Protocol => true
             case _                         => false
