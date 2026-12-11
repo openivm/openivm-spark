@@ -154,7 +154,10 @@ or module refresh; never rely on an untracked modification to the module cache.
 The root requires an output supplied by the override and verifies its file hash
 against the committed source. Planning fails if that override is missing or stale.
 The validated `managed` tag also makes these checks resource prerequisites,
-so VMSS-targeted plans cannot prune them.
+so VMSS-targeted plans cannot prune them. The root selects that tag using the
+current bootstrap hash, and the guard validates its own installed bytes.
+A previous guard paired with its matching older bootstrap is therefore rejected,
+even when that older template remains supported for guest admission.
 The installer also substitutes the repo-owned safe-v3 bootstrap, retaining
 servicing hooks while supplying registration tokens through the environment,
 disabling inherited tracing and removing the token after registration. A second

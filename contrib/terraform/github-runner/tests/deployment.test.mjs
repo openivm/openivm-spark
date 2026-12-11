@@ -115,9 +115,11 @@ test('planning rejects missing and stale policy overrides', () => {
     for (const name of ['tests', 'module-overrides']) {
       cpSync(join(sourceRoot, name), join(terraformRoot, name), { recursive: true });
     }
-    const template = '.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v3.sh';
-    mkdirSync(dirname(join(directory, template)), { recursive: true });
-    copyFileSync(join(root, template), join(directory, template));
+    for (const version of ['safe-v2', 'safe-v3']) {
+      const template = `.devcontainer/src/runner/templates/bootstrap-github-runner.${version}.sh`;
+      mkdirSync(dirname(join(directory, template)), { recursive: true });
+      copyFileSync(join(root, template), join(directory, template));
+    }
     cpSync(join(sourceData, 'modules'), join(dataDirectory, 'modules'), { recursive: true });
     symlinkSync(join(sourceData, 'providers'), join(dataDirectory, 'providers'), 'dir');
     const manifestPath = join(dataDirectory, 'modules/modules.json');
@@ -138,16 +140,41 @@ test('planning rejects missing and stale policy overrides', () => {
     const original = readFileSync(override);
     const originalGuard = readFileSync(guard);
     const originalBootstrap = readFileSync(bootstrap);
+    const previousBootstrap = readFileSync(
+      join(root, '.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v2.sh'),
+    );
+    const previousGuard = `
+output "openivm_spark_policy_sha256" {
+  value = filesha256("\${path.module}/openivm_spark_policy_override.tf")
+}
+output "openivm_spark_bootstrap_sha256" {
+  value = filesha256("\${path.module}/bootstrap-github-runner.sh")
+}
+output "openivm_spark_managed_by" {
+  value = "terraform"
+  precondition {
+    condition = filesha256("\${path.module}/openivm_spark_policy_override.tf") == filesha256("\${path.root}/module-overrides/policy.tf")
+    error_message = "The loaded runner policy override does not match the committed source."
+  }
+  precondition {
+    condition = filesha256("\${path.module}/bootstrap-github-runner.sh") == filesha256("\${path.root}/../../../.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v2.sh")
+    error_message = "The loaded runner bootstrap does not match the repo-owned safe servicing template."
+  }
+}
+`;
     for (const filter of ['image-selection', 'targeted-policy']) {
-      for (const corruption of ['missing', 'stale', 'bootstrap']) {
+      for (const corruption of ['missing', 'stale', 'guard', 'bootstrap', 'previous-guard-and-bootstrap']) {
         writeFileSync(override, original);
         writeFileSync(guard, originalGuard);
         writeFileSync(bootstrap, originalBootstrap);
         if (corruption === 'missing') {
           unlinkSync(override);
           unlinkSync(guard);
+        } else if (corruption === 'previous-guard-and-bootstrap') {
+          writeFileSync(guard, previousGuard);
+          writeFileSync(bootstrap, previousBootstrap);
         } else {
-          const target = corruption === 'stale' ? override : bootstrap;
+          const target = corruption === 'stale' ? override : corruption === 'guard' ? guard : bootstrap;
           writeFileSync(target, Buffer.concat([readFileSync(target), Buffer.from('\n')]));
         }
         const result = spawnSync(
@@ -166,7 +193,9 @@ test('planning rejects missing and stale policy overrides', () => {
             ? /openivm_spark_(policy_sha256|managed_by)|Error: Cycle:.*module\.github_runner/
             : corruption === 'stale'
               ? /loaded\s+runner policy override does not match/
-              : /loaded\s+runner bootstrap does not match/,
+              : corruption === 'guard'
+                ? /loaded\s+runner guard does not match/
+                : /loaded\s+runner bootstrap does not match|Invalid index/,
         );
       }
     }

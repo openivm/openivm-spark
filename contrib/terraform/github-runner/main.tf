@@ -25,7 +25,7 @@ module "github_runner" {
   tags = {
     project = "openivm-spark"
     purpose = "github-actions-runner"
-    # Keep the safety checks in targeted resources' dependency graph.
-    managed = module.github_runner.openivm_spark_managed_by
+    # Select the current bootstrap on targeted resources' dependency path.
+    managed = module.github_runner.openivm_spark_managed_by[filesha256("${path.module}/../../../.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v3.sh")]
   }
 }
