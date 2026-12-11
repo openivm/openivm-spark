@@ -163,9 +163,15 @@ servicing hooks while supplying registration tokens through the environment,
 disabling inherited tracing and removing the token after registration. A second
 hash precondition prevents plans from embedding the unmodified upstream bootstrap.
 Per-job recursive ownership and cleanup operations are skipped, with a diagnostic,
-when the workspace is or contains a mount, or mount inspection fails. This includes
-bind mounts on the same filesystem; prior safe bootstrap fingerprints remain
-recognized for rotation.
+when a mount lies below the runner work root on the workspace path or inside the
+workspace, or mount inspection fails. This includes bind mounts on the same
+filesystem; prior safe bootstrap fingerprints remain recognized for rotation.
+
+The cleanup-enabled bootstrap requires an exclusively disposable CI Docker
+daemon. Job completion removes all containers, including running containers
+created before the job, and prunes networks and volumes daemon-wide. Do not share
+this daemon with operator-managed diagnostic containers, services or other
+workloads; use a separate daemon or machine for those resources.
 
 Earlier unprotected plans included identity removal and Bastion/public-IP
 replacements. **Do not apply such a plan to install servicing.** Use the
@@ -383,6 +389,13 @@ From the repository devcontainer, run:
 
 ```bash
 npx --no-install nx run-many -t unit,typecheck,lint -p devcontainer --skip-nx-cache
+```
+
+In a shell with Terraform >= 1.7 and the repository's locked npm dependencies
+installed, run the infrastructure checks. The stock devcontainer does not include
+Terraform; use the deployment shell or explicitly provision Terraform first.
+
+```bash
 npx --no-install nx run github-runner:test
 ```
 
