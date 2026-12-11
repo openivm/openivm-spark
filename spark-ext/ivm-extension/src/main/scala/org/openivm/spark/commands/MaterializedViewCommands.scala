@@ -3663,19 +3663,24 @@ case class CreateMaterializedViewCommand(
       )
     }
     lazy val compiler = OpenIvmCompilers.forSession(spark)
+    lazy val compilerBody = {
+      val body = SharedUnmatchedLookup.rewrite(spark, originalQueryText, analyzed)
+      if (body.isDefined) profile.appendStep("shared_unmatched_lookup", "", 0L)
+      body
+    }
     lazy val originalCreateCompileRequest = CompileRequest(
       viewName = name.table,
-      viewSql = originalQueryText,
+      viewSql = compilerBody.fold(originalQueryText)(_._1),
       sources = compileSchemas,
       sourceQualifiedNames = pinBinding.friendlyByShort,
       sourceSnapshotPinnedPaths = MvCommandHelper.pinnedPathByShort(pinBinding),
       facts = workloadFacts
     )
     lazy val expressionBridge = SparkExpressionPrepass.prepare(
-      originalQueryText,
+      originalCreateCompileRequest.viewSql,
       spark.sessionState.conf.caseSensitiveAnalysis,
       Some(compiler.compileCacheTier(originalCreateCompileRequest).split(":").last),
-      Some(analyzed)
+      Some(compilerBody.fold(analyzed)(_._2))
     )
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
@@ -6804,9 +6809,15 @@ case class RefreshMaterializedViewCommand(
       lazy val compiler = profile.timeStep("generate_refresh_sql.compiler_context", "native_session_compiler") {
         OpenIvmCompilers.forSession(compilerSession)
       }
+      lazy val originalAnalyzed = spark.sql(meta.querySql).queryExecution.analyzed
+      lazy val compilerBody = {
+        val body = SharedUnmatchedLookup.rewrite(spark, meta.querySql, originalAnalyzed)
+        if (body.isDefined) profile.appendStep("shared_unmatched_lookup", "", 0L)
+        body
+      }
       lazy val originalCompileRequest = CompileRequest(
         viewName = name.table,
-        viewSql = meta.querySql,
+        viewSql = compilerBody.fold(meta.querySql)(_._1),
         sources = compileSchemas,
         sourceQualifiedNames = shortToQual,
         sourceSnapshotPinnedPaths = MvCommandHelper.pinnedPathByShort(refreshBinding),
@@ -6814,10 +6825,10 @@ case class RefreshMaterializedViewCommand(
       )
       lazy val originalCompileTier = compiler.compileCacheTier(originalCompileRequest)
       lazy val expressionBridge = SparkExpressionPrepass.prepare(
-        meta.querySql,
+        originalCompileRequest.viewSql,
         spark.sessionState.conf.caseSensitiveAnalysis,
         Some(originalCompileTier.split(":").last),
-        Some(spark.sql(meta.querySql).queryExecution.analyzed)
+        Some(compilerBody.fold(originalAnalyzed)(_._2))
       )
       lazy val compileRequest = originalCompileRequest.copy(viewSql = expressionBridge.nativeSql)
 
