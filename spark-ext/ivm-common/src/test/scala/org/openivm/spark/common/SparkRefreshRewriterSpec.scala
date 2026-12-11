@@ -1375,6 +1375,22 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("keeps the positional INSERT when the first set-operation arm has no FROM") {
+      val input = "INSERT INTO openivm_data_mv_r SELECT * FROM (" +
+        "SELECT 0 AS a, 0 AS b UNION ALL SELECT x AS a, y AS b FROM memory.main.sales) recompute"
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = input,
+        mvName = mvName,
+        mvLocation = mvLocation,
+        viewLogicalName = viewLogicalName,
+        sourceTempViews = Map.empty,
+        viewDeltaPath = viewDeltaPath
+      )
+      rewritten.statements shouldBe Seq(
+        input.replace("openivm_data_mv_r", "`mydb`.`mv_r`").replace("memory.main.sales", "`sales`")
+      )
+    }
+
     it("rewrites FULL OUTER CTE-prefixed IN deletes into key-safe delete MERGEs") {
       val input =
         """UPDATE openivm_views SET refresh_in_progress = true WHERE view_name = 'mv_r';
@@ -2412,6 +2428,15 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |UPDATE openivm_views SET refresh_in_progress = false WHERE view_name = 'mv_r';
           |""".stripMargin
       SparkRefreshRewriter.hasRealDelta(placeholderSql, viewLogicalName) shouldBe false
+    }
+
+    it("ignores comments in the target list and body when detecting empty-placeholder deltas") {
+      val insert = "INSERT INTO openivm_delta_mv_r (a, /* target */ b) SELECT /* FROM src */ "
+      SparkRefreshRewriter.hasRealDelta(insert + "NULL, NULL WHERE FALSE -- end", viewLogicalName) shouldBe false
+      SparkRefreshRewriter.hasRealDelta(
+        insert + "a, b FROM openivm_delta_src WHERE FALSE",
+        viewLogicalName
+      ) shouldBe true
     }
   }
 

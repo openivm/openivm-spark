@@ -3166,6 +3166,7 @@ object SparkRefreshRewriter {
   private val SqlColumnIdentifier    = s"(?:$SqlDelimitedIdentifier|[\\w$$]++)"
   private val SqlColumnList = """\s*+""" + SqlColumnIdentifier +
     ("""(?:\s*+,\s*+""" + SqlColumnIdentifier + """)*+\s*+""")
+  private val SqlSetOperators = Seq("UNION", "INTERSECT", "EXCEPT", "MINUS")
 
   private def columnListInsertPattern(target: String): Regex =
     s"(?is)^\\s*INSERT\\s+INTO\\s+(?:`$target`|$target)\\s*+\\(($SqlColumnList)\\)\\s++(SELECT\\b.++)$$".r
@@ -3852,6 +3853,7 @@ object SparkRefreshRewriter {
       modifier = Seq("DISTINCT", "ALL").find(startsWithSqlKeyword(code, start, _))
       columns  = modifier.fold(start)(word => start + word.length)
       from <- findTopLevelSqlKeyword(code, columns, code.length, "FROM")
+      if !SqlSetOperators.exists(word => findTopLevelSqlKeyword(code, columns, from, word).nonEmpty)
       aliases = splitTopLevelCsv(code.substring(columns, from)).map(selectItemAlias)
       if aliases.forall(_.isDefined)
     } yield aliases.flatten).getOrElse(Nil)
@@ -5138,7 +5140,7 @@ object SparkRefreshRewriter {
     * @param viewLogicalName   The bare view name (the `<view>` in `openivm_delta_<view>`).
     */
   def hasRealDelta(compiledSql: String, viewLogicalName: String): Boolean = {
-    val stmts      = splitStatements(compiledSql).map(_.trim).filter(_.nonEmpty)
+    val stmts      = splitStatements(compiledSql).map(stmt => maskSqlComments(stmt).trim)
     val deltaTbl   = s"openivm_delta_$viewLogicalName".toUpperCase
     val compactTbl = s"openivm_old_compact_$viewLogicalName".toUpperCase
     val deltaStmts = stmts.filter { stmt =>
@@ -5161,7 +5163,7 @@ object SparkRefreshRewriter {
     }
     realDeltaStmts.exists {
       case BareEmptyDeltaInsert(selectList) =>
-        Seq("FROM", "WHERE", "UNION", "INTERSECT", "EXCEPT")
+        (Seq("FROM", "WHERE") ++ SqlSetOperators)
           .exists(keyword => findTopLevelSqlKeyword(selectList, 0, selectList.length, keyword).nonEmpty)
       case _ => true
     }
