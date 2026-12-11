@@ -1,6 +1,7 @@
 package org.openivm.spark.compiler
 
 import java.util.Locale
+import org.openivm.spark.common.SparkRefreshRewriter.NativeSparkLiteralMarker
 
 /** Quote/comment-aware SQL scanner shared by the compile-bridge pre-pass and
   * the LPTS post-pass for Spark function shims.
@@ -521,8 +522,13 @@ private[compiler] object SparkFunctionShimSql {
       }
     }
 
-  /** DuckDB only accepts one distinct argument. A nullable tuple preserves
-    * Spark's rule that any null component excludes the complete key.
+  private val DistinctCountFieldPrefix = "__openivm_distinct_count_arg_"
+  private val DistinctCountField =
+    raw"""(?i)\s*(?:(["`])$DistinctCountFieldPrefix\d+\1|$DistinctCountFieldPrefix\d+)(?=\s|:=)""".r.pattern
+
+  /** DuckDB only accepts one distinct argument. Filter null components outside
+    * the struct. Fixed field names let LPTS render the typed NULL introduced
+    * when native refresh compilation lowers the filter to a CASE expression.
     */
   def rewriteMultiArgumentDistinctCount(sql: String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
@@ -536,10 +542,24 @@ private[compiler] object SparkFunctionShimSql {
         else
           splitTopLevelArgs(sql, call).map { ranges =>
             val args = ranges.zipWithIndex.map { case ((from, to), index) =>
-              sql.substring(if (index == 0) end else from, to)
+              rewriteMultiArgumentDistinctCount(sql.substring(if (index == 0) end else from, to))
             }
-            val missing = args.map(arg => s"($arg) IS NULL").mkString(" OR ")
-            call.closeParen + 1 -> s"count(DISTINCT CASE WHEN $missing THEN NULL ELSE row(${args.mkString(", ")}) END)"
+            val afterCount = call.closeParen + 1
+            val filter = parseFunctionCallAt(sql, skipTriviaForward(sql, afterCount, sql.length), "filter")
+              .flatMap { clause =>
+                val where = skipTriviaForward(sql, clause.openParen + 1, clause.closeParen)
+                if (isKeywordAt(sql, where, "where"))
+                  Some(clause.closeParen + 1 -> sql.substring(where + "where".length, clause.closeParen))
+                else None
+              }
+            val predicates = filter.map { case (_, predicate) =>
+              s"(${rewriteMultiArgumentDistinctCount(predicate)})"
+            }.toSeq ++ args.map(arg => s"($arg) IS NOT NULL")
+            val tuple = args.zipWithIndex
+              .map { case (arg, index) => s"$DistinctCountFieldPrefix${index + 1} := ($arg)" }
+              .mkString("struct_pack(", ", ", ")")
+            filter.fold(afterCount)(_._1) ->
+              s"count(DISTINCT $tuple) FILTER (WHERE ${predicates.mkString(" AND ")})"
           }
       }
     }
@@ -593,6 +613,64 @@ private[compiler] object SparkFunctionShimSql {
     }
   }
 
+  private def hasDistinctCountFields(sql: String, call: FunctionCall): Boolean =
+    splitTopLevelArgs(sql, call).exists(_.forall { case (start, end) =>
+      DistinctCountField.matcher(sql).region(start, end).lookingAt()
+    })
+
+  private val NullDistinctStructCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+STRUCT".r.pattern
+
+  /** Spark infers the type of the generated CASE's NULL from its struct_pack branch. */
+  private def simplifyDistinctCountNull(sql: String): String = {
+    val cast     = NullDistinctStructCast.matcher(sql)
+    val castEnds = scala.collection.mutable.Map.empty[Int, Int]
+    def findCast(i: Int): Option[(Int, Int)] =
+      parseFunctionCallAt(sql, i, "count").filterNot(_ => hasDotQualifier(sql, i)).flatMap { call =>
+        val end = call.closeParen
+        def after(start: Int, word: String): Option[Int] = {
+          val pos = skipTriviaForward(sql, start, end)
+          if (pos + word.length <= end && isKeywordAt(sql, pos, word)) Some(pos + word.length) else None
+        }
+        for {
+          distinct  <- after(call.openParen + 1, "DISTINCT")
+          caseBody  <- after(distinct, "CASE")
+          predicate <- after(caseBody, "WHEN")
+          thenStart <- findTopLevelKeywordRespectingCase(sql, predicate, end, "THEN")
+          pack      <- parseFunctionCallAt(sql, skipTriviaForward(sql, thenStart + "THEN".length, end), "struct_pack")
+          if hasDistinctCountFields(sql, pack)
+          elseValue <- after(pack.closeParen + 1, "ELSE")
+          castStart = skipTriviaForward(sql, elseValue, end)
+          if cast.region(castStart, end).lookingAt()
+          structType <- parseFunctionCall(sql, cast.end())
+          if hasDistinctCountFields(sql, structType)
+          castClose = skipTriviaForward(sql, structType.closeParen + 1, end)
+          if castClose < end && sql.charAt(castClose) == ')'
+          caseEnd <- after(castClose + 1, "END")
+          if isTriviaOnly(sql, caseEnd, end)
+        } yield castStart -> (castClose + 1)
+      }
+
+    // Replace each cast when the scanner reaches it, after it has visited any nested counts.
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      castEnds.remove(i).map(_ -> "NULL").orElse {
+        findCast(i).foreach { case (start, end) => castEnds.update(start, end) }
+        None
+      }
+    }
+  }
+
+  def restoreDistinctCountStructs(sql: String): String = {
+    val simplified = simplifyDistinctCountNull(sql)
+    rewriteOutsideProtected(simplified, protectBackticks = true) { i =>
+      parseFunctionCallAt(simplified, i, "struct_pack")
+        .filter(call => !hasDotQualifier(simplified, i) && hasDistinctCountFields(simplified, call))
+        .map { call =>
+          val end = call.closeParen + 1
+          end -> SparkExpressionMarker.restoreStructPacks(simplified.substring(i, end))
+        }
+    }
+  }
+
   private val NullTupleCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+TUPLE".r.pattern
 
   def simplifyNativeNullTupleCasts(sql: String): String = {
@@ -632,7 +710,16 @@ private[compiler] object SparkFunctionShimSql {
               case "suffix" if call.topLevelCommaCount == 1    => Some((if (quoted) end + 1 else end) -> "endswith")
               case "list_sort" if call.topLevelCommaCount == 0 => Some((if (quoted) end + 1 else end) -> "sort_array")
               case "list" if call.topLevelCommaCount == 0      => Some((if (quoted) end + 1 else end) -> "collect_list")
-              case "row"                                       => Some((if (quoted) end + 1 else end) -> "struct")
+              case "row"                                       =>
+                // Native tuples have positional fields. Spark's struct(...) would
+                // instead infer names from column references and make CASE types disagree.
+                splitTopLevelArgs(sql, call).map { ranges =>
+                  val fields = ranges.zipWithIndex.map { case ((from, to), index) =>
+                    val value = restoreNativeOperatorCalls(sql.substring(from, to).dropWhile(_.isWhitespace))
+                    s"'col${index + 1}', $value"
+                  }
+                  call.closeParen + 1 -> fields.mkString("named_struct(", ", ", ")")
+                }
               case "add" =>
                 splitTopLevelArgs(sql, call).collect { case Seq((left, comma), (right, close)) =>
                   val lhs = restoreNativeOperatorCalls(sql.substring(left, comma).trim)
@@ -863,20 +950,18 @@ private[compiler] object SparkFunctionShimSql {
       }
     }
 
-  private[compiler] def restoreStructMaxBy(sql: String): String =
+  private[compiler] def restoreArgExtrema(sql: String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      parseFunctionCallAt(sql, i, "arg_max").flatMap { call =>
-        splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
-          val structs = ranges.map { case (start, end) => sql.substring(start, end).trim }
-          if (
-            structs.exists(arg =>
-              arg.nonEmpty && parseFunctionCallAt(arg, 0, "struct_pack").exists(_.closeParen == arg.length - 1)
-            )
-          )
-            Some(
-              (call.closeParen + 1, s"max_by(${structs.map(SparkExpressionMarker.restoreStructPacks).mkString(", ")})")
-            )
-          else None
+      val call = parseFunctionCallAt(sql, i, "arg_min")
+        .map(_ -> "min_by")
+        .orElse(parseFunctionCallAt(sql, i, "arg_max").map(_ -> "max_by"))
+      call.filterNot(_ => hasDotQualifier(sql, i)).flatMap { case (extremum, function) =>
+        splitTopLevelArgs(sql, extremum).filter(_.size == 2).map { ranges =>
+          val args = ranges.map { case (start, end) =>
+            val arg = sql.substring(start, end).trim
+            restoreArgExtrema(SparkExpressionMarker.restoreStructPacks(arg))
+          }
+          (extremum.closeParen + 1) -> s"$function(${args.mkString(", ")})"
         }
       }
     }
@@ -1037,27 +1122,42 @@ private[compiler] object SparkFunctionShimSql {
     *   `''`                        -> a literal quote (already valid in both
     *                                   dialects; copied through unchanged)
     *
-    * Comments and double-quoted identifiers are left untouched. Only
-    * genuinely Spark-dialect source SQL should be passed to this function —
-    * SQL already emitted by DuckDB (e.g. the "sql" payload from
-    * `openivm_compile_with_facts`, processed by
-    * [[rewriteInlinedSparkShimCalls]]) has no backslash-escape convention and
-    * must NOT be re-scanned here.
+    * Comments and quoted identifiers are left untouched. Use this method for
+    * Spark source SQL and [[decodeNativeSparkLiterals]] for compiled SQL,
+    * which can contain both Spark and DuckDB fragments.
     */
-  def translateSparkStringLiteralEscapes(sql: String): String = {
+  def translateSparkStringLiteralEscapes(sql: String): String = reencodeStringLiterals(sql, markedOnly = false)
+
+  /** The native compiler marks Spark literals before combining them with DuckDB fragments. */
+  def decodeNativeSparkLiterals(sql: String): String =
+    if (sql.contains(NativeSparkLiteralMarker)) reencodeStringLiterals(sql, markedOnly = true) else sql
+
+  private def reencodeStringLiterals(sql: String, markedOnly: Boolean): String = {
     val out = new StringBuilder(sql.length)
     var i   = 0
     while (i < sql.length) {
+      val literalStart = i + NativeSparkLiteralMarker.length
       if (startsLineComment(sql, i)) {
         val end = consumeLineComment(sql, i)
         out ++= sql.substring(i, end)
+        i = end
+      } else if (
+        markedOnly && sql.startsWith(NativeSparkLiteralMarker, i) &&
+        literalStart < sql.length && sql.charAt(literalStart) == '\''
+      ) {
+        val (literal, end) = reencodeSparkSingleQuotedLiteral(sql, literalStart)
+        out ++= literal
         i = end
       } else if (startsBlockComment(sql, i)) {
         val end = consumeBlockComment(sql, i)
         out ++= sql.substring(i, end)
         i = end
-      } else if (sql.charAt(i) == '"') {
-        val end = consumeDoubleQuoted(sql, i)
+      } else if (sql.charAt(i) == '"' || sql.charAt(i) == '`') {
+        val end = if (sql.charAt(i) == '`') consumeBacktickQuoted(sql, i) else consumeDoubleQuoted(sql, i)
+        out ++= sql.substring(i, end)
+        i = end
+      } else if (markedOnly && sql.charAt(i) == '\'') {
+        val end = consumeSingleQuoted(sql, i)
         out ++= sql.substring(i, end)
         i = end
       } else if (sql.charAt(i) == '\'') {
@@ -1713,18 +1813,8 @@ private[compiler] object SparkFunctionShimSql {
         else if (startsBlockComment(sql, i)) Some(consumeBlockComment(sql, i))
         else if (protectSingleQuotes && sql.charAt(i) == '\'') Some(consumeSingleQuoted(sql, i))
         else if (protectDoubleQuotes && sql.charAt(i) == '"') Some(consumeDoubleQuoted(sql, i))
-        else if (protectBackticks && sql.charAt(i) == '`') {
-          var end    = i + 1
-          var closed = false
-          while (end < sql.length && !closed) {
-            if (sql.charAt(end) == '`') {
-              end += 1
-              if (end < sql.length && sql.charAt(end) == '`') end += 1
-              else closed = true
-            } else end += 1
-          }
-          Some(end)
-        } else None
+        else if (protectBackticks && sql.charAt(i) == '`') Some(consumeBacktickQuoted(sql, i))
+        else None
 
       next match {
         case Some(end) =>
@@ -1749,7 +1839,8 @@ private[compiler] object SparkFunctionShimSql {
   }
 
   private def parseFunctionCallAt(sql: String, start: Int, expectedName: String): Option[FunctionCall] = {
-    if (!isIdentifierStart(sql.charAt(start)) || !hasLeftIdentifierBoundary(sql, start)) return None
+    if (start >= sql.length || !isIdentifierStart(sql.charAt(start)) || !hasLeftIdentifierBoundary(sql, start))
+      return None
     val nameEnd = start + expectedName.length
     if (nameEnd > sql.length || !sql.regionMatches(true, start, expectedName, 0, expectedName.length)) return None
     if (!hasRightIdentifierBoundary(sql, nameEnd)) return None
@@ -1847,6 +1938,8 @@ private[compiler] object SparkFunctionShimSql {
             i = consumeSingleQuoted(sql, i).min(endExclusive)
           case '"' =>
             i = consumeDoubleQuoted(sql, i).min(endExclusive)
+          case '`' =>
+            i = consumeBacktickQuoted(sql, i).min(endExclusive)
           case '(' =>
             parenDepth += 1
             i += 1
@@ -1963,7 +2056,7 @@ private[compiler] object SparkFunctionShimSql {
     sql.length
   }
 
-  private def consumeBacktickQuoted(sql: String, start: Int): Int = {
+  private[compiler] def consumeBacktickQuoted(sql: String, start: Int): Int = {
     var i = start + 1
     while (i < sql.length) {
       if (sql.charAt(i) == '`') {
