@@ -117,11 +117,14 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
 
   it should "restore the composite DISTINCT struct and its null branch from archived SQL" in {
     val native = """SELECT count(DISTINCT CASE WHEN keep
-                   |THEN struct_pack("__openivm_distinct_count_arg_1" := a, "__openivm_distinct_count_arg_2" := b)
+                   |THEN struct_pack("__openivm_distinct_count_arg_1" := (struct_pack("net-total" := a))."net-total",
+                   |                 "__openivm_distinct_count_arg_2" := b)
                    |ELSE CAST(NULL AS STRUCT(__openivm_distinct_count_arg_1 VARCHAR, __openivm_distinct_count_arg_2 INTEGER))
                    |END) FROM src""".stripMargin
     val restored = LptsSparkDialect.translate(native)
     restored should include("named_struct(")
+    restored should include("CAST(X'6e65742d746f74616c' AS STRING)")
+    restored should include(".`net-total`")
     restored should include("ELSE NULL")
     restored should not include "struct_pack("
     CatalystSqlParser.parsePlan(restored)

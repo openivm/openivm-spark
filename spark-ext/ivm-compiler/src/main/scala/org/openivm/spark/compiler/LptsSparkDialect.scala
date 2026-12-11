@@ -224,7 +224,9 @@ object LptsSparkDialect {
       SparkFunctionShimSql.restoreRowsFrameLiterals(SparkFunctionShimSql.restoreWindowOffsetLiterals(operators))
     }
     // Struct restoration reads the decoded names to construct Spark field-name literals.
-    val structs = SparkFunctionShimSql.restoreStructAggregateInputs(SparkFunctionShimSql.restoreStructMaxBy(offsets))
+    val structs = SparkFunctionShimSql.restoreStructAggregateInputs(
+      SparkFunctionShimSql.restoreStructMaxBy(SparkFunctionShimSql.restoreDistinctCountStructs(offsets))
+    )
     val functions = preserveDelimitedNames(structs) { input =>
       rewriteTimestampWithTimeZone(rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(input)))
     }
@@ -236,9 +238,8 @@ object LptsSparkDialect {
           SparkFunctionShimSql.rewriteNativeAddCalls(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
         )
       )
-      val nativeCalls = SparkFunctionShimSql.restoreNativeOperatorCalls(
-        SparkFunctionShimSql.restoreDistinctCountStructs(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
-      )
+      val nativeCalls =
+        SparkFunctionShimSql.restoreNativeOperatorCalls(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
       val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(nativeCalls)))
       val translated  = rewriteBareBackslashLiterals(rewriteTrimTwoArg(rewriteNativeInfinityAndTrim(identifiers)))
       deduplicateAntiJoinProjectionInputs(
