@@ -4,9 +4,10 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-join-affected-keys") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.openivm.refresh.leftJoinAffectedKeys.enabled" -> "true",
-    "spark.openivm.refresh.leftJoinPhysicalKeys.enabled" -> "true",
-    "spark.openivm.profile.refresh"                      -> "true"
+    "spark.openivm.refresh.leftJoinAffectedKeys.enabled"      -> "true",
+    "spark.openivm.refresh.leftJoinPhysicalKeys.enabled"      -> "true",
+    "spark.openivm.refresh.leftJoinBoundedLookupKeys.enabled" -> "true",
+    "spark.openivm.profile.refresh"                           -> "true"
   )
 
   it("repairs an exposed base key through computed and repeated lookup joins") {
@@ -113,5 +114,43 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
       row.getAs[String]("step_name") == "left_join_affected_keys" &&
       row.getAs[String]("detail") == "scope=nested"
     } shouldBe 1
+  }
+
+  it("shares the fact scan for bounded independent lookup changes, including the first and last match") {
+    sql("""CREATE TABLE shipment_facts USING DELTA AS
+          |SELECT id, IF(id % 19 = 0, NULL, CAST(id AS STRING)) AS sku FROM range(24000)""".stripMargin)
+    sql("CREATE TABLE shipment_assignments (fact_id BIGINT, lane INT) USING DELTA")
+    sql("CREATE TABLE shipment_labels (sku STRING, label STRING) USING DELTA")
+    sql("CREATE TABLE shipment_lanes (lane INT, route STRING) USING DELTA")
+    sql("INSERT INTO shipment_assignments VALUES (1, 1), (2, 1)")
+    sql("INSERT INTO shipment_labels VALUES ('1', 'old'), ('2', 'old'), (NULL, 'unmatched')")
+    sql("INSERT INTO shipment_lanes VALUES (1, 'north'), (2, 'south')")
+    val query = """SELECT f.id, a.lane, l.label, r.route
+                  |FROM shipment_facts f
+                  |LEFT JOIN shipment_assignments a ON f.id = a.fact_id
+                  |LEFT JOIN shipment_labels l ON f.sku = l.sku
+                  |LEFT JOIN shipment_lanes r ON a.lane = r.lane""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW shipment_summary REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("DELETE FROM shipment_assignments WHERE fact_id = 1")
+    sql("INSERT INTO shipment_assignments VALUES (3, 2), (3, 2)")
+    sql("DELETE FROM shipment_labels WHERE sku = '2'")
+    sql("INSERT INTO shipment_labels VALUES ('4', 'new'), ('4', 'new')")
+    sql("UPDATE shipment_lanes SET route = 'east' WHERE lane = 2")
+    sql("INSERT INTO shipment_facts VALUES (4, '4'), (19, NULL)")
+    refreshMv("shipment_summary")
+    assertMvCorrect("shipment_summary", query)
+
+    def boundedProbes = sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
+      row.getAs[String]("view_name").endsWith("shipment_summary") &&
+      row.getAs[String]("step_name") == "left_join_bounded_lookup_keys"
+    }
+    boundedProbes shouldBe 1
+
+    sql("INSERT INTO shipment_assignments VALUES (5, 1)")
+    sql("INSERT INTO shipment_labels SELECT REPEAT('🙂', 80), 'wide'")
+    sql("INSERT INTO shipment_facts SELECT 24000L, REPEAT('🙂', 80)")
+    refreshMv("shipment_summary")
+    assertMvCorrect("shipment_summary", query)
+    boundedProbes shouldBe 1
   }
 }
