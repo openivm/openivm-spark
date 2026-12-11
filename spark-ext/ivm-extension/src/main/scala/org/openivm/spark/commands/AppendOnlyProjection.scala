@@ -521,6 +521,8 @@ private[commands] object AppendOnlyProjection {
         case p: Project       => p.projectList.forall(rowLocal) && fixed(p.child)
         case f: Filter        => rowLocal(f.condition) && fixed(f.child)
         case a: SubqueryAlias => fixed(a.child)
+        case d: Distinct      => fixed(d.child)
+        case a: Aggregate     => DistinctLookupPresence.countedKey(a).isDefined && fixed(a.child)
         case _                => false
       })
       fixed

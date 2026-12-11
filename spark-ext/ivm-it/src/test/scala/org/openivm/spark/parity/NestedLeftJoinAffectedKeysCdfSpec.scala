@@ -206,4 +206,63 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
       }
     } finally sql("RESET spark.openivm.refresh.leftJoinLookupPresence.enabled")
   }
+
+  it("appends only new fact rows when the changed lookups keep the same keys") {
+    sql("SET spark.openivm.refresh.leftJoinLookupPresence.enabled=true")
+    sql("SET spark.openivm.refresh.appendOnlyProjection.enabled=true")
+    try {
+      sql("CREATE TABLE lookup_append_fact (k BIGINT, item STRING) USING DELTA")
+      sql("CREATE TABLE lookup_append_source (k BIGINT, payload STRING) USING DELTA")
+      sql("INSERT INTO lookup_append_fact VALUES (1, 'a'), (1, 'a'), (2, 'b')")
+      sql("INSERT INTO lookup_append_source VALUES (1, 'original'), (1, 'other')")
+      sql(
+        "CREATE MATERIALIZED VIEW lookup_append_dim REFRESH POLICY INCREMENTAL STRICT " +
+          "AS SELECT k, payload FROM lookup_append_source"
+      )
+      val query =
+        """SELECT f.k, f.item, d.present
+          |FROM lookup_append_fact f
+          |LEFT JOIN (SELECT DISTINCT k AS present FROM lookup_append_dim WHERE k IS NOT NULL) d
+          |  ON f.k = d.present""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW lookup_append_view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      sql(
+        "CREATE MATERIALIZED VIEW lookup_append_child REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM lookup_append_view"
+      )
+      def refreshJoin(): Unit = {
+        refreshMv("lookup_append_dim")
+        refreshMv("lookup_append_view")
+        refreshMv("lookup_append_child")
+        assertMvCorrect("lookup_append_view", query)
+        assertMvCorrect("lookup_append_child", query)
+      }
+
+      sql("UPDATE lookup_append_source SET payload = 'revised' WHERE payload = 'original'")
+      sql("INSERT INTO lookup_append_fact VALUES (1, 'append'), (3, 'missing')")
+      refreshJoin()
+      sql("DELETE FROM lookup_append_source WHERE k = 1")
+      sql("INSERT INTO lookup_append_source VALUES (2, 'new')")
+      sql("INSERT INTO lookup_append_fact VALUES (2, 'append')")
+      refreshJoin()
+
+      val profile = sql("SHOW OPENIVM REFRESH PROFILE")
+        .where("view_name LIKE '%lookup_append_view' AND step_name LIKE 'left_join%'")
+        .select("step_name", "detail")
+        .collect()
+      val steps = profile.map(_.getString(0))
+      val metadata = org.openivm.spark.common.MvCatalog
+        .lookup(spark, org.apache.spark.sql.catalyst.TableIdentifier("lookup_append_view"))
+        .get
+      val physical = metadata.properties.getOrElse(
+        org.openivm.spark.compiler.SparkExpressionPrepass.RestoredInitialLoadProperty,
+        query
+      )
+      withClue(profile.mkString(", ") + "\n" + sql(physical).queryExecution.analyzed.treeString) {
+        steps.count(_ == "left_join_lookup_append") shouldBe 1
+        steps.count(_ == "left_join_keyed_replace") shouldBe 1
+      }
+    } finally {
+      sql("RESET spark.openivm.refresh.appendOnlyProjection.enabled")
+      sql("RESET spark.openivm.refresh.leftJoinLookupPresence.enabled")
+    }
+  }
 }
