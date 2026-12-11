@@ -224,14 +224,19 @@ class MappedFullRefreshCascadeSpec extends IvmParitySpecBase("mapped-full-refres
       s"CREATE MATERIALIZED VIEW mapped_full_root TBLPROPERTIES ('delta.columnMapping.mode'='name') " +
         s"REFRESH POLICY FULL AS $query"
     )
-    sql("CREATE MATERIALIZED VIEW mapped_full_leaf REFRESH POLICY FULL AS SELECT `a,b` AS value FROM mapped_full_root")
+    sql(
+      "CREATE MATERIALIZED VIEW mapped_full_leaf REFRESH POLICY INCREMENTAL STRICT AS " +
+        "SELECT `a,b` AS value FROM mapped_full_root"
+    )
 
     sql("UPDATE mapped_full_source SET amount = 3 WHERE amount = 1")
     sql("DELETE FROM mapped_full_source WHERE amount = 2")
     sql("INSERT INTO mapped_full_source VALUES (4)")
     refreshMv("mapped_full_root")
 
-    val leaf = MvCatalog.lookup(spark, TableIdentifier("mapped_full_leaf")).getOrElse(fail("missing mapped_full_leaf"))
+    val leaf = MvCatalog
+      .lookup(spark, TableIdentifier("mapped_full_leaf"))
+      .getOrElse(fail("missing mapped_full_leaf"))
     val deltas = StagingCatalog
       .collectFor(spark, "mapped_full_leaf", leaf.sourceTables, leaf.sourceWatermarks)
       .filter(_.opType == StagingDelta.OpTypes.MvViewDelta)
