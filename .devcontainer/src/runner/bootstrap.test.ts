@@ -235,6 +235,8 @@ function metadataProbe(
     script: string | null;
     timers: Record<string, { enabled: string; active: string }>;
     unreadable?: boolean;
+    kind?: 'fifo';
+    replaceOnOpen?: 'fifo' | 'symlink';
   } = { script: null, timers: {} },
 ): Record<string, unknown> {
   const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
@@ -248,12 +250,32 @@ function metadataProbe(
     .map(([key, value]) => `${key}=${value}`)
     .join('\n');
   const source = `
-import pathlib,subprocess,socket,types,json,os
+import pathlib,subprocess,socket,types,json,os,stat
 runner_file=${JSON.stringify(filename)}
 servicing_file=${JSON.stringify(servicingFile)}
 servicing=json.loads(${JSON.stringify(JSON.stringify(servicing))})
+if servicing.get('kind')=='fifo': os.mkfifo(servicing_file)
+original_open,original_read=os.open,os.read
+def checked_open(path,flags,*args,**kwargs):
+    if os.fspath(path)=='/opt/gh-runner/gh-runner-servicing.sh':
+        assert flags & os.O_NONBLOCK and flags & os.O_NOFOLLOW
+        if servicing.get('unreadable'): raise PermissionError('fixture-sensitive-read-error')
+        replacement=servicing.get('replaceOnOpen')
+        if replacement:
+            os.unlink(servicing_file)
+            if replacement=='fifo': os.mkfifo(servicing_file)
+            else: os.symlink(servicing_file+'.target',servicing_file)
+        path=servicing_file
+    return original_open(path,flags,*args,**kwargs)
+def bounded_read(descriptor,count):
+    info=os.fstat(descriptor)
+    assert stat.S_ISREG(info.st_mode) and info.st_size==${servicingContract.size}
+    assert count<=${servicingContract.size}
+    return original_read(descriptor,count)
+os.open,os.read=checked_open,bounded_read
 class ProbePath:
     def __init__(self,path): self.path=str(path)
+    def __fspath__(self): return self.path
     def read_text(self,encoding=None):
         if self.path.endswith('/actions-runner/.runner'):
             with open(runner_file,encoding=encoding or 'utf-8') as stream: return stream.read()
@@ -293,6 +315,7 @@ ${body}`;
     const result = spawnSync('python3', ['-c', source], {
       encoding: 'utf8',
       env: { PATH: process.env.PATH ?? '' },
+      timeout: 5_000,
     });
     assert.equal(result.status, 0);
     assert.ok(!result.stdout.includes('fixture-sensitive'));
@@ -350,9 +373,9 @@ test('guest probe reports byte-exact servicing hashes and both timers while pres
     );
   const frame = probe(healthy);
   assert.equal(frame.servicingScriptHash, servicingContract.hash);
-  const crlf = healthy.script.replace(/\n/g, '\r\n');
-  const changed = probe({ ...healthy, script: crlf });
-  assert.equal(changed.servicingScriptHash, sha256(crlf));
+  const carriageReturns = healthy.script.replace(/\n/g, '\r');
+  const changed = probe({ ...healthy, script: carriageReturns });
+  assert.equal(changed.servicingScriptHash, sha256(carriageReturns));
   assert.notEqual(changed.servicingScriptHash, frame.servicingScriptHash);
   assert.deepEqual(frame.servicingTimers, {
     'gh-runner-servicing.timer': { enabled: true, active: true },
@@ -383,12 +406,40 @@ test('guest probe distinguishes unreadable installed servicing from genuine abse
   assert.equal(absent.probeError, undefined);
   assert.deepEqual(
     metadataProbe(contents, config, 'fixture-file', 'fixture-file', {
-      script: 'fixture-sensitive-installed-script',
+      script: 'x'.repeat(servicingContract.size),
       timers: {},
       unreadable: true,
     }),
     { probeError: 'servicing_script_unreadable' },
   );
+});
+test('guest probe rejects FIFOs, oversized scripts, and stat/open substitutions without blocking', () => {
+  for (const [servicing, probeError] of [
+    [{ script: null, kind: 'fifo', timers: {} }, 'servicing_script_unsupported'],
+    [
+      { script: 'x'.repeat(servicingContract.size + 1), timers: {} },
+      'servicing_script_unsupported',
+    ],
+    [
+      { script: 'x'.repeat(servicingContract.size), replaceOnOpen: 'fifo', timers: {} },
+      'servicing_script_unsupported',
+    ],
+    [
+      { script: 'x'.repeat(servicingContract.size), replaceOnOpen: 'symlink', timers: {} },
+      'servicing_script_unreadable',
+    ],
+  ] as const) {
+    assert.deepEqual(
+      metadataProbe(
+        Buffer.from('{"agentId":123}'),
+        config,
+        'fixture-file',
+        'fixture-file',
+        servicing,
+      ),
+      { probeError },
+    );
+  }
 });
 test('guest probe reports missing, malformed and invalid-schema metadata without leaking contents', () => {
   assert.deepEqual(metadataProbe(), { probeError: 'runner_metadata_missing' });

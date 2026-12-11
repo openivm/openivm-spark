@@ -183,9 +183,9 @@ resolve_workspace() {
     return 1
   fi
   # Device boundaries alone do not detect same-filesystem bind mounts.
-  if ! python3 - "$real" <<'PY'
+  if ! python3 - "$root" "$real" <<'PY'
 import re, sys
-workspace = sys.argv[1]
+root, workspace = sys.argv[1:]
 try:
     with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as mounts:
         entries = mounts.readlines()
@@ -198,7 +198,8 @@ try:
         path = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), fields[4])
         if not path.startswith('/'):
             raise ValueError('invalid mount point')
-        if path == workspace or path.startswith(workspace + '/'):
+        if (path == workspace or path.startswith(workspace + '/') or
+                (path.startswith(root + '/') and workspace.startswith(path + '/'))):
             raise SystemExit(1)
 except (OSError, ValueError):
     raise SystemExit(1)

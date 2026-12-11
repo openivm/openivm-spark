@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { hardened } from './bootstrap.js';
 
 const rootMount = '1 0 8:1 / / rw - ext4 /dev/fixture rw\n';
+const mountEntry = (path: string, id = 2): string =>
+  `${id} 1 8:1 /bind-source ${path.replaceAll('\\', '\\134').replaceAll(' ', '\\040')} rw - ext4 /dev/fixture rw\n`;
 const quote = (value: string): string => "'" + value.replaceAll("'", "'\\''") + "'";
 function generatedHook(name: string): string {
   const redirect = name === 'common' ? '>>' : '>';
@@ -14,21 +16,23 @@ function generatedHook(name: string): string {
   assert.ok(hardened.includes(marker));
   return hardened.split(marker)[1]!.split('\nEOF')[0]! + '\n';
 }
-function fixture(mountinfo?: (workspace: string) => string | null) {
+function fixture(mountinfo?: (workspace: string, work: string) => string | null) {
   const root = join(process.cwd(), '.nx', 'test-work', `cleanup-${randomUUID()}`);
   const work = join(root, 'work');
-  const workspace = join(work, 'workspace with spaces');
+  const parent = join(work, 'repo');
+  const workspace = join(parent, 'workspace with spaces');
   const bin = join(root, 'bin');
   const source = join(root, 'bind-source');
   const calls = join(root, 'calls');
   const common = join(root, 'common.sh');
   for (const dir of [workspace, bin, source]) mkdirSync(dir, { recursive: true });
+  mkdirSync(join(source, 'workspace with spaces'));
   writeFileSync(calls, '');
   writeFileSync(join(source, 'sentinel'), 'fixture');
   let commonBody = generatedHook('common');
   if (mountinfo) {
     const file = join(root, 'mountinfo');
-    const contents = mountinfo(workspace);
+    const contents = mountinfo(workspace, work);
     if (contents !== null) writeFileSync(file, contents);
     commonBody = commonBody.replace("'/proc/self/mountinfo'", JSON.stringify(file));
   }
@@ -53,6 +57,7 @@ function fixture(mountinfo?: (workspace: string) => string | null) {
     ...process.env,
     PATH: `${bin}:${process.env.PATH ?? ''}`,
     GITHUB_WORKSPACE: workspace,
+    WORKSPACE_PARENT: parent,
     CALLS_FILE: calls,
     BIND_SOURCE: source,
     START_HOOK: hooks[0]!,
@@ -72,8 +77,14 @@ function assertRefusal(f: ReturnType<typeof fixture>): void {
   }
   assert.equal(readFileSync(f.calls, 'utf8'), '');
 }
-test('generated cleanup hooks retain ordinary workspace ownership and deletion', () => {
-  const f = fixture(() => rootMount);
+test('generated cleanup hooks retain ordinary work beneath trusted-root and ancestor mounts', () => {
+  const f = fixture(
+    (workspace, work) =>
+      rootMount +
+      mountEntry(work) +
+      mountEntry(dirname(work), 3) +
+      mountEntry(workspace + '-sibling', 4),
+  );
   try {
     for (const result of f.run()) assert.equal(result.status, 0, result.stderr);
     assert.equal(readFileSync(f.calls, 'utf8'), 'chown\nfind\n');
@@ -81,11 +92,14 @@ test('generated cleanup hooks retain ordinary workspace ownership and deletion',
     rmSync(f.root, { recursive: true, force: true });
   }
 });
-test('generated cleanup hooks refuse workspace and descendant same-device mounts with escaped paths', () => {
-  for (const child of ['', '/nested mount\\point']) {
+test('generated cleanup hooks refuse parent, workspace, and descendant same-device mounts', () => {
+  for (const location of ['parent', 'workspace', 'descendant']) {
     const f = fixture((workspace) => {
-      const path = (workspace + child).replaceAll('\\', '\\134').replaceAll(' ', '\\040');
-      return rootMount + `2 1 8:1 /bind-source ${path} rw - ext4 /dev/fixture rw\n`;
+      const path =
+        location === 'parent'
+          ? dirname(workspace)
+          : workspace + (location === 'descendant' ? '/nested mount\\point' : '');
+      return rootMount + mountEntry(path);
     });
     try {
       assertRefusal(f);
@@ -131,6 +145,11 @@ test "$(stat -c %d "$BIND_SOURCE")" = "$(stat -c %d "$GITHUB_WORKSPACE/nested mo
 bash "$START_HOOK"
 bash "$END_HOOK"
 umount "$GITHUB_WORKSPACE/nested mount"
+mount --bind "$BIND_SOURCE" "$WORKSPACE_PARENT"
+test "$(stat -c %d "$BIND_SOURCE")" = "$(stat -c %d "$WORKSPACE_PARENT")"
+bash "$START_HOOK"
+bash "$END_HOOK"
+umount "$WORKSPACE_PARENT"
 `,
       ],
       { env: f.env, encoding: 'utf8', timeout: 20_000 },
@@ -138,7 +157,7 @@ umount "$GITHUB_WORKSPACE/nested mount"
     assert.equal(result.status, 0, result.stderr);
     assert.equal(
       (result.stderr.match(/\[gh-runner-cleanup\] refusing recursive cleanup/g) ?? []).length,
-      4,
+      6,
     );
     assert.equal(readFileSync(f.calls, 'utf8'), '');
   } finally {

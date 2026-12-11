@@ -294,6 +294,44 @@ test('legacy cloud-init does not conceal a standalone custom servicing policy du
     }
   }
 });
+test('native unsupported servicing evidence stops admission before workflow or rollout mutations', async () => {
+  const { p, state, calls } = fixture();
+  const request: typeof fetch = async (_url, init) =>
+    init?.method === 'POST'
+      ? new Response('', {
+          status: 202,
+          headers: { Location: 'https://management.azure.com/operations/fixture' },
+        })
+      : Response.json({
+          value: [
+            {
+              code: 'ProvisioningState/succeeded',
+              message: JSON.stringify({ probeError: 'servicing_script_unsupported' }),
+            },
+          ],
+        });
+  const native = new NativeProviders(
+    options,
+    state,
+    () => {},
+    request,
+    () => ({
+      accessToken: 'memory-only-test-auth',
+      expires_on: Math.floor(Date.now() / 1000) + 3600,
+    }),
+  );
+  p.guest = (id) => native.guest(id);
+  await assert.rejects(
+    remediate(options, p, state),
+    (error: unknown) =>
+      error instanceof Error &&
+      !(error instanceof GuestNotReady) &&
+      /servicing script has unsupported type or size/.test(error.message),
+  );
+  assert.deepEqual(calls, []);
+  assert.deepEqual(state.paused, []);
+  assert.deepEqual(state.verified, []);
+});
 test('post-rotation servicing failures cannot produce a verified receipt despite ready runners and expected user-data', async () => {
   const failures: [fail: (guest: Guest) => void, expected: RegExp][] = [
     [

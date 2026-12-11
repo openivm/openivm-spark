@@ -35,10 +35,12 @@ const servicingPayload = readFileSync(
   new URL('./templates/gh-runner-servicing.sh.gz.b64', import.meta.url),
   'utf8',
 ).trim();
+const servicingScript = gunzipSync(Buffer.from(servicingPayload, 'base64'));
 export const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 export const servicingContract = {
   module: 'eefd0017623b1126694a573b9ee3cc41654e64c7',
   hash: 'b07a0b33f238c8393d59bd0fefb19fd3d394ad24e49f5a1c063eda4d64182ad7',
+  size: servicingScript.length,
   enabled: true,
   startTime: '03:00',
   maxWaitMinutes: 240,
@@ -70,7 +72,7 @@ export const bootstrapContracts = {
   },
   safe: {
     version: 'safe-v3-env-token-servicing-mount-guard',
-    hash: 'e0fc67325c02ff83f8a9be13259b7e2dc285e23781f378231cbd5106bbc1b23e',
+    hash: '2c11e5f2248409be4e94fa333394fd91d37eccaad7531cf40d14ce31cff89b3a',
   },
 } as const;
 
@@ -93,8 +95,7 @@ if (
   sha256(released) !== bootstrapContracts.released.hash ||
   sha256(servicingTemplate) !==
     '28cea1b00d194731f042fc2e3ec785c9e49b5d96de473e46d5805b5f575c425f' ||
-  sha256(gunzipSync(Buffer.from(servicingPayload, 'base64')).toString('utf8')) !==
-    servicingContract.hash
+  sha256(servicingScript.toString('utf8')) !== servicingContract.hash
 ) {
   throw new Error('Pinned servicing bootstrap fingerprint mismatch');
 }
@@ -242,7 +243,7 @@ export function guestScript(flavor: string, minimum: string): string {
   }
   return `set -eu
 python3 - <<'PY'
-import hashlib,json,pathlib,re,subprocess,socket,os
+import hashlib,json,pathlib,re,subprocess,socket,os,stat
 def read(p): return pathlib.Path(p).read_text()
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def run(args):
@@ -279,12 +280,26 @@ for unit in ${JSON.stringify(servicingTimerUnits)}:
     servicing_timers[unit]=dict(enabled=run(['systemctl','is-enabled',unit])==(0,'enabled'),
         active=run(['systemctl','is-active',unit])==(0,'active'))
 servicing_path=pathlib.Path('/opt/gh-runner/gh-runner-servicing.sh')
-try: servicing_path.lstat()
+def supported_script(info):
+    return stat.S_ISREG(info.st_mode) and info.st_size==${servicingContract.size}
+try: before=servicing_path.lstat()
 except FileNotFoundError: servicing_hash=None
 except OSError: metadata_error('servicing_script_unreadable')
 else:
-    try: servicing_hash=hashlib.sha256(servicing_path.read_bytes()).hexdigest()
+    if not supported_script(before): metadata_error('servicing_script_unsupported')
+    descriptor=None
+    try:
+        descriptor=os.open(servicing_path,os.O_RDONLY|os.O_NONBLOCK|os.O_NOFOLLOW)
+        opened=os.fstat(descriptor)
+        if not supported_script(opened) or (opened.st_dev,opened.st_ino)!=(before.st_dev,before.st_ino):
+            metadata_error('servicing_script_unsupported')
+        contents=os.read(descriptor,${servicingContract.size})
+        if len(contents)!=${servicingContract.size} or not supported_script(os.fstat(descriptor)):
+            metadata_error('servicing_script_unsupported')
+        servicing_hash=hashlib.sha256(contents).hexdigest()
     except OSError: metadata_error('servicing_script_unreadable')
+    finally:
+        if descriptor is not None: os.close(descriptor)
 print(json.dumps(dict(name=socket.gethostname(),boot=read('/proc/sys/kernel/random/boot_id').strip(),
 config=config,scriptHash=digest(read('/opt/gh-runner/bootstrap-github-runner.sh')),
 unitHash=digest(read('/etc/systemd/system/gh-runner-bootstrap.service')),dataHash=digest(data),
