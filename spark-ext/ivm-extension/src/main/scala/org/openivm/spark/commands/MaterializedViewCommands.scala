@@ -8586,6 +8586,13 @@ case class RefreshMaterializedViewCommand(
                   }
               } else None
 
+            final case class LeftJoinAtomicReplace(
+                current: String,
+                affectedKeys: String,
+                scopedFact: Boolean,
+                merge: (String, String) => String
+            )
+
             val leftJoinRepair =
               if (
                 appendOnlyProjection.isEmpty &&
@@ -8717,14 +8724,16 @@ case class RefreshMaterializedViewCommand(
                       val values = columns.map(c => s"d.$c").mkString(", ")
                       // Each affected key has one delete marker. Replacement rows
                       // never match the target, so the MERGE preserves duplicates.
-                      Some(s"""MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (
-                       |WITH openivm_affected AS ($keys)
+                      def merge(replacement: String, affectedKeys: String): String =
+                        s"""MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (
+                       |WITH openivm_affected AS ($affectedKeys)
                        |SELECT $tombstones, FALSE AS $marker FROM openivm_affected
                        |UNION ALL
-                       |SELECT $select, TRUE AS $marker FROM ($current) AS current_rows
+                       |SELECT $select, TRUE AS $marker FROM ($replacement) AS current_rows
                        |) AS d ON v.$targetKey <=> d.$targetKey AND NOT d.$marker
                        |WHEN MATCHED THEN DELETE
-                       |WHEN NOT MATCHED AND d.$marker THEN INSERT ($select) VALUES ($values)""".stripMargin)
+                       |WHEN NOT MATCHED AND d.$marker THEN INSERT ($select) VALUES ($values)""".stripMargin
+                      Some(LeftJoinAtomicReplace(current, keys, source.lineage.isDefined, merge))
                     } else None
                   (stage, delete, insert, nested.map { case (r, _) => probeViewName -> r.keys }, atomic)
                 }
@@ -8956,11 +8965,66 @@ case class RefreshMaterializedViewCommand(
             } else if (leftJoinRepair.isDefined) {
               val (stage, delete, insert, probe, atomic) = leftJoinRepair.get
               probe.foreach { case (name, keys) => keys.createOrReplaceTempView(name) }
+              var filteredView: Option[String]                  = None
+              var materializedKeys: Option[(String, DataFrame)] = None
               try
                 withPlanTimeBroadcastDisabled {
                   atomic match {
-                    case Some(merge) =>
-                      executeSqlAt(merge, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-keyed-replace@1")
+                    case Some(write) =>
+                      val filtered =
+                        if (
+                          write.scopedFact &&
+                          spark.conf.getOption(NestedLeftJoinAffectedKeys.BoundedLookupKeysEnabled).contains("true") &&
+                          lockedUpstreams.size >= meta.sourceTables.distinct.size &&
+                          !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
+                        ) profile.timeStep("left_join_lookup_domains_probe") {
+                          val result = Try {
+                            val locked =
+                              lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
+                            val allLocked =
+                              meta.sourceTables.forall(source => deltaPhysicalIdentity(spark, source).exists(locked))
+                            if (!allLocked) Left("lookup_sources_not_locked")
+                            else {
+                              val keyView = "openivm_scoped_keys_" + UUID.randomUUID().toString.replace("-", "")
+                              val keys    = spark.sql(write.affectedKeys).persist()
+                              materializedKeys = Some(keyView -> keys)
+                              keys.createOrReplaceTempView(keyView)
+                              val scoped = s"WITH openivm_affected AS (SELECT * FROM ${quoteCol(keyView)}) " +
+                                s"SELECT * FROM (${write.current}) AS openivm_scoped"
+                              LeftJoinLookupDomain.prune(spark, spark.sql(scoped).queryExecution.analyzed)
+                            }
+                          }.recover { case NonFatal(error) =>
+                            logDebug(
+                              "Retaining the original left-join repair after the lookup domain probe failed",
+                              error
+                            )
+                            Left(error.getClass.getSimpleName)
+                          }.get
+                          result.left.foreach(reason =>
+                            profile.appendStep("left_join_lookup_domains_rejected", s"reason_code=$reason", 0L)
+                          )
+                          result.toOption
+                        }
+                        else None
+                      val replacement = filtered
+                        .map { case (rows, count) =>
+                          val view = "openivm_scoped_left_" + UUID.randomUUID().toString.replace("-", "")
+                          rows.createOrReplaceTempView(view)
+                          filteredView = Some(view)
+                          profile.appendStep("left_join_lookup_domains", s"lookup_count=$count", 0L)
+                          s"SELECT * FROM ${quoteCol(view)}"
+                        }
+                        .getOrElse(write.current)
+                      val affected = materializedKeys
+                        .filter(_ => filteredView.isDefined)
+                        .map { case (view, _) => s"SELECT * FROM ${quoteCol(view)}" }
+                        .getOrElse(write.affectedKeys)
+                      executeSqlAt(
+                        write.merge(replacement, affected),
+                        0,
+                        sourceIndex = Some(0),
+                        sourceDispatchRule = "left-join-keyed-replace@1"
+                      )
                       cascadeProducedChanges = false
                     case None =>
                       executeSqlAt(stage, 0, sourceIndex = Some(0), sourceDispatchRule = "left-join-affected-keys@1")
@@ -8968,7 +9032,17 @@ case class RefreshMaterializedViewCommand(
                       executeSqlAt(insert, 2, sourceIndex = Some(2), sourceDispatchRule = "left-join-staged-insert@1")
                   }
                 }
-              finally probe.foreach { case (name, _) => spark.catalog.dropTempView(name) }
+              finally {
+                try
+                  materializedKeys.foreach { case (name, keys) =>
+                    try spark.catalog.dropTempView(name)
+                    finally keys.unpersist()
+                  }
+                finally {
+                  try filteredView.foreach(spark.catalog.dropTempView)
+                  finally probe.foreach { case (name, _) => spark.catalog.dropTempView(name) }
+                }
+              }
               profile.appendStep("left_join_affected_keys", if (probe.isDefined) "scope=nested" else "", 0L)
               if (atomic.isDefined) profile.appendStep("left_join_keyed_replace", "cascade=cdf", 0L)
             } else if (leadingProjectionDelta.isDefined) {

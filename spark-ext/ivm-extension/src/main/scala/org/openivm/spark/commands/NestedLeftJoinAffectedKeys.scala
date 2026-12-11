@@ -47,8 +47,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
   )
 
   // Bound driver results and the generated predicate, independent of source scale.
-  private val LookupKeyByteBudget = 1024 * 1024
-  private val MaxStringKeyBytes   = 256
+  private[commands] val LookupKeyByteBudget = 1024 * 1024
+  private[commands] val MaxStringKeyBytes   = 256
 
   private def boundedLookupProbes(
       spark: SparkSession,
