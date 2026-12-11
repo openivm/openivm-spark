@@ -29,5 +29,7 @@ class SharedUnmatchedLookupSpec extends IvmParitySpecBase("shared-unmatched-look
     assert(actual.exceptAll(expected).take(1).isEmpty)
     assert(rewrite(original.replace("SELECT DISTINCT k", "SELECT k")).isEmpty)
     assert(rewrite(original.replace("e.k = l.k", "e.k <=> l.k")).isEmpty)
+    val changedLookup = original.replace("lookup AS l ON", "(SELECT -k AS k, payload FROM lookup) AS l ON")
+    assert(rewrite(changedLookup).isEmpty)
   }
 }

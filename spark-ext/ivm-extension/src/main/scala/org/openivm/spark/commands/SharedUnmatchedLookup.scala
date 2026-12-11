@@ -71,7 +71,8 @@ private[commands] object SharedUnmatchedLookup extends PredicateHelper {
       case _ => return None
     }
     if (
-      !left.child.sameResult(lookup) || inlined.exists(p => p.expressions.exists(!_.deterministic)) ||
+      !withoutForwardingProjects(left.child).sameResult(withoutForwardingProjects(lookup)) ||
+      inlined.exists(p => p.expressions.exists(!_.deterministic)) ||
       !withoutAliases(edge).isInstanceOf[Distinct]
     ) return None
 
@@ -127,6 +128,16 @@ private[commands] object SharedUnmatchedLookup extends PredicateHelper {
   private def withoutAliases(plan: LogicalPlan): LogicalPlan = plan match {
     case alias: SubqueryAlias => withoutAliases(alias.child)
     case other                => other
+  }
+
+  // Spark 3.5 can add a complete, positional alias projection when it inlines a second CTE use.
+  private def withoutForwardingProjects(plan: LogicalPlan): LogicalPlan = withoutAliases(plan) match {
+    case p: Project if p.projectList.size == p.child.output.size && p.projectList.zip(p.child.output).forall {
+          case (alias: Alias, input) => alias.child.semanticEquals(input)
+          case (column, input)       => column.semanticEquals(input)
+        } =>
+      withoutForwardingProjects(p.child)
+    case other => other
   }
 
   private def relationSql(plan: LogicalPlan): Option[String] = withoutAliases(plan) match {
