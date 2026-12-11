@@ -43,6 +43,10 @@ export const servicingDefaults = {
   EXTRA_APT_PACKAGES: '""',
   JOB_CLEANUP_ENABLED: 'true',
 } as const;
+export const servicingTimerUnits = [
+  'gh-runner-servicing.timer',
+  'gh-runner-servicing-verify.timer',
+] as const;
 export const bootstrapContracts = {
   legacy: {
     version: 'upstream-02e981eb-runner-2.331.0',
@@ -166,6 +170,8 @@ export interface Guest {
   unitHash: string;
   dataHash: string;
   ready: boolean;
+  servicingScriptHash: string | null;
+  servicingTimers: Record<string, { enabled: boolean; active: boolean }>;
   kernel: string;
   packageVersion: string;
   policy: boolean;
@@ -252,9 +258,16 @@ except (OSError,UnicodeDecodeError,json.JSONDecodeError): metadata_error('runner
 if not isinstance(runner,dict) or type(runner.get('agentId')) is not int or runner['agentId']<=0:
     metadata_error('runner_metadata_invalid')
 svc=run(['systemctl','is-active','actions.runner.*.service'])[0]==0
+servicing_timers={}
+for unit in ${JSON.stringify(servicingTimerUnits)}:
+    servicing_timers[unit]=dict(enabled=run(['systemctl','is-enabled',unit])==(0,'enabled'),
+        active=run(['systemctl','is-active',unit])==(0,'active'))
+try: servicing_hash=digest(read('/opt/gh-runner/gh-runner-servicing.sh'))
+except (OSError,UnicodeError): servicing_hash=None
 print(json.dumps(dict(name=socket.gethostname(),boot=read('/proc/sys/kernel/random/boot_id').strip(),
 config=config,scriptHash=digest(read('/opt/gh-runner/bootstrap-github-runner.sh')),
 unitHash=digest(read('/etc/systemd/system/gh-runner-bootstrap.service')),dataHash=digest(data),
+servicingScriptHash=servicing_hash,servicingTimers=servicing_timers,
 kernel=kernel,packageVersion=version,policy=policy,runnerId=runner['agentId'],
 architecture=run(['uname','-m'])[1],generation='V2' if pathlib.Path('/sys/firmware/efi').exists() else 'V1',
 runningVersion=listener_version('/home/'+config['RUNNER_USER']+'/actions-runner'),

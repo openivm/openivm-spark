@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import {
   cloudInit,
   hardened,
@@ -11,6 +12,7 @@ import {
   released,
   bootstrapContracts,
   servicingDefaults,
+  servicingContract,
   sha256,
   guestScript,
   GuestNotReady,
@@ -228,6 +230,10 @@ function metadataProbe(
   settings: BootstrapConfig = config,
   bootstrap = 'fixture-file',
   data = 'fixture-file',
+  servicing: {
+    script: string | null;
+    timers: Record<string, { enabled: string; active: string }>;
+  } = { script: null, timers: {} },
 ): Record<string, unknown> {
   const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
   mkdirSync(root, { recursive: true });
@@ -238,8 +244,9 @@ function metadataProbe(
     .map(([key, value]) => `${key}=${value}`)
     .join('\n');
   const source = `
-import pathlib,subprocess,socket,types
+import pathlib,subprocess,socket,types,json
 runner_file=${JSON.stringify(filename)}
+servicing=json.loads(${JSON.stringify(JSON.stringify(servicing))})
 class ProbePath:
     def __init__(self,path): self.path=str(path)
     def read_text(self,encoding=None):
@@ -247,6 +254,9 @@ class ProbePath:
             with open(runner_file,encoding=encoding or 'utf-8') as stream: return stream.read()
         if self.path=='/opt/gh-runner/runner.env': return ${JSON.stringify(env)}
         if self.path=='/opt/gh-runner/bootstrap-github-runner.sh': return ${JSON.stringify(bootstrap)}
+        if self.path=='/opt/gh-runner/gh-runner-servicing.sh':
+            if servicing['script'] is None: raise FileNotFoundError(self.path)
+            return servicing['script']
         if self.path=='/var/lib/cloud/instance/user-data.txt': return ${JSON.stringify(data)}
         if self.path=='/etc/systemd/system/gh-runner-bootstrap.service':
             data=${JSON.stringify(data)}
@@ -259,6 +269,9 @@ pathlib.Path=ProbePath
 socket.gethostname=lambda:'fixture-name'
 def command(args,**kwargs):
     output='active'
+    if args[0]=='systemctl' and len(args)==3 and args[2].endswith('.timer'):
+        output=servicing['timers'].get(args[2],{}).get(args[1].removeprefix('is-'),'not-found')
+        return types.SimpleNamespace(returncode=0 if output in ['enabled','active'] else 1,stdout=output)
     if args[0]=='uname': output='x86_64' if args[1]=='-m' else '6.0.0-1-azure'
     if args[0]=='dpkg-query': output='6.0.0-1.1'
     return types.SimpleNamespace(returncode=0,stdout=output)
@@ -298,7 +311,53 @@ test('actual guest probe reads both UTF-8 and UTF-8-BOM runner settings without 
     const frame = metadataProbe(contents);
     assert.equal(frame.runnerId, 123);
     assert.equal(frame.ready, true);
+    assert.equal(frame.servicingScriptHash, null);
     assert.equal(frame.probeError, undefined);
+  }
+});
+test('guest probe reports both servicing timers independently while preserving legacy runner readiness', () => {
+  const healthy = {
+    script: gunzipSync(
+      Buffer.from(
+        readFileSync(new URL('./templates/gh-runner-servicing.sh.gz.b64', import.meta.url), 'utf8'),
+        'base64',
+      ),
+    ).toString(),
+    timers: {
+      'gh-runner-servicing.timer': { enabled: 'enabled', active: 'active' },
+      'gh-runner-servicing-verify.timer': { enabled: 'enabled', active: 'active' },
+    },
+  };
+  const probe = (servicing: Parameters<typeof metadataProbe>[4]) =>
+    metadataProbe(
+      Buffer.from('{"agentId":123}'),
+      config,
+      'fixture-file',
+      'fixture-file',
+      servicing,
+    );
+  const frame = probe(healthy);
+  assert.equal(frame.servicingScriptHash, servicingContract.hash);
+  assert.deepEqual(frame.servicingTimers, {
+    'gh-runner-servicing.timer': { enabled: true, active: true },
+    'gh-runner-servicing-verify.timer': { enabled: true, active: true },
+  });
+  for (const unit of Object.keys(healthy.timers) as (keyof typeof healthy.timers)[]) {
+    for (const failed of [
+      { enabled: 'not-found', active: 'not-found' },
+      { enabled: 'disabled', active: 'active' },
+      { enabled: 'enabled', active: 'inactive' },
+    ]) {
+      const unhealthy = structuredClone(healthy);
+      unhealthy.timers[unit] = failed;
+      const evidence = probe(unhealthy);
+      assert.equal(evidence.ready, true);
+      assert.equal(evidence.servicingScriptHash, servicingContract.hash);
+      assert.deepEqual((evidence.servicingTimers as Guest['servicingTimers'])[unit], {
+        enabled: failed.enabled === 'enabled',
+        active: failed.active === 'active',
+      });
+    }
   }
 });
 test('guest probe reports missing, malformed and invalid-schema metadata without leaking contents', () => {

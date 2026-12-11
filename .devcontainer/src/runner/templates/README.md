@@ -23,3 +23,9 @@ Only empty extra packages, enabled job cleanup, no extra bootstrap script, and
 the exact pinned servicing defaults are supported. Disabled servicing, different
 schedules or wait limits, and other customizations fail before rotation changes
 anything; they are never silently enabled, reset, or dropped.
+
+After each guest passes fingerprint validation, starting runner versions may
+differ because rotation selects one target version; all other settings must agree.
+Legacy guests need not have servicing installed before rotation. Success requires
+the pinned installed servicing script and both `gh-runner-servicing.timer` and
+`gh-runner-servicing-verify.timer` enabled and active on every rotated guest.

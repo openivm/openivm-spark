@@ -2,7 +2,9 @@ import {
   bootstrapContracts,
   cloudInit,
   GuestNotReady,
+  servicingContract,
   servicingDefaults,
+  servicingTimerUnits,
   sha256,
   unitHash,
   validateGuest,
@@ -242,7 +244,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
   for (const guest of guests) validateGuest(guest, repo, o.labels);
   assert(new Set(guests.map((g) => g.name)).size === guests.length, 'Duplicate runner names');
   const bootstrapSettings = (guest: Guest): string =>
-    JSON.stringify(sort({ ...servicingDefaults, ...guest.config }));
+    JSON.stringify(sort({ ...servicingDefaults, ...guest.config, RUNNER_VERSION: runnerVersion }));
   assert(
     guests.every((g) => bootstrapSettings(g) === bootstrapSettings(guests[0]!)),
     'Inconsistent guest bootstrap settings',
@@ -490,6 +492,12 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
             !hasDesiredBootstrap(g) ||
             g.boot === guests.find((old) => old.id === g.id)!.boot ||
             !g.ready ||
+            g.servicingScriptHash !== servicingContract.hash ||
+            !servicingTimerUnits.every(
+              (unit) =>
+                g.servicingTimers?.[unit]?.enabled === true &&
+                g.servicingTimers[unit]?.active === true,
+            ) ||
             !g.policy ||
             !online.some(
               (r) =>

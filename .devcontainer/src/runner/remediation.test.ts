@@ -10,6 +10,7 @@ import {
   released,
   servicingContract,
   servicingDefaults,
+  servicingTimerUnits,
   sha256,
   unitHash,
   validateGuest,
@@ -53,11 +54,13 @@ const original = readFileSync(
   new URL('./templates/bootstrap-github-runner.sh', import.meta.url),
   'utf8',
 );
-const makeGuest = (id: string, fresh = false, script = original): Guest => {
+const makeGuest = (id: string, fresh = false, script = original, runnerVersion?: string): Guest => {
   const settings = {
     ...config,
     ...(fresh || script === released ? servicingDefaults : {}),
-    RUNNER_VERSION: fresh ? '2.332.0' : config.RUNNER_VERSION,
+    RUNNER_VERSION:
+      runnerVersion ??
+      (fresh ? '2.332.0' : script === released ? '2.338.2' : config.RUNNER_VERSION),
     GH_REPO: fresh ? 'https://github.com/new-owner/example' : config.GH_REPO,
   };
   return {
@@ -69,16 +72,23 @@ const makeGuest = (id: string, fresh = false, script = original): Guest => {
     unitHash,
     dataHash: sha256(cloudInit(settings, 'REDACTED', fresh ? hardened : script)),
     ready: true,
+    servicingScriptHash: fresh || script === released ? servicingContract.hash : null,
+    servicingTimers: Object.fromEntries(
+      servicingTimerUnits.map((unit) => [
+        unit,
+        { enabled: fresh || script === released, active: fresh || script === released },
+      ]),
+    ),
     kernel: '6.0.0-1-azure',
     packageVersion: '6.0.0-1.1',
     policy: true,
     runnerId: Number(id) + 10,
     architecture: 'x86_64',
     generation: 'V2',
-    runningVersion: fresh ? '2.332.0' : '2.331.0',
+    runningVersion: settings.RUNNER_VERSION,
   };
 };
-function fixture(script = original) {
+function fixture(script = original, runnerVersion = '2.332.0') {
   let changed = false;
   const calls: string[] = [];
   const image = {
@@ -143,8 +153,8 @@ function fixture(script = original) {
         },
       })),
     image: async () => ({ ...image, version: '2.0.0' }),
-    supportedRunnerVersion: async () => '2.332.0',
-    guest: async (id) => makeGuest(id, changed, script),
+    supportedRunnerVersion: async () => runnerVersion,
+    guest: async (id) => makeGuest(id, changed, script, changed ? runnerVersion : undefined),
     workflows: async () => structuredClone(workflows),
     verifyPlatformWorkflows: async () => {},
     runs: async () => [],
@@ -178,7 +188,7 @@ function fixture(script = original) {
       const decoded = Buffer.from(data, 'base64').toString();
       assert.ok(decoded.includes('GH_REPO=https://github.com/new-owner/example'));
       assert.ok(decoded.includes('GH_RUNNER_TOKEN=short-lived-test-input'));
-      assert.ok(decoded.includes('RUNNER_VERSION=2.332.0'));
+      assert.ok(decoded.includes(`RUNNER_VERSION=${runnerVersion}`));
       changed = true;
       model.etag = 'after';
       model.properties.virtualMachineProfile.storageProfile.imageReference = target;
@@ -212,7 +222,7 @@ test('preview verifies immutable identity and every guest without pausing or tok
 });
 test('rotation accepts mixed known legacy and released guests and retains pinned servicing with token-safe registration', async () => {
   for (const script of [legacyHardened, released]) {
-    const { p, state } = fixture(script);
+    const { p, state } = fixture(script, '2.338.2');
     const probe = p.guest;
     p.guest = async (id) => {
       const guest = await probe(id);
@@ -240,6 +250,68 @@ test('rotation accepts mixed known legacy and released guests and retains pinned
     await remediate(options, p, state);
     assert.equal(state.stage, 'complete');
     assert.equal(state.verified.length, 2);
+    assert.ok(state.verified.every((guest) => guest.runningVersion === '2.338.2'));
+  }
+});
+test('mixed-version rotation still rejects other differing validated bootstrap settings before writes', async () => {
+  for (const different of [
+    { GH_REPO: 'https://github.com/another-owner/example' },
+    { RUNNER_USER: 'another-user' },
+  ]) {
+    const { p, state, calls } = fixture();
+    p.guest = async (id) => {
+      if (id === '0') return makeGuest(id);
+      const guest = makeGuest(id, false, released);
+      guest.config = { ...guest.config, ...different };
+      guest.dataHash = sha256(cloudInit(guest.config, 'REDACTED', released));
+      return guest;
+    };
+    await assert.rejects(remediate(options, p, state), /Inconsistent guest bootstrap settings/);
+    assert.deepEqual(calls, []);
+  }
+});
+test('post-rotation servicing failures cannot produce a verified receipt despite ready runners and expected user-data', async () => {
+  const failures: ((guest: Guest) => void)[] = [
+    (guest) => {
+      guest.servicingScriptHash = null;
+    },
+    (guest) => {
+      guest.servicingScriptHash = sha256('unexpected-installed-servicing');
+    },
+  ];
+  for (const unit of servicingTimerUnits) {
+    failures.push(
+      (guest) => {
+        delete guest.servicingTimers[unit];
+      },
+      (guest) => {
+        guest.servicingTimers[unit]!.enabled = false;
+      },
+      (guest) => {
+        guest.servicingTimers[unit]!.active = false;
+      },
+    );
+  }
+  for (const fail of failures) {
+    const { p, state, calls } = fixture();
+    const probe = p.guest;
+    p.guest = async (id) => {
+      const guest = await probe(id);
+      if (id === '1' && guest.boot.startsWith('new')) fail(guest);
+      return guest;
+    };
+    const receipts: RecordState[] = [];
+    const save = p.save;
+    p.save = (record) => {
+      save(record);
+      receipts.push(structuredClone(record));
+    };
+    await assert.rejects(remediate(options, p, state), /readiness deadline/);
+    assert.deepEqual(state.verified, []);
+    assert.equal(state.verifiedInstances, undefined);
+    assert.equal(state.rotationFinishedAt, undefined);
+    assert.ok(receipts.every((receipt) => !['verified', 'complete'].includes(receipt.stage)));
+    assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
   }
 });
 test('disabled, rescheduled and unknown servicing or bootstrap customizations fail before any rotation mutation', async () => {
