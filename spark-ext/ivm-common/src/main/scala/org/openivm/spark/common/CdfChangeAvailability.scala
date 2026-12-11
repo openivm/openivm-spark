@@ -11,6 +11,7 @@ import org.apache.spark.sql.delta.actions.{
   CommitInfo,
   DeletionVectorDescriptor,
   Metadata,
+  Protocol,
   RemoveFile
 }
 
@@ -84,51 +85,75 @@ object CdfChangeAvailability {
       startVersionExclusive: Long,
       endVersionInclusive: Long
   ): Option[String] =
-    prepareCheck(spark, tableNameOrPath, startVersionExclusive, endVersionInclusive, overlap = false)()
+    prepareCheck(
+      spark,
+      tableNameOrPath,
+      startVersionExclusive,
+      endVersionInclusive,
+      overlap = false,
+      proveAppend = false
+    )().left.toOption
+
+  private[spark] final case class ProvenAppend(dataPath: String, tableId: String)
+  private[spark] final case class Checked(reasons: Map[String, String], appends: Map[String, ProvenAppend])
 
   /** Check independent source ranges before any refresh statement is applied. */
   def unavailableReasons(spark: SparkSession, batches: Seq[CdfChangeBatch]): Map[String, String] =
-    batches
-      .groupBy(_.baseTable)
-      .toSeq
-      .grouped(ProbeParallelism)
-      .flatMap { group =>
-        val checks = group.map { case (source, sourceBatches) =>
-          if (!sourceBatches.forall(_.hasBaseline)) () => Some(source -> "cdf_watermark_missing")
+    check(spark, batches, proveAppend = false).reasons
+
+  private[spark] def check(spark: SparkSession, batches: Seq[CdfChangeBatch], proveAppend: Boolean): Checked = {
+    val reasons = Map.newBuilder[String, String]
+    val appends = Map.newBuilder[String, ProvenAppend]
+    batches.groupBy(_.baseTable).toSeq.grouped(ProbeParallelism).foreach { group =>
+      val checks = group.map { case (source, sourceBatches) =>
+        val result =
+          if (!sourceBatches.forall(_.hasBaseline)) () => Left("cdf_watermark_missing")
           else {
             val check = prepareCheck(
               spark,
               source,
               sourceBatches.map(_.startVersionExclusive).min,
               sourceBatches.map(_.endVersionInclusive).max,
-              overlap = group.size > 1
+              overlap = group.size > 1,
+              proveAppend = proveAppend && sourceBatches.size == 1
             )
-            () => check().map(detail => source -> s"cdf_change_data_unavailable ($detail)")
+            () => check().left.map(detail => s"cdf_change_data_unavailable ($detail)")
           }
-        }
-        checks.flatMap(check => check())
+        source -> result
       }
-      .toMap
+      checks.foreach { case (source, result) =>
+        result().fold(reason => reasons += source -> reason, _.foreach(proof => appends += source -> proof))
+      }
+    }
+    Checked(reasons.result(), appends.result())
+  }
 
   private def prepareCheck(
       spark: SparkSession,
       table: String,
       startVersionExclusive: Long,
       endVersionInclusive: Long,
-      overlap: Boolean
-  ): () => Option[String] = {
+      overlap: Boolean,
+      proveAppend: Boolean
+  ): () => Either[String, Option[ProvenAppend]] = {
     def unreadable[A](body: => A): Either[String, A] =
       try Right(body)
       catch {
         case NonFatal(failure) if isChangeDataUnavailable(failure) =>
           Left(s"change feed unreadable: ${describe(failure)}")
       }
-    if (endVersionInclusive <= startVersionExclusive) () => None
+    if (endVersionInclusive <= startVersionExclusive) () => Right(None)
     else {
       val check = unreadable(
-        inspect(DeltaTableVersion.deltaLogFor(spark, table), startVersionExclusive, endVersionInclusive, overlap)
+        inspect(
+          DeltaTableVersion.deltaLogFor(spark, table),
+          startVersionExclusive,
+          endVersionInclusive,
+          overlap,
+          proveAppend
+        )
       )
-      () => check.fold(Some(_), finish => unreadable(finish()).fold(Some(_), identity))
+      () => check.flatMap(finish => unreadable(finish()).flatMap(identity))
     }
   }
 
@@ -147,8 +172,9 @@ object CdfChangeAvailability {
       deltaLog: DeltaLog,
       startVersionExclusive: Long,
       endVersionInclusive: Long,
-      overlap: Boolean
-  ): () => Option[String] = {
+      overlap: Boolean,
+      proveAppend: Boolean
+  ): () => Either[String, Option[ProvenAppend]] = {
     val first    = startVersionExclusive + 1L
     val snapshot = deltaLog.update()
     val commits = deltaLog
@@ -160,7 +186,7 @@ object CdfChangeAvailability {
     if (range.size.toLong != endVersionInclusive - startVersionExclusive || range.headOption.forall(_._1 != first)) {
       val found = range.headOption.fold("none")(_._1.toString)
       return () =>
-        Some(s"commits $first..$endVersionInclusive are no longer all in the Delta log (first found: $found)")
+        Left(s"commits $first..$endVersionInclusive are no longer all in the Delta log (first found: $found)")
     }
 
     val metadataChanges = commits.flatMap { case (version, actions) =>
@@ -175,7 +201,7 @@ object CdfChangeAvailability {
           case (version, metadata) if version <= endVersionInclusive && !changeDataFeedEnabled(metadata) => version
         }
     disabledAt match {
-      case Some(version) => () => Some(s"the change data feed is not enabled at version $version")
+      case Some(version) => () => Left(s"the change data feed is not enabled at version $version")
       case None =>
         val files = range.flatMap { case (_, actions) => filesRead(actions, deltaLog.dataPath) }.distinct
         val conf  = deltaLog.newDeltaHadoopConf()
@@ -189,9 +215,18 @@ object CdfChangeAvailability {
         () => {
           val missing = checkFiles()
           if (missing.isEmpty) {
-            DeltaCommitSummaries.rememberChecked(snapshot.metadata.id, range)
-            None
-          } else Some(s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}")
+            val tableId = snapshot.metadata.id
+            DeltaCommitSummaries.rememberChecked(tableId, range)
+            val proof =
+              if (
+                proveAppend && snapshot.version == endVersionInclusive && metadataChanges.isEmpty &&
+                !range.exists(_._2.exists(_.isInstanceOf[Protocol])) &&
+                DeltaCommitSummaries.verifiedAppend(tableId, first, endVersionInclusive)
+              )
+                Some(ProvenAppend(deltaLog.dataPath.toString, tableId))
+              else None
+            Right(proof)
+          } else Left(s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}")
         }
     }
   }

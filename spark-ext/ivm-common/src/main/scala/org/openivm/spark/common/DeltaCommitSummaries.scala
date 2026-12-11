@@ -60,6 +60,12 @@ private[spark] object DeltaCommitSummaries {
     cache(tableId, entries)
   }
 
+  def verifiedAppend(tableId: String, start: Long, end: Long): Boolean = summaries.synchronized {
+    val known = (start to end).iterator.map(v => Option(summaries.get((tableId, v))).map(_.verdict)).toVector
+    known.contains(Some(BatchVerdict.InsertOnly)) &&
+    known.forall(v => v.contains(BatchVerdict.InsertOnly) || v.contains(BatchVerdict.Noop))
+  }
+
   /** Summaries of the commits of `log` from `start` to `end`, both inclusive, in version order.
     * Versions missing from the log are missing from the result.
     *

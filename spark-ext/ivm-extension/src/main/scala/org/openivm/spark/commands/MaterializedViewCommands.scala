@@ -6419,18 +6419,30 @@ case class RefreshMaterializedViewCommand(
       // refresh to the full recompute below, which re-baselines the source at its collected version.
       // Checked before anything is applied, so an unreadable change feed is never partially applied.
       // A refresh that already recomputes reads no change rows and needs no check.
-      val cdfRebaselineReasons: Map[String, String] =
+      val tryCheckedUnionAppend =
+        meta.refreshType == RefreshTypeCode.SimpleProjection && cdfChangeBatches.size > 1 &&
+          cdfChangeBatches.size == changeBatches.size && !initializingPolicy && !forcedFull &&
+          policyChange.isEmpty && preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
+          propagation.requiresMvCdf && !propagation.requiresDmlInterception && !staticSettingsChanged &&
+          spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
+          AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
+      val checkedCdf =
         if (cdfChangeBatches.isEmpty || meta.refreshType == RefreshTypeCode.FullRefresh || stateLag.nonEmpty)
-          Map.empty
+          CdfChangeAvailability.Checked(Map.empty, Map.empty)
         else
           profile.timeStep(
             "metadata_pre_sql",
             s"phase=cdf_change_availability;source_count=${cdfChangeBatches.map(_.baseTable).distinct.size}"
           ) {
             RefreshPerf.timePhase(refreshId, viewLabel, "cdf_change_availability") {
-              CdfChangeAvailability.unavailableReasons(spark, ordinaryCdf)
+              CdfChangeAvailability.check(spark, ordinaryCdf, proveAppend = tryCheckedUnionAppend)
             }
           }
+      val cdfRebaselineReasons = checkedCdf.reasons
+      val checkedUnionAppends =
+        if (checkedCdf.appends.size == cdfChangeBatches.size && checkedCdf.appends.nonEmpty && wrapperResets.isEmpty)
+          checkedCdf.appends
+        else Map.empty[String, CdfChangeAvailability.ProvenAppend]
       if (cdfRebaselineReasons.nonEmpty) {
         val rebaselined = cdfRebaselineReasons.toSeq.sortBy(_._1)
         rebaselined.foreach { case (source, reason) =>
@@ -6494,7 +6506,8 @@ case class RefreshMaterializedViewCommand(
           cdfChangeBatches.size == changeBatches.size &&
           cdfChangeBatches.nonEmpty
       val noWriteOutcome =
-        if (
+        if (checkedUnionAppends.nonEmpty) None // These bounded CDF ranges contain inserts.
+        else if (
           canConsumeCdfWithoutWrite && FeatureGate.noopFastExitEnabled(spark) &&
           cdfBatchVerdicts.values.forall(_ == BatchVerdict.Noop)
         ) Some("noop_fast_exit")
@@ -6783,18 +6796,21 @@ case class RefreshMaterializedViewCommand(
           (batchInsertOnly || cdfRowsInsertOnly) &&
           changeBatches.nonEmpty
 
-      if (!forcedFull && !initializingPolicy)
-        profile.appendStep(
-          "generate_refresh_sql.eligibility",
-          s"batch_insert_only=$batchInsertOnly;cdf_rows_insert_only=$cdfRowsInsertOnly;" +
-            s"insert_only_aggregate_shape_candidate=$insertOnlyAggregateShapeCandidate;" +
-            s"insert_only_aggregate=$insertOnlyAggregate;" +
-            s"requires_dml_interception=${propagation.requiresDmlInterception};" +
-            s"proven_intercept_terminal=${propagation.requiresDmlInterception && provenTerminal};" +
-            s"source_delta_shape=${sourceDeltaShape.toSeq.sortBy(_._1).mkString("|")};" +
-            s"downstream_sources=${downstreamSourceKeysForThisMv.toSeq.sorted.mkString("|")}",
-          0L
-        )
+      def logCompilerEligibility(): Unit = {
+        if (!forcedFull && !initializingPolicy)
+          profile.appendStep(
+            "generate_refresh_sql.eligibility",
+            s"batch_insert_only=$batchInsertOnly;cdf_rows_insert_only=$cdfRowsInsertOnly;" +
+              s"insert_only_aggregate_shape_candidate=$insertOnlyAggregateShapeCandidate;" +
+              s"insert_only_aggregate=$insertOnlyAggregate;" +
+              s"requires_dml_interception=${propagation.requiresDmlInterception};" +
+              s"proven_intercept_terminal=${propagation.requiresDmlInterception && provenTerminal};" +
+              s"source_delta_shape=${sourceDeltaShape.toSeq.sortBy(_._1).mkString("|")};" +
+              s"downstream_sources=${downstreamSourceKeysForThisMv.toSeq.sorted.mkString("|")}",
+            0L
+          )
+      }
+      if (checkedUnionAppends.isEmpty) logCompilerEligibility()
 
       lazy val compileSchemas: Map[String, StructType] = freshSchemas.map { case (q, schema) =>
         q.split("\\.").last -> schema
@@ -6879,12 +6895,14 @@ case class RefreshMaterializedViewCommand(
       // FULL_REFRESH at CREATE.
       lazy val replaceBatch: Boolean =
         hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
-      lazy val cdfAppendEligible =
+      lazy val cdfAppendAllowed =
         !forcedFull && !initializingPolicy && policyChange.isEmpty &&
-          propagation.requiresMvCdf && !propagation.requiresDmlInterception && batchInsertOnly &&
+          propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
           cdfRebaselineReasons.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
           preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
           !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+
+      lazy val cdfAppendEligible = batchInsertOnly && cdfAppendAllowed
 
       lazy val appendCdfBatch =
         if (
@@ -7444,8 +7462,8 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
       if (
-        forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh || replaceBatch ||
-        stateLag.nonEmpty || staticSettingsChanged
+        forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh ||
+        stateLag.nonEmpty || staticSettingsChanged || (checkedUnionAppends.isEmpty && replaceBatch)
       ) {
         val reason =
           if (forcedFull) "policy_full"
@@ -7509,11 +7527,11 @@ case class RefreshMaterializedViewCommand(
             !cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
           ) refused("feed_coverage")
           else if (
-            !cdfChangeBatches.forall(batch =>
+            checkedUnionAppends.isEmpty && !cdfChangeBatches.forall(batch =>
               cdfBatchVerdicts.get(batch.baseTable).exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Noop)
             )
           ) refused("feed_shape")
-          else if (!cdfAppendEligible) refused("safety")
+          else if (!(if (checkedUnionAppends.nonEmpty) cdfAppendAllowed else cdfAppendEligible)) refused("safety")
           else
             Try {
               val physical =
@@ -7540,9 +7558,22 @@ case class RefreshMaterializedViewCommand(
               ) refused("varying_expression")
               else {
                 val inputs = cdfChangeBatches.flatMap { batch =>
-                  DeltaTableVersion
-                    .deltaLogOption(spark, batch.baseTable)
-                    .flatMap(log => readCdfAppends(batch, log, log.update().metadata.id).map(batch.baseTable -> _))
+                  val source = batch.baseTable
+                  val rows = checkedUnionAppends.get(source) match {
+                    case Some(proof) =>
+                      currentSourceRelations
+                        .get(source)
+                        .flatMap(relation => DeltaTableVersion.deltaLogFromPlan(relation.queryExecution.analyzed))
+                        .filter(log =>
+                          log.dataPath.toString == proof.dataPath && log.update().metadata.id == proof.tableId
+                        )
+                        .flatMap(log => readCdfAppends(batch, log, proof.tableId))
+                    case None =>
+                      DeltaTableVersion
+                        .deltaLogOption(spark, source)
+                        .flatMap(log => readCdfAppends(batch, log, log.update().metadata.id))
+                  }
+                  rows.map(source -> _)
                 }
                 if (inputs.size != cdfChangeBatches.size) refused("feed_read")
                 else
@@ -7557,10 +7588,18 @@ case class RefreshMaterializedViewCommand(
               }
             }.getOrElse(refused("analysis"))
         } else None
-      if (unionCdfAppend.isDefined)
+      if (unionCdfAppend.isDefined) {
+        if (checkedUnionAppends.nonEmpty)
+          profile.appendStep("direct_cdf_union_checked_appends", s"source_count=${checkedUnionAppends.size}", 0L)
         return applyBoundedCdf(cdfChangeBatches, "direct_cdf_union_append") {
           unionCdfAppend.get.write.format("delta").mode("append").save(meta.location)
         }
+      }
+      // An unsupported UNION shape keeps the normal replacement and compiler decisions.
+      if (checkedUnionAppends.nonEmpty) {
+        logCompilerEligibility()
+        if (replaceBatch) return executeFull("replacement_or_unavailable_classifier")
+      }
 
       // The physical projection already records the preserved key. If the typed
       // plan proves its lineage and scope, compile the one-commit repair directly.
