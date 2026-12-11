@@ -1,0 +1,60 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.openivm.profile.refresh"                -> "true",
+    LeftJoinAffectedKeys.EnabledKey                -> "true",
+    NestedLeftJoinAffectedKeys.PhysicalKeysEnabled -> "true",
+    DistinctLookupPresence.Enabled                 -> "true"
+  )
+
+  it("scopes the physical projection without compiling the native refresh program") {
+    sql("CREATE TABLE typed_facts_source (id BIGINT, item STRING, part STRING, route STRING) USING DELTA")
+    sql("CREATE TABLE typed_parts_source (part STRING) USING DELTA")
+    sql("CREATE TABLE typed_routes_source (route STRING) USING DELTA")
+    sql(
+      "INSERT INTO typed_facts_source VALUES (1, 'a', 'p1', 'r1'), (1, 'a', 'p1', 'r1'), " +
+        "(2, 'b', 'p1', 'r2'), (3, 'c', 'p2', 'r2'), (4, 'missing', NULL, NULL)"
+    )
+    sql("INSERT INTO typed_parts_source VALUES ('p1'), ('p1'), (NULL)")
+    sql("INSERT INTO typed_routes_source VALUES ('r1'), ('r1')")
+    for (name <- Seq("typed_facts", "typed_parts", "typed_routes"))
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM ${name}_source")
+
+    val query = """SELECT f.id, f.item, p.part, r.route
+                  |FROM typed_facts f
+                  |LEFT JOIN (SELECT DISTINCT part FROM typed_parts WHERE part IS NOT NULL) p ON f.part = p.part
+                  |LEFT JOIN (SELECT DISTINCT route FROM typed_routes WHERE route IS NOT NULL) r ON f.route = r.route""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW typed_parent REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(
+      "CREATE MATERIALIZED VIEW typed_child REFRESH POLICY INCREMENTAL STRICT AS SELECT id, item, part, route FROM typed_parent"
+    )
+
+    def refreshAndCheck(): Unit = {
+      Seq("typed_facts", "typed_parts", "typed_routes", "typed_parent", "typed_child").foreach(refreshMv)
+      assertMvCorrect("typed_parent", query)
+      assertMvCorrect("typed_child", query)
+    }
+
+    sql("DELETE FROM typed_parts_source WHERE part = 'p1'")
+    sql("INSERT INTO typed_parts_source VALUES ('p2')")
+    sql("INSERT INTO typed_routes_source VALUES ('r2'), ('r2')")
+    sql("INSERT INTO typed_facts_source VALUES (5, 'extra', 'p1', 'r1')")
+    refreshAndCheck()
+
+    sql("DELETE FROM typed_facts_source WHERE item = 'extra'")
+    sql("UPDATE typed_facts_source SET route = 'r2' WHERE id = 1")
+    sql("DELETE FROM typed_routes_source WHERE route = 'r1'")
+    refreshAndCheck()
+
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%typed_parent'")
+      .select("step_name")
+      .collect()
+      .map(_.getString(0))
+    steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
+    steps should not contain "generate_refresh_sql.compile"
+  }
+}

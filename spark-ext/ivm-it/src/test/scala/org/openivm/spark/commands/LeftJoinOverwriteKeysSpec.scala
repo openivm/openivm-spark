@@ -1,7 +1,6 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.openivm.spark.common.SparkRefreshRewriter.LeftJoinRepairSource
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-keys") with CdfMode {
@@ -18,10 +17,9 @@ class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-k
           |AS changes(id, severity, score, openivm_multiplicity)""".stripMargin)
     val query = """SELECT e.id, e.score, s.priority
           |FROM event_stage e LEFT JOIN severity s ON COALESCE(e.severity, 0) = s.id""".stripMargin
-    val sources  = Seq("default.event_stage", "default.severity")
-    val compiled = LeftJoinRepairSource("", None, "openivm_affected")
+    val sources = Seq("default.event_stage", "default.severity")
     val repair =
-      NestedLeftJoinAffectedKeys.derive(spark, analyze(query), sources, Set(sources.head), compiled, isCdf = true).get
+      NestedLeftJoinAffectedKeys.derive(spark, analyze(query), sources, Set(sources.head), None, isCdf = true).get
     repair.targetKey shouldBe "id"
     repair.keys.collect().toSeq.map(_.getInt(0)) shouldBe Seq(1)
   }
@@ -43,15 +41,14 @@ class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-k
           |FROM incident_input i
           |LEFT JOIN owners o ON COALESCE(i.owner, 0) = o.id
           |LEFT JOIN owners r ON COALESCE(i.resolver, 0) = r.id""".stripMargin
-    val sources  = Seq("default.incident_input", "default.owners")
-    val compiled = LeftJoinRepairSource("", None, "openivm_affected")
+    val sources = Seq("default.incident_input", "default.owners")
     val repair = NestedLeftJoinAffectedKeys
       .derive(
         spark,
         analyze(query),
         sources,
         Set(sources(1)),
-        compiled,
+        None,
         isCdf = true,
         lookupRetractions = Set(sources(1))
       )
@@ -69,7 +66,7 @@ class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-k
         analyze(singleLookup),
         Seq(sources.head, snapshot),
         Set(snapshot),
-        compiled,
+        None,
         isCdf = true,
         lookupRetractions = Set(snapshot)
       )

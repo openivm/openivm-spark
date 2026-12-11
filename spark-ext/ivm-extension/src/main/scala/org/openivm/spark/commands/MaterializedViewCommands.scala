@@ -7534,6 +7534,100 @@ case class RefreshMaterializedViewCommand(
           unionCdfAppend.get.write.format("delta").mode("append").save(meta.location)
         }
 
+      // The physical projection already records the preserved key. If the typed
+      // plan proves its lineage and scope, compile the one-commit repair directly.
+      if (
+        meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin && !filteredBackingCascade &&
+        spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
+        spark.conf
+          .getOption(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled)
+          .fold(spark.sparkContext.getConf.getBoolean(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled, false))(
+            _ == "true"
+          ) &&
+        policyChange.isEmpty && propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
+        preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty && layoutBatches.isEmpty &&
+        cdfRebaselineReasons.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
+        cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
+        cdfChangeBatches.map(_.baseTable).distinct.size == cdfChangeBatches.size &&
+        cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable)) &&
+        lockedUpstreams.size >= meta.sourceTables.distinct.size &&
+        CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+      ) {
+        val views = scala.collection.mutable.ArrayBuffer.empty[String]
+        try {
+          val repair = profile.timeStep("left_join_typed_repair_plan") {
+            Try {
+              val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
+              val physical =
+                meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
+              val query  = InlineCTE(alwaysInline = true)(spark.sql(physical).queryExecution.analyzed)
+              val target = spark.read.format("delta").load(meta.location).schema
+              if (
+                !query.output.exists(_.name == "openivm_left_key") ||
+                query.output.map(a => a.name -> a.dataType) != target.fields.toSeq.map(f => f.name -> f.dataType) ||
+                !meta.sourceTables.forall(s => deltaPhysicalIdentity(spark, s).exists(locked)) ||
+                MvDeterminism.varyingExpressions(query).nonEmpty ||
+                query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+              ) None
+              else {
+                val changed = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
+                NestedLeftJoinAffectedKeys.derive(
+                  spark,
+                  query,
+                  meta.sourceTables,
+                  changed.keySet,
+                  lineage = None,
+                  isCdf = true,
+                  lookupRetractions = sourceDeltaShape.collect { case (s, DeltaShape.General) => s }.toSet,
+                  typedReplacement = true,
+                  prepareChangeViews = () => {
+                    for ((source, batch) <- changed) {
+                      views += StagingDeltaView.deltaViewName(source)
+                      views += "_openivm_cdf_raw_" + source.split("\\.").last
+                      propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
+                    }
+                  }
+                )
+              }
+            }.recover { case NonFatal(error) =>
+              logDebug("Retaining native SQL after typed left-join planning failed", error)
+              None
+            }.get
+          }
+          if (repair.isDefined) {
+            val plan     = repair.get
+            val rows     = plan.scopedRows.get
+            val suffix   = UUID.randomUUID().toString.replace("-", "")
+            val keysView = s"openivm_typed_left_keys_$suffix"
+            val rowsView = s"openivm_typed_left_rows_$suffix"
+            views ++= Seq(keysView, rowsView)
+            plan.keys.createOrReplaceTempView(keysView)
+            rows.createOrReplaceTempView(rowsView)
+            val marker    = quoteCol(s"openivm_insert_$suffix")
+            val target    = s"delta.${quoteCol(meta.location)}"
+            val columns   = rows.columns.toSeq.map(quoteCol)
+            val select    = columns.mkString(", ")
+            val targetKey = quoteCol(plan.targetKey)
+            val tombstones = columns
+              .map { column =>
+                if (column == targetKey) s"openivm_left_key AS $column" else s"NULL AS $column"
+              }
+              .mkString(", ")
+            val values = columns.map(c => s"d.$c").mkString(", ")
+            return applyBoundedCdf(cdfChangeBatches, "left_join_typed_keyed_replace") {
+              spark
+                .sql(s"""MERGE INTO $target AS v USING (
+                 |SELECT $tombstones, FALSE AS $marker FROM ${quoteCol(keysView)}
+                 |UNION ALL SELECT $select, TRUE AS $marker FROM ${quoteCol(rowsView)}
+                 |) AS d ON v.$targetKey <=> d.$targetKey AND NOT d.$marker
+                 |WHEN MATCHED THEN DELETE
+                 |WHEN NOT MATCHED AND d.$marker THEN INSERT ($select) VALUES ($values)""".stripMargin)
+                .collect()
+            }
+          }
+        } finally views.reverseIterator.foreach(spark.catalog.dropTempView)
+      }
+
       // -----------------------------------------------------------------------
       // Incremental path — recompile, register source temp views, rewrite the
       // openivm-emitted multi-statement program, execute it.
@@ -8638,7 +8732,7 @@ case class RefreshMaterializedViewCommand(
                             analyzed,
                             meta.sourceTables,
                             byTable.keySet,
-                            source,
+                            source.lineage,
                             isCdf,
                             retractions,
                             physicalProjection
