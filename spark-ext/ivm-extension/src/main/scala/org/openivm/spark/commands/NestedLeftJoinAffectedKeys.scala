@@ -9,6 +9,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{col, first, lit, struct, sum}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.{BinaryType, StringType}
 import org.openivm.spark.common.{
   CdfChangePropagation,
   MvCatalog,
@@ -21,9 +22,104 @@ import org.openivm.spark.common.{
 import scala.util.control.NonFatal
 
 private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with Logging {
-  val PhysicalKeysEnabled = "spark.openivm.refresh.leftJoinPhysicalKeys.enabled"
+  val PhysicalKeysEnabled      = "spark.openivm.refresh.leftJoinPhysicalKeys.enabled"
+  val BoundedLookupKeysEnabled = "spark.openivm.refresh.leftJoinBoundedLookupKeys.enabled"
 
-  final case class Repair(baseKey: String, targetKey: String, keys: DataFrame, compactedLookups: Boolean)
+  final case class Repair(
+      baseKey: String,
+      targetKey: String,
+      keys: DataFrame,
+      compactedLookups: Boolean,
+      boundedLookupKeys: Boolean
+  )
+
+  private final case class LookupProbe(
+      index: Int,
+      key: Attribute,
+      left: LogicalPlan,
+      right: LogicalPlan,
+      factValue: Attribute,
+      lookupValue: Attribute
+  )
+
+  // Bound driver results and the generated predicate, independent of source scale.
+  private val LookupKeyByteBudget = 1024 * 1024
+  private val MaxStringKeyBytes   = 256
+
+  private def boundedLookupProbes(
+      spark: SparkSession,
+      arms: Seq[LogicalPlan],
+      isBase: LogicalPlan => Boolean
+  ): Option[Seq[LogicalPlan]] = {
+    val direct = arms.zipWithIndex.flatMap {
+      case (Project(Seq(key: Attribute), Join(left, right, LeftSemi, Some(EqualTo(a, b)), JoinHint.NONE)), index)
+          if isBase(left) =>
+        def bind(fact: Expression, lookup: Expression): Option[LookupProbe] = (fact, lookup) match {
+          case (factAttr: Attribute, lookupAttr: Attribute)
+              if left.outputSet.contains(factAttr) && right.outputSet.contains(lookupAttr) &&
+                factAttr.dataType == lookupAttr.dataType && CdfNetChangeGrouping.lossless(lookupAttr.dataType) &&
+                lookupAttr.dataType != BinaryType =>
+            Some(LookupProbe(index, key, left, right, factAttr, lookupAttr))
+          case _ => None
+        }
+        bind(a, b).orElse(bind(b, a))
+      case _ => None
+    }
+    val shared = direct
+      .groupBy(p => p.left -> p.key.exprId)
+      .values
+      .toSeq
+      .filter(_.size > 1)
+      .sortBy(group => (-group.size, group.head.index))
+      .headOption
+      .getOrElse(return None)
+    val factBytes   = shared.head.left.stats.sizeInBytes
+    val lookupBytes = shared.map(_.right.stats.sizeInBytes).sum
+    if (lookupBytes > LookupKeyByteBudget || lookupBytes >= factBytes) return None
+
+    val types = shared.map(_.lookupValue.dataType).distinct
+    // Each row has one populated key slot. Charge its maximum width before collecting.
+    val rowBytes = 32 + 8 * types.size + types.map(t => if (t == StringType) MaxStringKeyBytes else t.defaultSize).max
+    val maxRows  = LookupKeyByteBudget / rowBytes
+    val sources = shared.zipWithIndex.map { case (probe, role) =>
+      val value = probe.lookupValue
+      val tooWide =
+        if (value.dataType == StringType)
+          GreaterThan(OctetLength(value), Literal(MaxStringKeyBytes))
+        else Literal(false)
+      val values = types.zipWithIndex.map { case (dataType, slot) =>
+        val empty = Literal.create(null, dataType)
+        val field = if (dataType == value.dataType) If(tooWide, empty, value) else empty
+        Alias(field, s"key_$slot")()
+      }
+      Distinct(
+        Project(
+          Seq(Alias(Literal(role), "role")(), Alias(tooWide, "too_wide")()) ++ values,
+          Filter(IsNotNull(value), probe.right)
+        )
+      )
+    }
+    val rows = StreamingDatasetAccess.ofRows(spark, Union(sources)).take(maxRows + 1)
+    if (rows.length > maxRows || rows.exists(_.getBoolean(1))) return None
+    val byRole = rows.groupBy(_.getInt(0))
+    val tests = shared.zipWithIndex.flatMap { case (probe, role) =>
+      val dataType = probe.lookupValue.dataType
+      val column   = types.indexOf(dataType) + 2
+      byRole.get(role).map { values =>
+        InSet(probe.factValue, values.iterator.map(r => Literal.create(r.get(column), dataType).value).toSet)
+      }
+    }
+    val base = shared.head
+    val fused = Project(
+      Seq(base.key),
+      Filter(tests.reduceOption[Expression](Or(_, _)).getOrElse(Literal(false)), base.left)
+    )
+    val replaced = shared.map(_.index).toSet
+    Some(arms.zipWithIndex.collect {
+      case (_, index) if index == base.index => fused
+      case (arm, index) if !replaced(index)  => arm
+    })
+  }
 
   def derive(
       spark: SparkSession,
@@ -294,9 +390,29 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val arms = probes(plan, targetKey)
     if (arms.isEmpty) None
     else {
-      val rows = if (arms.size == 1) arms.head else Union(arms)
-      val keys = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(rows))
-      Some(Repair(baseKey.name, targetKey.name, StreamingDatasetAccess.ofRows(spark, keys), compactedLookups.nonEmpty))
+      def fromBase(node: LogicalPlan): Boolean =
+        sourceOf(node).contains(observed.head) || (unary(node) && fromBase(node.children.head))
+      val bounded =
+        if (isCdf && spark.sparkContext.getConf.getBoolean(BoundedLookupKeysEnabled, false))
+          try boundedLookupProbes(spark, arms, fromBase)
+          catch {
+            case NonFatal(error) =>
+              logDebug("Retaining independent left-join probes after bounded key collection failed", error)
+              None
+          }
+        else None
+      val selected = bounded.getOrElse(arms)
+      val rows     = if (selected.size == 1) selected.head else Union(selected)
+      val keys     = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(rows))
+      Some(
+        Repair(
+          baseKey.name,
+          targetKey.name,
+          StreamingDatasetAccess.ofRows(spark, keys),
+          compactedLookups.nonEmpty,
+          bounded.nonEmpty
+        )
+      )
     }
   } catch {
     case NonFatal(error) =>
