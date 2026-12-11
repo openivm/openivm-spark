@@ -77,7 +77,12 @@ import org.openivm.spark.compiler.{
   SparkTimeTravelSql
 }
 import org.openivm.spark.insights.OpenIvmInsightsBroker
-import org.openivm.spark.optimizer.{DistinctCountPredicates, RankLimitBeforeLookups, SharedMaxByAggregateRule}
+import org.openivm.spark.optimizer.{
+  DistinctCountPredicates,
+  RankLimitBeforeLookups,
+  SharedFullLookupInput,
+  SharedMaxByAggregateRule
+}
 import org.openivm.spark.streaming.{
   StreamingInsightEvents,
   StreamingLifecycleSettings,
@@ -7194,28 +7199,34 @@ case class RefreshMaterializedViewCommand(
                             if (ranked ne original) profile.appendStep("full_refresh_lookup_rank_limit", "", 0L)
                             val df = DistinctCountPredicates(spark, ranked)
                             if (df ne ranked) profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
-                            val writer = df.write.format("delta").mode("overwrite")
                             val schemaChange = policyChange.nonEmpty &&
                               !DataType.equalsIgnoreNullability(
                                 df.schema,
                                 spark.read.format("delta").load(meta.location).schema
                               )
-                            if (schemaChange) {
-                              require(meta.usesBackingDataTable, s"Cannot change the public Delta schema of $viewLabel")
-                              val target = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata
-                              require(
-                                target.partitionColumns.isEmpty && meta.clusterColumns.isEmpty &&
-                                  !target.schema.fields.exists(!_.nullable) && !target.configuration.keys
-                                    .exists(_.startsWith("delta.constraints.")),
-                                s"Cannot change the backing schema of $viewLabel without preserving its physical constraints"
-                              )
-                              writer.option("overwriteSchema", "true")
-                            } else {
-                              writer.option("replaceWhere", "true")
-                              if (propagation.mode == ChangeFeedMode.Cdf)
-                                writer.option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+                            SharedFullLookupInput(spark, df) { (rows, shared) =>
+                              if (shared) profile.appendStep("full_refresh_shared_lookup_input", "", 0L)
+                              val writer = rows.write.format("delta").mode("overwrite")
+                              if (schemaChange) {
+                                require(
+                                  meta.usesBackingDataTable,
+                                  s"Cannot change the public Delta schema of $viewLabel"
+                                )
+                                val target = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata
+                                require(
+                                  target.partitionColumns.isEmpty && meta.clusterColumns.isEmpty &&
+                                    !target.schema.fields.exists(!_.nullable) && !target.configuration.keys
+                                      .exists(_.startsWith("delta.constraints.")),
+                                  s"Cannot change the backing schema of $viewLabel without preserving its physical constraints"
+                                )
+                                writer.option("overwriteSchema", "true")
+                              } else {
+                                writer.option("replaceWhere", "true")
+                                if (propagation.mode == ChangeFeedMode.Cdf)
+                                  writer.option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+                              }
+                              writer.save(meta.location)
                             }
-                            writer.save(meta.location)
                             policyLayoutChanged = schemaChange
                             sqlLog.recordExecutedStatement(fullRefreshSql)
                           }
