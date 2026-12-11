@@ -15,6 +15,48 @@ Requires `gh auth status` logged in (fresh runner token is minted per apply).
 
 The runner labels itself `openivm-spark-azure`; CI in `.github/workflows/gci.yaml` targets that via `runs-on: [self-hosted, openivm-spark-azure]`.
 
+## Recurring guest security servicing
+
+The pinned shared module enables daily Linux security servicing at **03:00 UTC**,
+with up to **240 minutes** to wait for an idle runner, plus a boot/hourly health
+check. It downloads security updates, drains the runner without interrupting a
+job, installs the updates, and reboots only when required. Recovery waits for the
+runner to report `Listening for Jobs` before recording success. This does not
+enable Azure automatic image upgrades or replace the explicit image approval.
+
+New instances receive servicing through cloud-init. For existing instances,
+use the shared module's
+[standalone installer procedure](https://github.com/KangarooKube/terraform-infrastructure-modules/blob/cb621254bc49de4eff218e46d718c11c0d74268c/modules/github-runner/os-servicing/README.md#install-on-existing-instances-without-an-apply)
+with the **same immutable ref and `os_servicing` settings as `main.tf`**.
+Render in an isolated scratch root: the standalone module has no providers or
+resources, and its local state is not a replacement for this pool's real Azure
+backend. Do not run a consumer Terraform apply merely to install servicing.
+The installer leaves the VMSS model, image, safe bootstrap, runner registration,
+identities, monitoring extensions and networking unchanged.
+
+Validate one live canary before rolling out the released installer to the rest
+of the pool. Install it one instance at a time through Azure Run Command
+(`RunShellScript`, `--scripts @installer`), then check:
+
+```bash
+/opt/gh-runner/gh-runner-servicing.sh status
+systemctl is-enabled gh-runner-servicing.timer gh-runner-servicing-verify.timer
+```
+
+The installer only installs the timers; to request an immediate idle-gated run,
+use `systemctl start --no-block gh-runner-servicing.service`. Compare
+`installed_script_sha256` with the rendered module's `script_sha256`.
+Status is persisted in `/var/lib/gh-runner/servicing/status.json`, and logs are in
+`/var/log/gh-runner-servicing.log`. A busy-runner deferral is not a successful
+patch cycle; failed servicing or recovery must be investigated.
+
+After servicing, verify the running kernel still meets the approved package
+floor, no reboot is pending, Docker and the original runner registration/labels
+are healthy, and real GitHub Actions build/test jobs succeed on both instances.
+Installing the script, a successful Run Command, or an online runner alone does
+not establish that updates and reboot recovery completed. Guest servicing does
+not change the VMSS platform patch mode or guarantee immediate scanner closure.
+
 ## Rotate one runner pool without Terraform
 
 Run inside the repository devcontainer. The command uses the locked TypeScript

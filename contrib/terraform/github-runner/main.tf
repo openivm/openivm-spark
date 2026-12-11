@@ -1,5 +1,5 @@
 module "github_runner" {
-  source = "git::https://github.com/KangarooKube/terraform-infrastructure-modules.git//modules/github-runner/azure-vmss?ref=02e981ebdfa3367a056d4245443f227fc06d71c0"
+  source = "git::https://github.com/KangarooKube/terraform-infrastructure-modules.git//modules/github-runner/azure-vmss?ref=cb621254bc49de4eff218e46d718c11c0d74268c"
 
   resource_group_name = var.resource_group_name
   location            = var.location
@@ -10,6 +10,11 @@ module "github_runner" {
   runner_labels       = ["openivm-spark-azure"]
   instance_sku        = var.instance_sku
   instance_count      = var.instance_count
+  os_servicing = {
+    enabled          = true
+    start_time       = "03:00"
+    max_wait_minutes = 240
+  }
   vm_image = {
     publisher = "Canonical"
     offer     = "ubuntu-24_04-lts"
