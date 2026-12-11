@@ -139,10 +139,15 @@ class DeltaTableVersionSpec extends AnyFunSpec with BeforeAndAfterAll with Match
       DeltaTableVersion.latest(spark, ident) shouldBe historyVersion(ident)
       DeltaTableVersion.latest(spark, s"default.$ident") shouldBe historyVersion(location)
 
+      val input = "`spark_catalog`.`1000_dtv_catalog_fixture`.`cdf_input`"
+      spark.sql("CREATE NAMESPACE `1000_dtv_catalog_fixture`")
+      spark.sql(s"CREATE TABLE $input USING DELTA LOCATION '$location'")
       val (qualifiedVersion, qualifiedJobs) = countingJobs {
-        val qualified = s"spark_catalog.default.$ident"
-        DeltaTableVersion.deltaLogOption(spark, qualified).isDefined shouldBe true
-        DeltaTableVersion.latest(spark, qualified)
+        val qualified = DeltaTableVersion.sessionCatalogDeltaLog(spark, input).get
+        val analyzed  = DeltaTableVersion.analyzedDeltaLogOption(spark, input).get
+        qualified.dataPath shouldBe analyzed.dataPath
+        qualified.update().metadata.id shouldBe analyzed.update().metadata.id
+        DeltaTableVersion.latest(spark, input)
       }
       qualifiedVersion shouldBe historyVersion(location)
       qualifiedJobs shouldBe 0

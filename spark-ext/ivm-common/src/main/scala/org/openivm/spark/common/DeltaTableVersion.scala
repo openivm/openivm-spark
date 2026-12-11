@@ -2,9 +2,11 @@ package org.openivm.spark.common
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.catalog.DeltaCatalog
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
@@ -105,22 +107,29 @@ object DeltaTableVersion {
       else deltaLogFromPlan(plan).filter(_.tableExists)
     } catch { case _: AnalysisException => None }
 
-  private def sessionCatalogDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
+  private[common] def sessionCatalogDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
     try {
-      val log = DeltaLog.forTable(spark, CatalystSqlParser.parseTableIdentifier(tableRef))
-      if (log.tableExists) Some(log) else None
+      val log = CatalystSqlParser.parseMultipartIdentifier(tableRef) match {
+        case Seq(table)           => Some(DeltaLog.forTable(spark, TableIdentifier(table)))
+        case Seq(database, table) => Some(DeltaLog.forTable(spark, TableIdentifier(table, Some(database))))
+        // Stock DeltaCatalog delegates registered tables in spark_catalog to the
+        // session catalog. Its explicit three-part names need no relation analysis.
+        // A platform-provided catalog can resolve the same identifier differently.
+        case Seq(catalog @ "spark_catalog", database, table)
+            if spark.sessionState.catalogManager.catalog(catalog).getClass == classOf[DeltaCatalog] =>
+          val meta = spark.sessionState.catalog.getTableMetadata(TableIdentifier(table, Some(database)))
+          if (meta.provider.exists(_.equalsIgnoreCase("delta"))) Some(DeltaLog.forTable(spark, meta)) else None
+        case _ => None
+      }
+      log.filter(_.tableExists)
     } catch { case NonFatal(_) => None }
 
   /** The `DeltaLog` `tableRef` names, resolved through Spark's own analyzer.
     *
-    * `CatalystSqlParser.parseTableIdentifier` accepts at most `db.table`, and
-    * `DeltaLog.forTable(spark, id)` looks that up in the SESSION catalog. Two
-    * references OpenIVM has to read are outside that space: a source as the
-    * analyzer reports it (CATALOG-qualified `spark_catalog.<db>.<table>`), and a
-    * managed-lakehouse alias whose database the platform rewrites to an encoded
-    * namespace. Both resolve normally through `spark.table` and land on the same
-    * `TahoeFileIndex`, so the log is taken from the analyzed plan instead of
-    * failing closed. Analysis only — no Spark job is submitted.
+    * Public views and catalogs with custom resolution require Spark's analyzer.
+    * For example, a managed lakehouse can rewrite a database name to an encoded
+    * namespace. Resolve the name through `spark.table` and take the log from
+    * its Delta file index. Analyzing the relation does not submit a Spark job.
     */
   private[common] def analyzerDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
     try analyzedDeltaLogOption(spark, tableRef)
