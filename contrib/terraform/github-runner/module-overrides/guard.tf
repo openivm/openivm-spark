@@ -15,7 +15,7 @@ output "openivm_spark_managed_by" {
   }
 
   precondition {
-    condition     = filesha256("${path.module}/bootstrap-github-runner.sh") == filesha256("${path.root}/../../../.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v2.sh")
+    condition     = filesha256("${path.module}/bootstrap-github-runner.sh") == filesha256("${path.root}/../../../.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v3.sh")
     error_message = "The loaded runner bootstrap does not match the repo-owned safe servicing template; run install-module-overrides.sh."
   }
 }

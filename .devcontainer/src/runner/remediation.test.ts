@@ -7,6 +7,7 @@ import {
   GuestNotReady,
   hardened,
   legacyHardened,
+  safeV2,
   released,
   servicingContract,
   servicingDefaults,
@@ -55,12 +56,12 @@ const original = readFileSync(
   'utf8',
 );
 const makeGuest = (id: string, fresh = false, script = original, runnerVersion?: string): Guest => {
+  const servicing = fresh || [released, safeV2].includes(script);
   const settings = {
     ...config,
-    ...(fresh || script === released ? servicingDefaults : {}),
+    ...(servicing ? servicingDefaults : {}),
     RUNNER_VERSION:
-      runnerVersion ??
-      (fresh ? '2.332.0' : script === released ? '2.338.2' : config.RUNNER_VERSION),
+      runnerVersion ?? (fresh ? '2.332.0' : servicing ? '2.338.2' : config.RUNNER_VERSION),
     GH_REPO: fresh ? 'https://github.com/new-owner/example' : config.GH_REPO,
   };
   return {
@@ -72,12 +73,9 @@ const makeGuest = (id: string, fresh = false, script = original, runnerVersion?:
     unitHash,
     dataHash: sha256(cloudInit(settings, 'REDACTED', fresh ? hardened : script)),
     ready: true,
-    servicingScriptHash: fresh || script === released ? servicingContract.hash : null,
+    servicingScriptHash: servicing ? servicingContract.hash : null,
     servicingTimers: Object.fromEntries(
-      servicingTimerUnits.map((unit) => [
-        unit,
-        { enabled: fresh || script === released, active: fresh || script === released },
-      ]),
+      servicingTimerUnits.map((unit) => [unit, { enabled: servicing, active: servicing }]),
     ),
     kernel: '6.0.0-1-azure',
     packageVersion: '6.0.0-1.1',
@@ -221,7 +219,7 @@ test('preview verifies immutable identity and every guest without pausing or tok
   assert.equal(state.runnerVersion, '2.332.0');
 });
 test('rotation accepts mixed known legacy and released guests and retains pinned servicing with token-safe registration', async () => {
-  for (const script of [legacyHardened, released]) {
+  for (const script of [legacyHardened, released, safeV2]) {
     const { p, state } = fixture(script, '2.338.2');
     const probe = p.guest;
     p.guest = async (id) => {
@@ -270,29 +268,70 @@ test('mixed-version rotation still rejects other differing validated bootstrap s
     assert.deepEqual(calls, []);
   }
 });
+test('legacy cloud-init does not conceal a standalone custom servicing policy during admission', async () => {
+  for (const servicingScriptHash of [
+    null,
+    servicingContract.hash,
+    sha256('standalone-disabled-or-rescheduled-servicing'),
+  ]) {
+    const { p, state, calls } = fixture();
+    const probe = p.guest;
+    p.guest = async (id) => {
+      const guest = await probe(id);
+      if (id === '1' && guest.boot.startsWith('old'))
+        guest.servicingScriptHash = servicingScriptHash;
+      return guest;
+    };
+    if (servicingScriptHash === null || servicingScriptHash === servicingContract.hash) {
+      await remediate(options, p, state);
+      assert.equal(state.stage, 'complete');
+    } else {
+      await assert.rejects(
+        remediate(options, p, state),
+        /Installed servicing script.*will not be overwritten/,
+      );
+      assert.deepEqual(calls, []);
+    }
+  }
+});
 test('post-rotation servicing failures cannot produce a verified receipt despite ready runners and expected user-data', async () => {
-  const failures: ((guest: Guest) => void)[] = [
-    (guest) => {
-      guest.servicingScriptHash = null;
-    },
-    (guest) => {
-      guest.servicingScriptHash = sha256('unexpected-installed-servicing');
-    },
+  const failures: [fail: (guest: Guest) => void, expected: RegExp][] = [
+    [
+      (guest) => {
+        guest.servicingScriptHash = null;
+      },
+      /readiness deadline/,
+    ],
+    [
+      (guest) => {
+        guest.servicingScriptHash = sha256('unexpected-installed-servicing');
+      },
+      /Installed servicing script/,
+    ],
   ];
   for (const unit of servicingTimerUnits) {
     failures.push(
-      (guest) => {
-        delete guest.servicingTimers[unit];
-      },
-      (guest) => {
-        guest.servicingTimers[unit]!.enabled = false;
-      },
-      (guest) => {
-        guest.servicingTimers[unit]!.active = false;
-      },
+      [
+        (guest) => {
+          delete guest.servicingTimers[unit];
+        },
+        /readiness deadline/,
+      ],
+      [
+        (guest) => {
+          guest.servicingTimers[unit]!.enabled = false;
+        },
+        /readiness deadline/,
+      ],
+      [
+        (guest) => {
+          guest.servicingTimers[unit]!.active = false;
+        },
+        /readiness deadline/,
+      ],
     );
   }
-  for (const fail of failures) {
+  for (const [fail, expected] of failures) {
     const { p, state, calls } = fixture();
     const probe = p.guest;
     p.guest = async (id) => {
@@ -306,7 +345,7 @@ test('post-rotation servicing failures cannot produce a verified receipt despite
       save(record);
       receipts.push(structuredClone(record));
     };
-    await assert.rejects(remediate(options, p, state), /readiness deadline/);
+    await assert.rejects(remediate(options, p, state), expected);
     assert.deepEqual(state.verified, []);
     assert.equal(state.verifiedInstances, undefined);
     assert.equal(state.rotationFinishedAt, undefined);

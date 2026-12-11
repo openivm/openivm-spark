@@ -12,8 +12,14 @@ Its decompressed SHA-256 is
 `b07a0b33f238c8393d59bd0fefb19fd3d394ad24e49f5a1c063eda4d64182ad7`.
 The upstream MIT license is retained here.
 
-Rotation renders the released template with `safe-v2`: the released bootstrap
-with the existing environment-token, tracing, and sudoers-file hardening.
+The existing `safe-v2` bootstrap remains supported byte-for-byte, including
+fingerprint `b5d46f9015df7a8368765498fb8a66d9a5236fc640e6561393e465ec8a1af1aa`.
+Rotation now renders the released template with `safe-v3`: the released bootstrap
+with the existing environment-token, tracing, and sudoers-file hardening plus a
+mount guard. Before either per-job recursive ownership changes or workspace
+deletion, the generated hooks inspect `/proc/self/mountinfo`. A mount at the
+workspace or anywhere beneath it (including same-filesystem bind mounts), or
+failed mount inspection, refuses both operations through the existing hook log.
 Only safe variants may receive registration credentials. Legacy rotation
 therefore gains the pinned servicing defaults and released bootstrap's base
 packages and job-cleanup hooks.
@@ -23,6 +29,9 @@ Only empty extra packages, enabled job cleanup, no extra bootstrap script, and
 the exact pinned servicing defaults are supported. Disabled servicing, different
 schedules or wait limits, and other customizations fail before rotation changes
 anything; they are never silently enabled, reset, or dropped.
+Admission also checks the installed servicing script independently of cloud-init.
+Only genuine absence or the exact pinned raw bytes are accepted; unreadable or
+different installed scripts stop rotation before workflow pauses or rollout writes.
 
 After each guest passes fingerprint validation, starting runner versions may
 differ because rotation selects one target version; all other settings must agree.

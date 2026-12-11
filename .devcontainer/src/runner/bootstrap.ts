@@ -18,8 +18,12 @@ export const released = readFileSync(
   new URL('./templates/bootstrap-github-runner.servicing.sh', import.meta.url),
   'utf8',
 );
-export const hardened = readFileSync(
+export const safeV2 = readFileSync(
   new URL('./templates/bootstrap-github-runner.safe-v2.sh', import.meta.url),
+  'utf8',
+);
+export const hardened = readFileSync(
+  new URL('./templates/bootstrap-github-runner.safe-v3.sh', import.meta.url),
   'utf8',
 );
 const servicingTemplate = readFileSync(
@@ -60,9 +64,13 @@ export const bootstrapContracts = {
     version: 'upstream-eefd0017-servicing',
     hash: '98faeb2233517a7ac66212640e9ae96ff68e31d4180466fe67e7bf9cc8e48c5f',
   },
-  safe: {
+  safeV2: {
     version: 'safe-v2-env-token-servicing',
     hash: 'b5d46f9015df7a8368765498fb8a66d9a5236fc640e6561393e465ec8a1af1aa',
+  },
+  safe: {
+    version: 'safe-v3-env-token-servicing-mount-guard',
+    hash: 'e0fc67325c02ff83f8a9be13259b7e2dc285e23781f378231cbd5106bbc1b23e',
   },
 } as const;
 
@@ -74,6 +82,9 @@ if (sha256(template) !== 'cb2b6417dd1a9b13b70d9a99b45d8431b03bfa9990fcd95e2769ac
 }
 if (sha256(hardened) !== bootstrapContracts.safe.hash) {
   throw new Error('Safe bootstrap fingerprint mismatch');
+}
+if (sha256(safeV2) !== bootstrapContracts.safeV2.hash) {
+  throw new Error('Safe v2 bootstrap fingerprint mismatch');
 }
 if (sha256(legacyHardened) !== bootstrapContracts.legacySafe.hash) {
   throw new Error('Legacy safe bootstrap fingerprint mismatch');
@@ -104,7 +115,7 @@ export function runnerVersionSupported(version: string): boolean {
 
 export function cloudInit(config: BootstrapConfig, token: string, script = hardened): string {
   if (
-    ![original, legacyHardened, released, hardened].includes(script) ||
+    ![original, legacyHardened, released, safeV2, hardened].includes(script) ||
     ([original, released].includes(script) && token !== 'REDACTED') ||
     !runnerVersionSupported(config.RUNNER_VERSION) ||
     (script === original && config.RUNNER_VERSION !== '2.331.0')
@@ -113,7 +124,7 @@ export function cloudInit(config: BootstrapConfig, token: string, script = harde
       'Only a supported Runner version and verified safe bootstrap can receive a registration token',
     );
   }
-  const servicing = [released, hardened].includes(script);
+  const servicing = [released, safeV2, hardened].includes(script);
   if (
     Object.entries(servicingDefaults).some(([key, value]) => {
       const actual = config[key as keyof typeof servicingDefaults];
@@ -197,12 +208,12 @@ export function validateGuest(guest: Guest, repo: string, labels: string): void 
   ) {
     throw new Error('Incompatible guest configuration');
   }
-  const script = [original, legacyHardened, released, hardened].find(
+  const script = [original, legacyHardened, released, safeV2, hardened].find(
     (candidate) => sha256(candidate) === guest.scriptHash,
   );
   if (
     script &&
-    [released, hardened].includes(script) &&
+    [released, safeV2, hardened].includes(script) &&
     Object.entries(servicingDefaults).some(
       ([key, value]) => config[key as keyof typeof servicingDefaults] !== value,
     )
@@ -212,6 +223,11 @@ export function validateGuest(guest: Guest, repo: string, labels: string): void 
   if (!script || guest.dataHash !== sha256(cloudInit(config, 'REDACTED', script))) {
     throw new Error(
       'Unknown bootstrap or cloud-init customization; disabled or custom servicing will not be overwritten',
+    );
+  }
+  if (guest.servicingScriptHash !== null && guest.servicingScriptHash !== servicingContract.hash) {
+    throw new Error(
+      'Installed servicing script is not the pinned release; custom policy will not be overwritten',
     );
   }
   const requestedName = repo.split('/')[1];
@@ -262,8 +278,13 @@ servicing_timers={}
 for unit in ${JSON.stringify(servicingTimerUnits)}:
     servicing_timers[unit]=dict(enabled=run(['systemctl','is-enabled',unit])==(0,'enabled'),
         active=run(['systemctl','is-active',unit])==(0,'active'))
-try: servicing_hash=digest(read('/opt/gh-runner/gh-runner-servicing.sh'))
-except (OSError,UnicodeError): servicing_hash=None
+servicing_path=pathlib.Path('/opt/gh-runner/gh-runner-servicing.sh')
+try: servicing_path.lstat()
+except FileNotFoundError: servicing_hash=None
+except OSError: metadata_error('servicing_script_unreadable')
+else:
+    try: servicing_hash=hashlib.sha256(servicing_path.read_bytes()).hexdigest()
+    except OSError: metadata_error('servicing_script_unreadable')
 print(json.dumps(dict(name=socket.gethostname(),boot=read('/proc/sys/kernel/random/boot_id').strip(),
 config=config,scriptHash=digest(read('/opt/gh-runner/bootstrap-github-runner.sh')),
 unitHash=digest(read('/etc/systemd/system/gh-runner-bootstrap.service')),dataHash=digest(data),

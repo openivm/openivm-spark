@@ -115,7 +115,7 @@ test('planning rejects missing and stale policy overrides', () => {
     for (const name of ['tests', 'module-overrides']) {
       cpSync(join(sourceRoot, name), join(terraformRoot, name), { recursive: true });
     }
-    const template = '.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v2.sh';
+    const template = '.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v3.sh';
     mkdirSync(dirname(join(directory, template)), { recursive: true });
     copyFileSync(join(root, template), join(directory, template));
     cpSync(join(sourceData, 'modules'), join(dataDirectory, 'modules'), { recursive: true });

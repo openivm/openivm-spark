@@ -155,10 +155,14 @@ The root requires an output supplied by the override and verifies its file hash
 against the committed source. Planning fails if that override is missing or stale.
 The validated `managed` tag also makes these checks resource prerequisites,
 so VMSS-targeted plans cannot prune them.
-The installer also substitutes the repo-owned safe-v2 bootstrap, retaining
+The installer also substitutes the repo-owned safe-v3 bootstrap, retaining
 servicing hooks while supplying registration tokens through the environment,
 disabling inherited tracing and removing the token after registration. A second
 hash precondition prevents plans from embedding the unmodified upstream bootstrap.
+Per-job recursive ownership and cleanup operations are skipped, with a diagnostic,
+when the workspace is or contains a mount, or mount inspection fails. This includes
+bind mounts on the same filesystem; prior safe bootstrap fingerprints remain
+recognized for rotation.
 
 Earlier unprotected plans included identity removal and Bastion/public-IP
 replacements. **Do not apply such a plan to install servicing.** Use the

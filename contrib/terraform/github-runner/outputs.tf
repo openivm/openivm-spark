@@ -18,7 +18,7 @@ output "runner_bootstrap_sha256" {
   value       = module.github_runner.openivm_spark_bootstrap_sha256
 
   precondition {
-    condition     = module.github_runner.openivm_spark_bootstrap_sha256 == filesha256("${path.module}/../../../.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v2.sh")
+    condition     = module.github_runner.openivm_spark_bootstrap_sha256 == filesha256("${path.module}/../../../.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v3.sh")
     error_message = "Run install-module-overrides.sh after Terraform initialization; the loaded runner bootstrap does not match the repo-owned safe servicing template."
   }
 }

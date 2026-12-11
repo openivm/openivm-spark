@@ -21,4 +21,4 @@ if [[ ! -f "$module_dir/main.tf" ]]; then
 fi
 install -m 0644 module-overrides/policy.tf "$module_dir/openivm_spark_policy_override.tf"
 install -m 0644 module-overrides/guard.tf "$module_dir/openivm_spark_policy_guard.tf"
-install -m 0644 ../../../.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v2.sh "$module_dir/bootstrap-github-runner.sh"
+install -m 0644 ../../../.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v3.sh "$module_dir/bootstrap-github-runner.sh"

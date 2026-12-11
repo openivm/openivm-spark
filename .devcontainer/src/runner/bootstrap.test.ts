@@ -9,6 +9,7 @@ import {
   cloudInit,
   hardened,
   legacyHardened,
+  safeV2,
   released,
   bootstrapContracts,
   servicingDefaults,
@@ -172,10 +173,10 @@ if [[ -v ACTIONS_RUNNER_INPUT_TOKEN || -v GH_RUNNER_TOKEN ]]; then echo 'credent
   }
 }
 test('guest registration and removal deliver environment input without token argv or inherited xtrace', () => {
-  for (const script of [legacyHardened, hardened]) runRegistration(0, script);
+  for (const script of [legacyHardened, safeV2, hardened]) runRegistration(0, script);
 });
 test('guest registration failure preserves failure status without token argv, trace or diagnostic leakage', () => {
-  for (const script of [legacyHardened, hardened]) runRegistration(17, script);
+  for (const script of [legacyHardened, safeV2, hardened]) runRegistration(17, script);
 });
 
 test('running version comes only from the live service listener open log, never a newer config log or --version subprocess', () => {
@@ -233,19 +234,23 @@ function metadataProbe(
   servicing: {
     script: string | null;
     timers: Record<string, { enabled: string; active: string }>;
+    unreadable?: boolean;
   } = { script: null, timers: {} },
 ): Record<string, unknown> {
   const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
   mkdirSync(root, { recursive: true });
   const filename = join(root, 'runner.json');
+  const servicingFile = join(root, 'servicing.sh');
   if (contents) writeFileSync(filename, contents);
+  if (servicing.script !== null) writeFileSync(servicingFile, servicing.script);
   const body = guestScript('azure', '0').split("python3 - <<'PY'\n")[1]!.split('\nPY')[0]!;
   const env = Object.entries({ ...settings, GH_RUNNER_TOKEN: 'fixture-sensitive-token' })
     .map(([key, value]) => `${key}=${value}`)
     .join('\n');
   const source = `
-import pathlib,subprocess,socket,types,json
+import pathlib,subprocess,socket,types,json,os
 runner_file=${JSON.stringify(filename)}
+servicing_file=${JSON.stringify(servicingFile)}
 servicing=json.loads(${JSON.stringify(JSON.stringify(servicing))})
 class ProbePath:
     def __init__(self,path): self.path=str(path)
@@ -255,8 +260,8 @@ class ProbePath:
         if self.path=='/opt/gh-runner/runner.env': return ${JSON.stringify(env)}
         if self.path=='/opt/gh-runner/bootstrap-github-runner.sh': return ${JSON.stringify(bootstrap)}
         if self.path=='/opt/gh-runner/gh-runner-servicing.sh':
-            if servicing['script'] is None: raise FileNotFoundError(self.path)
-            return servicing['script']
+            if servicing.get('unreadable'): raise PermissionError('fixture-sensitive-read-error')
+            with open(servicing_file,encoding=encoding or 'utf-8') as stream: return stream.read()
         if self.path=='/var/lib/cloud/instance/user-data.txt': return ${JSON.stringify(data)}
         if self.path=='/etc/systemd/system/gh-runner-bootstrap.service':
             data=${JSON.stringify(data)}
@@ -264,6 +269,13 @@ class ProbePath:
             unit='      [Unit]'+data.split('      [Unit]')[1].split('\\nruncmd:')[0]
             return '\\n'.join(line.removeprefix('      ') for line in unit.split('\\n')).strip()+'\\n'
         return 'fixture-file'
+    def lstat(self):
+        assert self.path=='/opt/gh-runner/gh-runner-servicing.sh'
+        return os.lstat(servicing_file)
+    def read_bytes(self):
+        assert self.path=='/opt/gh-runner/gh-runner-servicing.sh'
+        if servicing.get('unreadable'): raise PermissionError('fixture-sensitive-read-error')
+        with open(servicing_file,'rb') as stream: return stream.read()
     def exists(self): return self.path!='/var/run/reboot-required'
 pathlib.Path=ProbePath
 socket.gethostname=lambda:'fixture-name'
@@ -315,7 +327,7 @@ test('actual guest probe reads both UTF-8 and UTF-8-BOM runner settings without 
     assert.equal(frame.probeError, undefined);
   }
 });
-test('guest probe reports both servicing timers independently while preserving legacy runner readiness', () => {
+test('guest probe reports byte-exact servicing hashes and both timers while preserving legacy runner readiness', () => {
   const healthy = {
     script: gunzipSync(
       Buffer.from(
@@ -338,6 +350,10 @@ test('guest probe reports both servicing timers independently while preserving l
     );
   const frame = probe(healthy);
   assert.equal(frame.servicingScriptHash, servicingContract.hash);
+  const crlf = healthy.script.replace(/\n/g, '\r\n');
+  const changed = probe({ ...healthy, script: crlf });
+  assert.equal(changed.servicingScriptHash, sha256(crlf));
+  assert.notEqual(changed.servicingScriptHash, frame.servicingScriptHash);
   assert.deepEqual(frame.servicingTimers, {
     'gh-runner-servicing.timer': { enabled: true, active: true },
     'gh-runner-servicing-verify.timer': { enabled: true, active: true },
@@ -359,6 +375,20 @@ test('guest probe reports both servicing timers independently while preserving l
       });
     }
   }
+});
+test('guest probe distinguishes unreadable installed servicing from genuine absence', () => {
+  const contents = Buffer.from('{"agentId":123}');
+  const absent = metadataProbe(contents);
+  assert.equal(absent.servicingScriptHash, null);
+  assert.equal(absent.probeError, undefined);
+  assert.deepEqual(
+    metadataProbe(contents, config, 'fixture-file', 'fixture-file', {
+      script: 'fixture-sensitive-installed-script',
+      timers: {},
+      unreadable: true,
+    }),
+    { probeError: 'servicing_script_unreadable' },
+  );
 });
 test('guest probe reports missing, malformed and invalid-schema metadata without leaking contents', () => {
   assert.deepEqual(metadataProbe(), { probeError: 'runner_metadata_missing' });
@@ -421,6 +451,14 @@ test('native probe surfaces invalid runner metadata and treats missing registrat
     }),
   );
   await assert.rejects(provider.guest('0'), /invalid runner metadata/);
+  error = 'servicing_script_unreadable';
+  await assert.rejects(
+    provider.guest('0'),
+    (failure: unknown) =>
+      failure instanceof Error &&
+      !(failure instanceof GuestNotReady) &&
+      /servicing script is unreadable/.test(failure.message),
+  );
   error = 'runner_metadata_missing';
   await assert.rejects(provider.guest('0'), (failure: unknown) => failure instanceof GuestNotReady);
 });
