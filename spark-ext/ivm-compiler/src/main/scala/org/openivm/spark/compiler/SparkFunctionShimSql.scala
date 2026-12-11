@@ -1,6 +1,7 @@
 package org.openivm.spark.compiler
 
 import java.util.Locale
+import org.openivm.spark.common.SparkRefreshRewriter.NativeSparkLiteralMarker
 
 /** Quote/comment-aware SQL scanner shared by the compile-bridge pre-pass and
   * the LPTS post-pass for Spark function shims.
@@ -621,8 +622,9 @@ private[compiler] object SparkFunctionShimSql {
 
   /** Spark infers the type of the generated CASE's NULL from its struct_pack branch. */
   private def simplifyDistinctCountNull(sql: String): String = {
-    val cast = NullDistinctStructCast.matcher(sql)
-    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+    val cast     = NullDistinctStructCast.matcher(sql)
+    val castEnds = scala.collection.mutable.Map.empty[Int, Int]
+    def findCast(i: Int): Option[(Int, Int)] =
       parseFunctionCallAt(sql, i, "count").filterNot(_ => hasDotQualifier(sql, i)).flatMap { call =>
         val end = call.closeParen
         def after(start: Int, word: String): Option[Int] = {
@@ -645,7 +647,14 @@ private[compiler] object SparkFunctionShimSql {
           if castClose < end && sql.charAt(castClose) == ')'
           caseEnd <- after(castClose + 1, "END")
           if isTriviaOnly(sql, caseEnd, end)
-        } yield (castClose + 1) -> (sql.substring(i, castStart) + "NULL")
+        } yield castStart -> (castClose + 1)
+      }
+
+    // Replace each cast when the scanner reaches it, after it has visited any nested counts.
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      castEnds.remove(i).map(_ -> "NULL").orElse {
+        findCast(i).foreach { case (start, end) => castEnds.update(start, end) }
+        None
       }
     }
   }
@@ -1121,23 +1130,21 @@ private[compiler] object SparkFunctionShimSql {
     */
   def translateSparkStringLiteralEscapes(sql: String): String = reencodeStringLiterals(sql, markedOnly = false)
 
-  private val SparkLiteralMarker = "/*openivm:spark-literal*/"
-
   /** The native compiler marks Spark literals before combining them with DuckDB fragments. */
   def decodeNativeSparkLiterals(sql: String): String =
-    if (sql.contains(SparkLiteralMarker)) reencodeStringLiterals(sql, markedOnly = true) else sql
+    if (sql.contains(NativeSparkLiteralMarker)) reencodeStringLiterals(sql, markedOnly = true) else sql
 
   private def reencodeStringLiterals(sql: String, markedOnly: Boolean): String = {
     val out = new StringBuilder(sql.length)
     var i   = 0
     while (i < sql.length) {
-      val literalStart = i + SparkLiteralMarker.length
+      val literalStart = i + NativeSparkLiteralMarker.length
       if (startsLineComment(sql, i)) {
         val end = consumeLineComment(sql, i)
         out ++= sql.substring(i, end)
         i = end
       } else if (
-        markedOnly && sql.startsWith(SparkLiteralMarker, i) &&
+        markedOnly && sql.startsWith(NativeSparkLiteralMarker, i) &&
         literalStart < sql.length && sql.charAt(literalStart) == '\''
       ) {
         val (literal, end) = reencodeSparkSingleQuotedLiteral(sql, literalStart)

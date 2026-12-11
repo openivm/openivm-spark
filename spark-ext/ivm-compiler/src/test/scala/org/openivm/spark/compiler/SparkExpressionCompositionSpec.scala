@@ -137,6 +137,18 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
       include(cast)
   }
 
+  it should "restore archived DISTINCT counts nested inside a filter predicate" in {
+    val structType = "STRUCT(__openivm_distinct_count_arg_1 INTEGER, __openivm_distinct_count_arg_2 INTEGER)"
+    val pack       = "struct_pack(__openivm_distinct_count_arg_1 := a, __openivm_distinct_count_arg_2 := b)"
+    val inner = s"SELECT count(DISTINCT CASE WHEN keep THEN $pack ELSE CAST(NULL AS $structType) END) FROM inner_src"
+    val native =
+      s"SELECT count(DISTINCT CASE WHEN ($inner) > 0 THEN $pack ELSE CAST(NULL AS $structType) END) FROM src"
+    val restored = LptsSparkDialect.translate(native)
+    restored.split("ELSE NULL", -1).length shouldBe 3
+    restored should not include "CAST(NULL AS STRUCT"
+    CatalystSqlParser.parsePlan(restored)
+  }
+
   it should "decode only the compiler-marked Spark literals in a mixed SQL statement" in {
     val native = """SELECT /*openivm:spark-literal*/'it\'s', /*openivm:spark-literal*/'a\\b', 'a\\b',
                    |  'a/*openivm:spark-literal*/b', `a/*openivm:spark-literal*/b`

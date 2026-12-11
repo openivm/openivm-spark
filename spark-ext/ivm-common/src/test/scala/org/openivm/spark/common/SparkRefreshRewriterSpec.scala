@@ -1066,6 +1066,18 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("keeps exact lineage source boundaries around marked Spark literals") {
+      val first      = """SELECT /*openivm:spark-literal*/'it\'s;a'"""
+      val second     = """ SELECT /*openivm:spark-literal*/'it\'s;b', 'raw\'"""
+      val normalized = """SELECT 'it''s;a'; SELECT 'it''s;b', 'raw\';"""
+      val native     = s"$first;$second;"
+      val (digest, kind, _, sources) =
+        RewriteLineage.captureCompilerOutput(normalized, Some(native)).evidenceFor(normalized)
+      kind shouldBe "native_program_utf8"
+      digest shouldBe RewriteLineage.sha256Utf8(native)
+      sources shouldBe Seq(first, second)
+    }
+
     it("labels generated snapshot scratch statements as executor helpers without timing credit") {
       val input = "CREATE OR REPLACE TEMP TABLE openivm_current_mv_trh AS SELECT 1 AS id;"
       val result = SparkRefreshRewriter.rewrite(

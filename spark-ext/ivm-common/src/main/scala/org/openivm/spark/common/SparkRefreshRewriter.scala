@@ -104,7 +104,7 @@ object RewriteLineage {
       val normalizedStatements = SparkRefreshRewriter.splitStatements(compiledSql).filter(_.trim.nonEmpty)
       val nativeStatements = nativeBytes
         .map(decode)
-        .map(SparkRefreshRewriter.splitStatements)
+        .map(sql => SparkRefreshRewriter.splitStatements(sql, allowMarkedSparkLiterals = true))
         .map(_.filter(_.trim.nonEmpty))
         .filter(_.size == normalizedStatements.size)
       val native  = nativeStatements.isDefined
@@ -197,6 +197,8 @@ final class PinnedSourcePathMissingException(message: String) extends IllegalSta
   * back from that path and updates the user-visible MV.
   */
 object SparkRefreshRewriter {
+  private[spark] val NativeSparkLiteralMarker = "/*openivm:spark-literal*/"
+
   private[spark] def stringTargetKeyLiteral(bytes: Array[Byte]): Option[String] = {
     try {
       java.nio.charset.StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes))
@@ -2847,10 +2849,11 @@ object SparkRefreshRewriter {
     sql.length
   }
 
-  private def skipDelimited(sql: String, start: Int, delimiter: Char): Int = {
+  private def skipDelimited(sql: String, start: Int, delimiter: Char, backslashEscapes: Boolean = false): Int = {
     var i = start + 1
     while (i < sql.length) {
-      if (sql.charAt(i) != delimiter) i += 1
+      if (backslashEscapes && sql.charAt(i) == '\\' && i + 1 < sql.length) i += 2
+      else if (sql.charAt(i) != delimiter) i += 1
       else if (i + 1 < sql.length && sql.charAt(i + 1) == delimiter) i += 2
       else return i + 1
     }
@@ -5170,7 +5173,9 @@ object SparkRefreshRewriter {
   }
 
   /** Split SQL on semicolons outside quoted tokens and comments. */
-  def splitStatements(sql: String): Seq[String] = {
+  def splitStatements(sql: String): Seq[String] = splitStatements(sql, allowMarkedSparkLiterals = false)
+
+  private[common] def splitStatements(sql: String, allowMarkedSparkLiterals: Boolean): Seq[String] = {
     val statements = scala.collection.mutable.ArrayBuffer.empty[String]
     var start      = 0
     var i          = 0
@@ -5180,7 +5185,13 @@ object SparkRefreshRewriter {
         case '-' if i + 1 < sql.length && sql.charAt(i + 1) == '-' =>
           i = consumeSqlLineComment(sql, i)
         case '/' if i + 1 < sql.length && sql.charAt(i + 1) == '*' =>
-          i = consumeSqlBlockComment(sql, i)
+          val literal = i + NativeSparkLiteralMarker.length
+          if (
+            allowMarkedSparkLiterals && literal < sql.length && sql.charAt(literal) == '\'' &&
+            sql.startsWith(NativeSparkLiteralMarker, i)
+          )
+            i = skipDelimited(sql, literal, '\'', backslashEscapes = true)
+          else i = consumeSqlBlockComment(sql, i)
         case ';' =>
           statements += sql.substring(start, i)
           i += 1
