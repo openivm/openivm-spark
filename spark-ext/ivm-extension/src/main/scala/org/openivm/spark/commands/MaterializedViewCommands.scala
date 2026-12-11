@@ -7553,7 +7553,8 @@ case class RefreshMaterializedViewCommand(
         lockedUpstreams.size >= meta.sourceTables.distinct.size &&
         CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
       ) {
-        val views = scala.collection.mutable.ArrayBuffer.empty[String]
+        val views      = scala.collection.mutable.ArrayBuffer.empty[String]
+        var cachedKeys = Option.empty[DataFrame]
         try {
           val repair = profile.timeStep("left_join_typed_repair_plan") {
             Try {
@@ -7606,6 +7607,12 @@ case class RefreshMaterializedViewCommand(
             val keysView = s"openivm_typed_left_keys_$suffix"
             val rowsView = s"openivm_typed_left_rows_$suffix"
             views ++= Seq(keysView, rowsView)
+            // The DELETE markers and the scoped replacement read the same key bag.
+            // Reuse it when deriving the keys involves more than one changed input.
+            if (cdfChangeBatches.size > 1 && plan.keys.storageLevel == org.apache.spark.storage.StorageLevel.NONE) {
+              cachedKeys = Some(plan.keys.persist())
+              profile.appendStep("left_join_typed_cache_keys", "", 0L)
+            }
             plan.keys.createOrReplaceTempView(keysView)
             rows.createOrReplaceTempView(rowsView)
             val marker    = quoteCol(s"openivm_insert_$suffix")
@@ -7630,7 +7637,10 @@ case class RefreshMaterializedViewCommand(
                 .collect()
             }
           }
-        } finally views.reverseIterator.foreach(spark.catalog.dropTempView)
+        } finally {
+          try cachedKeys.foreach(_.unpersist())
+          finally views.reverseIterator.foreach(spark.catalog.dropTempView)
+        }
       }
 
       // -----------------------------------------------------------------------
