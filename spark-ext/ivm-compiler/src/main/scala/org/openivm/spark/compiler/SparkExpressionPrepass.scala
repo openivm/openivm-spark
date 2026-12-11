@@ -547,11 +547,21 @@ private[spark] object SparkExpressionPrepass {
         val span = expressionSpan(sql, a)
         Some(sql.substring(span.start, span.end))
       case c: Cast if c.dataType == DateType =>
-        nativeDateBound(c.child).map(arg => s"CAST($arg AS DATE)")
-      case f: UnresolvedFunction
-          if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("to_date") && f.arguments.size == 1 &&
-            !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls =>
-        nativeDateBound(f.arguments.head).map(arg => s"CAST($arg AS DATE)")
+        val cast = if (c.isTryCast) "TRY_CAST" else "CAST"
+        nativeDateBound(c.child).map(arg => s"$cast($arg AS DATE)")
+      case l: Literal if l.dataType == DateType => Some(l.sql)
+      case f: UnresolvedFunction if f.nameParts.size == 1 && !f.isDistinct && f.filter.isEmpty && !f.ignoreNulls =>
+        val name = f.nameParts.head.toLowerCase(Locale.ROOT)
+        (name, f.arguments.toList) match {
+          case ("to_date", arg :: Nil) => nativeDateBound(arg).map(date => s"CAST($date AS DATE)")
+          case ("current_date", Nil)   => Some("current_date()")
+          case ("date_add" | "date_sub", arg :: (offset: Literal) :: Nil) if offset.dataType == IntegerType =>
+            nativeDateBound(arg).map(date => s"$name($date, ${offset.sql})")
+          case ("least" | "greatest" | "coalesce", args) if args.nonEmpty =>
+            val bounds = args.flatMap(nativeDateBound)
+            if (bounds.size == args.size) Some(s"$name(${bounds.mkString(", ")})") else None
+          case _ => None
+        }
       case _ => None
     }
 
@@ -1072,23 +1082,28 @@ private[spark] object SparkExpressionPrepass {
           case aggregate: Aggregate => expandStructStar(aggregate)
           case _                    =>
         }
-        val lateral = plan match {
-          case gen: Generate if !starInScope =>
-            gen.generator match {
-              case function: UnresolvedGenerator
-                  if function.name == FunctionIdentifier(function.name.funcName) &&
-                    Set("explode", "posexplode", "inline", "stack").contains(
-                      function.name.funcName.toLowerCase(Locale.ROOT)
-                    ) &&
-                    !generators.keysIterator.exists(span => gen.origin.stopIndex.contains(span.end - 1)) =>
-                lateralProjection(gen, function)
-              case _ => None
-            }
-          case _ => None
+        val generatorReplaced = plan match {
+          case gen: Generate => generators.keysIterator.exists(span => gen.origin.stopIndex.contains(span.end - 1))
+          case _             => false
         }
-        lateral match {
-          case Some(edit) => lateralGenerators.update(edit.span, edit)
-          case None       => plan.expressions.foreach(expr => expressions(expr, scope))
+        if (!generatorReplaced) {
+          val lateral = plan match {
+            case gen: Generate if !starInScope =>
+              gen.generator match {
+                case function: UnresolvedGenerator
+                    if function.name == FunctionIdentifier(function.name.funcName) &&
+                      Set("explode", "posexplode", "inline", "stack").contains(
+                        function.name.funcName.toLowerCase(Locale.ROOT)
+                      ) =>
+                  lateralProjection(gen, function)
+                case _ => None
+              }
+            case _ => None
+          }
+          lateral match {
+            case Some(edit) => lateralGenerators.update(edit.span, edit)
+            case None       => plan.expressions.foreach(expr => expressions(expr, scope))
+          }
         }
         plan.children.foreach(child => plans(child, childStar))
         plan.innerChildren.collect { case child: LogicalPlan => child }.foreach(child => plans(child))
