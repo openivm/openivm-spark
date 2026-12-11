@@ -1,13 +1,90 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, IsNotNull}
-import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Filter, LogicalPlan, Project, SubqueryAlias}
-import org.apache.spark.sql.functions.{col, count, sum}
-import org.openivm.spark.common.{CdfChangeBatch, CdfChangePropagation, MvProjectionSource, StagingDeltaView}
+import java.util.concurrent.{Executors, Future}
 
-private[commands] object DistinctLookupPresence {
-  val Enabled = "spark.openivm.refresh.leftJoinLookupPresence.enabled"
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, IsNotNull}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Filter, Join, LogicalPlan, Project, SubqueryAlias, View}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.functions.{col, count, sum}
+import org.apache.spark.sql.openivm.SparkSessionAccess
+import org.apache.spark.sql.types.StringType
+import org.openivm.spark.common.{
+  CdfChangeBatch,
+  CdfChangePropagation,
+  LookupPresenceState,
+  MvProjectionSource,
+  StagingDeltaView
+}
+
+import scala.util.control.NonFatal
+
+private[commands] object DistinctLookupPresence extends Logging {
+  val Enabled       = "spark.openivm.refresh.leftJoinLookupPresence.enabled"
+  val StateEnabled  = "spark.openivm.refresh.leftJoinLookupPresence.state.enabled"
+  val ParallelBuild = "spark.openivm.refresh.leftJoinLookupPresence.state.parallelBuild.enabled"
+
+  private lazy val bootstrapPool = Executors.newSingleThreadExecutor { runnable =>
+    val thread = new Thread(runnable, "openivm-lookup-presence-bootstrap")
+    thread.setDaemon(true)
+    thread
+  }
+  final case class Build(indexes: Int, elapsedMs: Long)
+
+  final case class Lookup(source: String, column: String, version: Long)
+
+  def warmAsync(spark: SparkSession, lookups: Seq[Lookup]): Future[Build] =
+    SparkSessionAccess.submit(spark, bootstrapPool) {
+      val started = System.nanoTime()
+      val indexes = warm(spark, lookups)
+      Build(indexes, (System.nanoTime() - started) / 1000000L)
+    }
+
+  private def snapshotEnabled(spark: SparkSession): Boolean = spark.conf.getOption(Enabled).contains("true")
+  def stateEnabled(spark: SparkSession): Boolean            = spark.conf.getOption(StateEnabled).contains("true")
+  def enabled(spark: SparkSession): Boolean                 = stateEnabled(spark) || snapshotEnabled(spark)
+
+  def lookupColumns(spark: SparkSession, analyzed: LogicalPlan, versions: Map[String, Long]): Seq[Lookup] = try {
+    val parser   = spark.sessionState.sqlParser
+    val resolver = spark.sessionState.conf.resolver
+    val sources  = versions.keysIterator.map(name => parser.parseTableIdentifier(name) -> name).toSeq
+    def id(node: LogicalPlan): Option[TableIdentifier] = node match {
+      case v: View if MvProjectionSource.isProjection(v) => Some(v.desc.identifier)
+      case r: LogicalRelation                            => r.catalogTable.map(_.identifier)
+      case _                                             => None
+    }
+    val lookups = InlineCTE(alwaysInline = true)(analyzed).collect {
+      case join: Join if join.joinType == LeftOuter => join.right
+    }
+    lookups.flatMap { lookup =>
+      for {
+        sourceId <- lookup.collectFirst(Function.unlift(id))
+        source <- sources.collectFirst {
+          case (candidate, name)
+              if resolver(candidate.table, sourceId.table) && candidate.database == sourceId.database =>
+            name
+        }
+        attribute <- key(lookup, id(_).contains(sourceId)) if attribute.dataType == StringType
+      } yield Lookup(source, attribute.name, versions(source))
+    }.distinct
+  } catch {
+    case NonFatal(error) =>
+      logDebug("Could not discover bootstrap lookup keys", error)
+      Seq.empty
+  }
+
+  def warm(spark: SparkSession, lookups: Seq[Lookup]): Int = lookups.count { lookup =>
+    try LookupPresenceState.bootstrap(spark, lookup.source, lookup.column, lookup.version)
+    catch {
+      case NonFatal(error) =>
+        logDebug(s"Could not bootstrap lookup counts for ${lookup.source}", error)
+        false
+    }
+  }
 
   /** One output key, one source column, and no predicates other than key IS NOT NULL. */
   def key(node: LogicalPlan, isSource: LogicalPlan => Boolean): Option[Attribute] = {
@@ -40,7 +117,9 @@ private[commands] object DistinctLookupPresence {
     }
   }
 
-  def transitions(spark: SparkSession, batch: CdfChangeBatch, key: Attribute): DataFrame = {
+  final case class Transitions(rows: DataFrame, fromState: Boolean)
+
+  def transitions(spark: SparkSession, batch: CdfChangeBatch, key: Attribute): Option[Transitions] = {
     val name      = "lookup_key"
     val keyColumn = col("`" + key.name.replace("`", "``") + "`")
     val viewName  = StagingDeltaView.deltaViewName(batch.baseTable)
@@ -51,6 +130,11 @@ private[commands] object DistinctLookupPresence {
       .groupBy(col(name))
       .agg(sum(col("sign")).as("net"))
       .filter(col("net") =!= 0L)
+    if (key.dataType == StringType && stateEnabled(spark)) {
+      val stored = LookupPresenceState.transitions(spark, batch, signed, name, key.name)
+      if (stored.isDefined) return stored.map(Transitions(_, fromState = true))
+    }
+    if (!snapshotEnabled(spark)) return None
     val current = MvProjectionSource
       .read(spark, batch.baseTable, Map("versionAsOf" -> batch.endVersionInclusive.toString))
       .select(keyColumn.as(name))
@@ -59,9 +143,14 @@ private[commands] object DistinctLookupPresence {
       .agg(count("*").as("support"))
     // The old multiplicity is current support minus the signed change.
     // Only the first insertion and the last deletion change DISTINCT's output.
-    signed
-      .join(current, Seq(name), "left_outer")
-      .filter(col("support").isNull || (col("support") === col("net")))
-      .select(col(name).as(key.name))
+    Some(
+      Transitions(
+        signed
+          .join(current, Seq(name), "left_outer")
+          .filter(col("support").isNull || (col("support") === col("net")))
+          .select(col(name).as(key.name)),
+        fromState = false
+      )
+    )
   }
 }

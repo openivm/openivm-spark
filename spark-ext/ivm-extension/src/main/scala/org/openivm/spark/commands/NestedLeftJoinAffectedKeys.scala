@@ -32,7 +32,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       keys: DataFrame,
       compactedLookups: Boolean,
       boundedLookupKeys: Boolean,
-      presenceLookups: Int
+      presenceLookups: Int,
+      indexedLookups: Int
   )
 
   private final case class LookupProbe(
@@ -359,15 +360,18 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     }
 
     var presenceLookups = 0
+    var indexedLookups  = 0
 
     def lookupChanges(node: LogicalPlan, source: String): LogicalPlan = {
       val presence = for {
         batch <- cdfBatches.get(source) if batch.hasBaseline
         key   <- DistinctLookupPresence.key(node, sourceOf(_).contains(source))
+        delta <- DistinctLookupPresence.transitions(spark, batch, key)
       } yield {
-        val rows   = DistinctLookupPresence.transitions(spark, batch, key).queryExecution.analyzed
+        val rows   = delta.rows.queryExecution.analyzed
         val output = node.output.head
         presenceLookups += 1
+        if (delta.fromState) indexedLookups += 1
         Project(
           Seq(
             Alias(rows.output.head, output.name)(
@@ -473,7 +477,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           StreamingDatasetAccess.ofRows(spark, keys),
           compactedLookups.nonEmpty,
           bounded.nonEmpty,
-          presenceLookups
+          presenceLookups,
+          indexedLookups
         )
       )
     }

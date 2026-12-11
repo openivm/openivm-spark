@@ -4379,6 +4379,17 @@ case class CreateMaterializedViewCommand(
     if (createPinnedIdentities.nonEmpty)
       verifyPinnedSourceIdentitiesAtPath(spark, name, createPinnedIdentities)
     var preparedMetadata = Option.empty[MvCatalog.PreparedCreate]
+    val lookupColumns =
+      if (
+        !forceFull && propagation.mode == ChangeFeedMode.Cdf && createPinnedIdentities.isEmpty &&
+        effectiveRefreshType == RefreshTypeCode.SimpleProjection && DistinctLookupPresence.stateEnabled(spark) &&
+        spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false)
+      ) DistinctLookupPresence.lookupColumns(spark, analyzed, watermarksBySource)
+      else Seq.empty
+    val parallelLookupState =
+      lookupColumns.nonEmpty && spark.conf.getOption(DistinctLookupPresence.ParallelBuild).contains("true")
+    val lookupBuild =
+      if (parallelLookupState) Some(DistinctLookupPresence.warmAsync(spark, lookupColumns)) else None
     try {
       // Create the MV and source-dependency shards while CTAS runs, so their
       // fsyncs overlap the data write instead of queueing behind its writeback.
@@ -4535,6 +4546,24 @@ case class CreateMaterializedViewCommand(
           cdfCreateSnapshots.foreach(_.verify(spark))
           if (reusedDeltaPath) CdfCreateSnapshots.verifyRecovered(spark, watermarkProps, qualNames)
           groupedInitial.foreach(_.verifySources(spark))
+          if (lookupColumns.nonEmpty)
+            profile.timeStep("create_lookup_presence", s"parallel=$parallelLookupState") {
+              val count =
+                try {
+                  lookupBuild match {
+                    case Some(task) =>
+                      val built = task.get()
+                      profile.appendStep("create_lookup_presence_background", "", built.elapsedMs)
+                      built.indexes
+                    case None => DistinctLookupPresence.warm(spark, lookupColumns)
+                  }
+                } catch {
+                  case NonFatal(error) =>
+                    logDebug("Could not bootstrap lookup counts", error)
+                    0
+                }
+              profile.appendStep("create_lookup_presence_indexed", s"lookup_count=$count", 0L)
+            }
 
           val (dataTableId, committedProperties) = deltaIdentityAt(spark, dataLocation)
             .filter(_._1.exists(_.nonEmpty))
@@ -4724,6 +4753,7 @@ case class CreateMaterializedViewCommand(
       }
     } catch {
       case t: Throwable =>
+        lookupBuild.foreach(_.cancel(true))
         preparedMetadata.foreach(_.awaitAfter(t))
         if (replaced.isDefined) {
           if (!publicationCommitted && !t.isInstanceOf[SimulatedReplaceCrash])
@@ -8572,17 +8602,19 @@ case class RefreshMaterializedViewCommand(
                 val isCdf = !propagation.requiresDmlInterception
                 val lookupBatches =
                   if (
-                    isCdf && spark.conf.getOption(DistinctLookupPresence.Enabled).contains("true") &&
+                    isCdf && DistinctLookupPresence.enabled(spark) &&
                     !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
                   ) byTable.collect { case (name, Seq(batch: CdfChangeBatch)) if batch.hasBaseline => name -> batch }
                   else Map.empty[String, CdfChangeBatch]
                 var registeredLookupViews = 0
+                var indexedLookupViews    = 0
                 def registerLookupPresence(source: String, key: Attribute): Option[String] =
-                  lookupBatches.get(source).map { batch =>
+                  lookupBatches.get(source).flatMap(DistinctLookupPresence.transitions(spark, _, key)).map { delta =>
                     val view = "openivm_lookup_presence_" + UUID.randomUUID().toString.replace("-", "")
-                    DistinctLookupPresence.transitions(spark, batch, key).createOrReplaceTempView(view)
+                    delta.rows.createOrReplaceTempView(view)
                     tempViewShortNames += view
                     registeredLookupViews += 1
+                    if (delta.fromState) indexedLookupViews += 1
                     quoteCol(view)
                   }
                 for {
@@ -8646,6 +8678,9 @@ case class RefreshMaterializedViewCommand(
                     if (simple.isDefined) registeredLookupViews else nested.fold(0)(_._1.presenceLookups)
                   if (presenceCount > 0)
                     profile.appendStep("left_join_lookup_presence", s"lookup_count=$presenceCount", 0L)
+                  val stateCount = if (simple.isDefined) indexedLookupViews else nested.fold(0)(_._1.indexedLookups)
+                  if (stateCount > 0)
+                    profile.appendStep("left_join_lookup_presence_state", s"lookup_count=$stateCount", 0L)
                   val keys      = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
                   val targetKey = quoteCol(nested.map { case (r, _) => r.targetKey }.getOrElse("openivm_left_key"))
                   val current   = nested.map(_._2).getOrElse(source.body)
