@@ -326,7 +326,8 @@ class OpenIvmCompiler private (
       val initLoad = parseInitialLoadSql(resultDir, req, nativeViewName, restore)
       if (initLoad.nonEmpty && partial.refreshTypeName != "FULL_REFRESH") markers.foreach(_.requireAllSeen())
       markers.foreach(_.clearSeen())
-      val resultSql = restore(OpenIvmCompiler.normalizeNativeViewObjects(partial.sql, nativeViewName, planningViewName))
+      val decodedSql = SparkFunctionShimSql.decodeNativeSparkLiterals(partial.sql)
+      val resultSql  = restore(OpenIvmCompiler.normalizeNativeViewObjects(decodedSql, nativeViewName, planningViewName))
       if (partial.refreshTypeName != "FULL_REFRESH") markers.foreach(_.requireAllSeen())
       partial.copy(
         sql = resultSql,

@@ -137,6 +137,16 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
       include(cast)
   }
 
+  it should "decode only the compiler-marked Spark literals in a mixed SQL statement" in {
+    val native = """SELECT /*openivm:spark-literal*/'it\'s', /*openivm:spark-literal*/'a\\b', 'a\\b',
+                   |  'a/*openivm:spark-literal*/b', `a/*openivm:spark-literal*/b`
+                   |  -- /*openivm:spark-literal*/'leave\'s'""".stripMargin
+    val decoded = """SELECT 'it''s', 'a\b', 'a\\b',
+                    |  'a/*openivm:spark-literal*/b', `a/*openivm:spark-literal*/b`
+                    |  -- /*openivm:spark-literal*/'leave\'s'""".stripMargin
+    SparkFunctionShimSql.decodeNativeSparkLiterals(native) shouldBe decoded
+  }
+
   it should "translate native double quotes without editing Spark identifiers, literals, or comments" in {
     val native = """SELECT "payload$id", `price"2026"`, '"quoted"', "2026$amount" FROM src -- "leave_me" """
     val spark  = """SELECT `payload$id`, `price"2026"`, '"quoted"', `2026$amount` FROM src -- "leave_me" """

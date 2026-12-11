@@ -1115,27 +1115,44 @@ private[compiler] object SparkFunctionShimSql {
     *   `''`                        -> a literal quote (already valid in both
     *                                   dialects; copied through unchanged)
     *
-    * Comments and double-quoted identifiers are left untouched. Only
-    * genuinely Spark-dialect source SQL should be passed to this function —
-    * SQL already emitted by DuckDB (e.g. the "sql" payload from
-    * `openivm_compile_with_facts`, processed by
-    * [[rewriteInlinedSparkShimCalls]]) has no backslash-escape convention and
-    * must NOT be re-scanned here.
+    * Comments and quoted identifiers are left untouched. Use this method for
+    * Spark source SQL and [[decodeNativeSparkLiterals]] for compiled SQL,
+    * which can contain both Spark and DuckDB fragments.
     */
-  def translateSparkStringLiteralEscapes(sql: String): String = {
+  def translateSparkStringLiteralEscapes(sql: String): String = reencodeStringLiterals(sql, markedOnly = false)
+
+  private val SparkLiteralMarker = "/*openivm:spark-literal*/"
+
+  /** The native compiler marks Spark literals before combining them with DuckDB fragments. */
+  def decodeNativeSparkLiterals(sql: String): String =
+    if (sql.contains(SparkLiteralMarker)) reencodeStringLiterals(sql, markedOnly = true) else sql
+
+  private def reencodeStringLiterals(sql: String, markedOnly: Boolean): String = {
     val out = new StringBuilder(sql.length)
     var i   = 0
     while (i < sql.length) {
+      val literalStart = i + SparkLiteralMarker.length
       if (startsLineComment(sql, i)) {
         val end = consumeLineComment(sql, i)
         out ++= sql.substring(i, end)
+        i = end
+      } else if (
+        markedOnly && sql.startsWith(SparkLiteralMarker, i) &&
+        literalStart < sql.length && sql.charAt(literalStart) == '\''
+      ) {
+        val (literal, end) = reencodeSparkSingleQuotedLiteral(sql, literalStart)
+        out ++= literal
         i = end
       } else if (startsBlockComment(sql, i)) {
         val end = consumeBlockComment(sql, i)
         out ++= sql.substring(i, end)
         i = end
-      } else if (sql.charAt(i) == '"') {
-        val end = consumeDoubleQuoted(sql, i)
+      } else if (sql.charAt(i) == '"' || sql.charAt(i) == '`') {
+        val end = if (sql.charAt(i) == '`') consumeBacktickQuoted(sql, i) else consumeDoubleQuoted(sql, i)
+        out ++= sql.substring(i, end)
+        i = end
+      } else if (markedOnly && sql.charAt(i) == '\'') {
+        val end = consumeSingleQuoted(sql, i)
         out ++= sql.substring(i, end)
         i = end
       } else if (sql.charAt(i) == '\'') {
