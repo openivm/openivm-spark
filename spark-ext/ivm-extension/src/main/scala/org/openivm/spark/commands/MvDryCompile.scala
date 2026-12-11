@@ -363,7 +363,8 @@ object MvDryCompile {
             resolvedPins.map(pin => pin.pin.shortName -> pin.operationalSource.deltaLogDataPath).toMap,
           semiJoinPruneEnabled = FeatureGate.semiJoinPruneEnabled(spark),
           fkTermPruneEnabled = FeatureGate.fkTermPruneEnabled(spark),
-          materializeUnpinnedOldSnapshot = true
+          materializeUnpinnedOldSnapshot = true,
+          caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
         )
         .statements
       expressionBridge.markers.requireAllSeen(
