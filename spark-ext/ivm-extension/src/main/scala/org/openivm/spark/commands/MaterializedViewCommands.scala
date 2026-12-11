@@ -9148,7 +9148,20 @@ case class RefreshMaterializedViewCommand(
                             "origin_class=executor_helper;credit_ns=0;credit_reason=analysis" +
                             lineageDetail(Some(0), selectBody, "extract-view-delta-ctas-body@1")
                         ) {
-                          spark.sql(selectBody)
+                          val rows = spark.sql(selectBody)
+                          if (
+                            propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
+                            meta.sourceTables.size == 1 && cdfChangeBatches.size == 1 &&
+                            cdfRebaselineReasons.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+                            executionSnapshotPinsByQualified.isEmpty && AppendOnlyProjection.hasUnionAll(selectBody)
+                          ) {
+                            SharedProjectionUnion
+                              .fromSignedInput(rows, originalAnalyzed, meta.sourceTables.head)
+                              .fold(rows) { shared =>
+                                profile.appendStep("shared_projection_union", "", 0L)
+                                shared
+                              }
+                          } else rows
                         }
                         profile.timeObservedStep(
                           "execute_refresh_fused_setup",
