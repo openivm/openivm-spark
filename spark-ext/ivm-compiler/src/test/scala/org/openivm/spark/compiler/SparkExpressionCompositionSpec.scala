@@ -93,6 +93,7 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     rewritten should include("-- last\n) IS NOT NULL")
     rewritten should include("-- first\n),")
     rewritten should include("-- original filter\n) AND")
+    rewritten should include("struct_pack(__openivm_distinct_count_arg_1 :=")
     CatalystSqlParser.parsePlan(LptsSparkDialect.translate(rewritten))
   }
 
@@ -112,6 +113,18 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     rewritten should not include "COUNT(DISTINCT x, y)"
     rewritten.split("""FILTER \(WHERE""", -1).length shouldBe 3
     CatalystSqlParser.parsePlan(LptsSparkDialect.translate(rewritten))
+  }
+
+  it should "restore the composite DISTINCT struct and its null branch from archived SQL" in {
+    val native = """SELECT count(DISTINCT CASE WHEN keep
+                   |THEN struct_pack("__openivm_distinct_count_arg_1" := a, "__openivm_distinct_count_arg_2" := b)
+                   |ELSE CAST(NULL AS STRUCT(__openivm_distinct_count_arg_1 VARCHAR, __openivm_distinct_count_arg_2 INTEGER))
+                   |END) FROM src""".stripMargin
+    val restored = LptsSparkDialect.translate(native)
+    restored should include("named_struct(")
+    restored should include("ELSE NULL")
+    restored should not include "struct_pack("
+    CatalystSqlParser.parsePlan(restored)
   }
 
   it should "translate native double quotes without editing Spark identifiers, literals, or comments" in {

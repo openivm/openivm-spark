@@ -236,8 +236,9 @@ object LptsSparkDialect {
           SparkFunctionShimSql.rewriteNativeAddCalls(rewriteNativeMicrosecondInterval(rewriteGenerateSeries(casts)))
         )
       )
-      val nativeCalls =
-        SparkFunctionShimSql.restoreNativeOperatorCalls(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
+      val nativeCalls = SparkFunctionShimSql.restoreNativeOperatorCalls(
+        SparkFunctionShimSql.restoreDistinctCountStructs(SparkFunctionShimSql.simplifyNativeNullTupleCasts(intervals))
+      )
       val identifiers = rewriteDoubleQuotedIdentifiers(rewriteErrorFn(rewriteCountStar(nativeCalls)))
       val translated  = rewriteBareBackslashLiterals(rewriteTrimTwoArg(rewriteNativeInfinityAndTrim(identifiers)))
       deduplicateAntiJoinProjectionInputs(

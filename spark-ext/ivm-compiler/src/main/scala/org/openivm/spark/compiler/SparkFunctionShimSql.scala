@@ -521,8 +521,13 @@ private[compiler] object SparkFunctionShimSql {
       }
     }
 
+  private val DistinctCountFieldPrefix = "__openivm_distinct_count_arg_"
+  private val DistinctCountField =
+    raw"""(?i)\s*(?:(["`])$DistinctCountFieldPrefix\d+\1|$DistinctCountFieldPrefix\d+)(?=\s|:=)""".r.pattern
+
   /** DuckDB only accepts one distinct argument. Filter null components outside
-    * the tuple so LPTS can render the aggregate for either refresh policy.
+    * the struct. Fixed field names let LPTS render the typed NULL introduced
+    * when native refresh compilation lowers the filter to a CASE expression.
     */
   def rewriteMultiArgumentDistinctCount(sql: String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
@@ -549,7 +554,9 @@ private[compiler] object SparkFunctionShimSql {
             val predicates = filter.map { case (_, predicate) =>
               s"(${rewriteMultiArgumentDistinctCount(predicate)})"
             }.toSeq ++ args.map(arg => s"($arg) IS NOT NULL")
-            val tuple = args.map(arg => s"($arg)").mkString("row(", ", ", ")")
+            val tuple = args.zipWithIndex
+              .map { case (arg, index) => s"$DistinctCountFieldPrefix${index + 1} := ($arg)" }
+              .mkString("struct_pack(", ", ", ")")
             filter.fold(afterCount)(_._1) ->
               s"count(DISTINCT $tuple) FILTER (WHERE ${predicates.mkString(" AND ")})"
           }
@@ -605,17 +612,33 @@ private[compiler] object SparkFunctionShimSql {
     }
   }
 
-  private val NullTupleCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+TUPLE".r.pattern
+  private def hasDistinctCountFields(sql: String, call: FunctionCall): Boolean =
+    splitTopLevelArgs(sql, call).exists(_.forall { case (start, end) =>
+      DistinctCountField.matcher(sql).region(start, end).lookingAt()
+    })
+
+  def restoreDistinctCountStructs(sql: String): String =
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      parseFunctionCallAt(sql, i, "struct_pack")
+        .filter(call => !hasDotQualifier(sql, i) && hasDistinctCountFields(sql, call))
+        .map(call =>
+          call.closeParen + 1 -> SparkExpressionMarker.restoreStructPacks(sql.substring(i, call.closeParen + 1))
+        )
+    }
+
+  private val NullTupleCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+(TUPLE|STRUCT)".r.pattern
 
   def simplifyNativeNullTupleCasts(sql: String): String = {
     val cast = NullTupleCast.matcher(sql)
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
       if (!hasLeftIdentifierBoundary(sql, i) || !cast.region(i, sql.length).lookingAt()) None
       else
-        parseFunctionCall(sql, cast.end()).flatMap { tuple =>
-          val close = skipTriviaForward(sql, tuple.closeParen + 1, sql.length)
-          if (close < sql.length && sql.charAt(close) == ')') Some(close + 1 -> "NULL") else None
-        }
+        parseFunctionCall(sql, cast.end())
+          .filter(tuple => cast.group(1).equalsIgnoreCase("TUPLE") || hasDistinctCountFields(sql, tuple))
+          .flatMap { tuple =>
+            val close = skipTriviaForward(sql, tuple.closeParen + 1, sql.length)
+            if (close < sql.length && sql.charAt(close) == ')') Some(close + 1 -> "NULL") else None
+          }
     }
   }
 
