@@ -12,7 +12,9 @@
         "commands": [
           "terraform fmt -check -recursive",
           "terraform init -backend=false -input=false",
-          "terraform test"
+          "bash install-module-overrides.sh",
+          "terraform test",
+          "node --test tests/deployment.test.mjs"
         ]
       }
     }
