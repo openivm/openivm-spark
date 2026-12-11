@@ -8621,10 +8621,8 @@ case class RefreshMaterializedViewCommand(
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
                 executionSnapshotPinsByQualified.isEmpty
               ) {
-                def analyzeRepair(query: String): LogicalPlan =
-                  InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
-                lazy val publicRepair = profile.timeStep("left_join_public_analysis") {
-                  analyzeRepair(meta.querySql)
+                lazy val publicRepair = profile.timeStep("left_join_public_plan") {
+                  InlineCTE(alwaysInline = true)(originalAnalyzed)
                 }
                 for {
                   source <- SparkRefreshRewriter.leftJoinRepairSource(rewritten.statements, viewDeltaPath)
@@ -8655,7 +8653,9 @@ case class RefreshMaterializedViewCommand(
                             .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
                             .flatMap { physical =>
                               repair(
-                                profile.timeStep("left_join_physical_analysis") { analyzeRepair(physical) },
+                                profile.timeStep("left_join_physical_analysis") {
+                                  InlineCTE(alwaysInline = true)(spark.sql(physical).queryExecution.analyzed)
+                                },
                                 physicalProjection = true
                               )
                             }
