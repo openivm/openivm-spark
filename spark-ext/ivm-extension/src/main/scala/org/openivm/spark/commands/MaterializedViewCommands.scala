@@ -7521,7 +7521,7 @@ case class RefreshMaterializedViewCommand(
               val query = profile.timeStep("cdf_union_analyze_query") {
                 val bound =
                   if (AppendOnlyProjection.hasUnionAll(meta.querySql))
-                    AppendOnlyProjection.analyzeCdfUnion(spark, physical, currentSourceRelations)
+                    AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, currentSourceRelations)
                   else None
                 bound.foreach(_ => profile.appendStep("cdf_union_reuse_analysis", "", 0L))
                 bound.getOrElse(spark.sql(physical).queryExecution.analyzed)
@@ -7588,7 +7588,11 @@ case class RefreshMaterializedViewCommand(
               val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
               val physical =
                 meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
-              val query  = InlineCTE(alwaysInline = true)(spark.sql(physical).queryExecution.analyzed)
+              val query = profile.timeStep("left_join_typed_query_analysis") {
+                val bound = AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, currentSourceRelations)
+                bound.foreach(_ => profile.appendStep("left_join_typed_reuse_analysis", "", 0L))
+                InlineCTE(alwaysInline = true)(bound.getOrElse(spark.sql(physical).queryExecution.analyzed))
+              }
               val target = spark.read.format("delta").load(meta.location).schema
               if (
                 !query.output.exists(_.name == "openivm_left_key") ||
@@ -7609,13 +7613,14 @@ case class RefreshMaterializedViewCommand(
                   lookupRetractions = sourceDeltaShape.collect { case (s, DeltaShape.General) => s }.toSet,
                   cdfBatches = changed,
                   typedReplacement = true,
-                  prepareChangeViews = () => {
-                    for ((source, batch) <- changed) {
-                      views += StagingDeltaView.deltaViewName(source)
-                      views += "_openivm_cdf_raw_" + source.split("\\.").last
-                      propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
+                  prepareChangeViews = () =>
+                    profile.timeStep("left_join_typed_register_changes") {
+                      for ((source, batch) <- changed) {
+                        views += StagingDeltaView.deltaViewName(source)
+                        views += "_openivm_cdf_raw_" + source.split("\\.").last
+                        propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
+                      }
                     }
-                  }
                 )
               }
             }.recover { case NonFatal(error) =>
