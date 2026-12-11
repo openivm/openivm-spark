@@ -140,7 +140,8 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
   it should "restore archived DISTINCT counts nested inside a filter predicate" in {
     val structType = "STRUCT(__openivm_distinct_count_arg_1 INTEGER, __openivm_distinct_count_arg_2 INTEGER)"
     val pack       = "struct_pack(__openivm_distinct_count_arg_1 := a, __openivm_distinct_count_arg_2 := b)"
-    val inner = s"SELECT count(DISTINCT CASE WHEN keep THEN $pack ELSE CAST(NULL AS $structType) END) FROM inner_src"
+    val inner =
+      s"SELECT count(DISTINCT CASE WHEN `keep(flag` THEN $pack ELSE CAST(NULL AS $structType) END) FROM `inner(src`"
     val native =
       s"SELECT count(DISTINCT CASE WHEN ($inner) > 0 THEN $pack ELSE CAST(NULL AS $structType) END) FROM src"
     val restored = LptsSparkDialect.translate(native)
