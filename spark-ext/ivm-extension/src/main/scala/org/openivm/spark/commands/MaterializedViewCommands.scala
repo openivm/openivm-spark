@@ -10184,15 +10184,15 @@ case class RefreshMaterializedViewCommand(
                   val materializeWindowAffectedKeys =
                     windowCascadeMergeShape.exists(_.affectedStmtIdx.contains(idx))
                   // Under CDF propagation downstream MVs read the target's own change feed, and the
-                  // signed snapshot is recorded for them only under DML interception. The plain
-                  // delete+insert program reads it nowhere after the target write either.
+                  // signed snapshot is recorded for them only under DML interception. A single-pass
+                  // plan with no affected keys also has no target change to propagate.
                   val plainCdfWindowProgram =
                     propagation.requiresMvCdf && windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty &&
                       windowCascadeMergePlan.isEmpty && deferredWindowTargetSql.isEmpty && !windowSuffixSafe &&
                       keyedWindowMerge.isEmpty
                   val skipRedundantCdfWindowCascade =
                     !propagation.requiresDmlInterception &&
-                      (windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) || plainCdfWindowProgram) &&
+                      (windowSinglePassPlan.isDefined || plainCdfWindowProgram) &&
                       idx == windowCascadeCtasIdx &&
                       isRawWindowSnapshotCtas(sql, viewDeltaPath, globalWindowSnapshotTarget)
 

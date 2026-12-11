@@ -135,6 +135,41 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
       mvDataVersion("wspr_noop_downstream") shouldBe downstreamVersion
     }
 
+    it("skips the snapshot when an insert changes the window order values without changing its output") {
+      sql("CREATE TABLE wspr_rank_a(k INT, payload STRING, seq INT) USING DELTA")
+      sql("CREATE TABLE wspr_rank_b(k INT, payload STRING, seq INT) USING DELTA")
+      sql("INSERT INTO wspr_rank_a VALUES (1, 'a', 5), (2, 'c', 10)")
+      sql("INSERT INTO wspr_rank_b VALUES (1, 'b', 9)")
+      val viewSql =
+        "WITH events AS (SELECT * FROM wspr_rank_a UNION ALL SELECT ABS(k) AS k, payload, seq FROM wspr_rank_b), " +
+          "latest AS (SELECT k, payload, MAX(seq) AS latest_seq FROM events GROUP BY k, payload) " +
+          "SELECT k, payload, ROW_NUMBER() OVER (PARTITION BY k ORDER BY latest_seq DESC, payload) AS rn FROM latest"
+      sql(s"CREATE MATERIALIZED VIEW wspr_rank REFRESH POLICY INCREMENTAL STRICT AS $viewSql")
+      val childSql = "SELECT k, payload, rn FROM wspr_rank WHERE rn = 1"
+      sql(s"CREATE MATERIALIZED VIEW wspr_rank_child AS $childSql")
+
+      val targetVersion = mvDataVersion("wspr_rank")
+      val childVersion  = mvDataVersion("wspr_rank_child")
+      sql("INSERT INTO wspr_rank_a VALUES (1, 'a', 6)")
+      sql("INSERT INTO wspr_rank_b VALUES (1, 'b', 11)")
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv("wspr_rank")
+      val steps = RefreshProfileCatalog.scanAll(spark).map(_.detail)
+      steps.exists(_.contains("stmt_kind=window_replace_empty_skipped")) shouldBe true
+      steps.exists(_.contains("stmt_kind=window_target_cdf_cascade_skipped")) shouldBe true
+      steps.exists(_.contains("stmt_kind=view_delta_ctas")) shouldBe false
+      ranNetChangeProbe("wspr_rank") shouldBe false
+      mvDataVersion("wspr_rank") shouldBe targetVersion
+      refreshMv("wspr_rank_child")
+      mvDataVersion("wspr_rank_child") shouldBe childVersion
+
+      sql("INSERT INTO wspr_rank_a VALUES (1, 'a', 12)")
+      refreshMv("wspr_rank")
+      refreshMv("wspr_rank_child")
+      assertMvCorrect("wspr_rank", viewSql)
+      assertMvCorrect("wspr_rank_child", childSql)
+    }
+
     for (changed <- Seq(false, true)) {
       val kind = if (changed) "changed" else "net_zero"
       it(s"handles managed DISTINCT parent CDF [1,1] with $kind public rows") {
