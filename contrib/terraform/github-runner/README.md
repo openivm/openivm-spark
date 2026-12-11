@@ -135,8 +135,9 @@ automatic image promotion or a guarantee against future vulnerabilities.
 
 ## Existing infrastructure: review drift before applying
 
-The existing Terraform root has unrelated drift: Bastion/public-IP replacements,
-NSG rule/association changes, and VMSS identity/tag changes. In particular, the
+The existing Terraform root has unrelated drift: NSG rule/association changes
+and VMSS identity/tag changes. Earlier plans also included Bastion/public-IP
+replacements. In particular, the
 pinned module hardcodes `SystemAssigned`, while the live VMSS also has a
 user-assigned security identity. **Do not apply that plan to refresh an image.**
 A reviewed reconciliation is required before the next full apply; targeting the
@@ -215,6 +216,15 @@ instance uses today's image or a compliant running kernel.
 `Automatic` model upgrades can disrupt all instances simultaneously; the
 module's rolling settings do not turn this into a job-aware drain. Workflow
 concurrency only cancels/schedules workflow runs, not VMSS maintenance.
+
+The root AzureRM provider explicitly disables `roll_instances_when_required`
+and `reimage_on_manual_upgrade`. AzureRM 4.81 otherwise defaults both to `true`
+and can update/reimage instances after a `custom_data` change even in `Manual`
+mode. These safeguards suppress provider-initiated instance operations, not
+Azure's `Automatic` rollout. Neither they nor a no-replacement plan make a model
+apply safe for active jobs. Use the standalone installer for guest servicing;
+do not hide bootstrap changes with `ignore_changes = [custom_data]`.
+
 The wrapper now requires interactive approval of the actual apply plan.
 The earlier `plan` uses a placeholder registration token and is not the same
 plan: each apply mints a fresh token embedded in `custom_data`.
