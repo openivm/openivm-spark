@@ -1,11 +1,14 @@
 package org.openivm.spark.parity
 
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.delta.actions.AddFile
 import org.openivm.spark.common.{
   CdfChangeAvailability,
   CdfChangeBatch,
   BatchVerdict,
   DeltaCommitClassifier,
   DeltaCommitSummaries,
+  DeltaTableVersion,
   FeatureGate,
   MvCatalog,
   RefreshProfileCatalog,
@@ -37,6 +40,14 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
     intercept[Exception] {
       CdfChangeAvailability.unavailableReasons(spark, checks :+ CdfChangeBatch("cpsp_!invalid", 0, 1))
     }
+
+    val log  = DeltaTableVersion.deltaLogOption(spark, "cpsp_b").get
+    val add  = log.getChanges(b0 + 1).next()._2.collectFirst { case a: AddFile => a }.get
+    val file = new Path(log.dataPath, add.path)
+    file.getFileSystem(log.newDeltaHadoopConf()).delete(file, false) shouldBe true
+    val missing = CdfChangeAvailability.unavailableReasons(spark, checks)
+    missing.keySet shouldBe Set("cpsp_b", "missing_baseline")
+    missing("cpsp_b") should include("1 of 1 change data files no longer exist")
   }
 
   it("keeps multi-source refresh incremental and bag-equivalent after the availability preflight") {
