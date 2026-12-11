@@ -2,6 +2,7 @@ import {
   bootstrapContracts,
   cloudInit,
   GuestNotReady,
+  servicingDefaults,
   sha256,
   unitHash,
   validateGuest,
@@ -240,8 +241,10 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
   const guests = await Promise.all(instances.map((i) => p.guest(i.instanceId)));
   for (const guest of guests) validateGuest(guest, repo, o.labels);
   assert(new Set(guests.map((g) => g.name)).size === guests.length, 'Duplicate runner names');
+  const bootstrapSettings = (guest: Guest): string =>
+    JSON.stringify(sort({ ...servicingDefaults, ...guest.config }));
   assert(
-    guests.every((g) => JSON.stringify(g.config) === JSON.stringify(guests[0]!.config)),
+    guests.every((g) => bootstrapSettings(g) === bootstrapSettings(guests[0]!)),
     'Inconsistent guest bootstrap settings',
   );
   const runners = await p.runners();
@@ -264,6 +267,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
   );
   const image = await p.image(model, o.imageVersion);
   const desiredConfig = {
+    ...servicingDefaults,
     ...guests[0]!.config,
     GH_REPO: `https://github.com/${repo}`,
     RUNNER_VERSION: runnerVersion,

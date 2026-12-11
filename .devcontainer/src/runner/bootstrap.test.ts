@@ -7,11 +7,17 @@ import test from 'node:test';
 import {
   cloudInit,
   hardened,
+  legacyHardened,
+  released,
   bootstrapContracts,
+  servicingDefaults,
   sha256,
   guestScript,
   GuestNotReady,
   listenerVersionProbe,
+  validateGuest,
+  type BootstrapConfig,
+  type Guest,
 } from './bootstrap.js';
 import { NativeProviders } from './providers.js';
 import type { Options, RecordState } from './remediation.js';
@@ -37,6 +43,7 @@ test('rendering permits only the fingerprinted safe variant to receive registrat
     () => cloudInit(config, token, legacy),
     (error) => error instanceof Error && !error.message.includes(token),
   );
+  assert.throws(() => cloudInit(config, token, released), /verified/);
   assert.throws(() => cloudInit(config, token, hardened + '\nset -x'), /verified/);
   assert.ok(
     cloudInit({ ...config, RUNNER_VERSION: '2.332.0' }, token).includes('RUNNER_VERSION=2.332.0'),
@@ -44,7 +51,7 @@ test('rendering permits only the fingerprinted safe variant to receive registrat
   assert.throws(() => cloudInit({ ...config, RUNNER_VERSION: '2.330.0' }, token), /verified/);
 });
 
-function runRegistration(status: number) {
+function runRegistration(status: number, script: string) {
   const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
   mkdirSync(root, { recursive: true });
   const token = 'fixture-short-lived-registration-token';
@@ -87,11 +94,13 @@ if(Number(process.env.CONFIG_STATUS)!==0)process.stderr.write('registration fail
 process.exit(Number(process.env.CONFIG_STATUS));
 `,
   );
-  const begin = hardened.indexOf('# Best-effort de-register');
-  const end = hardened.indexOf('echo "Installing runner as systemd service..."');
+  const begin = script.indexOf('# Best-effort de-register');
+  const end = script.includes('# Job hooks')
+    ? script.indexOf('# Job hooks')
+    : script.indexOf('echo "Installing runner as systemd service..."');
   assert.ok(begin > 0 && end > begin);
-  const guard = hardened.slice(hardened.indexOf('set +x'), hardened.indexOf('LOG_FILE='));
-  const program = `${guard}${hardened.slice(begin, end)}
+  const guard = script.slice(script.indexOf('set +x'), script.indexOf('LOG_FILE='));
+  const program = `${guard}${script.slice(begin, end)}
 if [[ -v ACTIONS_RUNNER_INPUT_TOKEN || -v GH_RUNNER_TOKEN ]]; then echo 'credential cleanup failed'; exit 97; fi`;
   const args = ['-x', '-c', program];
   assert.ok(args.every((arg) => !arg.includes(token)));
@@ -160,10 +169,12 @@ if [[ -v ACTIONS_RUNNER_INPUT_TOKEN || -v GH_RUNNER_TOKEN ]]; then echo 'credent
     rmSync(root, { recursive: true, force: true });
   }
 }
-test('guest registration and removal deliver environment input without token argv or inherited xtrace', () =>
-  runRegistration(0));
-test('guest registration failure preserves failure status without token argv, trace or diagnostic leakage', () =>
-  runRegistration(17));
+test('guest registration and removal deliver environment input without token argv or inherited xtrace', () => {
+  for (const script of [legacyHardened, hardened]) runRegistration(0, script);
+});
+test('guest registration failure preserves failure status without token argv, trace or diagnostic leakage', () => {
+  for (const script of [legacyHardened, hardened]) runRegistration(17, script);
+});
 
 test('running version comes only from the live service listener open log, never a newer config log or --version subprocess', () => {
   const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
@@ -212,13 +223,18 @@ print(json.dumps(listener_version(home)))
   }
 });
 
-function metadataProbe(contents?: Buffer): Record<string, unknown> {
+function metadataProbe(
+  contents?: Buffer,
+  settings: BootstrapConfig = config,
+  bootstrap = 'fixture-file',
+  data = 'fixture-file',
+): Record<string, unknown> {
   const root = join(process.cwd(), '.nx', 'test-work', randomUUID());
   mkdirSync(root, { recursive: true });
   const filename = join(root, 'runner.json');
   if (contents) writeFileSync(filename, contents);
   const body = guestScript('azure', '0').split("python3 - <<'PY'\n")[1]!.split('\nPY')[0]!;
-  const env = Object.entries(config)
+  const env = Object.entries({ ...settings, GH_RUNNER_TOKEN: 'fixture-sensitive-token' })
     .map(([key, value]) => `${key}=${value}`)
     .join('\n');
   const source = `
@@ -230,6 +246,13 @@ class ProbePath:
         if self.path.endswith('/actions-runner/.runner'):
             with open(runner_file,encoding=encoding or 'utf-8') as stream: return stream.read()
         if self.path=='/opt/gh-runner/runner.env': return ${JSON.stringify(env)}
+        if self.path=='/opt/gh-runner/bootstrap-github-runner.sh': return ${JSON.stringify(bootstrap)}
+        if self.path=='/var/lib/cloud/instance/user-data.txt': return ${JSON.stringify(data)}
+        if self.path=='/etc/systemd/system/gh-runner-bootstrap.service':
+            data=${JSON.stringify(data)}
+            if data=='fixture-file': return 'fixture-file'
+            unit='      [Unit]'+data.split('      [Unit]')[1].split('\\nruncmd:')[0]
+            return '\\n'.join(line.removeprefix('      ') for line in unit.split('\\n')).strip()+'\\n'
         return 'fixture-file'
     def exists(self): return self.path!='/var/run/reboot-required'
 pathlib.Path=ProbePath
@@ -253,6 +276,22 @@ ${body}`;
     rmSync(root, { recursive: true, force: true });
   }
 }
+test('released guest probe retains default bootstrap settings and fingerprints all redacted user-data', () => {
+  const settings = { ...config, ...servicingDefaults };
+  const data = cloudInit(settings, 'REDACTED', released).replace(
+    'GH_RUNNER_TOKEN=REDACTED',
+    'GH_RUNNER_TOKEN=fixture-sensitive-token',
+  );
+  const frame = metadataProbe(Buffer.from('{"agentId":123}'), settings, released, data);
+  assert.deepEqual(frame.config, settings);
+  // Independently rendered by Terraform from the pinned eefd0017 module with these fixture values.
+  assert.equal(frame.dataHash, '776aadae67f5fd6cb148e8ad721446c177d5bfcf09dff336079b4b263a09cbeb');
+  validateGuest(
+    { id: '0', ...frame } as unknown as Guest,
+    'fixture/repository',
+    config.RUNNER_LABELS,
+  );
+});
 test('actual guest probe reads both UTF-8 and UTF-8-BOM runner settings without zero-ID defaults', () => {
   const json = Buffer.from(JSON.stringify({ agentId: 123, agentName: 'fixture-name' }));
   for (const contents of [json, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), json])]) {

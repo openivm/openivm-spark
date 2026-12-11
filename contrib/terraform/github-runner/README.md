@@ -103,6 +103,10 @@ version and online/idle registration
 are required. The safe bootstrap supplies the newly minted short-lived
 registration token through `ACTIONS_RUNNER_INPUT_TOKEN`, not command arguments.
 Long-lived operator credentials are never sent to guests.
+Known legacy and released-servicing fingerprints may coexist during rollout.
+Rotation installs the pinned servicing defaults on legacy guests and preserves
+them on serviced guests. Unknown, disabled or custom servicing cloud-init
+configurations are refused rather than silently replaced with defaults.
 
 The two recognized GitHub-managed Copilot workflow paths are not paused,
 cancelled or restored. Their queued/in-progress job labels are checked at
@@ -149,6 +153,10 @@ Terraform override there. Repeat this step after any manual `terraform init`
 or module refresh; never rely on an untracked modification to the module cache.
 The root requires an output supplied by the override and verifies its file hash
 against the committed source. Planning fails if that override is missing or stale.
+The installer also substitutes the repo-owned safe-v2 bootstrap, retaining
+servicing hooks while supplying registration tokens through the environment,
+disabling inherited tracing and removing the token after registration. A second
+hash precondition prevents plans from embedding the unmodified upstream bootstrap.
 
 Earlier unprotected plans included identity removal and Bastion/public-IP
 replacements. **Do not apply such a plan to install servicing.** Use the
@@ -321,7 +329,8 @@ providers and the backend disabled. It downloads the pinned module/providers
 but does not connect to Azure or GitHub runner APIs. It checks explicit image
 selection and rejects `latest`, empty values and image URNs, not image
 availability or kernel compliance. Never substitute a real apply for these tests.
-Deployment regression cases also reject missing/stale lifecycle overrides and
+Deployment regression cases also reject missing/stale lifecycle overrides, an
+unprotected bootstrap, and
 unsafe or unreadable live upgrade modes before any token mint or apply.
 
 ## Override VMSS sizing

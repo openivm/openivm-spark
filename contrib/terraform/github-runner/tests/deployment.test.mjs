@@ -101,8 +101,10 @@ test('planning rejects missing and stale policy overrides', () => {
   assert.ok(child, 'Initialize Terraform and install overrides before running tests.');
   const override = resolve(terraformRoot, child.Dir, 'openivm_spark_policy_override.tf');
   const guard = resolve(terraformRoot, child.Dir, 'openivm_spark_policy_guard.tf');
+  const bootstrap = resolve(terraformRoot, child.Dir, 'bootstrap-github-runner.sh');
   const original = readFileSync(override);
   const originalGuard = readFileSync(guard);
+  const originalBootstrap = readFileSync(bootstrap);
   try {
     for (const missing of [true, false]) {
       if (missing) {
@@ -127,8 +129,25 @@ test('planning rejects missing and stale policy overrides', () => {
         missing ? /openivm_spark_policy_sha256/ : /loaded\s+runner policy override does not match/,
       );
     }
+    writeFileSync(override, original);
+    writeFileSync(bootstrap, Buffer.concat([originalBootstrap, Buffer.from('\n')]));
+    const unsafeBootstrap = spawnSync(
+      'terraform',
+      ['test', '-no-color', '-filter=tests/image-selection.tftest.hcl'],
+      {
+        cwd: terraformRoot,
+        encoding: 'utf8',
+        env: process.env,
+      },
+    );
+    assert.notEqual(unsafeBootstrap.status, 0, 'An unprotected bootstrap must fail planning.');
+    assert.match(
+      unsafeBootstrap.stdout + unsafeBootstrap.stderr,
+      /loaded\s+runner bootstrap does not match/,
+    );
   } finally {
     writeFileSync(override, original);
     writeFileSync(guard, originalGuard);
+    writeFileSync(bootstrap, originalBootstrap);
   }
 });

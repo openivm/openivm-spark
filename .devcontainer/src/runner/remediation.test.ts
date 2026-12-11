@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   cloudInit,
   GuestNotReady,
   hardened,
+  legacyHardened,
+  released,
+  servicingContract,
+  servicingDefaults,
   sha256,
   unitHash,
   validateGuest,
@@ -48,9 +53,10 @@ const original = readFileSync(
   new URL('./templates/bootstrap-github-runner.sh', import.meta.url),
   'utf8',
 );
-const makeGuest = (id: string, fresh = false): Guest => {
+const makeGuest = (id: string, fresh = false, script = original): Guest => {
   const settings = {
     ...config,
+    ...(fresh || script === released ? servicingDefaults : {}),
     RUNNER_VERSION: fresh ? '2.332.0' : config.RUNNER_VERSION,
     GH_REPO: fresh ? 'https://github.com/new-owner/example' : config.GH_REPO,
   };
@@ -59,9 +65,9 @@ const makeGuest = (id: string, fresh = false): Guest => {
     name: `runner-${id}`,
     boot: `${fresh ? 'new' : 'old'}-${id}`,
     config: settings,
-    scriptHash: sha256(fresh ? hardened : original),
+    scriptHash: sha256(fresh ? hardened : script),
     unitHash,
-    dataHash: sha256(cloudInit(settings, 'REDACTED', fresh ? hardened : original)),
+    dataHash: sha256(cloudInit(settings, 'REDACTED', fresh ? hardened : script)),
     ready: true,
     kernel: '6.0.0-1-azure',
     packageVersion: '6.0.0-1.1',
@@ -72,7 +78,7 @@ const makeGuest = (id: string, fresh = false): Guest => {
     runningVersion: fresh ? '2.332.0' : '2.331.0',
   };
 };
-function fixture() {
+function fixture(script = original) {
   let changed = false;
   const calls: string[] = [];
   const image = {
@@ -138,7 +144,7 @@ function fixture() {
       })),
     image: async () => ({ ...image, version: '2.0.0' }),
     supportedRunnerVersion: async () => '2.332.0',
-    guest: async (id) => makeGuest(id, changed),
+    guest: async (id) => makeGuest(id, changed, script),
     workflows: async () => structuredClone(workflows),
     verifyPlatformWorkflows: async () => {},
     runs: async () => [],
@@ -203,6 +209,70 @@ test('preview verifies immutable identity and every guest without pausing or tok
   );
   assert.deepEqual(calls, []);
   assert.equal(state.runnerVersion, '2.332.0');
+});
+test('rotation accepts mixed known legacy and released guests and retains pinned servicing with token-safe registration', async () => {
+  for (const script of [legacyHardened, released]) {
+    const { p, state } = fixture(script);
+    const probe = p.guest;
+    p.guest = async (id) => {
+      const guest = await probe(id);
+      return id === '1' && guest.boot.startsWith('old') ? makeGuest(id) : guest;
+    };
+    const patch = p.patch;
+    p.patch = async (model, image, data) => {
+      const rendered = Buffer.from(data, 'base64').toString();
+      const payload = rendered.match(/encoding: gz\+b64\n    content: ([A-Za-z0-9+/=]+)\n/)![1]!;
+      assert.equal(
+        sha256(gunzipSync(Buffer.from(payload, 'base64')).toString()),
+        servicingContract.hash,
+      );
+      assert.ok(rendered.includes('[/bin/bash, /opt/gh-runner/gh-runner-servicing.sh, install]'));
+      assert.ok(rendered.includes('EXTRA_APT_PACKAGES=""\n      JOB_CLEANUP_ENABLED=true'));
+      assert.ok(!rendered.includes('%{'));
+      const bootstrap = Buffer.from(
+        rendered.match(/encoding: b64\n    content: ([A-Za-z0-9+/=]+)\n/)![1]!,
+        'base64',
+      ).toString();
+      assert.equal(bootstrap, hardened);
+      assert.ok(bootstrap.includes('ACTIONS_RUNNER_HOOK_JOB_COMPLETED'));
+      await patch(model, image, data);
+    };
+    await remediate(options, p, state);
+    assert.equal(state.stage, 'complete');
+    assert.equal(state.verified.length, 2);
+  }
+});
+test('disabled, rescheduled and unknown servicing or bootstrap customizations fail before any rotation mutation', async () => {
+  const guest = makeGuest('0', false, released);
+  const data = cloudInit(guest.config, 'REDACTED', released);
+  const payload = data.match(/encoding: gz\+b64\n    content: ([A-Za-z0-9+/=]+)\n/)![1]!;
+  const servicing = gunzipSync(Buffer.from(payload, 'base64')).toString();
+  const changedServicing = (from: string, to: string): string =>
+    data.replace(payload, gzipSync(servicing.replace(from, to)).toString('base64'));
+  for (const altered of [
+    changedServicing('ENABLED="true"', 'ENABLED="false"'),
+    changedServicing('START_TIME="03:00"', 'START_TIME="04:00"'),
+    changedServicing('MAX_WAIT_MINUTES="240"', 'MAX_WAIT_MINUTES="120"'),
+    data.replace(', install]', ', run]'),
+    data + '\n# unknown customization\n',
+  ]) {
+    const { p, state, calls } = fixture(released);
+    p.guest = async (id) => ({ ...makeGuest(id, false, released), dataHash: sha256(altered) });
+    await assert.rejects(
+      remediate(options, p, state),
+      /Unknown bootstrap.*will not be overwritten/,
+    );
+    assert.deepEqual(calls, []);
+  }
+  for (const config of [
+    { ...guest.config, JOB_CLEANUP_ENABLED: 'false' },
+    { ...guest.config, EXTRA_APT_PACKAGES: '"custom-package"' },
+  ]) {
+    const { p, state, calls } = fixture(released);
+    p.guest = async (id) => ({ ...makeGuest(id, false, released), config });
+    await assert.rejects(remediate(options, p, state), /custom settings will not be overwritten/);
+    assert.deepEqual(calls, []);
+  }
 });
 test('supported runner selector validates exact official release provenance and numeric version ordering', () => {
   const download = (version: string) => ({
@@ -924,6 +994,8 @@ function withExactVersion(instance: Instance, exactVersion: string): Instance {
 }
 function legacyAfterReboot(id: string): Guest {
   const guest = makeGuest(id, true);
+  delete guest.config.EXTRA_APT_PACKAGES;
+  delete guest.config.JOB_CLEANUP_ENABLED;
   guest.config.RUNNER_VERSION = '2.331.0';
   guest.runningVersion = '2.331.0';
   return {
