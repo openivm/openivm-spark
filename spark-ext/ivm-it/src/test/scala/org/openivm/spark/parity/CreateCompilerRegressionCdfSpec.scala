@@ -134,8 +134,8 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
 
   it("stages INSERT values by position through commented and inferred CTE headers") {
     val inputs = Seq(
-      "commented"    -> "WITH /* stage */ incoming (b, a) AS (SELECT 1, 2)",
-      "inferred"     -> "WITH incoming AS (SELECT 1 AS b, 2 AS a)",
+      "commented" -> "WITH /* stage */ incoming (b, a) AS (SELECT 1, 2)",
+      "inferred"  -> "WITH incoming AS (SELECT 1 AS b, 2 AS a)",
       "intermediate" -> ("WITH p AS (SELECT 0), /* stage */ q(x, x, X_1) AS (SELECT 1, 99, 2), " +
         "incoming AS (SELECT x, X_1 FROM q)")
     )

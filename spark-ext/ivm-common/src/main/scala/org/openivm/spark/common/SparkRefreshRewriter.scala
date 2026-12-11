@@ -5056,7 +5056,7 @@ object SparkRefreshRewriter {
     val cteHeader = ("(?is)(" + SqlColumnIdentifier + """)\s*+(?:\((""" + SqlColumnList +
       """)\)\s*+)?AS\b\s*+(?:(?:NOT\s+)?MATERIALIZED\s++)?\(""").r.pattern.matcher(code)
     val columnToken = SqlColumnIdentifier.r.pattern.matcher(code)
-    val headers = scala.collection.mutable.ArrayBuffer.empty[CteHeader]
+    val headers     = scala.collection.mutable.ArrayBuffer.empty[CteHeader]
     scanSql(code) { (offset, c, depth) =>
       if ((c == 'W' || c == 'w') && startsWithSqlKeyword(code, offset, "WITH")) {
         var next = skipWhitespace(code, offset + 4)
