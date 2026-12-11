@@ -3088,7 +3088,8 @@ private[commands] object MvCommandHelper {
           },
           sourceQualifiedNames = shortToQual,
           sourceSnapshotPins = sourceSnapshotPins,
-          sourceSnapshotPinnedPaths = sourceSnapshotPinnedPaths
+          sourceSnapshotPinnedPaths = sourceSnapshotPinnedPaths,
+          caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
         )
         rewritten.statements.size > 1
       } catch { case _: Throwable => false }
@@ -8091,7 +8092,8 @@ case class RefreshMaterializedViewCommand(
                          else Seq.empty) ++
                         Seq(RewriteLineage.RewriteRule("expression-marker-restore", "1", RewriteLineage.Unknown))
                     )
-                  else None
+                  else None,
+                caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
               )
             }
           }

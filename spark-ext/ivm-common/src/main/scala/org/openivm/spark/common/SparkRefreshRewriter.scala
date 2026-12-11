@@ -1188,6 +1188,7 @@ object SparkRefreshRewriter {
     *                         Required when pragma-gated recompute cascade emits an
     *                         `openivm_old_<view>` snapshot that must stay pinned to
     *                         the pre-refresh MV contents.
+    * @param caseSensitive    Spark session name resolution for CTE names and aliases.
     */
   def rewrite(
       compiledSql: String,
@@ -1212,7 +1213,8 @@ object SparkRefreshRewriter {
       lineageCapture: Option[RewriteLineage.Capture] = None,
       lineagePostProcessRules: Option[Seq[RewriteLineage.RewriteRule]] = None,
       reusePublishedSnapshotForCascade: Boolean = true,
-      materializeUnpinnedOldSnapshot: Boolean = false
+      materializeUnpinnedOldSnapshot: Boolean = false,
+      caseSensitive: Boolean = false
   ): RewrittenRefresh = {
     val _                      = sourceTempViews // reserved for future passes
     val materializeOldSnapshot = materializeUnpinnedOldSnapshot && mvVersionBeforeRefresh.isEmpty
@@ -1288,7 +1290,8 @@ object SparkRefreshRewriter {
                   fkRelations,
                   sourceSnapshotVersions ++ sourceSnapshotAdvanceOldVersions,
                   sourceSnapshotAdvanceOldVersions.keySet,
-                  sourceSnapshotRelations
+                  sourceSnapshotRelations,
+                  caseSensitive
                 )
               } else {
                 rewriteAdditionalViewDeltaInsert(stmt, viewLogicalName, inputPath)
@@ -1951,17 +1954,18 @@ object SparkRefreshRewriter {
       fkRelations: Seq[ForeignKeyRelation],
       sourceSnapshotVersions: Map[String, Long],
       advancingPinnedSources: Set[String],
-      sourceSnapshotRelations: Map[String, String]
+      sourceSnapshotRelations: Map[String, String],
+      caseSensitive: Boolean
   ): String = {
     var s = stmt
     s = pruneUnchangedDeltaUnionTerms(s, deltaShape)
     s = pruneFkRedundantDeltaUnionTerms(s, deltaShape, semiJoinPruneEnabled && fkTermPruneEnabled, fkRelations)
     s = semiJoinPruneFullSourceCtes(s, deltaShape, semiJoinPruneEnabled)
-    s = deduplicateCteColumnAliases(s)
+    s = deduplicateCteColumnAliases(s, caseSensitive)
     s = stripTimestampPredicate(s)
     s = rewriteRegularOldStateUnions(s, sourceSnapshotVersions, advancingPinnedSources, sourceSnapshotRelations)
     s = rewriteMemoryMainPrefix(s)
-    s = rewriteInsertToCtas(s, viewLogicalName, viewDeltaPath)
+    s = rewriteInsertToCtas(s, viewLogicalName, viewDeltaPath, caseSensitive)
     s = rewriteInsertNoColumnListToCtas(s, viewLogicalName, viewDeltaPath)
     s
   }
@@ -3173,7 +3177,8 @@ object SparkRefreshRewriter {
   private[common] def rewriteInsertToCtas(
       stmt: String,
       viewLogicalName: String,
-      viewDeltaPath: String
+      viewDeltaPath: String,
+      caseSensitive: Boolean = false
   ): String = {
     val insertRe = ("(?is)\\bINSERT\\s+INTO\\s+(?:`?openivm_delta_" +
       java.util.regex.Pattern.quote(viewLogicalName) +
@@ -3187,9 +3192,12 @@ object SparkRefreshRewriter {
         val lastCteName = m.group(2).trim
         val ctePrefix   = stmt.substring(0, m.start).trim
 
+        val name = unquoteSqlIdentifier(lastCteName)
         val cteCols = cteHeaders(ctePrefix)
-          .find(header => header.depth == 0 && header.name.equalsIgnoreCase(unquoteSqlIdentifier(lastCteName)))
-          .map(header => splitTopLevelCsv(ctePrefix.substring(header.columnsStart, header.columnsEnd)))
+          .find { header =>
+            header.depth == 0 && (if (caseSensitive) header.name == name else header.name.equalsIgnoreCase(name))
+          }
+          .map(_.columns.map(_.token))
           .filter(_.size == insertCols.size)
         val select = cteCols match {
           case Some(columns) =>
@@ -5030,44 +5038,60 @@ object SparkRefreshRewriter {
     * The renamed copies are never referenced by downstream CTEs, so renaming
     * them is safe.
     */
-  private[common] def deduplicateCteColumnAliases(sql: String): String = {
+  private[common] def deduplicateCteColumnAliases(sql: String, caseSensitive: Boolean = false): String = {
     val replacements = cteHeaders(sql).flatMap { header =>
-      val original = splitTopLevelCsv(sql.substring(header.columnsStart, header.columnsEnd))
-      val renamed  = uniqueCteColumnAliases(original)
-      if (renamed == original) None
-      else Some((header.columnsStart, header.columnsEnd, renamed.mkString(", ")))
+      val renamed = uniqueCteColumnAliases(header.columns.map(_.token), caseSensitive)
+      header.columns.zip(renamed).collect {
+        case (column, alias) if alias != column.token => (column.start, column.end, alias)
+      }
     }
     replaceSqlRanges(sql, replacements.sortBy(_._1))
   }
 
-  private final case class CteHeader(name: String, depth: Int, columnsStart: Int, columnsEnd: Int)
+  private final case class CteColumn(token: String, start: Int, end: Int)
+  private final case class CteHeader(name: String, depth: Int, columns: Seq[CteColumn])
 
   private def cteHeaders(sql: String): Seq[CteHeader] = {
+    val code = maskSqlComments(sql)
     val cteHeader = ("(?is)(" + SqlColumnIdentifier + """)\s*+(?:\((""" + SqlColumnList +
-      """)\)\s*+)?AS\b\s*+(?:(?:NOT\s+)?MATERIALIZED\s++)?\(""").r.pattern.matcher(sql)
+      """)\)\s*+)?AS\b\s*+(?:(?:NOT\s+)?MATERIALIZED\s++)?\(""").r.pattern.matcher(code)
+    val columnToken = SqlColumnIdentifier.r.pattern.matcher(code)
     val headers = scala.collection.mutable.ArrayBuffer.empty[CteHeader]
-    scanSql(sql) { (offset, c, depth) =>
-      if ((c == 'W' || c == 'w') && startsWithSqlKeyword(sql, offset, "WITH")) {
-        var next = skipWhitespace(sql, offset + 4)
-        if (startsWithSqlKeyword(sql, next, "RECURSIVE"))
-          next = skipWhitespace(sql, next + "RECURSIVE".length)
-        while (next < sql.length && cteHeader.region(next, sql.length).lookingAt()) {
-          if (cteHeader.start(2) >= 0)
-            headers += CteHeader(
-              unquoteSqlIdentifier(cteHeader.group(1)),
-              depth,
-              cteHeader.start(2),
-              cteHeader.end(2)
-            )
-          val bodyEnd   = findMatchingCloseParen(sql, cteHeader.end() - 1)
-          val separator = if (bodyEnd < 0) sql.length else skipWhitespace(sql, bodyEnd + 1)
+    scanSql(code) { (offset, c, depth) =>
+      if ((c == 'W' || c == 'w') && startsWithSqlKeyword(code, offset, "WITH")) {
+        var next = skipWhitespace(code, offset + 4)
+        if (startsWithSqlKeyword(code, next, "RECURSIVE"))
+          next = skipWhitespace(code, next + "RECURSIVE".length)
+        while (next < code.length && cteHeader.region(next, code.length).lookingAt()) {
+          if (cteHeader.start(2) >= 0) {
+            columnToken.region(cteHeader.start(2), cteHeader.end(2))
+            val columns = Vector.newBuilder[CteColumn]
+            while (columnToken.find())
+              columns += CteColumn(columnToken.group(), columnToken.start(), columnToken.end())
+            headers += CteHeader(unquoteSqlIdentifier(cteHeader.group(1)), depth, columns.result())
+          }
+          val bodyEnd   = findMatchingCloseParen(code, cteHeader.end() - 1)
+          val separator = if (bodyEnd < 0) code.length else skipWhitespace(code, bodyEnd + 1)
           next =
-            if (separator < sql.length && sql.charAt(separator) == ',') skipWhitespace(sql, separator + 1)
-            else sql.length
+            if (separator < code.length && code.charAt(separator) == ',') skipWhitespace(code, separator + 1)
+            else code.length
         }
       }
     }
     headers.toVector
+  }
+
+  // Keep the original offsets so that only renamed alias tokens are replaced.
+  private def maskSqlComments(sql: String): String = {
+    if (!sql.contains("/*") && !sql.contains("--")) return sql
+    val masked = sql.toCharArray
+    scanSql(sql) { (offset, c, _) =>
+      if (c == '-' && sql.startsWith("--", offset))
+        java.util.Arrays.fill(masked, offset, consumeSqlLineComment(sql, offset), ' ')
+      else if (c == '/' && sql.startsWith("/*", offset))
+        java.util.Arrays.fill(masked, offset, consumeSqlBlockComment(sql, offset), ' ')
+    }
+    new String(masked)
   }
 
   private def unquoteSqlIdentifier(token: String): String =
@@ -5075,10 +5099,11 @@ object SparkRefreshRewriter {
     else if (token.startsWith("\"")) token.substring(1, token.length - 1).replace("\"\"", "\"")
     else token
 
-  private def uniqueCteColumnAliases(columns: Seq[String]): Seq[String] = {
+  private def uniqueCteColumnAliases(columns: Seq[String], caseSensitive: Boolean): Seq[String] = {
+    val ordering   = if (caseSensitive) java.util.Comparator.naturalOrder[String]() else String.CASE_INSENSITIVE_ORDER
     val names      = columns.map(unquoteSqlIdentifier)
-    val used       = new java.util.TreeSet[String](String.CASE_INSENSITIVE_ORDER)
-    val nextSuffix = new java.util.TreeMap[String, Int](String.CASE_INSENSITIVE_ORDER)
+    val used       = new java.util.TreeSet[String](ordering)
+    val nextSuffix = new java.util.TreeMap[String, Int](ordering)
     names.foreach(used.add)
     columns.zip(names).map { case (token, column) =>
       if (!nextSuffix.containsKey(column)) {

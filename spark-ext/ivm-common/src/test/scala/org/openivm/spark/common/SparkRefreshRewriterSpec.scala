@@ -1213,6 +1213,17 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       val query = "WITH q (x, x, X_1, `X`) AS (SELECT 1, 2, 3, 4) SELECT X_1 FROM q"
       SparkRefreshRewriter.deduplicateCteColumnAliases(query) shouldBe
         query.replace("(x, x, X_1, `X`)", "(x, x_2, X_1, `X_3`)")
+      SparkRefreshRewriter.deduplicateCteColumnAliases(query, caseSensitive = true) shouldBe
+        query.replace("(x, x, X_1, `X`)", "(x, x_1, X_1, `X`)")
+    }
+
+    it("finds duplicate aliases across SQL comments and preserves the comments") {
+      val query = """WITH /* first */ p AS (SELECT 0) /* before comma */, -- next CTE
+                    |/* outer /* nested */ comment */ q /* columns */ (x, /* alias */ x) /* before AS */
+                    |AS /* body */ (SELECT 1, 2), incoming AS (SELECT x FROM q)
+                    |SELECT * FROM incoming""".stripMargin
+      SparkRefreshRewriter.deduplicateCteColumnAliases(query) shouldBe
+        query.replace("/* alias */ x)", "/* alias */ x_1)")
     }
 
     it("preserves delimited SIMPLE_PROJECTION columns in the staging CTAS, net view, and delete MERGE") {

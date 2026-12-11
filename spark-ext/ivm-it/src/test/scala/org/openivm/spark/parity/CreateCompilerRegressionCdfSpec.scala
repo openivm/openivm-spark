@@ -132,10 +132,12 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
       }
   }
 
-  it("stages INSERT values by position when the final CTE header cannot supply aliases") {
+  it("stages INSERT values by position through commented and inferred CTE headers") {
     val inputs = Seq(
-      "commented" -> "WITH /* stage */ incoming (b, a) AS (SELECT 1, 2)",
-      "inferred"  -> "WITH incoming AS (SELECT 1 AS b, 2 AS a)"
+      "commented"    -> "WITH /* stage */ incoming (b, a) AS (SELECT 1, 2)",
+      "inferred"     -> "WITH incoming AS (SELECT 1 AS b, 2 AS a)",
+      "intermediate" -> ("WITH p AS (SELECT 0), /* stage */ q(x, x, X_1) AS (SELECT 1, 99, 2), " +
+        "incoming AS (SELECT x, X_1 FROM q)")
     )
     inputs.foreach { case (suffix, input) =>
       val path = new File(warehouseDir, s"positional-stage-$suffix").getAbsolutePath
@@ -153,6 +155,31 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
       rows.columns.toSeq shouldBe Seq("a", "b")
       rows.collect().toSeq shouldBe Seq(Row(1, 2))
     }
+  }
+
+  it("stages CTEs with distinct case-sensitive aliases") {
+    val confKey  = "spark.sql.caseSensitive"
+    val previous = spark.conf.get(confKey)
+    val path     = new File(warehouseDir, "case-sensitive-stage").getAbsolutePath
+    val compiled = "WITH q(x, X) AS (SELECT 1, 2), incoming AS (SELECT x, X FROM q) " +
+      "INSERT INTO openivm_delta_case_stage (a, b) SELECT * FROM incoming"
+    try {
+      spark.conf.set(confKey, "true")
+      val rewritten = SparkRefreshRewriter.rewrite(
+        compiledSql = compiled,
+        mvName = TableIdentifier("case_stage"),
+        mvLocation = path,
+        viewLogicalName = "case_stage",
+        sourceTempViews = Map.empty,
+        viewDeltaPath = path,
+        caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+      )
+      rewritten.statements should have size 1
+      spark.sql(rewritten.statements.head)
+      val rows = spark.read.format("delta").load(path)
+      rows.columns.toSeq shouldBe Seq("a", "b")
+      rows.collect().toSeq shouldBe Seq(Row(1, 2))
+    } finally spark.conf.set(confKey, previous)
   }
 
   it("uses the fallback for an invalid date in a lateral generator under ANSI mode") {
