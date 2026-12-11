@@ -27,6 +27,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Filter,
@@ -8565,18 +8566,23 @@ case class RefreshMaterializedViewCommand(
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
                 executionSnapshotPinsByQualified.isEmpty
               ) {
+                def analyzeRepair(query: String): LogicalPlan =
+                  InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+                lazy val publicRepair = profile.timeStep("left_join_public_analysis") {
+                  analyzeRepair(meta.querySql)
+                }
                 for {
                   source <- SparkRefreshRewriter.leftJoinRepairSource(rewritten.statements, viewDeltaPath)
-                  simple = LeftJoinAffectedKeys.query(spark, meta.querySql, meta.sourceTables, byTable.keySet, source)
+                  simple = LeftJoinAffectedKeys.query(spark, publicRepair, meta.sourceTables, byTable.keySet, source)
                   nested =
                     if (simple.isEmpty) {
                       val isCdf       = !propagation.requiresDmlInterception
                       val retractions = sourceDeltaShape.collect { case (source, DeltaShape.General) => source }.toSet
-                      def repair(query: String, physicalProjection: Boolean) =
+                      def repair(analyzed: => LogicalPlan, physicalProjection: Boolean) =
                         NestedLeftJoinAffectedKeys
                           .derive(
                             spark,
-                            query,
+                            analyzed,
                             meta.sourceTables,
                             byTable.keySet,
                             source,
@@ -8585,14 +8591,19 @@ case class RefreshMaterializedViewCommand(
                             physicalProjection
                           )
                           .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
-                      repair(meta.querySql, physicalProjection = false).orElse {
+                      repair(publicRepair, physicalProjection = false).orElse {
                         if (
                           isCdf && source.lineage.nonEmpty &&
                           spark.sparkContext.getConf.getBoolean(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled, false)
                         )
                           meta.properties
                             .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
-                            .flatMap(repair(_, physicalProjection = true))
+                            .flatMap { physical =>
+                              repair(
+                                profile.timeStep("left_join_physical_analysis") { analyzeRepair(physical) },
+                                physicalProjection = true
+                              )
+                            }
                         else None
                       }
                     } else None
