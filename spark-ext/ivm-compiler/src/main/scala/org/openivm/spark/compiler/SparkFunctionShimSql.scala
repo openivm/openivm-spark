@@ -950,20 +950,18 @@ private[compiler] object SparkFunctionShimSql {
       }
     }
 
-  private[compiler] def restoreStructMaxBy(sql: String): String =
+  private[compiler] def restoreArgExtrema(sql: String): String =
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      parseFunctionCallAt(sql, i, "arg_max").flatMap { call =>
-        splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
-          val structs = ranges.map { case (start, end) => sql.substring(start, end).trim }
-          if (
-            structs.exists(arg =>
-              arg.nonEmpty && parseFunctionCallAt(arg, 0, "struct_pack").exists(_.closeParen == arg.length - 1)
-            )
-          )
-            Some(
-              (call.closeParen + 1, s"max_by(${structs.map(SparkExpressionMarker.restoreStructPacks).mkString(", ")})")
-            )
-          else None
+      val call = parseFunctionCallAt(sql, i, "arg_min")
+        .map(_ -> "min_by")
+        .orElse(parseFunctionCallAt(sql, i, "arg_max").map(_ -> "max_by"))
+      call.filterNot(_ => hasDotQualifier(sql, i)).flatMap { case (extremum, function) =>
+        splitTopLevelArgs(sql, extremum).filter(_.size == 2).map { ranges =>
+          val args = ranges.map { case (start, end) =>
+            val arg = sql.substring(start, end).trim
+            restoreArgExtrema(SparkExpressionMarker.restoreStructPacks(arg))
+          }
+          (extremum.closeParen + 1) -> s"$function(${args.mkString(", ")})"
         }
       }
     }

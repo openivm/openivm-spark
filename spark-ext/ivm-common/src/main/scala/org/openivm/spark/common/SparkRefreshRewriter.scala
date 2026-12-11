@@ -1929,7 +1929,7 @@ object SparkRefreshRewriter {
       StatementKind.PartitionScopedInsert
     } else if (
       upper.contains(s"INSERT INTO OPENIVM_DATA_${viewLogicalName.toUpperCase}") &&
-      upper.contains("MEMORY.MAIN.")
+      MemoryMainRefs.containsReference(stmt)
     ) {
       // Full-recompute INSERT for non-additive aggregates (MIN/MAX) and GROUP_RECOMPUTE
       // statement D: reads from live source. The presence of `memory.main.` distinguishes

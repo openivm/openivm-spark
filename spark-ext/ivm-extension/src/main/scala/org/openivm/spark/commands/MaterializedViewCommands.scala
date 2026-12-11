@@ -59,6 +59,7 @@ import org.apache.spark.sql.types.{
   IntegerType,
   LongType,
   MapType,
+  NullType,
   ShortType,
   StringType,
   StructField,
@@ -8263,6 +8264,41 @@ case class RefreshMaterializedViewCommand(
               path == viewDeltaPath || rewritten.aggregateInputPath.contains(path) || recomputeSnapshotPaths.contains(
                 path
               )
+            val bareNullProjection = "(?i)(?:\\bSELECT\\s+|,\\s*)NULL\\s*(?=,|AS\\b|FROM\\b)".r
+            lazy val targetStageTypes = spark
+              .table(sqlIdent(mergeTargetId))
+              .schema
+              .fields
+              .map { field =>
+                field.name -> field.dataType
+              }
+              .toMap
+            // A scalar aggregate can leave derived outputs blank in its raw stage. The
+            // signed old/new rows appended later carry the backing table's actual types.
+            def typeScalarDeltaStage(sql: String): Option[String] = {
+              if (meta.refreshType != RefreshTypeCode.SimpleAggregate) return None
+              SparkRefreshRewriter
+                .extractViewDeltaCtasBody(sql, viewDeltaPath)
+                .filter(body => bareNullProjection.findFirstIn(body).nonEmpty)
+                .flatMap { body =>
+                  val fields = spark.sql(body).schema.fields
+                  val casts = fields.collect {
+                    case field if field.dataType == NullType && targetStageTypes.contains(field.name) =>
+                      field.name -> targetStageTypes(field.name)
+                  }.toMap
+                  if (casts.isEmpty) None
+                  else {
+                    val projection = fields
+                      .map { field =>
+                        val col = quoteCol(field.name)
+                        casts.get(field.name).fold(col)(tpe => s"CAST($col AS ${tpe.sql}) AS $col")
+                      }
+                      .mkString(", ")
+                    val prefix = SparkRefreshRewriter.stripExecutionMarker(sql).trim.stripSuffix(body)
+                    Some(s"${prefix}SELECT $projection FROM ($body) openivm_typed_delta")
+                  }
+                }
+            }
             def executeSqlAt(
                 sql: String,
                 stmtIdx: Int,
@@ -8280,20 +8316,23 @@ case class RefreshMaterializedViewCommand(
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1"
             ): Array[Row] = {
+              val typedSql = typeScalarDeltaStage(plannedSql)
+              val stageSql = typedSql.getOrElse(plannedSql)
               val mappedSql = SparkRefreshRewriter.scratchDeltaCtasWithColumnMapping(
-                plannedSql,
+                stageSql,
                 ownsScratchPath,
                 scratchColumnMapping
               )
-              val sql = mappedSql.getOrElse(plannedSql)
+              val sql = mappedSql.getOrElse(stageSql)
               advanceStmtCounterPast(stmtIdx)
               val kind   = RefreshPerf.classify(sql, viewDeltaPath)
               val origin = "origin_class=unknown;credit_reason=unverified_mixed_interval"
               val lineage =
                 if (fusedAggregateSources.nonEmpty) fusedAggregateLineageDetail(fusedAggregateSources, sql)
                 else {
-                  val mappingRule = mappedSql.toSeq.map(_ => "delta-stage-column-mapping@1")
-                  lineageDetail(sourceIndex, sql, sourceDispatchRule, extraRules = mappingRule)
+                  val stageRules = typedSql.toSeq.map(_ => "scalar-delta-placeholder-types@1") ++
+                    mappedSql.toSeq.map(_ => "delta-stage-column-mapping@1")
+                  lineageDetail(sourceIndex, sql, sourceDispatchRule, extraRules = stageRules)
                 }
               val sqlBytes = sql.length
               val qOrder   = qlogOrder.getAndIncrement()

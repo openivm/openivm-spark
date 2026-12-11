@@ -225,7 +225,7 @@ object LptsSparkDialect {
     }
     // Struct restoration reads the decoded names to construct Spark field-name literals.
     val structs = SparkFunctionShimSql.restoreStructAggregateInputs(
-      SparkFunctionShimSql.restoreStructMaxBy(SparkFunctionShimSql.restoreDistinctCountStructs(offsets))
+      SparkFunctionShimSql.restoreArgExtrema(SparkFunctionShimSql.restoreDistinctCountStructs(offsets))
     )
     val functions = preserveDelimitedNames(structs) { input =>
       rewriteTimestampWithTimeZone(rewriteSparkFunctionInlinings(rewriteToTimestampDoubleCast(input)))

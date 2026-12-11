@@ -31,6 +31,8 @@ object MemoryMainRefs {
   private val Ref =
     """(?i)(?<![A-Za-z0-9_.`])(?:`?memory`?\s*+\.\s*+`?main`?\s*+\.\s*+`?([A-Za-z0-9_]++)`?)""".r
 
+  private[common] def containsReference(sql: String): Boolean = Ref.findFirstIn(sql).isDefined
+
   /** Replace every `memory.main.<identifier>` reference in `sql` with
     * `replacement(<identifier>)`. The identifier is passed exactly as written;
     * callers that key their maps case-insensitively must fold it themselves.
