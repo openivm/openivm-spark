@@ -367,4 +367,27 @@ Or read `ssh_via_bastion_hint` / `tunnel_via_bastion_hint` from `terraform apply
 
 ## Bump pinned module
 
-Edit `?ref=<SHA>` in `main.tf`, then `deploy-gh-runner.sh plan`.
+Treat the module pin and rotation fingerprints as one versioned contract. Select
+a validated immutable release, update `?ref=<SHA>` in `main.tf` and the standalone
+installer link above together, and retain the approved image and servicing settings.
+
+Render the release's cloud-init and standalone installer in an isolated,
+resource-free scratch root. Compare their payload bytes and hashes with the local
+rotation templates and pinned servicing script. If they change, update
+`.devcontainer/src/runner/templates/`, fingerprint validation and regression cases
+together, retaining supported older fingerprints rather than accepting unknown
+customization. Keep the installer-selected safe bootstrap and root-selected hash
+in sync; preserve credential handling and mount-safe cleanup.
+
+From the repository devcontainer, run:
+
+```bash
+npx --no-install nx run-many -t unit,typecheck,lint -p devcontainer --skip-nx-cache
+npx --no-install nx run github-runner:test
+```
+
+Then run `contrib/deploy-gh-runner.sh plan` in the authenticated deployment layer.
+Review the installed guard/bootstrap hashes and protected plan before deployment;
+a successful Terraform plan alone does not prove that rotation admits newly
+provisioned guests. Follow the canary and guest-health procedure above for a new
+servicing release.
