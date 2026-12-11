@@ -1310,15 +1310,15 @@ object SparkRefreshRewriter {
               viewLogicalName,
               mvName,
               mvLocation,
-              viewDeltaPath,
+              inputPath,
               mvVersionBeforeRefresh
             )
           case StatementKind.ScalarUpdate =>
-            Seq(rewriteScalarUpdate(stmt, viewLogicalName, mvName, viewDeltaPath))
+            Seq(rewriteScalarUpdate(stmt, viewLogicalName, mvName, inputPath))
           case StatementKind.ScalarDeleteMv =>
-            rewriteScalarDeleteMv(stmt, viewLogicalName, mvName, viewDeltaPath)
+            rewriteScalarDeleteMv(stmt, viewLogicalName, mvName, inputPath)
           case StatementKind.ScalarFullRecomputeInsert =>
-            Seq(rewriteScalarFullRecomputeInsert(stmt, viewLogicalName, mvName, mvLocation, viewDeltaPath))
+            Seq(rewriteScalarFullRecomputeInsert(stmt, viewLogicalName, mvName, mvLocation, inputPath))
           case StatementKind.PartitionScopedDelete =>
             rewritePartitionScopedDelete(stmt, viewLogicalName, mvName)
           case StatementKind.PartitionScopedInsert =>
@@ -1358,7 +1358,7 @@ object SparkRefreshRewriter {
               )
             )
           case StatementKind.GroupRecomputeRowsCreate =>
-            Seq(rewriteGroupRecomputeRowsCreate(stmt, viewLogicalName, viewDeltaPath))
+            Seq(rewriteGroupRecomputeRowsCreate(stmt, viewLogicalName, inputPath))
           case StatementKind.GroupRecomputeRowsInsert =>
             Seq(rewriteGroupRecomputeRowsInsert(stmt, viewLogicalName, mvName))
           case StatementKind.GroupRecomputeRowsDrop =>

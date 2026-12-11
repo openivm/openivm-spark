@@ -1856,7 +1856,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
 
   // ── 10. Recompute-cascade snapshot rewrite ───────────────────────────────
   describe("pragma-gated recompute cascade rewrite") {
-    it("separates aggregate MERGE input from the affected-group signed cascade") {
+    it("reads aggregate maintenance input before publishing the affected-group signed cascade") {
       val input =
         """INSERT INTO openivm_delta_mv_r (region, total, openivm_multiplicity) SELECT 'west', 12, 1;
           |DROP TABLE IF EXISTS openivm_old_affected_mv_r;
@@ -1865,6 +1865,11 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |DROP TABLE IF EXISTS openivm_old_snapshot_mv_r;
           |CREATE TABLE openivm_old_snapshot_mv_r AS SELECT d.* FROM openivm_data_mv_r d
           |  WHERE EXISTS (SELECT 1 FROM openivm_old_affected_mv_r a WHERE a.region <=> d.region);
+          |CREATE TEMP TABLE openivm_recompute_mv_r AS SELECT d.* FROM memory.main.sales d
+          |  WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT region FROM openivm_delta_mv_r) a WHERE a.region <=> d.region);
+          |DELETE FROM openivm_data_mv_r
+          |  WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT region FROM openivm_delta_mv_r) a
+          |                WHERE a.region <=> openivm_data_mv_r.region);
           |MERGE INTO openivm_data_mv_r d USING openivm_delta_mv_r c ON d.region <=> c.region
           |  WHEN MATCHED THEN UPDATE SET d.total = d.total + c.total;
           |DELETE FROM openivm_delta_mv_r WHERE 1=1;
@@ -1888,9 +1893,11 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       val rewritten = rewrite(None)
       val raw       = s"delta.`$viewDeltaPath-input`"
       rewritten.aggregateInputPath shouldBe Some(s"$viewDeltaPath-input")
-      rewritten.statements should have size 3
+      rewritten.statements should have size 5
       rewritten.statements(0) should startWith(s"CREATE OR REPLACE TABLE $raw")
-      rewritten.statements(1) should include(s"USING $raw")
+      rewritten.statements(1) should include(s"SELECT DISTINCT region FROM $raw")
+      rewritten.statements(2) should include(s"SELECT DISTINCT region FROM $raw")
+      rewritten.statements(3) should include(s"USING $raw")
       val publication = rewritten.statements.last
       publication should startWith(s"CREATE OR REPLACE TABLE delta.`$viewDeltaPath`")
       publication should include(s"SELECT DISTINCT region FROM $raw")
@@ -1904,7 +1911,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       captured.statements shouldBe rewritten.statements
       captured.aggregateInputPath shouldBe rewritten.aggregateInputPath
       val outputs = captured.lineage.get.outputs
-      outputs.map(_.sourceOrdinal) shouldBe Seq(0, 5, 8)
+      outputs.map(_.sourceOrdinal) shouldBe Seq(0, 5, 6, 7, 10)
       outputs.last.rewriteRuleName shouldBe "affected-group-cascade"
       outputs.last.classification shouldBe RewriteLineage.Unknown
       outputs.last.timingCreditAllowed shouldBe false
