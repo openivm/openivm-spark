@@ -239,6 +239,11 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
       sql("UPDATE lookup_append_source SET payload = 'revised' WHERE payload = 'original'")
       sql("INSERT INTO lookup_append_fact VALUES (1, 'append'), (3, 'missing')")
       refreshJoin()
+
+      sql("INSERT INTO lookup_append_source VALUES (1, 'repeat'), (NULL, 'unmatched')")
+      sql("INSERT INTO lookup_append_fact VALUES (1, 'repeat'), (1, 'repeat')")
+      refreshJoin()
+
       sql("DELETE FROM lookup_append_source WHERE k = 1")
       sql("INSERT INTO lookup_append_source VALUES (2, 'new')")
       sql("INSERT INTO lookup_append_fact VALUES (2, 'append')")
@@ -257,7 +262,7 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
         query
       )
       withClue(profile.mkString(", ") + "\n" + sql(physical).queryExecution.analyzed.treeString) {
-        steps.count(_ == "left_join_lookup_append") shouldBe 1
+        steps.count(_ == "left_join_lookup_append") shouldBe 2
         steps.count(_ == "left_join_keyed_replace") shouldBe 1
       }
     } finally {

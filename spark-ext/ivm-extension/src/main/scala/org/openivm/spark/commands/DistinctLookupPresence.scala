@@ -7,7 +7,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, IsNotNull, Literal}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count}
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.optimizer.{ColumnPruning, InlineCTE}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
@@ -20,7 +20,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View
 }
 import org.apache.spark.sql.execution.datasources.LogicalRelation
-import org.apache.spark.sql.functions.{col, count, sum, when}
+import org.apache.spark.sql.functions.{col, count, lit, sum, when}
 import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.sql.types.StringType
 import org.openivm.spark.common.{
@@ -198,6 +198,17 @@ private[commands] object DistinctLookupPresence extends Logging {
       if (stored.isDefined) return stored.map(Transitions(_, fromState = true))
     }
     if (!snapshotEnabled(spark)) return None
+    Some(Transitions(membershipChanges(spark, batch, signed, name, key.name), fromState = false))
+  }
+
+  private def membershipChanges(
+      spark: SparkSession,
+      batch: CdfChangeBatch,
+      signed: DataFrame,
+      name: String,
+      key: String
+  ): DataFrame = {
+    val keyColumn = col("`" + key.replace("`", "``") + "`")
     val current = MvProjectionSource
       .read(spark, batch.baseTable, Map("versionAsOf" -> batch.endVersionInclusive.toString))
       .select(keyColumn.as(name))
@@ -206,15 +217,10 @@ private[commands] object DistinctLookupPresence extends Logging {
       .agg(count("*").as("support"))
     // The old multiplicity is current support minus the signed change.
     // Only the first insertion and the last deletion change DISTINCT's output.
-    Some(
-      Transitions(
-        signed
-          .join(current, Seq(name), "left_outer")
-          .filter(col("support").isNull || (col("support") === col("net")))
-          .select(col(name).as(key.name)),
-        fromState = false
-      )
-    )
+    signed
+      .join(current, Seq(name), "left_outer")
+      .filter(col("support").isNull || (col("support") === col("net")))
+      .select(col(name).as(key))
   }
 
   /** After the row-local append planner has verified the shape of the whole join chain,
@@ -226,18 +232,24 @@ private[commands] object DistinctLookupPresence extends Logging {
       batches: Map[String, CdfChangeBatch]
   ): Either[String, Unit] = {
     val sourceOf = WindowRefreshSources.resolve(spark, batches.keys.toSeq).getOrElse(return Left("lookup_binding"))
-    val matches = InlineCTE(alwaysInline = true)(query)
-      .collect { case join: Join =>
-        join.right
-      }
-      .flatMap { right =>
+    val plan     = InlineCTE(alwaysInline = true)(query)
+
+    // The compiler can carry a COUNT in a lookup solely as intermediate
+    // state. Check which columns the whole physical view needs, including
+    // its repair keys, predicates, and dependent join keys.
+    def lookups(tree: LogicalPlan): Seq[(String, Option[Attribute], Boolean)] =
+      tree.collect { case join: Join => join.right }.flatMap { right =>
         right.collectFirst(Function.unlift(sourceOf)).map { source =>
-          source -> key(right, sourceOf(_).contains(source), allowCounted = true)
+          (source, key(right, sourceOf(_).contains(source), allowCounted = true), right.output.size != 1)
         }
       }
+
+    val matches = lookups(plan)
     if (matches.map(_._1).toSet != batches.keySet) return Left("lookup_coverage")
     if (matches.exists(_._2.isEmpty)) return Left("lookup_key_lineage")
-    val changes = matches.map { case (source, key) => source -> key.get.name }.distinct.map { case (source, column) =>
+    val keys = matches.map { case (source, key, _) => source -> key.get.name }.distinct
+    val name = "lookup_key"
+    val changes = keys.map { case (source, column) =>
       val batch = batches(source)
       val rows = MvProjectionSource.read(
         spark,
@@ -250,15 +262,28 @@ private[commands] object DistinctLookupPresence extends Logging {
       )
       val value = col("`" + column.replace("`", "``") + "`")
       val sign  = when(col("_change_type").isin("insert", "update_postimage"), 1L).otherwise(-1L)
-      rows
-        .select(value.as("lookup_key"), sign.as("sign"))
-        .where(col("lookup_key").isNotNull)
-        .groupBy("lookup_key")
+      val net = rows
+        .select(value.as(name), sign.as("sign"))
+        .where(col(name).isNotNull)
+        .groupBy(name)
         .agg(sum(col("sign")).as("net"))
         .where(col("net") =!= 0L)
-        .select(col("net"))
+      (source, column, net)
     }
-    if (changes.nonEmpty && changes.reduce(_.union(_)).take(1).isEmpty) Right(())
-    else Left("lookup_counts_changed")
+    def anyRows(checks: Seq[DataFrame]): Boolean =
+      checks.map(_.select(lit(1).as("change"))).reduceOption(_.union(_)).exists(_.take(1).nonEmpty)
+
+    if (!anyRows(changes.map(_._3))) return Right(())
+    val required     = lookups(ColumnPruning(plan))
+    val matchingKeys = required.flatMap { case (source, k, _) => k.map(a => source -> a.name) }
+    if (required.size != matches.size || required.exists(_._2.isEmpty) || matchingKeys.toSet != keys.toSet)
+      return Left("lookup_pruning")
+    val counted = required.collect { case (source, Some(k), true) => source -> k.name }.toSet
+    val unsafe = changes.map { case (source, column, rows) =>
+      if (counted(source -> column)) rows
+      else membershipChanges(spark, batches(source), rows, name, column)
+    }
+    if (anyRows(unsafe)) Left("lookup_membership_or_counts_changed")
+    else Right(())
   }
 }
