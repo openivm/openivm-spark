@@ -10067,17 +10067,45 @@ case class RefreshMaterializedViewCommand(
                         val rows    = spark.sql(shared.query)
                         val current = rows.queryExecution.analyzed
                         val stored  = spark.sql(previous._1)
-                        val disjoint = current.output.map(a => a.name -> a.dataType) ==
+                        val eligible = current.output.map(a => a.name -> a.dataType) ==
                           stored.schema.fields.toSeq.map(f => f.name -> f.dataType) &&
                           MvDeterminism.varyingExpressions(current).isEmpty &&
-                          !current.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit))) &&
-                          WindowActiveKeys.disjointUpstreamTimestamps(
-                            spark,
-                            current,
-                            stored,
-                            lockedUpstreams.map(_.deltaLogDataPath).toSet
-                          )
-                        if (disjoint) Some(rows) else None
+                          !current.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+                        val lockedPaths = lockedUpstreams.map(_.deltaLogDataPath).toSet
+                        val clockOnly =
+                          if (
+                            eligible && propagation.mode == ChangeFeedMode.Cdf && preparedSourceAdvance.isEmpty &&
+                            !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
+                            spark.conf
+                              .getOption("spark.openivm.refresh.windowClockPayloadReuse.enabled")
+                              .contains("true") &&
+                            cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
+                            cdfChangeBatches.forall(registeredCdfDeltaViews.contains) &&
+                            cdfChangeBatches.map(_.baseTable).distinct.size == cdfChangeBatches.size
+                          ) {
+                            val changed = cdfChangeBatches.map { batch =>
+                              batch.baseTable -> (batch.endVersionInclusive -> spark.table(
+                                quoteCol(registeredCdfDeltaViews(batch).name)
+                              ))
+                            }.toMap
+                            profile.timeStep("window_clock_payload_probe") {
+                              WindowActiveKeys.reuseClockOnlyOutput(
+                                spark,
+                                current,
+                                stored,
+                                meta.sourceTables,
+                                changed,
+                                lockedPaths
+                              )
+                            }
+                          } else None
+                        if (clockOnly.isDefined) {
+                          profile.appendStep("window_clock_payload_reused", "", 0L)
+                          clockOnly
+                        } else if (
+                          eligible && WindowActiveKeys.disjointUpstreamTimestamps(spark, current, stored, lockedPaths)
+                        ) Some(rows)
+                        else None
                       }.toOption.flatten
                     }
                   } yield (shared.query, stages, current)
