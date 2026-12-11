@@ -1,6 +1,6 @@
 {
   "name": "openivm-spark",
-  "image": "ghcr.io/openivm/openivm-spark-devcontainer:7ca545ce76431158525ec1deed35d9e3f0e237954eb85b3c7c63d4fa44f38f7e",
+  "image": "ghcr.io/openivm/openivm-spark-devcontainer:3acf1f1cb5390409af147779ed6d3e9e766d03ee9cde0a16c7ef374dc8195829",
   "containerUser": "vscode",
   "containerEnv": {
     "NX_DAEMON": "false",
