@@ -9713,6 +9713,37 @@ case class RefreshMaterializedViewCommand(
                   Some(mergeTargetId)
                 else None
 
+              val compactWindowSnapshot = spark.sparkContext.getConf.getBoolean(WindowCompactSnapshot.Config, false) &&
+                globalWindowSnapshotTarget.nonEmpty && propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
+                changeBatches.size == 1 && cdfChangeBatches.size == 1 && meta.sourceTables == cdfChangeBatches.map(
+                  _.baseTable
+                ) &&
+                layoutBatches.isEmpty && stateLag.isEmpty && preparedSourceAdvance.isEmpty &&
+                executionSnapshotPinsByQualified.isEmpty && cdfRebaselineReasons.isEmpty
+              def tryCompactWindowSnapshot(idx: Int): Boolean = {
+                val batch = cdfChangeBatches.head
+                val rows = profile.timeStep("window_compact_snapshot_plan") {
+                  freshSchemas.get(batch.baseTable).flatMap { schema =>
+                    WindowCompactSnapshot.rows(
+                      spark,
+                      meta.querySql,
+                      batch.baseTable,
+                      schema,
+                      batch.endVersionInclusive,
+                      spark.table(sqlIdent(mergeTargetId)).schema
+                    )
+                  }
+                }
+                rows.exists { current =>
+                  val snapshot = s"openivm_new_${name.table}"
+                  sourceSnapshotTempViews += snapshot
+                  current.createOrReplaceTempView(snapshot)
+                  logSkippedStmt(idx, "window_compact_snapshot")
+                  profile.appendStep("window_compact_snapshot", "", 0L)
+                  true
+                }
+              }
+
               // The native program recomputes the whole target when any source, changed or
               // not, lacks a window partition column. Replace only the partitions the changed
               // sources can reach, and among those only the keys whose rows differ.
@@ -10497,6 +10528,10 @@ case class RefreshMaterializedViewCommand(
                   ) {
                     logSkippedStmt(idx, "window_unconsumed_cascade_skipped")
                     cascadeProducedChanges = false
+                  } else if (
+                    compactWindowSnapshot && isWindowNewSnapshotCreateSql(sql) && tryCompactWindowSnapshot(idx)
+                  ) {
+                    ()
                   } else if (skipRedundantCdfWindowCascade) {
                     RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_target_cdf_cascade_skip'")
                     logInfo(
