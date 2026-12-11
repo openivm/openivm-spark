@@ -36,6 +36,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
   private final case class LookupProbe(
       index: Int,
       key: Attribute,
+      factKey: Attribute,
       left: LogicalPlan,
       right: LogicalPlan,
       factValue: Attribute,
@@ -51,22 +52,53 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       arms: Seq[LogicalPlan],
       isBase: LogicalPlan => Boolean
   ): Option[Seq[LogicalPlan]] = {
+    // The emitted SQL can put a different projection over the same fact scan
+    // under each lookup. Resolve pass-through aliases before grouping probes.
+    def preservedInput(
+        node: LogicalPlan,
+        attrs: Seq[Attribute]
+    ): Option[(LogicalPlan, Seq[Attribute])] =
+      if (!attrs.forall(node.outputSet.contains)) None
+      else if (isBase(node)) Some(node -> attrs)
+      else
+        node match {
+          case Project(columns, child) =>
+            val origins = attrs.flatMap { attr =>
+              columns.find(_.exprId == attr.exprId).flatMap {
+                case a: Attribute           => Some(a)
+                case Alias(a: Attribute, _) => Some(a)
+                case _                      => None
+              }
+            }
+            if (origins.size == attrs.size) preservedInput(child, origins) else None
+          case alias: SubqueryAlias => preservedInput(alias.child, attrs)
+          case f: Filter if AppendOnlyProjection.rowLocal(f.condition) =>
+            val refs = f.condition.references.toSeq
+            preservedInput(f.child, attrs ++ refs).map { case (base, fields) =>
+              val mapped    = AttributeMap(refs.zip(fields.drop(attrs.size)))
+              val condition = f.condition.transform { case a: Attribute => mapped.getOrElse(a, a) }
+              Filter(condition, base) -> fields.take(attrs.size)
+            }
+          case _ => None
+        }
+
     val direct = arms.zipWithIndex.flatMap {
-      case (Project(Seq(key: Attribute), Join(left, right, LeftSemi, Some(EqualTo(a, b)), JoinHint.NONE)), index)
-          if isBase(left) =>
+      case (Project(Seq(key: Attribute), Join(left, right, LeftSemi, Some(EqualTo(a, b)), JoinHint.NONE)), index) =>
         def bind(fact: Expression, lookup: Expression): Option[LookupProbe] = (fact, lookup) match {
           case (factAttr: Attribute, lookupAttr: Attribute)
               if left.outputSet.contains(factAttr) && right.outputSet.contains(lookupAttr) &&
                 factAttr.dataType == lookupAttr.dataType && CdfNetChangeGrouping.lossless(lookupAttr.dataType) &&
                 lookupAttr.dataType != BinaryType =>
-            Some(LookupProbe(index, key, left, right, factAttr, lookupAttr))
+            preservedInput(left, Seq(key, factAttr)).map { case (base, fields) =>
+              LookupProbe(index, key, fields.head, base, right, fields(1), lookupAttr)
+            }
           case _ => None
         }
         bind(a, b).orElse(bind(b, a))
       case _ => None
     }
     val shared = direct
-      .groupBy(p => p.left -> p.key.exprId)
+      .groupBy(p => p.left -> p.factKey.exprId)
       .values
       .toSeq
       .filter(_.size > 1)
@@ -110,8 +142,13 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       }
     }
     val base = shared.head
+    val output = Alias(base.factKey, base.key.name)(
+      exprId = base.key.exprId,
+      qualifier = base.key.qualifier,
+      explicitMetadata = Some(base.key.metadata)
+    )
     val fused = Project(
-      Seq(base.key),
+      Seq(output),
       Filter(tests.reduceOption[Expression](Or(_, _)).getOrElse(Literal(false)), base.left)
     )
     val replaced = shared.map(_.index).toSet
@@ -390,11 +427,9 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val arms = probes(plan, targetKey)
     if (arms.isEmpty) None
     else {
-      def fromBase(node: LogicalPlan): Boolean =
-        sourceOf(node).contains(observed.head) || (unary(node) && fromBase(node.children.head))
       val bounded =
-        if (isCdf && spark.sparkContext.getConf.getBoolean(BoundedLookupKeysEnabled, false))
-          try boundedLookupProbes(spark, arms, fromBase)
+        if (isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true"))
+          try boundedLookupProbes(spark, arms, node => sourceOf(node).contains(observed.head))
           catch {
             case NonFatal(error) =>
               logDebug("Retaining independent left-join probes after bounded key collection failed", error)
