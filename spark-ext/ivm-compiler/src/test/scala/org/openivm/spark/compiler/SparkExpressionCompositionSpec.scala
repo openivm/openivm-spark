@@ -108,4 +108,14 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
       Seq("trim('_' from lower(", "trim(both 'x' from ", "trim(leading from ", "trim(trailing 'xy' from ")
     )
   }
+  it should "decode only the compiler-marked Spark literals in a mixed SQL statement" in {
+    val native = """SELECT /*openivm:spark-literal*/'it\'s', /*openivm:spark-literal*/'a\\b', 'a\\b',
+                   |  'a/*openivm:spark-literal*/b', `a/*openivm:spark-literal*/b`
+                   |  -- /*openivm:spark-literal*/'leave\'s'""".stripMargin
+    val decoded = """SELECT 'it''s', 'a\b', 'a\\b',
+                    |  'a/*openivm:spark-literal*/b', `a/*openivm:spark-literal*/b`
+                    |  -- /*openivm:spark-literal*/'leave\'s'""".stripMargin
+    SparkFunctionShimSql.decodeNativeSparkLiterals(native) shouldBe decoded
+  }
+
 }
