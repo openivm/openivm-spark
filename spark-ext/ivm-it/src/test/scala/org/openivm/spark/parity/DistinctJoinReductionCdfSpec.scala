@@ -1,7 +1,7 @@
 package org.openivm.spark.parity
 
 import org.apache.spark.sql.Row
-import org.apache.spark.sql.catalyst.plans.LeftSemi
+import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, LogicalPlan}
 import org.apache.spark.sql.types._
 import org.openivm.spark.optimizer.DistinctJoinReductionRule
@@ -107,6 +107,31 @@ class DistinctJoinReductionCdfSpec extends IvmParitySpecBase("distinct-join-redu
       val hintedPlan = execute(leftHinted, enabled = false).plan
       rule(hintedPlan).fastEquals(hintedPlan) shouldBe true
       compare(leftHinted, mustReduce = false)
+    }
+
+    it("drops unused outer lookup duplicates only for lossless extrema over a union") {
+      setupSmall()
+      val key                               = "spark.openivm.refresh.extremaOuterJoinElision.enabled"
+      val input                             = """SELECT l.broker, l.account AS value, r.flag
+        FROM sj_left l LEFT JOIN sj_right r ON l.account <=> r.account
+        UNION ALL SELECT broker, account, CAST(NULL AS INT) FROM sj_left"""
+      def leftJoins(plan: LogicalPlan): Int = plan.collect { case j: Join if j.joinType == LeftOuter => j }.size
+      spark.conf.set(key, "true")
+      try {
+        val extrema = s"SELECT broker, MAX(value), MIN(value) FROM ($input) q GROUP BY broker"
+        val before  = execute(extrema, enabled = false)
+        val after   = execute(extrema, enabled = true)
+        bag(before.rows) shouldBe bag(after.rows)
+        leftJoins(after.plan) should be < leftJoins(before.plan)
+
+        for (aggregate <- Seq("SUM(value)", "MAX(flag)", "MAX(CAST(value AS DOUBLE))")) {
+          val query     = s"SELECT broker, $aggregate FROM ($input) q GROUP BY broker"
+          val unchanged = execute(query, enabled = false)
+          val attempted = execute(query, enabled = true)
+          bag(unchanged.rows) shouldBe bag(attempted.rows)
+          leftJoins(attempted.plan) shouldBe leftJoins(unchanged.plan)
+        }
+      } finally spark.conf.unset(key)
     }
 
     it("reduces the native broker membership CTE through an anti join and dense rank") {
