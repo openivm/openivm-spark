@@ -197,7 +197,7 @@ class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-jo
       )
     }
 
-    it("reads each changed source's commit log once per refresh") {
+    it("reuses the preflight commit read for classification and sizing") {
       sql("CREATE TABLE df_once_a(k BIGINT, v STRING) USING DELTA")
       sql("CREATE TABLE df_once_b(k BIGINT, w STRING) USING DELTA")
       sql("INSERT INTO df_once_a VALUES (1, 'a'), (2, 'b')")
@@ -209,8 +209,8 @@ class DeltaFirstOuterJoinCdfSpec extends IvmParitySpecBase("delta-first-outer-jo
       sql("DELETE FROM df_once_b WHERE k = 1")
       val before = DeltaCommitSummaries.logReads
       refreshMv("df_once_mv")
-      // Commit classification and the change-feed size estimate share one read per source.
-      DeltaCommitSummaries.logReads - before shouldBe 2L
+      // The availability check has already read both source commit ranges.
+      DeltaCommitSummaries.logReads shouldBe before
       val profile = sql("SHOW OPENIVM REFRESH PROFILE").collect().filter(_.getString(1).contains("df_once_mv"))
       withClue(profile.map(_.mkString("|")).mkString("\n")) {
         profile.count(_.getString(4) == "cdf_commit_classify") shouldBe 2
