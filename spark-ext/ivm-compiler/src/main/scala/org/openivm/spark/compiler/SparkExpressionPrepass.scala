@@ -119,6 +119,9 @@ private[spark] object SparkExpressionPrepass {
     "date_format"     -> Text
   )
 
+  private val offsetTimestampLiteral =
+    """(?is)TIMESTAMP(?:_LTZ)?\s*'[^']*[ T]\d{2}:\d{2}[^']*(?:Z|[+-]\d{2}(?::?\d{2})?)\s*'""".r
+
   private val constantRegexFunctions = Set("regexp_replace", "trim", "lower", "concat", "coalesce", "nullif")
 
   private val textArrayLambdas = Set("filter", "transform")
@@ -808,7 +811,15 @@ private[spark] object SparkExpressionPrepass {
     val publicationHaving      = topLevelHaving(parsed)
     var publicationHavingScope = Option.empty[Int]
 
+    def hasExplicitOffset(literal: Literal): Boolean =
+      literal.dataType == TimestampType && literal.value != null && (for {
+        start <- literal.origin.startIndex
+        end   <- literal.origin.stopIndex
+      } yield offsetTimestampLiteral.pattern.matcher(sql.substring(start, end + 1)).matches()).contains(true)
+
     def expressions(expr: Expression, scope: Int): Unit = expr match {
+      case literal: Literal if hasExplicitOffset(literal) =>
+        targets += ((literal, Timestamp, scope))
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
         val span = expressionSpan(sql, alias.child)
         SparkFunctionShimSql.namedStructTypeSeed(sql.substring(span.start, span.end)) match {
@@ -1137,6 +1148,15 @@ private[spark] object SparkExpressionPrepass {
       seedLiterals.getOrElse(span, encodeMarker(span, expr, result, scope))
 
     def encodeMarker(span: Span, expr: Expression, result: ResultType, scope: Int): String = {
+      expr match {
+        case Literal(micros: Long, TimestampType) if result == Timestamp =>
+          // DuckDB serializes its TIMESTAMP without a zone. Keep the Spark-parsed instant
+          // so the restored comparison does not interpret it again in the session zone.
+          return markers.encode(Seq(s"CAST($micros AS BIGINT)"), Timestamp, rowLocal = true)(args =>
+            s"timestamp_micros(${args.head})"
+          )
+        case _ =>
+      }
       if (result == DateValue) {
         literalDateArithmetic(expr) match {
           case Some(literal) => return literal.sql
