@@ -4,13 +4,14 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, RemoveFile}
 
 import java.util.concurrent.atomic.AtomicLong
+import scala.util.Try
 
 /** What refresh planning needs from each commit of a source's Delta log: the commit's
   * [[BatchVerdict]] and the bytes a change feed reads for it.
   *
-  * Commit classification and change-feed sizing read the same version range. A committed
-  * version never changes, so each summary is kept per table id and version (at most 65536), and
-  * the log is read only for a range with a version not seen before.
+  * Availability checks, classification, and sizing can inspect the same commits. A committed
+  * version never changes, so each summary is kept per table id and version (at most 65536).
+  * File availability is checked independently every time.
   */
 private[spark] object DeltaCommitSummaries {
 
@@ -43,6 +44,22 @@ private[spark] object DeltaCommitSummaries {
     }
   }
 
+  private def summarize(actions: Seq[Action]): Summary =
+    Summary(DeltaCommitClassifier.classifyCommit(actions), changeFeedBytes(actions))
+
+  private def cache(tableId: String, entries: Iterable[(Long, Summary)]): Unit =
+    summaries.synchronized(entries.foreach { case (version, summary) => summaries.put((tableId, version), summary) })
+
+  /** Reuse immutable facts from commits the availability check has already read. */
+  def rememberChecked(tableId: String, commits: Seq[(Long, Seq[Action])]): Unit = {
+    val missing = summaries.synchronized(commits.filterNot { case (version, _) =>
+      summaries.containsKey((tableId, version))
+    })
+    // Classification failures must still be handled by the normal classifier caller.
+    val entries = missing.flatMap { case (version, actions) => Try(summarize(actions)).toOption.map(version -> _) }
+    cache(tableId, entries)
+  }
+
   /** Summaries of the commits of `log` from `start` to `end`, both inclusive, in version order.
     * Versions missing from the log are missing from the result.
     *
@@ -59,10 +76,10 @@ private[spark] object DeltaCommitSummaries {
         .getChanges(start, failOnDataLoss = false)
         .takeWhile(_._1 <= end)
         .map { case (version, actions) =>
-          version -> Summary(DeltaCommitClassifier.classifyCommit(actions), changeFeedBytes(actions))
+          version -> summarize(actions)
         }
         .toVector
-      summaries.synchronized(read.foreach { case (version, summary) => summaries.put((tableId, version), summary) })
+      cache(tableId, read)
       read
     }
   }

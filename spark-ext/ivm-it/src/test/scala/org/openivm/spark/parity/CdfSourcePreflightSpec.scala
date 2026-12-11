@@ -3,7 +3,9 @@ package org.openivm.spark.parity
 import org.openivm.spark.common.{
   CdfChangeAvailability,
   CdfChangeBatch,
+  BatchVerdict,
   DeltaCommitClassifier,
+  DeltaCommitSummaries,
   FeatureGate,
   MvCatalog,
   RefreshProfileCatalog,
@@ -27,7 +29,11 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
       CdfChangeBatch("cpsp_b", b0, DeltaCommitClassifier.latestVersion(spark, "cpsp_b")),
       CdfChangeBatch("missing_baseline", CdfChangeBatch.NoBaseline, 1)
     )
+    val reads = DeltaCommitSummaries.logReads
     CdfChangeAvailability.unavailableReasons(spark, checks) shouldBe Map("missing_baseline" -> "cdf_watermark_missing")
+    DeltaCommitClassifier.classify(spark, "cpsp_a", a0) shouldBe BatchVerdict.InsertOnly
+    DeltaCommitClassifier.classify(spark, "cpsp_b", b0) shouldBe BatchVerdict.InsertOnly
+    DeltaCommitSummaries.logReads shouldBe reads
     intercept[Exception] {
       CdfChangeAvailability.unavailableReasons(spark, checks :+ CdfChangeBatch("cpsp_!invalid", 0, 1))
     }
