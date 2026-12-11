@@ -6879,13 +6879,12 @@ case class RefreshMaterializedViewCommand(
       // FULL_REFRESH at CREATE.
       lazy val replaceBatch: Boolean =
         hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
-      def cdfAppendAllowed(shape: => Boolean): Boolean =
+      lazy val cdfAppendEligible =
         !forcedFull && !initializingPolicy && policyChange.isEmpty &&
-          propagation.requiresMvCdf && !propagation.requiresDmlInterception && shape &&
+          propagation.requiresMvCdf && !propagation.requiresDmlInterception && batchInsertOnly &&
           cdfRebaselineReasons.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
           preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
           !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
-      lazy val cdfAppendEligible = cdfAppendAllowed(batchInsertOnly)
 
       lazy val appendCdfBatch =
         if (
@@ -7495,78 +7494,6 @@ case class RefreshMaterializedViewCommand(
           rows.write.format("delta").mode("append").save(meta.location)
         }
       }
-
-      val lookupCdfAppend =
-        if (
-          meta.refreshType == RefreshTypeCode.SimpleProjection && !filteredBackingCascade &&
-          spark.conf.getOption(AppendOnlyProjection.EnabledKey).contains("true") &&
-          spark.conf.getOption(DistinctLookupPresence.Enabled).contains("true") &&
-          cdfChangeBatches.size > 1 && cdfChangeBatches.size == changeBatches.size &&
-          cdfChangeBatches
-            .forall(_.hasBaseline) && cdfChangeBatches.map(_.baseTable).distinct.size == cdfChangeBatches.size &&
-          cdfAppendAllowed(true)
-        ) Try {
-          def guard(passes: Boolean, reason: String): Boolean = {
-            if (!passes) profile.appendStep("left_join_lookup_append_rejected", s"reason_code=$reason", 0L)
-            passes
-          }
-          def checked[A](result: Option[A], reason: String): Option[A] = {
-            guard(result.isDefined, reason)
-            result
-          }
-          for {
-            driver <- AppendOnlyProjection.cdfJoinDriver(spark, originalAnalyzed, meta.sourceTables)
-            batch <- cdfChangeBatches.find(b =>
-              b.baseTable == driver &&
-                sourceDeltaShape.get(driver).contains(DeltaShape.InsertOnly)
-            )
-            _       = profile.appendStep("left_join_lookup_append_plan", "", 0L)
-            lookups = meta.sourceTables.filterNot(_ == driver)
-            lockedIdentities = lockedUpstreams
-              .map(dependency => dependency.deltaLogDataPath -> dependency.deltaTableMetadataId)
-              .toSet
-            if guard(
-              lookups.forall(source => MvCommandHelper.deltaPhysicalIdentity(spark, source).exists(lockedIdentities)),
-              "lookup_without_locked_identity"
-            )
-            log     <- checked(DeltaTableVersion.deltaLogOption(spark, driver), "missing_fact_log")
-            inserts <- checked(readCdfAppends(batch, log, log.update().metadata.id), "unreadable_fact_batch")
-            query = meta.properties
-              .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
-              .map(sql => spark.sql(sql).queryExecution.analyzed)
-              .getOrElse(originalAnalyzed)
-            rows <- checked(
-              AppendOnlyProjection.projectCdfAppends(spark, query, driver, inserts, lookups),
-              "unsupported_projection"
-            )
-            target = spark.read.format("delta").load(meta.location).schema.fields.map(f => f.name -> f.dataType).toSeq
-            if guard(rows.schema.fields.map(f => f.name -> f.dataType).toSeq == target, "output_schema_mismatch")
-            if profile.timeStep("left_join_lookup_append_probe") {
-              withPlanTimeBroadcastDisabled {
-                val changes = cdfChangeBatches.filterNot(_ == batch).map(b => b.baseTable -> b).toMap
-                DistinctLookupPresence.proveUnchangedLookups(spark, query, changes) match {
-                  case Right(_) => true
-                  case Left("lookup_coverage" | "lookup_key_lineage")
-                      if changes.keys.forall(source => sourceDeltaShape.get(source).contains(DeltaShape.General)) =>
-                    val unchanged = DistinctLookupPresence
-                      .proveUnchangedLookupProjections(spark, query, meta.sourceTables, changes)
-                    if (unchanged) profile.appendStep("left_join_lookup_append_projected_net_zero", "", 0L)
-                    guard(unchanged, "lookup_projection_changed")
-                  case Left(reason) => guard(false, reason)
-                }
-              }
-            }
-          } yield rows
-        }.recover { case NonFatal(error) =>
-          profile.appendStep("left_join_lookup_append_rejected", s"reason_code=${error.getClass.getSimpleName}", 0L)
-          logDebug("Retaining keyed left-join repair after the append proof failed", error)
-          None
-        }.get
-        else None
-      if (lookupCdfAppend.isDefined)
-        return applyBoundedCdf(cdfChangeBatches, "left_join_lookup_append") {
-          lookupCdfAppend.get.write.format("delta").mode("append").save(meta.location)
-        }
 
       val unionCdfAppend =
         if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false)) {

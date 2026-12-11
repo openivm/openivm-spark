@@ -104,25 +104,23 @@ private[spark] object CdfNetChangeGrouping {
     read(plan, outputs).groupBy(_._1).map { case (source, columns) => source -> columns.map(_._2).toSet }
   }
 
-  def projectionUnchanged(rows: DataFrame, names: Set[String]): Boolean =
-    projectedChanges(rows, names).exists(_.limit(1).collect().isEmpty)
-
-  def projectedChanges(rows: DataFrame, names: Set[String]): Option[DataFrame] = {
+  def projectionUnchanged(rows: DataFrame, names: Set[String]): Boolean = {
     val fields    = rows.schema.fields.toSeq
     val projected = fields.filter(f => names(f.name))
-    if (names.isEmpty || projected.size != names.size || !projected.forall(f => supports(f.dataType))) None
+    if (names.isEmpty || projected.size != names.size || !projected.forall(f => supports(f.dataType))) false
     else {
       val net = Iterator
         .from(0)
         .map(i => s"openivm_projection_net_$i")
         .find(n => !fields.exists(f => f.name.equalsIgnoreCase(n)))
         .get
-      Some(
-        rows
-          .groupBy(projected.map(key): _*)
-          .agg(sum(col(CdfChangePropagation.SignColumn).cast("long")).as(net))
-          .filter(col(net) =!= lit(0L))
-      )
+      rows
+        .groupBy(projected.map(key): _*)
+        .agg(sum(col(CdfChangePropagation.SignColumn).cast("long")).as(net))
+        .filter(col(net) =!= lit(0L))
+        .limit(1)
+        .collect()
+        .isEmpty
     }
   }
 
