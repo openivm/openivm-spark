@@ -1,9 +1,12 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.openivm.spark.common.SparkRefreshRewriter.LeftJoinRepairSource
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-keys") with CdfMode {
+  private def analyze(query: String) = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+
   it("keeps only changed preserved keys after an overwrite, including a signed-zero change") {
     sql("CREATE TABLE events (id INT, severity INT, score DOUBLE) USING DELTA")
     sql("CREATE TABLE severity (id INT, priority STRING) USING DELTA")
@@ -17,7 +20,8 @@ class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-k
           |FROM event_stage e LEFT JOIN severity s ON COALESCE(e.severity, 0) = s.id""".stripMargin
     val sources  = Seq("default.event_stage", "default.severity")
     val compiled = LeftJoinRepairSource("", None, "openivm_affected")
-    val repair = NestedLeftJoinAffectedKeys.derive(spark, query, sources, Set(sources.head), compiled, isCdf = true).get
+    val repair =
+      NestedLeftJoinAffectedKeys.derive(spark, analyze(query), sources, Set(sources.head), compiled, isCdf = true).get
     repair.targetKey shouldBe "id"
     repair.keys.collect().toSeq.map(_.getInt(0)) shouldBe Seq(1)
   }
@@ -42,7 +46,15 @@ class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-k
     val sources  = Seq("default.incident_input", "default.owners")
     val compiled = LeftJoinRepairSource("", None, "openivm_affected")
     val repair = NestedLeftJoinAffectedKeys
-      .derive(spark, query, sources, Set(sources(1)), compiled, isCdf = true, lookupRetractions = Set(sources(1)))
+      .derive(
+        spark,
+        analyze(query),
+        sources,
+        Set(sources(1)),
+        compiled,
+        isCdf = true,
+        lookupRetractions = Set(sources(1))
+      )
       .get
     repair.keys.collect().toSeq.map(_.getInt(0)).toSet shouldBe Set(20, 30, 40)
 
@@ -54,7 +66,7 @@ class LeftJoinOverwriteKeysSpec extends IvmParitySpecBase("left-join-overwrite-k
     val projectedRepair = NestedLeftJoinAffectedKeys
       .derive(
         spark,
-        singleLookup,
+        analyze(singleLookup),
         Seq(sources.head, snapshot),
         Set(snapshot),
         compiled,
