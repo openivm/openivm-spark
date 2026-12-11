@@ -10,6 +10,7 @@ module "github_runner" {
   runner_labels       = ["openivm-spark-azure"]
   instance_sku        = var.instance_sku
   instance_count      = var.instance_count
+  upgrade_mode        = "Manual"
   os_servicing = {
     enabled          = true
     start_time       = "03:00"

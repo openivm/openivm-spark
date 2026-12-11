@@ -135,13 +135,25 @@ automatic image promotion or a guarantee against future vulnerabilities.
 
 ## Existing infrastructure: review drift before applying
 
-The existing Terraform root has unrelated drift: NSG rule/association changes
-and VMSS identity/tag changes. Earlier plans also included Bastion/public-IP
-replacements. In particular, the
-pinned module hardcodes `SystemAssigned`, while the live VMSS also has a
-user-assigned security identity. **Do not apply that plan to refresh an image.**
-A reviewed reconciliation is required before the next full apply; targeting the
-VMSS still includes its module dependencies.
+Azure Policy maintains the live VMSS identity, monitoring extensions and security
+tags, while network management maintains the effective NSG rules and attachment.
+The committed `module-overrides/policy.tf` preserves those controls, the dormant
+rolling policy and the existing public-IP policy tags without ignoring
+`custom_data`. The module's first-create defaults remain intact.
+
+Both the deployment wrapper and `github-runner:test` run
+`install-module-overrides.sh` after initialization. It discovers the actual
+`github_runner` child directory from Terraform's `modules.json` and installs a
+Terraform override there. Repeat this step after any manual `terraform init`
+or module refresh; never rely on an untracked modification to the module cache.
+
+Earlier unprotected plans included identity removal and Bastion/public-IP
+replacements. **Do not apply such a plan to install servicing.** Use the
+standalone installer for existing guests. A model-only bootstrap update requires
+a fresh reviewed saved plan matching the pushed source and current state, with
+no Azure resource creation, deletion or replacement, no unrelated changes, and
+both provider instance-operation switches disabled. Targeting the VMSS still
+includes its module dependencies.
 
 An authorized out-of-band image update must preserve identity, tags, networking,
 upgrade policy, SKU and capacity. Compare the functional model before/after the
@@ -208,10 +220,17 @@ compliance.
 
 ## Maintenance and replacement
 
-The pinned module uses `upgrade_mode = "Automatic"`, **not** Azure automatic OS
-image upgrades. Its `latest` default never guaranteed that existing instances
-would track publisher releases. `latestModelApplied` also does not prove an
-instance uses today's image or a compliant running kernel.
+This root explicitly uses `upgrade_mode = "Manual"`; the shared module's default
+is `Automatic`, **not** Azure automatic OS image upgrades. Its `latest` default
+never guaranteed that existing instances would track publisher releases.
+`latestModelApplied` also does not prove an instance uses today's image or a
+compliant running kernel.
+
+For an existing `Automatic` pool, migrate only `upgradePolicy.mode` to `Manual`
+through an authorized in-place ARM update before planning a bootstrap change.
+Retain the dormant rolling policy and all other controls, reconcile the operation
+receipt and readback before any retry, then refresh and review the saved plan.
+Do not remove the dormant block through Terraform: AzureRM can plan replacement.
 
 `Automatic` model upgrades can disrupt all instances simultaneously; the
 module's rolling settings do not turn this into a job-aware drain. Workflow

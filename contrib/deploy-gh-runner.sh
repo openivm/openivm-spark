@@ -132,12 +132,14 @@ terraform -chdir="$TF_DIR" init -reconfigure \
   -backend-config="key=${STATE_KEY}" \
   -backend-config="access_key=${TF_STATE_STORAGE_ACCOUNT_KEY}"
 
+bash "$TF_DIR/install-module-overrides.sh"
+
 # Mint a fresh token only for `apply` (destroy/plan don't need to talk to GitHub,
 # but Terraform still requires the variable to be set — pass a placeholder).
 RUNNER_TOKEN="unused"
 if [[ "$ACTION" == "apply" ]]; then
   echo "WARNING: apply mints a new registration token, changing VMSS custom_data." >&2
-  echo "The pinned module uses Automatic model upgrades, which may disrupt all instances at once." >&2
+  echo "Manual model upgrades and disabled provider instance operations do not replace plan review." >&2
   echo "Review the maintenance/drain and image boot-verification procedure before approving." >&2
   RUNNER_TOKEN="$(mint_runner_token)"
 fi
