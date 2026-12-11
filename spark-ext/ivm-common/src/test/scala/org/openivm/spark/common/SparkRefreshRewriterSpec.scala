@@ -1337,7 +1337,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         Seq("", "AS ").foreach { modifier =>
           val input =
             s"""INSERT INTO openivm_data_mv_r
-               |SELECT * FROM (SELECT region, MAX(amount) AS total FROM memory.main.sales GROUP BY region) $modifier$alias
+               |SELECT * FROM (SELECT region, MAX(amount) AS `total (USD), net` FROM memory.main.sales GROUP BY region) $modifier$alias
                |WHERE $alias.region IS NOT NULL;""".stripMargin
           val rewritten = SparkRefreshRewriter.rewrite(
             compiledSql = input,
@@ -1349,10 +1349,29 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           )
           rewritten.statements should have size 1
           val merge = rewritten.statements.head
-          merge should include(s"SELECT $alias.`region`, $alias.`total` FROM")
+          merge should include(s"SELECT $alias.`region`, $alias.`total (USD), net` FROM")
           merge should include(s") $alias\nWHERE $alias.region IS NOT NULL")
+          merge should include("INSERT (`region`, `total (USD), net`) VALUES (d.`region`, d.`total (USD), net`)")
           CatalystSqlParser.parsePlan(merge.replace("\"openivm_tgt\"", "`openivm_tgt`"))
         }
+      }
+    }
+
+    it("keeps a positional recompute INSERT when any output name cannot be inferred") {
+      Seq("MAX(amount)", "1", "TRUE").foreach { value =>
+        val input = "INSERT INTO openivm_data_mv_r SELECT * FROM (" +
+          s"SELECT region, $value FROM memory.main.sales GROUP BY region) recompute"
+        val rewritten = SparkRefreshRewriter.rewrite(
+          compiledSql = input,
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath
+        )
+        rewritten.statements shouldBe Seq(
+          input.replace("openivm_data_mv_r", "`mydb`.`mv_r`").replace("memory.main.sales", "`sales`")
+        )
       }
     }
 
@@ -1825,7 +1844,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |  SELECT d.region, d.total, 1 FROM openivm_data_mv_r d
           |  WHERE EXISTS (SELECT 1 FROM openivm_old_affected_mv_r a WHERE a.region <=> d.region);
           |DROP TABLE openivm_old_snapshot_mv_r;
-          |DROP TABLE openivm_old_affected_mv_r;""".stripMargin
+          |DROP TABLE openivm_old_affected_mv_r;""".stripMargin.replace("total", "`total (USD)`")
       def rewrite(capture: Option[RewriteLineage.Capture]) = SparkRefreshRewriter.rewrite(
         compiledSql = input,
         mvName = mvName,
@@ -1846,8 +1865,10 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       publication should startWith(s"CREATE OR REPLACE TABLE delta.`$viewDeltaPath`")
       publication should include(s"SELECT DISTINCT region FROM $raw")
       publication should include(s"delta.`$mvLocation` VERSION AS OF 7")
-      publication should include("UNION ALL SELECT d.region, d.total, 1 FROM `mydb`.`mv_r`")
+      publication should include("openivm_signed (region, `total (USD)`, openivm_multiplicity)")
+      publication should include("UNION ALL SELECT d.region, d.`total (USD)`, 1 FROM `mydb`.`mv_r`")
       publication should not include "openivm_timestamp"
+      CatalystSqlParser.parsePlan(publication)
 
       val captured = rewrite(Some(RewriteLineage.captureCompilerOutput(input, None)))
       captured.statements shouldBe rewritten.statements

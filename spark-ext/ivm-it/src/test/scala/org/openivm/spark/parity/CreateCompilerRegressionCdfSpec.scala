@@ -133,16 +133,18 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
   }
 
   it("stages INSERT values by position through commented and inferred CTE headers") {
-    val inputs = Seq(
+    val insert = "INSERT INTO openivm_delta_positional_stage (a, /* target */ b)"
+    val fromCte = Seq(
       "commented" -> "WITH /* stage */ incoming (b, a) AS (SELECT 1, 2)",
       "inferred"  -> "WITH incoming AS (SELECT 1 AS b, 2 AS a)",
       "intermediate" -> ("WITH p AS (SELECT 0), /* stage */ q(x, x, X_1) AS (SELECT 1, 99, 2), " +
         "incoming AS (SELECT x, X_1 FROM q)")
-    )
+    ).map { case (suffix, ctes) => suffix -> s"$ctes $insert SELECT * FROM incoming" }
+    val inputs = fromCte :+ ("direct" -> s"$insert SELECT 1, 2 -- source comment")
     inputs.foreach { case (suffix, input) =>
       val path = new File(warehouseDir, s"positional-stage-$suffix").getAbsolutePath
       val rewritten = SparkRefreshRewriter.rewrite(
-        compiledSql = s"$input INSERT INTO openivm_delta_positional_stage (a, b) SELECT * FROM incoming",
+        compiledSql = input,
         mvName = TableIdentifier("positional_stage"),
         mvLocation = path,
         viewLogicalName = "positional_stage",

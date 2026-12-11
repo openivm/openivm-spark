@@ -12,6 +12,7 @@ import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Join, LogicalPlan, Project, SubqueryAlias}
 
 import scala.util.Try
+import scala.util.matching.Regex
 
 /** Output of [[SparkRefreshRewriter.rewrite]]: the ordered list of Spark-SQL
   * statements that, when executed, perform one incremental refresh.
@@ -1581,16 +1582,16 @@ object SparkRefreshRewriter {
     val snapshotCreate = s"(?is)CREATE\\s+(?:TEMP\\s+)?TABLE\\s+(openivm_old_snapshot_$viewName)\\s+AS\\s+(.+)".r
     stmts.zipWithIndex.collectFirst { case (affectedStmt @ affectedCreate(affected, keys), affectedIdx) =>
       val delta   = s"openivm_delta_$viewName"
-      val publish = s"(?is)INSERT\\s+INTO\\s+$delta\\s*\\(([^)]+)\\)\\s+(SELECT.+)".r
+      val publish = columnListInsertPattern(delta)
       val reset   = s"(?is)DELETE\\s+FROM\\s+$delta\\s+WHERE\\s+1\\s*=\\s*1(?:\\s+AND\\s+.+)?".r
       val program = for {
         snapshotStmt <- stmts.drop(affectedIdx + 1).find(s => snapshotCreate.pattern.matcher(s).matches())
         snapshotCreate(snapshot, oldRows) <- Some(snapshotStmt)
-        resetIdx     <- stmts.indices.drop(affectedIdx + 2).find(i => reset.pattern.matcher(stmts(i)).matches())
-        negativeStmt <- stmts.lift(resetIdx + 1)
-        publish(columns, negative)    <- Some(negativeStmt)
-        positiveStmt                  <- stmts.lift(resetIdx + 2)
-        publish(newColumns, positive) <- Some(positiveStmt)
+        resetIdx            <- stmts.indices.drop(affectedIdx + 2).find(i => reset.pattern.matcher(stmts(i)).matches())
+        negativeStmt        <- stmts.lift(resetIdx + 1)
+        (columns, negative) <- matchColumnListInsert(negativeStmt, maskSqlComments(negativeStmt), publish)
+        positiveStmt        <- stmts.lift(resetIdx + 2)
+        (newColumns, positive) <- matchColumnListInsert(positiveStmt, maskSqlComments(positiveStmt), publish)
         if columns == newColumns && negative.contains(snapshot) && positive.contains(affected)
       } yield {
         val inputPath = s"$outputPath-input"
@@ -1610,7 +1611,10 @@ object SparkRefreshRewriter {
           s"""CREATE OR REPLACE TABLE delta.`${outputPath.replace("`", "``")}` USING DELTA AS
              |WITH $affected AS ($rewrittenKeys),
              |     $snapshot AS ($rewrittenOld),
-             |     openivm_signed ($columns) AS ($negative UNION ALL $rewrittenNew)
+             |     openivm_signed (${columns.mkString(", ")}) AS (
+             |       $negative
+             |       UNION ALL $rewrittenNew
+             |     )
              |SELECT * FROM openivm_signed""".stripMargin
         val drops =
           s"(?i)DROP\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:${java.util.regex.Pattern.quote(affected)}|${java.util.regex.Pattern
@@ -3163,6 +3167,14 @@ object SparkRefreshRewriter {
   private val SqlColumnList = """\s*+""" + SqlColumnIdentifier +
     ("""(?:\s*+,\s*+""" + SqlColumnIdentifier + """)*+\s*+""")
 
+  private def columnListInsertPattern(target: String): Regex =
+    s"(?is)^\\s*INSERT\\s+INTO\\s+(?:`$target`|$target)\\s*+\\(($SqlColumnList)\\)\\s++(SELECT\\b.++)$$".r
+
+  private def matchColumnListInsert(stmt: String, code: String, pattern: Regex): Option[(Seq[String], String)] =
+    pattern.findFirstMatchIn(code).map { m =>
+      splitTopLevelCsv(m.group(1)).map(translateNativeIdentifier) -> stmt.substring(m.start(2))
+    }
+
   /** Transform openivm's `WITH ... INSERT INTO openivm_delta_<view> (cols) SELECT * FROM <lastCte>`
     * tail into a Spark CTAS that materialises the view delta to a per-refresh
     * Delta scratch path:
@@ -3180,16 +3192,17 @@ object SparkRefreshRewriter {
       viewDeltaPath: String,
       caseSensitive: Boolean = false
   ): String = {
-    val insertRe = ("(?is)\\bINSERT\\s+INTO\\s+(?:`?openivm_delta_" +
-      java.util.regex.Pattern.quote(viewLogicalName) +
-      "`?)\\s*+\\((" + SqlColumnList + ")\\)\\s++SELECT\\s++\\*\\s++FROM\\s++(\\w++)\\s*+$").r
+    val target = "openivm_delta_" + java.util.regex.Pattern.quote(viewLogicalName)
+    val code   = maskSqlComments(stmt)
+    val insertRe =
+      s"(?is)\\bINSERT\\s+INTO\\s+(?:`$target`|$target)\\s*+\\(($SqlColumnList)\\)\\s++SELECT\\s++\\*\\s++FROM\\s++($SqlColumnIdentifier)\\s*+$$".r
 
-    insertRe.findFirstMatchIn(stmt) match {
+    insertRe.findFirstMatchIn(code) match {
       case None =>
-        rewriteInsertToCtasFallback(stmt, viewLogicalName, viewDeltaPath)
+        rewriteInsertToCtasFallback(stmt, code, target, viewDeltaPath)
       case Some(m) =>
         val insertCols  = splitTopLevelCsv(m.group(1)).map(translateNativeIdentifier)
-        val lastCteName = m.group(2).trim
+        val lastCteName = translateNativeIdentifier(m.group(2))
         val ctePrefix   = stmt.substring(0, m.start).trim
 
         val name = unquoteSqlIdentifier(lastCteName)
@@ -3232,22 +3245,19 @@ object SparkRefreshRewriter {
     */
   private def rewriteInsertToCtasFallback(
       stmt: String,
-      viewLogicalName: String,
+      code: String,
+      target: String,
       viewDeltaPath: String
   ): String = {
-    val fallbackRe = ("(?is)^\\s*INSERT\\s+INTO\\s+(?:`?openivm_delta_" +
-      java.util.regex.Pattern.quote(viewLogicalName) +
-      "`?)\\s*+\\((" + SqlColumnList + ")\\)\\s++(SELECT\\b.++)$").r
-
-    fallbackRe.findFirstMatchIn(stmt) match {
+    matchColumnListInsert(stmt, code, columnListInsertPattern(target)) match {
       case None => stmt
-      case Some(m) =>
-        val insertCols  = splitTopLevelCsv(m.group(1)).map(translateNativeIdentifier)
-        val selectBody  = m.group(2).trim
+      case Some((insertCols, selectBody)) =>
         val colList     = insertCols.mkString(", ")
         val escapedPath = viewDeltaPath.replace("`", "``")
         s"""CREATE OR REPLACE TABLE delta.`$escapedPath` USING DELTA AS
-           |WITH __openivm_placeholder ($colList) AS ($selectBody)
+           |WITH __openivm_placeholder ($colList) AS (
+           |  $selectBody
+           |)
            |SELECT * FROM __openivm_placeholder""".stripMargin
     }
   }
@@ -3835,37 +3845,29 @@ object SparkRefreshRewriter {
   }
 
   private def finalSelectAliases(sql: String): Seq[String] = {
-    var depth       = 0
-    var lastSelect  = -1
-    var i           = 0
-    val upperLength = sql.length
-    while (i < upperLength) {
-      sql.charAt(i) match {
-        case '\'' => i = consumeSqlSingleQuoted(sql, i)
-        case '"'  => i = consumeSqlDoubleQuoted(sql, i)
-        case '('  => depth += 1; i += 1
-        case ')'  => depth -= 1; i += 1
-        case _ if depth == 0 && startsWithSqlKeyword(sql, i, "SELECT") =>
-          lastSelect = i
-          i += "SELECT".length
-        case _ => i += 1
-      }
-    }
-    if (lastSelect < 0) Nil
-    else {
-      findTopLevelSqlKeyword(sql, lastSelect + "SELECT".length, sql.length, "FROM") match {
-        case None => Nil
-        case Some(fromIdx) =>
-          splitSelectList(sql.substring(lastSelect + "SELECT".length, fromIdx)).flatMap(selectItemAlias(_))
-      }
-    }
+    val code = maskSqlComments(sql)
+    (for {
+      select <- findTopLevelSqlKeyword(code, 0, code.length, "SELECT")
+      start    = skipWhitespace(code, select + "SELECT".length)
+      modifier = Seq("DISTINCT", "ALL").find(startsWithSqlKeyword(code, start, _))
+      columns  = modifier.fold(start)(word => start + word.length)
+      from <- findTopLevelSqlKeyword(code, columns, code.length, "FROM")
+      aliases = splitTopLevelCsv(code.substring(columns, from)).map(selectItemAlias)
+      if aliases.forall(_.isDefined)
+    } yield aliases.flatten).getOrElse(Nil)
   }
 
   private def selectItemAlias(item: String): Option[String] = {
-    val trimmed = item.trim
-    val asRe    = """(?is)^.+\s+AS\s+(`[^`]+`|\"[^\"]+\"|\w+)\s*$""".r
-    val raw     = asRe.findFirstMatchIn(trimmed).map(_.group(1)).getOrElse(trimmed.split("\\.").last.trim)
-    if (raw.isEmpty || raw.contains(" ") || raw.contains("(")) None else Some(normalizeColumnRef(raw))
+    val asRe = s"(?is)^.+\\s+AS\\s+($SqlColumnIdentifier)$$".r
+    asRe.findFirstMatchIn(item).map(m => normalizeColumnRef(m.group(1))).orElse {
+      val sparkItem = SqlDelimitedIdentifier.r.replaceAllIn(
+        item,
+        m => java.util.regex.Matcher.quoteReplacement(translateNativeIdentifier(m.matched))
+      )
+      Try(CatalystSqlParser.parseExpression(sparkItem)).toOption.collect { case attribute: UnresolvedAttribute =>
+        quoteColumnName(attribute.nameParts.last)
+      }
+    }
   }
 
   private def findTopLevelSqlKeyword(sql: String, start: Int, endExclusive: Int, keyword: String): Option[Int] = {
