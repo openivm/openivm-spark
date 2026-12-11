@@ -153,4 +153,57 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
     assertMvCorrect("shipment_summary", query)
     boundedProbes shouldBe 1
   }
+
+  it("only repairs DISTINCT lookup keys that enter or leave the lookup") {
+    sql("SET spark.openivm.refresh.leftJoinLookupPresence.enabled=true")
+    try {
+      sql("CREATE TABLE usage_rows (id BIGINT, owner BIGINT, product BIGINT) USING DELTA")
+      sql("CREATE TABLE owner_entries (id BIGINT, owner BIGINT) USING DELTA")
+      sql("CREATE TABLE product_entries (id BIGINT, product BIGINT) USING DELTA")
+      sql("INSERT INTO usage_rows VALUES (1, 21, 31), (1, 21, 31), (2, 22, 32), (3, NULL, NULL)")
+      sql("INSERT INTO owner_entries VALUES (101, 21), (102, 21), (103, 22), (104, NULL)")
+      sql("INSERT INTO product_entries VALUES (201, 31), (202, 31)")
+      val query =
+        """SELECT f.id, o.key AS owner, p.product
+          |FROM usage_rows f
+          |LEFT JOIN (SELECT DISTINCT owner AS key FROM owner_entries WHERE owner IS NOT NULL) o
+          |  ON f.owner = o.key
+          |LEFT JOIN (SELECT DISTINCT product FROM product_entries WHERE product IS NOT NULL) p
+          |  ON f.product = p.product""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW usage_view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      sql("CREATE MATERIALIZED VIEW usage_output REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM usage_view")
+
+      def refreshAndCompare(): Unit = {
+        refreshMv("usage_view")
+        refreshMv("usage_output")
+        assertMvCorrect("usage_view", query)
+        assertMvCorrect("usage_output", query)
+      }
+
+      sql("UPDATE owner_entries SET id = 1101 WHERE id = 101")
+      sql("DELETE FROM owner_entries WHERE id = 102")
+      sql("INSERT INTO product_entries VALUES (204, 31), (205, NULL)")
+      sql("INSERT INTO usage_rows VALUES (4, 21, 31)")
+      refreshAndCompare()
+
+      sql("DELETE FROM owner_entries WHERE id = 1101")
+      sql("UPDATE owner_entries SET owner = 21 WHERE id = 103")
+      sql("INSERT INTO product_entries VALUES (206, 32), (207, 32)")
+      refreshAndCompare()
+
+      sql("DELETE FROM owner_entries WHERE id = 103")
+      sql("DELETE FROM product_entries WHERE product = 31")
+      refreshAndCompare()
+
+      val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+        .where("view_name LIKE '%usage_view' AND (step_name LIKE 'left_join%' OR step_name = 'total_refresh')")
+        .select("step_name", "detail")
+        .collect()
+      withClue(steps.mkString(", ")) {
+        steps.count(row =>
+          row.getString(0) == "left_join_lookup_presence" && row.getString(1) == "lookup_count=2"
+        ) shouldBe 3
+      }
+    } finally sql("RESET spark.openivm.refresh.leftJoinLookupPresence.enabled")
+  }
 }

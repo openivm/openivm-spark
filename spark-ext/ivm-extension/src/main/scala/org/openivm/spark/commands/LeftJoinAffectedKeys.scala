@@ -23,7 +23,8 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       analyzed: => LogicalPlan,
       sources: Seq[String],
       active: Set[String],
-      compiled: SparkRefreshRewriter.LeftJoinRepairSource
+      compiled: SparkRefreshRewriter.LeftJoinRepairSource,
+      presenceDelta: Option[(String, Attribute) => Option[String]] = None
   ): Option[String] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -123,6 +124,16 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
         Seq(s"SELECT ${quote(key)} AS openivm_left_key FROM ${delta(base.source)}")
       else Seq.empty
     val activeLookups = right.filter(lookup => active(lookup._1))
+    val presenceViews = presenceDelta.toSeq.flatMap { register =>
+      lookups.zip(right).flatMap { case (join, (source, _)) =>
+        if (!active(source)) None
+        else
+          DistinctLookupPresence
+            .key(join.right, sourceOf(_).contains(source))
+            .flatMap(key => register(source, key).map(source -> _))
+      }
+    }.toMap
+    def lookupDelta(source: String): String = presenceViews.getOrElse(source, delta(source))
     // A lookup can supply the preserved key directly. The remaining lookup
     // predicates still run when rebuilding that key's complete row bag.
     val directLookups = activeLookups.flatMap { case (source, terms) =>
@@ -134,7 +145,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
         .map { term =>
           val column = quote(term.right.name)
           val filter = if (term.nullSafe) "" else s" WHERE $column IS NOT NULL"
-          source -> s"SELECT $column AS openivm_left_key FROM ${delta(source)}$filter"
+          source -> s"SELECT $column AS openivm_left_key FROM ${lookupDelta(source)}$filter"
         }
     }.toMap
     // Lookups with the same preserved key tuple share one scan of the preserved source.
@@ -148,7 +159,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
           val projected = branch.zipWithIndex
             .map { case (term, i) => s"${quote(term.right.name)} AS openivm_join_key_$i" }
             .mkString(", ")
-          s"SELECT $projected FROM ${delta(source)}"
+          s"SELECT $projected FROM ${lookupDelta(source)}"
         }
         .mkString("\nUNION ALL\n")
       val predicate = terms.zipWithIndex

@@ -8569,12 +8569,34 @@ case class RefreshMaterializedViewCommand(
                 lazy val publicRepair = profile.timeStep("left_join_public_plan") {
                   InlineCTE(alwaysInline = true)(originalAnalyzed)
                 }
+                val isCdf = !propagation.requiresDmlInterception
+                val lookupBatches =
+                  if (
+                    isCdf && spark.conf.getOption(DistinctLookupPresence.Enabled).contains("true") &&
+                    !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
+                  ) byTable.collect { case (name, Seq(batch: CdfChangeBatch)) if batch.hasBaseline => name -> batch }
+                  else Map.empty[String, CdfChangeBatch]
+                var registeredLookupViews = 0
+                def registerLookupPresence(source: String, key: Attribute): Option[String] =
+                  lookupBatches.get(source).map { batch =>
+                    val view = "openivm_lookup_presence_" + UUID.randomUUID().toString.replace("-", "")
+                    DistinctLookupPresence.transitions(spark, batch, key).createOrReplaceTempView(view)
+                    tempViewShortNames += view
+                    registeredLookupViews += 1
+                    quoteCol(view)
+                  }
                 for {
                   source <- SparkRefreshRewriter.leftJoinRepairSource(rewritten.statements, viewDeltaPath)
-                  simple = LeftJoinAffectedKeys.query(spark, publicRepair, meta.sourceTables, byTable.keySet, source)
+                  simple = LeftJoinAffectedKeys.query(
+                    spark,
+                    publicRepair,
+                    meta.sourceTables,
+                    byTable.keySet,
+                    source,
+                    if (lookupBatches.isEmpty) None else Some(registerLookupPresence _)
+                  )
                   nested =
                     if (simple.isEmpty) {
-                      val isCdf       = !propagation.requiresDmlInterception
                       val retractions = sourceDeltaShape.collect { case (source, DeltaShape.General) => source }.toSet
                       def repair(analyzed: => LogicalPlan, physicalProjection: Boolean) =
                         NestedLeftJoinAffectedKeys
@@ -8586,7 +8608,8 @@ case class RefreshMaterializedViewCommand(
                             source,
                             isCdf,
                             retractions,
-                            physicalProjection
+                            physicalProjection,
+                            lookupBatches
                           )
                           .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                       repair(publicRepair, physicalProjection = false).orElse {
@@ -8619,6 +8642,10 @@ case class RefreshMaterializedViewCommand(
                     profile.appendStep("left_join_compacted_lookup", "", 0L)
                   if (nested.exists(_._1.boundedLookupKeys))
                     profile.appendStep("left_join_bounded_lookup_keys", "", 0L)
+                  val presenceCount =
+                    if (simple.isDefined) registeredLookupViews else nested.fold(0)(_._1.presenceLookups)
+                  if (presenceCount > 0)
+                    profile.appendStep("left_join_lookup_presence", s"lookup_count=$presenceCount", 0L)
                   val keys      = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
                   val targetKey = quoteCol(nested.map { case (r, _) => r.targetKey }.getOrElse("openivm_left_key"))
                   val current   = nested.map(_._2).getOrElse(source.body)

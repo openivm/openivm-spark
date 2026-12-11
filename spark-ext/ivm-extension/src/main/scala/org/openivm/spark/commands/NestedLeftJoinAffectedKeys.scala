@@ -12,6 +12,7 @@ import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BinaryType, StringType}
 import org.openivm.spark.common.{
   CdfChangePropagation,
+  CdfChangeBatch,
   MvCatalog,
   MvProjectionSource,
   RefreshTypeCode,
@@ -30,7 +31,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       targetKey: String,
       keys: DataFrame,
       compactedLookups: Boolean,
-      boundedLookupKeys: Boolean
+      boundedLookupKeys: Boolean,
+      presenceLookups: Int
   )
 
   private final case class LookupProbe(
@@ -166,7 +168,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       compiled: SparkRefreshRewriter.LeftJoinRepairSource,
       isCdf: Boolean,
       lookupRetractions: Set[String] = Set.empty,
-      physicalProjection: Boolean = false
+      physicalProjection: Boolean = false,
+      cdfBatches: Map[String, CdfChangeBatch] = Map.empty
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -355,6 +358,30 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       } else node.withNewChildren(Seq(replaceLookup(node.children.head, source)))
     }
 
+    var presenceLookups = 0
+
+    def lookupChanges(node: LogicalPlan, source: String): LogicalPlan = {
+      val presence = for {
+        batch <- cdfBatches.get(source) if batch.hasBaseline
+        key   <- DistinctLookupPresence.key(node, sourceOf(_).contains(source))
+      } yield {
+        val rows   = DistinctLookupPresence.transitions(spark, batch, key).queryExecution.analyzed
+        val output = node.output.head
+        presenceLookups += 1
+        Project(
+          Seq(
+            Alias(rows.output.head, output.name)(
+              exprId = output.exprId,
+              qualifier = output.qualifier,
+              explicitMetadata = Some(output.metadata)
+            )
+          ),
+          rows
+        )
+      }
+      presence.getOrElse(replaceLookup(node, source))
+    }
+
     // Only keep joins needed to evaluate a later lookup's key. Dropping an
     // unrelated LEFT JOIN can change multiplicity, but cannot remove a key.
     def prune(node: LogicalPlan, needed: AttributeSet): LogicalPlan = node match {
@@ -409,7 +436,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
               Seq(
                 Project(
                   Seq(leftKey),
-                  join.copy(left = left, right = replaceLookup(join.right, source), joinType = LeftSemi)
+                  join.copy(left = left, right = lookupChanges(join.right, source), joinType = LeftSemi)
                 )
               )
             } else Seq.empty
@@ -445,7 +472,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           targetKey.name,
           StreamingDatasetAccess.ofRows(spark, keys),
           compactedLookups.nonEmpty,
-          bounded.nonEmpty
+          bounded.nonEmpty,
+          presenceLookups
         )
       )
     }
