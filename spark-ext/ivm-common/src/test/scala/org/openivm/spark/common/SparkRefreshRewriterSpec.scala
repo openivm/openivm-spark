@@ -1209,6 +1209,12 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         query.replace("(`a$id`, `a$id`) AS", "(`a$id`, `a$id_1`) AS")
     }
 
+    it("reserves CTE aliases under Spark's case-insensitive resolution") {
+      val query = "WITH q (x, x, X_1, `X`) AS (SELECT 1, 2, 3, 4) SELECT X_1 FROM q"
+      SparkRefreshRewriter.deduplicateCteColumnAliases(query) shouldBe
+        query.replace("(x, x, X_1, `X`)", "(x, x_2, X_1, `X_3`)")
+    }
+
     it("preserves delimited SIMPLE_PROJECTION columns in the staging CTAS, net view, and delete MERGE") {
       val columns       = """`payload$id`, `O'Brien;,``tick)`, `with"quote`, `label from openivm_net`"""
       val nativeColumns = columns.replace("""`with"quote`""", """"with""quote"""")

@@ -2,9 +2,16 @@ package org.openivm.spark.parity
 
 import java.io.File
 
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, RefreshTypeCode, SparkRefreshRewriter}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  MvCatalog,
+  RefreshTypeCode,
+  SparkRefreshRewriter,
+  StagingCatalog,
+  StagingDelta
+}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler-regression") with CdfMode {
@@ -116,7 +123,7 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
         spark.sql(mapped)
         val rows = spark.read.format("delta").load(stagePath)
         rows.columns.toSeq shouldBe columns
-        rows.collect().toSeq shouldBe Seq(org.apache.spark.sql.Row(1, "value"))
+        rows.collect().toSeq shouldBe Seq(Row(1, "value"))
       }
     } finally
       previous match {
@@ -144,7 +151,7 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
       spark.sql(rewritten.statements.head)
       val rows = spark.read.format("delta").load(path)
       rows.columns.toSeq shouldBe Seq("a", "b")
-      rows.collect().toSeq shouldBe Seq(org.apache.spark.sql.Row(1, 2))
+      rows.collect().toSeq shouldBe Seq(Row(1, 2))
     }
   }
 
@@ -223,6 +230,19 @@ class MappedFullRefreshCascadeSpec extends IvmParitySpecBase("mapped-full-refres
     sql("DELETE FROM mapped_full_source WHERE amount = 2")
     sql("INSERT INTO mapped_full_source VALUES (4)")
     refreshMv("mapped_full_root")
+
+    val leaf = MvCatalog.lookup(spark, TableIdentifier("mapped_full_leaf")).getOrElse(fail("missing mapped_full_leaf"))
+    val deltas = StagingCatalog
+      .collectFor(spark, "mapped_full_leaf", leaf.sourceTables, leaf.sourceWatermarks)
+      .filter(_.opType == StagingDelta.OpTypes.MvViewDelta)
+    deltas should have size 1
+    val signed = spark.read.format("delta").load(deltas.head.stagingPath)
+    signed
+      .selectExpr("`a,b`", "CAST(openivm_multiplicity AS BIGINT)")
+      .collect()
+      .toSeq
+      .sortBy(_.getInt(0)) shouldBe Seq(Row(1, -1L), Row(2, -1L), Row(3, 1L), Row(4, 1L))
+
     refreshMv("mapped_full_leaf")
     assertMvCorrect("mapped_full_root", query)
     assertMvCorrect("mapped_full_leaf", "SELECT amount AS value FROM mapped_full_source")

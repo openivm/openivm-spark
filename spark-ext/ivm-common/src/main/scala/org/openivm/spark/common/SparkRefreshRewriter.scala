@@ -5077,17 +5077,17 @@ object SparkRefreshRewriter {
 
   private def uniqueCteColumnAliases(columns: Seq[String]): Seq[String] = {
     val names      = columns.map(unquoteSqlIdentifier)
-    val used       = scala.collection.mutable.Set(names: _*)
-    val nextSuffix = scala.collection.mutable.Map.empty[String, Int]
+    val used       = new java.util.TreeSet[String](String.CASE_INSENSITIVE_ORDER)
+    val nextSuffix = new java.util.TreeMap[String, Int](String.CASE_INSENSITIVE_ORDER)
+    names.foreach(used.add)
     columns.zip(names).map { case (token, column) =>
-      val first = !nextSuffix.contains(column)
-      if (first) {
-        nextSuffix(column) = 1
+      if (!nextSuffix.containsKey(column)) {
+        nextSuffix.put(column, 1)
         token
       } else {
-        var suffix = nextSuffix(column)
+        var suffix = nextSuffix.get(column)
         while (!used.add(s"${column}_$suffix")) suffix += 1
-        nextSuffix(column) = suffix + 1
+        nextSuffix.put(column, suffix + 1)
         val renamed = s"${column}_$suffix"
         if (token.startsWith("`") || token.startsWith("\"")) quoteColumnName(renamed) else renamed
       }
