@@ -130,6 +130,13 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     CatalystSqlParser.parsePlan(restored)
   }
 
+  it should "retain a typed null struct outside the generated DISTINCT count case" in {
+    val cast = "CAST(NULL AS STRUCT(__openivm_distinct_count_arg_99 INTEGER))"
+    LptsSparkDialect.translate(s"SELECT $cast AS payload FROM src") should include(cast)
+    LptsSparkDialect.translate(s"SELECT count(DISTINCT CASE WHEN keep THEN a ELSE $cast END) FROM src") should
+      include(cast)
+  }
+
   it should "translate native double quotes without editing Spark identifiers, literals, or comments" in {
     val native = """SELECT "payload$id", `price"2026"`, '"quoted"', "2026$amount" FROM src -- "leave_me" """
     val spark  = """SELECT `payload$id`, `price"2026"`, '"quoted"', `2026$amount` FROM src -- "leave_me" """

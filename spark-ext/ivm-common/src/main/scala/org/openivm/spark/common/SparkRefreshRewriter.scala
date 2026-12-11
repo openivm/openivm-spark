@@ -3853,7 +3853,7 @@ object SparkRefreshRewriter {
       modifier = Seq("DISTINCT", "ALL").find(startsWithSqlKeyword(code, start, _))
       columns  = modifier.fold(start)(word => start + word.length)
       from <- findTopLevelSqlKeyword(code, columns, code.length, "FROM")
-      if !SqlSetOperators.exists(word => findTopLevelSqlKeyword(code, columns, from, word).nonEmpty)
+      if !SqlSetOperators.exists(word => findTopLevelSqlKeyword(code, 0, from, word).nonEmpty)
       aliases = splitTopLevelCsv(code.substring(columns, from)).map(selectItemAlias)
       if aliases.forall(_.isDefined)
     } yield aliases.flatten).getOrElse(Nil)

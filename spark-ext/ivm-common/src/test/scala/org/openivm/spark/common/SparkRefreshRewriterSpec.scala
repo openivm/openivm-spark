@@ -1376,19 +1376,21 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
 
     it("keeps the positional INSERT when the first set-operation arm has no FROM") {
-      val input = "INSERT INTO openivm_data_mv_r SELECT * FROM (" +
-        "SELECT 0 AS a, 0 AS b UNION ALL SELECT x AS a, y AS b FROM memory.main.sales) recompute"
-      val rewritten = SparkRefreshRewriter.rewrite(
-        compiledSql = input,
-        mvName = mvName,
-        mvLocation = mvLocation,
-        viewLogicalName = viewLogicalName,
-        sourceTempViews = Map.empty,
-        viewDeltaPath = viewDeltaPath
-      )
-      rewritten.statements shouldBe Seq(
-        input.replace("openivm_data_mv_r", "`mydb`.`mv_r`").replace("memory.main.sales", "`sales`")
-      )
+      Seq("SELECT 0 AS a, 0 AS b", "(SELECT 0 AS a, 0 AS b)").foreach { first =>
+        val input = "INSERT INTO openivm_data_mv_r SELECT * FROM (" +
+          s"$first UNION ALL SELECT x AS c, y AS d FROM memory.main.sales) recompute"
+        val rewritten = SparkRefreshRewriter.rewrite(
+          compiledSql = input,
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath
+        )
+        rewritten.statements shouldBe Seq(
+          input.replace("openivm_data_mv_r", "`mydb`.`mv_r`").replace("memory.main.sales", "`sales`")
+        )
+      }
     }
 
     it("rewrites FULL OUTER CTE-prefixed IN deletes into key-safe delete MERGEs") {

@@ -617,28 +617,62 @@ private[compiler] object SparkFunctionShimSql {
       DistinctCountField.matcher(sql).region(start, end).lookingAt()
     })
 
-  def restoreDistinctCountStructs(sql: String): String =
-    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      parseFunctionCallAt(sql, i, "struct_pack")
-        .filter(call => !hasDotQualifier(sql, i) && hasDistinctCountFields(sql, call))
-        .map(call =>
-          call.closeParen + 1 -> SparkExpressionMarker.restoreStructPacks(sql.substring(i, call.closeParen + 1))
-        )
-    }
+  private val NullDistinctStructCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+STRUCT".r.pattern
 
-  private val NullTupleCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+(TUPLE|STRUCT)".r.pattern
+  /** Spark infers the type of the generated CASE's NULL from its struct_pack branch. */
+  private def simplifyDistinctCountNull(sql: String): String = {
+    val cast = NullDistinctStructCast.matcher(sql)
+    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+      parseFunctionCallAt(sql, i, "count").filterNot(_ => hasDotQualifier(sql, i)).flatMap { call =>
+        val end = call.closeParen
+        def after(start: Int, word: String): Option[Int] = {
+          val pos = skipTriviaForward(sql, start, end)
+          Option.when(pos + word.length <= end && isKeywordAt(sql, pos, word))(pos + word.length)
+        }
+        for {
+          distinct  <- after(call.openParen + 1, "DISTINCT")
+          caseBody  <- after(distinct, "CASE")
+          predicate <- after(caseBody, "WHEN")
+          thenStart <- findTopLevelKeywordRespectingCase(sql, predicate, end, "THEN")
+          pack      <- parseFunctionCallAt(sql, skipTriviaForward(sql, thenStart + "THEN".length, end), "struct_pack")
+          if hasDistinctCountFields(sql, pack)
+          elseValue <- after(pack.closeParen + 1, "ELSE")
+          castStart = skipTriviaForward(sql, elseValue, end)
+          if cast.region(castStart, end).lookingAt()
+          structType <- parseFunctionCall(sql, cast.end())
+          if hasDistinctCountFields(sql, structType)
+          castClose = skipTriviaForward(sql, structType.closeParen + 1, end)
+          if castClose < end && sql.charAt(castClose) == ')'
+          caseEnd <- after(castClose + 1, "END")
+          if isTriviaOnly(sql, caseEnd, end)
+        } yield (castClose + 1) -> (sql.substring(i, castStart) + "NULL")
+      }
+    }
+  }
+
+  def restoreDistinctCountStructs(sql: String): String = {
+    val simplified = simplifyDistinctCountNull(sql)
+    rewriteOutsideProtected(simplified, protectBackticks = true) { i =>
+      parseFunctionCallAt(simplified, i, "struct_pack")
+        .filter(call => !hasDotQualifier(simplified, i) && hasDistinctCountFields(simplified, call))
+        .map { call =>
+          val end = call.closeParen + 1
+          end -> SparkExpressionMarker.restoreStructPacks(simplified.substring(i, end))
+        }
+    }
+  }
+
+  private val NullTupleCast = "(?i)CAST\\s*\\(\\s*NULL\\s+AS\\s+TUPLE".r.pattern
 
   def simplifyNativeNullTupleCasts(sql: String): String = {
     val cast = NullTupleCast.matcher(sql)
     rewriteOutsideProtected(sql, protectBackticks = true) { i =>
       if (!hasLeftIdentifierBoundary(sql, i) || !cast.region(i, sql.length).lookingAt()) None
       else
-        parseFunctionCall(sql, cast.end())
-          .filter(tuple => cast.group(1).equalsIgnoreCase("TUPLE") || hasDistinctCountFields(sql, tuple))
-          .flatMap { tuple =>
-            val close = skipTriviaForward(sql, tuple.closeParen + 1, sql.length)
-            if (close < sql.length && sql.charAt(close) == ')') Some(close + 1 -> "NULL") else None
-          }
+        parseFunctionCall(sql, cast.end()).flatMap { tuple =>
+          val close = skipTriviaForward(sql, tuple.closeParen + 1, sql.length)
+          if (close < sql.length && sql.charAt(close) == ')') Some(close + 1 -> "NULL") else None
+        }
     }
   }
 
