@@ -1,5 +1,5 @@
 module "github_runner" {
-  source = "git::https://github.com/KangarooKube/terraform-infrastructure-modules.git//modules/github-runner/azure-vmss?ref=cb621254bc49de4eff218e46d718c11c0d74268c"
+  source = "git::https://github.com/KangarooKube/terraform-infrastructure-modules.git//modules/github-runner/azure-vmss?ref=eefd0017623b1126694a573b9ee3cc41654e64c7"
 
   resource_group_name = var.resource_group_name
   location            = var.location

@@ -26,7 +26,7 @@ enable Azure automatic image upgrades or replace the explicit image approval.
 
 New instances receive servicing through cloud-init. For existing instances,
 use the shared module's
-[standalone installer procedure](https://github.com/KangarooKube/terraform-infrastructure-modules/blob/cb621254bc49de4eff218e46d718c11c0d74268c/modules/github-runner/os-servicing/README.md#install-on-existing-instances-without-an-apply)
+[standalone installer procedure](https://github.com/KangarooKube/terraform-infrastructure-modules/blob/eefd0017623b1126694a573b9ee3cc41654e64c7/modules/github-runner/os-servicing/README.md#install-on-existing-instances-without-an-apply)
 with the **same immutable ref and `os_servicing` settings as `main.tf`**.
 Render in an isolated scratch root: the standalone module has no providers or
 resources, and its local state is not a replacement for this pool's real Azure
