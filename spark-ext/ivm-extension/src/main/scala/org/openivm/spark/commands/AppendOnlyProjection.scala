@@ -108,10 +108,6 @@ private[commands] object AppendOnlyProjection {
       case Distinct(child) => child
       case _               => return None
     }
-    val resolver = spark.sessionState.conf.resolver
-    val parser   = spark.sessionState.sqlParser
-    val refs     = sources.map(source => parser.parseTableIdentifier(source) -> source)
-    val weight   = "openivm_multiplicity"
     if (
       countedSnapshot.exists { sql =>
         // A recompute program can instead maintain counts when its physical snapshot
@@ -139,21 +135,38 @@ private[commands] object AppendOnlyProjection {
           .sameResult(stripAliases(spark.sql(sql).queryExecution.optimizedPlan))
       }
     ) return None
+    signedProjection(spark, input, sources, requireLosslessInput = false)
+  } catch { case NonFatal(_) => None }
+
+  /** Keep the sign alongside each projected input row, before any bag consolidation. */
+  def signedProjection(
+      spark: SparkSession,
+      input: LogicalPlan,
+      sources: Seq[String],
+      requireLosslessInput: Boolean
+  ): Option[DataFrame] = try {
+    val resolver = spark.sessionState.conf.resolver
+    val parser   = spark.sessionState.sqlParser
+    val refs     = sources.map(source => parser.parseTableIdentifier(source) -> source)
+    val weight   = "openivm_multiplicity"
+    if (requireLosslessInput && input.output.exists(a => resolver(a.name, weight))) return None
     rewriteInputs(input, allowUnion = true, allowExplode = true) { leaf =>
-      WindowRefreshSources
-        .identifier(leaf)
-        .flatMap { id =>
-          refs.collectFirst {
-            case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source
+      if (requireLosslessInput && leaf.output.exists(a => !CdfNetChangeGrouping.lossless(a.dataType))) None
+      else
+        WindowRefreshSources
+          .identifier(leaf)
+          .flatMap { id =>
+            refs.collectFirst {
+              case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source
+            }
           }
-        }
-        .flatMap { source =>
-          val delta = changeRows(spark, source)
-          val columns = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
-            delta.col(quoteIdent(weight)).cast(DecimalType(38, 0)).as(weight)
-          val plan = delta.select(columns: _*).queryExecution.analyzed
-          if (plan.output.dropRight(1).map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
-        }
+          .flatMap { source =>
+            val delta = changeRows(spark, source)
+            val columns = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
+              delta.col(quoteIdent(weight)).cast(DecimalType(38, 0)).as(weight)
+            val plan = delta.select(columns: _*).queryExecution.analyzed
+            if (plan.output.dropRight(1).map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
+          }
     }.map(StreamingDatasetAccess.ofRows(spark, _))
   } catch { case NonFatal(_) => None }
 
