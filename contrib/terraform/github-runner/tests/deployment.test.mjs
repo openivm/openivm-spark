@@ -18,15 +18,22 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+const runnerName = 'openivm-spark-vmss-runner';
 
 for (const [name, group, pools, readFails, permitted] of [
-  ['refuses Automatic before token mint', 'true', [{ mode: 'Automatic' }], false, false],
+  ['refuses Automatic before token mint', 'true', [{ name: runnerName, mode: 'Automatic' }], false, false],
+  ['refuses mixed-case Automatic before token mint', 'true', [{ name: 'OpenIVM-Spark-VMSS-Runner', mode: 'Automatic' }], false, false],
   ['refuses an unreadable mode', 'true', [], true, false],
-  ['refuses a missing mode', 'true', [{}], false, false],
-  ['permits an existing Manual pool', 'true', [{ mode: 'Manual' }], false, true],
+  ['refuses a missing mode', 'true', [{ name: runnerName }], false, false],
+  ['refuses an unreadable pool name', 'true', [{ mode: 'Manual' }], false, false],
+  ['permits an existing Manual pool', 'true', [{ name: runnerName, mode: 'Manual' }], false, true],
+  ['permits mixed-case Manual beside an unrelated Automatic pool', 'true', [
+    { name: 'unrelated-pool', mode: 'Automatic' },
+    { name: 'OpenIVM-Spark-VMSS-Runner', mode: 'Manual' },
+  ], false, true],
   ['permits a new pool in an existing group', 'true', [], false, true],
   ['permits first-time group provisioning', 'false', [], false, true],
-  ['permits Windows JSON for a Manual pool', 'true\r\n', [{ mode: 'Manual' }], false, true],
+  ['permits Windows JSON for a Manual pool', 'true\r\n', [{ name: runnerName, mode: 'Manual' }], false, true],
   ['permits Windows JSON for a new group', 'false\r\n', [], false, true],
   ['rejects a non-boolean existence result', '"true"', [], false, false],
 ]) {
@@ -64,7 +71,22 @@ for (const [name, group, pools, readFails, permitted] of [
 printf '%s %s\\n' '${command}' "$*" >> "$CALLS"
 case "${command} $1 $2" in
   'az group exists') echo "$GROUP_EXISTS" ;;
-  'az vmss list') if [[ "$READ_FAILS" == true ]]; then exit 1; fi; echo "$POOLS" ;;
+  'az vmss list')
+    if [[ "$READ_FAILS" == true ]]; then exit 1; fi
+    python3 - "$@" <<'PY'
+import json
+import os
+import re
+import sys
+
+pools = json.loads(os.environ["POOLS"])
+query = sys.argv[sys.argv.index("--query") + 1]
+name_filter = re.search(r"\\[\\?name == '([^']+)'\\]", query)
+if name_filter:
+    pools = [pool for pool in pools if pool.get("name") == name_filter.group(1)]
+print(json.dumps(pools))
+PY
+    ;;
   'gh api '* ) echo test-registration-token ;;
 esac
 `,

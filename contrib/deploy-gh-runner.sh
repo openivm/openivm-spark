@@ -118,7 +118,7 @@ print("true" if value else "false")
     false) ;;
     true)
       if ! existing_pool="$(az vmss list --resource-group "$TF_RESOURCE_GROUP" --subscription "$TF_SUBSCRIPTION_ID" \
-        --query "[?name == 'openivm-spark-vmss-runner'].{name:name,mode:upgradePolicy.mode}" -o json)"; then
+        --query "[].{name:name,mode:upgradePolicy.mode}" -o json)"; then
         echo "ERROR: unable to check the existing VMSS upgrade mode; refusing apply." >&2
         exit 1
       fi
@@ -127,7 +127,13 @@ import json
 import sys
 
 pools = json.load(sys.stdin)
-if not isinstance(pools, list) or len(pools) > 1 or (pools and pools[0].get("mode") != "Manual"):
+if not isinstance(pools, list) or any(
+    not isinstance(pool, dict) or not isinstance(pool.get("name"), str) or not pool["name"]
+    for pool in pools
+):
+    sys.exit("ERROR: unable to identify existing runner pools; refusing apply.")
+pools = [pool for pool in pools if pool["name"].casefold() == "openivm-spark-vmss-runner"]
+if len(pools) > 1 or (pools and pools[0].get("mode") != "Manual"):
     sys.exit("ERROR: existing runner pool must already use Manual upgrades. Perform and verify the authorized mode-only ARM migration before applying bootstrap changes.")
 ' <<<"$existing_pool"
       ;;
