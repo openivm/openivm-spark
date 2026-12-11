@@ -150,8 +150,10 @@ object CdfChangeAvailability {
       case None =>
         val files   = range.flatMap { case (_, actions) => filesRead(actions, deltaLog.dataPath) }.distinct
         val missing = missingFiles(files, deltaLog.newDeltaHadoopConf())
-        if (missing.isEmpty) None
-        else Some(s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}")
+        if (missing.isEmpty) {
+          DeltaCommitSummaries.rememberChecked(snapshot.metadata.id, range)
+          None
+        } else Some(s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}")
     }
   }
 
