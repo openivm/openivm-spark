@@ -7506,57 +7506,59 @@ case class RefreshMaterializedViewCommand(
             .forall(_.hasBaseline) && cdfChangeBatches.map(_.baseTable).distinct.size == cdfChangeBatches.size &&
           cdfAppendAllowed(true)
         ) Try {
-          profile.appendStep("left_join_lookup_append_plan", "", 0L)
-          def checked[A](result: Option[A], reason: String): Option[A] = {
-            if (result.isEmpty) profile.appendStep("left_join_lookup_append_rejected", reason, 0L)
-            result
-          }
           def guard(passes: Boolean, reason: String): Boolean = {
-            if (!passes) profile.appendStep("left_join_lookup_append_rejected", reason, 0L)
+            if (!passes) profile.appendStep("left_join_lookup_append_rejected", s"reason_code=$reason", 0L)
             passes
           }
-          val query = meta.properties
-            .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
-            .map(sql => spark.sql(sql).queryExecution.analyzed)
-            .getOrElse(originalAnalyzed)
-          val target = spark.read.format("delta").load(meta.location).schema.fields.map(f => f.name -> f.dataType).toSeq
-          val lockedIdentities =
-            lockedUpstreams.map(dependency => dependency.deltaLogDataPath -> dependency.deltaTableMetadataId).toSet
-          cdfChangeBatches.iterator
-            .filter(batch => sourceDeltaShape.get(batch.baseTable).contains(DeltaShape.InsertOnly))
-            .map { batch =>
-              val lookups = meta.sourceTables.filterNot(_ == batch.baseTable)
-              for {
-                log <- checked(DeltaTableVersion.deltaLogOption(spark, batch.baseTable), "missing_fact_log")
-                if guard(
-                  lookups.forall(source =>
-                    MvCommandHelper.deltaPhysicalIdentity(spark, source).exists(lockedIdentities)
-                  ),
-                  "lookup_without_locked_identity"
-                )
-                inserts <- checked(readCdfAppends(batch, log, log.update().metadata.id), "unreadable_fact_batch")
-                rows <- checked(
-                  AppendOnlyProjection.projectCdfAppends(spark, query, batch.baseTable, inserts, lookups),
-                  "unsupported_projection"
-                )
-                if guard(
-                  rows.schema.fields.map(f => f.name -> f.dataType).toSeq == target,
-                  s"output_schema_mismatch;written=${rows.schema.simpleString};target=$target"
-                )
-                if profile.timeStep("left_join_lookup_append_probe") {
-                  withPlanTimeBroadcastDisabled {
-                    val changes = cdfChangeBatches.filterNot(_ == batch).map(b => b.baseTable -> b).toMap
-                    DistinctLookupPresence.proveUnchangedLookups(spark, query, changes) match {
-                      case Right(_)     => true
-                      case Left(reason) => guard(false, reason)
-                    }
-                  }
+          def checked[A](result: Option[A], reason: String): Option[A] = {
+            guard(result.isDefined, reason)
+            result
+          }
+          for {
+            driver <- AppendOnlyProjection.cdfJoinDriver(spark, originalAnalyzed, meta.sourceTables)
+            batch <- cdfChangeBatches.find(b =>
+              b.baseTable == driver &&
+                sourceDeltaShape.get(driver).contains(DeltaShape.InsertOnly)
+            )
+            _       = profile.appendStep("left_join_lookup_append_plan", "", 0L)
+            lookups = meta.sourceTables.filterNot(_ == driver)
+            lockedIdentities = lockedUpstreams
+              .map(dependency => dependency.deltaLogDataPath -> dependency.deltaTableMetadataId)
+              .toSet
+            if guard(
+              lookups.forall(source => MvCommandHelper.deltaPhysicalIdentity(spark, source).exists(lockedIdentities)),
+              "lookup_without_locked_identity"
+            )
+            log     <- checked(DeltaTableVersion.deltaLogOption(spark, driver), "missing_fact_log")
+            inserts <- checked(readCdfAppends(batch, log, log.update().metadata.id), "unreadable_fact_batch")
+            query = meta.properties
+              .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+              .map(sql => spark.sql(sql).queryExecution.analyzed)
+              .getOrElse(originalAnalyzed)
+            rows <- checked(
+              AppendOnlyProjection.projectCdfAppends(spark, query, driver, inserts, lookups),
+              "unsupported_projection"
+            )
+            target = spark.read.format("delta").load(meta.location).schema.fields.map(f => f.name -> f.dataType).toSeq
+            if guard(rows.schema.fields.map(f => f.name -> f.dataType).toSeq == target, "output_schema_mismatch")
+            if profile.timeStep("left_join_lookup_append_probe") {
+              withPlanTimeBroadcastDisabled {
+                val changes = cdfChangeBatches.filterNot(_ == batch).map(b => b.baseTable -> b).toMap
+                DistinctLookupPresence.proveUnchangedLookups(spark, query, changes) match {
+                  case Right(_) => true
+                  case Left("lookup_coverage" | "lookup_key_lineage")
+                      if changes.keys.forall(source => sourceDeltaShape.get(source).contains(DeltaShape.General)) =>
+                    val unchanged = DistinctLookupPresence
+                      .proveUnchangedLookupProjections(spark, query, meta.sourceTables, changes)
+                    if (unchanged) profile.appendStep("left_join_lookup_append_projected_net_zero", "", 0L)
+                    guard(unchanged, "lookup_projection_changed")
+                  case Left(reason) => guard(false, reason)
                 }
-              } yield rows
+              }
             }
-            .collectFirst { case Some(rows) => rows }
+          } yield rows
         }.recover { case NonFatal(error) =>
-          profile.appendStep("left_join_lookup_append_rejected", error.getClass.getSimpleName, 0L)
+          profile.appendStep("left_join_lookup_append_rejected", s"reason_code=${error.getClass.getSimpleName}", 0L)
           logDebug("Retaining keyed left-join repair after the append proof failed", error)
           None
         }.get

@@ -223,6 +223,42 @@ private[commands] object DistinctLookupPresence extends Logging {
       .select(col(name).as(key))
   }
 
+  private def readChangeFeed(spark: SparkSession, batch: CdfChangeBatch): DataFrame =
+    MvProjectionSource.read(
+      spark,
+      batch.baseTable,
+      Map(
+        "readChangeFeed"  -> "true",
+        "startingVersion" -> (batch.startVersionExclusive + 1L).toString,
+        "endingVersion"   -> batch.endVersionInclusive.toString
+      )
+    )
+
+  private def anyRows(checks: Seq[DataFrame]): Boolean =
+    checks.map(_.select(lit(1).as("change"))).reduceOption(_.union(_)).exists(_.take(1).nonEmpty)
+
+  /** After proving the left join chain is row-local, compare the source bags
+    * on all columns needed by its output, joins, and filters. This also covers
+    * lookups whose values are used to join a later lookup.
+    */
+  def proveUnchangedLookupProjections(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      batches: Map[String, CdfChangeBatch]
+  ): Boolean = {
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return false)
+    val required = CdfNetChangeGrouping.readColumns(InlineCTE(alwaysInline = true)(query), sourceOf, batches.keySet)
+    val checks = batches.toSeq.map { case (source, batch) =>
+      val signColumn = CdfChangePropagation.SignColumn
+      required.get(source).filterNot(_.contains(signColumn)).flatMap { names =>
+        val sign = when(col("_change_type").isin("insert", "update_postimage"), 1L).otherwise(-1L)
+        CdfNetChangeGrouping.projectedChanges(readChangeFeed(spark, batch).withColumn(signColumn, sign), names)
+      }
+    }
+    checks.nonEmpty && checks.forall(_.isDefined) && !anyRows(checks.flatten)
+  }
+
   /** After the row-local append planner has verified the shape of the whole join chain,
     * prove every changed lookup occurrence sees the same DISTINCT key bag.
     */
@@ -250,16 +286,7 @@ private[commands] object DistinctLookupPresence extends Logging {
     val keys = matches.map { case (source, key, _) => source -> key.get.name }.distinct
     val name = "lookup_key"
     val changes = keys.map { case (source, column) =>
-      val batch = batches(source)
-      val rows = MvProjectionSource.read(
-        spark,
-        source,
-        Map(
-          "readChangeFeed"  -> "true",
-          "startingVersion" -> (batch.startVersionExclusive + 1L).toString,
-          "endingVersion"   -> batch.endVersionInclusive.toString
-        )
-      )
+      val rows  = readChangeFeed(spark, batches(source))
       val value = col("`" + column.replace("`", "``") + "`")
       val sign  = when(col("_change_type").isin("insert", "update_postimage"), 1L).otherwise(-1L)
       val net = rows
@@ -270,9 +297,6 @@ private[commands] object DistinctLookupPresence extends Logging {
         .where(col("net") =!= 0L)
       (source, column, net)
     }
-    def anyRows(checks: Seq[DataFrame]): Boolean =
-      checks.map(_.select(lit(1).as("change"))).reduceOption(_.union(_)).exists(_.take(1).nonEmpty)
-
     if (!anyRows(changes.map(_._3))) return Right(())
     val required     = lookups(ColumnPruning(plan))
     val matchingKeys = required.flatMap { case (source, k, _) => k.map(a => source -> a.name) }

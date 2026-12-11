@@ -270,4 +270,55 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
       sql("RESET spark.openivm.refresh.leftJoinLookupPresence.enabled")
     }
   }
+
+  it("appends through dependent lookups only when their projected row bags are unchanged") {
+    sql("SET spark.openivm.refresh.leftJoinLookupPresence.enabled=true")
+    sql("SET spark.openivm.refresh.appendOnlyProjection.enabled=true")
+    try {
+      sql("CREATE TABLE bridge_facts (id BIGINT, k BIGINT) USING DELTA")
+      sql("CREATE TABLE bridge_source (k BIGINT, path BIGINT, note STRING) USING DELTA")
+      sql("CREATE TABLE bridge_label_source (path BIGINT, title STRING, note STRING) USING DELTA")
+      sql("INSERT INTO bridge_facts VALUES (1, 21), (1, 21), (2, 22), (3, NULL)")
+      sql("INSERT INTO bridge_source VALUES (21, 31, 'before'), (22, 32, 'before')")
+      sql("INSERT INTO bridge_label_source VALUES (31, 'a', 'before'), (31, 'a', 'before'), (32, 'b', 'before')")
+      sql("CREATE MATERIALIZED VIEW bridge_links REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM bridge_source")
+      sql(
+        "CREATE MATERIALIZED VIEW bridge_labels REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM bridge_label_source"
+      )
+      val query = """SELECT f.id, f.k, l.title FROM bridge_facts f
+                    |LEFT JOIN bridge_links b ON f.k = b.k
+                    |LEFT JOIN bridge_labels l ON b.path = l.path""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW bridge_result REFRESH POLICY INCREMENTAL STRICT AS $query")
+
+      def refreshJoin(): Unit = {
+        refreshMv("bridge_links")
+        refreshMv("bridge_labels")
+        refreshMv("bridge_result")
+        assertMvCorrect("bridge_result", query)
+      }
+
+      sql("UPDATE bridge_source SET note = 'after' WHERE k = 21")
+      sql("UPDATE bridge_label_source SET note = 'after' WHERE path = 31")
+      sql("INSERT INTO bridge_facts VALUES (4, 21), (5, NULL)")
+      refreshJoin()
+
+      sql("UPDATE bridge_source SET path = 32 WHERE k = 21")
+      sql("INSERT INTO bridge_facts VALUES (6, 21)")
+      refreshJoin()
+
+      val profile = sql("SHOW OPENIVM REFRESH PROFILE")
+        .where("view_name LIKE '%bridge_result' AND step_name LIKE 'left_join%'")
+        .select("step_name", "detail")
+        .collect()
+      withClue(profile.mkString(", ")) {
+        val steps = profile.map(_.getString(0))
+        steps.count(_ == "left_join_lookup_append_projected_net_zero") shouldBe 1
+        steps.count(_ == "left_join_lookup_append") shouldBe 1
+        steps.count(_ == "left_join_keyed_replace") shouldBe 1
+      }
+    } finally {
+      sql("RESET spark.openivm.refresh.appendOnlyProjection.enabled")
+      sql("RESET spark.openivm.refresh.leftJoinLookupPresence.enabled")
+    }
+  }
 }

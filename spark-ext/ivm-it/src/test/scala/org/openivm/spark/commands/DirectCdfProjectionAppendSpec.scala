@@ -7,6 +7,7 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
     "spark.openivm.profile.refresh"         -> "true",
     AppendOnlyProjection.EnabledKey         -> "true",
     AppendOnlyProjection.CdfUnionEnabledKey -> "true",
+    DistinctLookupPresence.Enabled          -> "true",
     LeftJoinAffectedKeys.EnabledKey         -> "true"
   )
   it("appends bounded inserts to a public backing projection without compiling or duplicating consumed rows") {
@@ -120,6 +121,7 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
       .toSet
     appends should have size 2
     appends.forall(row => rebound(row.getAs[String]("refresh_id"))) shouldBe true
+    steps.exists(_.getAs[String]("step_name").startsWith("left_join_lookup_append")) shouldBe false
   }
 
 }

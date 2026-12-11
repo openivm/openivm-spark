@@ -450,6 +450,22 @@ private[commands] object AppendOnlyProjection {
     }.map(StreamingDatasetAccess.ofRows(spark, _))
   }
 
+  /** Find the single preserved input before rebinding the physical query or
+    * opening any CDF. UNION and other multi-input operators have their own paths.
+    */
+  def cdfJoinDriver(spark: SparkSession, query: LogicalPlan, sources: Seq[String]): Option[String] = {
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
+    def preserved(plan: LogicalPlan, hasJoin: Boolean): Option[String] = plan match {
+      case p: Project                                                => preserved(p.child, hasJoin)
+      case f: Filter                                                 => preserved(f.child, hasJoin)
+      case a: SubqueryAlias                                          => preserved(a.child, hasJoin)
+      case j: Join if j.joinType == LeftOuter || j.joinType == Inner => preserved(j.left, hasJoin = true)
+      case source if hasJoin                                         => sourceOf(source)
+      case _                                                         => None
+    }
+    preserved(InlineCTE(alwaysInline = true)(query), hasJoin = false)
+  }
+
   /** Reuse already resolved relations for explicitly qualified sources in the same refresh. */
   def analyzeCdfUnion(
       spark: SparkSession,
