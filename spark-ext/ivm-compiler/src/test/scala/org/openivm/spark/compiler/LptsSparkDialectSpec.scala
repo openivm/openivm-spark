@@ -286,11 +286,13 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       val query = """SELECT `system`.`main`.`max`(x) OVER (), `system`.`main`.`count_star`(),
         |`system`.main.`__openivm_spark_expression`('id', NULL, x),
         |other.`system`.`main`.`max`(x), `contains system.main.sum(x)`,
+        |other./* catalog comment */`system`.`main`.`max`(x),
         |'`system`.`main`.`max`(x)' FROM t""".stripMargin
       val translated = LptsSparkDialect.translate(query)
       translated should include("SELECT max(x) OVER (), COUNT(*)")
       translated should include("__openivm_spark_expression('id', NULL, x)")
       translated should include("other.`system`.`main`.`max`(x), `contains system.main.sum(x)`")
+      translated should include("other./* catalog comment */`system`.`main`.`max`(x)")
       translated should include("'`system`.`main`.`max`(x)'")
       LptsSparkDialect.translate(translated) shouldBe translated
 
@@ -383,13 +385,19 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     it("restores the original Spark scalar and window function names") {
       val sql = """SELECT `system`.`main`.`arg_max`(payload, score) OVER (PARTITION BY k),
                   |arg_min(payload, other_score), arg_max(payload, score, 3),
-                  |'arg_max(payload, score)', custom.arg_max(payload, score) FROM t""".stripMargin
+                  |'arg_max(payload, score)', custom.arg_max(payload, score),
+                  |custom./* comment /* nested */ */arg_max(payload, score),
+                  |custom.-- preserve the qualification across a newline
+                  |arg_min(payload, score), /* not a qualifier */ arg_min(payload, score) FROM t""".stripMargin
       val restored = LptsSparkDialect.translate(sql)
       restored should include("max_by(payload, score) OVER (PARTITION BY k)")
       restored should include("min_by(payload, other_score)")
       restored should include("arg_max(payload, score, 3)")
       restored should include("'arg_max(payload, score)'")
       restored should include("custom.arg_max(payload, score)")
+      restored should include("custom./* comment /* nested */ */arg_max(payload, score)")
+      restored should include("custom.-- preserve the qualification across a newline\narg_min(payload, score)")
+      restored should include("/* not a qualifier */ min_by(payload, score)")
     }
   }
 

@@ -625,7 +625,7 @@ private[compiler] object SparkFunctionShimSql {
     val cast     = NullDistinctStructCast.matcher(sql)
     val castEnds = scala.collection.mutable.Map.empty[Int, Int]
     def findCast(i: Int): Option[(Int, Int)] =
-      parseFunctionCallAt(sql, i, "count").filterNot(_ => hasDotQualifier(sql, i)).flatMap { call =>
+      parseFunctionCallAt(sql, i, "count").flatMap { call =>
         val end = call.closeParen
         def after(start: Int, word: String): Option[Int] = {
           val pos = skipTriviaForward(sql, start, end)
@@ -651,9 +651,9 @@ private[compiler] object SparkFunctionShimSql {
       }
 
     // Replace each cast when the scanner reaches it, after it has visited any nested counts.
-    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+    rewriteOutsideProtectedWithPrevious(sql, protectBackticks = true) { (i, previous) =>
       castEnds.remove(i).map(_ -> "NULL").orElse {
-        findCast(i).foreach { case (start, end) => castEnds.update(start, end) }
+        if (previous != '.') findCast(i).foreach { case (start, end) => castEnds.update(start, end) }
         None
       }
     }
@@ -661,9 +661,9 @@ private[compiler] object SparkFunctionShimSql {
 
   def restoreDistinctCountStructs(sql: String): String = {
     val simplified = simplifyDistinctCountNull(sql)
-    rewriteOutsideProtected(simplified, protectBackticks = true) { i =>
+    rewriteOutsideProtectedWithPrevious(simplified, protectBackticks = true) { (i, previous) =>
       parseFunctionCallAt(simplified, i, "struct_pack")
-        .filter(call => !hasDotQualifier(simplified, i) && hasDistinctCountFields(simplified, call))
+        .filter(call => previous != '.' && hasDistinctCountFields(simplified, call))
         .map { call =>
           val end = call.closeParen + 1
           end -> SparkExpressionMarker.restoreStructPacks(simplified.substring(i, end))
@@ -689,13 +689,10 @@ private[compiler] object SparkFunctionShimSql {
 
   def restoreNativeOperatorCalls(sql: String): String = {
     val names = SparkOperatorBuiltins.matcher(sql)
-    rewriteOutsideProtected(sql, protectBackticks = true, protectDoubleQuotes = false) { i =>
+    rewriteOutsideProtectedWithPrevious(sql, protectBackticks = true, protectDoubleQuotes = false) { (i, previous) =>
       val quoted = sql.charAt(i) == '"'
       val start  = if (quoted) i + 1 else i
-      if (
-        !hasLeftIdentifierBoundary(sql, i) || !names.region(start, sql.length).lookingAt() ||
-        hasDotQualifier(sql, i)
-      ) None
+      if (!hasLeftIdentifierBoundary(sql, i) || !names.region(start, sql.length).lookingAt() || previous == '.') None
       else {
         val end = names.end()
         if (
@@ -783,8 +780,8 @@ private[compiler] object SparkFunctionShimSql {
   }
 
   private def rewriteNamedStructs(sql: String): String =
-    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      parseFunctionCallAt(sql, i, "named_struct").filter(_ => !hasDotQualifier(sql, i)).flatMap { call =>
+    rewriteOutsideProtectedWithPrevious(sql, protectBackticks = true) { (i, previous) =>
+      parseFunctionCallAt(sql, i, "named_struct").filter(_ => previous != '.').flatMap { call =>
         splitTopLevelArgs(sql, call).filter(args => args.nonEmpty && args.size % 2 == 0).flatMap { args =>
           val fields = args
             .grouped(2)
@@ -880,17 +877,12 @@ private[compiler] object SparkFunctionShimSql {
   private[compiler] def restoreStructAggregateInputs(sql: String): String =
     mapStructAggregateInputs(sql, "struct_pack")(SparkExpressionMarker.restoreStructPacks)
 
-  private def hasDotQualifier(sql: String, start: Int): Boolean = {
-    val before = sql.lastIndexWhere(c => !c.isWhitespace, start - 1)
-    before >= 0 && sql.charAt(before) == '.'
-  }
-
   private def mapStructAggregateInputs(sql: String, constructor: String)(rewrite: String => String): String =
-    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+    rewriteOutsideProtectedWithPrevious(sql, protectBackticks = true) { (i, previous) =>
       Seq("max", "count").iterator
         .flatMap { name =>
           parseFunctionCallAt(sql, i, name)
-            .filter(call => call.topLevelCommaCount == 0 && !hasDotQualifier(sql, i))
+            .filter(call => call.topLevelCommaCount == 0 && previous != '.')
             .flatMap { call =>
               val start = skipTriviaForward(sql, call.openParen + 1, call.closeParen)
               val input =
@@ -921,8 +913,8 @@ private[compiler] object SparkFunctionShimSql {
     }
 
   private def rewriteStructMaxByCalls(sql: String): String =
-    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
-      parseFunctionCallAt(sql, i, "max_by").filter(_ => !hasDotQualifier(sql, i)).flatMap { call =>
+    rewriteOutsideProtectedWithPrevious(sql, protectBackticks = true) { (i, previous) =>
+      parseFunctionCallAt(sql, i, "max_by").filter(_ => previous != '.').flatMap { call =>
         splitTopLevelArgs(sql, call).filter(_.size == 2).flatMap { ranges =>
           val args = ranges.map { case (start, end) => sql.substring(start, end).trim }
           val structs = args.map { arg =>
@@ -951,11 +943,11 @@ private[compiler] object SparkFunctionShimSql {
     }
 
   private[compiler] def restoreArgExtrema(sql: String): String =
-    rewriteOutsideProtected(sql, protectBackticks = true) { i =>
+    rewriteOutsideProtectedWithPrevious(sql, protectBackticks = true) { (i, previous) =>
       val call = parseFunctionCallAt(sql, i, "arg_min")
         .map(_ -> "min_by")
         .orElse(parseFunctionCallAt(sql, i, "arg_max").map(_ -> "max_by"))
-      call.filterNot(_ => hasDotQualifier(sql, i)).flatMap { case (extremum, function) =>
+      call.filter(_ => previous != '.').flatMap { case (extremum, function) =>
         splitTopLevelArgs(sql, extremum).filter(_.size == 2).map { ranges =>
           val args = ranges.map { case (start, end) =>
             val arg = sql.substring(start, end).trim
@@ -1804,35 +1796,56 @@ private[compiler] object SparkFunctionShimSql {
       protectDoubleQuotes: Boolean = true
   )(
       matcher: Int => Option[(Int, String)]
-  ): String = {
-    val out = new StringBuilder(sql.length)
-    var i   = 0
-    while (i < sql.length) {
-      val next =
-        if (startsLineComment(sql, i)) Some(consumeLineComment(sql, i))
-        else if (startsBlockComment(sql, i)) Some(consumeBlockComment(sql, i))
-        else if (protectSingleQuotes && sql.charAt(i) == '\'') Some(consumeSingleQuoted(sql, i))
-        else if (protectDoubleQuotes && sql.charAt(i) == '"') Some(consumeDoubleQuoted(sql, i))
-        else if (protectBackticks && sql.charAt(i) == '`') Some(consumeBacktickQuoted(sql, i))
-        else None
+  ): String =
+    rewriteOutsideProtectedWithPrevious(sql, protectBackticks, protectSingleQuotes, protectDoubleQuotes) { (i, _) =>
+      matcher(i)
+    }
 
-      next match {
-        case Some(end) =>
-          out.append(sql.substring(i, end))
-          i = end
-        case None =>
-          matcher(i) match {
-            case Some((endExclusive, replacement)) =>
-              out.append(replacement)
-              i = endExclusive
-            case None if sql.charAt(i) == '"' =>
-              val end = consumeDoubleQuoted(sql, i)
-              out.append(sql.substring(i, end))
-              i = end
-            case None =>
-              out.append(sql.charAt(i))
-              i += 1
-          }
+  /** The previous source character outside whitespace and comments, or a space at the start. */
+  private[compiler] def rewriteOutsideProtectedWithPrevious(
+      sql: String,
+      protectBackticks: Boolean = false,
+      protectSingleQuotes: Boolean = true,
+      protectDoubleQuotes: Boolean = true
+  )(
+      matcher: (Int, Char) => Option[(Int, String)]
+  ): String = {
+    val out      = new StringBuilder(sql.length)
+    var i        = 0
+    var previous = ' '
+    while (i < sql.length) {
+      val c = sql.charAt(i)
+      val commentEnd =
+        if (startsLineComment(sql, i)) consumeLineComment(sql, i)
+        else if (startsBlockComment(sql, i)) consumeBlockComment(sql, i)
+        else i
+      val protectedEnd =
+        if (commentEnd != i) commentEnd
+        else if (protectSingleQuotes && c == '\'') consumeSingleQuoted(sql, i)
+        else if (protectDoubleQuotes && c == '"') consumeDoubleQuoted(sql, i)
+        else if (protectBackticks && c == '`') consumeBacktickQuoted(sql, i)
+        else i
+
+      if (protectedEnd != i) {
+        out.append(sql.substring(i, protectedEnd))
+        if (commentEnd == i) previous = sql.charAt(protectedEnd - 1)
+        i = protectedEnd
+      } else {
+        matcher(i, previous) match {
+          case Some((endExclusive, replacement)) =>
+            out.append(replacement)
+            previous = sql.charAt(endExclusive - 1)
+            i = endExclusive
+          case None if c == '"' =>
+            val end = consumeDoubleQuoted(sql, i)
+            out.append(sql.substring(i, end))
+            previous = sql.charAt(end - 1)
+            i = end
+          case None =>
+            out.append(c)
+            if (!c.isWhitespace) previous = c
+            i += 1
+        }
       }
     }
     out.toString

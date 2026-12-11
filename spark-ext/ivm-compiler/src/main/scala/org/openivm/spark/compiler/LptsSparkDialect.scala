@@ -381,12 +381,9 @@ object LptsSparkDialect {
 
   /** DuckDB 2 qualifies bound builtins with its private system catalog. */
   private[compiler] def stripNativeBuiltinQualification(sql: String): String =
-    SparkFunctionShimSql.rewriteOutsideProtected(sql, protectDoubleQuotes = false) { index =>
-      var before = index - 1
-      while (before >= 0 && sql.charAt(before).isWhitespace) before -= 1
-      val boundary = (index == 0 || !(sql.charAt(index - 1).isLetterOrDigit ||
-        sql.charAt(index - 1) == '_' || sql.charAt(index - 1) == '$')) &&
-        (before < 0 || sql.charAt(before) != '.')
+    SparkFunctionShimSql.rewriteOutsideProtectedWithPrevious(sql, protectDoubleQuotes = false) { (index, previous) =>
+      val boundary = previous != '.' && (index == 0 || !(sql.charAt(index - 1).isLetterOrDigit ||
+        sql.charAt(index - 1) == '_' || sql.charAt(index - 1) == '$'))
       val matcher = NativeBuiltinQualifier.matcher(sql).region(index, sql.length)
       if (boundary && matcher.lookingAt()) {
         val token = matcher.group(1)
