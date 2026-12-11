@@ -40,7 +40,8 @@ of the pool. Install it one instance at a time through Azure Run Command
 
 ```bash
 /opt/gh-runner/gh-runner-servicing.sh status
-systemctl is-enabled gh-runner-servicing.timer gh-runner-servicing-verify.timer
+systemctl is-enabled --quiet gh-runner-servicing.timer &&
+  systemctl is-enabled --quiet gh-runner-servicing-verify.timer
 ```
 
 The installer only installs the timers; to request an immediate idle-gated run,
@@ -146,6 +147,8 @@ Both the deployment wrapper and `github-runner:test` run
 `github_runner` child directory from Terraform's `modules.json` and installs a
 Terraform override there. Repeat this step after any manual `terraform init`
 or module refresh; never rely on an untracked modification to the module cache.
+The root requires an output supplied by the override and verifies its file hash
+against the committed source. Planning fails if that override is missing or stale.
 
 Earlier unprotected plans included identity removal and Bastion/public-IP
 replacements. **Do not apply such a plan to install servicing.** Use the
@@ -231,6 +234,9 @@ through an authorized in-place ARM update before planning a bootstrap change.
 Retain the dormant rolling policy and all other controls, reconcile the operation
 receipt and readback before any retry, then refresh and review the saved plan.
 Do not remove the dormant block through Terraform: AzureRM can plan replacement.
+The deployment wrapper checks the live pool before minting an apply token and
+refuses an existing pool unless its mode is already `Manual`; failed reads also
+stop the apply. First-time provisioning remains available.
 
 `Automatic` model upgrades can disrupt all instances simultaneously; the
 module's rolling settings do not turn this into a job-aware drain. Workflow
@@ -315,6 +321,8 @@ providers and the backend disabled. It downloads the pinned module/providers
 but does not connect to Azure or GitHub runner APIs. It checks explicit image
 selection and rejects `latest`, empty values and image URNs, not image
 availability or kernel compliance. Never substitute a real apply for these tests.
+Deployment regression cases also reject missing/stale lifecycle overrides and
+unsafe or unreadable live upgrade modes before any token mint or apply.
 
 ## Override VMSS sizing
 

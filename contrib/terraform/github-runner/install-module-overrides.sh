@@ -20,3 +20,4 @@ if [[ ! -f "$module_dir/main.tf" ]]; then
   exit 1
 fi
 install -m 0644 module-overrides/policy.tf "$module_dir/openivm_spark_policy_override.tf"
+install -m 0644 module-overrides/guard.tf "$module_dir/openivm_spark_policy_guard.tf"

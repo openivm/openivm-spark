@@ -100,6 +100,35 @@ fi
 az account set --subscription "$TF_SUBSCRIPTION_ID" >/dev/null
 echo "Active subscription: $(az account show --query name -o tsv) ($TF_SUBSCRIPTION_ID)"
 
+if [[ "$ACTION" == "apply" ]]; then
+  if ! group_exists="$(az group exists --name "$TF_RESOURCE_GROUP" --subscription "$TF_SUBSCRIPTION_ID" -o tsv)"; then
+    echo "ERROR: unable to check the existing runner resource group; refusing apply." >&2
+    exit 1
+  fi
+  case "$group_exists" in
+    false) ;;
+    true)
+      if ! existing_pool="$(az vmss list --resource-group "$TF_RESOURCE_GROUP" --subscription "$TF_SUBSCRIPTION_ID" \
+        --query "[?name == 'openivm-spark-vmss-runner'].{name:name,mode:upgradePolicy.mode}" -o json)"; then
+        echo "ERROR: unable to check the existing VMSS upgrade mode; refusing apply." >&2
+        exit 1
+      fi
+      python3 -c '
+import json
+import sys
+
+pools = json.load(sys.stdin)
+if not isinstance(pools, list) or len(pools) > 1 or (pools and pools[0].get("mode") != "Manual"):
+    sys.exit("ERROR: existing runner pool must already use Manual upgrades. Perform and verify the authorized mode-only ARM migration before applying bootstrap changes.")
+' <<<"$existing_pool"
+      ;;
+    *)
+      echo "ERROR: unrecognized resource-group existence result; refusing apply." >&2
+      exit 1
+      ;;
+  esac
+fi
+
 mint_runner_token() {
   local repo_path="${GH_REPO#http://}"
   repo_path="${repo_path#https://}"

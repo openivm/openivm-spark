@@ -3,6 +3,16 @@ output "resource_group_name" {
   value       = module.github_runner.resource_group_name
 }
 
+output "runner_policy_sha256" {
+  description = "Confirms that the initialized child module contains the committed lifecycle protections."
+  value       = module.github_runner.openivm_spark_policy_sha256
+
+  precondition {
+    condition     = module.github_runner.openivm_spark_policy_sha256 == filesha256("${path.module}/module-overrides/policy.tf")
+    error_message = "Run install-module-overrides.sh after Terraform initialization; the loaded runner policy override does not match the committed source."
+  }
+}
+
 output "location" {
   description = "Azure region"
   value       = module.github_runner.location
