@@ -153,6 +153,8 @@ Terraform override there. Repeat this step after any manual `terraform init`
 or module refresh; never rely on an untracked modification to the module cache.
 The root requires an output supplied by the override and verifies its file hash
 against the committed source. Planning fails if that override is missing or stale.
+The validated `managed` tag also makes these checks resource prerequisites,
+so VMSS-targeted plans cannot prune them.
 The installer also substitutes the repo-owned safe-v2 bootstrap, retaining
 servicing hooks while supplying registration tokens through the environment,
 disabling inherited tracing and removing the token after registration. A second
@@ -329,9 +331,10 @@ providers and the backend disabled. It downloads the pinned module/providers
 but does not connect to Azure or GitHub runner APIs. It checks explicit image
 selection and rejects `latest`, empty values and image URNs, not image
 availability or kernel compliance. Never substitute a real apply for these tests.
-Deployment regression cases also reject missing/stale lifecycle overrides, an
-unprotected bootstrap, and
-unsafe or unreadable live upgrade modes before any token mint or apply.
+Deployment regression cases also reject missing/stale lifecycle overrides and
+unprotected bootstraps in full and VMSS-targeted plans using isolated module
+caches. Wrapper cases cover unsafe/unreadable live modes and Windows CLI JSON
+line endings before any token mint or apply.
 
 ## Override VMSS sizing
 

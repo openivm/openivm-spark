@@ -101,10 +101,19 @@ az account set --subscription "$TF_SUBSCRIPTION_ID" >/dev/null
 echo "Active subscription: $(az account show --query name -o tsv) ($TF_SUBSCRIPTION_ID)"
 
 if [[ "$ACTION" == "apply" ]]; then
-  if ! group_exists="$(az group exists --name "$TF_RESOURCE_GROUP" --subscription "$TF_SUBSCRIPTION_ID" -o tsv)"; then
+  if ! group_exists="$(az group exists --name "$TF_RESOURCE_GROUP" --subscription "$TF_SUBSCRIPTION_ID" -o json)"; then
     echo "ERROR: unable to check the existing runner resource group; refusing apply." >&2
     exit 1
   fi
+  group_exists="$(python3 -c '
+import json
+import sys
+
+value = json.load(sys.stdin)
+if type(value) is not bool:
+    sys.exit("ERROR: resource-group existence result must be a JSON boolean.")
+print("true" if value else "false")
+' <<<"$group_exists")"
   case "$group_exists" in
     false) ;;
     true)

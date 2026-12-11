@@ -25,6 +25,7 @@ module "github_runner" {
   tags = {
     project = "openivm-spark"
     purpose = "github-actions-runner"
-    managed = "terraform"
+    # Keep the safety checks in targeted resources' dependency graph.
+    managed = module.github_runner.openivm_spark_managed_by
   }
 }
