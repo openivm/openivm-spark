@@ -627,7 +627,7 @@ private[compiler] object SparkFunctionShimSql {
         val end = call.closeParen
         def after(start: Int, word: String): Option[Int] = {
           val pos = skipTriviaForward(sql, start, end)
-          Option.when(pos + word.length <= end && isKeywordAt(sql, pos, word))(pos + word.length)
+          if (pos + word.length <= end && isKeywordAt(sql, pos, word)) Some(pos + word.length) else None
         }
         for {
           distinct  <- after(call.openParen + 1, "DISTINCT")
