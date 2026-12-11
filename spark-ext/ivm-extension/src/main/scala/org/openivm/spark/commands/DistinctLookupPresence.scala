@@ -18,6 +18,7 @@ import org.openivm.spark.common.{
   CdfChangePropagation,
   LookupPresenceState,
   MvProjectionSource,
+  PublicOutputNames,
   StagingDeltaView
 }
 
@@ -35,7 +36,11 @@ private[commands] object DistinctLookupPresence extends Logging {
   }
   final case class Build(indexes: Int, elapsedMs: Long)
 
-  final case class Lookup(source: String, column: String, version: Long)
+  final case class Lookup(
+      source: CdfCreateSnapshots.Source,
+      column: String,
+      publicNames: Option[PublicOutputNames]
+  )
 
   def warmAsync(spark: SparkSession, lookups: Seq[Lookup]): Future[Build] =
     SparkSessionAccess.submit(spark, bootstrapPool) {
@@ -48,10 +53,14 @@ private[commands] object DistinctLookupPresence extends Logging {
   def stateEnabled(spark: SparkSession): Boolean            = spark.conf.getOption(StateEnabled).contains("true")
   def enabled(spark: SparkSession): Boolean                 = stateEnabled(spark) || snapshotEnabled(spark)
 
-  def lookupColumns(spark: SparkSession, analyzed: LogicalPlan, versions: Map[String, Long]): Seq[Lookup] = try {
+  def lookupColumns(
+      spark: SparkSession,
+      analyzed: LogicalPlan,
+      captured: CdfCreateSnapshots.Captured
+  ): Seq[Lookup] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
-    val sources  = versions.keysIterator.map(name => parser.parseTableIdentifier(name) -> name).toSeq
+    val sources  = captured.sources.filter(_.tracked).map(source => parser.parseTableIdentifier(source.name) -> source)
     def id(node: LogicalPlan): Option[TableIdentifier] = node match {
       case v: View if MvProjectionSource.isProjection(v) => Some(v.desc.identifier)
       case r: LogicalRelation                            => r.catalogTable.map(_.identifier)
@@ -62,14 +71,19 @@ private[commands] object DistinctLookupPresence extends Logging {
     }
     lookups.flatMap { lookup =>
       for {
-        sourceId <- lookup.collectFirst(Function.unlift(id))
+        relation <- lookup.collectFirst { case node if id(node).isDefined => node }
+        sourceId <- id(relation)
         source <- sources.collectFirst {
           case (candidate, name)
               if resolver(candidate.table, sourceId.table) && candidate.database == sourceId.database =>
             name
         }
         attribute <- key(lookup, id(_).contains(sourceId)) if attribute.dataType == StringType
-      } yield Lookup(source, attribute.name, versions(source))
+      } yield Lookup(
+        source,
+        attribute.name,
+        MvProjectionSource.projection(relation).map(view => PublicOutputNames.of(view.desc.properties))
+      )
     }.distinct
   } catch {
     case NonFatal(error) =>
@@ -78,10 +92,19 @@ private[commands] object DistinctLookupPresence extends Logging {
   }
 
   def warm(spark: SparkSession, lookups: Seq[Lookup]): Int = lookups.count { lookup =>
-    try LookupPresenceState.bootstrap(spark, lookup.source, lookup.column, lookup.version)
-    catch {
+    val source = lookup.source
+    try {
+      LookupPresenceState.bootstrap(
+        spark,
+        source.name,
+        lookup.column,
+        source.dataPath,
+        source.tableId,
+        source.version
+      )(source.read(spark, lookup.publicNames))
+    } catch {
       case NonFatal(error) =>
-        logDebug(s"Could not bootstrap lookup counts for ${lookup.source}", error)
+        logDebug(s"Could not bootstrap lookup counts for ${source.name}", error)
         false
     }
   }

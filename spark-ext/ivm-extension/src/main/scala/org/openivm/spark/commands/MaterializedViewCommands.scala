@@ -4384,7 +4384,7 @@ case class CreateMaterializedViewCommand(
         !forceFull && propagation.mode == ChangeFeedMode.Cdf && createPinnedIdentities.isEmpty &&
         effectiveRefreshType == RefreshTypeCode.SimpleProjection && DistinctLookupPresence.stateEnabled(spark) &&
         spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false)
-      ) DistinctLookupPresence.lookupColumns(spark, analyzed, watermarksBySource)
+      ) cdfCreateSnapshots.toSeq.flatMap(DistinctLookupPresence.lookupColumns(spark, analyzed, _))
       else Seq.empty
     val parallelLookupState =
       lookupColumns.nonEmpty && spark.conf.getOption(DistinctLookupPresence.ParallelBuild).contains("true")

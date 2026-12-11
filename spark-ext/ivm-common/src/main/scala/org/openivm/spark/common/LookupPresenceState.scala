@@ -56,13 +56,19 @@ private[spark] object LookupPresenceState {
     Some(result.result())
   }
 
-  def bootstrap(spark: SparkSession, source: String, key: String, version: Long): Boolean =
-    open(spark, source, key).exists { index =>
+  def bootstrap(
+      spark: SparkSession,
+      source: String,
+      key: String,
+      dataPath: String,
+      tableId: String,
+      version: Long
+  )(snapshot: => DataFrame): Boolean =
+    open(spark, source, key).filter(_.identity == ((dataPath, tableId, key))).exists { index =>
       if (index.version.isDefined || !building.add(index.identity)) false
       else
         try {
-          val keys = MvProjectionSource
-            .read(spark, source, Map("versionAsOf" -> version.toString))
+          val keys = snapshot
             .select(col("`" + key.replace("`", "``") + "`").cast(BinaryType).as(KeyBytes))
             .filter(col(KeyBytes).isNotNull)
             .groupBy(col(KeyBytes))

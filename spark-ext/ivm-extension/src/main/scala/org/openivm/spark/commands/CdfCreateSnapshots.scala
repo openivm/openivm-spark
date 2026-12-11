@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{ChangeWatermark, DeltaTableVersion, MvMetadata, MvProjectionSource}
+import org.openivm.spark.common.{ChangeWatermark, DeltaTableVersion, MvMetadata, MvProjectionSource, PublicOutputNames}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 private[spark] object CdfCreateSnapshots {
@@ -24,7 +24,45 @@ private[spark] object CdfCreateSnapshots {
       version: Long,
       schema: StructType,
       tracked: Boolean
-  )
+  ) {
+    def read(spark: SparkSession): DataFrame =
+      read(
+        spark,
+        MvProjectionSource.projectionView(spark, name).map(view => PublicOutputNames.of(view.desc.properties))
+      )
+
+    def read(spark: SparkSession, publicNames: Option[PublicOutputNames]): DataFrame = {
+      val raw = spark.read.format("delta").option("versionAsOf", version).load(dataPath)
+      val indexes = raw.queryExecution.analyzed.collect { case logical: LogicalRelation =>
+        logical.relation match {
+          case relation: HadoopFsRelation =>
+            relation.location match {
+              case index: TahoeLogFileIndex => Some(index)
+              case _                        => None
+            }
+          case _ => None
+        }
+      }.flatten
+      require(
+        indexes.size == 1 && path(indexes.head.path.toString) == path(dataPath) &&
+          indexes.head.metadata.id == tableId && indexes.head.versionToUse.contains(version),
+        s"CREATE source '${name}' did not bind the captured Delta snapshot"
+      )
+      val schemaChanged = schema.fields.exists { field =>
+        val matches = raw.schema.fields.filter(_.name.equalsIgnoreCase(field.name))
+        matches.length != 1 || matches.head.dataType != field.dataType
+      }
+      require(
+        !schemaChanged || publicNames.isDefined,
+        s"CREATE source '${name}' schema changed while capturing its snapshot"
+      )
+      MvProjectionSource.project(
+        raw,
+        schema,
+        names = publicNames.getOrElse(PublicOutputNames.Empty)
+      )
+    }
+  }
 
   final class Captured private[CdfCreateSnapshots] (
       val sources: Seq[Source]
@@ -62,38 +100,8 @@ private[spark] object CdfCreateSnapshots {
     }
 
     def initialRows(spark: SparkSession, plan: LogicalPlan): DataFrame = {
-      val frames = sources.map { source =>
-        val raw = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
-        val indexes = raw.queryExecution.analyzed.collect { case logical: LogicalRelation =>
-          logical.relation match {
-            case relation: HadoopFsRelation =>
-              relation.location match {
-                case index: TahoeLogFileIndex => Some(index)
-                case _                        => None
-              }
-            case _ => None
-          }
-        }.flatten
-        require(
-          indexes.size == 1 && path(indexes.head.path.toString) == path(source.dataPath) &&
-            indexes.head.metadata.id == source.tableId && indexes.head.versionToUse.contains(source.version),
-          s"CREATE source '${source.name}' did not bind the captured Delta snapshot"
-        )
-        val schemaChanged = source.schema.fields.exists { field =>
-          val matches = raw.schema.fields.filter(_.name.equalsIgnoreCase(field.name))
-          matches.length != 1 || matches.head.dataType != field.dataType
-        }
-        require(
-          !schemaChanged || MvProjectionSource.isProjection(spark, source.name),
-          s"CREATE source '${source.name}' schema changed while capturing its snapshot"
-        )
-        source.name -> MvProjectionSource.project(
-          raw,
-          source.schema,
-          names = MvProjectionSource.outputNames(spark, source.name)
-        )
-      }.toMap
-      val used = scala.collection.mutable.Set.empty[String]
+      val frames = sources.map(source => source.name -> source.read(spark)).toMap
+      val used   = scala.collection.mutable.Set.empty[String]
       def replace(original: LogicalPlan, source: Source): LogicalPlan = {
         val replacement = frames(source.name).queryExecution.analyzed
         require(original.output.size == replacement.output.size, s"CREATE source '${source.name}' schema changed")

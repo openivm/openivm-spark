@@ -6,13 +6,69 @@ import scala.concurrent.duration._
 
 import io.delta.tables.DeltaTable
 import org.openivm.spark.commands.{CdfCreateSnapshots, CommandConcurrencyInjection}
-import org.openivm.spark.common.{ChangeWatermark, FeatureGate, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{
+  ChangeWatermark,
+  DeltaTableVersion,
+  FeatureGate,
+  LookupPresenceState,
+  MvCatalog,
+  RefreshTypeCode
+}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race") with CdfMode {
   override protected def sparkMaster: String                 = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+
+  it("keeps lookup bootstrap bound to the initial Delta identity and version") {
+    val name    = "default.cdf_create_lookup_binding"
+    val oldPath = s"$warehouseDir/cdf_create_lookup_binding_old"
+    val newPath = s"$warehouseDir/cdf_create_lookup_binding_new"
+
+    def snapshot(): CdfCreateSnapshots.Source = {
+      val log    = DeltaTableVersion.deltaLogOption(spark, name).get
+      val latest = log.update()
+      CdfCreateSnapshots.Source(
+        name,
+        log.dataPath.toString,
+        latest.metadata.id,
+        latest.version,
+        spark.table(name).schema,
+        tracked = true
+      )
+    }
+
+    sql(s"CREATE TABLE $name USING DELTA LOCATION '$oldPath' AS SELECT 'old' AS k")
+    val beforeAppend = snapshot()
+    sql(s"INSERT INTO $name VALUES ('later')")
+    assert(beforeAppend.read(spark).collect().map(_.getString(0)).toSeq == Seq("old"))
+
+    sql(s"DROP TABLE $name")
+    sql(s"CREATE TABLE $name USING DELTA LOCATION '$newPath' AS SELECT 'replacement' AS k")
+    val replacement = snapshot()
+    assert(replacement.version == beforeAppend.version)
+    assert(
+      !LookupPresenceState.bootstrap(
+        spark,
+        name,
+        "k",
+        beforeAppend.dataPath,
+        beforeAppend.tableId,
+        beforeAppend.version
+      )(fail("lookup bootstrap read a replacement relation"))
+    )
+    assert(
+      LookupPresenceState.bootstrap(
+        spark,
+        name,
+        "k",
+        replacement.dataPath,
+        replacement.tableId,
+        replacement.version
+      )(replacement.read(spark))
+    )
+  }
 
   it("keeps a source-free STRICT view unchanged on fresh and recovered CREATE paths") {
     val body        = "SELECT CAST(0 AS INT) AS id UNION ALL SELECT id FROM VALUES (1), (2) AS t(id)"
