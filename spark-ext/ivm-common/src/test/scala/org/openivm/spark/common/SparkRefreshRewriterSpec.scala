@@ -227,6 +227,12 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       stmts.head should include("'a;b;c'")
     }
 
+    it("keeps semicolons and apostrophes inside delimited identifiers") {
+      val first  = """SELECT `O'Brien;``x`, "a;""b" FROM src"""
+      val second = "SELECT 2"
+      SparkRefreshRewriter.splitStatements(s"$first; $second;").map(_.trim) shouldBe Seq(first, second)
+    }
+
     it("handles '' escape inside a string literal correctly") {
       val sql   = "SELECT 'it''s ok' AS s; SELECT 2;"
       val stmts = SparkRefreshRewriter.splitStatements(sql).map(_.trim).filter(_.nonEmpty)
@@ -1060,6 +1066,18 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("keeps exact lineage source boundaries around marked Spark literals") {
+      val first      = """SELECT /*openivm:spark-literal*/'it\'s;a'"""
+      val second     = """ SELECT /*openivm:spark-literal*/'it\'s;b', 'raw\'"""
+      val normalized = """SELECT 'it''s;a'; SELECT 'it''s;b', 'raw\';"""
+      val native     = s"$first;$second;"
+      val (digest, kind, _, sources) =
+        RewriteLineage.captureCompilerOutput(normalized, Some(native)).evidenceFor(normalized)
+      kind shouldBe "native_program_utf8"
+      digest shouldBe RewriteLineage.sha256Utf8(native)
+      sources shouldBe Seq(first, second)
+    }
+
     it("labels generated snapshot scratch statements as executor helpers without timing credit") {
       val input = "CREATE OR REPLACE TEMP TABLE openivm_current_mv_trh AS SELECT 1 AS id;"
       val result = SparkRefreshRewriter.rewrite(
@@ -1195,24 +1213,68 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       bagInsert should include("WHERE __openivm_src.__openivm_to_insert > 0")
     }
 
-    it("preserves delimited column names in the SIMPLE_PROJECTION apply statement") {
-      val compiledSql = currentSimpleProjectionInput.replace(
-        "SELECT name, age FROM openivm_net",
-        """SELECT `payload$id`, `with,``tick`, "with""quote" FROM openivm_net"""
-      )
-      val rewritten = SparkRefreshRewriter.rewrite(
-        compiledSql = compiledSql,
-        mvName = mvName,
-        mvLocation = mvLocation,
-        viewLogicalName = viewLogicalName,
-        sourceTempViews = Map("users" -> "openivm_delta_users"),
-        viewDeltaPath = viewDeltaPath,
-        mvVersionBeforeRefresh = Some(42L)
-      )
+    it("deduplicates real CTE columns and preserves CTE-like string literals") {
+      val query = """WITH first AS (SELECT '"q" (x, x) AS (' AS text),
+        |`q` (`a$id`, `a$id`) AS (SELECT text, text FROM first)
+        |SELECT * FROM `q`""".stripMargin
+      SparkRefreshRewriter.deduplicateCteColumnAliases(query) shouldBe
+        query.replace("(`a$id`, `a$id`) AS", "(`a$id`, `a$id_1`) AS")
+    }
 
-      val columns = """`payload$id`, `with,``tick`, `with"quote`"""
-      rewritten.statements(1) should include(s"SELECT $columns,")
-      rewritten.statements(1) should include(s"GROUP BY $columns")
+    it("reserves CTE aliases under Spark's case-insensitive resolution") {
+      val query = "WITH q (x, x, X_1, `X`) AS (SELECT 1, 2, 3, 4) SELECT X_1 FROM q"
+      SparkRefreshRewriter.deduplicateCteColumnAliases(query) shouldBe
+        query.replace("(x, x, X_1, `X`)", "(x, x_2, X_1, `X_3`)")
+      SparkRefreshRewriter.deduplicateCteColumnAliases(query, caseSensitive = true) shouldBe
+        query.replace("(x, x, X_1, `X`)", "(x, x_1, X_1, `X`)")
+    }
+
+    it("finds duplicate aliases across SQL comments and preserves the comments") {
+      val query = """WITH /* first */ p AS (SELECT 0) /* before comma */, -- next CTE
+                    |/* outer /* nested */ comment */ q /* columns */ (x, /* alias */ x) /* before AS */
+                    |AS /* body */ (SELECT 1, 2), incoming AS (SELECT x FROM q)
+                    |SELECT * FROM incoming""".stripMargin
+      SparkRefreshRewriter.deduplicateCteColumnAliases(query) shouldBe
+        query.replace("/* alias */ x)", "/* alias */ x_1)")
+    }
+
+    it("preserves delimited SIMPLE_PROJECTION columns in the staging CTAS, net view, and delete MERGE") {
+      val columns       = """`payload$id`, `O'Brien;,``tick)`, `with"quote`, `label from openivm_net`"""
+      val nativeColumns = columns.replace("""`with"quote`""", """"with""quote"""")
+      val cteColumns    = """`src$payload`, `src``tick)`, `src"quote`, `src label`, weight"""
+      val aliases = """`src$payload` AS `payload$id`, `src``tick)` AS `O'Brien;,``tick)`, """ +
+        """`src"quote` AS `with"quote`, `src label` AS `label from openivm_net`, weight AS openivm_multiplicity"""
+      val direct = s"""INSERT INTO openivm_delta_mv_r ($nativeColumns, openivm_multiplicity)
+                     |SELECT $columns, openivm_multiplicity FROM memory.main.openivm_delta_users""".stripMargin
+      val cte = s"""WITH incoming ($cteColumns) AS (
+                   |  SELECT $columns, openivm_multiplicity FROM memory.main.openivm_delta_users
+                   |) INSERT INTO openivm_delta_mv_r ($nativeColumns, openivm_multiplicity) SELECT * FROM incoming""".stripMargin
+      val oldStageStart = currentSimpleProjectionInput.indexOf("INSERT INTO openivm_delta_mv_r")
+      val oldStageEnd   = currentSimpleProjectionInput.indexOf(';', oldStageStart)
+      val prefix        = currentSimpleProjectionInput.substring(0, oldStageStart)
+      val apply         = currentSimpleProjectionInput.substring(oldStageEnd).replace("name, age", columns)
+
+      Seq(direct -> s"__openivm_placeholder ($columns, openivm_multiplicity)", cte -> s"SELECT $aliases").foreach {
+        case (stage, expectedStage) =>
+          val rewritten = SparkRefreshRewriter.rewrite(
+            compiledSql = prefix + stage + apply,
+            mvName = mvName,
+            mvLocation = mvLocation,
+            viewLogicalName = viewLogicalName,
+            sourceTempViews = Map("users" -> "openivm_delta_users"),
+            viewDeltaPath = viewDeltaPath,
+            mvVersionBeforeRefresh = Some(42L)
+          )
+
+          rewritten.statements should have size 4
+          rewritten.statements.head should include(expectedStage)
+          rewritten.statements(1) should include(s"SELECT $columns,")
+          rewritten.statements(1) should include(s"GROUP BY $columns")
+          val delete = SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(2))
+          delete should include(s"SELECT DISTINCT $columns FROM")
+          delete should include("v.`O'Brien;,``tick)` IS NOT DISTINCT FROM d.`O'Brien;,``tick)`")
+          rewritten.statements(3) should include("v.`label from openivm_net`")
+      }
     }
 
     it("recognizes current openivm_net SIMPLE_PROJECTION apply statements") {
@@ -1287,7 +1349,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         Seq("", "AS ").foreach { modifier =>
           val input =
             s"""INSERT INTO openivm_data_mv_r
-               |SELECT * FROM (SELECT region, MAX(amount) AS total FROM memory.main.sales GROUP BY region) $modifier$alias
+               |SELECT * FROM (SELECT region, MAX(amount) AS `total (USD), net` FROM memory.main.sales GROUP BY region) $modifier$alias
                |WHERE $alias.region IS NOT NULL;""".stripMargin
           val rewritten = SparkRefreshRewriter.rewrite(
             compiledSql = input,
@@ -1299,10 +1361,47 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           )
           rewritten.statements should have size 1
           val merge = rewritten.statements.head
-          merge should include(s"SELECT $alias.`region`, $alias.`total` FROM")
+          merge should include(s"SELECT $alias.`region`, $alias.`total (USD), net` FROM")
           merge should include(s") $alias\nWHERE $alias.region IS NOT NULL")
+          merge should include("INSERT (`region`, `total (USD), net`) VALUES (d.`region`, d.`total (USD), net`)")
           CatalystSqlParser.parsePlan(merge.replace("\"openivm_tgt\"", "`openivm_tgt`"))
         }
+      }
+    }
+
+    it("keeps a positional recompute INSERT when any output name cannot be inferred") {
+      Seq("MAX(amount)", "1", "TRUE").foreach { value =>
+        val input = "INSERT INTO openivm_data_mv_r SELECT * FROM (" +
+          s"SELECT region, $value FROM memory.main.sales GROUP BY region) recompute"
+        val rewritten = SparkRefreshRewriter.rewrite(
+          compiledSql = input,
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath
+        )
+        rewritten.statements shouldBe Seq(
+          input.replace("openivm_data_mv_r", "`mydb`.`mv_r`").replace("memory.main.sales", "`sales`")
+        )
+      }
+    }
+
+    it("keeps the positional INSERT when the first set-operation arm has no FROM") {
+      Seq("SELECT 0 AS a, 0 AS b", "(SELECT 0 AS a, 0 AS b)").foreach { first =>
+        val input = "INSERT INTO openivm_data_mv_r SELECT * FROM (" +
+          s"$first UNION ALL SELECT x AS c, y AS d FROM memory.main.sales) recompute"
+        val rewritten = SparkRefreshRewriter.rewrite(
+          compiledSql = input,
+          mvName = mvName,
+          mvLocation = mvLocation,
+          viewLogicalName = viewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath
+        )
+        rewritten.statements shouldBe Seq(
+          input.replace("openivm_data_mv_r", "`mydb`.`mv_r`").replace("memory.main.sales", "`sales`")
+        )
       }
     }
 
@@ -1757,7 +1856,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
 
   // ── 10. Recompute-cascade snapshot rewrite ───────────────────────────────
   describe("pragma-gated recompute cascade rewrite") {
-    it("separates aggregate MERGE input from the affected-group signed cascade") {
+    it("reads aggregate maintenance input before publishing the affected-group signed cascade") {
       val input =
         """INSERT INTO openivm_delta_mv_r (region, total, openivm_multiplicity) SELECT 'west', 12, 1;
           |DROP TABLE IF EXISTS openivm_old_affected_mv_r;
@@ -1766,6 +1865,11 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |DROP TABLE IF EXISTS openivm_old_snapshot_mv_r;
           |CREATE TABLE openivm_old_snapshot_mv_r AS SELECT d.* FROM openivm_data_mv_r d
           |  WHERE EXISTS (SELECT 1 FROM openivm_old_affected_mv_r a WHERE a.region <=> d.region);
+          |CREATE TEMP TABLE openivm_recompute_mv_r AS SELECT d.* FROM memory.main.sales d
+          |  WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT region FROM openivm_delta_mv_r) a WHERE a.region <=> d.region);
+          |DELETE FROM openivm_data_mv_r
+          |  WHERE EXISTS (SELECT 1 FROM (SELECT DISTINCT region FROM openivm_delta_mv_r) a
+          |                WHERE a.region <=> openivm_data_mv_r.region);
           |MERGE INTO openivm_data_mv_r d USING openivm_delta_mv_r c ON d.region <=> c.region
           |  WHEN MATCHED THEN UPDATE SET d.total = d.total + c.total;
           |DELETE FROM openivm_delta_mv_r WHERE 1=1;
@@ -1775,7 +1879,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |  SELECT d.region, d.total, 1 FROM openivm_data_mv_r d
           |  WHERE EXISTS (SELECT 1 FROM openivm_old_affected_mv_r a WHERE a.region <=> d.region);
           |DROP TABLE openivm_old_snapshot_mv_r;
-          |DROP TABLE openivm_old_affected_mv_r;""".stripMargin
+          |DROP TABLE openivm_old_affected_mv_r;""".stripMargin.replace("total", "`total (USD)`")
       def rewrite(capture: Option[RewriteLineage.Capture]) = SparkRefreshRewriter.rewrite(
         compiledSql = input,
         mvName = mvName,
@@ -1789,21 +1893,25 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       val rewritten = rewrite(None)
       val raw       = s"delta.`$viewDeltaPath-input`"
       rewritten.aggregateInputPath shouldBe Some(s"$viewDeltaPath-input")
-      rewritten.statements should have size 3
+      rewritten.statements should have size 5
       rewritten.statements(0) should startWith(s"CREATE OR REPLACE TABLE $raw")
-      rewritten.statements(1) should include(s"USING $raw")
+      rewritten.statements(1) should include(s"SELECT DISTINCT region FROM $raw")
+      rewritten.statements(2) should include(s"SELECT DISTINCT region FROM $raw")
+      rewritten.statements(3) should include(s"USING $raw")
       val publication = rewritten.statements.last
       publication should startWith(s"CREATE OR REPLACE TABLE delta.`$viewDeltaPath`")
       publication should include(s"SELECT DISTINCT region FROM $raw")
       publication should include(s"delta.`$mvLocation` VERSION AS OF 7")
-      publication should include("UNION ALL SELECT d.region, d.total, 1 FROM `mydb`.`mv_r`")
+      publication should include("openivm_signed (region, `total (USD)`, openivm_multiplicity)")
+      publication should include("UNION ALL SELECT d.region, d.`total (USD)`, 1 FROM `mydb`.`mv_r`")
       publication should not include "openivm_timestamp"
+      CatalystSqlParser.parsePlan(publication)
 
       val captured = rewrite(Some(RewriteLineage.captureCompilerOutput(input, None)))
       captured.statements shouldBe rewritten.statements
       captured.aggregateInputPath shouldBe rewritten.aggregateInputPath
       val outputs = captured.lineage.get.outputs
-      outputs.map(_.sourceOrdinal) shouldBe Seq(0, 5, 8)
+      outputs.map(_.sourceOrdinal) shouldBe Seq(0, 5, 6, 7, 10)
       outputs.last.rewriteRuleName shouldBe "affected-group-cascade"
       outputs.last.classification shouldBe RewriteLineage.Unknown
       outputs.last.timingCreditAllowed shouldBe false
@@ -2341,6 +2449,15 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |UPDATE openivm_views SET refresh_in_progress = false WHERE view_name = 'mv_r';
           |""".stripMargin
       SparkRefreshRewriter.hasRealDelta(placeholderSql, viewLogicalName) shouldBe false
+    }
+
+    it("ignores comments in the target list and body when detecting empty-placeholder deltas") {
+      val insert = "INSERT INTO openivm_delta_mv_r (a, /* target */ b) SELECT /* FROM src */ "
+      SparkRefreshRewriter.hasRealDelta(insert + "NULL, NULL WHERE FALSE -- end", viewLogicalName) shouldBe false
+      SparkRefreshRewriter.hasRealDelta(
+        insert + "a, b FROM openivm_delta_src WHERE FALSE",
+        viewLogicalName
+      ) shouldBe true
     }
   }
 
@@ -3306,8 +3423,8 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   describe("deduplicateCteColumnAliases") {
     it("renames duplicate CTE column aliases while leaving unique ones intact") {
       val sql =
-        "prefix scan_0 (t3_mul, t3_mul, t3_region) AS (SELECT openivm_multiplicity, " +
-          "openivm_multiplicity, region FROM x)"
+        "WITH scan_0 (t3_mul, t3_mul, t3_region) AS (SELECT openivm_multiplicity, " +
+          "openivm_multiplicity, region FROM x) SELECT * FROM scan_0"
       val out = SparkRefreshRewriter.deduplicateCteColumnAliases(sql)
       out should include("scan_0 (t3_mul, t3_mul_1, t3_region) AS (")
     }
@@ -3326,7 +3443,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     }
 
     it("is a no-op when there are no duplicate column aliases") {
-      val sql = "cte_a (c1, c2, c3) AS (SELECT 1, 2, 3)"
+      val sql = "WITH cte_a (c1, c2, c3) AS (SELECT 1, 2, 3) SELECT * FROM cte_a"
       SparkRefreshRewriter.deduplicateCteColumnAliases(sql) shouldBe sql
     }
 
@@ -3336,7 +3453,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       // A single multi-MB compiled openivm SQL drove one has-data-probe rewrite
       // to 4+ minutes. A token-boundary lookbehind + possessive quantifiers make
       // this linear.
-      val huge          = "a" * 500000 + " scan_0 (c, c) AS (SELECT 1)"
+      val huge = "WITH " + ("a" * 500000) + " AS (SELECT 1), scan_0 (c, c) AS (SELECT 1, 2) SELECT * FROM scan_0"
       val deadlineNanos = System.nanoTime() + 5000000000L // 5s ceiling
       val out           = SparkRefreshRewriter.deduplicateCteColumnAliases(huge)
       assert(
@@ -3440,6 +3557,15 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
   }
 
   describe("rewriteInsertToCtas") {
+    it("uses the top-level source CTE header to preserve positional staging columns") {
+      val sql = """WITH first AS (SELECT 'incoming ("b)", a, w) AS (' AS text),
+                  |nested AS (WITH incoming ("b)", a, w) AS (SELECT 2, 1, 1) SELECT * FROM incoming),
+                  |incoming (a, "b)", w) AS (SELECT 1, 2, 1)
+                  |INSERT INTO openivm_delta_mv (x, y, w) SELECT * FROM incoming""".stripMargin
+      val out = SparkRefreshRewriter.rewriteInsertToCtas(sql, "mv", "target/openivm-view-delta")
+      out should include("SELECT a AS x, `b)` AS y, w AS w FROM incoming")
+    }
+
     it("rewrites the INSERT column-list CTAS form after a long non-match prefix without hanging") {
       val sql = "a" * 500000 +
         " WITH scan_0 (c, m) AS (SELECT c, m FROM src) INSERT INTO openivm_delta_mv (c, m) SELECT * FROM scan_0"

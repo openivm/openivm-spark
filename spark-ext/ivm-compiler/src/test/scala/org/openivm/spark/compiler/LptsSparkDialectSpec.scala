@@ -219,13 +219,14 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       LptsSparkDialect.translate(translated) shouldBe translated
     }
 
-    it("leaves quoted identifiers, strings, and comments alone") {
+    it("leaves function-like text inside identifiers, strings, and comments intact") {
       val sql = """SELECT 'system.main.add(1, 2)', "system.main.add", x
         |-- system.main.add(1, 2)
         |/* system.main.to_days(1) */ FROM t""".stripMargin
-      LptsSparkDialect.translate(sql) should include("'system.main.add(1, 2)'")
-      LptsSparkDialect.translate(sql) should include("/* system.main.to_days(1) */")
-      LptsSparkDialect.translate(sql) should include("\"system.main.add\"")
+      val translated = LptsSparkDialect.translate(sql)
+      translated should include("'system.main.add(1, 2)'")
+      translated should include("/* system.main.to_days(1) */")
+      translated should include("`system.main.add`")
     }
 
     it("dequalifies other built-in calls before translating nested struct fields") {
@@ -483,7 +484,7 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     it("preserves date truncation, decimal truncation and protected text") {
       val input = "SELECT trunc(d, 'month'), trunc(x), CAST(trunc(x, 2) AS INT), " +
         """CAST(trunc(x) AS DOUBLE), 'CAST(trunc(x) AS INT)', `CAST(trunc(x) AS INT)`, "CAST(trunc(x) AS INT)" /* CAST(trunc(x) AS INT) */"""
-      LptsSparkDialect.translate(input) shouldBe input
+      LptsSparkDialect.translate(input) shouldBe input.replace(""""CAST(trunc(x) AS INT)"""", "`CAST(trunc(x) AS INT)`")
     }
 
     it("keeps nested arguments and truncates signed fractions before narrowing") {
@@ -1312,7 +1313,7 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       val expected = """SELECT struct_pack("O'Brien\Name" := txt), `it's\name`, concat(chr(92)) -- 'comment\text'
                        |/* 'comment\text' */ FROM src""".stripMargin
       LptsSparkDialect.rewriteBareBackslashLiterals(sql) shouldBe expected
-      LptsSparkDialect.translate(sql) shouldBe expected
+      LptsSparkDialect.translate(sql) shouldBe expected.replace(""""O'Brien\Name"""", """`O'Brien\Name`""")
     }
 
     it("rewrites a bare backslash literal to a concat(chr(92)) expression") {
