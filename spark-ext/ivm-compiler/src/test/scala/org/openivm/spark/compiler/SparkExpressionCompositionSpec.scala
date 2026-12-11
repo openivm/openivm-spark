@@ -43,6 +43,14 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     }
   }
 
+  it should "restore a marker from the schema-only initial-load archive" in {
+    compile(
+      "SELECT lower(reverse(lo)) AS label FROM (SELECT min(s) AS lo FROM src) bounds",
+      "SIMPLE_AGGREGATE",
+      Seq("lower(", "reverse(", "min(")
+    )
+  }
+
   it should "restore a bitwise operand of XXHASH64 in initial and refresh SQL" in {
     compile("SELECT XXHASH64(g & 255) AS k FROM src", "SIMPLE_PROJECTION", Seq("xxhash64(", "& 255"))
   }
@@ -78,13 +86,139 @@ class SparkExpressionCompositionSpec extends AnyFlatSpec with Matchers {
     val rewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(
       """SELECT COUNT(DISTINCT a -- first
         |, b -- last
+        |) FILTER (WHERE keep -- original filter
         |) FROM src""".stripMargin
     )
-    rewritten should include("-- first\n) IS NULL")
-    rewritten should include("-- last\n) IS NULL")
-    rewritten should include("-- first\n,")
-    rewritten should include("-- last\n)")
-    CatalystSqlParser.parsePlan(rewritten)
+    rewritten should include("-- first\n) IS NOT NULL")
+    rewritten should include("-- last\n) IS NOT NULL")
+    rewritten should include("-- first\n),")
+    rewritten should include("-- original filter\n) AND")
+    rewritten should include("struct_pack(__openivm_distinct_count_arg_1 :=")
+    CatalystSqlParser.parsePlan(LptsSparkDialect.translate(rewritten))
+  }
+
+  it should "rewrite a composite DISTINCT count followed only by trivia or the end of SQL" in {
+    Seq("", "  ", " -- end of query").foreach { tail =>
+      val query     = "SELECT g FROM src GROUP BY g HAVING COUNT(*) > COUNT(DISTINCT a, b)" + tail
+      val rewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(query)
+      rewritten should include("FILTER (WHERE")
+      rewritten should not include "COUNT(DISTINCT a, b)"
+      CatalystSqlParser.parsePlan(LptsSparkDialect.translate(rewritten))
+    }
+  }
+
+  it should "rewrite composite DISTINCT counts inside an aggregate filter" in {
+    val query = "SELECT COUNT(DISTINCT a, b) FILTER (WHERE a > (SELECT COUNT(DISTINCT x, y) FROM thresholds)) FROM src"
+    val rewritten = SparkFunctionShimSql.rewriteMultiArgumentDistinctCount(query)
+    rewritten should not include "COUNT(DISTINCT x, y)"
+    rewritten.split("""FILTER \(WHERE""", -1).length shouldBe 3
+    CatalystSqlParser.parsePlan(LptsSparkDialect.translate(rewritten))
+  }
+
+  it should "restore the composite DISTINCT struct and its null branch from archived SQL" in {
+    val native = """SELECT count(DISTINCT CASE WHEN keep
+                   |THEN struct_pack("__openivm_distinct_count_arg_1" := (struct_pack("net-total" := a))."net-total",
+                   |                 "__openivm_distinct_count_arg_2" := b)
+                   |ELSE CAST(NULL AS STRUCT(__openivm_distinct_count_arg_1 VARCHAR, __openivm_distinct_count_arg_2 INTEGER))
+                   |END) FROM src""".stripMargin
+    val restored = LptsSparkDialect.translate(native)
+    restored should include("named_struct(")
+    restored should include("CAST(X'6e65742d746f74616c' AS STRING)")
+    restored should include(".`net-total`")
+    restored should include("ELSE NULL")
+    restored should not include "struct_pack("
+    CatalystSqlParser.parsePlan(restored)
+  }
+
+  it should "retain a typed null struct outside the generated DISTINCT count case" in {
+    val cast = "CAST(NULL AS STRUCT(__openivm_distinct_count_arg_99 INTEGER))"
+    LptsSparkDialect.translate(s"SELECT $cast AS payload FROM src") should include(cast)
+    LptsSparkDialect.translate(s"SELECT count(DISTINCT CASE WHEN keep THEN a ELSE $cast END) FROM src") should
+      include(cast)
+  }
+
+  it should "restore archived DISTINCT counts nested inside a filter predicate" in {
+    val structType = "STRUCT(__openivm_distinct_count_arg_1 INTEGER, __openivm_distinct_count_arg_2 INTEGER)"
+    val pack       = "struct_pack(__openivm_distinct_count_arg_1 := a, __openivm_distinct_count_arg_2 := b)"
+    val inner =
+      s"SELECT count(DISTINCT CASE WHEN `keep(flag` THEN $pack ELSE CAST(NULL AS $structType) END) FROM `inner(src`"
+    val native =
+      s"SELECT count(DISTINCT CASE WHEN ($inner) > 0 THEN $pack ELSE CAST(NULL AS $structType) END) FROM src"
+    val restored = LptsSparkDialect.translate(native)
+    restored.split("ELSE NULL", -1).length shouldBe 3
+    restored should not include "CAST(NULL AS STRUCT"
+    CatalystSqlParser.parsePlan(restored)
+  }
+
+  it should "decode only the compiler-marked Spark literals in a mixed SQL statement" in {
+    val native = """SELECT /*openivm:spark-literal*/'it\'s', /*openivm:spark-literal*/'a\\b', 'a\\b',
+                   |  'a/*openivm:spark-literal*/b', `a/*openivm:spark-literal*/b`
+                   |  -- /*openivm:spark-literal*/'leave\'s'""".stripMargin
+    val decoded = """SELECT 'it''s', 'a\b', 'a\\b',
+                    |  'a/*openivm:spark-literal*/b', `a/*openivm:spark-literal*/b`
+                    |  -- /*openivm:spark-literal*/'leave\'s'""".stripMargin
+    SparkFunctionShimSql.decodeNativeSparkLiterals(native) shouldBe decoded
+  }
+
+  it should "translate native double quotes without editing Spark identifiers, literals, or comments" in {
+    val native = """SELECT "payload$id", `price"2026"`, '"quoted"', "2026$amount" FROM src -- "leave_me" """
+    val spark  = """SELECT `payload$id`, `price"2026"`, '"quoted"', `2026$amount` FROM src -- "leave_me" """
+    LptsSparkDialect.rewriteDoubleQuotedIdentifiers(native) shouldBe spark
+    CatalystSqlParser.parsePlan(spark)
+  }
+
+  it should "parse punctuation and escaped identifier delimiters from the native initial-load archive" in {
+    val compiler = OpenIvmCompiler.build()
+    try {
+      val compiled = compiler.compile(
+        CompileRequest(
+          "delimited_initial_load",
+          """SELECT `order-item$id` AS id, `with"quote` AS detail, `with``tick` AS tick FROM src""",
+          Map("src" -> StructType.fromDDL("""`order-item$id` INT, `with"quote` INT, `with``tick` INT"""))
+        )
+      )
+      compiled.initialLoadSql should include("`order-item$id`")
+      compiled.initialLoadSql should include("""`with"quote`""")
+      compiled.initialLoadSql should include("`with``tick`")
+      CatalystSqlParser.parsePlan(compiled.initialLoadSql)
+    } finally compiler.close()
+  }
+
+  it should "preserve SQL-like text inside delimited identifiers while lowering real expressions" in {
+    val native =
+      """SELECT "metric::INT", "count()", `generate_series(1,2)`, "O'Brien;""value", n::INT, count_star() FROM src"""
+    val expected =
+      """SELECT `metric::INT`, `count()`, `generate_series(1,2)`, `O'Brien;"value`, CAST(n AS INT), COUNT(*) FROM src"""
+    val translated = LptsSparkDialect.translate(native)
+    translated shouldBe expected
+    LptsSparkDialect.translate(translated) shouldBe translated
+    CatalystSqlParser.parsePlan(translated)
+    val fields =
+      LptsSparkDialect.translate("SELECT struct_extract(s, 'metric::INT'), struct_extract(s, 'count()') FROM src")
+    fields shouldBe "SELECT s.`metric::INT`, s.`count()` FROM src"
+    CatalystSqlParser.parsePlan(fields)
+  }
+
+  it should "rewrite SQL functions without changing values or struct field names" in {
+    val native =
+      """SELECT struct_extract(s, 'regexp_matches(x)'), struct_extract(s, 'now()::TIMESTAMP'),
+        | 'generate_series(1,2)', 'count()', 'TIMESTAMP WITH TIME ZONE', regexp_matches(value, 'a+') FROM src""".stripMargin
+    val expected =
+      """SELECT s.`regexp_matches(x)`, s.`now()::TIMESTAMP`,
+        | 'generate_series(1,2)', 'count()', 'TIMESTAMP WITH TIME ZONE', regexp_like(value, 'a+') FROM src""".stripMargin
+    LptsSparkDialect.translate(native) shouldBe expected
+    CatalystSqlParser.parsePlan(expected)
+  }
+
+  it should "give native tuples the same field names in every CASE branch" in {
+    val translated = LptsSparkDialect.translate(
+      """SELECT COUNT(DISTINCT CASE WHEN keep THEN "system".main."row"(a, b)
+        | ELSE CASE WHEN false THEN "system".main."row"(CAST(NULL AS VARCHAR), CAST(NULL AS VARCHAR))
+        | ELSE NULL END END) FROM src""".stripMargin
+    )
+    translated should include("named_struct('col1', a, 'col2', b)")
+    translated should include("named_struct('col1', CAST(NULL AS STRING), 'col2', CAST(NULL AS STRING))")
+    CatalystSqlParser.parsePlan(translated)
   }
 
   it should "reject a native column spelling that would capture a lambda parameter" in {
