@@ -48,11 +48,25 @@ private[spark] object TwoLevelCountState {
   private val Group        = "two_level_count:v1:group:".getBytes(UTF_8)
   private val GroupEnd     = "two_level_count:v1:group;".getBytes(UTF_8)
 
+  private final class CapacityExceeded(medium: String)
+      extends IllegalStateException(s"Publication count state exceeded its $medium budget")
+
+  private final class Budget(medium: String, bytes: Long) {
+    private var remaining = bytes
+    def charge(size: Long): Unit = {
+      if (size > remaining) throw new CapacityExceeded(medium)
+      remaining -= size
+    }
+  }
+
   /** Drain Spark's lazy result before taking the RocksDB shard session. Stage one result partition
     * at a time on the same local volume as the shard. A failed collection leaves the last cursor untouched.
     */
   private def withStagedChanges[A](directory: Path, changes: Iterator[Delta])(apply: Iterator[Delta] => A): A = {
-    val stage = Files.createTempFile(Files.createDirectories(directory), "openivm-count-deltas-", ".bin")
+    val parent = Files.createDirectories(directory)
+    // Leave room for the RocksDB write and for the ordinary refresh if staging is refused.
+    val disk  = new Budget("staging disk", Files.getFileStore(parent).getUsableSpace / 2)
+    val stage = Files.createTempFile(parent, "openivm-count-deltas-", ".bin")
     try {
       val count = Using.resource(new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(stage)))) {
         output =>
@@ -61,8 +75,10 @@ private[spark] object TwoLevelCountState {
             output.write(value)
           }
           changes.foldLeft(0L) { (count, change) =>
+            val group = change.group.getBytes(UTF_8)
+            disk.charge(change.grain.length.toLong + group.length + 2 * Integer.BYTES + 1 + 2 * java.lang.Long.BYTES)
             bytes(change.grain)
-            bytes(change.group.getBytes(UTF_8))
+            bytes(group)
             output.writeBoolean(change.hasNullKey)
             output.writeLong(change.rows)
             output.writeLong(change.flagged)
@@ -84,6 +100,11 @@ private[spark] object TwoLevelCountState {
 
   final class Store(spark: SparkSession, view: String) {
     private lazy val dbPath = OpenIvmStatePaths.perMvDbPath(spark, view)
+    private lazy val groupBudgetBytes = {
+      val maxResultBytes = spark.sparkContext.getConf.getSizeAsBytes("spark.driver.maxResultSize", "1g")
+      val heapBudget     = Runtime.getRuntime.maxMemory() / 8
+      if (maxResultBytes > 0) math.min(maxResultBytes, heapBudget) else heapBudget
+    }
     private lazy val db = OpenIvmRocksDBRegistry.getOrOpen(
       spark,
       dbPath,
@@ -120,6 +141,7 @@ private[spark] object TwoLevelCountState {
             deleteRange(db, batch, ColumnFamily, Group, GroupEnd)
           }
           val changes = mutable.Map.empty[String, Totals]
+          val groups  = new Budget("driver group", groupBudgetBytes)
           deltas.foreach { delta =>
             val key    = Grain ++ delta.grain
             val before = if (bootstrap) Zero else db.get(ColumnFamily, key).fold(Zero)(Totals.decode)
@@ -129,7 +151,13 @@ private[spark] object TwoLevelCountState {
             else put(db, batch, ColumnFamily, key, after.bytes)
             val groupDelta   = java.lang.Boolean.compare(after.rows > 0L, before.rows > 0L).toLong
             val contribution = Totals(delta.rows, groupDelta, delta.flagged, if (delta.hasNullKey) delta.rows else 0L)
-            changes.update(delta.group, changes.getOrElse(delta.group, Zero) + contribution)
+            val accumulated = changes.getOrElse(
+              delta.group, {
+                groups.charge(128L + 2L * delta.group.length)
+                Zero
+              }
+            )
+            changes.update(delta.group, accumulated + contribution)
           }
           changes.foreach { case (group, delta) =>
             val key    = Group ++ group.getBytes(UTF_8)
@@ -146,7 +174,9 @@ private[spark] object TwoLevelCountState {
         }
       }
       val totals = Vector.newBuilder[(String, Totals)]
+      val groups = new Budget("driver group", groupBudgetBytes)
       db.foreachPrefix(ColumnFamily, Group) { (key, value) =>
+        groups.charge(128L + 2L * key.length)
         totals += new String(key, Group.length, key.length - Group.length, UTF_8) -> Totals.decode(value)
       }
       totals.result()
