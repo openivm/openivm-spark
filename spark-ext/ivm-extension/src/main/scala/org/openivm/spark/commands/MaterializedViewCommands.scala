@@ -83,6 +83,7 @@ import org.openivm.spark.optimizer.{
   DistinctCountPredicates,
   GroupedIntegerCount,
   GroupRecomputeAntiJoin,
+  PrefixRangeMin,
   RankLimitBeforeLookups,
   ShareWindowOrdering,
   SharedMaxByAggregateRule
@@ -11084,14 +11085,21 @@ case class RefreshMaterializedViewCommand(
                     if (cacheWindowSinglePassSnapshot) {
                       // In a whole-window replacement the target feed supplies the cascade.
                       // The INSERT is the only reader, so let it execute the window directly.
-                      val snapshot = quoteCol(s"openivm_new_${name.table}")
+                      val snapshotName = s"openivm_new_${name.table}"
+                      val snapshot     = quoteCol(snapshotName)
+                      lazy val current = spark.table(snapshot)
                       val singleReader = globalWindowSnapshotTarget.nonEmpty &&
                         propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
                         windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) &&
                         windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx > idx &&
-                        Try(stableWindowSnapshot(spark.table(snapshot).queryExecution.analyzed)).getOrElse(false)
-                      if (singleReader) profile.appendStep("window_single_reader", "", 0L)
-                      else executeSqlAt(s"CACHE TABLE $snapshot", idx)
+                        Try(stableWindowSnapshot(current.queryExecution.analyzed)).getOrElse(false)
+                      if (singleReader) {
+                        Try(PrefixRangeMin(current)).toOption.flatten.foreach { rows =>
+                          rows.createOrReplaceTempView(snapshotName)
+                          profile.appendStep("window_prefix_range_min", "", 0L)
+                        }
+                        profile.appendStep("window_single_reader", "", 0L)
+                      } else executeSqlAt(s"CACHE TABLE $snapshot", idx)
                     }
                     // After any CTAS that wrote to the view-delta path, log a diagnostic
                     // (multiplicity-sign counts + small JSON sample). Cheap: bounded to 8
