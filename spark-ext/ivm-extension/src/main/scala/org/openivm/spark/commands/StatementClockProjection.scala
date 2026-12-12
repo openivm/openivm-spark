@@ -4,7 +4,9 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
+  CurrentDate,
   CurrentTimestamp,
+  DenseRank,
   Explode,
   RowNumber,
   SubqueryExpression
@@ -14,22 +16,32 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.current_timestamp
 import org.apache.spark.sql.types.TimestampType
-import org.openivm.spark.common.{DeltaTableVersion, MvMetadata, MvProjectionSource, RewriteLineage}
+import org.openivm.spark.common.{CdfChangeBatch, DeltaTableVersion, MvMetadata, MvProjectionSource, RewriteLineage}
 
 import scala.util.Try
 
-/** A ranked query with a single statement clock in its final projection can reuse its
-  * non-clock columns at the exact same input versions. The existing full writer
-  * still emits a fresh timestamp and the full delete/insert feed.
+/** A ranked query can reuse its non-clock columns at the exact same input versions
+  * or after a proven substitution of uniform parent timestamps. The existing full
+  * writer still emits a fresh timestamp and the full delete/insert feed.
   */
 private[commands] object StatementClockProjection {
   val Property = "_ivm_statement_clock_snapshot"
 
-  final case class Proof(column: String, snapshot: FullSourceSnapshot.Snapshot) {
+  final case class Proof(
+      column: String,
+      snapshot: FullSourceSnapshot.Snapshot,
+      day: Option[AppendOnlyProjection.DateSnapshot]
+  ) {
     def atVersion(version: Long): String = FullSourceSnapshot.encode(version, snapshot)
 
-    def prior(spark: SparkSession, meta: MvMetadata, original: DataFrame): Option[DataFrame] = Try {
-      require(meta.properties.get(Property).contains(atVersion(meta.lastVersion)))
+    def prior(
+        spark: SparkSession,
+        meta: MvMetadata,
+        original: DataFrame,
+        batches: Seq[CdfChangeBatch] = Nil
+    ): Option[DataFrame] = Try {
+      if (batches.isEmpty) require(meta.properties.get(Property).contains(atVersion(meta.lastVersion)))
+      else require(day.nonEmpty)
       val head = DeltaTableVersion.deltaLogOption(spark, meta.location).get.update()
       require(
         head.version == meta.lastVersion && meta.properties
@@ -46,13 +58,19 @@ private[commands] object StatementClockProjection {
       def layout(frame: DataFrame) = frame.schema.fields.toSeq.map(f => f.name -> f.dataType)
       require(layout(old) == layout(original))
       require(old.columns.count(_.equalsIgnoreCase(column)) == 1)
-      old.withColumn(column, current_timestamp())
+      val stable = if (batches.isEmpty) old else ForwardedClock(spark, meta, this, batches, old)
+      require(day.forall(_.stillToday))
+      stable.withColumn(column, current_timestamp())
     }.toOption
   }
 
   private def clock(p: LogicalPlan): Option[Attribute] = p match {
     case alias: SubqueryAlias       => clock(alias.child)
     case sort: Sort if !sort.global => clock(sort.child).filterNot(c => sort.references.contains(c))
+    // A final SELECT with a window can lift the timestamp into its child Project.
+    // Follow this move only when the window does not consume that column.
+    case w: Window =>
+      clock(w.child).filter(c => !w.references.contains(c) && w.output.count(_.exprId == c.exprId) == 1)
     case p: Project =>
       p.projectList.collect { case a @ Alias(_: CurrentTimestamp, _) => a.toAttribute } match {
         case Seq(c) => Some(c)
@@ -63,14 +81,18 @@ private[commands] object StatementClockProjection {
     case _ => None
   }
 
-  private def eligible(plan: LogicalPlan): Boolean = {
+  private def eligible(plan: LogicalPlan, day: Option[AppendOnlyProjection.DateSnapshot]): Boolean = {
     def supported(node: LogicalPlan): Boolean = node match {
       case _: Project | _: Filter | _: Join | _: SubqueryAlias | _: Union | _: LogicalRelation => true
-      case view: View  => MvProjectionSource.isProjection(view)
-      case g: Generate => g.generator.isInstanceOf[Explode]
-      case s: Sort     => !s.global
-      case w: Window   => w.windowExpressions.forall(_.exists(_.isInstanceOf[RowNumber]))
-      case _           => false
+      case view: View   => MvProjectionSource.isProjection(view)
+      case g: Generate  => g.generator.isInstanceOf[Explode]
+      case s: Sort      => !s.global
+      case a: Aggregate => day.nonEmpty && ForwardedClock.safeAggregate(a)
+      case w: Window =>
+        w.windowExpressions.forall(
+          _.exists(e => e.isInstanceOf[RowNumber] || (day.nonEmpty && e.isInstanceOf[DenseRank]))
+        )
+      case _ => false
     }
     !plan.exists(n =>
       !supported(n) || !n.expressions.forall(e =>
@@ -79,7 +101,11 @@ private[commands] object StatementClockProjection {
       )
     ) &&
     plan.collect { case n => n.expressions.flatMap(_.collect { case x: CurrentTimestamp => x }).size }.sum == 1 &&
-    MvDeterminism.varyingExpressions(plan).forall(_.isInstanceOf[CurrentTimestamp])
+    MvDeterminism.varyingExpressions(plan).forall {
+      case _: CurrentTimestamp => true
+      case c: CurrentDate      => day.exists(d => c.timeZoneId.forall(_ == d.zone))
+      case _                   => false
+    }
   }
 
   def capture(
@@ -95,13 +121,24 @@ private[commands] object StatementClockProjection {
         )
         .map(p => InlineCTE(alwaysInline = true)(p))
       column <- clock(plan)
-      if column.dataType == TimestampType && eligible(plan)
-      sources  = inputs.sources if sources.nonEmpty && sources.forall(_.tracked)
-      settings = FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan))
+      date =
+        if (
+          plan.exists(_.isInstanceOf[Aggregate]) && plan.exists(
+            _.expressions.exists(_.exists(_.isInstanceOf[CurrentDate]))
+          )
+        )
+          Some(AppendOnlyProjection.dateSnapshot(spark, plan))
+        else None
+      if column.dataType == TimestampType && eligible(plan, date)
+      sources = inputs.sources if sources.nonEmpty && sources.forall(_.tracked)
+      settings = date.fold(
+        FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(plan))
+      )(d => d.settings + ":" + d.day)
       versions = sources.sortBy(_.name).map(s => FullSourceSnapshot.Source(s.name, s.dataPath, s.tableId, s.version))
     } yield Proof(
       column.name,
-      FullSourceSnapshot.Snapshot(settings + ":" + RewriteLineage.sha256Utf8(querySql) + ":" + column.name, versions)
+      FullSourceSnapshot.Snapshot(settings + ":" + RewriteLineage.sha256Utf8(querySql) + ":" + column.name, versions),
+      date
     )
   }.toOption.flatten
 }

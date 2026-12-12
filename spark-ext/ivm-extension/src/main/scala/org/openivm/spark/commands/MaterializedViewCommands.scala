@@ -4762,7 +4762,7 @@ case class CreateMaterializedViewCommand(
                     .filter(p => !reusedDeltaPath && p.day.stillToday)
                     .map(p => CalendarMultiSourceAppend.Property -> p.atVersion(version)) ++
                   initialClock
-                    .filterNot(_ => reusedDeltaPath)
+                    .filter(p => !reusedDeltaPath && p.day.forall(_.stillToday))
                     .map(p => StatementClockProjection.Property -> p.atVersion(version)) ++
                   witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
                   committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
@@ -6589,6 +6589,7 @@ case class RefreshMaterializedViewCommand(
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
       var statementClock           = Option.empty[StatementClockProjection.Proof]
+      var rewrittenClock           = Option.empty[String]
       var calendarAppend           = Option.empty[CalendarMultiSourceAppend.Plan]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
@@ -6628,11 +6629,14 @@ case class RefreshMaterializedViewCommand(
             cleanupMeta.properties - FullSourceSnapshot.Key
           )(snapshot =>
             cleanupMeta.properties + (FullSourceSnapshot.Key -> FullSourceSnapshot.encode(dataVersion, snapshot))
-          ) - AppendOnlyProjection.DateSnapshotKey - StatementClockProjection.Property - CalendarMultiSourceAppend.Property ++
+          ) - AppendOnlyProjection.DateSnapshotKey - StatementClockProjection.Property - ForwardedClock.Property - CalendarMultiSourceAppend.Property ++
             calendarAppend
               .filter(_.day.stillToday)
               .map(p => CalendarMultiSourceAppend.Property -> p.atVersion(dataVersion)) ++
-            statementClock.map(p => StatementClockProjection.Property -> p.atVersion(dataVersion)) ++
+            statementClock
+              .filter(_.day.forall(_.stillToday))
+              .map(p => StatementClockProjection.Property -> p.atVersion(dataVersion)) ++
+            rewrittenClock.flatMap(c => ForwardedClock.marker(meta, dataVersion, c)) ++
             calendarRefreshWitness.map { case (date, sourceVersion, sourceId) =>
               AppendOnlyProjection.DateSnapshotKey -> date.atVersion(dataVersion, sourceVersion, sourceId)
             }
@@ -7305,8 +7309,19 @@ case class RefreshMaterializedViewCommand(
                           withPlanTimeBroadcastDisabled {
                             val fresh = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
                             val reused =
-                              if (changeBatches.isEmpty) statementClock.flatMap(_.prior(spark, meta, fresh)) else None
-                            if (reused.isDefined) profile.appendStep("full_refresh_clock_projection", "", 0L)
+                              if (changeBatches.size == cdfChangeBatches.size)
+                                statementClock.flatMap(_.prior(spark, meta, fresh, cdfChangeBatches))
+                              else None
+                            rewrittenClock = statementClock
+                              .filter(p => reused.nonEmpty && changeBatches.isEmpty && p.day.isEmpty)
+                              .map(_.column)
+                            if (reused.isDefined)
+                              profile.appendStep(
+                                if (changeBatches.isEmpty) "full_refresh_clock_projection"
+                                else "full_refresh_forwarded_clock",
+                                "",
+                                0L
+                              )
                             val original = reused.getOrElse(fresh)
                             val ranked   = RankLimitBeforeLookups(spark, original)
                             if (ranked ne original) profile.appendStep("full_refresh_lookup_rank_limit", "", 0L)
