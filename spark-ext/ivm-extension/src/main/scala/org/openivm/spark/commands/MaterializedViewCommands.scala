@@ -4203,6 +4203,13 @@ case class CreateMaterializedViewCommand(
           }
       }
     }
+    val initialClock =
+      if (
+        !forceFull && effectiveRefreshType == RefreshTypeCode.FullRefresh &&
+        pinBinding.resolvedPins.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(viewBodySql)
+      )
+        cdfCreateSnapshots.flatMap(StatementClockProjection.capture(spark, originalQueryText, initialCountPlan, _))
+      else None
     val watermarksBySource = watermarkProps.toSeq.flatMap { case (key, value) =>
       ChangeWatermark
         .decodeDeltaVersion(value)
@@ -4740,6 +4747,9 @@ case class CreateMaterializedViewCommand(
                 lastVersion = version,
                 properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                   rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
+                  initialClock
+                    .filterNot(_ => reusedDeltaPath)
+                    .map(p => StatementClockProjection.Property -> p.atVersion(version)) ++
                   witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
                   committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
                   (for {
@@ -6564,6 +6574,7 @@ case class RefreshMaterializedViewCommand(
       var policyBaselineProperties = Map.empty[String, String]
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
+      var statementClock           = Option.empty[StatementClockProjection.Proof]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
 
@@ -6602,7 +6613,8 @@ case class RefreshMaterializedViewCommand(
             cleanupMeta.properties - FullSourceSnapshot.Key
           )(snapshot =>
             cleanupMeta.properties + (FullSourceSnapshot.Key -> FullSourceSnapshot.encode(dataVersion, snapshot))
-          ) - AppendOnlyProjection.DateSnapshotKey ++
+          ) - AppendOnlyProjection.DateSnapshotKey - StatementClockProjection.Property ++
+            statementClock.map(p => StatementClockProjection.Property -> p.atVersion(dataVersion)) ++
             calendarRefreshWitness.map { case (date, sourceVersion, sourceId) =>
               AppendOnlyProjection.DateSnapshotKey -> date.atVersion(dataVersion, sourceVersion, sourceId)
             }
@@ -7197,12 +7209,24 @@ case class RefreshMaterializedViewCommand(
             if (forcedFull)
               FullSourceSnapshot.capture(spark, meta.sourceTables, spark.sql(fullRefreshSql).queryExecution.analyzed)
             else None
+          val checkClock = meta.properties.contains(StatementClockProjection.Property) &&
+            meta.refreshType == RefreshTypeCode.FullRefresh && cdfAppendAllowed &&
+            !staticSettingsChanged && wrapperResets.isEmpty && lockedUpstreams.nonEmpty &&
+            lockedUpstreams.size == meta.sourceTables.distinct.size
           val baseline =
             if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
               Some(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql))
-            else if (datedQuery.isDefined)
+            else if (datedQuery.isDefined || checkClock)
               Try(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql)).toOption
             else None
+          if (checkClock) {
+            val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
+            statementClock = baseline.flatMap { pinned =>
+              StatementClockProjection
+                .capture(spark, meta.querySql, pinned.rows.queryExecution.analyzed, pinned.capture)
+                .filter(_.snapshot.sources.map(s => s.path -> s.tableId).toSet == locked)
+            }
+          }
           policyBaselineProperties = baseline.map(_.properties).getOrElse {
             if (forcedFull && propagation.requiresDmlInterception)
               MvMetadata.changeWatermarkProperties(changeBatches.collect { case b: StagingChangeBatch =>
@@ -7257,7 +7281,11 @@ case class RefreshMaterializedViewCommand(
                             s"action_id=$qOrder:${attempt - 1}:statement;origin_class=executor_helper;credit_ns=0"
                         ) {
                           withPlanTimeBroadcastDisabled {
-                            val original = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
+                            val fresh = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
+                            val reused =
+                              if (changeBatches.isEmpty) statementClock.flatMap(_.prior(spark, meta, fresh)) else None
+                            if (reused.isDefined) profile.appendStep("full_refresh_clock_projection", "", 0L)
+                            val original = reused.getOrElse(fresh)
                             val ranked   = RankLimitBeforeLookups(spark, original)
                             if (ranked ne original) profile.appendStep("full_refresh_lookup_rank_limit", "", 0L)
                             val ordered = ShareWindowOrdering(ranked)
