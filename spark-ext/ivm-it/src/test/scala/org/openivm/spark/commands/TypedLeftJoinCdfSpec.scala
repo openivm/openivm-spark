@@ -7,7 +7,8 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     "spark.openivm.profile.refresh"                -> "true",
     LeftJoinAffectedKeys.EnabledKey                -> "true",
     NestedLeftJoinAffectedKeys.PhysicalKeysEnabled -> "true",
-    DistinctLookupPresence.Enabled                 -> "true"
+    DistinctLookupPresence.Enabled                 -> "true",
+    AppendOnlyProjection.EnabledKey                -> "true"
   )
 
   it("scopes the physical projection without compiling the native refresh program") {
@@ -44,8 +45,22 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     sql("DELETE FROM typed_parts_source WHERE part = 'p1'")
     sql("INSERT INTO typed_parts_source VALUES ('p2')")
     sql("INSERT INTO typed_routes_source VALUES ('r2'), ('r2')")
-    sql("INSERT INTO typed_facts_source VALUES (5, 'extra', 'p1', 'r1')")
+    sql("INSERT INTO typed_facts_source VALUES (5, 'extra', 'p1', 'r1'), (4, 'missing', NULL, NULL)")
+    val beforeAppend = mvDataVersion("typed_parent")
     refreshAndCheck()
+
+    // ID 4 has an existing duplicate-prone key but no lookup change. Leave
+    // the old row in place, including its change-feed identity.
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", (beforeAppend + 1).toString)
+      .load(mvDataLocation("typed_parent"))
+      .where("id = 4")
+      .select("_change_type")
+      .collect()
+      .map(_.getString(0))
+    changes.toSeq shouldBe Seq("insert")
 
     sql("DELETE FROM typed_facts_source WHERE item = 'extra'")
     sql("UPDATE typed_facts_source SET route = 'r2' WHERE id = 1")
@@ -59,6 +74,7 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       .map(_.getString(0))
     steps.count(_ == "left_join_typed_reuse_analysis") shouldBe 2
     steps.count(_ == "left_join_typed_cache_keys") shouldBe 2
+    steps.count(_ == "left_join_typed_append_facts") shouldBe 1
     steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
     steps should not contain "generate_refresh_sql.compile"
   }

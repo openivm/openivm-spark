@@ -7767,7 +7767,11 @@ case class RefreshMaterializedViewCommand(
                         views += "_openivm_cdf_raw_" + source.split("\\.").last
                         propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
                       }
-                    }
+                    },
+                  appendOnlySources =
+                    if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false))
+                      cdfBatchVerdicts.collect { case (source, BatchVerdict.InsertOnly) => source }.toSet
+                    else Set.empty
                 )
               }
             }.recover { case NonFatal(error) =>
@@ -7776,7 +7780,8 @@ case class RefreshMaterializedViewCommand(
             }.get
           }
           if (repair.isDefined) {
-            val plan     = repair.get
+            val plan = repair.get
+            if (plan.appendedFacts) profile.appendStep("left_join_typed_append_facts", "", 0L)
             val rows     = plan.scopedRows.get
             val suffix   = UUID.randomUUID().toString.replace("-", "")
             val keysView = s"openivm_typed_left_keys_$suffix"
