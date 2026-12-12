@@ -83,6 +83,7 @@ import org.openivm.spark.optimizer.{
   DistinctCountPredicates,
   GroupedIntegerCount,
   RankLimitBeforeLookups,
+  ShareWindowOrdering,
   SharedMaxByAggregateRule
 }
 import org.openivm.spark.streaming.{
@@ -7226,8 +7227,11 @@ case class RefreshMaterializedViewCommand(
                             val original = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
                             val ranked   = RankLimitBeforeLookups(spark, original)
                             if (ranked ne original) profile.appendStep("full_refresh_lookup_rank_limit", "", 0L)
-                            val distinct = DistinctCountPredicates(spark, ranked)
-                            if (distinct ne ranked) profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
+                            val ordered = ShareWindowOrdering(ranked)
+                            if (ordered ne ranked) profile.appendStep("full_refresh_shared_window_order", "", 0L)
+                            val distinct = DistinctCountPredicates(spark, ordered)
+                            if (distinct ne ordered)
+                              profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
                             val df = GroupedIntegerCount(distinct)
                             if (df ne distinct) profile.appendStep("full_refresh_grouped_integer_count", "", 0L)
                             val writer = df.write.format("delta").mode("overwrite")
