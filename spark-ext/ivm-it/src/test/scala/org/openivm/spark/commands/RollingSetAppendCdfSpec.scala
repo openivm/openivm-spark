@@ -30,7 +30,7 @@ class RollingSetAppendCdfSpec extends IvmParitySpecBase("calendar-set") with Cdf
     }
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY AUTO AS $query")
     val id    = spark.sessionState.sqlParser.parseTableIdentifier(view)
-    def stamp = MvCatalog.lookup(spark, id).get.properties.get(RollingSetAppend.Property)
+    def stamp = MvCatalog.lookup(spark, id).get.properties.get(CalendarMultiSourceAppend.Property)
     def count = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "calendar_set_append")
     stamp.isDefined shouldBe true
     val before = mvDataVersion(view)
@@ -98,7 +98,7 @@ class RollingSetAppendCdfSpec extends IvmParitySpecBase("calendar-set") with Cdf
     }
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY AUTO AS $query")
     val id = spark.sessionState.sqlParser.parseTableIdentifier(view)
-    MvCatalog.lookup(spark, id).get.properties.contains(RollingSetAppend.Property) shouldBe false
+    MvCatalog.lookup(spark, id).get.properties.contains(CalendarMultiSourceAppend.Property) shouldBe false
     sql("INSERT INTO right_base VALUES ('abd',current_date())")
     refreshMv("right_members")
     refreshMv(view)
