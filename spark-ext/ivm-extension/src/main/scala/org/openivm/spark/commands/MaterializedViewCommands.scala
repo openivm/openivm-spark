@@ -10266,7 +10266,12 @@ case class RefreshMaterializedViewCommand(
                     RefreshPerf.timeStmt(refreshId, viewLabel, idx, kind) {
                       withPlanTimeBroadcastDisabled {
                         // The Delta writer preserves clustering metadata on a full replace.
-                        rows.write
+                        val original = rows
+                        val compact  = IntervalGridJoin.rewrite(original)
+                        if (compact.isDefined) profile.appendStep("window_interval_grid", "", 0L)
+                        compact
+                          .getOrElse(original)
+                          .write
                           .format("delta")
                           .mode("overwrite")
                           .option("replaceWhere", "true")
