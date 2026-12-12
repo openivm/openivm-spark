@@ -82,6 +82,7 @@ import org.openivm.spark.insights.OpenIvmInsightsBroker
 import org.openivm.spark.optimizer.{
   DistinctCountPredicates,
   GroupedIntegerCount,
+  GroupRecomputeAntiJoin,
   RankLimitBeforeLookups,
   ShareWindowOrdering,
   SharedMaxByAggregateRule
@@ -8730,14 +8731,15 @@ case class RefreshMaterializedViewCommand(
                 else None
               } else None
 
-            def terminalCurrentDiffMerge(): Option[(String, Seq[String])] =
+            def terminalCurrentDiffMerge(): Option[(String, Seq[String], Option[DataFrame])] =
               if (
                 groupSnapshotMergeEnabled && (cdfCurrentDiffMerge || (propagation.requiresDmlInterception && unconsumedCascade))
               ) {
                 SparkRefreshRewriter
                   .terminalCurrentDiff(rewritten.statements, mergeTargetId, name.table, meta.location, meta.lastVersion)
                   .flatMap { case (snapshot, keys, affected) =>
-                    val current = spark.sql(snapshot.body).queryExecution.optimizedPlan
+                    val frame   = spark.sql(snapshot.body)
+                    val current = frame.queryExecution.optimizedPlan
                     val target  = spark.table(sqlIdent(mergeTargetId)).schema.fields.toSeq
                     val fields  = current.output.map(a => a.name -> a.dataType)
                     val keySet  = current.output.filter(a => keys.contains(a.name))
@@ -8768,7 +8770,13 @@ case class RefreshMaterializedViewCommand(
                           affected,
                           keys
                         )
-                      ).toOption.map(_ -> Seq(snapshot.name, affected))
+                      ).toOption.map { merge =>
+                        val reduced =
+                          if (snapshot.body.toUpperCase(java.util.Locale.ROOT).contains("ANTI JOIN"))
+                            Try(GroupRecomputeAntiJoin(frame)).toOption.flatten
+                          else None
+                        (merge, Seq(snapshot.name, affected), reduced)
+                      }
                     } else if (unique) {
                       val condition = keys
                         .map { key =>
@@ -8791,7 +8799,7 @@ case class RefreshMaterializedViewCommand(
                       val merge =
                         s"MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING (${snapshot.body}) AS d ON $condition\n" +
                           update + "WHEN NOT MATCHED THEN INSERT *\nWHEN NOT MATCHED BY SOURCE THEN DELETE"
-                      Some(merge -> Seq.empty[String])
+                      Some((merge, Seq.empty[String], None))
                     } else None
                   }
               } else None
@@ -10447,11 +10455,15 @@ case class RefreshMaterializedViewCommand(
               // A keyed MAX_BY refresh avoids the full current snapshot used by the terminal MERGE.
               val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else None
               if (terminalMerge.isDefined) {
-                val (merge, stages) = terminalMerge.get
+                val (merge, stages, reduced) = terminalMerge.get
                 withPlanTimeBroadcastDisabled {
                   stages.zipWithIndex.foreach { case (stage, index) =>
                     sourceSnapshotTempViews += stage
-                    executeSqlAt(SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(index)), index)
+                    if (index == 0 && reduced.isDefined) {
+                      profile.timeStep("group_recompute_anti_join") {
+                        reduced.get.createOrReplaceTempView(stage)
+                      }
+                    } else executeSqlAt(SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(index)), index)
                   }
                   executeSqlAt(
                     merge,
