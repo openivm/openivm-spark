@@ -7342,7 +7342,7 @@ case class RefreshMaterializedViewCommand(
                                       spark,
                                       pinned,
                                       captured,
-                                      metaName(name),
+                                      metaName(meta.name),
                                       meta.querySql,
                                       outcome => profile.appendStep("two_level_count", outcome, 0L)
                                     )

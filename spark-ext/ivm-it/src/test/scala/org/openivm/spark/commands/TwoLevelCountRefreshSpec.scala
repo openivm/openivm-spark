@@ -107,9 +107,9 @@ class TwoLevelCountRefreshSpec extends IvmParitySpecBase("two-level-count-refres
                     | FROM rebuild_observations GROUP BY metric, k
                     |) SELECT metric, SUM(n) AS rows, COUNT(*) AS grains, SUM(f) AS flagged,
                     | SUM(CASE WHEN metric IS NULL OR k IS NULL THEN n ELSE 0 END) AS null_rows FROM grains GROUP BY metric""".stripMargin
-      sql(s"CREATE MATERIALIZED VIEW default.rebuild_counts REFRESH POLICY FULL AS $query")
+      sql(s"CREATE MATERIALIZED VIEW rebuild_counts REFRESH POLICY FULL AS $query")
       assertMvCorrect("rebuild_counts", query)
-      val state = new TwoLevelCountState.Store(spark, "default.rebuild_counts")
+      val state = new TwoLevelCountState.Store(spark, "rebuild_counts")
       def pathsFor(view: String) = sql("SHOW OPENIVM REFRESH PROFILE")
         .where(s"view_name LIKE '%$view' AND step_name = 'two_level_count'")
         .select("detail")
