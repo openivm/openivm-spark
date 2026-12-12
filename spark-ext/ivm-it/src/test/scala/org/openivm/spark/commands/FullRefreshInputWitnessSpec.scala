@@ -2,7 +2,13 @@ package org.openivm.spark.commands
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{BatchVerdict, DeltaCommitClassifier, FullRefreshInputWitness, MvCatalog}
+import org.openivm.spark.common.{
+  BatchVerdict,
+  DeltaCommitClassifier,
+  FullRefreshInputWitness,
+  MvCatalog,
+  SqlSettingsDigestInput
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class FullRefreshInputWitnessSpec extends IvmParitySpecBase("full-refresh-input-witness") with CdfMode {
@@ -10,6 +16,10 @@ class FullRefreshInputWitnessSpec extends IvmParitySpecBase("full-refresh-input-
     Map("spark.openivm.refresh.fullInputWitness.enabled" -> "true")
 
   it("publishes the versions actually used by an AUTO clock projection in its Delta commit") {
+    val ddl = spark.newSession()
+    // Load the ALTER command's SQL configuration defaults before hashing the first snapshot.
+    ddl.sql("CREATE TABLE witness_ddl_warmup (unused INT) USING DELTA").collect()
+    ddl.sql("ALTER TABLE default.witness_ddl_warmup ADD COLUMNS (added INT)").collect()
     sql("CREATE TABLE witness_left (k INT, v INT) USING DELTA")
     sql("CREATE TABLE witness_right (k INT, v INT) USING DELTA")
     sql("INSERT INTO witness_left VALUES (1, 5), (1, 5)")
@@ -67,6 +77,24 @@ class FullRefreshInputWitnessSpec extends IvmParitySpecBase("full-refresh-input-
       Seq("k"),
       maxScanBytes = 0L
     ) shouldBe Left("cdf_exceeds_snapshot")
+    // The right input did not change between the witnessed endpoints, but
+    // replay still resolves the current catalog and may bind a different schema.
+    val beforeDdl = SqlSettingsDigestInput(spark)
+    ddl.sql("ALTER TABLE default.witness_right ADD COLUMNS (added INT)").collect()
+    val afterDdl = SqlSettingsDigestInput(spark)
+    withClue(
+      s"Changed SQL settings: ${(beforeDdl.keySet ++ afterDdl.keySet).filter(k => beforeDdl.get(k) != afterDdl.get(k))}"
+    ) {
+      ProjectedFullRefreshChanges.read(
+        spark,
+        log,
+        meta.querySql,
+        meta.sourceTables,
+        start,
+        current,
+        Seq("k")
+      ) shouldBe Left("source_schema")
+    }
     ProjectedFullRefreshChanges.read(
       spark,
       log,
@@ -76,19 +104,6 @@ class FullRefreshInputWitnessSpec extends IvmParitySpecBase("full-refresh-input-
       current + 1L,
       Seq("k")
     ) shouldBe Left("current_witness")
-
-    // The right input did not change between the witnessed endpoints, but
-    // replay still resolves the current catalog and may bind a different schema.
-    spark.newSession().sql("ALTER TABLE default.witness_right ADD COLUMNS (added INT)").collect()
-    ProjectedFullRefreshChanges.read(
-      spark,
-      log,
-      meta.querySql,
-      meta.sourceTables,
-      start,
-      current,
-      Seq("k")
-    ) shouldBe Left("source_schema")
 
     sql("SELECT 51 AS k, 19 AS v, CURRENT_TIMESTAMP() AS observed").write
       .format("delta")
