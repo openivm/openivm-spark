@@ -86,7 +86,6 @@ import org.openivm.spark.optimizer.{
   GroupRecomputeAntiJoin,
   PrefixRangeMin,
   RankLimitBeforeLookups,
-  ShareWindowOrdering,
   SharedMaxByAggregateRule
 }
 import org.openivm.spark.streaming.{
@@ -7311,10 +7310,8 @@ case class RefreshMaterializedViewCommand(
                             val original = reused.getOrElse(fresh)
                             val ranked   = RankLimitBeforeLookups(spark, original)
                             if (ranked ne original) profile.appendStep("full_refresh_lookup_rank_limit", "", 0L)
-                            val ordered = ShareWindowOrdering(ranked)
-                            if (ordered ne ranked) profile.appendStep("full_refresh_shared_window_order", "", 0L)
-                            val distinct = DistinctCountPredicates(spark, ordered)
-                            if (distinct ne ordered)
+                            val distinct = DistinctCountPredicates(spark, ranked)
+                            if (distinct ne ranked)
                               profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
                             val grouped = GroupedIntegerCount(distinct)
                             if (grouped ne distinct) profile.appendStep("full_refresh_grouped_integer_count", "", 0L)
@@ -8904,8 +8901,7 @@ case class RefreshMaterializedViewCommand(
                     meta.querySql,
                     meta.sourceTables,
                     spark.table(sqlIdent(mergeTargetId)),
-                    recomputeSnapshot,
-                    staged = propagation.requiresDmlInterception
+                    recomputeSnapshot
                   )
                 else None
               } else None
@@ -9296,17 +9292,15 @@ case class RefreshMaterializedViewCommand(
               withPlanTimeBroadcastDisabled {
                 if (staged)
                   executeSqlAt(s"CREATE OR REPLACE TABLE $stage USING DELTA AS SELECT * FROM ${quoteCol(temporary)}", 0)
-                val merge =
-                  if (staged)
-                    s"""MERGE INTO $target v USING $stage d ON $on
+                executeSqlAt(
+                  s"""MERGE INTO $target v USING $stage d ON $on
                      |WHEN MATCHED AND d.$count = 0 THEN DELETE
                      |WHEN MATCHED THEN UPDATE SET $count = d.$count
                      |WHEN NOT MATCHED AND d.$count > 0 THEN INSERT (${columns.mkString(
-                        ", "
-                      )}) VALUES ($values)""".stripMargin
-                  else DistinctPresence.mergeDeltas(target, stage, keys)
-                executeSqlAt(merge, if (staged) 2 else 0)
-                if (!staged) profile.appendStep("counted_distinct_delta_merge", "", 0L)
+                      ", "
+                    )}) VALUES ($values)""".stripMargin,
+                  if (staged) 2 else 0
+                )
               }
               exactStagedPublicCascade = staged
               profile.appendStep("counted_distinct_projection", "", 0L)
