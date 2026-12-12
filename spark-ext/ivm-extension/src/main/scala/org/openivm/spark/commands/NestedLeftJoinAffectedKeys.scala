@@ -312,6 +312,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     def deltaRows(source: String): DataFrame =
       spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`")
 
+    prepareChangeViews()
+
     // Rewritten lookups can publish before/after images for columns the
     // query never reads. Cancel those images before probing the preserved rows.
     val lookupsToCompact =
@@ -472,7 +474,6 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           case other => probes(other.children.head, key)
         }
     }
-    prepareChangeViews()
     val arms = probes(plan, targetKey)
     if (arms.isEmpty) None
     else {

@@ -16,20 +16,23 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     sql("CREATE TABLE typed_routes_source (route STRING) USING DELTA")
     sql(
       "INSERT INTO typed_facts_source VALUES (1, 'a', 'p1', 'r1'), (1, 'a', 'p1', 'r1'), " +
-        "(2, 'b', 'p1', 'r2'), (3, 'c', 'p2', 'r2'), (4, 'missing', NULL, NULL)"
+        "(2, 'p1', 'p1', 'r2'), (3, 'c', 'p2', 'r2'), (4, 'missing', NULL, NULL)"
     )
     sql("INSERT INTO typed_parts_source VALUES ('p1'), ('p1'), (NULL)")
     sql("INSERT INTO typed_routes_source VALUES ('r1'), ('r1')")
     for (name <- Seq("typed_facts", "typed_parts", "typed_routes"))
       sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM ${name}_source")
 
-    val query = """SELECT f.id, f.item, p.part, r.route
+    // A retraction from a lookup used twice must reach the typed path even
+    // when it needs the signed change views during lookup compaction.
+    val query = """SELECT f.id, f.item, p.part, r.route, p2.part AS item_part
                   |FROM default.typed_facts f
                   |LEFT JOIN (SELECT DISTINCT part FROM default.typed_parts WHERE part IS NOT NULL) p ON f.part = p.part
-                  |LEFT JOIN (SELECT DISTINCT route FROM default.typed_routes WHERE route IS NOT NULL) r ON f.route = r.route""".stripMargin
+                  |LEFT JOIN (SELECT DISTINCT route FROM default.typed_routes WHERE route IS NOT NULL) r ON f.route = r.route
+                  |LEFT JOIN (SELECT DISTINCT part FROM default.typed_parts WHERE part IS NOT NULL) p2 ON f.item = p2.part""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW typed_parent REFRESH POLICY INCREMENTAL STRICT AS $query")
     sql(
-      "CREATE MATERIALIZED VIEW typed_child REFRESH POLICY INCREMENTAL STRICT AS SELECT id, item, part, route FROM typed_parent"
+      "CREATE MATERIALIZED VIEW typed_child REFRESH POLICY INCREMENTAL STRICT AS SELECT id, item, part, route, item_part FROM typed_parent"
     )
 
     def refreshAndCheck(): Unit = {
