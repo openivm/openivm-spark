@@ -10497,13 +10497,7 @@ case class RefreshMaterializedViewCommand(
                             .deltaLogOption(spark, meta.location)
                             .exists(_.update().metadata.partitionColumns.isEmpty)
                         )
-                        compact.foreach { grid =>
-                          profile.appendStep("window_interval_grid", "", 0L)
-                          if (profile.isActive) {
-                            val shape = CreateLoadShape.parallelismDetail(spark)
-                            profile.appendStep("window_grid_writers", s"tasks=${grid.writers};$shape", 0L)
-                          }
-                        }
+                        if (compact.isDefined) profile.appendStep("window_interval_grid", "", 0L)
                         compact
                           .map(_.rows)
                           .getOrElse(original)
@@ -10513,6 +10507,11 @@ case class RefreshMaterializedViewCommand(
                           .option("replaceWhere", "true")
                           .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
                           .save(meta.location)
+                        if (profile.isActive) compact.foreach { grid =>
+                          val shape  = CreateLoadShape.parallelismDetail(spark)
+                          val layout = CreateLoadShape.outputLayout(spark, meta.location)
+                          profile.appendStep("window_grid_writers", s"tasks=${grid.writers};$shape;$layout", 0L)
+                        }
                       }
                     }
                   }
