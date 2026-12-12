@@ -19,7 +19,6 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType}
-import org.openivm.spark.common.DeltaTableVersion
 
 import scala.util.Try
 
@@ -29,23 +28,26 @@ import scala.util.Try
   */
 private[commands] object IntervalGridJoin extends PredicateHelper {
 
-  /** A singleton join leaves one task to expand and write the entire grid.
-    * Redistribute compact spans only if the previous output can amortize
-    * opening the additional files. Use the existing scheduler allocation.
+  case class Plan(rows: DataFrame, writers: Int)
+
+  /** After a single-partition join, the compact rows are cheap to redistribute
+    * before generating the grid. Compressed file size misses this work for
+    * sparse grids. Skip the extra exchange for statically small grids.
     */
-  def writers(spark: SparkSession, location: String): Int = {
-    val conf = spark.sessionState.conf
-    val sc   = spark.sparkContext
-    if (conf.numShufflePartitions != 1 || sc.getConf.getBoolean("spark.dynamicAllocation.enabled", false)) return 1
-    val count = for {
-      slots <- OpenIvmSchedulerCapacity.concurrentTasks(sc) if slots > 1
-      log   <- DeltaTableVersion.deltaLogOption(spark, location)
-      snapshot = log.update() if snapshot.metadata.partitionColumns.isEmpty && conf.filesOpenCostInBytes > 0L
-    } yield math.min(slots.toLong, snapshot.sizeInBytes / conf.filesOpenCostInBytes).toInt
-    count.filter(_ > 1).getOrElse(1)
+  private def writers(spark: SparkSession, upperBytes: Option[BigInt], unpartitioned: => Boolean): Int = {
+    val sc = spark.sparkContext
+    if (
+      !sc.isLocal || spark.sessionState.conf.numShufflePartitions != 1 ||
+      sc.getConf.getBoolean("spark.dynamicAllocation.enabled", false) ||
+      upperBytes.exists(_ <= spark.sessionState.conf.filesOpenCostInBytes)
+    ) return 1
+    OpenIvmSchedulerCapacity
+      .concurrentTasks(sc)
+      .filter(n => n > 1 && Try(unpartitioned).getOrElse(false))
+      .getOrElse(1)
   }
 
-  def rewrite(rows: DataFrame, writers: => Int = 1): Option[DataFrame] = {
+  def rewrite(rows: DataFrame, unpartitioned: => Boolean = false): Option[Plan] = {
     if (
       !rows.queryExecution.analyzed.exists {
         case g: Generate => g.generator.isInstanceOf[Explode]
@@ -98,9 +100,14 @@ private[commands] object IntervalGridJoin extends PredicateHelper {
       val hi        = joined.output.last
       val elem      = AttributeReference(grid.name, IntegerType, nullable = false)()
       val points    = Sequence(Coalesce(Seq(lo, Literal(0))), Coalesce(Seq(hi, Literal(end))), None)
-      val tasks     = writers
-      val compact   = if (tasks > 1) RepartitionByExpression(group.map(_._1), joined, Some(tasks)) else joined
-      val expanded  = Generate(Explode(points), Nil, false, None, Seq(elem), compact)
+      // Each point contributes either one unmatched row or at most one row per input span.
+      val upperBytes = for {
+        base      <- left.left.maxRows
+        intervals <- gen.child.maxRows
+      } yield BigInt(base) * (end + 1) * math.max(1L, intervals) * rows.schema.defaultSize
+      val tasks    = writers(rows.sparkSession, upperBytes, unpartitioned)
+      val compact  = if (tasks > 1) RepartitionByExpression(group.map(_._1) :+ lo, joined, Some(tasks)) else joined
+      val expanded = Generate(Explode(points), Nil, false, None, Seq(elem), compact)
       val result = Project(
         input.output.map { a =>
           def as(e: Expression) =
@@ -113,10 +120,12 @@ private[commands] object IntervalGridJoin extends PredicateHelper {
         },
         expanded
       )
-      project.copy(child = result)
+      project.copy(child = result) -> tasks
     }
-    candidate.flatMap { plan =>
-      Try(StreamingDatasetAccess.ofRows(rows.sparkSession, plan)).toOption.filter(_.schema == rows.schema)
+    candidate.flatMap { case (plan, tasks) =>
+      Try(StreamingDatasetAccess.ofRows(rows.sparkSession, plan)).toOption
+        .filter(_.schema == rows.schema)
+        .map(Plan(_, tasks))
     }
   }
 

@@ -4458,11 +4458,11 @@ case class CreateMaterializedViewCommand(
                       effectiveRefreshType == RefreshTypeCode.WindowPartition &&
                       MvDeterminism.varyingExpressions(initialCountPlan).isEmpty
                     )
-                      IntervalGridJoin.rewrite(grouped)
+                      IntervalGridJoin.rewrite(grouped, partitionColumns.isEmpty)
                     else None
                   if (grouped ne initial) profile.appendStep("create_grouped_integer_count", "", 0L)
-                  if (interval.isDefined) profile.appendStep("create_interval_grid", "", 0L)
-                  val prepared = interval.getOrElse(grouped)
+                  interval.foreach(grid => profile.appendStep("create_interval_grid", s"tasks=${grid.writers}", 0L))
+                  val prepared = interval.map(_.rows).getOrElse(grouped)
                   val input =
                     if (effectiveRefreshType == RefreshTypeCode.FullRefresh) FixedDurationAdd(prepared)
                     else prepared
@@ -10427,23 +10427,22 @@ case class RefreshMaterializedViewCommand(
                     RefreshPerf.timeStmt(refreshId, viewLabel, idx, kind) {
                       withPlanTimeBroadcastDisabled {
                         // The Delta writer preserves clustering metadata on a full replace.
-                        val original     = rows
-                        lazy val writers = Try(IntervalGridJoin.writers(spark, meta.location)).getOrElse(1)
-                        val compact      = IntervalGridJoin.rewrite(original, writers)
-                        if (compact.isDefined) {
+                        val original = rows
+                        val compact = IntervalGridJoin.rewrite(
+                          original,
+                          DeltaTableVersion
+                            .deltaLogOption(spark, meta.location)
+                            .exists(_.update().metadata.partitionColumns.isEmpty)
+                        )
+                        compact.foreach { grid =>
                           profile.appendStep("window_interval_grid", "", 0L)
                           if (profile.isActive) {
-                            val shape  = CreateLoadShape.parallelismDetail(spark)
-                            val layout = CreateLoadShape.outputLayout(spark, meta.location)
-                            val cost   = spark.sessionState.conf.filesOpenCostInBytes
-                            profile.appendStep(
-                              "window_grid_writers",
-                              s"tasks=$writers;open_cost=$cost;$shape;$layout",
-                              0L
-                            )
+                            val shape = CreateLoadShape.parallelismDetail(spark)
+                            profile.appendStep("window_grid_writers", s"tasks=${grid.writers};$shape", 0L)
                           }
                         }
                         compact
+                          .map(_.rows)
                           .getOrElse(original)
                           .write
                           .format("delta")
