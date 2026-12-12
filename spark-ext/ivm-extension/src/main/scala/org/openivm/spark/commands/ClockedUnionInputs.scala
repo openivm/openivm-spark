@@ -41,7 +41,11 @@ private[commands] object ClockedUnionInputs {
     FullRefreshInputWitness.Snapshot(
       RewriteLineage.sha256Utf8(query),
       FullSourceSnapshot.settings(spark),
-      capture.sources.map(s => FullRefreshInputWitness.Source(s.name, s.dataPath, s.tableId, s.version))
+      capture.sources.map { s =>
+        val schema = s.readMetadata.map(FullRefreshInputWitness.schemaDigest)
+        require(schema.nonEmpty, "witness source has no captured schema")
+        FullRefreshInputWitness.Source(s.name, s.dataPath, s.tableId, s.version, schema)
+      }
     )
 
   final case class Arm(payload: LogicalPlan, clocks: Set[Int], sources: Set[String])

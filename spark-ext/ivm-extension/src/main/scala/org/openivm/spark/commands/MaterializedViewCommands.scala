@@ -4299,16 +4299,19 @@ case class CreateMaterializedViewCommand(
         effectiveRefreshType == RefreshTypeCode.FullRefresh && requiredColumns.isEmpty &&
         cdfCreateSnapshots.isDefined && pinBinding.resolvedPins.isEmpty &&
         spark.sparkContext.getConf.getBoolean(ClockedUnionInputs.EnabledKey, false) &&
-        AppendOnlyProjection.hasUnionAll(viewBodySql) &&
-        ClockedUnionInputs.eligible(spark, initialCountPlan, qualNames)
+        AppendOnlyProjection.hasUnionAll(viewBodySql)
       )
-        cdfCreateSnapshots
-          .filter(_.sources.forall(_.tracked))
-          .flatMap { snapshot =>
-            Try(ClockedUnionInputs.witness(spark, originalQueryText, snapshot).encoded).toOption
-          }
-          .map(FullRefreshInputWitness.Property -> _)
-          .toMap
+        profile.timeStep("create_full_refresh_input_witness") {
+          // CREATE already reads these exact snapshots. A consumer still has to prove that
+          // its requested projection can be replayed from the recorded inputs.
+          cdfCreateSnapshots
+            .filter(_.sources.forall(_.tracked))
+            .flatMap { snapshot =>
+              Try(ClockedUnionInputs.witness(spark, originalQueryText, snapshot).encoded).toOption
+            }
+            .map(FullRefreshInputWitness.Property -> _)
+            .toMap
+        }
       else Map.empty[String, String]
     val requiredDataTableProps =
       FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++ inputWitnessProps ++

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View}
+import org.apache.spark.sql.delta.actions.Metadata
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
@@ -23,7 +24,8 @@ private[spark] object CdfCreateSnapshots {
       tableId: String,
       version: Long,
       schema: StructType,
-      tracked: Boolean
+      tracked: Boolean,
+      readMetadata: Option[Metadata] = None
   ) {
     def read(spark: SparkSession): DataFrame =
       read(
@@ -261,7 +263,8 @@ private[spark] object CdfCreateSnapshots {
           require(versions.size == 1, s"CREATE pinned source '$name' has no uniquely resolved physical snapshot")
           versions.head
         }
-      Source(name, log.dataPath.toString, snapshot.metadata.id, version, schemas(name), tracked = true)
+      val readMetadata = if (version == snapshot.version) Some(snapshot.metadata) else None
+      Source(name, log.dataPath.toString, snapshot.metadata.id, version, schemas(name), tracked = true, readMetadata)
     }
     val untracked = allScans
       .filterNot { case (_, index) =>

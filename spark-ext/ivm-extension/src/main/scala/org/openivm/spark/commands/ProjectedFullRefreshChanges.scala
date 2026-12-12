@@ -47,7 +47,8 @@ private[commands] object ProjectedFullRefreshChanges {
     val plan     = spark.sql(originalSql).queryExecution.analyzed
     val resolver = spark.sessionState.conf.resolver
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("producer_sources"))
-    val layout   = ClockedUnionInputs.analyze(plan, sourceOf).getOrElse(return Left("producer_plan"))
+    // A witness records the snapshots read by the producer. Prove the projection is replayable here.
+    val layout = ClockedUnionInputs.analyze(plan, sourceOf).getOrElse(return Left("producer_plan"))
     if (layout.arms.flatMap(_.sources).toSet != sources.toSet) return Left("producer_sources")
     val selected = requested.map { name =>
       val matches = plan.output.zipWithIndex.filter { case (attr, _) => resolver(attr.name, name) }
@@ -66,24 +67,25 @@ private[commands] object ProjectedFullRefreshChanges {
       val start = from(end.name)
       if (start.tableId != end.tableId || start.path != end.path || start.version > end.version)
         return Left("source_identity")
+      val logical = spark.table(end.name)
+      val sourceLog =
+        DeltaTableVersion.deltaLogFromPlan(logical.queryExecution.analyzed).getOrElse(return Left("source_log"))
+      if (normalize(sourceLog.dataPath.toString) != normalize(end.path)) return Left("source_identity")
+      val current = sourceLog.update()
+      if (
+        current.metadata.id != end.tableId || current.version < end.version ||
+        start.schemaDigest != end.schemaDigest ||
+        !end.schemaDigest.contains(FullRefreshInputWitness.schemaDigest(current.metadata))
+      ) return Left("source_schema")
       if (start.version == end.version) None
       else {
-        val logical = spark.table(end.name)
-        val sourceLog =
-          DeltaTableVersion.deltaLogFromPlan(logical.queryExecution.analyzed).getOrElse(return Left("source_log"))
-        if (normalize(sourceLog.dataPath.toString) != normalize(end.path)) return Left("source_identity")
         val range = DeltaCommitSummaries.range(sourceLog, end.tableId, start.version + 1L, end.version)
         if (range.size.toLong != end.version - start.version || range.exists(_._2.changeFeedBytes.isEmpty))
           return Left("cdf_size_unknown")
         scanBytes += range.iterator.map(entry => BigInt(entry._2.changeFeedBytes.get)).sum
         if (scanBytes > maxScanBytes) return Left("cdf_exceeds_snapshot")
-        val firstMetadata = sourceLog.getSnapshotAt(start.version).metadata
-        val lastMetadata  = sourceLog.getSnapshotAt(end.version).metadata
-        if (
-          firstMetadata.id != end.tableId || lastMetadata.id != end.tableId ||
-          firstMetadata.schemaString != lastMetadata.schemaString ||
-          CdfChangeAvailability.unavailableReason(spark, end.path, start.version, end.version).isDefined
-        ) return Left("cdf_unavailable")
+        if (CdfChangeAvailability.unavailableReason(spark, end.path, start.version, end.version).isDefined)
+          return Left("cdf_unavailable")
         val options = Map(
           "readChangeFeed"  -> "true",
           "startingVersion" -> (start.version + 1L).toString,

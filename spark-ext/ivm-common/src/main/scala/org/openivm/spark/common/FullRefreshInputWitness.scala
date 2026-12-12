@@ -1,8 +1,11 @@
 package org.openivm.spark.common
 
+import java.io.FileNotFoundException
+
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.CommitInfo
+import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
 
 import scala.util.control.NonFatal
 
@@ -15,7 +18,14 @@ private[spark] object FullRefreshInputWitness {
   private val Json      = new ObjectMapper()
   private val MaxLength = 65536
 
-  final case class Source(name: String, path: String, tableId: String, version: Long)
+  def schemaDigest(metadata: Metadata): String = {
+    val schema     = Json.createArrayNode().add(metadata.schemaString).add(metadata.columnMappingMode.toString)
+    val partitions = schema.addArray()
+    metadata.partitionColumns.foreach(partitions.add(_))
+    RewriteLineage.sha256Utf8(Json.writeValueAsString(schema))
+  }
+
+  final case class Source(name: String, path: String, tableId: String, version: Long, schemaDigest: Option[String])
   final case class Snapshot(queryDigest: String, settings: String, sources: Seq[Source]) {
     def encoded: String = {
       val root   = Json.createObjectNode().put("query", queryDigest).put("settings", settings)
@@ -27,6 +37,7 @@ private[spark] object FullRefreshInputWitness {
           .put("path", source.path)
           .put("id", source.tableId)
           .put("version", source.version)
+          .put("schema", source.schemaDigest.orNull)
       }
       val value = Json.writeValueAsString(root)
       require(value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= MaxLength)
@@ -52,7 +63,12 @@ private[spark] object FullRefreshInputWitness {
       val entry   = inputs.get(i)
       val version = entry.path("version")
       require(version.isIntegralNumber && version.canConvertToLong && version.asLong() >= 0L)
-      Source(text(entry, "name"), text(entry, "path"), text(entry, "id"), version.asLong())
+      val schema = Option(entry.get("schema")).filterNot(_.isNull).map { _ =>
+        val digest = text(entry, "schema")
+        require(digest.matches("[0-9a-f]{64}"))
+        digest
+      }
+      Source(text(entry, "name"), text(entry, "path"), text(entry, "id"), version.asLong(), schema)
     }
     require(sources.map(_.name).distinct.size == sources.size && sources.map(_.path).distinct.size == sources.size)
     Some(Snapshot(query, text(parsed, "settings"), sources.sortBy(_.name)))
@@ -61,17 +77,56 @@ private[spark] object FullRefreshInputWitness {
   def isRefreshTag(tag: String): Boolean = tag.startsWith(Prefix) && decode(tag.drop(Prefix.length)).isDefined
 
   def at(log: DeltaLog, version: Long): Option[Snapshot] = try {
-    if (version == 0L) log.getSnapshotAt(0L).metadata.configuration.get(Property).flatMap(decode)
-    else
-      log
-        .getChanges(version, failOnDataLoss = true)
-        .take(1)
-        .toSeq
-        .headOption
-        .filter(_._1 == version)
-        .flatMap(_._2.collectFirst { case info: CommitInfo => info })
-        .flatMap(_.userMetadata)
-        .filter(_.startsWith(Prefix))
-        .flatMap(tag => decode(tag.drop(Prefix.length)))
+    def commit(atVersion: Long): Option[Seq[Action]] = {
+      val file = new Path(log.logPath, f"$atVersion%020d.json")
+      try Some(log.store.read(file, log.newDeltaHadoopConf()).map(Action.fromJson))
+      catch {
+        case _: FileNotFoundException =>
+          // A coordinated commit may be visible through Delta before its canonical JSON is backfilled.
+          log
+            .getChanges(atVersion, failOnDataLoss = true)
+            .take(1)
+            .toSeq
+            .headOption
+            .filter(_._1 == atVersion)
+            .map(_._2)
+      }
+    }
+
+    def tag(actions: Seq[Action]): Option[Snapshot] = actions
+      .collectFirst { case info: CommitInfo => info }
+      .filter(info =>
+        info.operation == "WRITE" && DeltaCommitClassifier.isReplace(info.operation, info.operationParameters)
+      )
+      .flatMap(_.userMetadata)
+      .filter(_.startsWith(Prefix))
+      .flatMap(value => decode(value.drop(Prefix.length)))
+
+    def layoutOnly(actions: Seq[Action]): Boolean =
+      !actions.exists {
+        case _: AddCDCFile | _: Metadata | _: Protocol => true
+        case file: AddFile                             => file.dataChange
+        case file: RemoveFile                          => file.dataChange
+        case _                                         => false
+      } && DeltaCommitClassifier.classifyCommit(actions) == BatchVerdict.Noop
+
+    var candidate = version
+    while (candidate > 0L) {
+      val actions = commit(candidate).getOrElse(return None)
+      val witness = tag(actions)
+      if (witness.nonEmpty) return witness
+      if (!layoutOnly(actions)) return None
+      candidate -= 1L
+    }
+    if (candidate == 0L)
+      commit(0L)
+        .filter(_.exists {
+          case info: CommitInfo => info.operation == "CREATE TABLE AS SELECT"
+          case _                => false
+        })
+        .flatMap(_.collectFirst { case metadata: Metadata => metadata })
+        .flatMap(_.configuration.get(Property))
+        .flatMap(decode)
+    else None
   } catch { case NonFatal(_) => None }
 }

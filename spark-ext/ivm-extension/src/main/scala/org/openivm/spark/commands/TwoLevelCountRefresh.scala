@@ -252,7 +252,6 @@ private[commands] object TwoLevelCountRefresh {
     if (candidates.size != 1) return reject("source_lineage")
     val (shape, (source, columns)) = candidates.head
     val log = DeltaTableVersion.deltaLogOption(spark, source.dataPath).getOrElse(return reject("producer_log"))
-    if (FullRefreshInputWitness.at(log, source.version).isEmpty) return reject("producer_witness")
     val producer = MvCatalog
       .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source.name))
       .getOrElse(return reject("producer_catalog"))
@@ -296,27 +295,35 @@ private[commands] object TwoLevelCountRefresh {
     }
     val bootstrap = !same && changes.isEmpty
     if (bootstrap && !allowBootstrap) return reject("missing_index")
+    if (bootstrap) {
+      if (!FullRefreshInputWitness.at(log, source.version).exists(_.sources.forall(_.schemaDigest.nonEmpty)))
+        return reject("producer_witness")
+      val producerPlan = spark.sql(producer.querySql).queryExecution.analyzed
+      if (!ClockedUnionInputs.eligible(spark, producerPlan, producer.sourceTables)) return reject("producer_plan")
+    }
     mark(if (same) "attempt_same_snapshot" else if (bootstrap) "attempt_bootstrap" else "attempt_signed_changes")
     val aggregates = state.applyChanges(identity, source.version, previous, bootstrap) {
-      val input           = changes.getOrElse(shape.inner.child)
-      val delta           = grouped(spark, shape, input, signed = !bootstrap)
-      val keyTypes        = shape.keys.map(_.dataType)
-      val keyProjection   = UnsafeProjection.create(keyTypes.toArray)
-      val groupProjection = UnsafeProjection.create(Array(keyTypes(shape.group)))
-      val encoder         = Base64.getEncoder
-      val width           = shape.keys.size
-      // A Spark task can reuse the same row buffer for an entire result partition.
-      delta.queryExecution.toRdd.map(_.copy()).toLocalIterator.map { row =>
-        val keys  = InternalRow.fromSeq(keyTypes.zipWithIndex.map { case (dataType, i) => row.get(i, dataType) })
-        val group = groupProjection(InternalRow(keys.get(shape.group, keyTypes(shape.group))))
-        TwoLevelCountState.Delta(
-          keyProjection(keys).getBytes,
-          encoder.encodeToString(group.getBytes),
-          shape.nullKeys.exists(row.isNullAt),
-          row.getLong(width),
-          row.getLong(width + 1)
-        )
-      }
+      val input    = changes.getOrElse(shape.inner.child)
+      val delta    = grouped(spark, shape, input, signed = !bootstrap)
+      val keys     = shape.keys.zipWithIndex.map { case (key, i) => BoundReference(i, key.dataType, nullable = true) }
+      val group    = keys(shape.group)
+      val nullKeys = shape.nullKeys
+      val width    = keys.size
+      delta.queryExecution.toRdd.mapPartitions { rows =>
+        val keyProjection   = UnsafeProjection.create(keys)
+        val groupProjection = UnsafeProjection.create(Seq(group))
+        val encoder         = Base64.getEncoder
+        rows.map { row =>
+          // Both the input row and the projection use reusable task buffers.
+          TwoLevelCountState.Delta(
+            keyProjection(row).copy().getBytes,
+            encoder.encodeToString(groupProjection(row).getBytes),
+            nullKeys.exists(row.isNullAt),
+            row.getLong(width),
+            row.getLong(width + 1)
+          )
+        }
+      }.toLocalIterator
     }
     val decoder = Base64.getDecoder
     val results = aggregates.map { case (key, totals) =>

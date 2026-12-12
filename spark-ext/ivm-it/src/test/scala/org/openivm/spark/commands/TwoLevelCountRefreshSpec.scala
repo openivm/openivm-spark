@@ -1,5 +1,8 @@
 package org.openivm.spark.commands
 
+import java.util.concurrent.{Callable, Executors, TimeUnit}
+
+import org.openivm.spark.common.TwoLevelCountState
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class TwoLevelCountRefreshSpec extends IvmParitySpecBase("two-level-count-refresh") with CdfMode {
@@ -18,6 +21,8 @@ class TwoLevelCountRefreshSpec extends IvmParitySpecBase("two-level-count-refres
     sql("""CREATE MATERIALIZED VIEW counted_observations REFRESH POLICY AUTO AS
           |SELECT metric, k, publication, CURRENT_TIMESTAMP() AS observed FROM observations_a
           |UNION ALL SELECT metric, k, publication, CAST(NULL AS TIMESTAMP) FROM observations_b""".stripMargin)
+    spark.sql(s"OPTIMIZE delta.`${mvDataLocation("counted_observations")}`")
+    mvDataVersion("counted_observations") shouldBe 1L
     val query = """WITH grains AS (
                   |  SELECT metric, k, COUNT(*) AS n,
                   |    SUM(CASE WHEN publication = 'this' THEN 0 ELSE 1 END) AS foreign_rows
@@ -50,6 +55,32 @@ class TwoLevelCountRefreshSpec extends IvmParitySpecBase("two-level-count-refres
       .collect()
       .map(_.getString(0))
       .toSeq
+    rows.count(_ == "bootstrap") shouldBe 1
     rows.count(_ == "signed_changes") shouldBe 3
+  }
+
+  it("collects changes outside the shard session and leaves the cursor intact if collection fails") {
+    val state   = new TwoLevelCountState.Store(spark, "default.staged_counts")
+    val delta   = TwoLevelCountState.Delta(Array[Byte](1), "group", hasNullKey = false, 1L, 0L)
+    val initial = state.applyChanges("source", 0L, None, bootstrap = true)(Iterator.single(delta))
+    val before  = state.cursor
+    before shouldBe Some(TwoLevelCountState.Cursor("source", 0L))
+    val executor = Executors.newSingleThreadExecutor()
+    try {
+      intercept[IllegalStateException] {
+        state.applyChanges("source", 1L, before, bootstrap = false) {
+          Iterator.single(delta) ++ Iterator.single(delta).map { _ =>
+            val cursor = executor.submit(new Callable[Option[TwoLevelCountState.Cursor]] {
+              override def call(): Option[TwoLevelCountState.Cursor] = state.cursor
+            })
+            cursor.get(5L, TimeUnit.SECONDS) shouldBe before
+            throw new IllegalStateException("change collection failed")
+          }
+        }
+      }.getMessage shouldBe "change collection failed"
+      state.cursor shouldBe before
+      val totals = state.applyChanges("source", 0L, before, bootstrap = false)(Iterator.empty)
+      totals shouldBe initial
+    } finally executor.shutdownNow()
   }
 }

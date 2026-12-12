@@ -165,7 +165,7 @@ object DeltaCommitClassifier {
     predicate.exists(p => p.nonEmpty && p != "[]" && !p.equalsIgnoreCase("true"))
   }
 
-  private def isReplace(operation: String, parameters: Map[String, String]): Boolean = {
+  private[common] def isReplace(operation: String, parameters: Map[String, String]): Boolean = {
     val mode = parameters.get("mode").orElse(parameters.get("Mode")).map(normalizeParameter).map(_.toUpperCase)
     val overwrite =
       operation.contains("REPLACE") ||

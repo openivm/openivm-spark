@@ -1,12 +1,15 @@
 package org.openivm.spark.common
 
+import java.io.{BufferedInputStream, BufferedOutputStream, DataInputStream, DataOutputStream}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Path, Paths}
 
 import org.apache.spark.sql.SparkSession
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry}
 
 import scala.collection.mutable
+import scala.util.Using
 
 /** Group-presence state for a sum of row counts, a count of groups, and sums of binary predicates.
   * The cursor describes an immutable source snapshot, so publishing it before an MV write is
@@ -45,10 +48,45 @@ private[spark] object TwoLevelCountState {
   private val Group        = "two_level_count:v1:group:".getBytes(UTF_8)
   private val GroupEnd     = "two_level_count:v1:group;".getBytes(UTF_8)
 
+  /** Drain Spark's lazy result before taking the RocksDB shard session. Stage one result partition
+    * at a time on the same local volume as the shard. A failed collection leaves the last cursor untouched.
+    */
+  private def withStagedChanges[A](directory: Path, changes: Iterator[Delta])(apply: Iterator[Delta] => A): A = {
+    val stage = Files.createTempFile(Files.createDirectories(directory), "openivm-count-deltas-", ".bin")
+    try {
+      val count = Using.resource(new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(stage)))) {
+        output =>
+          def bytes(value: Array[Byte]): Unit = {
+            output.writeInt(value.length)
+            output.write(value)
+          }
+          changes.foldLeft(0L) { (count, change) =>
+            bytes(change.grain)
+            bytes(change.group.getBytes(UTF_8))
+            output.writeBoolean(change.hasNullKey)
+            output.writeLong(change.rows)
+            output.writeLong(change.flagged)
+            count + 1L
+          }
+      }
+      Using.resource(new DataInputStream(new BufferedInputStream(Files.newInputStream(stage)))) { input =>
+        def bytes(): Array[Byte] = {
+          val value = new Array[Byte](input.readInt())
+          input.readFully(value)
+          value
+        }
+        apply(Iterator.iterate(0L)(_ + 1L).takeWhile(_ < count).map { _ =>
+          Delta(bytes(), new String(bytes(), UTF_8), input.readBoolean(), input.readLong(), input.readLong())
+        })
+      }
+    } finally Files.deleteIfExists(stage)
+  }
+
   final class Store(spark: SparkSession, view: String) {
+    private lazy val dbPath = OpenIvmStatePaths.perMvDbPath(spark, view)
     private lazy val db = OpenIvmRocksDBRegistry.getOrOpen(
       spark,
-      OpenIvmStatePaths.perMvDbPath(spark, view),
+      dbPath,
       OpenIvmStatePaths.PerMvColumnFamilies
     )
     def cursor: Option[Cursor] = db.get(ColumnFamily, Header).map { value =>
@@ -60,12 +98,21 @@ private[spark] object TwoLevelCountState {
 
     def applyChanges(identity: String, version: Long, previous: Option[Cursor], bootstrap: Boolean)(
         deltas: => Iterator[Delta]
-    ): Vector[(String, Totals)] = db.withSession {
-      require(cursor == previous, "grouped state changed while preparing source changes")
+    ): Vector[(String, Totals)] = {
       val current = Cursor(identity, version)
       require(previous.forall(p => p.identity != identity || p.version <= version), "older source snapshot")
-      if (!previous.contains(current)) {
+      if (previous.contains(current)) applyStagedChanges(current, previous, bootstrap)(Iterator.empty)
+      else {
         require(bootstrap || previous.exists(p => p.identity == identity && p.version < version))
+        withStagedChanges(Paths.get(dbPath).getParent, deltas)(applyStagedChanges(current, previous, bootstrap))
+      }
+    }
+
+    private def applyStagedChanges(current: Cursor, previous: Option[Cursor], bootstrap: Boolean)(
+        deltas: Iterator[Delta]
+    ): Vector[(String, Totals)] = db.withSession {
+      require(cursor == previous, "grouped state changed while preparing source changes")
+      if (!previous.contains(current)) {
         db.withBatch { batch =>
           import OpenIvmRocksDBBatchOps.{delete, deleteRange, put}
           if (bootstrap) {
@@ -92,8 +139,9 @@ private[spark] object TwoLevelCountState {
             if (after.rows == 0L) delete(db, batch, ColumnFamily, key)
             else put(db, batch, ColumnFamily, key, after.bytes)
           }
-          val signature = identity.getBytes(UTF_8)
-          val encoded   = ByteBuffer.allocate(java.lang.Long.BYTES + signature.length).putLong(version).put(signature)
+          val signature = current.identity.getBytes(UTF_8)
+          val encoded =
+            ByteBuffer.allocate(java.lang.Long.BYTES + signature.length).putLong(current.version).put(signature)
           put(db, batch, ColumnFamily, Header, encoded.array())
         }
       }

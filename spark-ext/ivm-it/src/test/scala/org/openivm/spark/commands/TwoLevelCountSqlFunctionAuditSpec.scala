@@ -22,7 +22,8 @@ class TwoLevelCountSqlFunctionAuditSpec extends IvmParitySpecBase("two-level-cou
                      |UNION ALL SELECT metric, k, publication, CAST(NULL AS TIMESTAMP) FROM observations_b""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW counted_observations REFRESH POLICY AUTO AS $producer")
     val log = DeltaLog.forTable(spark, new Path(mvDataLocation("counted_observations")))
-    FullRefreshInputWitness.at(log, mvDataVersion("counted_observations")) shouldBe None
+    // The pinned physical CREATE is witnessed, but replay cannot bind a mutable function.
+    FullRefreshInputWitness.at(log, mvDataVersion("counted_observations")).nonEmpty shouldBe true
     val consumer = """WITH grains AS (
                      | SELECT metric, k, COUNT(*) AS n, SUM(CASE WHEN publication = 'this' THEN 0 ELSE 1 END) AS foreign_rows
                      | FROM counted_observations GROUP BY metric, k
@@ -43,7 +44,8 @@ class TwoLevelCountSqlFunctionAuditSpec extends IvmParitySpecBase("two-level-cou
       .collect()
       .map(_.getString(0))
       .toSeq
-    paths should contain("rejected_producer_witness")
+    paths should contain("rejected_producer_plan")
+    paths should not contain "bootstrap"
     paths should not contain "signed_changes"
   }
 }
