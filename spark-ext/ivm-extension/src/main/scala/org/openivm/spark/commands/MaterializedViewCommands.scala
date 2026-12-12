@@ -8694,7 +8694,8 @@ case class RefreshMaterializedViewCommand(
                     meta.querySql,
                     meta.sourceTables,
                     spark.table(sqlIdent(mergeTargetId)),
-                    recomputeSnapshot
+                    recomputeSnapshot,
+                    staged = propagation.requiresDmlInterception
                   )
                 else None
               } else None
@@ -9078,15 +9079,17 @@ case class RefreshMaterializedViewCommand(
               withPlanTimeBroadcastDisabled {
                 if (staged)
                   executeSqlAt(s"CREATE OR REPLACE TABLE $stage USING DELTA AS SELECT * FROM ${quoteCol(temporary)}", 0)
-                executeSqlAt(
-                  s"""MERGE INTO $target v USING $stage d ON $on
+                val merge =
+                  if (staged)
+                    s"""MERGE INTO $target v USING $stage d ON $on
                      |WHEN MATCHED AND d.$count = 0 THEN DELETE
                      |WHEN MATCHED THEN UPDATE SET $count = d.$count
                      |WHEN NOT MATCHED AND d.$count > 0 THEN INSERT (${columns.mkString(
-                      ", "
-                    )}) VALUES ($values)""".stripMargin,
-                  if (staged) 2 else 0
-                )
+                        ", "
+                      )}) VALUES ($values)""".stripMargin
+                  else DistinctPresence.mergeDeltas(target, stage, keys)
+                executeSqlAt(merge, if (staged) 2 else 0)
+                if (!staged) profile.appendStep("counted_distinct_delta_merge", "", 0L)
               }
               exactStagedPublicCascade = staged
               profile.appendStep("counted_distinct_projection", "", 0L)

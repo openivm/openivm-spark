@@ -56,15 +56,16 @@ private[commands] object DistinctPresence {
     }
   }
 
-  /** Count the projected input changes once, then publish only actual changes
-    * to membership. The stage also carries the absolute backing count for MERGE.
+  /** Staged propagation needs exact membership signs and absolute counts.
+    * With CDF, MERGE already reads the old count and publishes both images.
     */
   def countChanges(
       spark: SparkSession,
       query: String,
       sources: Seq[String],
       target: DataFrame,
-      countedSnapshot: Option[String]
+      countedSnapshot: Option[String],
+      staged: Boolean
   ): Option[DataFrame] = {
     AppendOnlyProjection.signedDistinctProjection(spark, query, sources, countedSnapshot).flatMap { signed =>
       val fields  = signed.schema.fields.dropRight(1).toSeq
@@ -85,25 +86,50 @@ private[commands] object DistinctPresence {
           .agg(sum(weight).as(change), (count(weight) =!= count(lit(1))).as(invalid))
           .filter(col(change).isNull || col(invalid) || col(change) =!= 0)
           .alias("changed_counts")
-        val matchKeys = keys.map(k => deltas.col(k).eqNullSafe(prev.col(k))).reduce(_ && _)
-        val before    = coalesce(prev.col(CountColumn), lit(0L))
-        val after     = before + deltas.col(change)
-        val nextCount = when(
-          deltas.col(invalid) || after.isNull || after < 0L || after > Long.MaxValue,
-          raise_error(lit("Invalid count in signed DISTINCT projection"))
-        ).otherwise(after).cast(LongType)
-        val sign = when(before === 0L && nextCount > 0L, lit(1))
-          .when(before > 0L && nextCount === 0L, lit(-1))
-          .otherwise(lit(0))
-        Some(
-          deltas
-            .join(prev, matchKeys, "left_outer")
-            .select(
-              (keys.map(deltas.col) :+ nextCount.as(CountColumn) :+ sign.as(SignColumn)): _*
-            )
-        )
+        if (!staged) {
+          // A null sum (including decimal overflow with ANSI disabled) or a
+          // null input weight must never look like a zero crossing.
+          val delta = when(!deltas.col(invalid), deltas.col(change)).as(CountColumn)
+          Some(deltas.select((keys.map(deltas.col) :+ delta): _*))
+        } else {
+          val matchKeys = keys.map(k => deltas.col(k).eqNullSafe(prev.col(k))).reduce(_ && _)
+          val before    = coalesce(prev.col(CountColumn), lit(0L))
+          val after     = before + deltas.col(change)
+          val nextCount = when(
+            deltas.col(invalid) || after.isNull || after < 0L || after > Long.MaxValue,
+            raise_error(lit("Invalid count in signed DISTINCT projection"))
+          ).otherwise(after).cast(LongType)
+          val sign = when(before === 0L && nextCount > 0L, lit(1))
+            .when(before > 0L && nextCount === 0L, lit(-1))
+            .otherwise(lit(0))
+          Some(
+            deltas
+              .join(prev, matchKeys, "left_outer")
+              .select(
+                (keys.map(deltas.col) :+ nextCount.as(CountColumn) :+ sign.as(SignColumn)): _*
+              )
+          )
+        }
       }
     }
+  }
+
+  /** Apply signed count changes in the target join itself. Validate before
+    * narrowing from DECIMAL to BIGINT, including for unseen or deleted keys.
+    */
+  def mergeDeltas(target: String, stage: String, keys: Seq[String]): String = {
+    val count = quote(CountColumn)
+    val on    = keys.map(c => s"v.$c <=> d.$c").mkString(" AND ")
+    val after = s"(v.$count + d.$count)"
+    def positive(expr: String): String =
+      s"""CASE WHEN $expr > 0 AND $expr <= ${Long.MaxValue}L THEN CAST($expr AS BIGINT)
+         |ELSE CAST(raise_error('Invalid count in signed DISTINCT projection') AS BIGINT) END""".stripMargin
+    val columns = (keys :+ count).mkString(", ")
+    val values  = (keys.map(c => s"d.$c") :+ positive(s"d.$count")).mkString(", ")
+    s"""MERGE INTO $target v USING $stage d ON $on
+       |WHEN MATCHED AND $after = 0 THEN DELETE
+       |WHEN MATCHED THEN UPDATE SET $count = ${positive(after)}
+       |WHEN NOT MATCHED THEN INSERT ($columns) VALUES ($values)""".stripMargin
   }
 
   private def scope(rows: DataFrame, keys: DataFrame, joinType: String): DataFrame = {

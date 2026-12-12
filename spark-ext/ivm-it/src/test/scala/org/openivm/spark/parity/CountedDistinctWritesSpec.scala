@@ -121,6 +121,7 @@ class CountedDistinctProjectionSpec extends CountedDistinctProjectionScenarios w
       receipt.getAs[String]("outcome") shouldBe "incremental_executed"
       val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
       steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
+      steps.exists(_.stepName == "counted_distinct_delta_merge") shouldBe (modeLabel == "cdf")
       refreshMv(child)
       assertMvCorrect(view, query)
       assertMvCorrect(child, s"SELECT COUNT(*) AS n FROM ($query)")
@@ -167,6 +168,7 @@ class CountedDistinctProjectionCdfSpec extends CountedDistinctProjectionScenario
       val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
       val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
       steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
+      steps.exists(_.stepName == "counted_distinct_delta_merge") shouldBe (modeLabel == "cdf")
       val statements = steps.filter(_.stepName == "execute_refresh_sql_stmt")
       statements.map(_.detail.contains("stmt_kind=merge")) shouldBe Seq(true)
       assertMvCorrect(view, query)
