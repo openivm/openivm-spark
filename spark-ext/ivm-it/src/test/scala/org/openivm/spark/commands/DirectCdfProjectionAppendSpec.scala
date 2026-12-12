@@ -77,8 +77,8 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
     val consumer     = "union_append_consumer"
     val query =
       s"""WITH bag AS (
-         |  SELECT id, k FROM $first UNION ALL SELECT id, k FROM $second
-         |  UNION ALL SELECT id, k FROM $third UNION ALL SELECT id, k FROM $first
+         |  SELECT id, k FROM default.$first UNION ALL SELECT id, k FROM $second
+         |  UNION ALL SELECT id, k FROM default.$third UNION ALL SELECT id, k FROM default.$first
          |)
          |SELECT f.id, d.value FROM bag f LEFT JOIN $dimension d ON f.k = d.k""".stripMargin
     for (source <- Seq(first, second, third)) {
@@ -112,11 +112,14 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
     sql(s"DELETE FROM $third WHERE id = 4")
     refreshBoth()
 
-    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
-      .collect()
-      .filter(_.getAs[String]("view_name").endsWith(target))
-      .map(_.getAs[String]("step_name"))
-    steps.count(_ == "direct_cdf_union_append") shouldBe 2
+    val steps   = sql("SHOW OPENIVM REFRESH PROFILE").collect().filter(_.getAs[String]("view_name").endsWith(target))
+    val appends = steps.filter(_.getAs[String]("step_name") == "direct_cdf_union_append")
+    val rebound = steps
+      .filter(_.getAs[String]("step_name") == "cdf_union_reuse_analysis")
+      .map(_.getAs[String]("refresh_id"))
+      .toSet
+    appends should have size 2
+    appends.forall(row => rebound(row.getAs[String]("refresh_id"))) shouldBe true
   }
 
 }

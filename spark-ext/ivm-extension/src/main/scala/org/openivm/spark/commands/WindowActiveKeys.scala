@@ -20,11 +20,12 @@ import org.apache.spark.sql.catalyst.expressions.{
   SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Distinct,
   Filter,
+  Generate,
   Join,
   JoinHint,
   LocalRelation,
@@ -37,10 +38,12 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View,
   Window
 }
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, max, min, sum}
 import org.apache.spark.sql.types.{StructType, TimestampNTZType, TimestampType}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{CdfChangePropagation, StagingDeltaView}
+import org.openivm.spark.common.{CdfChangePropagation, MvProjectionSource, StagingDeltaView}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 import scala.collection.mutable
@@ -81,6 +84,53 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   ): Either[String, Plan] =
     try analyze(spark, querySql, sources, changedSources)
     catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
+
+  def projectionGroup(
+      spark: SparkSession,
+      querySql: String,
+      sources: Seq[String],
+      changed: Set[String]
+  ): Either[String, (DataFrame, DataFrame)] = try {
+    // Prove the key for all occurrences, including unchanged lookups, so both
+    // UNION arms and nullable join inputs can be restricted before recomputation.
+    if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
+    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    analyzePlan(root, sourceOf, sources, projectionGroup = true).flatMap { plan =>
+      val bySource = plan.arms.groupBy(_.source)
+      val active   = plan.arms.filter(a => changed(a.source))
+      if (active.map(_.source).toSet != changed || bySource.exists(_._2.size != 1)) Left("ambiguous_source_key")
+      else {
+        val keys = keysFrame(
+          spark,
+          plan.copy(arms = active),
+          StagingDeltaView.deltaViewName,
+          Set.empty,
+          CdfChangePropagation.SignColumn,
+          CdfChangePropagation.TimestampColumn
+        )
+        val keyPlan  = keys.queryExecution.analyzed
+        val resolver = spark.sessionState.conf.resolver
+        def restrict(node: LogicalPlan, mapping: Seq[(String, String)]): LogicalPlan = {
+          val terms = mapping.map { case (source, output) =>
+            val left  = node.output.filter(a => resolver(a.name, source))
+            val right = keyPlan.output.filter(a => resolver(a.name, output))
+            require(left.size == 1 && right.size == 1 && left.head.dataType == right.head.dataType)
+            EqualNullSafe(left.head, right.head): Expression
+          }
+          Join(node, keyPlan, LeftSemi, Some(terms.reduce(And(_, _))), JoinHint.NONE)
+        }
+        def scope(node: LogicalPlan): LogicalPlan = sourceOf(node) match {
+          case Some(source) => restrict(node, bySource(source).head.columns)
+          case None         => node.mapChildren(scope)
+        }
+        // Retain the output check as well. A scoped input is not a substitute
+        // for restricting the rows emitted by each set-operation arm.
+        val replacement = restrict(scope(root), plan.keys.map(key => key -> key))
+        Right(keys -> StreamingDatasetAccess.ofRows(spark, replacement))
+      }
+    }
+  } catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
 
   /** Derive repair keys from signed inputs when each window partition determines the key.
     * The key can be a deterministic normalization of a partition. Equality on a preserved
@@ -359,9 +409,16 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     if (changedSources.isEmpty) return Left("no_changed_sources")
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
+    val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
+    analyzePlan(root, sourceOf, changedSources, projectionGroup = false)
+  }
 
-    val root = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
-
+  private def analyzePlan(
+      root: LogicalPlan,
+      sourceOf: LogicalPlan => Option[String],
+      changedSources: Seq[String],
+      projectionGroup: Boolean
+  ): Either[String, Plan] = {
     // A UNION arm can establish equalities that are false in every other arm.
     // Record the enclosing UNION choices for each operator and source occurrence.
     val leaves    = mutable.ArrayBuffer.empty[(String, LogicalPlan, Map[Int, Int])]
@@ -381,7 +438,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val internal = operators.map(_._1)
 
     def allowed(node: LogicalPlan): Boolean = node match {
-      case _: Project | _: Filter | _: Sort | _: SubqueryAlias | _: Window | _: Union => true
+      case _: Project | _: Filter | _: Sort | _: SubqueryAlias | _: Union => true
+      case _: Window                                                      => !projectionGroup
+      case _: Distinct                                                    => projectionGroup
       case join: Join => join.joinType == Inner || join.joinType == LeftOuter
       case _          => false
     }
@@ -409,26 +468,6 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     if (internal.exists { case u: Union => u.byName || u.allowMissingCol; case _ => false })
       return Left("union_by_name")
 
-    val windows = internal.collect { case w: Window => w }
-    if (windows.size != 1) return Left(s"windows=${windows.size}")
-    val window = windows.head
-    val partitionAttrs = window.partitionSpec.map {
-      case attr: Attribute => attr
-      case _               => return Left("expression_partition_key")
-    }
-    if (partitionAttrs.isEmpty) return Left("global_window")
-
-    // Each partition attribute must reach the output by pass-through only, and never
-    // through the nullable side of a left outer join (NULL padding would invent keys).
-    val outputKeys = partitionAttrs.map { attr =>
-      root.output.find(out => toWindow(window, root, out.exprId).contains(attr.exprId)) match {
-        case Some(out) => attr.exprId -> out.name
-        case None      => return Left(s"partition_key_not_projected:${attr.name}")
-      }
-    }
-    if (outputKeys.map(_._2.toLowerCase(java.util.Locale.ROOT)).distinct.size != outputKeys.size)
-      return Left("duplicate_output_key")
-
     // A partition attribute fed by the nullable side of an outer join is NULL for
     // unmatched rows, so a lookup change would move rows into the NULL partition.
     def originNullable(node: LogicalPlan, id: ExprId): Boolean = node match {
@@ -448,7 +487,37 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       case other if sourceOf(other).isDefined => false
       case other => other.children.exists(c => c.output.exists(_.exprId == id) && originNullable(c, id))
     }
-    if (partitionAttrs.exists(a => originNullable(window.child, a.exprId))) return Left("nullable_partition_key")
+    val (partitionAttrs, outputKeys) = if (projectionGroup) {
+      if (
+        !internal.exists(_.isInstanceOf[Distinct]) || !internal.exists(_.isInstanceOf[Union]) ||
+        !internal.exists(_.isInstanceOf[Join]) || MvDeterminism.varyingExpressions(root).nonEmpty
+      )
+        return Left("not_distinct_union_join")
+      val candidates =
+        root.output.filter(a => CdfNetChangeGrouping.lossless(a.dataType) && !originNullable(root, a.exprId))
+      candidates -> candidates.map(a => a.exprId -> a.name)
+    } else {
+      val windows = internal.collect { case w: Window => w }
+      if (windows.size != 1) return Left(s"windows=${windows.size}")
+      val window = windows.head
+      val attrs = window.partitionSpec.map {
+        case attr: Attribute => attr
+        case _               => return Left("expression_partition_key")
+      }
+      if (attrs.isEmpty) return Left("global_window")
+
+      // Pass-through keys cannot come from a nullable join side, which would invent NULL keys.
+      val keys = attrs.map { attr =>
+        root.output.find(out => toWindow(window, root, out.exprId).contains(attr.exprId)) match {
+          case Some(out) => attr.exprId -> out.name
+          case None      => return Left(s"partition_key_not_projected:${attr.name}")
+        }
+      }
+      if (attrs.exists(a => originNullable(window.child, a.exprId))) return Left("nullable_partition_key")
+      attrs -> keys
+    }
+    if (outputKeys.map(_._2.toLowerCase(java.util.Locale.ROOT)).distinct.size != outputKeys.size)
+      return Left("duplicate_output_key")
 
     val changedLeaves = leaves.toSeq.filter { case (source, _, _) =>
       changed.contains(source.toLowerCase(java.util.Locale.ROOT))
@@ -742,11 +811,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   }
 
   /** One disjoint, non-null timestamp range proves that no old row can cancel a new row. */
-  def changedSnapshotKeys(recomputed: DataFrame, stored: DataFrame, keys: Seq[String]): (DataFrame, Boolean) = {
-    val times = recomputed.schema.fields.collect {
-      case field if field.dataType == TimestampType || field.dataType == TimestampNTZType => col(quote(field.name))
-    }
-    if (times.isEmpty) return changedKeys(recomputed, stored, keys) -> false
+  private def disjointTimestampRanges(current: DataFrame, stored: DataFrame, columns: Seq[String]): Boolean = {
+    val times = columns.map(name => col(quote(name)))
+    if (times.isEmpty) return false
     def bounds(rows: DataFrame, side: String): DataFrame = {
       val stats = times.zipWithIndex.flatMap { case (time, i) =>
         Seq(min(time).as(s"${side}_min_$i"), max(time).as(s"${side}_max_$i"), count(time).as(s"${side}_count_$i"))
@@ -759,11 +826,72 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         ((col(s"old_max_$i") < col(s"new_min_$i")) || (col(s"new_max_$i") < col(s"old_min_$i")))
       }
       .reduce(_ || _)
-    val ranges = bounds(stored, "old").crossJoin(bounds(recomputed, "new"))
-    if (ranges.filter(disjoint).take(1).nonEmpty) {
+    bounds(stored, "old").crossJoin(bounds(current, "new")).filter(disjoint).take(1).nonEmpty
+  }
+
+  def changedSnapshotKeys(recomputed: DataFrame, stored: DataFrame, keys: Seq[String]): (DataFrame, Boolean) = {
+    val times = recomputed.schema.fields.collect {
+      case field if field.dataType == TimestampType || field.dataType == TimestampNTZType => field.name
+    }.toSeq
+    if (disjointTimestampRanges(recomputed, stored, times)) {
       val columns = keys.map(k => col(quote(k)))
       stored.select(columns: _*).unionByName(recomputed.select(columns: _*)).distinct() -> true
     } else changedKeys(recomputed, stored, keys) -> false
+  }
+
+  /** A timestamp copied from a locked upstream MV can be bounded before evaluating the window query.
+    * Filters and joins may remove or repeat its values. Follow only inputs that cannot be null-extended.
+    */
+  def disjointUpstreamTimestamps(
+      spark: SparkSession,
+      current: LogicalPlan,
+      stored: DataFrame,
+      lockedPaths: Set[String]
+  ): Boolean = {
+    def lockedUpstream(plan: LogicalPlan): Boolean = plan match {
+      case _: LogicalRelation | _: DataSourceV2Relation | _: View =>
+        (plan match {
+          case v: View => MvProjectionSource.isProjection(v)
+          case _       => true
+        }) && MvCommandHelper.readDeltaPaths(plan).exists { paths =>
+          paths.size == 1 && paths.subsetOf(lockedPaths)
+        }
+      case _ => false
+    }
+    def origin(plan: LogicalPlan, output: Attribute): Option[(LogicalPlan, Attribute)] = {
+      if (!plan.outputSet.contains(output)) return None
+      if (lockedUpstream(plan)) return plan.output.find(_.exprId == output.exprId).map(plan -> _)
+      plan match {
+        case Project(columns, child) =>
+          columns.find(_.exprId == output.exprId).flatMap {
+            case attribute: Attribute   => origin(child, attribute)
+            case Alias(a: Attribute, _) => origin(child, a)
+            case Alias(cast: Cast, _) if cast.child.dataType == cast.dataType =>
+              cast.child match {
+                case a: Attribute => origin(child, a)
+                case _            => None
+              }
+            case _ => None
+          }
+        case Join(left, right, Inner | Cross, _, _)               => origin(left, output).orElse(origin(right, output))
+        case Join(left, _, LeftOuter | LeftSemi | LeftAnti, _, _) => origin(left, output)
+        case alias: SubqueryAlias                                 => origin(alias.child, output)
+        case filter: Filter                                       => origin(filter.child, output)
+        case generate: Generate                                   => origin(generate.child, output)
+        case _                                                    => None
+      }
+    }
+    val inlined = InlineCTE(alwaysInline = true)(current)
+    val candidates = inlined.output.flatMap { output =>
+      if (output.dataType != TimestampType && output.dataType != TimestampNTZType) None
+      else origin(inlined, output).map { case (source, input) => (source, input, output.name) }
+    }
+    // One source projection lets Spark read all candidate timestamp bounds in one scan.
+    candidates.headOption.exists { case (source, _, _) =>
+      val columns = candidates.collect { case (plan, input, name) if plan eq source => Alias(input, name)() }
+      val input   = StreamingDatasetAccess.ofRows(spark, Project(columns, source))
+      disjointTimestampRanges(input, stored, columns.map(_.name))
+    }
   }
 
   /** One MERGE that deletes every stored row of the changed keys and inserts their recomputed rows.

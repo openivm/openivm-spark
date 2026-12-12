@@ -44,6 +44,16 @@ private[commands] object WindowRankOne {
     try recognize(InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)).map(_._2)
     catch { case NonFatal(_) => None }
 
+  def outputOnlyRankFields(plan: LogicalPlan): Boolean = {
+    val inlined = InlineCTE(alwaysInline = true)(plan)
+    recognize(inlined).exists { case (_, shape) =>
+      shape.stableInput && inlined.output.forall { column =>
+        CdfNetChangeGrouping.lossless(column.dataType) &&
+        (shape.keys.contains(column.name) || shape.orderBy.exists(_.startsWith(s"${quote(column.name)} ")))
+      }
+    }
+  }
+
   private def recognize(plan: LogicalPlan): Option[(Window, Shape)] = {
     val (prefix, window) = findWindow(plan, Nil).getOrElse(return None)
     if (window.child.exists(_.isInstanceOf[Window])) return None
