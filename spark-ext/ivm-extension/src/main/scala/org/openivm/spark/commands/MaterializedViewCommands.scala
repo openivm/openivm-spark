@@ -79,7 +79,12 @@ import org.openivm.spark.compiler.{
   SparkTimeTravelSql
 }
 import org.openivm.spark.insights.OpenIvmInsightsBroker
-import org.openivm.spark.optimizer.{DistinctCountPredicates, RankLimitBeforeLookups, SharedMaxByAggregateRule}
+import org.openivm.spark.optimizer.{
+  DistinctCountPredicates,
+  GroupedIntegerCount,
+  RankLimitBeforeLookups,
+  SharedMaxByAggregateRule
+}
 import org.openivm.spark.streaming.{
   StreamingInsightEvents,
   StreamingLifecycleSettings,
@@ -7221,8 +7226,10 @@ case class RefreshMaterializedViewCommand(
                             val original = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
                             val ranked   = RankLimitBeforeLookups(spark, original)
                             if (ranked ne original) profile.appendStep("full_refresh_lookup_rank_limit", "", 0L)
-                            val df = DistinctCountPredicates(spark, ranked)
-                            if (df ne ranked) profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
+                            val distinct = DistinctCountPredicates(spark, ranked)
+                            if (distinct ne ranked) profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
+                            val df = GroupedIntegerCount(distinct)
+                            if (df ne distinct) profile.appendStep("full_refresh_grouped_integer_count", "", 0L)
                             val writer = df.write.format("delta").mode("overwrite")
                             val schemaChange = policyChange.nonEmpty &&
                               !DataType.equalsIgnoreNullability(
