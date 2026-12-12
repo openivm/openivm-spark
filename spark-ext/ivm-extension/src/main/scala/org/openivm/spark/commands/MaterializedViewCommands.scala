@@ -4461,7 +4461,8 @@ case class CreateMaterializedViewCommand(
                           snapshots,
                           metaName(name),
                           originalQueryText,
-                          outcome => profile.appendStep("two_level_count", outcome, 0L)
+                          outcome => profile.appendStep("two_level_count", outcome, 0L),
+                          allowBootstrap = true
                         )
                       }
                     else None
@@ -7332,7 +7333,14 @@ case class RefreshMaterializedViewCommand(
                                       meta.querySql,
                                       outcome => profile.appendStep("two_level_count", outcome, 0L)
                                     )
-                                  }.toOption.flatten
+                                  }.recover { case NonFatal(error) =>
+                                    profile.appendStep(
+                                      "two_level_count",
+                                      s"failed_capture_${error.getClass.getSimpleName}",
+                                      0L
+                                    )
+                                    None
+                                  }.get
                                 }
                               else None
                             val ranked = RankLimitBeforeLookups(spark, countedInput.getOrElse(original))

@@ -49,7 +49,7 @@ class FullRefreshInputWitnessSpec extends IvmParitySpecBase("full-refresh-input-
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("witness_mv")).get
     sql("INSERT INTO witness_left VALUES (3, 10)")
     def sourceChanges(columns: Seq[String]) =
-      ProjectedFullRefreshChanges.read(spark, log, meta.querySql, meta.sourceTables, start, current, columns)
+      ProjectedFullRefreshChanges.read(spark, log, meta.querySql, meta.sourceTables, start, current, columns).toOption
     val weights = sourceChanges(Seq("k", "v")).get
       .collect()
       .toSeq
@@ -63,9 +63,19 @@ class FullRefreshInputWitnessSpec extends IvmParitySpecBase("full-refresh-input-
       meta.querySql,
       meta.sourceTables,
       start,
+      current,
+      Seq("k"),
+      maxScanBytes = 0L
+    ) shouldBe Left("cdf_exceeds_snapshot")
+    ProjectedFullRefreshChanges.read(
+      spark,
+      log,
+      meta.querySql,
+      meta.sourceTables,
+      start,
       current + 1L,
       Seq("k")
-    ) shouldBe None
+    ) shouldBe Left("current_witness")
   }
 
   it("keeps the original full refresh protocol when the query's clock can filter rows") {

@@ -17,6 +17,7 @@ import org.openivm.spark.common.{
   DeltaTableVersion,
   FullRefreshInputWitness,
   MvCatalog,
+  MvProjectionSource,
   RewriteLineage,
   TwoLevelCountState
 }
@@ -43,7 +44,10 @@ private[commands] object TwoLevelCountRefresh {
       nullKeys: Vector[Int],
       outputFields: Seq[Int]
   ) {
-    def required: Seq[String] = (keys ++ indicator.references.toSeq).map(_.name).distinct
+    def required: Seq[Attribute] = {
+      val ids = (keys ++ indicator.references.toSeq).map(_.exprId).toSet
+      inner.child.output.filter(attr => ids(attr.exprId))
+    }
   }
 
   private def unalias(expr: Expression): Expression = expr match {
@@ -158,23 +162,43 @@ private[commands] object TwoLevelCountRefresh {
     else Some(Shape(outer, inner, keys, group, indicator, nullKeys, fields))
   }
 
-  /** A bound, pass-through Delta input. Do not elide a filter or a computed projection. */
+  /** Follow each consumer attribute through the pinned projections to the exact Delta column. */
   private def snapshotSource(
-      plan: LogicalPlan,
+      spark: SparkSession,
+      shape: Shape,
       snapshots: CdfCreateSnapshots.Captured
-  ): Option[CdfCreateSnapshots.Source] = {
-    def scan(node: LogicalPlan): Option[LogicalRelation] = node match {
-      case leaf: LogicalRelation                                                       => Some(leaf)
-      case alias: SubqueryAlias                                                        => scan(alias.child)
-      case p: Project if p.projectList.forall(e => unalias(e).isInstanceOf[Attribute]) => scan(p.child)
-      case _                                                                           => None
+  ): Option[(CdfCreateSnapshots.Source, Seq[(Attribute, String)])] = {
+    def scan(node: LogicalPlan, columns: Seq[Attribute]): Option[(LogicalRelation, Seq[Attribute])] = node match {
+      case leaf: LogicalRelation if columns.forall(a => leaf.output.exists(_.exprId == a.exprId)) =>
+        Some(leaf -> columns)
+      case alias: SubqueryAlias => scan(alias.child, columns)
+      case p: Project =>
+        val mapped = columns.map { attr =>
+          p.projectList.find(_.exprId == attr.exprId).map(unalias) match {
+            case Some(input: Attribute) => input
+            case _                      => return None
+          }
+        }
+        scan(p.child, mapped)
+      case _ => None
     }
+    val resolver = spark.sessionState.conf.resolver
     for {
-      leaf <- scan(plan)
-      log  <- DeltaTableVersion.deltaLogFromPlan(leaf)
+      scanned <- scan(shape.inner.child, shape.required)
+      (leaf, physical) = scanned
+      log <- DeltaTableVersion.deltaLogFromPlan(leaf)
       matches = snapshots.sources.filter(s => s.tracked && new Path(s.dataPath) == log.dataPath)
       if matches.size == 1
-    } yield matches.head
+    } yield {
+      val source = matches.head
+      val names  = MvProjectionSource.outputNames(spark, source.name)
+      val columns = physical.zip(shape.required).map { case (stored, attr) =>
+        val public = source.schema.fields.filter(f => resolver(names.physical(f.name), stored.name))
+        if (public.length != 1 || public.head.dataType != attr.dataType) return None
+        attr -> public.head.name
+      }
+      source -> columns
+    }
   }
 
   def supported(plan: LogicalPlan): Boolean = try {
@@ -189,12 +213,10 @@ private[commands] object TwoLevelCountRefresh {
       input: LogicalPlan,
       signed: Boolean
   ): DataFrame = {
-    val resolver = spark.sessionState.conf.resolver
     def attribute(attr: Attribute): Attribute = {
-      val exact   = input.output.filter(_.exprId == attr.exprId)
-      val matches = if (exact.nonEmpty) exact else input.output.filter(a => resolver(a.name, attr.name))
-      require(matches.size == 1 && matches.head.dataType == attr.dataType, "grouped source projection changed")
-      matches.head
+      val bound = input.output.find(_.exprId == attr.exprId).get
+      require(bound.dataType == attr.dataType, "grouped source projection changed")
+      bound
     }
     val names      = shape.keys.indices.map(i => s"k$i")
     val keys       = shape.keys.zip(names).map { case (key, name) => Alias(attribute(key), name)() }
@@ -216,34 +238,67 @@ private[commands] object TwoLevelCountRefresh {
       captured: CdfCreateSnapshots.Captured,
       view: String,
       query: String,
-      mark: String => Unit
+      mark: String => Unit,
+      allowBootstrap: Boolean = false
   ): Option[DataFrame] = try {
+    def reject(reason: String): Option[DataFrame] = {
+      mark(s"rejected_$reason")
+      None
+    }
     val inlined = InlineCTE(alwaysInline = true)(rows.queryExecution.analyzed)
     val candidates = inlined.collect { case node: Aggregate => matchShape(node) }.flatten.flatMap { shape =>
-      snapshotSource(shape.inner.child, captured).map(shape -> _)
+      snapshotSource(spark, shape, captured).map(shape -> _)
     }
-    if (candidates.size != 1) return None
-    val (shape, source) = candidates.head
-    val log             = DeltaTableVersion.deltaLogOption(spark, source.dataPath).getOrElse(return None)
-    if (FullRefreshInputWitness.at(log, source.version).isEmpty) return None
-    val producer =
-      MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source.name)).getOrElse(return None)
-    if (new Path(producer.location) != log.dataPath) return None
+    if (candidates.size != 1) return reject("source_lineage")
+    val (shape, (source, columns)) = candidates.head
+    val log = DeltaTableVersion.deltaLogOption(spark, source.dataPath).getOrElse(return reject("producer_log"))
+    if (FullRefreshInputWitness.at(log, source.version).isEmpty) return reject("producer_witness")
+    val producer = MvCatalog
+      .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source.name))
+      .getOrElse(return reject("producer_catalog"))
+    if (new Path(producer.location) != log.dataPath) return reject("producer_path")
+    // The old implementation keyed the CDF by the consumer alias. Invalidate those cursors.
     val identity = RewriteLineage.sha256Utf8(
-      query + "\n" + FullSourceSnapshot.settings(spark) +
-        "\n" + source.name + "\n" + source.tableId + "\n" + source.dataPath
+      "lineage-v2\n" + query + "\n" + FullSourceSnapshot.settings(spark) +
+        "\n" + source.name + "\n" + source.tableId + "\n" + source.dataPath +
+        "\n" + source.schema.json + "\n" + columns.map(_._2).mkString("\n")
     )
-    val state    = new TwoLevelCountState.Store(spark, view)
-    val previous = state.cursor
-    if (previous.exists(p => p.identity == identity && p.version > source.version)) return None
-    val same = previous.exists(p => p.identity == identity && p.version == source.version)
-    val changes = previous.filter(p => p.identity == identity && p.version < source.version).flatMap { p =>
-      ProjectedFullRefreshChanges
-        .read(spark, log, producer.querySql, producer.sourceTables, p.version, source.version, shape.required)
+    val state      = new TwoLevelCountState.Store(spark, view)
+    val previous   = state.cursor
+    val compatible = previous.filter(_.identity == identity)
+    if (compatible.exists(_.version > source.version)) return reject("older_snapshot")
+    val same = compatible.exists(_.version == source.version)
+    val changes = compatible.filter(_.version < source.version).map { p =>
+      val bound = log.getSnapshotAt(source.version).sizeInBytes
+      ProjectedFullRefreshChanges.read(
+        spark,
+        log,
+        producer.querySql,
+        producer.sourceTables,
+        p.version,
+        source.version,
+        columns.map(_._2).distinct,
+        maxScanBytes = math.max(bound, spark.sessionState.conf.filesMaxPartitionBytes)
+      ) match {
+        case scala.util.Left(reason) => return reject(reason)
+        case scala.util.Right(frame) =>
+          val plan = frame.queryExecution.analyzed
+          val projected = columns.map { case (attr, name) =>
+            val source = plan.output.find(_.name == name).get
+            Alias(source, attr.name)(
+              exprId = attr.exprId,
+              qualifier = attr.qualifier,
+              explicitMetadata = Some(attr.metadata)
+            )
+          }
+          Project(projected :+ plan.output.find(_.name == Weight).get, plan)
+      }
     }
     val bootstrap = !same && changes.isEmpty
+    if (bootstrap && !allowBootstrap) return reject("missing_index")
+    mark(if (same) "attempt_same_snapshot" else if (bootstrap) "attempt_bootstrap" else "attempt_signed_changes")
     val aggregates = state.applyChanges(identity, source.version, previous, bootstrap) {
-      val input           = changes.map(_.queryExecution.analyzed).getOrElse(shape.inner.child)
+      val input           = changes.getOrElse(shape.inner.child)
       val delta           = grouped(spark, shape, input, signed = !bootstrap)
       val keyTypes        = shape.keys.map(_.dataType)
       val keyProjection   = UnsafeProjection.create(keyTypes.toArray)
@@ -277,5 +332,9 @@ private[commands] object TwoLevelCountRefresh {
     }
     mark(if (same) "same_snapshot" else if (bootstrap) "bootstrap" else "signed_changes")
     Some(StreamingDatasetAccess.ofRows(spark, withSummary))
-  } catch { case NonFatal(_) => None }
+  } catch {
+    case NonFatal(error) =>
+      mark(s"failed_${error.getClass.getSimpleName}")
+      None
+  }
 }
