@@ -17,8 +17,10 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Window
 }
 import org.apache.spark.sql.catalyst.util.ArrayData
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType}
+import org.openivm.spark.common.FeatureGate
 
 import scala.util.Try
 
@@ -44,7 +46,23 @@ private[commands] object IntervalGridJoin extends PredicateHelper {
     OpenIvmSchedulerCapacity
       .concurrentTasks(sc)
       .filter(n => n > 1 && Try(unpartitioned).getOrElse(false))
+      .map(n => writerBudget(spark, n))
       .getOrElse(1)
+  }
+
+  /** Avoid expanding an unpartitioned grid into enough small files to
+    * immediately trigger a second, serial write. Keep headroom for sibling
+    * inputs when a downstream UNION ALL preserves the scan partitions.
+    * The table's compaction policy and the session settings stay intact.
+    */
+  private[commands] def writerBudget(spark: SparkSession, slots: Int): Int = {
+    val conf = spark.sessionState.conf
+    val compact = conf
+      .getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED)
+      .fold(FeatureGate.autoCompactEnabled(spark))(!_.equalsIgnoreCase("false"))
+    val trigger = conf.getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_MIN_NUM_FILES)
+    if (!compact || slots < trigger) slots
+    else Integer.highestOneBit(math.max(1, trigger - 1))
   }
 
   def rewrite(rows: DataFrame, unpartitioned: => Boolean = false): Option[Plan] = {

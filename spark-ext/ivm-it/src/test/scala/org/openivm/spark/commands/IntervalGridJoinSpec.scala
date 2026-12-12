@@ -62,6 +62,21 @@ class IntervalGridJoinSpec extends IvmParitySpecBase("interval-grid") with CdfMo
     assert(output.exceptAll(input).take(1).isEmpty)
   }
 
+  it("reads the current compaction budget without changing the table or session policy") {
+    val session = spark.newSession()
+    val enabled = "spark.databricks.delta.autoCompact.enabled"
+    val files   = "spark.databricks.delta.autoCompact.minNumFiles"
+    session.conf.set(enabled, "true")
+    session.conf.set(files, "7")
+    assert(IntervalGridJoin.writerBudget(session, 12) == 4)
+    assert(IntervalGridJoin.writerBudget(session, 5) == 5)
+    session.conf.set(files, "1")
+    assert(IntervalGridJoin.writerBudget(session, 12) == 1)
+    session.conf.set(enabled, "false")
+    assert(IntervalGridJoin.writerBudget(session, 12) == 12)
+    assert(session.conf.get(files) == "1")
+  }
+
   it("does not split small bounded grids, partitioned targets, an unknown layout or a parallel join") {
     assert(IntervalGridJoin.rewrite(spark.sql(query), true).get.writers == 1)
     val input = spark.sql(query.replace("sequence(0, 7)", "sequence(0, 10000)"))
