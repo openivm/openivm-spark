@@ -56,7 +56,11 @@ private[commands] object ClockedUnionInputs {
 
     def rowLocal(expression: Expression): Boolean = expression.deterministic &&
       !SubqueryExpression.hasSubquery(expression) &&
-      !expression.exists(e => MvDeterminism.introducesVariance(e) || FullSourceSnapshot.changesWithoutCommit(e))
+      // Spark 4 SQL functions can be redefined without changing the table or query text.
+      !expression.exists(e =>
+        MvDeterminism.introducesVariance(e) || FullSourceSnapshot.changesWithoutCommit(e) ||
+          e.getClass.getSimpleName == "SQLFunctionExpression" || e.getClass.getSimpleName == "SQLScalarFunction"
+      )
 
     def directClock(expression: Expression): Boolean = expression match {
       case _: CurrentTimestamp => true
