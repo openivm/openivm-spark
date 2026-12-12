@@ -4372,6 +4372,7 @@ case class CreateMaterializedViewCommand(
     var catalogPublicationMs            = 0L
     var reusedDeltaPath                 = false
     var committedStaticSettings         = staticSettings
+    var rangeBaseline                   = Option.empty[RangeAggregateState.Prepared]
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String]      = None
@@ -4427,7 +4428,17 @@ case class CreateMaterializedViewCommand(
                 }
                 if (groupedInitial.isEmpty) cdfCreateSnapshots.foreach { snapshots =>
                   val temp = "openivm_cdf_initial_" + UUID.randomUUID().toString.replace("-", "")
-                  snapshots.initialRows(spark, initialCountPlan).createOrReplaceTempView(temp)
+                  if (
+                    !forceFull && effectiveRefreshType == RefreshTypeCode.FullRefresh &&
+                    pinBinding.resolvedPins.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(viewBodySql) &&
+                    RangeAggregateState.candidate(initialCountPlan)
+                  ) {
+                    rangeBaseline = profile.timeStep("range_input_groups_initial") {
+                      RangeAggregateState.attempt(spark, dataLocation, initialCountPlan, snapshots, None, Nil)
+                    }
+                  }
+                  val initial = rangeBaseline.map(_.rows).getOrElse(snapshots.initialRows(spark, initialCountPlan))
+                  initial.createOrReplaceTempView(temp)
                   cdfInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
@@ -4712,6 +4723,7 @@ case class CreateMaterializedViewCommand(
               meta.copy(
                 lastVersion = version,
                 properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
+                  rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
                   witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
                   committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
                   (for {
@@ -4748,10 +4760,12 @@ case class CreateMaterializedViewCommand(
         throw t
     } finally {
       groupedInitialView.foreach(spark.catalog.dropTempView)
+      if (!publicationCommitted) rangeBaseline.foreach(_.discard())
       cdfInitialView.foreach(spark.catalog.dropTempView)
       groupedInitial.foreach(_.close())
     }
     replaceJournal.foreach(MaterializedViewReplacement.retire(spark, _, replaced.get))
+    replaced.foreach(RangeAggregateState.retireStored(spark, _))
 
     recordInsightClassification(
       OpenIvmMaterializedViewInsightEvents.Classification(
@@ -6913,7 +6927,9 @@ case class RefreshMaterializedViewCommand(
           )
         }
 
-      def applyBoundedCdf(batches: Seq[CdfChangeBatch], step: String)(write: => Unit): Seq[Row] = {
+      def applyBoundedCdf(batches: Seq[CdfChangeBatch], step: String, state: Map[String, String] = Map.empty)(
+          write: => Unit
+      ): Seq[Row] = {
         beginPinnedGuardBeforeMutation()
         profile.timeStep(step) {
           CommandLocalState.withDmlBypass {
@@ -6925,7 +6941,7 @@ case class RefreshMaterializedViewCommand(
         enforcePinnedSourceIdentityGate(meta)
         policyBaselineProperties = MvMetadata.changeWatermarkProperties(
           batches.map(batch => batch.baseTable -> ChangeWatermark.DeltaVersion(batch.endVersionInclusive)).toMap
-        )
+        ) ++ state
         profile.timeStep("metadata_post_sql", "phase=post_cleanup") { finalizeRefresh(meta) }
         clearPinnedGuardOnSuccess()
         decisionReason = Some(step)
@@ -7444,6 +7460,61 @@ case class RefreshMaterializedViewCommand(
             )
         }
         Seq.empty
+      }
+      if (
+        meta.properties.contains(RangeAggregateState.Property) &&
+        meta.refreshType == RefreshTypeCode.FullRefresh && cdfAppendAllowed &&
+        !staticSettingsChanged && wrapperResets.isEmpty && cdfChangeBatches.nonEmpty &&
+        cdfChangeBatches.size == changeBatches.size && !replaceBatch &&
+        CdfChangeAvailability.unavailableReasons(spark, cdfChangeBatches).isEmpty
+      ) {
+        val query  = spark.sql(meta.querySql).queryExecution.analyzed
+        val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, Nil, query)
+        val pending = profile.timeStep("range_input_groups_delta") {
+          RangeAggregateState.attempt(
+            spark,
+            meta.location,
+            query,
+            pinned,
+            meta.properties.get(RangeAggregateState.Property),
+            cdfChangeBatches
+          )
+        }
+        if (pending.nonEmpty) {
+          val update = pending.get
+          try {
+            val result = applyBoundedCdf(
+              cdfChangeBatches,
+              "range_input_groups_apply",
+              Map(RangeAggregateState.Property -> update.stamp)
+            ) {
+              pinned.verify(spark)
+              update.rows.write
+                .format("delta")
+                .mode("overwrite")
+                .option("replaceWhere", "true")
+                .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+                .save(meta.location)
+            }
+            update.committed()
+            return result
+          } catch {
+            case NonFatal(e) =>
+              // A failure in post-commit telemetry must not delete published state.
+              if (
+                Try(
+                  MvCatalog
+                    .lookupStored(spark, name)
+                    .exists(
+                      _.properties
+                        .get(RangeAggregateState.Property)
+                        .contains(update.stamp)
+                    )
+                ).toOption.contains(false)
+              ) update.discard()
+              throw e
+          }
+        }
       }
       if (
         forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh ||
@@ -13446,6 +13517,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       )
     )
 
+    RangeAggregateState.retireStored(spark, meta)
     val mvQual  = metaName(meta.name)
     val mvShort = meta.name.identifier
     val shortOwnedByAnother = mvShort != mvQual &&

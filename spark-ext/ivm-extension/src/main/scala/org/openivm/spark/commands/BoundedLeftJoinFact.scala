@@ -3,7 +3,6 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
-import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.openivm.spark.common.{
   BatchVerdict,
@@ -67,17 +66,7 @@ private[commands] object BoundedLeftJoinFact {
       )
     )
     require(CdfCreateSnapshots.trackedAtCreate(meta.properties, source, path, id, start))
-    require(log.getSnapshotAt(start).metadata.id == id)
-    if (batch.nonEmpty) {
-      val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
-      for (v <- start + 1L to end) {
-        val (observed, actions) = commits.next()
-        require(observed == v && !actions.exists {
-          case _: Metadata | _: Protocol => true
-          case _                         => false
-        })
-      }
-    }
+    CdfCreateSnapshots.verifyChanges(log, id, start, end)
     def reader = spark.read.format("delta").option("ignoreMissingFiles", "false").option("ignoreCorruptFiles", "false")
     val rows   = reader.option("versionAsOf", end).load(path)
     CdfCreateSnapshots.verifyRead(rows, source, path, id, end)

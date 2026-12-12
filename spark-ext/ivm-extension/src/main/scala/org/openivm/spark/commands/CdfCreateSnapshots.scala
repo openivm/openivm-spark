@@ -61,7 +61,14 @@ private[spark] object CdfCreateSnapshots {
         throw new IllegalStateException(s"CREATE source '${source.name}' changed physical Delta identity")
     }
 
-    def initialRows(spark: SparkSession, plan: LogicalPlan): DataFrame = {
+    def initialRows(spark: SparkSession, plan: LogicalPlan): DataFrame =
+      org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, bind(spark, plan, (_, _) => ()))
+
+    private[commands] def bind(
+        spark: SparkSession,
+        plan: LogicalPlan,
+        onSource: (LogicalPlan, Source) => Unit
+    ): LogicalPlan = {
       val frames = sources.map { source =>
         val raw = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
         verifyRead(raw, source.name, source.dataPath, source.tableId, source.version)
@@ -92,7 +99,9 @@ private[spark] object CdfCreateSnapshots {
           )
         }
         used += source.name
-        Project(columns, replacement)
+        val aligned = Project(columns, replacement)
+        onSource(aligned, source)
+        aligned
       }
       def bind(current: LogicalPlan): LogicalPlan = current match {
         case view: View if MvProjectionSource.isProjection(view) =>
@@ -137,7 +146,24 @@ private[spark] object CdfCreateSnapshots {
       }
       val bound = bind(plan)
       require(sources.forall(s => used.contains(s.name)), "CREATE initial plan did not bind every source snapshot")
-      org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, bound)
+      bound
+    }
+  }
+
+  // CDF can resolve its columns against a later schema. Endpoint schemas
+  // alone cannot prove there was no intervening rename or column remap.
+  def verifyChanges(log: org.apache.spark.sql.delta.DeltaLog, id: String, start: Long, end: Long): Unit = {
+    import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
+    require(log.getSnapshotAt(start).metadata.id == id)
+    if (end > start) {
+      val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
+      for (v <- start + 1L to end) {
+        val (observed, actions) = commits.next()
+        require(observed == v && !actions.exists {
+          case _: Metadata | _: Protocol => true
+          case _                         => false
+        })
+      }
     }
   }
 
