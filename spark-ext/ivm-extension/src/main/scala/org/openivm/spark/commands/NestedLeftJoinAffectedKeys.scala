@@ -31,7 +31,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       targetKey: String,
       keys: DataFrame,
       compactedLookups: Boolean,
-      boundedLookupKeys: Boolean,
+      probeStep: Option[String],
       appendedFacts: Boolean,
       scopedRows: Option[DataFrame]
   )
@@ -50,11 +50,11 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
   private val LookupKeyByteBudget = 1024 * 1024
   private val MaxStringKeyBytes   = 256
 
-  private def boundedLookupProbes(
+  private def combineLookupProbes(
       spark: SparkSession,
       arms: Seq[LogicalPlan],
       isBase: LogicalPlan => Boolean
-  ): Option[Seq[LogicalPlan]] = {
+  ): Option[(Seq[LogicalPlan], String)] = {
     // The emitted SQL can put a different projection over the same fact scan
     // under each lookup. Resolve pass-through aliases before grouping probes.
     def preservedInput(
@@ -108,9 +108,44 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .sortBy(group => (-group.size, group.head.index))
       .headOption
       .getOrElse(return None)
+    val byKey = shared.groupBy(_.factValue.exprId)
+    def projectKey(base: LookupProbe, input: LogicalPlan): LogicalPlan = {
+      val output = Alias(base.factKey, base.key.name)(
+        exprId = base.key.exprId,
+        qualifier = base.key.qualifier,
+        explicitMetadata = Some(base.key.metadata)
+      )
+      Project(Seq(output), input)
+    }
+    def replace(groups: Seq[Seq[LookupProbe]], fused: Seq[LookupProbe] => LogicalPlan): Seq[LogicalPlan] = {
+      val starts   = groups.map(group => group.head.index -> group).toMap
+      val replaced = groups.flatten.map(_.index).toSet
+      arms.zipWithIndex.flatMap { case (arm, index) =>
+        if (replaced(index)) starts.get(index).map(fused) else Some(arm)
+      }
+    }
+
+    // Only membership matters before the final DISTINCT. If multiple lookup
+    // deltas test the same fact column, union their keys and probe that column
+    // once. This works without collecting any keys or estimating their size.
+    def sharedSemiJoin: Option[(Seq[LogicalPlan], String)] = {
+      val repeated = byKey.valuesIterator.filter(_.size > 1).toSeq
+      if (repeated.isEmpty) return None
+      val merged = replace(
+        repeated,
+        group => {
+          val base      = group.head
+          val keys      = Union(group.map(p => Project(Seq(Alias(p.lookupValue, "changed_key")()), p.right)))
+          val condition = EqualTo(base.factValue, keys.output.head)
+          projectKey(base, Join(base.left, keys, LeftSemi, Some(condition), JoinHint.NONE))
+        }
+      )
+      Some(merged -> "left_join_shared_semijoin")
+    }
+    if (byKey.size == 1) return sharedSemiJoin
     val factBytes   = shared.head.left.stats.sizeInBytes
     val lookupBytes = shared.map(_.right.stats.sizeInBytes).sum
-    if (lookupBytes > LookupKeyByteBudget || lookupBytes >= factBytes) return None
+    if (lookupBytes > LookupKeyByteBudget || lookupBytes >= factBytes) return sharedSemiJoin
 
     val types = shared.map(_.lookupValue.dataType).distinct
     // Each row has one populated key slot. Charge its maximum width before collecting.
@@ -135,7 +170,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       )
     }
     val rows = StreamingDatasetAccess.ofRows(spark, Union(sources)).take(maxRows + 1)
-    if (rows.length > maxRows || rows.exists(_.getBoolean(1))) return None
+    if (rows.length > maxRows || rows.exists(_.getBoolean(1))) return sharedSemiJoin
     val byRole = rows.groupBy(_.getInt(0))
     val tests = shared.zipWithIndex.flatMap { case (probe, role) =>
       val dataType = probe.lookupValue.dataType
@@ -144,21 +179,9 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
         InSet(probe.factValue, values.iterator.map(r => Literal.create(r.get(column), dataType).value).toSet)
       }
     }
-    val base = shared.head
-    val output = Alias(base.factKey, base.key.name)(
-      exprId = base.key.exprId,
-      qualifier = base.key.qualifier,
-      explicitMetadata = Some(base.key.metadata)
-    )
-    val fused = Project(
-      Seq(output),
-      Filter(tests.reduceOption[Expression](Or(_, _)).getOrElse(Literal(false)), base.left)
-    )
-    val replaced = shared.map(_.index).toSet
-    Some(arms.zipWithIndex.collect {
-      case (_, index) if index == base.index => fused
-      case (arm, index) if !replaced(index)  => arm
-    })
+    val predicate = tests.reduceOption[Expression](Or(_, _)).getOrElse(Literal(false))
+    val fused     = projectKey(shared.head, Filter(predicate, shared.head.left))
+    Some(replace(Seq(shared), _ => fused) -> "left_join_bounded_lookup_keys")
   }
 
   def derive(
@@ -460,16 +483,16 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val arms = probes(plan, targetKey)
     if (arms.isEmpty) None
     else {
-      val bounded =
+      val combined =
         if (isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true"))
-          try boundedLookupProbes(spark, arms, node => sourceOf(node).contains(observed.head))
+          try combineLookupProbes(spark, arms, node => sourceOf(node).contains(observed.head))
           catch {
             case NonFatal(error) =>
               logDebug("Retaining independent left-join probes after bounded key collection failed", error)
               None
           }
         else None
-      val selected = bounded.getOrElse(arms)
+      val selected = combined.map(_._1).getOrElse(arms)
       val rows     = if (selected.size == 1) selected.head else Union(selected)
       val keys     = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(rows))
       // The key groups include all old matches, newly matched rows and siblings
@@ -497,7 +520,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           targetKey.name,
           StreamingDatasetAccess.ofRows(spark, keys),
           compactedLookups.nonEmpty,
-          bounded.nonEmpty,
+          combined.map(_._2),
           appendFact,
           if (typedReplacement) Some(StreamingDatasetAccess.ofRows(spark, scoped(plan))) else None
         )

@@ -153,4 +153,31 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
     assertMvCorrect("shipment_summary", query)
     boundedProbes shouldBe 1
   }
+
+  it("probes a shared fact attribute once for overlapping signed changes from different tables") {
+    sql("CREATE TABLE payload (id INT, k STRING) USING DELTA")
+    sql("CREATE TABLE history_a (first_key STRING, label STRING) USING DELTA")
+    sql("CREATE TABLE history_b (other_key STRING, label STRING) USING DELTA")
+    sql("CREATE TABLE history_labels (label STRING, code INT) USING DELTA")
+    sql("INSERT INTO history_labels VALUES ('new', 1), ('new', 2)")
+    sql("INSERT INTO payload VALUES (1, 'a'), (1, 'a'), (1, 'b'), (2, 'c'), (3, NULL), (NULL, 'b')")
+    sql("INSERT INTO history_a VALUES ('a', 'gone'), ('b', 'before')")
+    sql("INSERT INTO history_b VALUES ('c', 'old')")
+    val query = """SELECT p.id, p.k, a.label AS first_label, b.label AS second_label, l.code
+                  |FROM payload p
+                  |LEFT JOIN history_a a ON p.k = a.first_key
+                  |LEFT JOIN history_b b ON b.other_key = p.k
+                  |LEFT JOIN history_labels l ON l.label = a.label""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW joined_payload REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("DELETE FROM history_a WHERE first_key = 'a'")
+    sql("INSERT INTO history_a VALUES ('b', 'new'), ('b', 'new'), (NULL, 'no')")
+    sql("UPDATE history_b SET other_key = 'b' WHERE other_key = 'c'")
+    sql("INSERT INTO history_b VALUES ('b', 'another'), (NULL, 'no')")
+    refreshMv("joined_payload")
+    assertMvCorrect("joined_payload", query)
+    sql("SHOW OPENIVM REFRESH PROFILE").collect().count { row =>
+      row.getAs[String]("view_name").endsWith("joined_payload") &&
+      row.getAs[String]("step_name") == "left_join_shared_semijoin"
+    } shouldBe 1
+  }
 }

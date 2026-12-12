@@ -7645,6 +7645,7 @@ case class RefreshMaterializedViewCommand(
           }
           if (repair.isDefined) {
             val plan = repair.get
+            plan.probeStep.foreach(step => profile.appendStep(step, "", 0L))
             if (plan.appendedFacts) profile.appendStep("left_join_typed_append_facts", "", 0L)
             val rows     = plan.scopedRows.get
             val suffix   = UUID.randomUUID().toString.replace("-", "")
@@ -8825,8 +8826,7 @@ case class RefreshMaterializedViewCommand(
                   val probeViewName = s"openivm_left_join_probe_${UUID.randomUUID().toString.replace("-", "")}"
                   if (nested.exists(_._1.compactedLookups))
                     profile.appendStep("left_join_compacted_lookup", "", 0L)
-                  if (nested.exists(_._1.boundedLookupKeys))
-                    profile.appendStep("left_join_bounded_lookup_keys", "", 0L)
+                  nested.flatMap(_._1.probeStep).foreach(step => profile.appendStep(step, "", 0L))
                   val keys      = simple.getOrElse(s"SELECT openivm_left_key FROM `$probeViewName`")
                   val targetKey = quoteCol(nested.map { case (r, _) => r.targetKey }.getOrElse("openivm_left_key"))
                   val current   = nested.map(_._2).getOrElse(source.body)

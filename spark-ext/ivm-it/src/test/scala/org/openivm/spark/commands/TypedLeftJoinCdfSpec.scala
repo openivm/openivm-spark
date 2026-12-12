@@ -44,7 +44,11 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     sql("DELETE FROM typed_parts_source WHERE part = 'p1'")
     sql("INSERT INTO typed_parts_source VALUES ('p2')")
     sql("INSERT INTO typed_routes_source VALUES ('r2'), ('r2')")
-    sql("INSERT INTO typed_facts_source VALUES (5, 'extra', 'p1', 'r1'), (4, 'missing', NULL, NULL)")
+    sql(
+      "INSERT INTO typed_facts_source VALUES (5, 'extra', 'p1', 'r1'), (4, 'missing', NULL, NULL), (4, 'missing', NULL, NULL)"
+    )
+    refreshMv("typed_facts")
+    sql("INSERT INTO typed_facts_source VALUES (4, 'missing', NULL, NULL)")
     val beforeAppend = mvDataVersion("typed_parent")
     refreshAndCheck()
 
@@ -59,7 +63,7 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       .select("_change_type")
       .collect()
       .map(_.getString(0))
-    changes.toSeq shouldBe Seq("insert")
+    changes.toSeq shouldBe Seq.fill(3)("insert")
 
     sql("DELETE FROM typed_facts_source WHERE item = 'extra'")
     sql("UPDATE typed_facts_source SET route = 'r2' WHERE id = 1")
