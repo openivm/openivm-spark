@@ -5,7 +5,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.ColumnPruning
-import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{col, first, lit, struct, sum}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
@@ -32,6 +32,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       keys: DataFrame,
       compactedLookups: Boolean,
       boundedLookupKeys: Boolean,
+      appendedFacts: Boolean,
       scopedRows: Option[DataFrame]
   )
 
@@ -170,7 +171,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       lookupRetractions: Set[String] = Set.empty,
       physicalProjection: Boolean = false,
       typedReplacement: Boolean = false,
-      prepareChangeViews: () => Unit = () => ()
+      prepareChangeViews: () => Unit = () => (),
+      appendOnlySources: Set[String] = Set.empty
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -308,6 +310,18 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     def deltaRows(source: String): DataFrame =
       spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`")
 
+    def distributesOverFactAppends(node: LogicalPlan): Boolean =
+      if (sourceOf(node).contains(observed.head)) true
+      else
+        node match {
+          case join: Join            => distributesOverFactAppends(join.left)
+          case _: Distinct           => false
+          case other if unary(other) => distributesOverFactAppends(other.children.head)
+          case _                     => false
+        }
+    val appendFact = typedReplacement && active.size > 1 && active(observed.head) &&
+      appendOnlySources(observed.head) && distributesOverFactAppends(plan)
+
     prepareChangeViews()
 
     // Rewritten lookups can publish before/after images for columns the
@@ -416,8 +430,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // Matching either signed image against the current prefix therefore covers
     // both new matches and matches that disappear after a lookup update.
     def probes(node: LogicalPlan, key: Attribute): Seq[LogicalPlan] = sourceOf(node) match {
-      case Some(source) if active(source) => Seq(baseProbe(node, key, source))
-      case Some(_)                        => Seq.empty
+      case Some(source) if active(source) && !appendFact => Seq(baseProbe(node, key, source))
+      case Some(_)                                       => Seq.empty
       case None =>
         node match {
           case join: Join =>
@@ -462,8 +476,15 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       // sharing the preserved key. Scope the leaf, not the join result.
       def scoped(node: LogicalPlan): LogicalPlan = {
         if (sourceOf(node).contains(observed.head)) {
-          val key = node.output.find(_.exprId == baseKey.exprId).get
-          Join(node, keys, LeftSemi, Some(EqualNullSafe(key, keys.output.head)), JoinHint.NONE)
+          val key      = node.output.find(_.exprId == baseKey.exprId).get
+          val matches  = Some(EqualNullSafe(key, keys.output.head))
+          val repaired = Join(node, keys, LeftSemi, matches, JoinHint.NONE)
+          if (appendFact) {
+            // Replace the whole bag on lookup-affected keys. Elsewhere only
+            // the new fact rows need to traverse the current join chain.
+            val appended = replaceLookup(node, observed.head)
+            Union(Seq(repaired, Join(appended, keys, LeftAnti, matches, JoinHint.NONE)))
+          } else repaired
         } else
           node match {
             case j: Join => j.copy(left = scoped(j.left))
@@ -477,6 +498,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           StreamingDatasetAccess.ofRows(spark, keys),
           compactedLookups.nonEmpty,
           bounded.nonEmpty,
+          appendFact,
           if (typedReplacement) Some(StreamingDatasetAccess.ofRows(spark, scoped(plan))) else None
         )
       )
