@@ -83,6 +83,7 @@ import org.openivm.spark.optimizer.{
   DistinctCountPredicates,
   GroupedIntegerCount,
   GroupRecomputeAntiJoin,
+  IntervalRangeAggregates,
   PrefixRangeMin,
   RankLimitBeforeLookups,
   ShareWindowOrdering,
@@ -10966,8 +10967,23 @@ case class RefreshMaterializedViewCommand(
                         s"SELECT * FROM ${quoteCol(signedView)}"
                       }
                       val snapshotSql = signedDiff.orElse(shared.map(_.affectedSql)).getOrElse(snapshot.body)
+                      val stageSql =
+                        if (
+                          meta.refreshType == RefreshTypeCode.GroupRecompute &&
+                          (snapshotSql.contains(">=") || snapshotSql.contains("<="))
+                        ) {
+                          Try(IntervalRangeAggregates(spark.sql(snapshotSql))).toOption.flatten
+                            .map { rows =>
+                              val view = s"${snapshot.name}_interval_prefix"
+                              rows.createOrReplaceTempView(view)
+                              sourceSnapshotTempViews += view
+                              profile.appendStep("group_recompute_interval_prefix", "", 0L)
+                              s"SELECT * FROM ${quoteCol(view)}"
+                            }
+                            .getOrElse(snapshotSql)
+                        } else snapshotSql
                       executeSqlAt(
-                        s"CREATE TABLE $relation USING DELTA AS $snapshotSql",
+                        s"CREATE TABLE $relation USING DELTA AS $stageSql",
                         idx,
                         sourceIndex = Some(idx),
                         sourceDispatchRule =
