@@ -77,6 +77,7 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       .map(_.getString(0))
     steps.count(_ == "left_join_typed_reuse_analysis") shouldBe 2
     steps.count(_ == "left_join_typed_cache_keys") shouldBe 2
+    steps.count(_ == "left_join_distinct_membership") shouldBe 2
     steps.count(_ == "left_join_typed_append_facts") shouldBe 1
     steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
     steps should not contain "generate_refresh_sql.compile"

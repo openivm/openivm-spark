@@ -7647,6 +7647,8 @@ case class RefreshMaterializedViewCommand(
             val plan = repair.get
             plan.probeStep.foreach(step => profile.appendStep(step, "", 0L))
             if (plan.appendedFacts) profile.appendStep("left_join_typed_append_facts", "", 0L)
+            if (plan.membershipJoins > 0)
+              profile.appendStep("left_join_distinct_membership", s"count=${plan.membershipJoins}", 0L)
             val rows     = plan.scopedRows.get
             val suffix   = UUID.randomUUID().toString.replace("-", "")
             val keysView = s"openivm_typed_left_keys_$suffix"

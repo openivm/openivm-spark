@@ -5,12 +5,12 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.ColumnPruning
-import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{col, first, lit, struct, sum}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{BinaryType, StringType}
+import org.apache.spark.sql.types.{BinaryType, BooleanType, StringType}
 import org.openivm.spark.common.{
   CdfChangePropagation,
   MvCatalog,
@@ -33,8 +33,48 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       compactedLookups: Boolean,
       probeStep: Option[String],
       appendedFacts: Boolean,
-      scopedRows: Option[DataFrame]
+      scopedRows: Option[DataFrame],
+      membershipJoins: Int
   )
+
+  /** A LEFT JOIN against a single DISTINCT equality key returns exactly one
+    * row per left row. Recover the nullable key from the matched left value
+    * only when equality preserves its identity (including string collation).
+    */
+  private[commands] def membershipJoin(join: Join): Option[LogicalPlan] = {
+    def ungroup(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+      // Compiler stages can rename the sole key above DISTINCT. Keep these
+      // projections intact so the join condition still binds to their output.
+      case p @ Project(Seq(column), child) if child.output.size == 1 =>
+        val key = child.output.head
+        val preservesKey = column match {
+          case a: Attribute           => a.exprId == key.exprId
+          case Alias(a: Attribute, _) => a.exprId == key.exprId
+          case _                      => false
+        }
+        if (preservesKey) ungroup(child).map(c => p.copy(child = c)) else None
+      case Distinct(input) if input.output.size == 1 => Some(input)
+      case a: SubqueryAlias                          => ungroup(a.child).map(child => a.copy(child = child))
+      case _                                         => None
+    }
+    join match {
+      case Join(left, right, LeftOuter, Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
+          if a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) && right.deterministic =>
+        val (fact, key) = if (left.outputSet.contains(a)) (a, b) else (b, a)
+        ungroup(right).filter(r => left.outputSet.contains(fact) && r.output.head.exprId == key.exprId).map { rows =>
+          val matched = AttributeReference("openivm_matched", BooleanType, nullable = false)()
+          val exists  = Join(left, rows, ExistenceJoin(matched), Some(eq), JoinHint.NONE)
+          val out     = right.output.head
+          val value = Alias(If(matched, fact, Literal.create(null, fact.dataType)), out.name)(
+            exprId = out.exprId,
+            qualifier = out.qualifier,
+            explicitMetadata = Some(out.metadata)
+          )
+          Project(left.output :+ value, exists)
+        }
+      case _ => None
+    }
+  }
 
   private final case class LookupProbe(
       index: Int,
@@ -497,6 +537,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       val keys     = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(rows))
       // The key groups include all old matches, newly matched rows and siblings
       // sharing the preserved key. Scope the leaf, not the join result.
+      var membershipJoins = 0
       def scoped(node: LogicalPlan): LogicalPlan = {
         if (sourceOf(node).contains(observed.head)) {
           val key      = node.output.find(_.exprId == baseKey.exprId).get
@@ -510,10 +551,18 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           } else repaired
         } else
           node match {
-            case j: Join => j.copy(left = scoped(j.left))
-            case other   => other.withNewChildren(Seq(scoped(other.children.head)))
+            case j: Join =>
+              val repaired = j.copy(left = scoped(j.left))
+              membershipJoin(repaired) match {
+                case Some(reduced) =>
+                  membershipJoins += 1
+                  reduced
+                case None => repaired
+              }
+            case other => other.withNewChildren(Seq(scoped(other.children.head)))
           }
       }
+      val scopedRows = if (typedReplacement) Some(StreamingDatasetAccess.ofRows(spark, scoped(plan))) else None
       Some(
         Repair(
           baseKey.name,
@@ -522,7 +571,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           compactedLookups.nonEmpty,
           combined.map(_._2),
           appendFact,
-          if (typedReplacement) Some(StreamingDatasetAccess.ofRows(spark, scoped(plan))) else None
+          scopedRows,
+          membershipJoins
         )
       )
     }
