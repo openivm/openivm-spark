@@ -36,7 +36,9 @@ private[commands] object ProjectedFullRefreshChanges {
     ) return Left("invalid_range")
     val before = FullRefreshInputWitness.at(log, previousVersion).getOrElse(return Left("previous_witness"))
     val after  = FullRefreshInputWitness.at(log, currentVersion).getOrElse(return Left("current_witness"))
-    val hash   = RewriteLineage.sha256Utf8(originalSql)
+    if (before.sources.exists(_.schemaDigest.isEmpty)) return Left("previous_witness")
+    if (after.sources.exists(_.schemaDigest.isEmpty)) return Left("current_witness")
+    val hash = RewriteLineage.sha256Utf8(originalSql)
     if (
       before.queryDigest != hash || after.queryDigest != hash || before.settings != after.settings ||
       after.settings != FullSourceSnapshot.settings(spark)

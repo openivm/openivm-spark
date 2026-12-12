@@ -4467,7 +4467,7 @@ case class CreateMaterializedViewCommand(
                           metaName(name),
                           originalQueryText,
                           outcome => profile.appendStep("two_level_count", outcome, 0L),
-                          allowBootstrap = true
+                          initialLoad = true
                         )
                       }
                     else None

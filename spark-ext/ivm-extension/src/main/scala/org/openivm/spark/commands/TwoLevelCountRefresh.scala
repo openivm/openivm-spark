@@ -28,12 +28,13 @@ import scala.util.control.NonFatal
   * rest of the query still runs against its usual pinned input snapshots.
   */
 private[commands] object TwoLevelCountRefresh {
-  private val RowCount   = 1
-  private val GrainCount = 2
-  private val FlagCount  = 3
-  private val NullCount  = 4
-  private val Weight     = ProjectedFullRefreshChanges.Weight
-  private val BinaryFlag = "__ivm_two_level_flag"
+  private val RowCount          = 1
+  private val GrainCount        = 2
+  private val FlagCount         = 3
+  private val NullCount         = 4
+  private val Weight            = ProjectedFullRefreshChanges.Weight
+  private val BinaryFlag        = "__ivm_two_level_flag"
+  private val RebuildableReplay = Set("previous_witness", "cdf_unavailable", "cdf_exceeds_snapshot")
 
   private final case class Shape(
       outer: Aggregate,
@@ -239,7 +240,7 @@ private[commands] object TwoLevelCountRefresh {
       view: String,
       query: String,
       mark: String => Unit,
-      allowBootstrap: Boolean = false
+      initialLoad: Boolean = false
   ): Option[DataFrame] = try {
     def reject(reason: String): Option[DataFrame] = {
       mark(s"rejected_$reason")
@@ -267,20 +268,20 @@ private[commands] object TwoLevelCountRefresh {
     val compatible = previous.filter(_.identity == identity)
     if (compatible.exists(_.version > source.version)) return reject("older_snapshot")
     val same = compatible.exists(_.version == source.version)
-    val changes = compatible.filter(_.version < source.version).map { p =>
+    val replay = compatible.filter(_.version < source.version).map { p =>
       val bound = log.getSnapshotAt(source.version).sizeInBytes
-      ProjectedFullRefreshChanges.read(
-        spark,
-        log,
-        producer.querySql,
-        producer.sourceTables,
-        p.version,
-        source.version,
-        columns.map(_._2).distinct,
-        maxScanBytes = math.max(bound, spark.sessionState.conf.filesMaxPartitionBytes)
-      ) match {
-        case scala.util.Left(reason) => return reject(reason)
-        case scala.util.Right(frame) =>
+      ProjectedFullRefreshChanges
+        .read(
+          spark,
+          log,
+          producer.querySql,
+          producer.sourceTables,
+          p.version,
+          source.version,
+          columns.map(_._2).distinct,
+          maxScanBytes = math.max(bound, spark.sessionState.conf.filesMaxPartitionBytes)
+        )
+        .map { frame =>
           val plan = frame.queryExecution.analyzed
           val projected = columns.map { case (attr, name) =>
             val source = plan.output.find(_.name == name).get
@@ -291,15 +292,21 @@ private[commands] object TwoLevelCountRefresh {
             )
           }
           Project(projected :+ plan.output.find(_.name == Weight).get, plan)
-      }
+        }
     }
+    val replayFailure = replay.flatMap(_.left.toOption)
+    replayFailure.filterNot(RebuildableReplay).foreach(reason => return reject(reason))
+    val changes   = replay.flatMap(_.toOption)
     val bootstrap = !same && changes.isEmpty
-    if (bootstrap && !allowBootstrap) return reject("missing_index")
     if (bootstrap) {
+      if (!initialLoad && previous.nonEmpty && compatible.isEmpty) return reject("index_identity")
       if (!FullRefreshInputWitness.at(log, source.version).exists(_.sources.forall(_.schemaDigest.nonEmpty)))
         return reject("producer_witness")
       val producerPlan = spark.sql(producer.querySql).queryExecution.analyzed
       if (!ClockedUnionInputs.eligible(spark, producerPlan, producer.sourceTables)) return reject("producer_plan")
+      // The full writer already needs the fine-grained aggregate from this exact snapshot.
+      // Build it once and use the indexed result in that write, including recovery after an unusable range.
+      if (!initialLoad) mark("rebootstrap_" + replayFailure.getOrElse("missing_index"))
     }
     mark(if (same) "attempt_same_snapshot" else if (bootstrap) "attempt_bootstrap" else "attempt_signed_changes")
     val aggregates = state.applyChanges(identity, source.version, previous, bootstrap) {
