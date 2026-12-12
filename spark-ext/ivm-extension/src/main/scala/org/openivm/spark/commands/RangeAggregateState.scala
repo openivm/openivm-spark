@@ -1,0 +1,375 @@
+package org.openivm.spark.commands
+
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.delta.DeltaLog
+import scala.util.control.NonFatal
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.{
+  Add,
+  Alias,
+  Attribute,
+  AttributeSet,
+  Expression,
+  Literal,
+  SubqueryExpression
+}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Sum}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Distinct,
+  LogicalPlan,
+  Project,
+  SubqueryAlias,
+  Union,
+  Window
+}
+import org.apache.spark.sql.functions.{array, col, explode, lit, raise_error, struct, sum, when}
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StringType}
+import org.openivm.spark.common.{CdfChangeBatch, MvMetadata, MvProjectionSource}
+import org.openivm.spark.commands.CdfCreateSnapshots.{Captured, Source}
+
+/** Keep the additive inputs to a range sweep. The final window, grid, lookups
+  * and output expressions (including the statement clock) stay in Spark.
+  */
+private[commands] object RangeAggregateState extends org.apache.spark.internal.Logging {
+  private def accept[A](ok: Boolean)(result: => A): Option[A] = if (ok) Some(result) else None
+  case class Key(position: Int, plusOne: Boolean = false)
+  case class Input(source: Source, positive: Vector[Key], negative: Vector[Key]) {
+    val keys: Vector[String] = positive.indices.map(i => s"k$i").toVector
+    def edges: Boolean       = negative.nonEmpty
+
+    // Each input image contributes its sign once to support, and its sign
+    // times the arm weight to the value. A zero value is still a live group.
+    def update(incoming: DataFrame, previous: Option[DataFrame]): DataFrame = {
+      val weight =
+        if (previous.isEmpty) lit(1)
+        else {
+          val op = col("_change_type")
+          when(op.isin("insert", "update_postimage"), lit(1))
+            .when(op.isin("delete", "update_preimage"), lit(-1))
+            .otherwise(raise_error(lit("Unexpected CDF image")).cast(IntegerType))
+        }
+      def values(fields: Vector[Key]): Vector[Column] = fields.zip(keys).map { case (field, name) =>
+        val input = col("`" + source.schema(field.position).name.replace("`", "``") + "`")
+        (if (field.plusOne) input + lit(1) else input).as(name)
+      }
+      val rows = if (edges) {
+        def point(fields: Vector[Key], sign: Int) =
+          struct((values(fields) :+ lit(sign).as("direction")): _*)
+        val pair = array(point(positive, 1), point(negative, -1))
+        incoming
+          .select(explode(pair).as("edge"), weight.as("n"))
+          .select((keys.map(k => col(s"edge.$k")) ++ Seq(col("n"), (col("n") * col("edge.direction")).as("v"))): _*)
+      } else incoming.select((values(positive) :+ weight.as("n")): _*)
+      val metrics = if (edges) Vector("n", "v") else Vector("n")
+      val base    = previous.fold(rows)(prior => rows.union(prior))
+      val totals  = metrics.map(m => sum(col(m).cast(DecimalType(38, 0))).as(m))
+      val merged  = base.groupBy(keys.map(col): _*).agg(totals.head, totals.tail: _*)
+      val count   = col("n")
+      val invalid = count.isNull || count < 0 || count > Long.MaxValue ||
+        (if (edges) col("v").isNull || col("v") > count || col("v") < -count else lit(false))
+      merged
+        .where(when(invalid, raise_error(lit("Invalid range group state")).cast("boolean")).otherwise(count > 0L))
+        .select((keys.map(col) ++ metrics.map(m => col(m).cast(LongType).as(m))): _*)
+    }
+    def changes(spark: SparkSession, batch: CdfChangeBatch): DataFrame = {
+      val log = DeltaLog.forTable(spark, new Path(source.dataPath))
+      CdfCreateSnapshots.verifyChanges(log, source.tableId, batch.startVersionExclusive, batch.endVersionInclusive)
+      val raw = strictReader(spark)
+        .option("readChangeFeed", "true")
+        .option("startingVersion", batch.startVersionExclusive + 1)
+        .option("endingVersion", batch.endVersionInclusive)
+        .load(source.dataPath)
+      MvProjectionSource.project(
+        raw,
+        source.schema,
+        Seq("_change_type"),
+        MvProjectionSource.outputNames(spark, source.name)
+      )
+    }
+  }
+
+  private def direct(p: LogicalPlan): LogicalPlan = p match {
+    case SubqueryAlias(_, child) => direct(child)
+    case _                       => p
+  }
+  private def strip(e: Expression): Expression = e match { case a: Alias => a.child; case _ => e }
+  private def groupType(t: DataType) = t match {
+    case StringType | ByteType | ShortType | IntegerType | LongType => true
+    case _                                                          => false
+  }
+  private def key(input: LogicalPlan, expression: Expression): Option[Key] = {
+    def position(a: Attribute): Option[Key] = {
+      val i = input.output.indexWhere(_.exprId == a.exprId)
+      accept(i >= 0 && groupType(a.dataType) && input.output(i).dataType == a.dataType)(Key(i))
+    }
+    strip(expression) match {
+      case a: Attribute => position(a)
+      case add @ Add(a: Attribute, Literal(1, IntegerType), _)
+          if a.dataType == IntegerType && add.evalMode == Add(a, Literal(1)).evalMode =>
+        position(a).map(_.copy(plusOne = true))
+      case _ => None
+    }
+  }
+
+  private type Bound = java.util.IdentityHashMap[LogicalPlan, Source]
+  private def grouped(a: Aggregate, bound: Bound): Option[Input] = {
+    val attrs = a.groupingExpressions.collect { case x: Attribute if groupType(x.dataType) => x }
+    if (
+      attrs.isEmpty || attrs.size != a.groupingExpressions.size || AttributeSet(attrs).size != attrs.size ||
+      a.aggregateExpressions.size != attrs.size + 1 || attrs.zip(a.aggregateExpressions).exists { case (x, y) =>
+        !x.semanticEquals(strip(y))
+      }
+    ) return None
+    val in = direct(a.child)
+    strip(a.aggregateExpressions.last) match {
+      case AggregateExpression(Count(Seq(Literal(1, IntegerType))), Complete, false, None, _) =>
+        Option(bound.get(in)).flatMap { source =>
+          val keys = attrs.flatMap(x => key(in, x)).toVector
+          accept(keys.size == attrs.size)(Input(source, keys, Vector.empty))
+        }
+      case AggregateExpression(Sum(w: Attribute, _), Complete, false, None, _) if w.dataType == IntegerType =>
+        if (
+          in.output.size != attrs.size + 1 || in.outputSet.size != in.output.size ||
+          (attrs :+ w).zip(in.output).exists { case (x, y) => x.exprId != y.exprId }
+        ) return None
+        def arm(p: LogicalPlan, sign: Int): Option[(Source, Vector[Key])] = direct(p) match {
+          case Project(columns, source) if columns.size == in.output.size && strip(columns.last) == Literal(sign) =>
+            val leaf = direct(source)
+            val keys = columns.init.flatMap(e => key(leaf, e)).toVector
+            Option(bound.get(leaf)).filter(_ => keys.size == attrs.size).map(_ -> keys)
+          case _ => None
+        }
+        in match {
+          case u: Union if !u.byName && !u.allowMissingCol && u.children.size == 2 =>
+            for {
+              add <- arm(u.children.head, 1)
+              sub <- arm(u.children.last, -1)
+              if add._1 == sub._1
+            } yield Input(add._1, add._2, sub._2)
+          case _ => None
+        }
+      case _ => None
+    }
+  }
+
+  final class Plan(
+      val original: LogicalPlan,
+      val inputs: Vector[Input],
+      replacements: java.util.IdentityHashMap[LogicalPlan, (Int, Vector[String])]
+  ) {
+    def finish(spark: SparkSession, states: Vector[DataFrame]): DataFrame = {
+      val replaced = original.transformDown {
+        case p if replacements.containsKey(p) =>
+          val (i, columns) = replacements.get(p)
+          val rows         = states(i).select(columns.map(col): _*).queryExecution.analyzed
+          require(rows.output.size == p.output.size)
+          val aligned = rows.output.zip(p.output).map { case (cur, want) =>
+            require(cur.dataType == want.dataType)
+            Alias(cur, want.name)(
+              exprId = want.exprId,
+              qualifier = want.qualifier,
+              explicitMetadata = Some(want.metadata)
+            )
+          }
+          Project(aligned, rows)
+      }
+      StreamingDatasetAccess.ofRows(spark, replaced)
+    }
+  }
+
+  def analyze(spark: SparkSession, snapshots: Captured, query: LogicalPlan): Option[Plan] = {
+    if (
+      !query.exists(_.isInstanceOf[Window]) || !query.exists(_.isInstanceOf[Union]) ||
+      !snapshots.sources.forall(_.tracked) || query.exists(_.expressions.exists(SubqueryExpression.hasSubquery))
+    ) return None
+    val bound  = new Bound
+    val pinned = snapshots.bind(spark, InlineCTE()(query), (p, source) => { bound.put(p, source); () })
+    val totals = pinned.collect { case a: Aggregate => grouped(a, bound).map(a -> _) }.flatten
+    val inputs = totals.map(_._2).distinct.toVector
+    if (!inputs.exists(_.edges) || inputs.map(_.source.name).distinct.size != inputs.size) return None
+    val replacements = new java.util.IdentityHashMap[LogicalPlan, (Int, Vector[String])]
+    totals.foreach { case (node, in) =>
+      val names = in.keys :+ (if (in.edges) "v" else "n")
+      replacements.put(node, inputs.indexOf(in) -> names)
+    }
+    // A DISTINCT projection of any subset of grouping columns can read
+    // the live groups instead of the original source. Leave DISTINCT in place.
+    pinned.foreach {
+      case Distinct(p @ Project(cols, child)) if bound.containsKey(direct(child)) =>
+        val src = direct(child)
+        val i   = inputs.indexWhere(in => !in.edges && in.source == bound.get(src))
+        if (i >= 0) {
+          val in    = inputs(i)
+          val names = cols.flatMap(c => key(src, c).flatMap(k => in.keys.lift(in.positive.indexOf(k))))
+          if (names.size == cols.size) replacements.put(p, i -> names.toVector)
+        }
+      case _ => ()
+    }
+    def covered(p: LogicalPlan): Boolean = replacements.containsKey(p) ||
+      (!Option(bound.get(p)).exists(s => inputs.exists(_.source == s)) && p.children.forall(covered))
+    accept(covered(pinned))(new Plan(pinned, inputs, replacements))
+  }
+
+  val Property = "_ivm_range_aggregates_v1"
+
+  private def hash(data: String): String = java.security.MessageDigest
+    .getInstance("SHA-256")
+    .digest(data.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    .map(b => f"$b%02x")
+    .mkString
+
+  private def root(spark: SparkSession, location: String, id: String): org.apache.hadoop.fs.Path = {
+    require(java.util.UUID.fromString(id).toString == id)
+    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    new org.apache.hadoop.fs.Path(s"$warehouse/_ivm/range_aggregates/${hash(location)}/$id")
+  }
+
+  private def strictReader(spark: SparkSession) =
+    spark.read.format("delta").option("ignoreMissingFiles", "false").option("ignoreCorruptFiles", "false")
+
+  // The target and the state are independent Delta commits. A generation
+  // is usable only together with the source vector published by finalize.
+  // Never recover groups by listing physical files or picking the latest path.
+  private case class Generation(id: String, tableId: String, signature: String) {
+    def encode: String = Seq(id, tableId, signature).mkString(":")
+    def read(spark: SparkSession, location: String): DataFrame = {
+      val path = root(spark, location, id)
+      val df   = strictReader(spark).option("versionAsOf", 0L).load(path.toString)
+      CdfCreateSnapshots.verifyRead(df, Property, path.toString, tableId, 0L)
+      df
+    }
+  }
+
+  private def decode(value: String): Option[Generation] = value.split(":", -1).toList match {
+    case List(id, table, signature) if signature.matches("[a-f0-9]{64}") => Some(Generation(id, table, signature))
+    case _                                                               => None
+  }
+
+  // The MV mutation lock serializes readers of this private generation.
+  // A changed identity is no longer ours to delete.
+  private def retire(spark: SparkSession, location: String, state: Generation): Unit =
+    try {
+      val path     = root(spark, location, state.id)
+      val snapshot = DeltaLog.forTable(spark, path).update()
+      if (snapshot.version == 0L && snapshot.metadata.id == state.tableId) {
+        path.getFileSystem(spark.sessionState.newHadoopConf()).delete(path, true)
+        DeltaLog.invalidateCache(spark, path)
+      }
+    } catch { case NonFatal(_) => () }
+
+  def retireStored(spark: SparkSession, meta: MvMetadata): Unit =
+    meta.properties.get(Property).flatMap(decode).foreach(retire(spark, meta.location, _))
+
+  final class Prepared private[RangeAggregateState] (
+      val rows: DataFrame,
+      next: Generation,
+      previous: Option[Generation],
+      location: String
+  ) {
+    def stamp: String     = next.encode
+    def committed(): Unit = previous.foreach(retire(rows.sparkSession, location, _))
+    def discard(): Unit   = retire(rows.sparkSession, location, next)
+  }
+
+  def candidate(query: LogicalPlan): Boolean =
+    query.exists(_.isInstanceOf[Window]) && query.exists(_.isInstanceOf[Union])
+
+  def attempt(
+      spark: SparkSession,
+      location: String,
+      query: LogicalPlan,
+      snapshots: Captured,
+      previous: Option[String],
+      batches: Seq[CdfChangeBatch]
+  ): Option[Prepared] =
+    try prepare(spark, location, query, snapshots, previous, batches)
+    catch {
+      case NonFatal(e) =>
+        logDebug("Cannot prove a live additive range state, retaining the existing writer", e)
+        None
+    }
+
+  private def prepare(
+      spark: SparkSession,
+      location: String,
+      query: LogicalPlan,
+      snapshots: Captured,
+      previous: Option[String],
+      batches: Seq[CdfChangeBatch]
+  ): Option[Prepared] = {
+    val conf = spark.sessionState.conf
+    if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles) return None
+    val plan     = analyze(spark, snapshots, query).getOrElse(return None)
+    val bySource = batches.map(b => b.baseTable -> b).toMap
+    if (
+      bySource.size != batches.size || batches.exists(b =>
+        !b.hasBaseline ||
+          !snapshots.versions.get(b.baseTable).contains(b.endVersionInclusive)
+      )
+    ) return None
+    val settings = Seq(
+      spark.version,
+      conf.ansiEnabled.toString,
+      conf.caseSensitiveAnalysis.toString,
+      conf.sessionLocalTimeZone,
+      spark.conf.get("spark.sql.storeAssignmentPolicy")
+    ).map(hash).mkString
+    def digest(before: Boolean): String = {
+      val versions = snapshots.sources.sortBy(_.name).map { s =>
+        val version = if (before) bySource.get(s.name).map(_.startVersionExclusive).getOrElse(s.version) else s.version
+        Seq(
+          s.name,
+          s.dataPath,
+          s.tableId,
+          s.schema.json,
+          version.toString,
+          MvProjectionSource.outputNames(spark, s.name).toString
+        ).map(hash).mkString
+      }
+      val groups = plan.inputs.map { in =>
+        Seq(in.source.name, in.positive.toString, in.negative.toString).map(hash).mkString
+      }
+      hash(settings + versions.mkString + groups.mkString)
+    }
+    val old   = previous.map(v => decode(v).filter(_.signature == digest(true)).getOrElse(return None))
+    val prior = old.map(_.read(spark, location))
+    def extract(data: DataFrame, i: Int): DataFrame =
+      data.where(col(s"g$i").isNotNull).select(s"g$i.*")
+    val grouped = plan.inputs.zipWithIndex.map { case (input, position) =>
+      val s = input.source
+      val totals = prior match {
+        case None =>
+          val start = strictReader(spark).option("versionAsOf", s.version).load(s.dataPath)
+          CdfCreateSnapshots.verifyRead(start, s.name, s.dataPath, s.tableId, s.version)
+          input.update(
+            MvProjectionSource.project(start, s.schema, names = MvProjectionSource.outputNames(spark, s.name)),
+            None
+          )
+        case Some(df) =>
+          val previousRows = extract(df, position)
+          bySource.get(s.name).fold(previousRows) { batch =>
+            input.update(input.changes(spark, batch), Some(previousRows))
+          }
+      }
+      totals.select(struct(totals.columns.map(col).toIndexedSeq: _*).as(s"g$position"))
+    }
+    // A single commit contains all inputs. Separate nullable structs preserve
+    // dissimilar key types, signed totals, and an empty input's schema.
+    val id   = java.util.UUID.randomUUID().toString
+    val path = root(spark, location, id)
+    grouped.reduce(_.unionByName(_, allowMissingColumns = true)).write.format("delta").save(path.toString)
+    val snapshot = DeltaLog.forTable(spark, path).update()
+    require(snapshot.version == 0L)
+    val next = Generation(id, snapshot.metadata.id, digest(false))
+    try {
+      val stored = next.read(spark, location)
+      val states = plan.inputs.indices.map(i => extract(stored, i)).toVector
+      Some(new Prepared(plan.finish(spark, states), next, old, location))
+    } catch {
+      case NonFatal(e) => retire(spark, location, next); throw e
+    }
+  }
+}

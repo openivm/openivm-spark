@@ -1,0 +1,86 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{CdfChangeBatch, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    Map("spark.openivm.profile.refresh" -> "true")
+  private val query = """
+    |WITH marks AS (
+    |  SELECT k, a AS pos, 1 AS sign FROM segments
+    |  UNION ALL SELECT k, b + 1 AS pos, -1 AS sign FROM segments
+    |), totals AS (
+    |  SELECT k, pos, SUM(sign) AS change FROM marks GROUP BY k, pos
+    |), population AS (
+    |  SELECT k, COUNT(*) AS n FROM entries GROUP BY k
+    |)
+    |SELECT t.k, t.pos, p.n, SUM(change) OVER (
+    |  PARTITION BY t.k ORDER BY t.pos ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    |) AS active
+    |FROM totals t LEFT JOIN population p ON t.k <=> p.k
+    |""".stripMargin
+
+  it("maintains zero-sum groups, retractions, NULLs and empty inputs and rejects stale generations") {
+    sql("CREATE TABLE segments (k STRING, a INT, b INT) USING DELTA")
+    sql("CREATE TABLE entries (k STRING) USING DELTA")
+    sql("INSERT INTO segments VALUES ('a',2,1),('a',1,3),('a',1,3),(NULL,NULL,3)")
+    sql("INSERT INTO entries VALUES ('a'),('a'),('x'),(NULL)")
+    val names    = Seq("default.segments", "default.entries")
+    val schemas  = names.map(n => n -> spark.table(n).schema).toMap
+    val location = "range-spec-" + java.util.UUID.randomUUID()
+    def prepare(previous: Option[String], versions: Map[String, Long]) = {
+      val plan      = spark.sql(query).queryExecution.analyzed
+      val snapshots = CdfCreateSnapshots.capture(spark, names, schemas, Nil, plan)
+      val delta = versions.toSeq.collect {
+        case (name, v) if v < snapshots.versions(name) => CdfChangeBatch(name, v, snapshots.versions(name))
+      }
+      RangeAggregateState.attempt(spark, location, plan, snapshots, previous, delta) -> snapshots.versions
+    }
+    def check(p: RangeAggregateState.Prepared): Unit = {
+      val expected = spark.sql(query)
+      assert(p.rows.exceptAll(expected).union(expected.exceptAll(p.rows)).take(1).isEmpty)
+    }
+    val (first, original) = prepare(None, Map.empty)
+    check(first.get)
+    sql("UPDATE segments SET a=0, b=2 WHERE a=1")
+    sql("DELETE FROM entries WHERE k='a'")
+    sql("INSERT INTO entries VALUES ('x'), ('z')")
+    assert(prepare(Some(first.get.stamp), Map.empty)._1.isEmpty)
+    val (second, ver2) = prepare(Some(first.get.stamp), original)
+    check(second.get)
+    second.get.committed()
+    assert(prepare(Some(first.get.stamp), original)._1.isEmpty)
+    sql("DELETE FROM segments")
+    val (empty, ver3) = prepare(Some(second.get.stamp), ver2)
+    check(empty.get)
+    empty.get.committed()
+    sql("INSERT INTO segments VALUES (NULL,1,NULL),('other',9,8)")
+    val (last, _) = prepare(Some(empty.get.stamp), ver3)
+    check(last.get)
+    last.get.committed()
+    last.get.discard()
+  }
+
+  it("updates the range inputs from CDF without freezing a statement clock or losing downstream changes") {
+    sql("CREATE TABLE segments_live (k STRING, a INT, b INT) USING DELTA")
+    sql("CREATE TABLE entries_live (k STRING) USING DELTA")
+    sql("INSERT INTO segments_live VALUES ('a',2,1),('a',1,3),('a',1,3),('b',2,4)")
+    sql("INSERT INTO entries_live VALUES ('a'),('a'),('b')")
+    val input   = query.replace("segments", "segments_live").replace("entries", "entries_live")
+    val clocked = input.replace("AS active", "AS active, CURRENT_TIMESTAMP() AS as_of")
+    val child   = "SELECT k, pos, n, active FROM running_ranges"
+    sql(s"CREATE MATERIALIZED VIEW running_ranges REFRESH POLICY AUTO AS $clocked")
+    sql(s"CREATE MATERIALIZED VIEW live_ranges REFRESH POLICY INCREMENTAL STRICT AS $child")
+    val before = spark.table("running_ranges").select("as_of").head().getTimestamp(0)
+    sql("UPDATE segments_live SET a=0 WHERE k='a' AND a=1")
+    sql("DELETE FROM entries_live WHERE k='b'")
+    refreshMv("running_ranges")
+    refreshMv("live_ranges")
+    val clocks = spark.table("running_ranges").select("as_of").distinct().collect()
+    assert(clocks.length == 1 && clocks.head.getTimestamp(0).after(before))
+    assertMvCorrect("live_ranges", input)
+    val phases = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split('.').last == "running_ranges")
+    assert(phases.exists(_.stepName == "range_input_groups_apply"))
+  }
+}

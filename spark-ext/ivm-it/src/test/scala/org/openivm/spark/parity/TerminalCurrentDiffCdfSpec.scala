@@ -48,4 +48,31 @@ class TerminalCurrentDiffCdfSpec extends IvmParitySpecBase("terminal-current-dif
       .count(_.getAs[String]("detail").contains("stmt_kind=merge")) shouldBe 1
     profile.exists(_.getAs[String]("detail").contains("stmt_kind=insert_into")) shouldBe false
   }
+
+  it("uses the current grouped row as the membership witness in a non-unique diff") {
+    sql("CREATE TABLE inventory (team STRING, label STRING) USING DELTA")
+    sql("CREATE TABLE log_rows (team STRING, label STRING) USING DELTA")
+    sql("INSERT INTO inventory VALUES ('a','first'),('a','first')")
+    sql("INSERT INTO log_rows VALUES (' a ', 'First'),(' A ', 'first'),('b','second'),('b','SECOND')")
+    val query = """
+      |WITH observations AS (
+      |  SELECT MAX(team) team, MAX(label) label FROM log_rows
+      |  WHERE team IS NOT NULL AND label IS NOT NULL GROUP BY lower(trim(team)), lower(trim(label))
+      |)
+      |SELECT team, label, true AS owned FROM inventory
+      |UNION ALL
+      |SELECT o.team, o.label, false AS owned FROM observations o
+      |WHERE NOT EXISTS (SELECT 1 FROM inventory i
+      |  WHERE lower(trim(i.team)) = lower(trim(o.team)) AND lower(trim(i.label)) = lower(trim(o.label)))
+      |""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW directory REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("DELETE FROM inventory WHERE team='a'")
+    sql("INSERT INTO inventory VALUES ('B', 'second'),('B','second')")
+    sql("INSERT INTO log_rows VALUES ('c','third'),(NULL, 'missing')")
+    refreshMv("directory")
+    assertMvCorrect("directory", query)
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE").where("view_name LIKE '%directory'").select("step_name").collect()
+    steps.count(_.getString(0) == "group_recompute_anti_join") shouldBe 1
+    steps.count(_.getString(0) == "terminal_current_diff_merge") shouldBe 1
+  }
 }

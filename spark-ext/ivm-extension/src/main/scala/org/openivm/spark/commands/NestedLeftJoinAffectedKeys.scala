@@ -4,12 +4,13 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.optimizer.ColumnPruning
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{col, first, lit, struct, sum}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.{BinaryType, BooleanType, StringType}
 import org.openivm.spark.common.{
   CdfChangePropagation,
   MvCatalog,
@@ -22,19 +23,220 @@ import org.openivm.spark.common.{
 import scala.util.control.NonFatal
 
 private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with Logging {
-  val PhysicalKeysEnabled = "spark.openivm.refresh.leftJoinPhysicalKeys.enabled"
+  val PhysicalKeysEnabled      = "spark.openivm.refresh.leftJoinPhysicalKeys.enabled"
+  val BoundedLookupKeysEnabled = "spark.openivm.refresh.leftJoinBoundedLookupKeys.enabled"
 
-  final case class Repair(baseKey: String, targetKey: String, keys: DataFrame, compactedLookups: Boolean)
+  final case class Repair(
+      baseKey: String,
+      targetKey: String,
+      keys: DataFrame,
+      compactedLookups: Boolean,
+      probeStep: Option[String],
+      appendedFacts: Boolean,
+      scopedRows: Option[DataFrame],
+      membershipJoins: Int
+  )
+
+  /** A LEFT JOIN against a single DISTINCT equality key returns exactly one
+    * row per left row. Recover the nullable key from the matched left value
+    * only when equality preserves its identity (including string collation).
+    */
+  private[commands] def membershipJoin(join: Join): Option[LogicalPlan] = {
+    def ungroup(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+      // Compiler stages can rename the sole key above DISTINCT. Keep these
+      // projections intact so the join condition still binds to their output.
+      case p @ Project(Seq(column), child) if child.output.size == 1 =>
+        val key = child.output.head
+        val preservesKey = column match {
+          case a: Attribute           => a.exprId == key.exprId
+          case Alias(a: Attribute, _) => a.exprId == key.exprId
+          case _                      => false
+        }
+        if (preservesKey) ungroup(child).map(c => p.copy(child = c)) else None
+      case Distinct(input) if input.output.size == 1 => Some(input)
+      case a: SubqueryAlias                          => ungroup(a.child).map(child => a.copy(child = child))
+      case _                                         => None
+    }
+    join match {
+      case Join(left, right, LeftOuter, Some(eq @ EqualTo(a: Attribute, b: Attribute)), JoinHint.NONE)
+          if a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) && right.deterministic =>
+        val (fact, key) = if (left.outputSet.contains(a)) (a, b) else (b, a)
+        ungroup(right).filter(r => left.outputSet.contains(fact) && r.output.head.exprId == key.exprId).map { rows =>
+          val matched = AttributeReference("openivm_matched", BooleanType, nullable = false)()
+          val exists  = Join(left, rows, ExistenceJoin(matched), Some(eq), JoinHint.NONE)
+          val out     = right.output.head
+          val value = Alias(If(matched, fact, Literal.create(null, fact.dataType)), out.name)(
+            exprId = out.exprId,
+            qualifier = out.qualifier,
+            explicitMetadata = Some(out.metadata)
+          )
+          Project(left.output :+ value, exists)
+        }
+      case _ => None
+    }
+  }
+
+  private final case class LookupProbe(
+      index: Int,
+      key: Attribute,
+      factKey: Attribute,
+      left: LogicalPlan,
+      right: LogicalPlan,
+      factValue: Attribute,
+      lookupValue: Attribute
+  )
+
+  // Bound driver results and the generated predicate, independent of source scale.
+  private val LookupKeyByteBudget = 1024 * 1024
+  private val MaxStringKeyBytes   = 256
+
+  private def combineLookupProbes(
+      spark: SparkSession,
+      arms: Seq[LogicalPlan],
+      isBase: LogicalPlan => Boolean
+  ): Option[(Seq[LogicalPlan], String)] = {
+    // The emitted SQL can put a different projection over the same fact scan
+    // under each lookup. Resolve pass-through aliases before grouping probes.
+    def preservedInput(
+        node: LogicalPlan,
+        attrs: Seq[Attribute]
+    ): Option[(LogicalPlan, Seq[Attribute])] =
+      if (!attrs.forall(node.outputSet.contains)) None
+      else if (isBase(node)) Some(node -> attrs)
+      else
+        node match {
+          case Project(columns, child) =>
+            val origins = attrs.flatMap { attr =>
+              columns.find(_.exprId == attr.exprId).flatMap {
+                case a: Attribute           => Some(a)
+                case Alias(a: Attribute, _) => Some(a)
+                case _                      => None
+              }
+            }
+            if (origins.size == attrs.size) preservedInput(child, origins) else None
+          case alias: SubqueryAlias => preservedInput(alias.child, attrs)
+          case f: Filter if AppendOnlyProjection.rowLocal(f.condition) =>
+            val refs = f.condition.references.toSeq
+            preservedInput(f.child, attrs ++ refs).map { case (base, fields) =>
+              val mapped    = AttributeMap(refs.zip(fields.drop(attrs.size)))
+              val condition = f.condition.transform { case a: Attribute => mapped.getOrElse(a, a) }
+              Filter(condition, base) -> fields.take(attrs.size)
+            }
+          case _ => None
+        }
+
+    val direct = arms.zipWithIndex.flatMap {
+      case (Project(Seq(key: Attribute), Join(left, right, LeftSemi, Some(EqualTo(a, b)), JoinHint.NONE)), index) =>
+        def bind(fact: Expression, lookup: Expression): Option[LookupProbe] = (fact, lookup) match {
+          case (factAttr: Attribute, lookupAttr: Attribute)
+              if left.outputSet.contains(factAttr) && right.outputSet.contains(lookupAttr) &&
+                factAttr.dataType == lookupAttr.dataType && CdfNetChangeGrouping.lossless(lookupAttr.dataType) &&
+                lookupAttr.dataType != BinaryType =>
+            preservedInput(left, Seq(key, factAttr)).map { case (base, fields) =>
+              LookupProbe(index, key, fields.head, base, right, fields(1), lookupAttr)
+            }
+          case _ => None
+        }
+        bind(a, b).orElse(bind(b, a))
+      case _ => None
+    }
+    val shared = direct
+      .groupBy(p => p.left -> p.factKey.exprId)
+      .values
+      .toSeq
+      .filter(_.size > 1)
+      .sortBy(group => (-group.size, group.head.index))
+      .headOption
+      .getOrElse(return None)
+    val byKey = shared.groupBy(_.factValue.exprId)
+    def projectKey(base: LookupProbe, input: LogicalPlan): LogicalPlan = {
+      val output = Alias(base.factKey, base.key.name)(
+        exprId = base.key.exprId,
+        qualifier = base.key.qualifier,
+        explicitMetadata = Some(base.key.metadata)
+      )
+      Project(Seq(output), input)
+    }
+    def replace(groups: Seq[Seq[LookupProbe]], fused: Seq[LookupProbe] => LogicalPlan): Seq[LogicalPlan] = {
+      val starts   = groups.map(group => group.head.index -> group).toMap
+      val replaced = groups.flatten.map(_.index).toSet
+      arms.zipWithIndex.flatMap { case (arm, index) =>
+        if (replaced(index)) starts.get(index).map(fused) else Some(arm)
+      }
+    }
+
+    // Only membership matters before the final DISTINCT. If multiple lookup
+    // deltas test the same fact column, union their keys and probe that column
+    // once. This works without collecting any keys or estimating their size.
+    def sharedSemiJoin: Option[(Seq[LogicalPlan], String)] = {
+      val repeated = byKey.valuesIterator.filter(_.size > 1).toSeq
+      if (repeated.isEmpty) return None
+      val merged = replace(
+        repeated,
+        group => {
+          val base      = group.head
+          val keys      = Union(group.map(p => Project(Seq(Alias(p.lookupValue, "changed_key")()), p.right)))
+          val condition = EqualTo(base.factValue, keys.output.head)
+          projectKey(base, Join(base.left, keys, LeftSemi, Some(condition), JoinHint.NONE))
+        }
+      )
+      Some(merged -> "left_join_shared_semijoin")
+    }
+    if (byKey.size == 1) return sharedSemiJoin
+    val factBytes   = shared.head.left.stats.sizeInBytes
+    val lookupBytes = shared.map(_.right.stats.sizeInBytes).sum
+    if (lookupBytes > LookupKeyByteBudget || lookupBytes >= factBytes) return sharedSemiJoin
+
+    val types = shared.map(_.lookupValue.dataType).distinct
+    // Each row has one populated key slot. Charge its maximum width before collecting.
+    val rowBytes = 32 + 8 * types.size + types.map(t => if (t == StringType) MaxStringKeyBytes else t.defaultSize).max
+    val maxRows  = LookupKeyByteBudget / rowBytes
+    val sources = shared.zipWithIndex.map { case (probe, role) =>
+      val value = probe.lookupValue
+      val tooWide =
+        if (value.dataType == StringType)
+          GreaterThan(OctetLength(value), Literal(MaxStringKeyBytes))
+        else Literal(false)
+      val values = types.zipWithIndex.map { case (dataType, slot) =>
+        val empty = Literal.create(null, dataType)
+        val field = if (dataType == value.dataType) If(tooWide, empty, value) else empty
+        Alias(field, s"key_$slot")()
+      }
+      Distinct(
+        Project(
+          Seq(Alias(Literal(role), "role")(), Alias(tooWide, "too_wide")()) ++ values,
+          Filter(IsNotNull(value), probe.right)
+        )
+      )
+    }
+    val rows = StreamingDatasetAccess.ofRows(spark, Union(sources)).take(maxRows + 1)
+    if (rows.length > maxRows || rows.exists(_.getBoolean(1))) return sharedSemiJoin
+    val byRole = rows.groupBy(_.getInt(0))
+    val tests = shared.zipWithIndex.flatMap { case (probe, role) =>
+      val dataType = probe.lookupValue.dataType
+      val column   = types.indexOf(dataType) + 2
+      byRole.get(role).map { values =>
+        InSet(probe.factValue, values.iterator.map(r => Literal.create(r.get(column), dataType).value).toSet)
+      }
+    }
+    val predicate = tests.reduceOption[Expression](Or(_, _)).getOrElse(Literal(false))
+    val fused     = projectKey(shared.head, Filter(predicate, shared.head.left))
+    Some(replace(Seq(shared), _ => fused) -> "left_join_bounded_lookup_keys")
+  }
 
   def derive(
       spark: SparkSession,
-      query: String,
+      analyzed: => LogicalPlan,
       sources: Seq[String],
       active: Set[String],
-      compiled: SparkRefreshRewriter.LeftJoinRepairSource,
+      lineage: Option[SparkRefreshRewriter.LeftJoinLineage],
       isCdf: Boolean,
       lookupRetractions: Set[String] = Set.empty,
-      physicalProjection: Boolean = false
+      physicalProjection: Boolean = false,
+      typedReplacement: Boolean = false,
+      prepareChangeViews: () => Unit = () => (),
+      appendOnlySources: Set[String] = Set.empty,
+      directFact: Option[BoundedLeftJoinFact] = None
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -97,13 +299,31 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           case _                                               => None
         }
 
-    val plan     = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+    def selectsGroupingKey(a: Aggregate): Boolean = (a.groupingExpressions, a.aggregateExpressions) match {
+      case (Seq(key: Attribute), Seq(out: Attribute))           => key.exprId == out.exprId
+      case (Seq(key: Attribute), Seq(Alias(out: Attribute, _))) => key.exprId == out.exprId
+      case _                                                    => false
+    }
+    val plan =
+      if (typedReplacement) ColumnPruning(analyzed).transformUp {
+        // After unused bookkeeping counts have been pruned, the grouped
+        // lookup has exactly the same membership as DISTINCT on its key.
+        case a: Aggregate if selectsGroupingKey(a) => Distinct(Project(a.aggregateExpressions, a.child))
+      }
+      else analyzed
     val observed = inputs(plan).getOrElse(return None)
     if (observed.tail.contains(observed.head) || observed.toSet != sources.toSet || !active.subsetOf(observed.toSet))
       return None
-    val base = parser.parseTableIdentifier(observed.head)
     if (
-      !compiled.lineage.forall { key =>
+      directFact.exists(f =>
+        !typedReplacement || f.name != observed.head || f.changes.isDefined != active(f.name) ||
+          plan.collect { case r: LogicalRelation if sourceOf(r).contains(f.name) => r }.size != 1
+      )
+    ) return None
+    def atFactVersion(p: LogicalPlan): LogicalPlan = directFact.fold(p)(_.bind(p, sourceOf))
+    val base                                       = parser.parseTableIdentifier(observed.head)
+    if (
+      !lineage.forall { key =>
         val compiledBase = parser.parseTableIdentifier(key.relation)
         resolver(base.table, compiledBase.table) && base.database == compiledBase.database
       }
@@ -113,7 +333,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // after a full replacement, use the leading preserved output as the repair
     // key after cancelling identical before/after rows. A lookup's key can
     // have few values and make a sparse change rewrite unrelated base rows.
-    val compactBase = compiled.lineage.isEmpty && isCdf &&
+    val compactBase = !typedReplacement && lineage.isEmpty && isCdf &&
       MvCatalog.lookup(spark, base).exists(_.refreshType == RefreshTypeCode.FullRefresh)
     def firstLookup(node: LogicalPlan): Option[Join] = node match {
       case join: Join            => firstLookup(join.left).orElse(Some(join))
@@ -121,9 +341,24 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       case _                     => None
     }
     val firstJoin = firstLookup(plan).getOrElse(return None)
+    // A computed equality need not expose the comparison value. Discover
+    // keys with the original predicate, then replace *all* rows with the raw
+    // fact value. Different raw values can normalize to the same lookup key.
+    val hidden    = plan.output.filter(a => resolver(a.name, "openivm_left_key"))
+    val projected = typedReplacement && hidden.isEmpty
+    if (projected && (directFact.isEmpty || !isCdf || !observed.tail.exists(active))) return None
     val joinKeys = firstJoin.condition.toSeq
       .flatMap(splitConjunctivePredicates)
       .flatMap {
+        case EqualTo(a, b) if projected =>
+          Seq(a -> b, b -> a).flatMap {
+            case (e, lookup: Attribute)
+                if !e.isInstanceOf[Attribute] && firstJoin.right.outputSet.contains(lookup) &&
+                  e.references.size == 1 && e.references.subsetOf(firstJoin.left.outputSet) =>
+              e.references.toSeq
+            case _ => Seq.empty
+          }
+        case _ if projected                            => Seq.empty
         case EqualTo(a: Attribute, b: Attribute)       => Seq(a, b)
         case EqualNullSafe(a: Attribute, b: Attribute) => Seq(a, b)
         case _                                         => Seq.empty
@@ -135,20 +370,22 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // when the public query projects only a hash or a cast of the key.
     val physicalKey =
       if (physicalProjection)
-        compiled.lineage.flatMap { lineage =>
-          parser.parseExpression(lineage.column) match {
+        lineage.flatMap { key =>
+          parser.parseExpression(key.column) match {
             case attr: UnresolvedAttribute if attr.nameParts.size == 1 => attr.nameParts.headOption
             case _                                                     => None
           }
         }
       else None
-    val (targetKey, baseKey) = plan.output.iterator
+    val useHiddenKey = typedReplacement && hidden.nonEmpty
+    val outputKeys   = if (useHiddenKey) hidden else plan.output
+    val (targetKey, baseKey) = outputKeys.iterator
       .flatMap { output =>
         baseAttribute(plan, output)
-          .filter(a =>
-            (compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))) &&
-              CdfNetChangeGrouping.lossless(a.dataType)
-          )
+          .filter { a =>
+            val isKey = useHiddenKey || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
+            isKey && CdfNetChangeGrouping.lossless(a.dataType)
+          }
           .map(output -> _)
       }
       .take(1)
@@ -157,7 +394,24 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .getOrElse(return None)
 
     def deltaRows(source: String): DataFrame =
-      spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`")
+      directFact
+        .filter(_.name == source)
+        .flatMap(_.changes)
+        .getOrElse(spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`"))
+
+    def distributesOverFactAppends(node: LogicalPlan): Boolean =
+      if (sourceOf(node).contains(observed.head)) true
+      else
+        node match {
+          case join: Join            => distributesOverFactAppends(join.left)
+          case _: Distinct           => false
+          case other if unary(other) => distributesOverFactAppends(other.children.head)
+          case _                     => false
+        }
+    val appendFact = typedReplacement && active.size > 1 && active(observed.head) &&
+      appendOnlySources(observed.head) && distributesOverFactAppends(plan)
+
+    prepareChangeViews()
 
     // Rewritten lookups can publish before/after images for columns the
     // query never reads. Cancel those images before probing the preserved rows.
@@ -265,8 +519,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // Matching either signed image against the current prefix therefore covers
     // both new matches and matches that disappear after a lookup update.
     def probes(node: LogicalPlan, key: Attribute): Seq[LogicalPlan] = sourceOf(node) match {
-      case Some(source) if active(source) => Seq(baseProbe(node, key, source))
-      case Some(_)                        => Seq.empty
+      case Some(source) if active(source) && !appendFact => Seq(baseProbe(node, key, source))
+      case Some(_)                                       => Seq.empty
       case None =>
         node match {
           case join: Join =>
@@ -295,9 +549,58 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val arms = probes(plan, targetKey)
     if (arms.isEmpty) None
     else {
-      val rows = if (arms.size == 1) arms.head else Union(arms)
-      val keys = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(rows))
-      Some(Repair(baseKey.name, targetKey.name, StreamingDatasetAccess.ofRows(spark, keys), compactedLookups.nonEmpty))
+      val combined =
+        if (isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true"))
+          try combineLookupProbes(spark, arms, node => sourceOf(node).contains(observed.head))
+          catch {
+            case NonFatal(error) =>
+              logDebug("Retaining independent left-join probes after bounded key collection failed", error)
+              None
+          }
+        else None
+      val selected = combined.map(_._1).getOrElse(arms)
+      val rows     = if (selected.size == 1) selected.head else Union(selected)
+      val keys     = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(atFactVersion(rows)))
+      // The key groups include all old matches, newly matched rows and siblings
+      // sharing the preserved key. Scope the leaf, not the join result.
+      var membershipJoins = 0
+      def scoped(node: LogicalPlan): LogicalPlan = {
+        if (sourceOf(node).contains(observed.head)) {
+          val key      = node.output.find(_.exprId == baseKey.exprId).get
+          val matches  = Some(EqualNullSafe(key, keys.output.head))
+          val repaired = Join(atFactVersion(node), keys, LeftSemi, matches, JoinHint.NONE)
+          if (appendFact) {
+            // Replace the whole bag on lookup-affected keys. Elsewhere only
+            // the new fact rows need to traverse the current join chain.
+            val appended = replaceLookup(node, observed.head)
+            Union(Seq(repaired, Join(appended, keys, LeftAnti, matches, JoinHint.NONE)))
+          } else repaired
+        } else
+          node match {
+            case j: Join =>
+              val repaired = j.copy(left = scoped(j.left))
+              membershipJoin(repaired) match {
+                case Some(reduced) =>
+                  membershipJoins += 1
+                  reduced
+                case None => repaired
+              }
+            case other => other.withNewChildren(Seq(scoped(other.children.head)))
+          }
+      }
+      val scopedRows = if (typedReplacement) Some(StreamingDatasetAccess.ofRows(spark, scoped(plan))) else None
+      Some(
+        Repair(
+          baseKey.name,
+          targetKey.name,
+          StreamingDatasetAccess.ofRows(spark, keys),
+          compactedLookups.nonEmpty,
+          combined.map(_._2),
+          appendFact,
+          scopedRows,
+          membershipJoins
+        )
+      )
     }
   } catch {
     case NonFatal(error) =>

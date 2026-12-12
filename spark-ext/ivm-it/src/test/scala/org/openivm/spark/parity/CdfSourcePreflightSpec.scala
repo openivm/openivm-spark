@@ -1,9 +1,14 @@
 package org.openivm.spark.parity
 
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.delta.actions.AddFile
 import org.openivm.spark.common.{
   CdfChangeAvailability,
   CdfChangeBatch,
+  BatchVerdict,
   DeltaCommitClassifier,
+  DeltaCommitSummaries,
+  DeltaTableVersion,
   FeatureGate,
   MvCatalog,
   RefreshProfileCatalog,
@@ -27,10 +32,33 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
       CdfChangeBatch("cpsp_b", b0, DeltaCommitClassifier.latestVersion(spark, "cpsp_b")),
       CdfChangeBatch("missing_baseline", CdfChangeBatch.NoBaseline, 1)
     )
-    CdfChangeAvailability.unavailableReasons(spark, checks) shouldBe Map("missing_baseline" -> "cdf_watermark_missing")
+    val reads   = DeltaCommitSummaries.logReads
+    val checked = CdfChangeAvailability.check(spark, checks, proveAppend = true)
+    checked.reasons shouldBe Map("missing_baseline" -> "cdf_watermark_missing")
+    checked.appends.keySet shouldBe Set("cpsp_a", "cpsp_b")
+    checked
+      .appends("cpsp_a")
+      .tableId shouldBe DeltaTableVersion.deltaLogOption(spark, "cpsp_a").get.update().metadata.id
+    DeltaCommitClassifier.classify(spark, "cpsp_a", a0) shouldBe BatchVerdict.InsertOnly
+    DeltaCommitClassifier.classify(spark, "cpsp_b", b0) shouldBe BatchVerdict.InsertOnly
+    DeltaCommitSummaries.logReads shouldBe reads
     intercept[Exception] {
       CdfChangeAvailability.unavailableReasons(spark, checks :+ CdfChangeBatch("cpsp_!invalid", 0, 1))
     }
+
+    val log  = DeltaTableVersion.deltaLogOption(spark, "cpsp_b").get
+    val add  = log.getChanges(b0 + 1).next()._2.collectFirst { case a: AddFile => a }.get
+    val file = new Path(log.dataPath, add.path)
+    file.getFileSystem(log.newDeltaHadoopConf()).delete(file, false) shouldBe true
+    val missing = CdfChangeAvailability.check(spark, checks, proveAppend = true)
+    missing.reasons.keySet shouldBe Set("cpsp_b", "missing_baseline")
+    missing.reasons("cpsp_b") should include("1 of 1 change data files no longer exist")
+    missing.appends.keySet shouldBe Set("cpsp_a")
+
+    sql("INSERT INTO cpsp_a VALUES (2, 30)")
+    val bounded = CdfChangeAvailability.check(spark, checks.take(1), proveAppend = true)
+    bounded.reasons shouldBe empty
+    bounded.appends shouldBe empty
   }
 
   it("keeps multi-source refresh incremental and bag-equivalent after the availability preflight") {

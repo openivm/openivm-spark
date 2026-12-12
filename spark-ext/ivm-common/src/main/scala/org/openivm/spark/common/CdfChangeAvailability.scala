@@ -11,6 +11,7 @@ import org.apache.spark.sql.delta.actions.{
   CommitInfo,
   DeletionVectorDescriptor,
   Metadata,
+  Protocol,
   RemoveFile
 }
 
@@ -84,30 +85,77 @@ object CdfChangeAvailability {
       startVersionExclusive: Long,
       endVersionInclusive: Long
   ): Option[String] =
-    if (endVersionInclusive <= startVersionExclusive) None
-    else
-      try inspect(DeltaTableVersion.deltaLogFor(spark, tableNameOrPath), startVersionExclusive, endVersionInclusive)
-      catch {
-        case NonFatal(failure) if isChangeDataUnavailable(failure) =>
-          Some(s"change feed unreadable: ${describe(failure)}")
-      }
+    prepareCheck(
+      spark,
+      tableNameOrPath,
+      startVersionExclusive,
+      endVersionInclusive,
+      overlap = false,
+      proveAppend = false
+    )().left.toOption
+
+  private[spark] final case class ProvenAppend(dataPath: String, tableId: String)
+  private[spark] final case class Checked(reasons: Map[String, String], appends: Map[String, ProvenAppend])
 
   /** Check independent source ranges before any refresh statement is applied. */
   def unavailableReasons(spark: SparkSession, batches: Seq[CdfChangeBatch]): Map[String, String] =
-    batches
-      .groupBy(_.baseTable)
-      .toSeq
-      .flatMap { case (source, sourceBatches) =>
-        if (!sourceBatches.forall(_.hasBaseline)) Some(source -> "cdf_watermark_missing")
-        else
-          unavailableReason(
-            spark,
-            source,
-            sourceBatches.map(_.startVersionExclusive).min,
-            sourceBatches.map(_.endVersionInclusive).max
-          ).map(detail => source -> s"cdf_change_data_unavailable ($detail)")
+    check(spark, batches, proveAppend = false).reasons
+
+  private[spark] def check(spark: SparkSession, batches: Seq[CdfChangeBatch], proveAppend: Boolean): Checked = {
+    val reasons = Map.newBuilder[String, String]
+    val appends = Map.newBuilder[String, ProvenAppend]
+    batches.groupBy(_.baseTable).toSeq.grouped(ProbeParallelism).foreach { group =>
+      val checks = group.map { case (source, sourceBatches) =>
+        val result =
+          if (!sourceBatches.forall(_.hasBaseline)) () => Left("cdf_watermark_missing")
+          else {
+            val check = prepareCheck(
+              spark,
+              source,
+              sourceBatches.map(_.startVersionExclusive).min,
+              sourceBatches.map(_.endVersionInclusive).max,
+              overlap = group.size > 1,
+              proveAppend = proveAppend && sourceBatches.size == 1
+            )
+            () => check().left.map(detail => s"cdf_change_data_unavailable ($detail)")
+          }
+        source -> result
       }
-      .toMap
+      checks.foreach { case (source, result) =>
+        result().fold(reason => reasons += source -> reason, _.foreach(proof => appends += source -> proof))
+      }
+    }
+    Checked(reasons.result(), appends.result())
+  }
+
+  private def prepareCheck(
+      spark: SparkSession,
+      table: String,
+      startVersionExclusive: Long,
+      endVersionInclusive: Long,
+      overlap: Boolean,
+      proveAppend: Boolean
+  ): () => Either[String, Option[ProvenAppend]] = {
+    def unreadable[A](body: => A): Either[String, A] =
+      try Right(body)
+      catch {
+        case NonFatal(failure) if isChangeDataUnavailable(failure) =>
+          Left(s"change feed unreadable: ${describe(failure)}")
+      }
+    if (endVersionInclusive <= startVersionExclusive) () => Right(None)
+    else {
+      val check = unreadable(
+        inspect(
+          DeltaTableVersion.deltaLogFor(spark, table),
+          startVersionExclusive,
+          endVersionInclusive,
+          overlap,
+          proveAppend
+        )
+      )
+      () => check.flatMap(finish => unreadable(finish()).flatMap(identity))
+    }
+  }
 
   /** Whether `failure`, or any of its causes, reports change rows or commits that no longer exist.
     *
@@ -120,7 +168,13 @@ object CdfChangeAvailability {
       Option(cause.getMessage).exists(message => UnavailableMarkers.exists(message.contains))
     }
 
-  private def inspect(deltaLog: DeltaLog, startVersionExclusive: Long, endVersionInclusive: Long): Option[String] = {
+  private def inspect(
+      deltaLog: DeltaLog,
+      startVersionExclusive: Long,
+      endVersionInclusive: Long,
+      overlap: Boolean,
+      proveAppend: Boolean
+  ): () => Either[String, Option[ProvenAppend]] = {
     val first    = startVersionExclusive + 1L
     val snapshot = deltaLog.update()
     val commits = deltaLog
@@ -131,7 +185,8 @@ object CdfChangeAvailability {
     val range = commits.takeWhile(_._1 <= endVersionInclusive)
     if (range.size.toLong != endVersionInclusive - startVersionExclusive || range.headOption.forall(_._1 != first)) {
       val found = range.headOption.fold("none")(_._1.toString)
-      return Some(s"commits $first..$endVersionInclusive are no longer all in the Delta log (first found: $found)")
+      return () =>
+        Left(s"commits $first..$endVersionInclusive are no longer all in the Delta log (first found: $found)")
     }
 
     val metadataChanges = commits.flatMap { case (version, actions) =>
@@ -146,12 +201,33 @@ object CdfChangeAvailability {
           case (version, metadata) if version <= endVersionInclusive && !changeDataFeedEnabled(metadata) => version
         }
     disabledAt match {
-      case Some(version) => Some(s"the change data feed is not enabled at version $version")
+      case Some(version) => () => Left(s"the change data feed is not enabled at version $version")
       case None =>
-        val files   = range.flatMap { case (_, actions) => filesRead(actions, deltaLog.dataPath) }.distinct
-        val missing = missingFiles(files, deltaLog.newDeltaHadoopConf())
-        if (missing.isEmpty) None
-        else Some(s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}")
+        val files = range.flatMap { case (_, actions) => filesRead(actions, deltaLog.dataPath) }.distinct
+        val conf  = deltaLog.newDeltaHadoopConf()
+        // Let small file checks run while the caller opens the next source log.
+        // Large ranges still submit their file work one source at a time.
+        val checkFiles =
+          if (overlap && files.size <= ProbeParallelism) {
+            val pending = submitFileChecks(files, conf)
+            () => collectMissing(pending)
+          } else () => missingFiles(files, conf)
+        () => {
+          val missing = checkFiles()
+          if (missing.isEmpty) {
+            val tableId = snapshot.metadata.id
+            DeltaCommitSummaries.rememberChecked(tableId, range)
+            val proof =
+              if (
+                proveAppend && snapshot.version == endVersionInclusive && metadataChanges.isEmpty &&
+                !range.exists(_._2.exists(_.isInstanceOf[Protocol])) &&
+                DeltaCommitSummaries.verifiedAppend(tableId, first, endVersionInclusive)
+              )
+                Some(ProvenAppend(deltaLog.dataPath.toString, tableId))
+              else None
+            Right(proof)
+          } else Left(s"${missing.size} of ${files.size} change data files no longer exist, e.g. ${missing.head}")
+        }
     }
   }
 
@@ -193,13 +269,19 @@ object CdfChangeAvailability {
     }
 
   private def missingFiles(paths: Seq[Path], conf: Configuration): Seq[Path] = {
-    def absent(path: Path): Boolean = !path.getFileSystem(conf).exists(path)
-    if (paths.size <= 1) paths.filter(absent)
-    else
-      paths
-        .map(path => path -> probePool.submit(new Callable[Boolean] { override def call(): Boolean = absent(path) }))
-        .collect { case (path, probe) if awaitProbe(probe) => path }
+    if (paths.size <= 1) paths.filter(path => !path.getFileSystem(conf).exists(path))
+    else collectMissing(submitFileChecks(paths, conf))
   }
+
+  private def submitFileChecks(paths: Seq[Path], conf: Configuration): Seq[(Path, Future[Boolean])] =
+    paths.map { path =>
+      path -> probePool.submit(new Callable[Boolean] {
+        override def call(): Boolean = !path.getFileSystem(conf).exists(path)
+      })
+    }
+
+  private def collectMissing(probes: Seq[(Path, Future[Boolean])]): Seq[Path] =
+    probes.collect { case (path, probe) if awaitProbe(probe) => path }
 
   private def awaitProbe(probe: Future[Boolean]): Boolean =
     try probe.get()
