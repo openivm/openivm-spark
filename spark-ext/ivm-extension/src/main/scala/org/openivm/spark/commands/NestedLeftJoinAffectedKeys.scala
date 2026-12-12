@@ -10,7 +10,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{col, first, lit, struct, sum}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{BinaryType, BooleanType, StringType}
+import org.apache.spark.sql.types.{BinaryType, BooleanType, DateType, StringType, TimestampType}
 import org.openivm.spark.common.{
   CdfChangePropagation,
   MvCatalog,
@@ -188,6 +188,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     if (lookupBytes > LookupKeyByteBudget || lookupBytes >= factBytes) return sharedSemiJoin
 
     val types = shared.map(_.lookupValue.dataType).distinct
+    // External Row conversion and file-filter pushdown can rebase historical dates.
+    if (types.contains(DateType) || types.contains(TimestampType)) return sharedSemiJoin
     // Each row has one populated key slot. Charge its maximum width before collecting.
     val rowBytes = 32 + 8 * types.size + types.map(t => if (t == StringType) MaxStringKeyBytes else t.defaultSize).max
     val maxRows  = LookupKeyByteBudget / rowBytes
@@ -216,7 +218,14 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       val dataType = probe.lookupValue.dataType
       val column   = types.indexOf(dataType) + 2
       byRole.get(role).map { values =>
-        InSet(probe.factValue, values.iterator.map(r => Literal.create(r.get(column), dataType).value).toSet)
+        // Delta CDF can decode malformed UTF-8 to a replacement character
+        // before collection. Match the same JVM representation on the fact
+        // side for key discovery only. Collisions just repair extra groups.
+        val fact =
+          if (dataType == StringType && values.exists(_.getString(column).contains("\uFFFD")))
+            ScalaUDF((s: String) => s, StringType, Seq(probe.factValue))
+          else probe.factValue
+        InSet(fact, values.iterator.map(r => Literal.create(r.get(column), dataType).value).toSet)
       }
     }
     val predicate = tests.reduceOption[Expression](Or(_, _)).getOrElse(Literal(false))

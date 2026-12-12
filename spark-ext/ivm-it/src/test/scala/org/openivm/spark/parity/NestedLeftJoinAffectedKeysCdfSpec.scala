@@ -118,7 +118,10 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
 
   it("shares the fact scan for bounded independent lookup changes, including the first and last match") {
     sql("""CREATE TABLE shipment_facts USING DELTA AS
-          |SELECT id, IF(id % 19 = 0, NULL, CAST(id AS STRING)) AS sku FROM range(24000)""".stripMargin)
+          |SELECT id, CASE WHEN id = 81 THEN CAST(X'318032' AS STRING)
+          |                WHEN id = 82 THEN CAST(X'31EFBFBD32' AS STRING)
+          |                WHEN id = 83 THEN CAST(X'318132' AS STRING)
+          |                WHEN id % 19 <> 0 THEN CAST(id AS STRING) END AS sku FROM range(24000)""".stripMargin)
     sql("CREATE TABLE shipment_assignments (fact_id BIGINT, lane INT) USING DELTA")
     sql("CREATE TABLE shipment_labels (sku STRING, label STRING) USING DELTA")
     sql("CREATE TABLE shipment_lanes (lane INT, route STRING) USING DELTA")
@@ -146,12 +149,22 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
     }
     boundedProbes shouldBe 1
 
+    // Three different keys collapse onto the same JVM string. Only the
+    // byte-identical key may match when the group is repaired.
+    sql("INSERT INTO shipment_assignments VALUES (6, 1)")
+    sql("INSERT INTO shipment_labels SELECT CAST(X'318032' AS STRING), 'bytes'")
+    refreshMv("shipment_summary")
+    assertMvCorrect("shipment_summary", query)
+    sql("SELECT label FROM shipment_summary WHERE id = 81").head().getString(0) shouldBe "bytes"
+    sql("SELECT count(label) FROM shipment_summary WHERE id IN (82, 83)").head().getLong(0) shouldBe 0L
+    boundedProbes shouldBe 2
+
     sql("INSERT INTO shipment_assignments VALUES (5, 1)")
     sql("INSERT INTO shipment_labels SELECT REPEAT('🙂', 80), 'wide'")
     sql("INSERT INTO shipment_facts SELECT 24000L, REPEAT('🙂', 80)")
     refreshMv("shipment_summary")
     assertMvCorrect("shipment_summary", query)
-    boundedProbes shouldBe 1
+    boundedProbes shouldBe 2
   }
 
   it("probes a shared fact attribute once for overlapping signed changes from different tables") {
