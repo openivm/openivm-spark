@@ -10390,9 +10390,13 @@ case class RefreshMaterializedViewCommand(
                     RefreshPerf.timeStmt(refreshId, viewLabel, idx, kind) {
                       withPlanTimeBroadcastDisabled {
                         // The Delta writer preserves clustering metadata on a full replace.
-                        val original = rows
-                        val compact  = IntervalGridJoin.rewrite(original)
-                        if (compact.isDefined) profile.appendStep("window_interval_grid", "", 0L)
+                        val original     = rows
+                        lazy val writers = Try(IntervalGridJoin.writers(spark, meta.location)).getOrElse(1)
+                        val compact      = IntervalGridJoin.rewrite(original, writers)
+                        if (compact.isDefined) {
+                          profile.appendStep("window_interval_grid", "", 0L)
+                          if (writers > 1) profile.appendStep("window_grid_writers", s"tasks=$writers", 0L)
+                        }
                         compact
                           .getOrElse(original)
                           .write

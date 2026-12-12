@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.DataFrame
+import org.apache.spark.openivm.OpenIvmSchedulerCapacity
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.Max
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftOuter}
@@ -12,11 +13,13 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LogicalPlan,
   OneRowRelation,
   Project,
+  RepartitionByExpression,
   Window
 }
 import org.apache.spark.sql.catalyst.util.ArrayData
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ArrayType, IntegerType, LongType}
+import org.openivm.spark.common.DeltaTableVersion
 
 import scala.util.Try
 
@@ -25,7 +28,24 @@ import scala.util.Try
   * where the right side is entirely absent.
   */
 private[commands] object IntervalGridJoin extends PredicateHelper {
-  def rewrite(rows: DataFrame): Option[DataFrame] = {
+
+  /** A singleton join leaves one task to expand and write the entire grid.
+    * Redistribute compact spans only if the previous output can amortize
+    * opening the additional files. Use the existing scheduler allocation.
+    */
+  def writers(spark: SparkSession, location: String): Int = {
+    val conf = spark.sessionState.conf
+    val sc   = spark.sparkContext
+    if (conf.numShufflePartitions != 1 || sc.getConf.getBoolean("spark.dynamicAllocation.enabled", false)) return 1
+    val count = for {
+      slots <- OpenIvmSchedulerCapacity.concurrentTasks(sc) if slots > 1
+      log   <- DeltaTableVersion.deltaLogOption(spark, location)
+      snapshot = log.update() if snapshot.metadata.partitionColumns.isEmpty && conf.filesOpenCostInBytes > 0L
+    } yield math.min(slots.toLong, snapshot.sizeInBytes / conf.filesOpenCostInBytes).toInt
+    count.filter(_ > 1).getOrElse(1)
+  }
+
+  def rewrite(rows: DataFrame, writers: => Int = 1): Option[DataFrame] = {
     if (
       !rows.queryExecution.analyzed.exists {
         case g: Generate => g.generator.isInstanceOf[Explode]
@@ -37,7 +57,7 @@ private[commands] object IntervalGridJoin extends PredicateHelper {
         case p: Project if p.projectList.forall(_.deterministic) => p
       }
       input <- Some(project.child).collect {
-        case j: Join if j.joinType == LeftOuter && j.hint == JoinHint.NONE => j
+        case j: Join if j.joinType == LeftOuter && j.hint == JoinHint.NONE && j.deterministic => j
       }
       left <- Some(input.left).collect {
         case j: Join
@@ -78,7 +98,9 @@ private[commands] object IntervalGridJoin extends PredicateHelper {
       val hi        = joined.output.last
       val elem      = AttributeReference(grid.name, IntegerType, nullable = false)()
       val points    = Sequence(Coalesce(Seq(lo, Literal(0))), Coalesce(Seq(hi, Literal(end))), None)
-      val expanded  = Generate(Explode(points), Nil, false, None, Seq(elem), joined)
+      val tasks     = writers
+      val compact   = if (tasks > 1) RepartitionByExpression(group.map(_._1), joined, Some(tasks)) else joined
+      val expanded  = Generate(Explode(points), Nil, false, None, Seq(elem), compact)
       val result = Project(
         input.output.map { a =>
           def as(e: Expression) =
