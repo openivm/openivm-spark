@@ -408,6 +408,14 @@ export class NativeProviders implements Providers {
     if (frame.probeError === 'runner_metadata_missing') {
       throw new GuestNotReady(`Guest ${id} runner metadata is not ready`);
     }
+    if (frame.probeError === 'servicing_script_unreadable') {
+      throw new Error(`Guest ${id} servicing script is unreadable (content suppressed)`);
+    }
+    if (frame.probeError === 'servicing_script_unsupported') {
+      throw new Error(
+        `Guest ${id} servicing script has unsupported type or size (content suppressed)`,
+      );
+    }
     if (frame.probeError) {
       throw new Error(`Guest ${id} has invalid runner metadata (content suppressed)`);
     }

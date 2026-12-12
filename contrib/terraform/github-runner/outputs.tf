@@ -3,6 +3,26 @@ output "resource_group_name" {
   value       = module.github_runner.resource_group_name
 }
 
+output "runner_policy_sha256" {
+  description = "Confirms that the initialized child module contains the committed lifecycle protections."
+  value       = module.github_runner.openivm_spark_policy_sha256
+
+  precondition {
+    condition     = module.github_runner.openivm_spark_policy_sha256 == filesha256("${path.module}/module-overrides/policy.tf")
+    error_message = "Run install-module-overrides.sh after Terraform initialization; the loaded runner policy override does not match the committed source."
+  }
+}
+
+output "runner_bootstrap_sha256" {
+  description = "Confirms that Terraform embeds the repo-owned credential-safe servicing bootstrap."
+  value       = module.github_runner.openivm_spark_bootstrap_sha256
+
+  precondition {
+    condition     = module.github_runner.openivm_spark_bootstrap_sha256 == filesha256("${path.module}/../../../.devcontainer/src/runner/templates/bootstrap-github-runner.safe-v3.sh")
+    error_message = "Run install-module-overrides.sh after Terraform initialization; the loaded runner bootstrap does not match the repo-owned safe servicing template."
+  }
+}
+
 output "location" {
   description = "Azure region"
   value       = module.github_runner.location
