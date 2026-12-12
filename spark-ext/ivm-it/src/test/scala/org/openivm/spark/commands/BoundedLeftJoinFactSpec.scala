@@ -79,4 +79,35 @@ class BoundedLeftJoinFactSpec extends IvmParitySpecBase("bounded-fact") with Cdf
     steps.count(_ == "left_join_typed_keyed_replace") shouldBe 3
     steps.count(_ == "left_join_typed_append_facts") shouldBe 1
   }
+
+  it("uses the projected fact value to replace every copy of a normalized lookup key") {
+    sql("CREATE TABLE facts(k STRING, secondary STRING) USING DELTA")
+    sql("INSERT INTO facts VALUES (' x','q'),('x','q'),('x','p'),('x','p'),(NULL,'p')")
+    sql("CREATE TABLE labels(k STRING, name STRING) USING DELTA")
+    sql("INSERT INTO labels VALUES ('s:x','one'),('s:x','one'),('t:q','Q')")
+    sql("CREATE MATERIALIZED VIEW roles REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM labels")
+    val text = """
+      SELECT f.k AS raw_key, f.secondary, a.name AS primary_label, b.name AS secondary_label
+      FROM facts f LEFT JOIN roles a ON a.k = concat('s:', trim(f.k))
+      LEFT JOIN roles b ON concat('t:', trim(f.secondary)) = b.k
+    """
+    sql(s"CREATE MATERIALIZED VIEW decorated REFRESH POLICY INCREMENTAL STRICT AS $text")
+    sql("CREATE MATERIALIZED VIEW decorated_child REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM decorated")
+    def check(): Unit = {
+      Seq("roles", "decorated", "decorated_child").foreach(refreshMv)
+      assertMvCorrect("decorated", text)
+      assertMvCorrect("decorated_child", text)
+    }
+    sql("INSERT INTO facts VALUES ('x','q'), (' y ','z'),(NULL,'p')")
+    sql("DELETE FROM labels WHERE k = 's:x'")
+    sql("INSERT INTO labels VALUES ('t:p','P'),('t:p','P')")
+    check()
+    sql("UPDATE facts SET k = 'x' WHERE k = ' y '")
+    sql("DELETE FROM labels WHERE k = 't:p'")
+    sql("INSERT INTO labels VALUES ('s:x','new')")
+    check()
+    val markers = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%decorated' AND step_name = 'left_join_projected_fact_key'")
+    markers.count() shouldBe 2L
+  }
 }

@@ -341,9 +341,24 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       case _                     => None
     }
     val firstJoin = firstLookup(plan).getOrElse(return None)
+    // A computed equality need not expose the comparison value. Discover
+    // keys with the original predicate, then replace *all* rows with the raw
+    // fact value. Different raw values can normalize to the same lookup key.
+    val hidden    = plan.output.filter(a => resolver(a.name, "openivm_left_key"))
+    val projected = typedReplacement && hidden.isEmpty
+    if (projected && (directFact.isEmpty || !isCdf || !observed.tail.exists(active))) return None
     val joinKeys = firstJoin.condition.toSeq
       .flatMap(splitConjunctivePredicates)
       .flatMap {
+        case EqualTo(a, b) if projected =>
+          Seq(a -> b, b -> a).flatMap {
+            case (e, lookup: Attribute)
+                if !e.isInstanceOf[Attribute] && firstJoin.right.outputSet.contains(lookup) &&
+                  e.references.size == 1 && e.references.subsetOf(firstJoin.left.outputSet) =>
+              e.references.toSeq
+            case _ => Seq.empty
+          }
+        case _ if projected                            => Seq.empty
         case EqualTo(a: Attribute, b: Attribute)       => Seq(a, b)
         case EqualNullSafe(a: Attribute, b: Attribute) => Seq(a, b)
         case _                                         => Seq.empty
@@ -362,15 +377,15 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           }
         }
       else None
-    val outputKeys =
-      if (typedReplacement) plan.output.filter(a => resolver(a.name, "openivm_left_key")) else plan.output
+    val useHiddenKey = typedReplacement && hidden.nonEmpty
+    val outputKeys   = if (useHiddenKey) hidden else plan.output
     val (targetKey, baseKey) = outputKeys.iterator
       .flatMap { output =>
         baseAttribute(plan, output)
-          .filter(a =>
-            (typedReplacement || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))) &&
-              CdfNetChangeGrouping.lossless(a.dataType)
-          )
+          .filter { a =>
+            val isKey = useHiddenKey || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
+            isKey && CdfNetChangeGrouping.lossless(a.dataType)
+          }
           .map(output -> _)
       }
       .take(1)

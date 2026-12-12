@@ -7671,8 +7671,8 @@ case class RefreshMaterializedViewCommand(
         if (replaceBatch) return executeFull("replacement_or_unavailable_classifier")
       }
 
-      // The physical projection already records the preserved key. If the typed
-      // plan proves its lineage and scope, compile the one-commit repair directly.
+      // The preserved key can be a hidden column or an unchanged fact column
+      // in the public output. Prove its lineage before the one-commit repair.
       if (
         meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin && !filteredBackingCascade &&
         spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
@@ -7696,16 +7696,17 @@ case class RefreshMaterializedViewCommand(
           val repair = profile.timeStep("left_join_typed_repair_plan") {
             Try {
               val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
+              val target = spark.read.format("delta").load(meta.location).schema
               val physical =
-                meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
+                if (target.fieldNames.contains("openivm_left_key"))
+                  meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
+                else meta.querySql
               val query = profile.timeStep("left_join_typed_query_analysis") {
                 val bound = AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, currentSourceRelations)
                 bound.foreach(_ => profile.appendStep("left_join_typed_reuse_analysis", "", 0L))
                 InlineCTE(alwaysInline = true)(bound.getOrElse(spark.sql(physical).queryExecution.analyzed))
               }
-              val target = spark.read.format("delta").load(meta.location).schema
               if (
-                !query.output.exists(_.name == "openivm_left_key") ||
                 query.output.map(a => a.name -> a.dataType) != target.fields.toSeq.map(f => f.name -> f.dataType) ||
                 MvDeterminism.varyingExpressions(query).nonEmpty ||
                 query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
@@ -7760,6 +7761,7 @@ case class RefreshMaterializedViewCommand(
           }
           if (repair.isDefined) {
             val plan = repair.get
+            if (plan.targetKey != "openivm_left_key") profile.appendStep("left_join_projected_fact_key", "", 0L)
             plan.probeStep.foreach(step => profile.appendStep(step, "", 0L))
             if (plan.appendedFacts) profile.appendStep("left_join_typed_append_facts", "", 0L)
             if (plan.membershipJoins > 0)
