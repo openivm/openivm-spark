@@ -64,21 +64,7 @@ private[spark] object CdfCreateSnapshots {
     def initialRows(spark: SparkSession, plan: LogicalPlan): DataFrame = {
       val frames = sources.map { source =>
         val raw = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
-        val indexes = raw.queryExecution.analyzed.collect { case logical: LogicalRelation =>
-          logical.relation match {
-            case relation: HadoopFsRelation =>
-              relation.location match {
-                case index: TahoeLogFileIndex => Some(index)
-                case _                        => None
-              }
-            case _ => None
-          }
-        }.flatten
-        require(
-          indexes.size == 1 && path(indexes.head.path.toString) == path(source.dataPath) &&
-            indexes.head.metadata.id == source.tableId && indexes.head.versionToUse.contains(source.version),
-          s"CREATE source '${source.name}' did not bind the captured Delta snapshot"
-        )
+        verifyRead(raw, source.name, source.dataPath, source.tableId, source.version)
         val schemaChanged = source.schema.fields.exists { field =>
           val matches = raw.schema.fields.filter(_.name.equalsIgnoreCase(field.name))
           matches.length != 1 || matches.head.dataType != field.dataType
@@ -155,16 +141,54 @@ private[spark] object CdfCreateSnapshots {
     }
   }
 
+  def verifyRead(raw: DataFrame, name: String, location: String, id: String, version: Long): Unit = {
+    val indexes = raw.queryExecution.analyzed.collect { case logical: LogicalRelation =>
+      logical.relation match {
+        case relation: HadoopFsRelation =>
+          relation.location match {
+            case index: TahoeLogFileIndex => Some(index)
+            case _                        => None
+          }
+        case _ => None
+      }
+    }.flatten
+    require(
+      indexes.size == 1 && path(indexes.head.path.toString) == path(location) &&
+        indexes.head.metadata.id == id && indexes.head.versionToUse.contains(version),
+      s"Source '${name}' did not bind the captured Delta snapshot"
+    )
+  }
+
+  private def recordsFor(encoded: String): Seq[com.fasterxml.jackson.databind.JsonNode] = {
+    require(
+      encoded.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 65536,
+      "CREATE source vector is too large"
+    )
+    val nodes = json.readTree(encoded)
+    require(nodes != null && nodes.isArray, "invalid CREATE source vector")
+    (0 until nodes.size()).map(i => nodes.get(i))
+  }
+
+  def trackedAtCreate(
+      properties: Map[String, String],
+      name: String,
+      location: String,
+      id: String,
+      through: Long
+  ): Boolean =
+    properties.get(Property).exists { encoded =>
+      val matches = recordsFor(encoded).filter(_.path("source").asText() == name)
+      matches.size == 1 && matches.forall { m =>
+        m.path("tracked").isBoolean && m.path("tracked").asBoolean() &&
+        m.path("version").isIntegralNumber && m.path("version").canConvertToLong &&
+        m.path("version").asLong() >= 0L && m.path("version").asLong() <= through &&
+        m.path("tableId").asText() == id && path(m.path("path").asText()) == path(location)
+      }
+    }
+
   def verifyRecovered(spark: SparkSession, properties: Map[String, String], sourceNames: Seq[String]): Unit =
     properties.get(Property).foreach { encoded =>
-      require(
-        encoded.getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 65536,
-        "CREATE source vector is too large"
-      )
-      val nodes = json.readTree(encoded)
-      require(nodes != null && nodes.isArray, "invalid CREATE source vector")
-      val records = (0 until nodes.size()).map(i => nodes.get(i))
-      val names = records.map { node =>
+      val names = recordsFor(encoded).map { node =>
         require(
           node.isObject && node.hasNonNull("source") && node.get("source").isTextual &&
             node.hasNonNull("path") && node.get("path").isTextual &&

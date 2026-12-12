@@ -7600,7 +7600,7 @@ case class RefreshMaterializedViewCommand(
         cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
         cdfChangeBatches.map(_.baseTable).distinct.size == cdfChangeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable)) &&
-        lockedUpstreams.size >= meta.sourceTables.distinct.size &&
+        lockedUpstreams.nonEmpty && lockedUpstreams.size + 1 >= meta.sourceTables.distinct.size &&
         CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
       ) {
         val views      = scala.collection.mutable.ArrayBuffer.empty[String]
@@ -7620,13 +7620,27 @@ case class RefreshMaterializedViewCommand(
               if (
                 !query.output.exists(_.name == "openivm_left_key") ||
                 query.output.map(a => a.name -> a.dataType) != target.fields.toSeq.map(f => f.name -> f.dataType) ||
-                !meta.sourceTables.forall(s => deltaPhysicalIdentity(spark, s).exists(locked)) ||
                 MvDeterminism.varyingExpressions(query).nonEmpty ||
                 query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
               ) None
               else {
                 val changed = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
-                NestedLeftJoinAffectedKeys.derive(
+                val unlocked = meta.sourceTables.distinct
+                  .map(s => s -> deltaPhysicalIdentity(spark, s).get)
+                  .filterNot { case (_, id) => locked.contains(id) }
+                require(unlocked.size <= 1)
+                val fact = unlocked.headOption.map { case (source, id) =>
+                  BoundedLeftJoinFact.capture(
+                    spark,
+                    meta,
+                    viewNameStr,
+                    source,
+                    id,
+                    changed.get(source),
+                    cdfBatchVerdicts.get(source)
+                  )
+                }
+                val derived = NestedLeftJoinAffectedKeys.derive(
                   spark,
                   query,
                   meta.sourceTables,
@@ -7635,9 +7649,10 @@ case class RefreshMaterializedViewCommand(
                   isCdf = true,
                   lookupRetractions = sourceDeltaShape.collect { case (s, DeltaShape.General) => s }.toSet,
                   typedReplacement = true,
+                  directFact = fact,
                   prepareChangeViews = () =>
                     profile.timeStep("left_join_typed_register_changes") {
-                      for ((source, batch) <- changed) {
+                      for ((source, batch) <- changed if !fact.exists(_.name == source)) {
                         views += StagingDeltaView.deltaViewName(source)
                         views += "_openivm_cdf_raw_" + source.split("\\.").last
                         propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
@@ -7648,6 +7663,8 @@ case class RefreshMaterializedViewCommand(
                       cdfBatchVerdicts.collect { case (source, BatchVerdict.InsertOnly) => source }.toSet
                     else Set.empty
                 )
+                if (fact.nonEmpty && derived.nonEmpty) profile.appendStep("left_join_pinned_fact", "", 0L)
+                derived
               }
             }.recover { case NonFatal(error) =>
               logDebug("Retaining native SQL after typed left-join planning failed", error)

@@ -1,0 +1,82 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{BatchVerdict, CdfChangeBatch, MvCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class BoundedLeftJoinFactSpec extends IvmParitySpecBase("bounded-fact") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.openivm.profile.refresh"                -> "true",
+    LeftJoinAffectedKeys.EnabledKey                -> "true",
+    NestedLeftJoinAffectedKeys.PhysicalKeysEnabled -> "true",
+    AppendOnlyProjection.EnabledKey                -> "true"
+  )
+  private val query = """
+    SELECT f.id,f.item,l.label,p.description FROM default.sales f
+      LEFT JOIN default.lookup_one l ON f.item=l.item
+      LEFT JOIN default.lookup_two p ON l.label=p.label
+  """
+  it("pins a direct fact, handles lookup-only, append and retract rounds and propagates the exact bag") {
+    sql("CREATE TABLE sales(id INT,item STRING) USING DELTA")
+    sql("INSERT INTO sales VALUES (1,'a'),(1,'b'),(2,'missing'),(NULL,NULL)")
+    sql("CREATE TABLE s1 USING DELTA AS SELECT * FROM VALUES ('a','x'),('a','x'),('b','y') AS t(item,label)")
+    sql("CREATE TABLE s2 USING DELTA AS SELECT 'x' AS label,'x1' AS description")
+    for ((mv, src) <- Seq("lookup_one" -> "s1", "lookup_two" -> "s2"))
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $src")
+    sql(s"CREATE MATERIALIZED VIEW joined REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("CREATE MATERIALIZED VIEW child REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM joined")
+    def check(): Unit = {
+      Seq("lookup_one", "lookup_two", "joined", "child").foreach(refreshMv)
+      assertMvCorrect("joined", query)
+      assertMvCorrect("child", query)
+    }
+
+    val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("joined")).get
+    val source   = "default.sales"
+    val identity = MvCommandHelper.deltaPhysicalIdentity(spark, source).get
+    val start    = meta.changeWatermarks(source).encode.stripPrefix("v:").toLong
+    sql("INSERT INTO sales VALUES (3,'a'),(2,'missing'),(2,'missing')")
+    val batch = CdfChangeBatch(source, start, start + 1L)
+    val pin = BoundedLeftJoinFact.capture(
+      spark,
+      meta,
+      "default.joined",
+      source,
+      identity,
+      Some(batch),
+      Some(BatchVerdict.InsertOnly)
+    )
+    val original = spark.table(source).queryExecution.analyzed
+    val plan     = pin.bind(original, _ => Some(source))
+    val rows     = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan)
+    sql("INSERT INTO sales VALUES (4,'c')")
+    assert(rows.count() == 7L)
+    assert(pin.changes.get.count() == 3L)
+    intercept[IllegalArgumentException] {
+      BoundedLeftJoinFact.capture(
+        spark,
+        meta,
+        "default.joined",
+        source,
+        (identity._1, "other"),
+        Some(batch),
+        Some(BatchVerdict.InsertOnly)
+      )
+    }
+
+    sql("INSERT INTO s2 VALUES ('y','y1'), ('y','y1')")
+    check()
+    sql("DELETE FROM s1 WHERE item='a'")
+    check()
+    sql("UPDATE sales SET item='b' WHERE id=2")
+    sql("DELETE FROM sales WHERE item IS NULL")
+    check()
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%joined'")
+      .select("step_name")
+      .collect()
+      .map(_.getString(0))
+    steps.count(_ == "left_join_pinned_fact") shouldBe 3
+    steps.count(_ == "left_join_typed_keyed_replace") shouldBe 3
+    steps.count(_ == "left_join_typed_append_facts") shouldBe 1
+  }
+}

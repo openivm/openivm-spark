@@ -235,7 +235,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       physicalProjection: Boolean = false,
       typedReplacement: Boolean = false,
       prepareChangeViews: () => Unit = () => (),
-      appendOnlySources: Set[String] = Set.empty
+      appendOnlySources: Set[String] = Set.empty,
+      directFact: Option[BoundedLeftJoinFact] = None
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
@@ -313,7 +314,14 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val observed = inputs(plan).getOrElse(return None)
     if (observed.tail.contains(observed.head) || observed.toSet != sources.toSet || !active.subsetOf(observed.toSet))
       return None
-    val base = parser.parseTableIdentifier(observed.head)
+    if (
+      directFact.exists(f =>
+        !typedReplacement || f.name != observed.head || f.changes.isDefined != active(f.name) ||
+          plan.collect { case r: LogicalRelation if sourceOf(r).contains(f.name) => r }.size != 1
+      )
+    ) return None
+    def atFactVersion(p: LogicalPlan): LogicalPlan = directFact.fold(p)(_.bind(p, sourceOf))
+    val base                                       = parser.parseTableIdentifier(observed.head)
     if (
       !lineage.forall { key =>
         val compiledBase = parser.parseTableIdentifier(key.relation)
@@ -371,7 +379,10 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .getOrElse(return None)
 
     def deltaRows(source: String): DataFrame =
-      spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`")
+      directFact
+        .filter(_.name == source)
+        .flatMap(_.changes)
+        .getOrElse(spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`"))
 
     def distributesOverFactAppends(node: LogicalPlan): Boolean =
       if (sourceOf(node).contains(observed.head)) true
@@ -534,7 +545,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
         else None
       val selected = combined.map(_._1).getOrElse(arms)
       val rows     = if (selected.size == 1) selected.head else Union(selected)
-      val keys     = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(rows))
+      val keys     = Project(Seq(Alias(rows.output.head, "openivm_left_key")()), Distinct(atFactVersion(rows)))
       // The key groups include all old matches, newly matched rows and siblings
       // sharing the preserved key. Scope the leaf, not the join result.
       var membershipJoins = 0
@@ -542,7 +553,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
         if (sourceOf(node).contains(observed.head)) {
           val key      = node.output.find(_.exprId == baseKey.exprId).get
           val matches  = Some(EqualNullSafe(key, keys.output.head))
-          val repaired = Join(node, keys, LeftSemi, matches, JoinHint.NONE)
+          val repaired = Join(atFactVersion(node), keys, LeftSemi, matches, JoinHint.NONE)
           if (appendFact) {
             // Replace the whole bag on lookup-affected keys. Elsewhere only
             // the new fact rows need to traverse the current join chain.
