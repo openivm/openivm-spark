@@ -4463,7 +4463,9 @@ case class CreateMaterializedViewCommand(
                       effectiveRefreshType == RefreshTypeCode.WindowPartition &&
                       MvDeterminism.varyingExpressions(initialCountPlan).isEmpty
                     )
-                      IntervalGridJoin.rewrite(grouped, partitionColumns.isEmpty)
+                      // Initial clustering can compact the grid immediately, even below
+                      // the normal file threshold. Split spans only on refresh.
+                      IntervalGridJoin.rewrite(grouped)
                     else None
                   if (grouped ne initial) profile.appendStep("create_grouped_integer_count", "", 0L)
                   interval.foreach(grid => profile.appendStep("create_interval_grid", s"tasks=${grid.writers}", 0L))

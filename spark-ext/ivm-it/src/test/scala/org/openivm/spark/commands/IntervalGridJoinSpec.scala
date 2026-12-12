@@ -53,6 +53,7 @@ class IntervalGridJoinSpec extends IvmParitySpecBase("interval-grid") with CdfMo
     val input  = spark.sql(query.replace(base, "SELECT * FROM grid_keys"))
     val before = spark.sessionState.conf.numShufflePartitions
     val spread = IntervalGridJoin.rewrite(input, unpartitioned = true).get
+    assert(IntervalGridJoin.rewrite(input).get.writers == 1)
     assert(spread.writers == 2)
     val output = spread.rows
     assert(output.queryExecution.analyzed.exists(_.nodeName == "RepartitionByExpression"))
