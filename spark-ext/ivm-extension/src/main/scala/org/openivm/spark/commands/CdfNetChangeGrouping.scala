@@ -2,20 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{Column, DataFrame}
 import org.apache.spark.sql.catalyst.expressions.AttributeSet
-import org.apache.spark.sql.catalyst.plans.logical.{
-  Aggregate,
-  Distinct,
-  Filter,
-  Generate,
-  Join,
-  LocalRelation,
-  LogicalPlan,
-  OneRowRelation,
-  Project,
-  SubqueryAlias,
-  Union,
-  Window
-}
+import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Filter, Join, LogicalPlan, Project, SubqueryAlias, Union}
 import org.apache.spark.sql.functions.{col, lit, sum, udf}
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.CdfChangePropagation
@@ -50,18 +37,11 @@ private[spark] object CdfNetChangeGrouping {
     }
   }
 
-  /** Physical columns the selected plan outputs and row-producing operators depend on. */
+  /** Physical columns read by a row-local plan, including predicates and DISTINCT keys. */
   def readColumns(
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
       selected: Set[String]
-  ): Map[String, Set[String]] = readColumns(plan, sourceOf, selected, plan.outputSet)
-
-  def readColumns(
-      plan: LogicalPlan,
-      sourceOf: LogicalPlan => Option[String],
-      selected: Set[String],
-      outputs: AttributeSet
   ): Map[String, Set[String]] = {
     def read(node: LogicalPlan, required: AttributeSet): Seq[(String, String)] = sourceOf(node) match {
       case Some(source) if selected(source) => node.output.filter(required.contains).map(a => source -> a.name)
@@ -75,20 +55,8 @@ private[spark] object CdfNetChangeGrouping {
           case j: Join =>
             val refs = required ++ j.condition.map(_.references).getOrElse(AttributeSet.empty)
             read(j.left, refs.intersect(j.left.outputSet)) ++ read(j.right, refs.intersect(j.right.outputSet))
-          case a: Aggregate =>
-            val values = a.aggregateExpressions.filter(c => required.contains(c.toAttribute))
-            read(a.child, AttributeSet((a.groupingExpressions ++ values).flatMap(_.references)))
-          case w: Window =>
-            val orderAndPartition = w.partitionSpec ++ w.orderSpec
-            val values            = w.windowExpressions.filter(c => required.contains(c.toAttribute))
-            val refs =
-              if (values.isEmpty) AttributeSet.empty
-              else AttributeSet((orderAndPartition ++ values).flatMap(_.references))
-            read(w.child, (required ++ refs).intersect(w.child.outputSet))
-          case g: Generate      => read(g.child, (required ++ g.generator.references).intersect(g.child.outputSet))
           case a: SubqueryAlias => read(a.child, required)
           case d: Distinct      => read(d.child, d.child.outputSet)
-          case _: LocalRelation | _: OneRowRelation => Seq.empty
           case u: Union if !u.byName && !u.allowMissingCol =>
             u.children.flatMap(child =>
               read(
@@ -101,7 +69,7 @@ private[spark] object CdfNetChangeGrouping {
           case _ => throw new IllegalArgumentException(s"Cannot trace required columns through ${node.nodeName}")
         }
     }
-    read(plan, outputs).groupBy(_._1).map { case (source, columns) => source -> columns.map(_._2).toSet }
+    read(plan, plan.outputSet).groupBy(_._1).map { case (source, columns) => source -> columns.map(_._2).toSet }
   }
 
   def projectionUnchanged(rows: DataFrame, names: Set[String]): Boolean = {

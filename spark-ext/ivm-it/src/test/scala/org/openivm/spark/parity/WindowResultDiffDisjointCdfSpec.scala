@@ -5,11 +5,10 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WindowResultDiffDisjointCdfSpec extends IvmParitySpecBase("window-result-diff-disjoint") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.WindowSnapshotCacheEnabledKey               -> "true",
-    FeatureGate.ProfileRefreshKey                           -> "true",
-    "spark.sql.codegen.factoryMode"                         -> "NO_CODEGEN",
-    "spark.openivm.refresh.windowUpstreamDisjoint.enabled"  -> "true",
-    "spark.openivm.refresh.windowClockPayloadReuse.enabled" -> "true"
+    FeatureGate.WindowSnapshotCacheEnabledKey              -> "true",
+    FeatureGate.ProfileRefreshKey                          -> "true",
+    "spark.sql.codegen.factoryMode"                        -> "NO_CODEGEN",
+    "spark.openivm.refresh.windowUpstreamDisjoint.enabled" -> "true"
   )
 
   it("applies disjoint timestamp snapshots in one write and preserves clustering and downstream CDF") {
@@ -87,49 +86,6 @@ class WindowResultDiffDisjointCdfSpec extends IvmParitySpecBase("window-result-d
       .filter(_.stepName == "execute_refresh_sql_stmt")
       .map(_.detail)
       .exists(_.contains("view_delta_ctas")) shouldBe true
-  }
-
-  it("reuses the stored payload only for bounded CDF changes to a forwarded clock and unread columns") {
-    sql("CREATE TABLE clock_candidates(d INT, k INT, score INT, a INT) USING DELTA")
-    sql("CREATE TABLE clock_lookup(k INT, snapshot_count INT, published TIMESTAMP) USING DELTA")
-    sql("INSERT INTO clock_candidates VALUES (1, 10, 5, 100), (1, 10, 7, 101), (2, 20, 2, 111)")
-    sql("INSERT INTO clock_lookup VALUES (10, 1, TIMESTAMP '2026-01-01'), (20, 1, TIMESTAMP '2026-01-01')")
-    sql(
-      "CREATE MATERIALIZED VIEW clock_candidates_mv REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM clock_candidates"
-    )
-    sql("CREATE MATERIALIZED VIEW clock_lookup_mv REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM clock_lookup")
-    val query =
-      """SELECT ranked.d, ranked.k, ranked.a, lookup.published
-        |FROM (
-        |  SELECT d, k, a, ROW_NUMBER() OVER (PARTITION BY d, k ORDER BY score DESC, a DESC) AS rn
-        |  FROM clock_candidates_mv
-        |) AS ranked INNER JOIN clock_lookup_mv AS lookup ON ranked.a - 91 = lookup.k
-        |WHERE ranked.rn = 1""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW clock_ranked CLUSTER BY (d, k) REFRESH POLICY INCREMENTAL STRICT AS $query")
-    val child = "SELECT * FROM clock_ranked WHERE k = 10"
-    sql(s"CREATE MATERIALIZED VIEW clock_ranked_child REFRESH POLICY INCREMENTAL STRICT AS $child")
-
-    def assertBoth(): Unit = {
-      refreshMv("clock_ranked")
-      assertMvCorrect("clock_ranked", query)
-      refreshMv("clock_ranked_child")
-      assertMvCorrect("clock_ranked_child", s"SELECT * FROM ($query) WHERE k = 10")
-    }
-    def reused = RefreshProfileCatalog
-      .scanAll(spark)
-      .count(r => r.viewName.split('.').last == "clock_ranked" && r.stepName == "window_clock_payload_reused")
-
-    sql("UPDATE clock_lookup SET snapshot_count = snapshot_count + 1, published = TIMESTAMP '2026-01-02'")
-    refreshMv("clock_lookup_mv")
-    assertBoth()
-    reused shouldBe 1
-
-    sql("INSERT INTO clock_candidates VALUES (1, 10, 10, 111)")
-    sql("UPDATE clock_lookup SET published = TIMESTAMP '2026-01-03'")
-    refreshMv("clock_candidates_mv")
-    refreshMv("clock_lookup_mv")
-    assertBoth()
-    reused shouldBe 1
   }
 
   it("reuses one result snapshot for a single-key diff and scoped replacement") {

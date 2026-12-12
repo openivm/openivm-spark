@@ -839,11 +839,15 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     } else changedKeys(recomputed, stored, keys) -> false
   }
 
-  /** Follow timestamps only through operators that preserve a forwarded value and cannot null-extend it. */
-  private def forwardedTimestamps(
-      plan: LogicalPlan,
+  /** A timestamp copied from a locked upstream MV can be bounded before evaluating the window query.
+    * Filters and joins may remove or repeat its values. Follow only inputs that cannot be null-extended.
+    */
+  def disjointUpstreamTimestamps(
+      spark: SparkSession,
+      current: LogicalPlan,
+      stored: DataFrame,
       lockedPaths: Set[String]
-  ): Seq[(LogicalPlan, Attribute, Attribute)] = {
+  ): Boolean = {
     def lockedUpstream(plan: LogicalPlan): Boolean = plan match {
       case _: LogicalRelation | _: DataSourceV2Relation | _: View =>
         (plan match {
@@ -877,71 +881,18 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         case _                                                    => None
       }
     }
-    plan.output.flatMap { output =>
+    val inlined = InlineCTE(alwaysInline = true)(current)
+    val candidates = inlined.output.flatMap { output =>
       if (output.dataType != TimestampType && output.dataType != TimestampNTZType) None
-      else origin(plan, output).map { case (source, input) => (source, input, output) }
+      else origin(inlined, output).map { case (source, input) => (source, input, output.name) }
     }
-  }
-
-  /** A timestamp copied from a locked upstream MV can be bounded before evaluating the window query. */
-  def disjointUpstreamTimestamps(
-      spark: SparkSession,
-      current: LogicalPlan,
-      stored: DataFrame,
-      lockedPaths: Set[String]
-  ): Boolean = {
-    val candidates = forwardedTimestamps(InlineCTE(alwaysInline = true)(current), lockedPaths)
     // One source projection lets Spark read all candidate timestamp bounds in one scan.
     candidates.headOption.exists { case (source, _, _) =>
-      val columns = candidates.collect { case (plan, input, output) if plan eq source => Alias(input, output.name)() }
+      val columns = candidates.collect { case (plan, input, name) if plan eq source => Alias(input, name)() }
       val input   = StreamingDatasetAccess.ofRows(spark, Project(columns, source))
       disjointTimestampRanges(input, stored, columns.map(_.name))
     }
   }
-
-  /** Reuse stored window payload when bounded CDF images cancel on every read column except a uniform clock. */
-  def reuseClockOnlyOutput(
-      spark: SparkSession,
-      current: LogicalPlan,
-      stored: DataFrame,
-      sources: Seq[String],
-      changed: Map[String, (Long, DataFrame)],
-      lockedPaths: Set[String]
-  ): Option[DataFrame] = try {
-    val plan     = InlineCTE(alwaysInline = true)(current)
-    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
-    val names    = plan.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
-    if (
-      names.distinct.size != names.size ||
-      !MvCommandHelper.readDeltaPaths(plan).exists(paths => paths.nonEmpty && paths.subsetOf(lockedPaths))
-    )
-      return None
-
-    forwardedTimestamps(plan, lockedPaths).iterator
-      .flatMap { case (upstream, input, output) =>
-        for {
-          source       <- sourceOf(upstream)
-          (version, _) <- changed.get(source)
-          reads = CdfNetChangeGrouping.readColumns(
-            plan,
-            sourceOf,
-            changed.keySet,
-            AttributeSet(plan.output.filterNot(_.exprId == output.exprId))
-          )
-          if changed.keySet.subsetOf(reads.keySet) && !reads(source)(input.name)
-          time = col(quote(input.name))
-          bounds = MvProjectionSource
-            .read(spark, source, Map("versionAsOf" -> version.toString))
-            .agg(min(time), max(time), count(time), count(lit(1)))
-            .head()
-          if !bounds.isNullAt(0) && bounds.get(0) == bounds.get(1) && bounds.getLong(2) == bounds.getLong(3)
-          if changed.forall { case (name, (_, feed)) => CdfNetChangeGrouping.projectionUnchanged(feed, reads(name)) }
-        } yield stored.withColumn(output.name, lit(bounds.get(0)).cast(output.dataType))
-      }
-      .take(1)
-      .toList
-      .headOption
-  } catch { case NonFatal(_) => None }
 
   /** One MERGE that deletes every stored row of the changed keys and inserts their recomputed rows.
     * The keys travel in separate, source-typed columns so the NULL-safe match is unchanged.
