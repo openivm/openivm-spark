@@ -40,6 +40,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Like,
   Literal,
   NamePlaceholder,
+  RaiseError,
   RLike,
   RegExpReplace,
   Sequence,
@@ -73,6 +74,7 @@ import org.apache.spark.sql.types.{
   CalendarIntervalType,
   DateType,
   DayTimeIntervalType,
+  DoubleType,
   IntegerType,
   LongType,
   NullType,
@@ -283,20 +285,24 @@ private[spark] object SparkExpressionPrepass {
           case subquery: SubqueryExpression => analyzedPlans(subquery.plan)
           case branch: CaseWhen =>
             val values = branch.branches.map(_._2) ++ branch.elseValue.toSeq
-            val inputTypes = values.map {
-              case cast: Cast => cast.child.dataType
-              case value      => value.dataType
-            }.toSet
+            val inputs = values.map {
+              case cast: Cast => cast.child
+              case value      => value
+            }
+            val inputTypes       = inputs.map(_.dataType).toSet
+            val timestampAndText = inputTypes.contains(StringType) && inputTypes.contains(TimestampType)
             val result = branch.dataType match {
-              case StringType    => Some(Text)
-              case TimestampType => Some(Timestamp)
-              case _             => None
+              case StringType if timestampAndText    => Some(Text)
+              case TimestampType if timestampAndText => Some(Timestamp)
+              // RAISE_ERROR has no value type. Let Spark keep the complete CASE and
+              // its short-circuit semantics instead of giving the error arm a text seed.
+              case DoubleType if inputs.exists(_.isInstanceOf[RaiseError]) => Some(Float64)
+              case _                                                       => None
             }
             for {
               start <- branch.origin.startIndex
               stop  <- branch.origin.stopIndex
               kind  <- result
-              if inputTypes.contains(StringType) && inputTypes.contains(TimestampType)
             } {
               val span = (start, stop)
               cases.get(span).foreach { existing =>
@@ -469,6 +475,16 @@ private[spark] object SparkExpressionPrepass {
           allowedNodes.contains(other.getClass.getSimpleName) && other.children.forall(eligible(_, inLambda))
       }
       eligible(expr, inLambda = false)
+    }
+
+    def coercedCaseCandidate(branch: CaseWhen): Boolean = {
+      def operand(value: Expression): Boolean = value match {
+        case _: UnresolvedAttribute => true
+        case f: UnresolvedFunction if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("raise_error") =>
+          canTemplate(branch)
+        case _ => false
+      }
+      branch.branches.size == 1 && operand(branch.branches.head._2) && branch.elseValue.exists(operand)
     }
 
     def textArrayAccess(expr: Expression, array: Expression): Boolean = {
@@ -854,8 +870,7 @@ private[spark] object SparkExpressionPrepass {
           case _            => explode.children.foreach(child => expressions(child, scope))
         }
       case branch: CaseWhen
-          if branch.branches.size == 1 && branch.branches.head._2.isInstanceOf[UnresolvedAttribute] &&
-            branch.elseValue.exists(_.isInstanceOf[UnresolvedAttribute]) &&
+          if coercedCaseCandidate(branch) &&
             branch.origin.startIndex.isDefined && branch.origin.stopIndex.isDefined &&
             coercedCases.contains((branch.origin.startIndex.get, branch.origin.stopIndex.get)) =>
         targets += ((branch, coercedCases((branch.origin.startIndex.get, branch.origin.stopIndex.get)), scope))

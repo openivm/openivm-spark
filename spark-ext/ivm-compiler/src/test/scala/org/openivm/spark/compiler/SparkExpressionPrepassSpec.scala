@@ -48,6 +48,27 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     } finally spark.stop()
   }
 
+  it should "keep a guarded numeric CASE typed and distinguish error arms with different messages" in {
+    val spark = SparkSession.builder().master("local[1]").appName("CaseGuardSpec").getOrCreate()
+    try {
+      val query =
+        """SELECT CASE WHEN k < 0 THEN raise_error('low') ELSE v END AS lo,
+          |       CASE WHEN k < 9 THEN v ELSE raise_error('high') END AS hi
+          |FROM VALUES (2, CAST(4 AS DOUBLE)), (3, NULL) AS t(k, v)""".stripMargin
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      markerId.findAllIn(prepared.sql).toSet.size shouldBe 2
+      prepared.sql should not include "__openivm_row_local_expr"
+      prepared.sql should not include "raise_error"
+      prepared.sql should include("CAST(NULL AS DOUBLE)")
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      restored should include("raise_error('low')")
+      restored should include("raise_error('high')")
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+    } finally spark.stop()
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
