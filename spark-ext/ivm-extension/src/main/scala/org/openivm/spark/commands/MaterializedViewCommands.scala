@@ -9920,14 +9920,16 @@ case class RefreshMaterializedViewCommand(
                     windowCurrentRef
                   )
                 else None
+              def stableWindowSnapshot(query: LogicalPlan): Boolean =
+                MvDeterminism.varyingExpressions(query).isEmpty &&
+                  !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+
               def stageSharedWindowCurrent(idx: Int): Option[WindowResultDiffProgram.SharedCurrent] =
                 sharedWindowCurrent
                   .filter(_.affected == idx)
                   .filter { plan =>
                     Try {
-                      val query = spark.sql(plan.query).queryExecution.analyzed
-                      MvDeterminism.varyingExpressions(query).isEmpty &&
-                      !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+                      stableWindowSnapshot(spark.sql(plan.query).queryExecution.analyzed)
                     }.getOrElse(false)
                   }
                   .map { plan =>
@@ -10238,8 +10240,7 @@ case class RefreshMaterializedViewCommand(
                         val stored  = spark.sql(previous._1)
                         val disjoint = current.output.map(a => a.name -> a.dataType) ==
                           stored.schema.fields.toSeq.map(f => f.name -> f.dataType) &&
-                          MvDeterminism.varyingExpressions(current).isEmpty &&
-                          !current.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit))) &&
+                          stableWindowSnapshot(current) &&
                           WindowActiveKeys.disjointUpstreamTimestamps(
                             spark,
                             current,
@@ -10963,7 +10964,16 @@ case class RefreshMaterializedViewCommand(
                       materializedWindowAffectedView = None
                     }
                     if (cacheWindowSinglePassSnapshot) {
-                      executeSqlAt(s"CACHE TABLE `openivm_new_${name.table.replace("`", "``")}`", idx)
+                      // In a whole-window replacement the target feed supplies the cascade.
+                      // The INSERT is the only reader, so let it execute the window directly.
+                      val snapshot = quoteCol(s"openivm_new_${name.table}")
+                      val singleReader = globalWindowSnapshotTarget.nonEmpty &&
+                        propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
+                        windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) &&
+                        windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx > idx &&
+                        Try(stableWindowSnapshot(spark.table(snapshot).queryExecution.analyzed)).getOrElse(false)
+                      if (singleReader) profile.appendStep("window_single_reader", "", 0L)
+                      else executeSqlAt(s"CACHE TABLE $snapshot", idx)
                     }
                     // After any CTAS that wrote to the view-delta path, log a diagnostic
                     // (multiplicity-sign counts + small JSON sample). Cheap: bounded to 8
