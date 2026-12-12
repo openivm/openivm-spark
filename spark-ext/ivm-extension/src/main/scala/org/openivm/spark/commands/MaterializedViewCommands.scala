@@ -4456,7 +4456,7 @@ case class CreateMaterializedViewCommand(
                     if (
                       effectiveRefreshType == RefreshTypeCode.FullRefresh && requiredColumns.isEmpty &&
                       createPinnedIdentities.isEmpty &&
-                      spark.sparkContext.getConf.getBoolean(ClockedUnionInputs.EnabledKey, false) &&
+                      TwoLevelCountRefresh.enabled(spark) &&
                       TwoLevelCountRefresh.supported(initialCountPlan)
                     )
                       profile.timeStep("create_two_level_count") {
@@ -7318,7 +7318,7 @@ case class RefreshMaterializedViewCommand(
                               if (
                                 propagation.mode == ChangeFeedMode.Cdf && policyChange.isEmpty &&
                                 stateLag.isEmpty && executionPins.isEmpty &&
-                                spark.sparkContext.getConf.getBoolean(ClockedUnionInputs.EnabledKey, false) &&
+                                TwoLevelCountRefresh.enabled(spark) &&
                                 TwoLevelCountRefresh.supported(original.queryExecution.analyzed)
                               )
                                 profile.timeStep("refresh_two_level_count") {

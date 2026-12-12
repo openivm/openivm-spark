@@ -36,6 +36,12 @@ private[commands] object TwoLevelCountRefresh {
   private val BinaryFlag        = "__ivm_two_level_flag"
   private val RebuildableReplay = Set("previous_witness", "cdf_unavailable", "cdf_exceeds_snapshot")
 
+  def enabled(spark: SparkSession): Boolean = {
+    val conf = spark.sparkContext.getConf
+    conf.getBoolean(ClockedUnionInputs.EnabledKey, false) &&
+    conf.getBoolean("spark.openivm.refresh.twoLevelCount.enabled", true)
+  }
+
   private final case class Shape(
       outer: Aggregate,
       inner: Aggregate,
