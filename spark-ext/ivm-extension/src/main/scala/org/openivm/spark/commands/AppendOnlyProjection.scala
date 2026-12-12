@@ -38,6 +38,7 @@ import org.openivm.spark.parser.SparkParserCompat
 
 import java.time.{LocalDate, ZoneId}
 import org.apache.spark.sql.types.DateType
+import org.apache.spark.sql.types.StringType
 
 import scala.util.control.NonFatal
 
@@ -433,7 +434,10 @@ private[commands] object AppendOnlyProjection {
       query: LogicalPlan,
       source: String,
       date: DateSnapshot
-  ): Option[LogicalPlan] = {
+  ): Option[LogicalPlan] =
+    freezeDateFilters(query, date).flatMap(fixed => replaceSource(spark, fixed, source)(Some(_)))
+
+  def freezeDateFilters(query: LogicalPlan, date: DateSnapshot): Option[LogicalPlan] = {
     var found = false
     val fixed = query.transformDown { case filter: Filter =>
       filter.copy(condition = filter.condition.transform {
@@ -445,7 +449,7 @@ private[commands] object AppendOnlyProjection {
     if (
       found && MvDeterminism.varyingExpressions(fixed).isEmpty &&
       !fixed.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-    ) replaceSource(spark, fixed, source)(Some(_))
+    ) Some(fixed)
     else None
   }
 
@@ -501,14 +505,15 @@ private[commands] object AppendOnlyProjection {
       query: LogicalPlan,
       sources: Seq[String],
       rowsBySource: Map[String, DataFrame],
-      lockedLookups: Seq[String]
+      lockedLookups: Seq[String],
+      preserveDistinct: Boolean = false
   ): Option[DataFrame] = {
     val plan = InlineCTE(alwaysInline = true)(query)
     if (!plan.exists(_.isInstanceOf[Union])) return None
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
     val lookup   = fixedLookup(spark, lockedLookups).getOrElse(return None)
     val rebound  = scala.collection.mutable.Set.empty[String]
-    rewriteInputs(plan, allowUnion = true, fixedLookup = lookup) { leaf =>
+    rewriteInputs(plan, allowUnion = true, fixedLookup = lookup, preserveDistinct = preserveDistinct) { leaf =>
       sourceOf(leaf).flatMap { source =>
         rowsBySource.get(source) match {
           case Some(rows) =>
@@ -559,7 +564,8 @@ private[commands] object AppendOnlyProjection {
       plan: LogicalPlan,
       allowUnion: Boolean,
       allowExplode: Boolean = false,
-      fixedLookup: LogicalPlan => Boolean = _ => false
+      fixedLookup: LogicalPlan => Boolean = _ => false,
+      preserveDistinct: Boolean = false
   )(replacement: LogicalPlan => Option[LogicalPlan]): Option[LogicalPlan] = {
     def replace(node: LogicalPlan): Option[LogicalPlan] = node match {
       case p: Project if p.projectList.forall(rowLocal) =>
@@ -592,6 +598,8 @@ private[commands] object AppendOnlyProjection {
           j.copy(left = left, condition = condition)
         }
       case alias: SubqueryAlias => replace(alias.child).map(child => alias.copy(child = child))
+      case Distinct(child) if preserveDistinct && child.output.forall(_.dataType == StringType) =>
+        replace(child).map(Distinct(_))
       case union: Union if allowUnion && !union.byName && !union.allowMissingCol =>
         val children = union.children.map(replace)
         if (children.forall(_.isDefined)) Some(union.copy(children = children.flatten)) else None

@@ -4210,6 +4210,13 @@ case class CreateMaterializedViewCommand(
       )
         cdfCreateSnapshots.flatMap(StatementClockProjection.capture(spark, originalQueryText, initialCountPlan, _))
       else None
+    val initialSet =
+      if (
+        !forceFull && effectiveRefreshType == RefreshTypeCode.FullRefresh &&
+        pinBinding.resolvedPins.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(viewBodySql)
+      )
+        cdfCreateSnapshots.flatMap(RollingSetAppend.capture(spark, originalQueryText, physicalInitialPlan, _))
+      else None
     val watermarksBySource = watermarkProps.toSeq.flatMap { case (key, value) =>
       ChangeWatermark
         .decodeDeltaVersion(value)
@@ -4752,6 +4759,9 @@ case class CreateMaterializedViewCommand(
                 lastVersion = version,
                 properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                   rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
+                  initialSet
+                    .filter(p => !reusedDeltaPath && p.day.stillToday)
+                    .map(p => RollingSetAppend.Property -> p.atVersion(version)) ++
                   initialClock
                     .filterNot(_ => reusedDeltaPath)
                     .map(p => StatementClockProjection.Property -> p.atVersion(version)) ++
@@ -6580,6 +6590,7 @@ case class RefreshMaterializedViewCommand(
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
       var statementClock           = Option.empty[StatementClockProjection.Proof]
+      var calendarSet              = Option.empty[RollingSetAppend.Plan]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
 
@@ -6618,7 +6629,8 @@ case class RefreshMaterializedViewCommand(
             cleanupMeta.properties - FullSourceSnapshot.Key
           )(snapshot =>
             cleanupMeta.properties + (FullSourceSnapshot.Key -> FullSourceSnapshot.encode(dataVersion, snapshot))
-          ) - AppendOnlyProjection.DateSnapshotKey - StatementClockProjection.Property ++
+          ) - AppendOnlyProjection.DateSnapshotKey - StatementClockProjection.Property - RollingSetAppend.Property ++
+            calendarSet.filter(_.day.stillToday).map(p => RollingSetAppend.Property -> p.atVersion(dataVersion)) ++
             statementClock.map(p => StatementClockProjection.Property -> p.atVersion(dataVersion)) ++
             calendarRefreshWitness.map { case (date, sourceVersion, sourceId) =>
               AppendOnlyProjection.DateSnapshotKey -> date.atVersion(dataVersion, sourceVersion, sourceId)
@@ -7221,7 +7233,7 @@ case class RefreshMaterializedViewCommand(
           val baseline =
             if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
               Some(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql))
-            else if (datedQuery.isDefined || checkClock)
+            else if (datedQuery.isDefined || checkClock || meta.properties.contains(RollingSetAppend.Property))
               Try(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql)).toOption
             else None
           if (checkClock) {
@@ -7232,6 +7244,10 @@ case class RefreshMaterializedViewCommand(
                 .filter(_.snapshot.sources.map(s => s.path -> s.tableId).toSet == locked)
             }
           }
+          if (meta.properties.contains(RollingSetAppend.Property) && cdfAppendAllowed)
+            calendarSet = baseline.flatMap(b =>
+              RollingSetAppend.capture(spark, meta.querySql, b.rows.queryExecution.analyzed, b.capture)
+            )
           policyBaselineProperties = baseline.map(_.properties).getOrElse {
             if (forcedFull && propagation.requiresDmlInterception)
               MvMetadata.changeWatermarkProperties(changeBatches.collect { case b: StagingChangeBatch =>
@@ -7511,6 +7527,41 @@ case class RefreshMaterializedViewCommand(
             )
         }
         Seq.empty
+      }
+      if (
+        meta.properties.contains(RollingSetAppend.Property) &&
+        meta.refreshType == RefreshTypeCode.FullRefresh && cdfAppendEligible &&
+        !staticSettingsChanged && wrapperResets.isEmpty && cdfChangeBatches.nonEmpty &&
+        cdfChangeBatches.size == changeBatches.size && !replaceBatch &&
+        lockedUpstreams.size == meta.sourceTables.distinct.size &&
+        cdfChangeBatches.forall(b => cdfBatchVerdicts.get(b.baseTable).contains(BatchVerdict.InsertOnly)) &&
+        CdfChangeAvailability.unavailableReasons(spark, cdfChangeBatches).isEmpty
+      ) {
+        val result = Try {
+          val query  = spark.sql(meta.querySql).queryExecution.analyzed
+          val pinned = CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, Nil, query)
+          val locks  = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
+          for {
+            plan <- RollingSetAppend.capture(spark, meta.querySql, query, pinned)
+            rows <- plan.changes(
+              spark,
+              meta,
+              cdfChangeBatches,
+              locks,
+              batch => {
+                val log = DeltaTableVersion.deltaLogOption(spark, batch.baseTable).get
+                readCdfAppends(batch, log, pinned.sources.find(_.name == batch.baseTable).get.tableId)
+              }
+            )
+          } yield (plan, rows)
+        }.toOption.flatten
+        if (result.isDefined) {
+          val (plan, rows) = result.get
+          calendarSet = Some(plan)
+          return applyBoundedCdf(cdfChangeBatches, "calendar_set_append") {
+            rows.write.format("delta").mode("append").save(meta.location)
+          }
+        }
       }
       if (
         meta.properties.contains(RangeAggregateState.Property) &&
