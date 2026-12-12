@@ -4439,7 +4439,21 @@ case class CreateMaterializedViewCommand(
                     }
                   }
                   val initial = rangeBaseline.map(_.rows).getOrElse(snapshots.initialRows(spark, initialCountPlan))
-                  initial.createOrReplaceTempView(temp)
+                  // Apply the refresh transforms to the same pinned inputs on first load, too.
+                  val grouped =
+                    if (effectiveRefreshType == RefreshTypeCode.FullRefresh && rangeBaseline.isEmpty)
+                      GroupedIntegerCount(initial)
+                    else initial
+                  val interval =
+                    if (
+                      effectiveRefreshType == RefreshTypeCode.WindowPartition &&
+                      MvDeterminism.varyingExpressions(initialCountPlan).isEmpty
+                    )
+                      IntervalGridJoin.rewrite(grouped)
+                    else None
+                  if (grouped ne initial) profile.appendStep("create_grouped_integer_count", "", 0L)
+                  if (interval.isDefined) profile.appendStep("create_interval_grid", "", 0L)
+                  interval.getOrElse(grouped).createOrReplaceTempView(temp)
                   cdfInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
                 }

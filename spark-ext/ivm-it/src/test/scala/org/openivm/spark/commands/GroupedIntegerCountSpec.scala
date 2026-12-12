@@ -1,10 +1,12 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.RefreshProfileCatalog
 import org.openivm.spark.optimizer.GroupedIntegerCount
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class GroupedIntegerCountSpec extends IvmParitySpecBase("grouped-integer-count") with CdfMode {
-  private val query = """
+  override protected def extraSparkConf: Map[String, String] = Map("spark.openivm.profile.refresh" -> "true")
+  private val query                                          = """
     WITH base AS (
       SELECT * FROM VALUES
       ('a',NULL,0,1), ('a',NULL,0,0), ('a','x',-1,1), ('a','x',63,0),
@@ -21,6 +23,20 @@ class GroupedIntegerCountSpec extends IvmParitySpecBase("grouped-integer-count")
            SUM(CASE WHEN i IS NULL OR t IS NULL THEN n ELSE 0 END) nulls
     FROM fine GROUP BY k
   """
+  it("packs the pinned initial snapshot and retains its schema and counts on refresh") {
+    val base = query.substring(query.indexOf("SELECT"), query.indexOf("), fine AS"))
+    sql(s"CREATE TABLE grain_rows USING DELTA AS $base")
+    val text = "WITH fine AS (" + query.split("fine AS \\(").last.replace("FROM base", "FROM grain_rows")
+    sql(s"CREATE MATERIALIZED VIEW counted_grains REFRESH POLICY FULL AS $text")
+    assertMvCorrect("counted_grains", text)
+    sql("INSERT INTO grain_rows VALUES ('dense', 'x', 129, 1)")
+    refreshMv("counted_grains")
+    assertMvCorrect("counted_grains", text)
+    val markers = RefreshProfileCatalog.scanAll(spark).map(_.stepName)
+    assert(markers.contains("create_grouped_integer_count"))
+    assert(markers.contains("full_refresh_grouped_integer_count"))
+  }
+
   it("counts signed integer buckets, dense masks, duplicates and null groups exactly") {
     for (text <- Seq(query, query.replace("FROM base GROUP", "FROM base WHERE FALSE GROUP"))) {
       val original = spark.sql(text)
