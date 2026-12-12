@@ -81,6 +81,7 @@ import org.openivm.spark.compiler.{
 import org.openivm.spark.insights.OpenIvmInsightsBroker
 import org.openivm.spark.optimizer.{
   DistinctCountPredicates,
+  FixedDurationAdd,
   GroupedIntegerCount,
   GroupRecomputeAntiJoin,
   IntervalRangeAggregates,
@@ -4461,7 +4462,12 @@ case class CreateMaterializedViewCommand(
                     else None
                   if (grouped ne initial) profile.appendStep("create_grouped_integer_count", "", 0L)
                   if (interval.isDefined) profile.appendStep("create_interval_grid", "", 0L)
-                  interval.getOrElse(grouped).createOrReplaceTempView(temp)
+                  val prepared = interval.getOrElse(grouped)
+                  val input =
+                    if (effectiveRefreshType == RefreshTypeCode.FullRefresh) FixedDurationAdd(prepared)
+                    else prepared
+                  if (input ne prepared) profile.appendStep("create_fixed_duration", "", 0L)
+                  input.createOrReplaceTempView(temp)
                   cdfInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
@@ -7293,8 +7299,10 @@ case class RefreshMaterializedViewCommand(
                             val distinct = DistinctCountPredicates(spark, ordered)
                             if (distinct ne ordered)
                               profile.appendStep("full_refresh_distinct_count_predicates", "", 0L)
-                            val df = GroupedIntegerCount(distinct)
-                            if (df ne distinct) profile.appendStep("full_refresh_grouped_integer_count", "", 0L)
+                            val grouped = GroupedIntegerCount(distinct)
+                            if (grouped ne distinct) profile.appendStep("full_refresh_grouped_integer_count", "", 0L)
+                            val df = FixedDurationAdd(grouped)
+                            if (df ne grouped) profile.appendStep("full_refresh_fixed_duration", "", 0L)
                             val writer = df.write.format("delta").mode("overwrite")
                             val schemaChange = policyChange.nonEmpty &&
                               !DataType.equalsIgnoreNullability(
@@ -10424,7 +10432,16 @@ case class RefreshMaterializedViewCommand(
                         val compact      = IntervalGridJoin.rewrite(original, writers)
                         if (compact.isDefined) {
                           profile.appendStep("window_interval_grid", "", 0L)
-                          if (writers > 1) profile.appendStep("window_grid_writers", s"tasks=$writers", 0L)
+                          if (profile.isActive) {
+                            val shape  = CreateLoadShape.parallelismDetail(spark)
+                            val layout = CreateLoadShape.outputLayout(spark, meta.location)
+                            val cost   = spark.sessionState.conf.filesOpenCostInBytes
+                            profile.appendStep(
+                              "window_grid_writers",
+                              s"tasks=$writers;open_cost=$cost;$shape;$layout",
+                              0L
+                            )
+                          }
                         }
                         compact
                           .getOrElse(original)
