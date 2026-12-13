@@ -8905,9 +8905,9 @@ case class RefreshMaterializedViewCommand(
               val temporary  = s"openivm_count_projection_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
               rows.createOrReplaceTempView(temporary)
               sourceSnapshotTempViews += temporary
-              val target  = sqlIdent(mergeTargetId)
-              val staged  = propagation.requiresDmlInterception
-              val stage   = if (staged) s"delta.${quoteCol(viewDeltaPath)}" else quoteCol(temporary)
+              val target = sqlIdent(mergeTargetId)
+              val staged = propagation.requiresDmlInterception
+              val stage  = if (staged) s"delta.${quoteCol(viewDeltaPath)}" else quoteCol(temporary)
               withPlanTimeBroadcastDisabled {
                 if (projection.directMerge) {
                   executeSqlAt(DistinctPresence.directCountMerge(target, stage, rows), 0)
@@ -8919,7 +8919,10 @@ case class RefreshMaterializedViewCommand(
                   val on      = keys.map(c => s"v.$c <=> d.$c").mkString(" AND ")
                   val values  = columns.map(c => s"d.$c").mkString(", ")
                   if (staged)
-                    executeSqlAt(s"CREATE OR REPLACE TABLE $stage USING DELTA AS SELECT * FROM ${quoteCol(temporary)}", 0)
+                    executeSqlAt(
+                      s"CREATE OR REPLACE TABLE $stage USING DELTA AS SELECT * FROM ${quoteCol(temporary)}",
+                      0
+                    )
                   executeSqlAt(
                     s"""MERGE INTO $target v USING $stage d ON $on
                        |WHEN MATCHED AND d.$count = 0 THEN DELETE

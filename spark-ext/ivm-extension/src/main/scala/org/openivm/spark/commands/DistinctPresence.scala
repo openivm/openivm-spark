@@ -74,9 +74,9 @@ private[commands] object DistinctPresence {
       allowDirectMerge: Boolean
   ): Option[CountChanges] = {
     AppendOnlyProjection.signedDistinctProjection(spark, query, sources, countedSnapshot).flatMap { input =>
-      val signed  = input.rows
-      val fields  = signed.schema.fields.dropRight(1).toSeq
-      val names   = fields.map(_.name.toLowerCase(java.util.Locale.ROOT))
+      val signed = input.rows
+      val fields = signed.schema.fields.dropRight(1).toSeq
+      val names  = fields.map(_.name.toLowerCase(java.util.Locale.ROOT))
       if (
         fields.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
         !fields.forall(f => CdfNetChangeGrouping.lossless(f.dataType)) ||

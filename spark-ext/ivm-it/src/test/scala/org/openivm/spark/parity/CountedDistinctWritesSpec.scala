@@ -150,8 +150,8 @@ class CountedDistinctProjectionCdfSpec extends CountedDistinctProjectionScenario
     val from = """FROM cve_staged p
                   |LATERAL VIEW EXPLODE(SEQUENCE(p.lo, TO_DATE(p.hi), INTERVAL 1 DAY)) expanded AS cve""".stripMargin
     val query = s"SELECT DISTINCT expanded.cve $from"
-    val view = "cves"
-    val hash = "0123456789abcdef0123456789abcdef"
+    val view  = "cves"
+    val hash  = "0123456789abcdef0123456789abcdef"
     sql(s"""CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
            |REFRESH POLICY INCREMENTAL STRICT AS $query""".stripMargin)
     sql(
