@@ -300,6 +300,7 @@ jobs:
       - *report
       - *exports
       - *verify-parquet
+      - *storage-install
       - name: Verify both public PNGs against downloads and selected identities
         env:
           MEASURED_ATTEMPT: ${{ needs.measure.outputs.attempt }}
