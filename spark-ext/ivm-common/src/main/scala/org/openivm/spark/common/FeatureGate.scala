@@ -260,8 +260,8 @@ object FeatureGate {
     *  - `cdf` — do not intercept; read Delta Change Data Feed
     *    (`readChangeFeed = true`) on every tracked source at refresh time.
     *    Requires `delta.enableChangeDataFeed = true` on every base table the
-    *    user creates an MV over (enforced at CREATE time with a clear
-    *    error). Backing Delta tables of MVs are auto-created with the same
+    *    user creates an MV over, except under `REFRESH POLICY FULL` (enforced
+    *    at CREATE time with a clear error). Backing Delta tables of MVs are auto-created with the same
     *    table property so MV-over-MV cascade continues to work end-to-end.
     *
     * Mutually exclusive at session scope.  Default `intercept` preserves

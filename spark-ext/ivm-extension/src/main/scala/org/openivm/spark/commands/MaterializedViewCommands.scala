@@ -3629,10 +3629,14 @@ case class CreateMaterializedViewCommand(
     // change-propagation mode (e.g. under CDF mode: requires
     // `delta.enableChangeDataFeed = true` on every source).  Fails fast at
     // CREATE so users see a clear error before paying for the openivm
-    // compile + initial CTAS.
-    profile.timeStep("create_validate_sources") {
-      propagation.validateSources(spark, qualNames)
-    }
+    // compile + initial CTAS. A REFRESH POLICY FULL view reads no source
+    // change rows: it recomputes from versioned source snapshots, and its own
+    // data table still carries the change feed its consumers read. Changing it
+    // to an incremental policy validates the sources then.
+    if (refreshPolicy != RefreshPolicy.Full)
+      profile.timeStep("create_validate_sources") {
+        propagation.validateSources(spark, qualNames)
+      }
 
     // Snapshot-pin telemetry contract.  Derived from the USER's body plus this
     // view's tracked sources — never from compiled text, whose delta statements
