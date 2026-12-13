@@ -64,7 +64,6 @@ jobs:
     runs-on: [self-hosted, openivm-spark-azure]
     timeout-minutes: 720
     permissions:
-      actions: read
       contents: read
     outputs:
       attempt: ${{ steps.measurement.outputs.attempt }}
@@ -96,19 +95,14 @@ jobs:
           path: bench
           persist-credentials: false
       - name: Record the assigned runner job and its requested labels
-        env: *read-token
+        env:
+          JOB_ID: ${{ job.check_run_id }}
         run: |
           set -euo pipefail
-          api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
-          for delay in 1 2 4 8 16; do
-            jobs=$(printf 'oauth2-bearer = "%s"\n' "$GH_TOKEN" | curl --config - -fsS --retry 2 "$api")
-            job=$(jq -ce --arg runner "$RUNNER_NAME" '[.jobs[] | select(.runner_name == $runner and .status == "in_progress" and .name == "SF100 Spark 4.1 (warm-up, main, PR)")] | if length == 1 then first else empty end' <<< "$jobs") && break
-            sleep "$delay"
-          done
-          job_id=$(jq -er '.id | select(type == "number" and . > 0)' <<< "${job:?Missing assigned runner job}")
-          labels=$(jq -er '.labels | select(length > 0 and length <= 16 and all(.[]; test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))) | join(",")' <<< "$job")
-          echo "PAIRED_JOB_URL=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/job/$job_id" >> "$GITHUB_ENV"
-          echo "PAIRED_RUNNER_LABELS=$labels" >> "$GITHUB_ENV"
+          [[ "$JOB_ID" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Missing this job's check run ID."; exit 1; }
+          echo "PAIRED_JOB_URL=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/job/$JOB_ID" >> "$GITHUB_ENV"
+          # Must match this job's runs-on labels.
+          echo "PAIRED_RUNNER_LABELS=self-hosted,openivm-spark-azure" >> "$GITHUB_ENV"
       - name: Build both bundles and measure once on this runner
         id: measurement
         env:
