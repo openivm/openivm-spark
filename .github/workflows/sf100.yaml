@@ -121,6 +121,23 @@ jobs:
             ${{ runner.temp }}/sf100-${{ github.run_id }}-${{ github.run_attempt }}/paired-result.json
           if-no-files-found: error
           retention-days: 30
+      - name: Preserve only this failed attempt's curated harness diagnostics
+        if: failure() && steps.measurement.outcome == 'failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sf100-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            bench/mount/paired/${{ github.run_id }}.${{ github.run_attempt }}/paired-result.json
+            bench/mount/paired/${{ github.run_id }}.${{ github.run_attempt }}/logs/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Release only this measurement's containers, volumes and mutable state
+        if: always() && (steps.measurement.outcome == 'success' || steps.measurement.outcome == 'failure' || steps.measurement.outcome == 'cancelled')
+        working-directory: bench
+        env:
+          PAIRED_RUN_ID: ${{ github.run_id }}
+          PAIRED_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: bash src/.scripts/paired-benchmark.sh cleanup
 
   validate:
     name: Validate matched queries and calculate changes
