@@ -198,6 +198,9 @@ def run_evidence(row, role, args):
     check(type(config["dbt_threads"]) is int and config["dbt_threads"] == 4
           and all(isinstance(v, (str, bool)) or number(v) for v in config.values()),
           "Invalid engine configuration")
+    check(type(config.get("delta_merge_materialize_source")) is str
+          and type(config.get("delta_merge_fail_source_cached")) is bool,
+          "Missing effective Delta MERGE settings")
     check((mode, status) in {("disabled", "not_run"), ("digest", "passed"), ("exact", "passed")}
           and config["openivm_validate"] is (mode != "disabled"), "Invalid parity status")
     warm = protocol["warmup"]
@@ -298,6 +301,9 @@ def analyze(args, *, dataset="ci"):
         for key in ("input_id", "config_id", "validation_mode", "validation_status"):
             check(manifest[key] == shared[key], f"Manifest {key} mismatch")
             report[key] = shared[key]
+        config = shared["config"]
+        report["delta_merge"] = {"materialize_source": config["delta_merge_materialize_source"],
+                                 "fail_source_cached": config["delta_merge_fail_source_cached"]}
 
         for role, batch, status, duration, total, failed, skipped in db.execute("""
             SELECT comparison_role, batch, status, duration_s, models_total, models_failed,
@@ -392,7 +398,7 @@ def render(r):
     view = f"https://openivm.org/benchmark/?data={quote(parquet, safe='')}#openivm/overview?sf=100&role="
     png = {role: f"{BLOBS}/{pr}.{run}.{attempt}.{role}.png" for role in ROLES}
     title = {"main": "Main", "pr": "PR"}
-    e2e = r["e2e"]
+    e2e, merge = r["e2e"], r["delta_merge"]
     parity = ("not checked (validation disabled)" if r["validation_status"] == "not_run"
               else f"passed ({r['validation_mode']} validation)")
     # Show the inventory's shared package prefix once instead of on every query row.
@@ -433,6 +439,8 @@ def render(r):
         f"[Model inventory]({BENCH}/blob/{bench}/tools/spark-openivm-model-inventory.json)",
         "- **Method:** one measured pass of main, then PR, on the same runner after a separate vanilla "
         "Spark warm-up that does not warm their JVMs. Both passes use fresh state and the same prepared inputs.",
+        f"- **Delta MERGE (both passes):** materializeSource {inline(merge['materialize_source'])} · "
+        f"failSourceCachedAfterMaterialization <code>{str(merge['fail_source_cached']).lower()}</code>",
         "- **E2E** sums engine batch wall times, excluding setup, warm-up, rendering and publication. "
         "**Mean query** is over the same model/batch executions, not over percentages.",
         "- **Advisory:** a change must exceed both 15% of main and 1 s per query (5 s for E2E), in either "

@@ -74,6 +74,11 @@ jobs:
         run: |
           set -euo pipefail
           [[ -e bench || -L bench ]] || exit 0
+          # The harness holds this lock while it runs; never reclaim a live attempt's state.
+          if [[ -f bench/mount/paired/.lock ]] && ! flock -n bench/mount/paired/.lock true; then
+            echo "::error::A live paired benchmark still holds this runner's workspace."
+            exit 1
+          fi
           # An owner marker survives only when that job never reached its own cleanup.
           if [[ -f bench/mount/.paired-owner ]]; then
             id=$(jq -r '.ivm_bench_run_id // empty' bench/mount/.paired-owner)

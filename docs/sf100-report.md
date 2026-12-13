@@ -12,7 +12,7 @@ For a same-repository, non-draft PR targeting `main`, `SF100 performance report`
 
 The measurement holds one runner from the shared three-instance `openivm-spark-azure` pool for the whole run, which can take hours. The required `gci` jobs use the same pool, so several PRs benchmarking at once delay unit CI. There is no cross-PR limit: a shared concurrency group would discard other PRs' pending measurements. If this contention matters, give SF100 its own pool and label rather than lowering the shared pool's capacity.
 
-The public snapshot and report identify the actual runner, tool revisions and validation mode. The SF100 timings do not establish query correctness when parity checking is disabled. See the existing unit/parity checks for separate evidence.
+The public snapshot and report identify the actual runner, tool revisions, validation mode and the effective Delta MERGE settings, which must be identical for both passes. The SF100 timings do not establish query correctness when parity checking is disabled. See the existing unit/parity checks for separate evidence.
 
 ## Reading the numbers
 

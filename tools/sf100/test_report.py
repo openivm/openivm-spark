@@ -44,7 +44,8 @@ class PairedReportTest(unittest.TestCase):
         ins = dict(workload="standard", scale_factor=100, generator="digen",
                    generator_revision=self.bench, batch_insert_pct=report.MIX, delta_table_count=12,
                    manifest_sha256=h)
-        conf = {"openivm_validate": False, "dbt_threads": 4, "schedule": "serial"}
+        conf = {"openivm_validate": False, "dbt_threads": 4, "schedule": "serial",
+                "delta_merge_materialize_source": "none", "delta_merge_fail_source_cached": False}
         input_id = "sha256:" + hashlib.sha256(encoded(ins).encode()).hexdigest()
         config_id = "sha256:" + hashlib.sha256(encoded(conf).encode()).hexdigest()
         protocol = dict(warmup=dict(performed=True, engine="spark", measured=False, duration_s=5),
@@ -131,6 +132,7 @@ class PairedReportTest(unittest.TestCase):
                           f"<!-- run:123 attempt:4 head:{self.sha} -->"])
         self.assertEqual(text.count("<details>"), 4)
         self.assertIn("Parity: not checked", text)
+        self.assertIn("failSourceCachedAfterMaterialization <code>false</code>", text)
         self.assertEqual(text.count(f"/{self.sha}.123.4."), 4)
         self.assertIn("#openivm/overview?sf=100&role=pr", text)
         self.assertIn("https%3A%2F%2Fivmbench", text)
@@ -153,6 +155,17 @@ class PairedReportTest(unittest.TestCase):
                     report.analyze(self.args)
                 for r, original in zip(runs, originals):
                     r[field] = original
+
+    def test_missing_delta_merge_setting_is_rejected(self):
+        for row in self.rows:
+            if row["section"] == "run":
+                conf = json.loads(row["engine_config_json"])
+                del conf["delta_merge_fail_source_cached"]
+                row["engine_config_json"] = encoded(conf)
+                row["config_id"] = "sha256:" + hashlib.sha256(row["engine_config_json"].encode()).hexdigest()
+        self.write()
+        with self.assertRaisesRegex(ValueError, "Delta MERGE"):
+            report.analyze(self.args)
 
     def test_evidence_digest_uses_stored_utf8_bytes(self):
         for row in self.rows:
