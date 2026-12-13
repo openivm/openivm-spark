@@ -78,11 +78,6 @@ jobs:
           ref: ${{ env.BENCH_SHA }}
           path: bench
           persist-credentials: false
-      - name: Use Node 24.11.1
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        with:
-          node-version: 24.11.1
-          package-manager-cache: false
       - name: Record the assigned runner job and its requested labels
         env: *read-token
         run: |
@@ -120,14 +115,12 @@ jobs:
             ${{ runner.temp }}/sf100-${{ github.run_id }}-${{ github.run_attempt }}/paired-result.json
           if-no-files-found: error
           retention-days: 30
-      - name: Preserve only this failed attempt's curated harness diagnostics
+      - name: Preserve only this failed attempt's harness result
         if: failure() && steps.measurement.outcome == 'failure'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: sf100-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            bench/mount/paired/${{ github.run_id }}.${{ github.run_attempt }}/paired-result.json
-            bench/mount/paired/${{ github.run_id }}.${{ github.run_attempt }}/logs/
+          path: bench/mount/paired/${{ github.run_id }}.${{ github.run_attempt }}/paired-result.json
           if-no-files-found: warn
           retention-days: 7
       - name: Release only this measurement's containers, volumes and mutable state

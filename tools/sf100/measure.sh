@@ -3,18 +3,18 @@ set -euo pipefail
 
 cd "$GITHUB_WORKSPACE/bench"
 [[ $(git rev-parse HEAD) == "$BENCH_SHA" ]]
-export PAIRED_SOURCE_REPO=openivm/openivm-spark PAIRED_SCALE_FACTOR=100
+export PAIRED_SOURCE_REPO=openivm/openivm-spark PAIRED_BENCHMARK_REPO=openivm/ivm-bench PAIRED_SCALE_FACTOR=100
 export PAIRED_MAIN_SHA="$MAIN_SHA" PAIRED_PR_SHA="$HEAD_SHA" PAIRED_RENDERER_SHA="$SITE_SHA"
 export PAIRED_RUN_ID="$GITHUB_RUN_ID" PAIRED_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT"
 export PAIRED_PR_NUMBER="$PR_NUMBER" PAIRED_WORKFLOW_NAME="$GITHUB_WORKFLOW" PAIRED_WORKFLOW_JOB="$GITHUB_JOB"
 comparison="$PAIRED_RUN_ID.$PAIRED_RUN_ATTEMPT"
-export PAIRED_OUTPUT_DIR="mount/paired/$comparison"
+export PAIRED_OUTPUT_DIR="$PWD/mount/paired/$comparison"
 if [[ -e "$PAIRED_OUTPUT_DIR" || -L "$PAIRED_OUTPUT_DIR" ]]; then
   echo 'Comparison output already exists; refusing to reuse a previous measurement.' >&2
   exit 1
 fi
 
-bash src/.scripts/paired-benchmark.sh || {
+bash src/.scripts/paired-benchmark.sh run || {
   rc=$?
   # Never publish a previous result or raw engine logs as successful telemetry.
   if [[ -f "$PAIRED_OUTPUT_DIR/paired-result.json" ]] && jq -e --arg id "$comparison" \
