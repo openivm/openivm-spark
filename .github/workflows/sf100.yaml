@@ -63,6 +63,7 @@ jobs:
     runs-on: [self-hosted, openivm-spark-azure]
     timeout-minutes: 720
     permissions:
+      actions: read
       contents: read
     outputs:
       attempt: ${{ steps.measurement.outputs.attempt }}
@@ -83,10 +84,26 @@ jobs:
         with:
           node-version: 24.11.1
           package-manager-cache: false
+      - name: Record the assigned runner job and its requested labels
+        env: *read-token
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          for delay in 1 2 4 8 16; do
+            jobs=$(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" | curl --config - -fsS --retry 2 "$api")
+            job=$(jq -ce --arg runner "$RUNNER_NAME" '[.jobs[] | select(.runner_name == $runner and .status == "in_progress" and .name == "SF100 Spark 4.1 (warm-up, main, PR)")] | if length == 1 then first else empty end' <<< "$jobs") && break
+            sleep "$delay"
+          done
+          job_id=$(jq -er '.id | select(type == "number" and . > 0)' <<< "${job:?Missing assigned runner job}")
+          labels=$(jq -er '.labels | select(length > 0 and length <= 16 and all(.[]; test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"))) | join(",")' <<< "$job")
+          echo "PAIRED_JOB_URL=https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/job/$job_id" >> "$GITHUB_ENV"
+          echo "PAIRED_RUNNER_LABELS=$labels" >> "$GITHUB_ENV"
       - name: Build both bundles and measure once on this runner
         id: measurement
         env:
           MAIN_SHA: ${{ needs.resolve.outputs.main }}
+          PAIRED_PR_TITLE: ${{ github.event.pull_request.title }}
+          PAIRED_PR_BRANCH: ${{ github.event.pull_request.head.ref }}
           MEASUREMENT_ROOT: ${{ runner.temp }}/sf100-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
@@ -98,7 +115,10 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: ${{ steps.measurement.outputs.artifact }}
-          path: ${{ runner.temp }}/sf100-${{ github.run_id }}-${{ github.run_attempt }}/paired.parquet
+          path: |
+            ${{ runner.temp }}/sf100-${{ github.run_id }}-${{ github.run_attempt }}/paired.parquet
+            ${{ runner.temp }}/sf100-${{ github.run_id }}-${{ github.run_attempt }}/paired-manifest.json
+            ${{ runner.temp }}/sf100-${{ github.run_id }}-${{ github.run_attempt }}/paired-result.json
           if-no-files-found: error
           retention-days: 30
 
@@ -128,6 +148,7 @@ jobs:
           py="$RUNNER_TEMP/report-venv/bin/python"
           "$py" -m pip install -r ci/tools/sf100/report-requirements.txt
           "$py" ci/tools/sf100/report.py --parquet measured/paired.parquet --main "$MAIN_SHA" --head "$HEAD_SHA" \
+            --manifest measured/paired-manifest.json --inventory bench/tools/spark-openivm-model-inventory.json \
             --bench "$BENCH_SHA" --site "$SITE_SHA" --run "$GITHUB_RUN_ID" --attempt "$MEASURED_ATTEMPT" --out report
       - name: Preserve calculations and complete review comment
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
