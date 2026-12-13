@@ -10,6 +10,8 @@ For a same-repository PR targeting `main`, `SF100 performance report` starts ind
 2. Generate standard SF100 TPC-DI data (100/1/2 batch mix). Run vanilla Spark as a warm-up. There is no DuckDB workload; OpenIVM's native compiler is part of the Spark bundle.
 3. Measure main B1/B2/B3 and then PR B1/B2/B3 once each, with the same verified inputs and configuration, and fresh mutable state for each leg. No historical main timings or duplicate vanilla rows are used. The order can warm host caches; these are not two pre-warmed OpenIVM JVMs.
 
+The measurement holds one runner from the shared three-instance `openivm-spark-azure` pool for the whole run, which can take hours. The required `gci` jobs use the same pool, so several PRs benchmarking at once delay unit CI. There is no cross-PR limit: a shared concurrency group would discard other PRs' pending measurements. If this contention matters, give SF100 its own pool and label rather than lowering the shared pool's capacity.
+
 The public snapshot and report identify the actual runner, tool revisions and validation mode. The SF100 timings do not establish query correctness when parity checking is disabled. See the existing unit/parity checks for separate evidence.
 
 ## Reading the numbers
@@ -24,13 +26,15 @@ The bot links one `<full-head>.parquet` in the dedicated `ivmbench/parquet-openi
 
 Candidate and website execution have no storage key or PR-write token. Publishing, cleanup, and comment delivery run on separate GitHub-hosted jobs; credentialed steps use immutable tooling, not scripts from the candidate or renderer output. The site CLI must exercise the real Export to PNG action against the public bytes and assert the selected role, execution, SHA, and digest. The bot checks current head/attempt and reads its comment back. PR runs use `pull_request`, never `pull_request_target`; forks do not get a benchmark or secrets. As with other same-repository Actions workflows, authors with permission to change trusted workflow YAML are within the repository's trust boundary.
 
-The initial `BENCH_SHA` is the tested ivm-bench feature commit. After that change is on ivm-bench main, advance the pin to a reviewed main commit; if switching to tracking its main, resolve the ref **once** in the resolve job and pass that SHA to every consumer. Likewise advance `SITE_SHA` only after testing its real export interface. `TOOLS_SHA` is the immutable Spark reporting-tool revision used by credentialed stages. Change tooling in one commit, then update the workflow pin to that commit, rather than executing arbitrary candidate tooling with credentials.
+The initial `BENCH_SHA` is the tested ivm-bench feature commit. After that change is on ivm-bench main, advance the pin to a reviewed main commit; if switching to tracking its main, resolve the ref **once** in the resolve job and pass that SHA to every consumer. Likewise advance `SITE_SHA` only after testing its real export interface. `TOOLS_SHA` is the immutable Spark reporting-tool revision used by credentialed stages. Change tooling in one commit, then update the workflow pin to that commit, rather than executing arbitrary candidate tooling with credentials. The unprivileged test job fails if the pinned `tools/sf100` differs from the PR head's tested copy. Python dependencies are installed from hash-locked wheels only; regenerate a lock with the command in its header after editing the matching `.in` file.
 
 The scheduled and manual workflow on `main` performs 30-day retention only. Age is the object's last modification time, not the age of either tested commit. Cleanup requires producer ownership in Azure **blob metadata** (not an index tag), a matching run and attempt, and a canonical object name; deletion uses the listed ETag so it cannot remove an object refreshed after enumeration. No job in this workflow deletes from the historical `parquet` container or updates `_server.parquet`.
 
 ## Required-check rollout (repository administrator)
 
 Do **not** make a feature-branch-only workflow mandatory. Once this workflow is on `main` and has reported successfully on a same-repository PR, edit the existing repository ruleset **main: require PR and strict passing CI** under **Settings → Rules → Rulesets**. Under **Require status checks to pass**, add **SF100 report delivery**, source **GitHub Actions** (integration ID `15368`). Keep strict/up-to-date enforcement and **Nx verify (spark-3.5)**, **Nx verify (spark-4.1)** and **Identical test inventory**. Do not select an intermediate benchmark job or use a timing threshold as a required check.
+
+With strict enforcement, every merge to `main` makes other open PRs stale. Updating a PR creates a new head and a new multi-hour benchmark, so merging N queued PRs costs about N benchmark cycles. Accept that cost, or adopt a merge queue first; a merge queue also needs a `merge_group` trigger that this workflow does not have yet.
 
 Confirm the four contexts after activation without changing them:
 

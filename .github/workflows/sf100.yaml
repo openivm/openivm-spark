@@ -85,7 +85,7 @@ jobs:
               { grep -E '^spark-openivm-build-[a-z0-9-]+:[a-z0-9._-]+$' || true; } | xargs -r docker rmi || true
           fi
           # Benchmark containers write root-owned state, which only a container can delete.
-          docker run --rm --network none --entrypoint rm -v "$GITHUB_WORKSPACE:/w" node:22-bookworm -rf -- /w/bench
+          docker run --rm --network none --entrypoint rm -v "$GITHUB_WORKSPACE:/w" node:22-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31 -rf -- /w/bench
       - &bench
         name: Checkout pinned ivm-bench
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -100,7 +100,7 @@ jobs:
           set -euo pipefail
           api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
           for delay in 1 2 4 8 16; do
-            jobs=$(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" | curl --config - -fsS --retry 2 "$api")
+            jobs=$(printf 'oauth2-bearer = "%s"\n' "$GH_TOKEN" | curl --config - -fsS --retry 2 "$api")
             job=$(jq -ce --arg runner "$RUNNER_NAME" '[.jobs[] | select(.runner_name == $runner and .status == "in_progress" and .name == "SF100 Spark 4.1 (warm-up, main, PR)")] | if length == 1 then first else empty end' <<< "$jobs") && break
             sleep "$delay"
           done
@@ -149,7 +149,7 @@ jobs:
           set -euo pipefail
           bash src/.scripts/paired-benchmark.sh cleanup
           # The harness keeps root-owned state for local reuse; this job's files are already uploaded.
-          docker run --rm --network none --entrypoint rm -v "$GITHUB_WORKSPACE:/w" node:22-bookworm -rf -- /w/bench
+          docker run --rm --network none --entrypoint rm -v "$GITHUB_WORKSPACE:/w" node:22-bookworm@sha256:a9d1a8d55c021ed343f07bf360b214da01a663c00e1ea1ab925e64b296611a31 -rf -- /w/bench
 
   tests:
     name: Report and retention contract tests
@@ -164,6 +164,13 @@ jobs:
         with:
           ref: ${{ env.HEAD_SHA }}
           persist-credentials: false
+      - *tools
+      - name: Require the pinned credentialed tooling to match the tested tooling
+        run: |
+          if ! diff -r --exclude=__pycache__ ci/tools/sf100 tools/sf100; then
+            echo "::error::tools/sf100 differs from TOOLS_SHA; commit tooling first, then pin TOOLS_SHA to that commit."
+            exit 1
+          fi
       - *bench
       - &node22
         name: Use qualified Node 22.24.0
@@ -186,7 +193,7 @@ jobs:
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/sf100-tests"
           py="$RUNNER_TEMP/sf100-tests/bin/python"
-          "$py" -m pip install -r tools/sf100/report-requirements.txt -r tools/sf100/storage-requirements.txt
+          "$py" -m pip install --require-hashes --only-binary=:all: -r tools/sf100/report-requirements.txt -r tools/sf100/storage-requirements.txt
           "$py" -m unittest discover -s tools/sf100 -p 'test_*.py'
 
   validate:
@@ -213,7 +220,7 @@ jobs:
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/report-venv"
           py="$RUNNER_TEMP/report-venv/bin/python"
-          "$py" -m pip install -r ci/tools/sf100/report-requirements.txt
+          "$py" -m pip install --require-hashes --only-binary=:all: -r ci/tools/sf100/report-requirements.txt
           "$py" ci/tools/sf100/report.py --parquet measured/paired.parquet --main "$MAIN_SHA" --head "$HEAD_SHA" \
             --manifest measured/paired-manifest.json --inventory bench/tools/spark-openivm-model-inventory.json \
             --bench "$BENCH_SHA" --site "$SITE_SHA" --run "$GITHUB_RUN_ID" --attempt "$MEASURED_ATTEMPT" --out report
@@ -324,7 +331,7 @@ jobs:
         name: Install pinned storage client (no credentials)
         run: |
           python3 -m venv "$RUNNER_TEMP/storage-venv"
-          "$RUNNER_TEMP/storage-venv/bin/pip" install -r ci/tools/sf100/storage-requirements.txt
+          "$RUNNER_TEMP/storage-venv/bin/pip" install --require-hashes --only-binary=:all: -r ci/tools/sf100/storage-requirements.txt
           echo "$RUNNER_TEMP/storage-venv/bin" >> "$GITHUB_PATH"
       - name: Validate receipts and publish immutable PNGs
         env:
