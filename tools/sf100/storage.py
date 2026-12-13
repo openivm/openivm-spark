@@ -127,7 +127,7 @@ def dimensions(data):
     return w, h
 
 
-def bundle(directory, report, head, run, attempt):
+def bundle(directory, report, head, run, attempt, etag):
     require(re.fullmatch(SHA, head) and re.fullmatch(NUM, run) and re.fullmatch(NUM, attempt), "Invalid execution")
     comparison = f"{run}.{attempt}"
     require(report["comparison_id"] == comparison and report["pr"]["sha"] == head
@@ -135,14 +135,14 @@ def bundle(directory, report, head, run, attempt):
             "Wrong report identity")
     require(not directory.is_symlink() and {p.name for p in directory.iterdir()} ==
             {f"{r}.{s}" for r in ("main", "pr") for s in ("json", "png")}, "Expected two flat PNG/receipt pairs")
-    assets, etag = [], None
+    require(strong(etag), "Invalid publisher ETag")
+    assets = []
     for role in ("main", "pr"):
         data = bounded(directory / f"{role}.png", 32 << 20)
         receipt = json.loads(bounded(directory / f"{role}.json", 64 << 10))
         w, h = dimensions(data)
         digest = hashlib.sha256(data).hexdigest()
-        etag = etag or receipt["parquet_etag"]
-        require(strong(etag) and re.fullmatch(SHA, report[role]["sha"]) and
+        require(re.fullmatch(SHA, report[role]["sha"]) and
                 report[role]["execution_id"] == f"{comparison}.{role}", "Invalid report/ETag")
         expected = dict(role=role, execution_id=report[role]["execution_id"], sha=report[role]["sha"],
                         comparison_id=comparison, parquet_etag=etag, parquet_sha256=report["parquet_sha256"],
@@ -214,9 +214,10 @@ def main():
     v = commands.add_parser("verify-parquet")
     v.add_argument("--path", type=Path, required=True)
     v.add_argument("--head", required=True)
+    v.add_argument("--etag", required=True)
     for action in ("publish-images", "verify-images"):
         v = commands.add_parser(action)
-        for key in ("dir", "report", "head", "run", "attempt"):
+        for key in ("dir", "report", "head", "run", "attempt", "etag"):
             v.add_argument("--" + key, required=True)
     commands.add_parser("cleanup")
     args = p.parse_args()
@@ -227,10 +228,11 @@ def main():
         require(re.fullmatch(SHA, args.head), "Invalid head SHA")
         with args.path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
-        verify(Blob(args.head + ".parquet", digest, b"PAR1", args.path.stat().st_size))
+        require(strong(args.etag), "Invalid publisher ETag")
+        verify(Blob(args.head + ".parquet", digest, b"PAR1", args.path.stat().st_size, etag=args.etag))
     else:
         report = json.loads(bounded(Path(args.report), 16 << 20))
-        process_images(*bundle(Path(args.dir), report, args.head, args.run, args.attempt), args.command == "publish-images")
+        process_images(*bundle(Path(args.dir), report, args.head, args.run, args.attempt, args.etag), args.command == "publish-images")
 
 
 if __name__ == "__main__":

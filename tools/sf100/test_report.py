@@ -154,6 +154,14 @@ class PairedReportTest(unittest.TestCase):
                 for r, original in zip(runs, originals):
                     r[field] = original
 
+    def test_evidence_digest_uses_stored_utf8_bytes(self):
+        for row in self.rows:
+            if row["section"] == "run":
+                row["engine_config_json"] += " "
+        self.write()
+        with self.assertRaisesRegex(ValueError, "Engine configuration digest"):
+            report.analyze(self.args)
+
     def test_equal_counts_cannot_hide_missing_or_wrong_models(self):
         for row in self.rows:
             if row["section"] == "model" and row["model_id"] == self.nodes[0]["model_id"]:

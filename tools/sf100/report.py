@@ -141,10 +141,8 @@ def difference(main, pr, floor=None):
     return out
 
 
-def evidence_id(payload):
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-                           allow_nan=False).encode("utf-8")
-    return "sha256:" + hashlib.sha256(canonical).hexdigest()
+def evidence_id(text):
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def run_evidence(row, role, args):
@@ -170,8 +168,8 @@ def run_evidence(row, role, args):
     pins = obj(row["source_pins_json"])
     hashes = obj(row["artifact_hashes_json"])
     config = obj(row["engine_config_json"])
-    check(row["input_id"] == evidence_id(inputs), "Prepared input digest mismatch")
-    check(row["config_id"] == evidence_id(config), "Engine configuration digest mismatch")
+    check(row["input_id"] == evidence_id(row["input_manifest_json"]), "Prepared input digest mismatch")
+    check(row["config_id"] == evidence_id(row["engine_config_json"]), "Engine configuration digest mismatch")
     repos = obj(row["source_pin_repos_json"])
     check(repos.keys() <= pins.keys() and all(isinstance(v, str) and
           re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}", v)

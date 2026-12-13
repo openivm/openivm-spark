@@ -63,17 +63,17 @@ class Storage(unittest.TestCase):
                 receipt = dict(role=role, **report[role], comparison_id="10.1", parquet_sha256="f" * 64,
                                parquet_etag=ETAG, png_sha256=hashlib.sha256(data).hexdigest(), width=6, height=4, renderer_commit_sha="c" * 40)
                 (path / f"{role}.png").write_bytes(data); (path / f"{role}.json").write_text(json.dumps(receipt))
-            parquet, assets = s.bundle(path, report, HEAD, "10", "1")
+            parquet, assets = s.bundle(path, report, HEAD, "10", "1", ETAG)
             self.assertEqual(parquet.etag, ETAG)
             self.assertNotEqual(assets[0].meta["receipt_sha256"], assets[1].meta["receipt_sha256"])
             for key, wrong in (("execution_id", "10.1.main"), ("parquet_etag", '"another"'),
                                ("width", 7), ("renderer_commit_sha", HEAD)):
                 (path / "pr.json").write_text(json.dumps({**receipt, key: wrong}))
                 with self.assertRaisesRegex(ValueError, "receipt mismatch"):
-                    s.bundle(path, report, HEAD, "10", "1")
+                    s.bundle(path, report, HEAD, "10", "1", ETAG)
             (path / "pr.png").write_bytes(data[:-11])
             with self.assertRaises((ValueError, OSError, SyntaxError)):
-                s.bundle(path, report, HEAD, "10", "1")
+                s.bundle(path, report, HEAD, "10", "1", ETAG)
 
     def test_conditional_create_requires_exact_readback_even_on_conflict(self):
         img = s.Blob(f"{HEAD}.10.1.pr.png", "f" * 64, s.PNG, data=b"image")

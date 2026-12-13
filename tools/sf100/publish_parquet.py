@@ -6,7 +6,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from storage import storage_settings
+from storage import storage_settings, strong
 
 
 def publish():
@@ -27,6 +27,12 @@ def publish():
     url = f"https://ivmbench.blob.core.windows.net/parquet-openivm-spark/{blob}"
     if receipt.get("status") != "uploaded" or receipt.get("blob") != blob or receipt.get("url") != url:
         raise RuntimeError("Publisher did not confirm the requested canonical snapshot")
+    etag = receipt.get("etag")
+    if not strong(etag):
+        raise RuntimeError("Publisher did not return a strong ETag for its conditional write")
+    for key, name in (("GITHUB_OUTPUT", "etag"), ("GITHUB_ENV", "SNAPSHOT_ETAG")):
+        with open(os.environ[key], "a", encoding="utf-8") as f:
+            print(f"{name}={etag}", file=f)
     print(url)
 
 

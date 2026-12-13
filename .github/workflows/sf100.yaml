@@ -78,8 +78,7 @@ jobs:
           ref: ${{ env.BENCH_SHA }}
           path: bench
           persist-credentials: false
-      - &node
-        name: Use Node 24.11.1
+      - name: Use Node 24.11.1
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 24.11.1
@@ -153,7 +152,12 @@ jobs:
           ref: ${{ env.HEAD_SHA }}
           persist-credentials: false
       - *bench
-      - *node
+      - &node22
+        name: Use qualified Node 22.24.0
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 22.24.0
+          package-manager-cache: false
       - name: Generate the pinned producer's deterministic same-SHA fixture
         working-directory: bench/tools
         run: |
@@ -215,6 +219,8 @@ jobs:
     needs: [tests, measure, validate]
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    outputs:
+      etag: ${{ steps.publish.outputs.etag }}
     permissions: &read-state
       contents: read
       actions: read
@@ -222,7 +228,7 @@ jobs:
     steps:
       - *tools
       - *bench
-      - *node
+      - *node22
       - *paired
       - name: Install trusted publisher dependencies (no credentials)
         working-directory: bench/tools
@@ -232,13 +238,14 @@ jobs:
         env: *read-token
         run: python3 ci/tools/sf100/deliver.py --pr "$PR_NUMBER" --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
       - name: Conditionally publish canonical Parquet using the storage account key
+        id: publish
         env:
           BASE64_ENV: ${{ secrets.BASE64_ENV }}
           MEASURED_ATTEMPT: ${{ needs.measure.outputs.attempt }}
         run: python3 ci/tools/sf100/publish_parquet.py
       - &verify-parquet
         name: Verify anonymous HEAD, conditional range and full digest
-        run: python3 ci/tools/sf100/storage.py verify-parquet --path measured/paired.parquet --head "$HEAD_SHA"
+        run: python3 ci/tools/sf100/storage.py verify-parquet --path measured/paired.parquet --head "$HEAD_SHA" --etag "$SNAPSHOT_ETAG"
 
   render:
     name: Export main and PR from the pinned benchmark website
@@ -262,7 +269,7 @@ jobs:
         with:
           name: sf100-report-${{ github.run_id }}-${{ needs.measure.outputs.attempt }}
           path: report
-      - *node
+      - *node22
       - name: Build renderer and install its locked browser
         working-directory: site
         run: npm ci --no-audit --no-fund && npm run build && npx --no-install playwright install --with-deps chromium
@@ -282,7 +289,9 @@ jobs:
 
   images:
     name: Publish verified attempt-specific images
-    needs: [measure, render]
+    needs: [measure, render, snapshot]
+    env:
+      SNAPSHOT_ETAG: ${{ needs.snapshot.outputs.etag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: *read-state
@@ -308,12 +317,14 @@ jobs:
         env:
           BASE64_ENV: ${{ secrets.BASE64_ENV }}
           MEASURED_ATTEMPT: ${{ needs.measure.outputs.attempt }}
-        run: python3 ci/tools/sf100/storage.py publish-images --dir exports --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$MEASURED_ATTEMPT" --report report/report.json
+        run: python3 ci/tools/sf100/storage.py publish-images --dir exports --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$MEASURED_ATTEMPT" --report report/report.json --etag "$SNAPSHOT_ETAG"
 
   delivery:
     name: SF100 report delivery
     if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' && github.repository == 'openivm/openivm-spark'
     needs: [resolve, tests, measure, validate, snapshot, render, images]
+    env:
+      SNAPSHOT_ETAG: ${{ needs.snapshot.outputs.etag }}
     concurrency:
       group: sf100-comment-${{ github.event.pull_request.number }}
       cancel-in-progress: false
@@ -337,7 +348,7 @@ jobs:
       - name: Verify both public PNGs against downloads and selected identities
         env:
           MEASURED_ATTEMPT: ${{ needs.measure.outputs.attempt }}
-        run: python3 ci/tools/sf100/storage.py verify-images --dir exports --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$MEASURED_ATTEMPT" --report report/report.json
+        run: python3 ci/tools/sf100/storage.py verify-images --dir exports --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$MEASURED_ATTEMPT" --report report/report.json --etag "$SNAPSHOT_ETAG"
       - name: Upsert current PR report and read it back
         env:
           GH_TOKEN: ${{ github.token }}
