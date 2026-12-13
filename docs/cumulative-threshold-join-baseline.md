@@ -1,9 +1,9 @@
 # Cumulative threshold join baseline
 
-**GAIN: NO — N/A (not demonstrated).** No optimizer candidate or paired
-scale-factor-100 run was evaluated. The required Darwin wheel could not be
-verified against the pinned checksum. This is a baseline and a reproducible
-synthetic witness, not a performance result for a proposed rewrite.
+**GAIN: NO — N/A (not demonstrated).** Two optimizer candidates were evaluated
+against the synthetic witness; neither reduced physical work. No candidate
+qualified for a paired scale-factor-100 run. This note changes no optimizer
+behavior.
 
 ## What the baseline shows
 
@@ -20,6 +20,13 @@ all three measured statements on each Spark target emitted the same counts:
 The join emitted about 160 rows per result row. This demonstrates a mechanism
 worth testing; it does not show a reduction in writes, elapsed refresh time, or
 whole-project Batch 2 wall time.
+
+## Candidate outcomes
+
+The first candidate did not compile on Spark 3.5. The second passed the Spark
+3.5 schema, bag and statement-clock checks, but emitted the same join, shuffle,
+and result counts as the baseline. The search stopped after two consecutive
+non-improvements. These outcomes do not show that the rewrite is infeasible.
 
 ## Reproduce the witness
 
