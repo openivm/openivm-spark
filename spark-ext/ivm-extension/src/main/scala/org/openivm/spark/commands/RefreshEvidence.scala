@@ -1,0 +1,331 @@
+package org.openivm.spark.commands
+
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.sql.Timestamp
+
+import scala.jdk.CollectionConverters._
+import scala.util.Try
+import scala.util.control.NonFatal
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  ChangeFeedMode,
+  ChangePropagationFactory,
+  ChangeWatermark,
+  DeltaTableVersion,
+  MvCatalog,
+  MvMetadata,
+  PublicOutputNames,
+  RefreshProfileCatalog,
+  RefreshProfileRow
+}
+
+/** One durable row per successful CREATE or REFRESH naming what a parity check must evaluate to
+  * reproduce the view's committed rows: the source snapshot vector and the statement clock.
+  *
+  * Rows are stored as step `refresh_evidence` of the refresh profile, so state sync mirrors them
+  * with the rest of the view state and `SHOW OPENIVM REFRESH PROFILE` lists them.
+  */
+object RefreshEvidence extends Logging {
+  val StepName = "refresh_evidence"
+  val Format   = 1
+
+  /** Rows were written from one captured snapshot of every source. */
+  val SnapshotBound = "snapshot_bound"
+
+  /** Rows equal the query at the change-feed versions the view has consumed. */
+  val ConsumedWatermark = "consumed_watermark"
+
+  /** Rows were written from a read of the sources' latest state at write time. */
+  val LiveRead = "live_read"
+
+  private[commands] val RecordedOutcomes = Set(
+    "source_versions_already_applied",
+    "no_pending_deltas",
+    "noop_fast_exit",
+    "cdf_net_zero_skip",
+    "full_refresh_executed",
+    "runtime_empty_delta_skip",
+    "incremental_executed",
+    "committed_with_cleanup_warning",
+    "correctness_repair_executed"
+  )
+
+  private val json = new ObjectMapper()
+
+  private final case class Source(
+      name: String,
+      path: Option[String],
+      tableId: Option[String],
+      version: Option[Long],
+      tracked: Boolean,
+      binding: String
+  )
+
+  private[commands] def recordRefresh(
+      spark: SparkSession,
+      viewKey: String,
+      refreshId: String,
+      outcome: String,
+      refreshType: String,
+      meta: => Option[MvMetadata],
+      capture: Option[CdfCreateSnapshots.Captured],
+      clock: EvaluationClock,
+      liveRead: Boolean
+  ): Unit = safely(viewKey, refreshId) {
+    meta.foreach { m =>
+      val (basis, sources) = capture match {
+        case Some(snapshot)   => SnapshotBound     -> exact(snapshot)
+        case None if liveRead => LiveRead          -> unbound(spark, m)
+        case None             => ConsumedWatermark -> consumed(spark, viewKey, m)
+      }
+      write(spark, viewKey, refreshId, "refresh", outcome, refreshType, m, basis, sources, clock)
+    }
+  }
+
+  private[commands] def recordCreate(
+      spark: SparkSession,
+      viewKey: String,
+      refreshId: String,
+      refreshType: String,
+      meta: => Option[MvMetadata],
+      clock: EvaluationClock
+  ): Unit = safely(viewKey, refreshId) {
+    meta.foreach { m =>
+      val recorded = createSnapshot(m)
+      val (basis, sources) =
+        if (m.properties.contains(CdfCreateSnapshots.Property)) SnapshotBound -> recorded
+        else LiveRead                                                         -> unbound(spark, m)
+      write(spark, viewKey, refreshId, "create", "create_executed", refreshType, m, basis, sources, clock)
+    }
+  }
+
+  /** The recorded evidence of `refreshId` for `view`, as JSON. */
+  def evidence(spark: SparkSession, view: String, refreshId: String): String = {
+    val meta = lookup(spark, view)
+    val rows = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(row => row.refreshId == refreshId && row.stepName == StepName)
+      .map(_.detail)
+      .filter(detail => text(json.readTree(detail), "view").contains(MvCommandHelper.metaName(meta.name)))
+    rows match {
+      case Seq(row) => row
+      case Seq()    => throw new IllegalStateException(s"No refresh evidence for $view refresh $refreshId")
+      case _        => throw new IllegalStateException(s"Duplicate refresh evidence for $view refresh $refreshId")
+    }
+  }
+
+  /** The defining query of `view` evaluated at the source snapshots and clock `refreshId` recorded.
+    *
+    * Fails when that refresh did not record an exact snapshot of every source, the clock it read,
+    * or the query it evaluated, rather than substituting current values.
+    */
+  def expected(spark: SparkSession, view: String, refreshId: String): DataFrame = {
+    val meta = lookup(spark, view)
+    val row  = json.readTree(evidence(spark, view, refreshId))
+    requireReplayable(spark, meta, row)
+    val sources        = row.get("sources").elements().asScala.toSeq
+    val unboundSources = sources.filterNot(source => text(source, "binding").exists(Set("exact", "consumed")))
+    require(
+      unboundSources.isEmpty,
+      s"Refresh $refreshId did not record a snapshot of ${unboundSources.flatMap(text(_, "name")).mkString(", ")}"
+    )
+    require(!row.get("nondeterministic").asBoolean(), s"$view has a nondeterministic query")
+    val clock = row.get("evaluation_clock")
+    require(
+      !row.get("clock_dependent").asBoolean() || (clock != null && !clock.isNull),
+      s"Refresh $refreshId did not record the clock its query read"
+    )
+    val plan    = spark.sql(meta.querySql).queryExecution.analyzed
+    val schemas = meta.sourceTables.distinct.map(source => source -> spark.table(source).schema).toMap
+    val recorded = sources.map { source =>
+      CdfCreateSnapshots.Recorded(
+        text(source, "name").get,
+        text(source, "path").get,
+        text(source, "table_id").get,
+        source.get("version").asLong(),
+        source.get("tracked").asBoolean()
+      )
+    }
+    val rows = CdfCreateSnapshots.recorded(spark, recorded, meta.sourceTables, schemas, plan).initialRows(spark, plan)
+    if (clock == null || clock.isNull) rows
+    else {
+      val (bound, binding) = EvaluationClock.bindFrame(spark, rows, clock.get("micros").asLong())
+      require(binding.binding == EvaluationClock.Bound, s"Cannot bind the recorded clock into $view")
+      bound
+    }
+  }
+
+  /** The public rows of `view` that `refreshId` committed. */
+  def actual(spark: SparkSession, view: String, refreshId: String): DataFrame = {
+    val meta = lookup(spark, view)
+    val row  = json.readTree(evidence(spark, view, refreshId))
+    requireReplayable(spark, meta, row)
+    val tableId = DeltaTableVersion.deltaLogOption(spark, meta.location).map(_.update().metadata.id)
+    require(
+      text(row, "mv_path").contains(meta.location) && tableId.exists(id => text(row, "mv_table_id").contains(id)),
+      s"$view was replaced after refresh $refreshId"
+    )
+    RefreshPolicyTransition.publicSnapshot(
+      spark,
+      meta,
+      spark.table(view).schema,
+      PublicOutputNames.of(meta.properties),
+      row.get("mv_version").asLong()
+    )
+  }
+
+  private def requireReplayable(spark: SparkSession, meta: MvMetadata, row: JsonNode): Unit = {
+    require(row.get("v").asInt() == Format, s"Unsupported refresh evidence format ${row.get("v")}")
+    require(text(row, "query_sha256").contains(sha256(meta.querySql)), "The defining query changed since that refresh")
+    val zone = spark.conf.get("spark.sql.session.timeZone")
+    require(
+      text(row, "session_time_zone").contains(zone),
+      s"Set spark.sql.session.timeZone to ${text(row, "session_time_zone").getOrElse("")} (current $zone)"
+    )
+    require(!text(row, "basis").contains(LiveRead), "That refresh read live sources without recording their snapshots")
+  }
+
+  private def lookup(spark: SparkSession, view: String): MvMetadata =
+    MvCatalog
+      .lookupReadOnly(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
+      .getOrElse(throw new IllegalArgumentException(s"$view is not a materialized view"))
+
+  private def exact(capture: CdfCreateSnapshots.Captured): Seq[Source] =
+    capture.sources.map(s => Source(s.name, Some(s.dataPath), Some(s.tableId), Some(s.version), s.tracked, "exact"))
+
+  private def createSnapshot(meta: MvMetadata): Seq[Source] =
+    meta.properties.get(CdfCreateSnapshots.Property).toSeq.flatMap { encoded =>
+      json.readTree(encoded).elements().asScala.map { node =>
+        Source(
+          node.get("source").asText(),
+          Some(node.get("path").asText()),
+          Some(node.get("tableId").asText()),
+          Some(node.get("version").asLong()),
+          node.get("tracked").asBoolean(),
+          "exact"
+        )
+      }
+    }
+
+  private def identity(spark: SparkSession, name: String): (Option[String], Option[String]) =
+    DeltaTableVersion.deltaLogOption(spark, name) match {
+      case Some(log) => Some(log.dataPath.toString) -> Some(log.update().metadata.id)
+      case None      => None                        -> None
+    }
+
+  private def unbound(spark: SparkSession, meta: MvMetadata): Seq[Source] =
+    meta.sourceTables.distinct.map { name =>
+      val (path, tableId) = identity(spark, name)
+      Source(name, path, tableId, None, tracked = true, "unbound")
+    }
+
+  private def consumed(spark: SparkSession, viewKey: String, meta: MvMetadata): Seq[Source] = {
+    val sources = meta.sourceTables.distinct
+    val live =
+      if (ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf)
+        CdfWatermarkCatalog.getAll(spark, viewKey, sources)
+      else Map.empty[String, Long]
+    val persisted = meta.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
+    val tracked = sources.map { name =>
+      val (path, tableId) = identity(spark, name)
+      val version         = (live.get(name) ++ persisted.get(name)).reduceOption(_ max _)
+      Source(name, path, tableId, version, tracked = true, if (version.isDefined) "consumed" else "unbound")
+    }
+    tracked ++ createSnapshot(meta).filterNot(_.tracked).map(_.copy(version = None, binding = "unbound"))
+  }
+
+  private def write(
+      spark: SparkSession,
+      viewKey: String,
+      refreshId: String,
+      operation: String,
+      outcome: String,
+      refreshType: String,
+      meta: MvMetadata,
+      basis: String,
+      sources: Seq[Source],
+      clock: EvaluationClock
+  ): Unit = {
+    val analyzed  = Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption
+    val varying   = analyzed.toSeq.flatMap(MvDeterminism.varyingExpressions)
+    val dependent = clock.dependent || analyzed.exists(EvaluationClock.dependsOn)
+    val binding   = if (dependent && clock.micros.isEmpty) EvaluationClock.Unbound else clock.binding
+    val node      = json.createObjectNode()
+    node.put("v", Format)
+    node.put("operation", operation)
+    node.put("view", MvCommandHelper.metaName(meta.name))
+    node.put("refresh_id", refreshId)
+    node.put("outcome", outcome)
+    node.put("refresh_type", refreshType)
+    node.put("policy", meta.refreshPolicy.sql)
+    node.put("basis", basis)
+    node.put("query_sha256", sha256(meta.querySql))
+    node.put("mv_path", meta.location)
+    identity(spark, meta.location)._2.fold(node.putNull("mv_table_id"))(node.put("mv_table_id", _))
+    node.put("mv_version", meta.lastVersion)
+    node.put("session_time_zone", spark.conf.get("spark.sql.session.timeZone"))
+    node.put("settings_digest", sha256(FullSourceSnapshot.settings(spark)))
+    if (analyzed.isEmpty) {
+      node.putNull("clock_dependent")
+      node.putNull("nondeterministic")
+    } else {
+      node.put("clock_dependent", dependent)
+      node.put("nondeterministic", varying.exists(e => !MvDeterminism.isTimeDependent(e)))
+    }
+    clock.micros match {
+      case Some(micros) =>
+        val value = node.putObject("evaluation_clock")
+        value.put("micros", micros)
+        value.put("instant", DateTimeUtils.microsToInstant(micros).toString)
+      case None => node.putNull("evaluation_clock")
+    }
+    node.put("clock_binding", binding)
+    val array = node.putArray("sources")
+    sources.sortBy(source => (!source.tracked, source.name)).foreach { source =>
+      val entry = array.addObject()
+      entry.put("name", source.name)
+      source.path.fold(entry.putNull("path"))(entry.put("path", _))
+      source.tableId.fold(entry.putNull("table_id"))(entry.put("table_id", _))
+      source.version.fold(entry.putNull("version"))(entry.put("version", _))
+      entry.put("tracked", source.tracked)
+      entry.put("binding", source.binding)
+    }
+    RefreshProfileCatalog.record(
+      spark,
+      Seq(
+        RefreshProfileRow(
+          refreshId,
+          viewKey,
+          new Timestamp(System.currentTimeMillis()),
+          Int.MaxValue,
+          StepName,
+          0L,
+          json.writeValueAsString(node)
+        )
+      )
+    )
+  }
+
+  private def safely(viewKey: String, refreshId: String)(body: => Unit): Unit =
+    try body
+    catch {
+      case NonFatal(e) =>
+        logWarning(s"[openivm-mv] refresh_evidence view='$viewKey' refresh_id='$refreshId' not recorded: $e")
+    }
+
+  private def text(node: JsonNode, field: String): Option[String] =
+    Option(node.get(field)).filter(_.isTextual).map(_.asText())
+
+  private def sha256(value: String): String =
+    MessageDigest
+      .getInstance("SHA-256")
+      .digest(value.getBytes(StandardCharsets.UTF_8))
+      .map("%02x".format(_))
+      .mkString
+}

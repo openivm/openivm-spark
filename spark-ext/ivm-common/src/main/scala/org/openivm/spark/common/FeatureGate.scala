@@ -451,6 +451,14 @@ object FeatureGate {
     */
   val NoopFastExitEnabledKey: String = "spark.openivm.refresh.noopFastExit.enabled"
 
+  /** Let an INCREMENTAL STRICT refresh recompute its view from one captured snapshot of every source when
+    * the change rows of a source cannot be applied: its consumed version is missing, Delta no longer holds
+    * the range, a commit replaced its rows, or it is now a different physical Delta table. The view keeps
+    * its STRICT policy and the refresh reports `correctness_repair_executed`. Default OFF: such a refresh
+    * fails. Every other reason for a recompute still fails a STRICT refresh.
+    */
+  val StrictRepairEnabledKey: String = "spark.openivm.refresh.strictRepair.enabled"
+
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
     * maintenance evaluates such an expression only for changed rows, so the view diverges from a
@@ -761,6 +769,12 @@ object FeatureGate {
 
   def noopFastExitEnabled(spark: SparkSession): Boolean =
     noopFastExitEnabled(spark.sparkContext.getConf)
+
+  def strictRepairEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(StrictRepairEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(StrictRepairEnabledKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
 
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf

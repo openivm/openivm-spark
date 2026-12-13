@@ -1,0 +1,155 @@
+package org.openivm.spark.common.rocksdb
+
+import java.io.File
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.openivm.spark.commands.{CommandConcurrencyInjection, EvaluationClock, RefreshEvidence}
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "state-sync-remote").toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+  )
+
+  private val json = new ObjectMapper()
+
+  private def evidence(view: String): Seq[JsonNode] =
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.stepName == RefreshEvidence.StepName)
+      .sortBy(_.profileTimestamp.getTime)
+      .map(row => json.readTree(row.detail))
+      .filter(_.get("view").asText().split('.').last == view)
+
+  private def latest(view: String): JsonNode = evidence(view).last
+
+  private def sourceNames(row: JsonNode): Seq[String] = {
+    val sources = row.get("sources")
+    (0 until sources.size()).map(i => sources.get(i).get("name").asText().split('.').last)
+  }
+
+  private def clockMicros(row: JsonNode): Long = row.get("evaluation_clock").get("micros").asLong()
+
+  private def assertReplays(view: String, row: JsonNode): Unit = {
+    val refreshId = row.get("refresh_id").asText()
+    val actual    = RefreshEvidence.actual(spark, view, refreshId)
+    val columns   = actual.columns.toSeq
+    val expected  = RefreshEvidence.expected(spark, view, refreshId).select(columns.head, columns.tail: _*)
+    actual.count() should be > 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+    actual.exceptAll(expected).count() shouldBe 0L
+  }
+
+  it("replays CREATE, incremental and no-op refreshes at the snapshots they committed") {
+    val src = "rev_agg_src"
+    val mv  = "rev_agg_mv"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10), (2, 20)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT k, SUM(v) AS total, COUNT(*) AS n FROM $src GROUP BY k"
+    )
+    val created = latest(mv)
+    created.get("operation").asText() shouldBe "create"
+    created.get("basis").asText() shouldBe RefreshEvidence.SnapshotBound
+
+    sql(s"INSERT INTO $src VALUES (1, 1), (3, 30)")
+    var fired = false
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      if (!fired) {
+        fired = true
+        sql(s"INSERT INTO $src VALUES (2, 5)")
+      }
+    }(refreshMv(mv))
+    fired shouldBe true
+    val incremental = latest(mv)
+    incremental.get("outcome").asText() shouldBe "incremental_executed"
+    incremental.get("basis").asText() shouldBe RefreshEvidence.ConsumedWatermark
+    sourceNames(incremental) shouldBe Seq(src)
+
+    refreshMv(mv)
+    val caughtUp = latest(mv)
+    refreshMv(mv)
+    val noop = latest(mv)
+    noop.get("refresh_id").asText() should not be caughtUp.get("refresh_id").asText()
+    noop.get("mv_version").asLong() shouldBe caughtUp.get("mv_version").asLong()
+    Seq(created, incremental, caughtUp, noop).foreach(assertReplays(mv, _))
+  }
+
+  it("records and replays the statement clock of declared FULL refreshes") {
+    val src = "rev_clock_src"
+    val mv  = "rev_clock_mv"
+    val body =
+      s"SELECT k, v, CURRENT_TIMESTAMP() AS observed_at, CURRENT_DATE() AS observed_on FROM $src " +
+        "WHERE CURRENT_TIMESTAMP() >= TIMESTAMP '2000-01-01 00:00:00'"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10), (2, 20)")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY FULL AS $body")
+    val created = latest(mv)
+    sql(s"INSERT INTO $src VALUES (3, 30)")
+    refreshMv(mv)
+    val first = latest(mv)
+    Thread.sleep(5)
+    refreshMv(mv)
+    val second = latest(mv)
+
+    first.get("outcome").asText() shouldBe "full_refresh_executed"
+    second.get("outcome").asText() shouldBe "full_refresh_executed"
+    Seq(created, first, second).foreach { row =>
+      row.get("clock_dependent").asBoolean() shouldBe true
+      row.get("clock_binding").asText() shouldBe EvaluationClock.Bound
+      row.get("basis").asText() shouldBe RefreshEvidence.SnapshotBound
+    }
+    clockMicros(created) should be < clockMicros(first)
+    clockMicros(first) should be < clockMicros(second)
+    val observed = spark.table(mv).selectExpr("MIN(observed_at)", "MAX(observed_at)").head()
+    DateTimeUtils.fromJavaTimestamp(observed.getTimestamp(0)) shouldBe clockMicros(second)
+    DateTimeUtils.fromJavaTimestamp(observed.getTimestamp(1)) shouldBe clockMicros(second)
+    Seq(created, first, second).foreach(assertReplays(mv, _))
+  }
+
+  it("names the base tables behind a catalog view") {
+    val src = "rev_view_src"
+    val mv  = "rev_view_mv"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10), (2, -1)")
+    sql(s"CREATE VIEW rev_view_positive AS SELECT k, v FROM $src WHERE v > 0")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY FULL AS " +
+        "SELECT k, SUM(v) AS total FROM rev_view_positive GROUP BY k"
+    )
+    sql(s"INSERT INTO $src VALUES (2, 7), (3, -4)")
+    refreshMv(mv)
+    val rows = evidence(mv)
+    rows.map(_.get("outcome").asText()).last shouldBe "full_refresh_executed"
+    rows.foreach { row =>
+      sourceNames(row) shouldBe Seq(src)
+      assertReplays(mv, row)
+    }
+  }
+
+  it("keeps the evidence replayable after local state is lost") {
+    val src = "rev_restore_src"
+    val mv  = "rev_restore_mv"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT k, SUM(v) AS total FROM $src GROUP BY k"
+    )
+    sql(s"INSERT INTO $src VALUES (1, 5), (2, 20)")
+    refreshMv(mv)
+    val before = evidence(mv)
+
+    OpenIvmRocksDBRegistry.closeAll()
+    deleteDir(new File(warehouseDir, "_openivm"))
+    OpenIvmStateSync.resetForTesting()
+
+    val after = evidence(mv)
+    after.map(_.toString) shouldBe before.map(_.toString)
+    after.foreach(assertReplays(mv, _))
+  }
+}

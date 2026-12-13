@@ -277,4 +277,62 @@ private[spark] object CdfCreateSnapshots {
       }
     new Captured(trackedSources ++ untracked)
   }
+
+  /** Current versions of the tracked `sources` that are no longer the physical Delta table the view recorded
+    * (same data path and table ID). Views without a recorded vector report none.
+    */
+  def replacedSources(spark: SparkSession, properties: Map[String, String], sources: Seq[String]): Map[String, Long] =
+    properties.get(Property).fold(Map.empty[String, Long]) { encoded =>
+      val nodes = json.readTree(encoded)
+      require(nodes != null && nodes.isArray, "invalid CREATE source vector")
+      val recorded = (0 until nodes.size())
+        .map(i => nodes.get(i))
+        .collect {
+          case node if node.path("tracked").asBoolean(false) =>
+            node.path("source").asText().toLowerCase(java.util.Locale.ROOT) ->
+              (node.path("path").asText(), node.path("tableId").asText())
+        }
+        .toMap
+      sources.flatMap { source =>
+        recorded.get(source.toLowerCase(java.util.Locale.ROOT)).flatMap { case (dataPath, tableId) =>
+          DeltaTableVersion.deltaLogOption(spark, source).flatMap { log =>
+            val snapshot = log.update()
+            val replaced = path(log.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
+            if (replaced && snapshot.version >= 0L) Some(source -> snapshot.version) else None
+          }
+        }
+      }.toMap
+    }
+
+  /** One source snapshot a refresh recorded. */
+  final case class Recorded(name: String, dataPath: String, tableId: String, version: Long, tracked: Boolean)
+
+  /** The sources of `analyzed` pinned to the snapshots a refresh recorded.
+    *
+    * Every Delta scan must match exactly one recorded snapshot of the same physical table, by name
+    * for tracked sources and by path for untracked scans.
+    */
+  def recorded(
+      spark: SparkSession,
+      vector: Seq[Recorded],
+      sourceNames: Seq[String],
+      schemas: Map[String, StructType],
+      analyzed: LogicalPlan
+  ): Captured = {
+    val current = capture(spark, sourceNames, schemas, Nil, analyzed)
+    require(current.sources.size == vector.size, "The recorded source vector does not match the query's sources")
+    new Captured(current.sources.map { source =>
+      val matches = vector.filter { entry =>
+        entry.tracked == source.tracked &&
+        (if (source.tracked) entry.name == source.name else path(entry.dataPath) == path(source.dataPath))
+      }
+      require(matches.size == 1, s"No recorded snapshot of source '${source.name}'")
+      val entry = matches.head
+      require(
+        path(entry.dataPath) == path(source.dataPath) && entry.tableId == source.tableId,
+        s"Source '${source.name}' was replaced after its snapshot was recorded"
+      )
+      source.copy(version = entry.version)
+    })
+  }
 }
