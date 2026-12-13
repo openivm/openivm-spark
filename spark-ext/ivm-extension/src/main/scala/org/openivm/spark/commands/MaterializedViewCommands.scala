@@ -710,6 +710,21 @@ private[spark] object CommandConcurrencyInjection {
     if (hook != null) hook()
   }
 
+  @volatile private var afterRefreshCollect: () => Unit = null
+
+  /** Fires after a REFRESH collected its pending change batches, before it reads any source rows. */
+  def withAfterRefreshCollect[A](hook: => Unit)(body: => A): A = synchronized {
+    val previous = afterRefreshCollect
+    afterRefreshCollect = () => hook
+    try body
+    finally afterRefreshCollect = previous
+  }
+
+  private[commands] def maybePauseAfterRefreshCollect(): Unit = {
+    val hook = afterRefreshCollect
+    if (hook != null) hook()
+  }
+
   @volatile private var beforeReplacePublication: () => Unit = null
 
   /** Fires after CREATE OR REPLACE detached the old registrations and published
@@ -6148,6 +6163,8 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
+      CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
+
       // Deltas staged against a frozen (version-pinned) source are consumed
       // without being applied: applying them would move the view off the pinned
       // snapshot, and leaving them staged would grow staging without bound.
@@ -6387,7 +6404,7 @@ case class RefreshMaterializedViewCommand(
 
       // A CDF source whose change rows cannot be applied on top of the view's rows -- no consumed
       // version is known, or Delta no longer holds the range (VACUUM, log cleanup) -- routes this
-      // refresh to the full recompute below, which re-baselines the source at its collected version.
+      // refresh to the full recompute below, which re-baselines the source at the snapshot it reads.
       // Checked before anything is applied, so an unreadable change feed is never partially applied.
       // A refresh that already recomputes reads no change rows and needs no check.
       val cdfRebaselineReasons: Map[String, String] =
@@ -7139,8 +7156,13 @@ case class RefreshMaterializedViewCommand(
             if (forcedFull)
               FullSourceSnapshot.capture(spark, meta.sourceTables, spark.sql(fullRefreshSql).queryExecution.analyzed)
             else None
+          // Under CDF, a recompute of an incrementally maintained view reads one captured snapshot per
+          // source and records it as the consumed version; reading live sources while recording the
+          // collected version would apply a commit that lands in between a second time.
+          val snapshotBoundRecompute = propagation.mode == ChangeFeedMode.Cdf && preparedSourceAdvance.isEmpty &&
+            meta.refreshType != RefreshTypeCode.FullRefresh && meta.refreshType != RefreshTypeCode.Static
           val baseline =
-            if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
+            if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf) || snapshotBoundRecompute)
               Some(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql))
             else if (datedQuery.isDefined)
               Try(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql)).toOption
