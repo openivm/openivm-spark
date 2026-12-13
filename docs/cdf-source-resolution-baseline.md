@@ -1,8 +1,8 @@
 # CDF UNION source-resolution baseline
 
-**Gain: N/A — not demonstrated.** This baseline records repeated source-resolution work in the
-existing direct change data feed (CDF) `UNION ALL` append path. No eligible candidate or paired
-end-to-end run was available. This document does not propose a runtime change.
+This baseline records repeated source-resolution work in the direct change data feed (CDF)
+`UNION ALL` append path. It describes the control at the pinned revision, not a comparison with
+a candidate. The timings below cannot establish an end-to-end gain on their own.
 
 ## What the baseline measured
 

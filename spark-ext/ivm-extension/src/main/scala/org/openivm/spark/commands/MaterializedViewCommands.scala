@@ -45,7 +45,7 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -6867,8 +6867,11 @@ case class RefreshMaterializedViewCommand(
         ) Some(cdfChangeBatches.head)
         else None
 
-      def readCdfAppends(batch: CdfChangeBatch, log: DeltaLog, tableId: String): Option[DataFrame] =
-        if (log.getSnapshotAt(batch.endVersionInclusive).metadata.id != tableId) None
+      def readCdfAppends(batch: CdfChangeBatch, log: DeltaLog, currentSnapshot: Snapshot): Option[DataFrame] = {
+        val endSnapshot =
+          if (currentSnapshot.version == batch.endVersionInclusive) currentSnapshot
+          else log.getSnapshotAt(batch.endVersionInclusive)
+        if (endSnapshot.metadata.id != currentSnapshot.metadata.id) None
         else {
           val raw = spark.read
             .format("delta")
@@ -6886,6 +6889,7 @@ case class RefreshMaterializedViewCommand(
             )
           )
         }
+      }
 
       def applyBoundedCdf(batches: Seq[CdfChangeBatch], step: String)(write: => Unit): Seq[Row] = {
         beginPinnedGuardBeforeMutation()
@@ -7048,7 +7052,7 @@ case class RefreshMaterializedViewCommand(
             appendCdfBatch.flatMap { batch =>
               Try {
                 val (log, snapshot) = dateSource.get
-                readCdfAppends(batch, log, snapshot.metadata.id).flatMap(rows =>
+                readCdfAppends(batch, log, snapshot).flatMap(rows =>
                   AppendOnlyProjection.projectCdfAppends(spark, datedQuery.get._2, batch.baseTable, rows)
                 )
               }.toOption.flatten
@@ -7450,7 +7454,7 @@ case class RefreshMaterializedViewCommand(
                 )
                 if MvDeterminism.varyingExpressions(query).isEmpty &&
                   !query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-                inserts <- readCdfAppends(batch, log, log.update().metadata.id)
+                inserts <- readCdfAppends(batch, log, log.update())
                 rows    <- AppendOnlyProjection.projectCdfAppends(spark, query, batch.baseTable, inserts, lookups)
                 target = spark.read.format("delta").load(meta.location).schema
                 if rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
@@ -7513,7 +7517,7 @@ case class RefreshMaterializedViewCommand(
                 val inputs = cdfChangeBatches.flatMap { batch =>
                   DeltaTableVersion
                     .deltaLogOption(spark, batch.baseTable)
-                    .flatMap(log => readCdfAppends(batch, log, log.update().metadata.id).map(batch.baseTable -> _))
+                    .flatMap(log => readCdfAppends(batch, log, log.update()).map(batch.baseTable -> _))
                 }
                 if (inputs.size != cdfChangeBatches.size) refused("feed_read")
                 else
