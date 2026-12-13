@@ -16,7 +16,7 @@ permissions: {}
 
 env:
   # Immutable CI tooling, independent of the Spark code being measured.
-  TOOLS_SHA: 0683044a4ce8395ec157e7dfbb2e3de76ea017ea
+  TOOLS_SHA: 6fa2e0b174f1e6dd7b46e7627feec14f1d45655a
   BENCH_SHA: a4529aa8c1d7077ff34a99b95f7ce55d5f2089c3
   SITE_SHA: f32cafa4eb5398bb3d1a85e4f31e69e95b913e31
   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
