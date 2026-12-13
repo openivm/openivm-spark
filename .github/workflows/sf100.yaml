@@ -57,27 +57,6 @@ jobs:
           done
           echo "main=$main" >> "$GITHUB_OUTPUT"
 
-  tests:
-    name: Report and retention contract tests
-    needs: resolve
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout exact head for unprivileged tooling tests
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-        with:
-          ref: ${{ env.HEAD_SHA }}
-          persist-credentials: false
-      - name: Exercise calculations, bot and retention guards
-        run: |
-          set -euo pipefail
-          python3 -m venv "$RUNNER_TEMP/sf100-tests"
-          py="$RUNNER_TEMP/sf100-tests/bin/python"
-          "$py" -m pip install -r tools/sf100/report-requirements.txt -r tools/sf100/storage-requirements.txt
-          "$py" -m unittest discover -s tools/sf100 -p 'test_*.py'
-
   measure:
     name: SF100 Spark 4.1 (warm-up, main, PR)
     needs: resolve
@@ -159,6 +138,39 @@ jobs:
           PAIRED_RUN_ID: ${{ github.run_id }}
           PAIRED_RUN_ATTEMPT: ${{ github.run_attempt }}
         run: bash src/.scripts/paired-benchmark.sh cleanup
+
+  tests:
+    name: Report and retention contract tests
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact head for unprivileged tooling tests
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - *bench
+      - *node
+      - name: Generate the pinned producer's deterministic same-SHA fixture
+        working-directory: bench/tools
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          fixture="$RUNNER_TEMP/sf100-producer-fixture"
+          mkdir "$fixture"
+          node dashboard-paired-fixture.mjs "$fixture/fixture.parquet" --same-sha
+          cp spark-openivm-model-inventory.json "$fixture/"
+          echo "SF100_PRODUCER_FIXTURE=$fixture" >> "$GITHUB_ENV"
+      - name: Exercise calculations, bot and retention guards
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/sf100-tests"
+          py="$RUNNER_TEMP/sf100-tests/bin/python"
+          "$py" -m pip install -r tools/sf100/report-requirements.txt -r tools/sf100/storage-requirements.txt
+          "$py" -m unittest discover -s tools/sf100 -p 'test_*.py'
 
   validate:
     name: Validate matched queries and calculate changes

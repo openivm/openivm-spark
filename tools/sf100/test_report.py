@@ -216,7 +216,7 @@ class PairedReportTest(unittest.TestCase):
         m = json.loads(manifest.read_text())
         main, pr = m["executions"]
         run, attempt = m["comparison_id"].split(".")
-        path = root/m["parquet"]
+        path = root/"fixture.parquet"
         with duckdb.connect(":memory:") as db:
             site, = db.execute("SELECT renderer_commit_sha FROM read_parquet(?) WHERE section='run' "
                                "AND comparison_role='main'", [str(path)]).fetchone()
