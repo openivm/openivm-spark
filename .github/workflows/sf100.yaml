@@ -15,9 +15,9 @@ permissions: {}
 
 env:
   # Immutable CI tooling, independent of the Spark code being measured.
-  TOOLS_SHA: 1c217614f6ed88e34c3b9115f7c18e8fa7441ef7
-  BENCH_SHA: __BENCH_PIN__
-  SITE_SHA: f29929526ce9978b473a8723cb3b5c92edc1a6d6
+  TOOLS_SHA: acdfc6a95fd95131031716f18d230512fb702a41
+  BENCH_SHA: 1b1e0e9dacd25633fa0c73ee4c081d68397281bf
+  SITE_SHA: f32cafa4eb5398bb3d1a85e4f31e69e95b913e31
   HEAD_SHA: ${{ github.event.pull_request.head.sha }}
   PR_NUMBER: ${{ github.event.pull_request.number }}
   PYTHONDONTWRITEBYTECODE: '1'
