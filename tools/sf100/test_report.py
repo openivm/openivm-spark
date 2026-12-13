@@ -206,7 +206,22 @@ class PairedReportTest(unittest.TestCase):
                     report.analyze(self.args)
                 row[key] = old
 
+    def test_e2e_threshold_uses_the_recorded_batch_decimals(self):
+        values = {"main": [10.1, 10.1, 10.1], "pr": [10.1, 10.1, 15.1]}
+        for row in self.rows:
+            if row["section"] == "engine_batch":
+                row["duration_s"] = values[row["comparison_role"]][row["batch"] - 1]
+        for leg in self.legs:
+            wall = values[leg["role"]]
+            leg.update(e2e_s=sum(wall), batch_s=wall)
+        self.write()
+        e2e = report.analyze(self.args)["e2e"]
+        self.assertEqual((e2e["main_s"], e2e["pr_s"], e2e["delta_s"], e2e["verdict"]),
+                         (30.3, 35.3, 5, "within_margin"))
+
     def test_strict_symmetric_guardrails(self):
+        for pr in (9.35, 12.65):
+            self.assertEqual(report.difference(11, pr, 1)["verdict"], "within_margin")
         for base, delta, floor in [(100, 15, 1), (100, 15, 5), (5, 1, 1), (10, 5, 5)]:
             for sign, verdict in [(-1, "faster"), (1, "slower")]:
                 self.assertEqual(report.difference(base, base+sign*delta, floor)["verdict"], "within_margin")

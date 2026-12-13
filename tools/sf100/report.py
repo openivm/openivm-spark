@@ -52,7 +52,7 @@ def matches(pattern, value):
 
 
 def number(value):
-    return type(value) in (float, int) and math.isfinite(value)
+    return type(value) in (float, int, Decimal) and math.isfinite(value)
 
 
 def seconds(value):
@@ -131,7 +131,7 @@ def difference(main, pr, floor=None):
     delta = Decimal(str(pr)) - base
     pct = float(100 * delta / base) if base else None
     check(pct is None or math.isfinite(pct), "Percentage overflow")
-    out = {"main_s": main, "pr_s": pr, "delta_s": float(delta), "delta_pct": pct}
+    out = {"main_s": float(main), "pr_s": float(pr), "delta_s": float(delta), "delta_pct": pct}
     if floor is not None:
         margin = max(Decimal(floor), Decimal("0.15") * base)
         out["margin_s"] = float(margin)
@@ -326,19 +326,18 @@ def analyze(args, *, dataset="ci"):
         queries = [dict(batch=b, model_id=mid, **difference(main, pr, 1))
                    for b, mid, main, pr in db.execute("SELECT * FROM matched ORDER BY batch, model_id").fetchall()]
         mean = difference(*db.execute("SELECT avg(main_s), avg(pr_s) FROM matched").fetchone())
-        totals = dict(db.execute("""
-            SELECT comparison_role, sum(duration_s ORDER BY batch) FROM snapshot
-            WHERE section = 'engine_batch' AND engine = ? GROUP BY comparison_role
-        """, [ENGINE]).fetchall())
     check(original == file_identity(path), "Parquet changed during analysis")
 
     keys = {(b, mid) for b in BATCHES for mid in expected}
     legs = manifest["executions"]
     check(isinstance(legs, list) and len(legs) == 2, "Manifest needs two measured executions")
+    totals = {}
     for role, leg in zip(ROLES, legs):
         check(set(batches[role]) == set(BATCHES) and set(models[role]) == keys,
               "Missing or unexpected exact model/batch identities")
         elapsed = [batches[role][b] for b in BATCHES]
+        # Sum the three recorded decimals before applying a strict threshold.
+        totals[role] = sum(Decimal(str(value)) for value in elapsed)
         check((leg["role"], leg["execution_id"], leg["commit_sha"])
               == (role, report[role]["execution_id"], report[role]["sha"])
               and isinstance(leg["batch_s"], list)
