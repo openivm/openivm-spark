@@ -348,6 +348,10 @@ class WindowMultiSourceStoredWinnerCdfSpec extends IvmParitySpecBase("window-mul
     sql("INSERT INTO observations_a VALUES (6, 'e', 40), (7, 'w', 1), (8, 'n', 5)")
     sql("INSERT INTO observations_b VALUES (9, 'e', 35), (10, 'n', 8), (11, NULL, 40)")
     refreshAndCheck(stored = true)
+    sql("INSERT INTO observations_a VALUES (12, 'w', 50), (13, 'e', 1)")
+    refreshAndCheck(stored = true)
+    sql("INSERT INTO observations_b VALUES (14, NULL, 60), (15, 'n', 1)")
+    refreshAndCheck(stored = true)
     sql("DELETE FROM observations_a WHERE id = 6")
     refreshAndCheck(stored = false)
   }
