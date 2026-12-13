@@ -87,3 +87,12 @@ partitioned layout, respectively. Both no-stat observations were slower
 repeatable estimates of overhead. No complete data files were removed in
 either arm; row effects were unchanged. Applicability to the stock benchmark
 was not established, and no paired SF100 runs were completed.
+
+## Existing test coverage
+
+On both Spark targets, 17 of 19 existing candidate holdouts passed.
+The two failures (intercept and CDF) were in the mixed insert/retraction
+scenario. The output bag assertion passed, but the generated SQL changed
+from `v.k IN (1)` to an equality predicate, failing the SQL-shape assertion.
+The two cases passed on the pinned baseline on both runtimes. The candidate
+was not promoted.
