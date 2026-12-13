@@ -20,7 +20,7 @@ PRODUCER = "openivm_spark_sf100"
 NAME, KEY, DEST = ("BENCHMARK_STORAGE_ACCOUNT_" + x for x in ("NAME", "KEY", "CONTAINER_PARQUET_PUBLIC"))
 SHA, HASH, NUM = r"[a-f0-9]{40}", r"[a-f0-9]{64}", r"[1-9][0-9]{0,19}"
 PARQUET = re.compile(rf"{SHA}\.parquet")
-IMAGE = re.compile(rf"images/({SHA})/({NUM})-({NUM})/(main|pr)\.png")
+IMAGE = re.compile(rf"({SHA})\.({NUM})\.({NUM})\.(main|pr)\.png")
 PNG = b"\x89PNG\r\n\x1a\n"
 
 
@@ -152,7 +152,7 @@ def bundle(directory, report, head, run, attempt):
         receipt_hash = hashlib.sha256(json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         meta = dict(producer=PRODUCER, run_id=run, run_attempt=attempt, role=role, sha256=digest,
                     receipt_sha256=receipt_hash)
-        assets.append(Blob(f"images/{head}/{run}-{attempt}/{role}.png", digest, PNG, len(data), meta=meta, data=data))
+        assets.append(Blob(f"{head}.{run}.{attempt}.{role}.png", digest, PNG, len(data), meta=meta, data=data))
     return Blob(head + ".parquet", report["parquet_sha256"], b"PAR1", etag=etag,
                 meta=dict(producer=PRODUCER, run_id=run, run_attempt=attempt)), assets
 

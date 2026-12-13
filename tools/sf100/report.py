@@ -382,7 +382,7 @@ def render(r):
     run, attempt = r["run_id"], r["run_attempt"]
     parquet = f"{BLOBS}/{pr}.parquet"
     view = f"https://openivm.org/benchmark/?data={quote(parquet, safe='')}#openivm/overview?sf=100&role="
-    images = f"{BLOBS}/images/{pr}/{run}-{attempt}"
+    images = f"{BLOBS}/{pr}.{run}.{attempt}"
     table = ["| Measure | Main (s) | PR (s) | Δ (s) | Δ (%) | Advisory |",
              "|---|---:|---:|---:|---:|---|"]
     parity = ("Parity not checked (validation disabled)." if r["validation_status"] == "not_run"
@@ -434,7 +434,7 @@ def render(r):
                       *table, *(table_row(inline(q["model_id"]), q) for q in items), "", "</details>"])
     lines.extend(["", "### Pinned renderer previews", ""])
     for role in ROLES:
-        png = f"{images}/{role}.png"
+        png = f"{images}.{role}.png"
         lines.extend([f"[{role.upper()} PNG]({png}) · [Live view]({view}{role})",
                       "", f"![{role.upper()} SF100 overview]({png})", ""])
     text = "\n".join(lines)

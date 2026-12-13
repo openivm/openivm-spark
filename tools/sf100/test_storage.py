@@ -40,10 +40,11 @@ class Storage(unittest.TestCase):
         def obj(name, days=31, etag=ETAG, **changes):
             return SimpleNamespace(name=name, last_modified=now-timedelta(days=days), etag=etag, metadata={**meta, **changes})
         parquet = HEAD + ".parquet"
-        img = f"images/{HEAD}/10-1/pr.png"
+        img = f"{HEAD}.10.1.pr.png"
         blobs = [obj(parquet), obj(img, etag="0xBAB"), obj(parquet, days=30), obj(img, days=3),
                  obj(parquet, producer="other"), obj(img, run_attempt="2"), obj("sf100/" + parquet),
-                 obj("_server.parquet"), obj(HEAD + ".manifest.json"), obj(img.replace("pr.png", "comparison.png"))]
+                 obj("_server.parquet"), obj(HEAD + ".main.png"), obj(f"images/{HEAD}/10-1/pr.png"),
+                 obj(HEAD + ".manifest.json"), obj(img.replace("pr.png", "comparison.png"))]
         container = Mock(); container.list_blobs.return_value = blobs
         race = ResourceModifiedError("changed"); race.status_code = 412
         container.delete_blob.side_effect = [race, None]
@@ -75,7 +76,7 @@ class Storage(unittest.TestCase):
                 s.bundle(path, report, HEAD, "10", "1")
 
     def test_conditional_create_requires_exact_readback_even_on_conflict(self):
-        img = s.Blob(f"images/{HEAD}/10-1/pr.png", "f" * 64, s.PNG, data=b"image")
+        img = s.Blob(f"{HEAD}.10.1.pr.png", "f" * 64, s.PNG, data=b"image")
         container = Mock(); conflict = ResourceExistsError("already present"); conflict.status_code = 409
         container.upload_blob.side_effect = conflict
         @contextmanager

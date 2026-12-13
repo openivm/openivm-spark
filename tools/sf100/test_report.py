@@ -131,7 +131,7 @@ class PairedReportTest(unittest.TestCase):
                           f"<!-- run:123 attempt:4 head:{self.sha} -->"])
         self.assertEqual(text.count("<details>"), 3)
         self.assertIn("Parity not checked", text)
-        self.assertEqual(text.count(f"/images/{self.sha}/123-4/"), 4)
+        self.assertEqual(text.count(f"/{self.sha}.123.4."), 4)
         self.assertIn("#openivm/overview?sf=100&role=pr", text)
         self.assertIn("https%3A%2F%2Fivmbench", text)
         with patch.object(report, "COMMENT_LIMIT", len(text.encode("utf-8"))-1):
