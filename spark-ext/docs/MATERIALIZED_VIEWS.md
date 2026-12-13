@@ -36,6 +36,29 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+### Opt-in STRICT correctness repair
+
+In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
+location recomputes the view instead of reading the new table's change feed.
+`INCREMENTAL STRICT` normally rejects that recomputation. Set
+`spark.openivm.refresh.strictRepair.enabled=true` (session or Spark
+configuration, default `false`) to allow it when the only cause is one of:
+
+| Code | Cause |
+| --- | --- |
+| `cdf_watermark_missing` | The view has no recorded change-feed watermark for the source. |
+| `cdf_change_data_unavailable` | Change data for the pending versions is disabled, removed or truncated. |
+| `source_identity_changed` | The source was dropped and recreated or replaced. |
+| `source_replaced` | The source was overwritten. |
+
+The repair reads every source at one pinned version, records those versions as
+the view's watermarks and keeps the `INCREMENTAL STRICT` policy. Its refresh
+receipt has outcome `correctness_repair_executed` and reason
+`strict_repair:<codes>`, with the codes sorted and comma-separated. Any other
+cause, such as a view changed outside OpenIVM (`state_lag`), a definition that
+no longer compiles or a pending policy or layout change, is still rejected with
+`incremental_strict_rejected`.
+
 In Delta CDF mode, a data-only recompute of a materialized view can feed its
 consumers incrementally, even if the parent uses `AUTO` or `FULL`. This requires
 readable change history and no intervening replacement or public layout change.
