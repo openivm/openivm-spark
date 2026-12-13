@@ -1,0 +1,288 @@
+name: SF100 performance report
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '43 2 * * *'
+  workflow_dispatch: # Retention only, on main.
+
+concurrency:
+  group: sf100-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  # Immutable CI tooling, independent of the Spark code being measured.
+  TOOLS_SHA: __TOOLS_PIN__
+  BENCH_SHA: __BENCH_PIN__
+  SITE_SHA: __SITE_PIN__
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  resolve:
+    name: Resolve comparison inputs
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' && github.repository == 'openivm/openivm-spark'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      main: ${{ steps.pins.outputs.main }}
+    steps:
+      - &tools
+        name: Checkout pinned report tooling (not the candidate)
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ env.TOOLS_SHA }}
+          path: ci
+          persist-credentials: false
+      - name: Resolve main once and verify exact revisions
+        id: pins
+        env: &read-token
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 ci/tools/sf100/deliver.py --pr "$PR_NUMBER" --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          main=$(gh api repos/openivm/openivm-spark/git/ref/heads/main --jq .object.sha)
+          [[ "$main" =~ ^[0-9a-f]{40}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          for pair in "ivm-bench:$BENCH_SHA" "openivm-site:$SITE_SHA"; do
+            repo=${pair%:*}; sha=${pair#*:}; [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            test "$(gh api "repos/openivm/$repo/git/commits/$sha" --jq .sha)" = "$sha"
+          done
+          echo "main=$main" >> "$GITHUB_OUTPUT"
+
+  measure:
+    name: SF100 Spark 4.1 (warm-up, main, PR)
+    needs: resolve
+    runs-on: [self-hosted, openivm-spark-azure]
+    timeout-minutes: 720
+    permissions:
+      contents: read
+    outputs:
+      attempt: ${{ steps.measurement.outputs.attempt }}
+      artifact: ${{ steps.measurement.outputs.artifact }}
+    steps:
+      - *tools
+      - &bench
+        name: Checkout pinned ivm-bench
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: openivm/ivm-bench
+          ref: ${{ env.BENCH_SHA }}
+          path: bench
+          persist-credentials: false
+      - &node
+        name: Use Node 24.11.1
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24.11.1
+          package-manager-cache: false
+      - name: Build both bundles and measure once on this runner
+        id: measurement
+        env:
+          MAIN_SHA: ${{ needs.resolve.outputs.main }}
+        run: |
+          set -euo pipefail
+          bash ci/tools/sf100/measure.sh
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "artifact=sf100-paired-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Preserve exact combined Parquet
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ${{ steps.measurement.outputs.artifact }}
+          path: measured/paired.parquet
+          if-no-files-found: error
+          retention-days: 30
+
+  validate:
+    name: Validate matched queries and calculate changes
+    needs: [resolve, measure]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - *tools
+      - *bench
+      - &paired
+        name: Download exact measurement
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: ${{ needs.measure.outputs.artifact }}
+          path: measured
+      - name: Calculate review report (timings are advisory)
+        env:
+          MAIN_SHA: ${{ needs.resolve.outputs.main }}
+          MEASURED_ATTEMPT: ${{ needs.measure.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/report-venv"
+          py="$RUNNER_TEMP/report-venv/bin/python"
+          "$py" -m pip install -r ci/tools/sf100/report-requirements.txt
+          "$py" ci/tools/sf100/report.py --parquet measured/paired.parquet --main "$MAIN_SHA" --head "$HEAD_SHA" \
+            --bench "$BENCH_SHA" --site "$SITE_SHA" --run "$GITHUB_RUN_ID" --attempt "$MEASURED_ATTEMPT" --out report
+      - name: Preserve calculations and complete review comment
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sf100-report-${{ github.run_id }}-${{ needs.measure.outputs.attempt }}
+          path: |
+            report/report.json
+            report/comment.md
+          if-no-files-found: error
+          retention-days: 30
+
+  snapshot:
+    name: Publish and verify the exact paired snapshot
+    needs: [measure, validate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions: &read-state
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - *tools
+      - *bench
+      - *node
+      - *paired
+      - name: Install trusted publisher dependencies (no credentials)
+        working-directory: bench/tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - &fresh
+        name: Reject stale head or attempt
+        env: *read-token
+        run: python3 ci/tools/sf100/deliver.py --pr "$PR_NUMBER" --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+      - name: Conditionally publish canonical Parquet using the storage account key
+        env:
+          BASE64_ENV: ${{ secrets.BASE64_ENV }}
+          MEASURED_ATTEMPT: ${{ needs.measure.outputs.attempt }}
+        run: python3 ci/tools/sf100/publish_parquet.py
+      - &verify-parquet
+        name: Verify anonymous HEAD, conditional range and full digest
+        run: python3 ci/tools/sf100/storage.py verify-parquet --path measured/paired.parquet --head "$HEAD_SHA"
+
+  render:
+    name: Export main and PR from the pinned benchmark website
+    needs: [measure, snapshot]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - *tools
+      - name: Checkout pinned renderer
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          repository: openivm/openivm-site
+          ref: ${{ env.SITE_SHA }}
+          path: site
+          persist-credentials: false
+      - &report
+        name: Download calculated report
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: sf100-report-${{ github.run_id }}-${{ needs.measure.outputs.attempt }}
+          path: report
+      - *node
+      - name: Build renderer and install its locked browser
+        working-directory: site
+        run: npm ci --no-audit --no-fund && npm run build && npx --no-install playwright install --with-deps chromium
+      - name: Download genuine exports and identity receipts
+        run: python3 ci/tools/sf100/render.py --site site --report report/report.json --out exports
+      - name: Preserve website downloads and receipts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: sf100-exports-${{ github.run_id }}-${{ needs.measure.outputs.attempt }}
+          path: |
+            exports/main.png
+            exports/pr.png
+            exports/main.json
+            exports/pr.json
+          if-no-files-found: error
+          retention-days: 30
+
+  images:
+    name: Publish verified attempt-specific images
+    needs: [measure, render]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: *read-state
+    steps:
+      - *tools
+      - *report
+      - *paired
+      - *verify-parquet
+      - &exports
+        name: Download rendered images and receipts as data
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: sf100-exports-${{ github.run_id }}-${{ needs.measure.outputs.attempt }}
+          path: exports
+      - *fresh
+      - &storage-install
+        name: Install pinned storage client (no credentials)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/storage-venv"
+          "$RUNNER_TEMP/storage-venv/bin/pip" install -r ci/tools/sf100/storage-requirements.txt
+          echo "$RUNNER_TEMP/storage-venv/bin" >> "$GITHUB_PATH"
+      - name: Validate receipts and publish immutable PNGs
+        env:
+          BASE64_ENV: ${{ secrets.BASE64_ENV }}
+          MEASURED_ATTEMPT: ${{ needs.measure.outputs.attempt }}
+        run: python3 ci/tools/sf100/storage.py publish-images --dir exports --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$MEASURED_ATTEMPT" --report report/report.json
+
+  delivery:
+    name: SF100 report delivery
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' && github.repository == 'openivm/openivm-spark'
+    needs: [resolve, measure, validate, snapshot, render, images]
+    concurrency:
+      group: sf100-comment-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Require actual success from every upstream stage
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success")' <<< "$RESULTS"
+      - *tools
+      - *paired
+      - *report
+      - *exports
+      - *verify-parquet
+      - name: Verify both public PNGs against downloads and selected identities
+        env:
+          MEASURED_ATTEMPT: ${{ needs.measure.outputs.attempt }}
+        run: python3 ci/tools/sf100/storage.py verify-images --dir exports --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" --attempt "$MEASURED_ATTEMPT" --report report/report.json
+      - name: Upsert current PR report and read it back
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MEASURED_ATTEMPT: ${{ needs.measure.outputs.attempt }}
+        run: |
+          python3 ci/tools/sf100/deliver.py --pr "$PR_NUMBER" --head "$HEAD_SHA" --run "$GITHUB_RUN_ID" \
+            --attempt "$GITHUB_RUN_ATTEMPT" --measured-attempt "$MEASURED_ATTEMPT" --comment report/comment.md
+
+  cleanup:
+    name: Expire SF100 artifacts after 30 days
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'openivm/openivm-spark'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - *tools
+      - *storage-install
+      - name: Delete only stale, producer-owned versions in the dedicated container
+        env:
+          BASE64_ENV: ${{ secrets.BASE64_ENV }}
+        run: python3 ci/tools/sf100/storage.py cleanup
