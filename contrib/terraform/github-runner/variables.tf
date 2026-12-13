@@ -40,7 +40,7 @@ variable "instance_sku" {
 variable "instance_count" {
   type        = number
   description = "Number of VMSS instances. The VMSS is not autoscaled, so this is both the current and the max node count."
-  default     = 2
+  default     = 3
 }
 
 variable "vm_image_version" {
