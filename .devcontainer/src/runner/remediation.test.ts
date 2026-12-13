@@ -129,6 +129,7 @@ function fixture(script = original, runnerVersion = '2.332.0') {
   const workflows: Workflow[] = [
     { id: 1, path: '.github/workflows/gci.yaml', state: 'active' },
     { id: 2, path: '.github/workflows/devcontainer-image.yaml', state: 'active' },
+    { id: 5, path: '.github/workflows/sf100.yaml', state: 'active' },
   ];
   const p: Providers = {
     repo: async () => ({ id: 123, full_name: 'new-owner/example', permissions: { admin: true } }),
@@ -388,7 +389,7 @@ test('post-rotation servicing failures cannot produce a verified receipt despite
     assert.equal(state.verifiedInstances, undefined);
     assert.equal(state.rotationFinishedAt, undefined);
     assert.ok(receipts.every((receipt) => !['verified', 'complete'].includes(receipt.stage)));
-    assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+    assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
   }
 });
 test('disabled, rescheduled and unknown servicing or bootstrap customizations fail before any rotation mutation', async () => {
@@ -533,14 +534,14 @@ test('recognized platform workflows are checked but never paused, drained, or re
     checks++;
   };
   p.runs = async (id) => {
-    assert.ok(id < 3, 'platform runs must not enter cancellation/drain');
+    assert.ok(id < 3 || id === 5, 'platform runs must not enter cancellation/drain');
     return [];
   };
   await remediate(options, p, state);
   assert.equal(checks, 3);
   assert.deepEqual(
     state.workflows.map((w) => w.id),
-    [1, 2],
+    [1, 2, 5],
   );
   assert.ok(calls.every((call) => !/^(disable|enable):[34]$/.test(call)));
   assert.ok(platform.every((w) => w.state === 'active'));
@@ -580,7 +581,15 @@ test('new pool-targeting platform work immediately before PATCH restores admissi
     if (++checks === 3) throw new Error('Platform job may consume the selected runner pool');
   };
   await assert.rejects(remediate(options, p, state), /selected runner pool/);
-  assert.deepEqual(calls, ['disable:1', 'disable:2', 'registration', 'enable:1', 'enable:2']);
+  assert.deepEqual(calls, [
+    'disable:1',
+    'disable:2',
+    'disable:5',
+    'registration',
+    'enable:1',
+    'enable:2',
+    'enable:5',
+  ]);
 });
 test('native platform guard accepts hosted jobs and refuses unreadable or pool-compatible requests', async () => {
   const cases = [
@@ -639,11 +648,13 @@ test('Automatic rollout avoids duplicate reimage and restores admission before r
   assert.deepEqual(calls, [
     'disable:1',
     'disable:2',
+    'disable:5',
     'cancel:42',
     'registration',
     'patch',
     'enable:1',
     'enable:2',
+    'enable:5',
     'rerun:42',
   ]);
 });
@@ -666,10 +677,12 @@ test('uncertain PATCH is never replayed and every paused workflow is restored', 
   assert.deepEqual(calls, [
     'disable:1',
     'disable:2',
+    'disable:5',
     'registration',
     'patch',
     'enable:1',
     'enable:2',
+    'enable:5',
   ]);
   assert.deepEqual(state.paused, []);
 });
@@ -690,7 +703,7 @@ test('failed kernel/fresh-boot verification is bounded and restores workflows', 
   p.guest = async (id) => ({ ...(await read(id)), policy: false });
   await assert.rejects(remediate(options, p, state), /deadline/);
   assert.equal(state.verified.length, 0);
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
 });
 test('functional diff permits computed timeCreated but detects identity/network changes', () => {
   const { model } = fixture();
@@ -1048,7 +1061,7 @@ test('refuses model drift after just-in-time token mint before conditional PATCH
   };
   await assert.rejects(remediate(options, p, state), /immediately before PATCH/);
   assert.ok(!calls.includes('patch'));
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
 });
 test('maintenance preserves a previously disabled workflow without enabling it on exit', async () => {
   const { p, state, calls, workflows } = fixture();
@@ -1126,7 +1139,7 @@ test('expiry during receipt polling restores workflows and retains the single su
   assert.equal(submitted, 1);
   assert.equal(state.operations.length, 1);
   assert.equal(state.operations[0]?.receipt, 'https://management.azure.com/operations/rotation');
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
   assert.deepEqual(state.paused, []);
 });
 
@@ -1191,7 +1204,7 @@ test('requested model version never proves actual image when exactVersion remain
   );
   assert.deepEqual(state.verified, []);
   assert.equal(state.verifiedInstances, undefined);
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
 });
 test('fresh boot and exact target image with legacy bootstrap still require one scoped reimage', async () => {
   const { p, state, calls } = fixture();
@@ -1226,5 +1239,5 @@ test('postverification rejects known legacy bootstrap even after fresh boot and 
   );
   assert.deepEqual(state.verified, []);
   assert.equal(state.verifiedInstances, undefined);
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
 });
