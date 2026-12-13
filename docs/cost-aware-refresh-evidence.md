@@ -21,4 +21,4 @@ npx --no-install nx run spark-ext:test --configuration=spark-4.1 -- \
 
 The repair spec exercises duplicate rows, NULL keys, mixed source/lookup mutations, verified affected-key dispatch, and exact downstream parity. The policy/profile specs exercise strict rejection, full-writer observability, and publication across policy transitions. These checks are not a workload timing test.
 
-The pinned search artifact could not be verified, so no candidate mutation ran. No benchmark percentages are extrapolated from the public checks or generated witness.
+The resumed search stopped after two attempts without an improvement. The first produced no testable change; the second was rejected at Scala compilation before any refresh executed. No candidate was eligible for correctness or timing qualification, and no benchmark percentage is extrapolated from the baseline checks or generated witness.
