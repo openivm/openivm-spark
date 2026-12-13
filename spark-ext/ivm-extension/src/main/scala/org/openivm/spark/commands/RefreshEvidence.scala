@@ -2,7 +2,6 @@ package org.openivm.spark.commands
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
-import java.sql.Timestamp
 
 import scala.jdk.CollectionConverters._
 import scala.util.Try
@@ -21,15 +20,15 @@ import org.openivm.spark.common.{
   MvCatalog,
   MvMetadata,
   PublicOutputNames,
-  RefreshProfileCatalog,
-  RefreshProfileRow
+  RefreshProfileCatalog
 }
 
 /** One durable row per successful CREATE or REFRESH naming what a parity check must evaluate to
   * reproduce the view's committed rows: the source snapshot vector and the statement clock.
   *
   * Rows are stored as step `refresh_evidence` of the refresh profile, so state sync mirrors them
-  * with the rest of the view state and `SHOW OPENIVM REFRESH PROFILE` lists them.
+  * with the rest of the view state and `SHOW OPENIVM REFRESH PROFILE` lists them. Like every
+  * profile step, they are recorded only while `spark.openivm.profile.refresh` is enabled.
   */
 object RefreshEvidence extends Logging {
   val StepName = "refresh_evidence"
@@ -69,39 +68,37 @@ object RefreshEvidence extends Logging {
 
   private[commands] def recordRefresh(
       spark: SparkSession,
-      viewKey: String,
-      refreshId: String,
+      profile: RefreshProfile,
       outcome: String,
       refreshType: String,
       meta: => Option[MvMetadata],
       capture: Option[CdfCreateSnapshots.Captured],
       clock: EvaluationClock,
       liveRead: Boolean
-  ): Unit = safely(viewKey, refreshId) {
+  ): Unit = safely(profile) {
     meta.foreach { m =>
       val (basis, sources) = capture match {
         case Some(snapshot)   => SnapshotBound     -> exact(snapshot)
         case None if liveRead => LiveRead          -> unbound(spark, m)
-        case None             => ConsumedWatermark -> consumed(spark, viewKey, m)
+        case None             => ConsumedWatermark -> consumed(spark, profile.viewName, m)
       }
-      write(spark, viewKey, refreshId, "refresh", outcome, refreshType, m, basis, sources, clock)
+      write(spark, profile, "refresh", outcome, refreshType, m, basis, sources, clock)
     }
   }
 
   private[commands] def recordCreate(
       spark: SparkSession,
-      viewKey: String,
-      refreshId: String,
+      profile: RefreshProfile,
       refreshType: String,
       meta: => Option[MvMetadata],
       clock: EvaluationClock
-  ): Unit = safely(viewKey, refreshId) {
+  ): Unit = safely(profile) {
     meta.foreach { m =>
       val recorded = createSnapshot(m)
       val (basis, sources) =
         if (m.properties.contains(CdfCreateSnapshots.Property)) SnapshotBound -> recorded
         else LiveRead                                                         -> unbound(spark, m)
-      write(spark, viewKey, refreshId, "create", "create_executed", refreshType, m, basis, sources, clock)
+      write(spark, profile, "create", "create_executed", refreshType, m, basis, sources, clock)
     }
   }
 
@@ -120,6 +117,15 @@ object RefreshEvidence extends Logging {
     }
   }
 
+  /** The refresh id of the CREATE that built the current incarnation of `view`, published in its
+    * catalog entry together with its rows.
+    */
+  def createRefreshId(spark: SparkSession, view: String): String =
+    lookup(spark, view).properties.getOrElse(
+      MvMetadata.CreateRefreshIdKey,
+      throw new IllegalStateException(s"$view was created before CREATE refresh ids were recorded")
+    )
+
   /** The defining query of `view` evaluated at the source snapshots and clock `refreshId` recorded.
     *
     * Fails when that refresh did not record an exact snapshot of every source, the clock it read,
@@ -135,10 +141,10 @@ object RefreshEvidence extends Logging {
       unboundSources.isEmpty,
       s"Refresh $refreshId did not record a snapshot of ${unboundSources.flatMap(text(_, "name")).mkString(", ")}"
     )
-    require(!row.get("nondeterministic").asBoolean(), s"$view has a nondeterministic query")
+    require(!flag(row, "nondeterministic", refreshId), s"$view has a nondeterministic query")
     val clock = row.get("evaluation_clock")
     require(
-      !row.get("clock_dependent").asBoolean() || (clock != null && !clock.isNull),
+      !flag(row, "clock_dependent", refreshId) || (clock != null && !clock.isNull),
       s"Refresh $refreshId did not record the clock its query read"
     )
     val plan    = spark.sql(meta.querySql).queryExecution.analyzed
@@ -183,12 +189,22 @@ object RefreshEvidence extends Logging {
   private def requireReplayable(spark: SparkSession, meta: MvMetadata, row: JsonNode): Unit = {
     require(row.get("v").asInt() == Format, s"Unsupported refresh evidence format ${row.get("v")}")
     require(text(row, "query_sha256").contains(sha256(meta.querySql)), "The defining query changed since that refresh")
+    require(
+      text(row, "settings_digest").contains(sha256(FullSourceSnapshot.settings(spark))),
+      "The Spark version or SQL settings differ from that refresh"
+    )
     val zone = spark.conf.get("spark.sql.session.timeZone")
     require(
       text(row, "session_time_zone").contains(zone),
       s"Set spark.sql.session.timeZone to ${text(row, "session_time_zone").getOrElse("")} (current $zone)"
     )
     require(!text(row, "basis").contains(LiveRead), "That refresh read live sources without recording their snapshots")
+  }
+
+  private def flag(row: JsonNode, field: String, refreshId: String): Boolean = {
+    val value = row.get(field)
+    require(value != null && value.isBoolean, s"Refresh $refreshId did not record whether its query is $field")
+    value.asBoolean()
   }
 
   private def lookup(spark: SparkSession, view: String): MvMetadata =
@@ -242,8 +258,7 @@ object RefreshEvidence extends Logging {
 
   private def write(
       spark: SparkSession,
-      viewKey: String,
-      refreshId: String,
+      profile: RefreshProfile,
       operation: String,
       outcome: String,
       refreshType: String,
@@ -260,7 +275,7 @@ object RefreshEvidence extends Logging {
     node.put("v", Format)
     node.put("operation", operation)
     node.put("view", MvCommandHelper.metaName(meta.name))
-    node.put("refresh_id", refreshId)
+    node.put("refresh_id", profile.refreshId)
     node.put("outcome", outcome)
     node.put("refresh_type", refreshType)
     node.put("policy", meta.refreshPolicy.sql)
@@ -296,28 +311,19 @@ object RefreshEvidence extends Logging {
       entry.put("tracked", source.tracked)
       entry.put("binding", source.binding)
     }
-    RefreshProfileCatalog.record(
-      spark,
-      Seq(
-        RefreshProfileRow(
-          refreshId,
-          viewKey,
-          new Timestamp(System.currentTimeMillis()),
-          Int.MaxValue,
-          StepName,
-          0L,
-          json.writeValueAsString(node)
-        )
-      )
-    )
+    profile.recordNow(StepName, json.writeValueAsString(node))
   }
 
-  private def safely(viewKey: String, refreshId: String)(body: => Unit): Unit =
-    try body
-    catch {
-      case NonFatal(e) =>
-        logWarning(s"[openivm-mv] refresh_evidence view='$viewKey' refresh_id='$refreshId' not recorded: $e")
-    }
+  private def safely(profile: RefreshProfile)(body: => Unit): Unit =
+    if (profile.isActive)
+      try body
+      catch {
+        case NonFatal(e) =>
+          logWarning(
+            s"[openivm-mv] refresh_evidence view='${profile.viewName}' refresh_id='${profile.refreshId}' " +
+              s"not recorded: $e"
+          )
+      }
 
   private def text(node: JsonNode, field: String): Option[String] =
     Option(node.get(field)).filter(_.isTextual).map(_.asText())

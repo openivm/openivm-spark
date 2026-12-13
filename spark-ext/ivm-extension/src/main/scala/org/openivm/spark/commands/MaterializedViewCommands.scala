@@ -4272,7 +4272,8 @@ case class CreateMaterializedViewCommand(
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
-        staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString)
+        staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
+        (MvMetadata.CreateRefreshIdKey -> profile.refreshId)
     val now = new Timestamp(System.currentTimeMillis())
 
     val meta = MvMetadata(
@@ -4778,8 +4779,7 @@ case class CreateMaterializedViewCommand(
     )
     RefreshEvidence.recordCreate(
       spark,
-      metaName(name),
-      profile.refreshId,
+      profile,
       classification.refreshTypeName,
       MvCatalog.lookupReadOnly(spark, name),
       createClock
@@ -5762,8 +5762,7 @@ case class RefreshMaterializedViewCommand(
         if (RefreshEvidence.RecordedOutcomes.contains(outcome))
           RefreshEvidence.recordRefresh(
             spark,
-            viewMeta,
-            refreshId,
+            profile,
             outcome,
             refreshTypeName,
             MvCatalog.lookupReadOnly(spark, name),

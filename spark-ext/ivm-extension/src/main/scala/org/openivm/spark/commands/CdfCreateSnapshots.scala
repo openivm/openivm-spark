@@ -62,8 +62,11 @@ private[spark] object CdfCreateSnapshots {
     }
 
     def initialRows(spark: SparkSession, plan: LogicalPlan): DataFrame = {
+      val raws = sources.map { source =>
+        source.name -> spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
+      }.toMap
       val frames = sources.map { source =>
-        val raw = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
+        val raw = raws(source.name)
         val indexes = raw.queryExecution.analyzed.collect { case logical: LogicalRelation =>
           logical.relation match {
             case relation: HadoopFsRelation =>
@@ -108,6 +111,25 @@ private[spark] object CdfCreateSnapshots {
         used += source.name
         Project(columns, replacement)
       }
+      // A relation keeps its own backing columns: a public view that filters or limits its backing
+      // table (HAVING, Top-K) reads more columns than the public schema.
+      def pin(original: LogicalPlan, source: Source): LogicalPlan = {
+        val replacement = raws(source.name).queryExecution.analyzed
+        val columns = original.output.map { expected =>
+          val read = replacement.output.filter(_.name.equalsIgnoreCase(expected.name))
+          require(
+            read.size == 1 && read.head.dataType == expected.dataType,
+            s"CREATE source '${source.name}' schema changed"
+          )
+          Alias(read.head, expected.name)(
+            exprId = expected.exprId,
+            qualifier = expected.qualifier,
+            explicitMetadata = Some(expected.metadata)
+          )
+        }
+        used += source.name
+        Project(columns, replacement)
+      }
       def bind(current: LogicalPlan): LogicalPlan = current match {
         case view: View if MvProjectionSource.isProjection(view) =>
           val identifier = view.desc.identifier
@@ -142,7 +164,7 @@ private[spark] object CdfCreateSnapshots {
               "CREATE source has conflicting snapshot versions or schemas"
             )
             used ++= candidates.map(_.name)
-            replace(logical, candidates.head)
+            pin(logical, candidates.head)
           }
         case other =>
           other.mapChildren(bind).transformExpressionsDown { case sub: SubqueryExpression =>

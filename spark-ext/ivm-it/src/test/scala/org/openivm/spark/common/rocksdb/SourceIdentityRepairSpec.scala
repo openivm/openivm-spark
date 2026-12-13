@@ -11,7 +11,8 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "state-sync-remote").toURI.toString,
-    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.ProfileRefreshKey        -> "true"
   )
 
   private val hash = "0c6f2a9e4b8d1f3a5c7e9b2d4f6a8c0e"

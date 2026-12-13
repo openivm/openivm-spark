@@ -1,17 +1,20 @@
 package org.openivm.spark.common.rocksdb
 
 import java.io.File
+import java.sql.Timestamp
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.openivm.spark.commands.{CommandConcurrencyInjection, EvaluationClock, RefreshEvidence}
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog, RefreshProfileRow}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "state-sync-remote").toURI.toString,
-    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    FeatureGate.ProfileRefreshKey        -> "true"
   )
 
   private val json = new ObjectMapper()
@@ -77,6 +80,7 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
     noop.get("refresh_id").asText() should not be caughtUp.get("refresh_id").asText()
     noop.get("mv_version").asLong() shouldBe caughtUp.get("mv_version").asLong()
     Seq(created, incremental, caughtUp, noop).foreach(assertReplays(mv, _))
+    RefreshEvidence.createRefreshId(spark, mv) shouldBe created.get("refresh_id").asText()
   }
 
   it("records and replays the statement clock of declared FULL refreshes") {
@@ -151,5 +155,55 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
     val after = evidence(mv)
     after.map(_.toString) shouldBe before.map(_.toString)
     after.foreach(assertReplays(mv, _))
+    RefreshEvidence.createRefreshId(spark, mv) shouldBe after.head.get("refresh_id").asText()
+  }
+
+  it("refuses to replay under changed SQL settings or unknown query flags") {
+    val src  = "rev_guard_src"
+    val mv   = "rev_guard_mv"
+    val body = s"SELECT k, SUM(v) AS total FROM $src GROUP BY k"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10), (2, 20)")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY FULL AS $body")
+    val replaced = RefreshEvidence.createRefreshId(spark, mv)
+    sql(s"DROP MATERIALIZED VIEW $mv")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY FULL AS $body")
+    val created   = latest(mv)
+    val refreshId = RefreshEvidence.createRefreshId(spark, mv)
+    refreshId should not be replaced
+    refreshId shouldBe created.get("refresh_id").asText()
+
+    val ansi     = "spark.sql.ansi.enabled"
+    val original = spark.conf.getAll.get(ansi)
+    spark.conf.set(ansi, (!spark.conf.get(ansi).toBoolean).toString)
+    try {
+      intercept[IllegalArgumentException](RefreshEvidence.expected(spark, mv, refreshId)).getMessage should
+        include("SQL settings")
+      intercept[IllegalArgumentException](RefreshEvidence.actual(spark, mv, refreshId)).getMessage should
+        include("SQL settings")
+    } finally original.fold(spark.conf.unset(ansi))(spark.conf.set(ansi, _))
+    assertReplays(mv, created)
+
+    Seq("nondeterministic", "clock_dependent").foreach { field =>
+      val unknownId = s"${refreshId}_$field"
+      val unknown   = created.deepCopy[ObjectNode]()
+      unknown.put("refresh_id", unknownId).putNull(field)
+      RefreshProfileCatalog.record(
+        spark,
+        Seq(
+          RefreshProfileRow(
+            unknownId,
+            created.get("view").asText(),
+            new Timestamp(System.currentTimeMillis()),
+            Int.MaxValue,
+            RefreshEvidence.StepName,
+            0L,
+            json.writeValueAsString(unknown)
+          )
+        )
+      )
+      intercept[IllegalArgumentException](RefreshEvidence.expected(spark, mv, unknownId)).getMessage should
+        include(s"did not record whether its query is $field")
+    }
   }
 }
