@@ -129,8 +129,8 @@ class PairedReportTest(unittest.TestCase):
         text = (self.out/"comment.md").read_text(encoding="utf-8")
         self.assertEqual(text.splitlines()[:2], ["<!-- openivm-sf100-report -->",
                           f"<!-- run:123 attempt:4 head:{self.sha} -->"])
-        self.assertEqual(text.count("<details>"), 3)
-        self.assertIn("Parity not checked", text)
+        self.assertEqual(text.count("<details>"), 4)
+        self.assertIn("Parity: not checked", text)
         self.assertEqual(text.count(f"/{self.sha}.123.4."), 4)
         self.assertIn("#openivm/overview?sf=100&role=pr", text)
         self.assertIn("https%3A%2F%2Fivmbench", text)

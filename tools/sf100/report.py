@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 from collections import Counter
 from datetime import datetime
@@ -367,10 +368,20 @@ def inline(value):
     ) + "</code>"
 
 
+def seconds_text(value, sign=""):
+    # Millisecond display only; report.json keeps the exact values behind every verdict.
+    text = f"{value:{sign}.3f}".rstrip("0").rstrip(".")
+    return "0" if float(text) == 0 else text
+
+
+def percent_text(row):
+    return "— (main = 0)" if row["delta_pct"] is None else f"{row['delta_pct']:+.1f}%"
+
+
 def table_row(label, row):
-    pct = "— (main = 0)" if row["delta_pct"] is None else f"{row['delta_pct']:+.9g}%"
-    return (f"| {label} | {row['main_s']:.9g} | {row['pr_s']:.9g} | {row['delta_s']:+.9g} | "
-            f"{pct} | {LABELS.get(row.get('verdict'), '—')} |")
+    return (f"| {label} | {seconds_text(row['main_s'])} | {seconds_text(row['pr_s'])} | "
+            f"{seconds_text(row['delta_s'], '+')} | {percent_text(row)} | "
+            f"{LABELS.get(row.get('verdict'), '—')} |")
 
 
 def render(r):
@@ -379,31 +390,59 @@ def render(r):
     run, attempt = r["run_id"], r["run_attempt"]
     parquet = f"{BLOBS}/{pr}.parquet"
     view = f"https://openivm.org/benchmark/?data={quote(parquet, safe='')}#openivm/overview?sf=100&role="
-    images = f"{BLOBS}/{pr}.{run}.{attempt}"
-    table = ["| Measure | Main (s) | PR (s) | Δ (s) | Δ (%) | Advisory |",
+    png = {role: f"{BLOBS}/{pr}.{run}.{attempt}.{role}.png" for role in ROLES}
+    title = {"main": "Main", "pr": "PR"}
+    e2e = r["e2e"]
+    parity = ("not checked (validation disabled)" if r["validation_status"] == "not_run"
+              else f"passed ({r['validation_mode']} validation)")
+    # Show the inventory's shared package prefix once instead of on every query row.
+    scope = os.path.commonprefix([q["model_id"] for q in r["queries"]]).rpartition(".")[0]
+
+    def name(q):
+        return inline(q["model_id"][len(scope) + 1:] if scope else q["model_id"])
+
+    table = ["| | Main (s) | PR (s) | Δ (s) | Δ % | Advisory |",
              "|---|---:|---:|---:|---:|---|"]
-    parity = ("Parity not checked (validation disabled)." if r["validation_status"] == "not_run"
-              else f"Passed ({r['validation_mode']} validation).")
     lines = [
         "<!-- openivm-sf100-report -->",
         f"<!-- run:{run} attempt:{attempt} head:{pr} -->",
-        "## SF100 · Spark OpenIVM performance", "",
-        "**A green check means the benchmark and report were delivered successfully. "
-        "It does not mean performance is regression-free.**", "",
-        "One measured pass per revision, main then PR, after a separate vanilla Spark warm-up. "
-        "The measured executions use fresh state and the same prepared inputs; "
-        "the warm-up does not warm their JVMs. These are not statistical significance tests. "
-        "Reviewers decide what the changes mean.", "",
-        f"**Correctness:** {parity}",
-        f"**Workload:** TPC-DI standard, SF100; B1/B2/B3 inserts 100%/1%/2%. "
+        f"## SF100 Spark OpenIVM · E2E {seconds_text(e2e['delta_s'], '+')} s ({percent_text(e2e)}) · "
+        f"{LABELS[e2e['verdict']]}", "",
+        "**Green check = benchmark and report delivered, not “no regression”.** "
+        "One pass per revision (main, then PR, same runner): markers are advisory, not statistical. "
+        f"Parity: {parity}.", "",
+        *table, table_row("**E2E** (B1+B2+B3)", e2e),
+        *(table_row(f"B{b['batch']}", b) for b in r["batches"]),
+        table_row(f"Mean query (n={r['matched_queries']})", r["mean_query"]), "",
+        f"**{r['matched_queries']}/{r['expected_queries']}** queries matched · "
+        + " · ".join(f"{LABELS[k]} **{v}**" for k, v in r["verdict_counts"].items()), "",
+        f"[Main live view]({view}main) · [PR live view]({view}pr) · [Main PNG]({png['main']}) · "
+        f"[PR PNG]({png['pr']}) · [Paired Parquet]({parquet})", "",
+        "### Largest query changes", "", *table,
+        *(table_row(f"B{q['batch']} {name(q)}", q) for q in r["top_changes"]),
+    ]
+    for b in BATCHES:
+        items = [q for q in r["queries"] if q["batch"] == b]
+        lines.extend(["", f"<details><summary>B{b}: all {len(items)} queries</summary>", "",
+                      *table, *(table_row(name(q), q) for q in items), "", "</details>"])
+    job = f" · [Job]({r['job_url']})" if r["job_url"] else ""
+    lines.extend([
+        "", "<details><summary>Method and provenance</summary>", "",
+        "- **Workload:** TPC-DI standard SF100; B1/B2/B3 inserts 100%/1%/2% · "
         f"[Configuration]({BENCH}/blob/{bench}/src/.scripts/paired-benchmark.sh) · "
-        f"[Model inventory]({BENCH}/blob/{bench}/tools/spark-openivm-model-inventory.json)", "",
-        f"[Main `{main[:12]}`]({SOURCE}/commit/{main}) · [PR `{pr[:12]}`]({SOURCE}/commit/{pr}) · "
+        f"[Model inventory]({BENCH}/blob/{bench}/tools/spark-openivm-model-inventory.json)",
+        "- **Method:** one measured pass of main, then PR, on the same runner after a separate vanilla "
+        "Spark warm-up that does not warm their JVMs. Both passes use fresh state and the same prepared inputs.",
+        "- **E2E** sums engine batch wall times, excluding setup, warm-up, rendering and publication. "
+        "**Mean query** is over the same model/batch executions, not over percentages.",
+        "- **Advisory:** a change must exceed both 15% of main and 1 s per query (5 s for E2E), in either "
+        "direction. Equality is within margin; a zero baseline has no percentage verdict. Seconds are "
+        "rounded to milliseconds" + (f"; query names omit {inline(scope + '.')}" if scope else "") + ".",
+        f"- **Revisions:** [Main `{main[:12]}`]({SOURCE}/commit/{main}) · [PR `{pr[:12]}`]({SOURCE}/commit/{pr}) · "
         f"[Harness `{bench[:12]}`]({BENCH}/commit/{bench}) · [Renderer `{site[:12]}`]({SITE}/commit/{site}) · "
         f"[Workflow attempt]({SOURCE}/actions/runs/{run}/attempts/{attempt})",
-    ]
-    runner = inline(r["runner"])
-    lines.append(f"Measurement runner: {runner}" + (f" · [Job]({r['job_url']})" if r["job_url"] else ""))
+        f"- **Runner:** {inline(r['runner'])}{job}",
+    ])
     for role in ROLES:
         native = []
         for key, label in (("openivm", "OpenIVM"), ("lpts", "LPTS")):
@@ -411,33 +450,15 @@ def render(r):
             repo = r[role]["source_repos"].get(key)
             value = f"{label} `{sha[:12]}`"
             native.append(f"[{value}](https://github.com/{repo}/commit/{sha})" if repo else value)
-        lines.append(f"- {role} native sources: " + " · ".join(native))
-    lines.extend(["", f"[Main live view]({view}main) · [PR live view]({view}pr) · [Paired Parquet]({parquet})",
-                  "", "### Timings", "", *table, table_row("**E2E (B1 + B2 + B3)**", r["e2e"]),
-                  *(table_row(f"B{b['batch']} engine", b) for b in r["batches"]),
-                  table_row("**Mean matched query**", r["mean_query"]), "",
-                  "E2E sums engine wall times, excluding setup, warm-up, rendering and publication. "
-                  "The mean is over the same model/batch executions, not over percentages.", "",
-                  f"Coverage: **{r['matched_queries']}/{r['expected_queries']}** matched expected timings "
-                  "per role. " + " · ".join(f"{LABELS[k]}: {v}" for k, v in r["verdict_counts"].items()), "",
-                  "A marker requires a change strictly greater than **both** 15% of main and 1 s "
-                  "(query) or 5 s (E2E), in either direction. Equality is within margin. "
-                  "Zero baselines have no percentage verdict.", "",
-                  "### Largest query changes by absolute seconds", "", *table,
-                  *(table_row(f"B{q['batch']} {inline(q['model_id'])}", q) for q in r["top_changes"])])
-    for b in BATCHES:
-        items = [q for q in r["queries"] if q["batch"] == b]
-        lines.extend(["", f"<details><summary>B{b}: all {len(items)} matched queries</summary>", "",
-                      *table, *(table_row(inline(q["model_id"]), q) for q in items), "", "</details>"])
-    lines.extend(["", "### Pinned renderer previews", ""])
-    for role in ROLES:
-        png = f"{images}.{role}.png"
-        lines.extend([f"[{role.upper()} PNG]({png}) · [Live view]({view}{role})",
-                      "", f"![{role.upper()} SF100 overview]({png})", ""])
+        lines.append(f"- **{title[role]} native sources:** " + " · ".join(native))
+    lines.extend(["", "</details>", "", "### Renderer exports", "",
+                  " | ".join(["", *(f"[{title[role]} live view]({view}{role})" for role in ROLES), ""]).strip(),
+                  "|---|---|",
+                  " | ".join(["", *(f'<img src="{png[role]}" width="410" alt="{title[role]} SF100 overview">'
+                                    for role in ROLES), ""]).strip()])
     text = "\n".join(lines)
     check(len(text.encode("utf-8")) <= COMMENT_LIMIT, "Complete report exceeds GitHub's comment budget")
     return text
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
