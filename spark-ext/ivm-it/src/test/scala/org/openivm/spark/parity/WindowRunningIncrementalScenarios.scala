@@ -273,7 +273,7 @@ abstract class WindowRunningIncrementalScenarios extends IvmParitySpecBase("wind
       executedRefreshSql should contain("CACHE LAZY TABLE `openivm_run_result_wri_casc_win`")
       assertCascadeStorageMode("wri_casc_win")
 
-      // The fallback delta and materialised suffix must both reach the child.
+      // The fallback and suffix changes must both reach the child.
       sql(
         "INSERT INTO wri_casc_market VALUES " +
           "(DATE '2024-01-01','AAA',2,50),(DATE '2024-01-04','BBB',12,28)"
@@ -282,10 +282,13 @@ abstract class WindowRunningIncrementalScenarios extends IvmParitySpecBase("wind
       refreshMv("wri_casc_agg")
       assertMvCorrect("wri_casc_win", upstreamSql)
       assertMvCorrect("wri_casc_agg", downstreamSql)
-      // A mixed fallback/suffix batch does not publish a seed update and must
-      // retain eager materialization before either target mutation.
-      executedRefreshSql should contain("CACHE TABLE `openivm_run_result_wri_casc_win`")
-      executedRefreshSql.count(_ == "CACHE LAZY TABLE `openivm_run_result_wri_casc_win`") shouldBe 1
+      val statements    = executedRefreshSql
+      val interceptMode = changeFeedMode == ChangeFeedMode.Intercept
+      statements.contains("CACHE TABLE `openivm_run_result_wri_casc_win`") shouldBe interceptMode
+      statements.count(_ == "CACHE LAZY TABLE `openivm_run_result_wri_casc_win`") shouldBe 1
+      statements.count(s =>
+        s.startsWith("INSERT INTO") && s.contains("FROM openivm_run_result_wri_casc_win")
+      ) shouldBe (if (interceptMode) 4 else 2)
       assertCascadeStorageMode("wri_casc_win")
     }
 
@@ -366,7 +369,8 @@ abstract class WindowRunningIncrementalScenarios extends IvmParitySpecBase("wind
       refreshMv("wri_null_order_mv")
       assertMvCorrect("wri_null_order_mv", query)
       stateKeyDetails("wri_null_order_mv").last shouldBe "hits=2;requested=2"
-      executedRefreshSql should contain("CACHE TABLE `openivm_run_result_wri_null_order_mv`")
+      executedRefreshSql.contains("CACHE TABLE `openivm_run_result_wri_null_order_mv`") shouldBe
+        (changeFeedMode == ChangeFeedMode.Intercept)
 
       // The mixed refresh invalidates the old cache generation, including A.
       sql("INSERT INTO wri_null_order_source VALUES ('A',4,4)")
