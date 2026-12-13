@@ -131,7 +131,8 @@ def bundle(directory, report, head, run, attempt):
     require(re.fullmatch(SHA, head) and re.fullmatch(NUM, run) and re.fullmatch(NUM, attempt), "Invalid execution")
     comparison = f"{run}.{attempt}"
     require(report["comparison_id"] == comparison and report["pr"]["sha"] == head
-            and re.fullmatch(HASH, report["parquet_sha256"]), "Wrong report identity")
+            and re.fullmatch(SHA, report["site_sha"]) and re.fullmatch(HASH, report["parquet_sha256"]),
+            "Wrong report identity")
     require(not directory.is_symlink() and {p.name for p in directory.iterdir()} ==
             {f"{r}.{s}" for r in ("main", "pr") for s in ("json", "png")}, "Expected two flat PNG/receipt pairs")
     assets, etag = [], None
@@ -145,7 +146,7 @@ def bundle(directory, report, head, run, attempt):
                 report[role]["execution_id"] == f"{comparison}.{role}", "Invalid report/ETag")
         expected = dict(role=role, execution_id=report[role]["execution_id"], sha=report[role]["sha"],
                         comparison_id=comparison, parquet_etag=etag, parquet_sha256=report["parquet_sha256"],
-                        png_sha256=digest, width=w, height=h)
+                        png_sha256=digest, width=w, height=h, renderer_commit_sha=report["site_sha"])
         require(type(receipt["width"]) is int and type(receipt["height"]) is int
                 and receipt == expected, "Renderer receipt mismatch")
         receipt_hash = hashlib.sha256(json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

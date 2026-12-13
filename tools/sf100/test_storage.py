@@ -54,18 +54,19 @@ class Storage(unittest.TestCase):
 
     def test_receipts_pin_both_exports_before_writing(self):
         out = io.BytesIO(); Image.new("RGB", (6, 4), "#246").save(out, "PNG"); data = out.getvalue()
-        report = dict(comparison_id="10.1", parquet_sha256="f" * 64,
+        report = dict(comparison_id="10.1", parquet_sha256="f" * 64, site_sha="c" * 40,
                       main=dict(sha=HEAD, execution_id="10.1.main"), pr=dict(sha=HEAD, execution_id="10.1.pr"))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             for role in ("main", "pr"):
                 receipt = dict(role=role, **report[role], comparison_id="10.1", parquet_sha256="f" * 64,
-                               parquet_etag=ETAG, png_sha256=hashlib.sha256(data).hexdigest(), width=6, height=4)
+                               parquet_etag=ETAG, png_sha256=hashlib.sha256(data).hexdigest(), width=6, height=4, renderer_commit_sha="c" * 40)
                 (path / f"{role}.png").write_bytes(data); (path / f"{role}.json").write_text(json.dumps(receipt))
             parquet, assets = s.bundle(path, report, HEAD, "10", "1")
             self.assertEqual(parquet.etag, ETAG)
             self.assertNotEqual(assets[0].meta["receipt_sha256"], assets[1].meta["receipt_sha256"])
-            for key, wrong in (("execution_id", "10.1.main"), ("parquet_etag", '"another"'), ("width", 7)):
+            for key, wrong in (("execution_id", "10.1.main"), ("parquet_etag", '"another"'),
+                               ("width", 7), ("renderer_commit_sha", HEAD)):
                 (path / "pr.json").write_text(json.dumps({**receipt, key: wrong}))
                 with self.assertRaisesRegex(ValueError, "receipt mismatch"):
                     s.bundle(path, report, HEAD, "10", "1")
