@@ -70,6 +70,22 @@ jobs:
       artifact: ${{ steps.measurement.outputs.artifact }}
     steps:
       - *tools
+      - name: Reclaim this runner's previous benchmark workspace
+        run: |
+          set -euo pipefail
+          [[ -e bench || -L bench ]] || exit 0
+          # An owner marker survives only when that job never reached its own cleanup.
+          if [[ -f bench/mount/.paired-owner ]]; then
+            id=$(jq -r '.ivm_bench_run_id // empty' bench/mount/.paired-owner)
+            if [[ "$id" =~ ^[0-9a-f]{32}$ ]]; then
+              docker ps -aq --filter "label=org.ivm-bench.run-id=$id" | xargs -r docker rm -f
+              docker network ls -q --filter "label=org.ivm-bench.run-id=$id" | xargs -r docker network rm
+            fi
+            { cat bench/mount/paired/*/work/owned-images.txt 2>/dev/null || true; } |
+              { grep -E '^spark-openivm-build-[a-z0-9-]+:[a-z0-9._-]+$' || true; } | xargs -r docker rmi || true
+          fi
+          # Benchmark containers write root-owned state, which only a container can delete.
+          docker run --rm --network none --entrypoint rm -v "$GITHUB_WORKSPACE:/w" node:22-bookworm -rf -- /w/bench
       - &bench
         name: Checkout pinned ivm-bench
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -129,7 +145,11 @@ jobs:
         env:
           PAIRED_RUN_ID: ${{ github.run_id }}
           PAIRED_RUN_ATTEMPT: ${{ github.run_attempt }}
-        run: bash src/.scripts/paired-benchmark.sh cleanup
+        run: |
+          set -euo pipefail
+          bash src/.scripts/paired-benchmark.sh cleanup
+          # The harness keeps root-owned state for local reuse; this job's files are already uploaded.
+          docker run --rm --network none --entrypoint rm -v "$GITHUB_WORKSPACE:/w" node:22-bookworm -rf -- /w/bench
 
   tests:
     name: Report and retention contract tests
