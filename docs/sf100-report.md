@@ -4,7 +4,7 @@
 
 ## What ran
 
-For a same-repository PR targeting `main`, `SF100 performance report` starts independently of the Spark 3.5/4.1 unit and inventory workflow. It resolves `main` once and uses the event's full PR **head** SHA, never the synthetic merge commit. It uses pinned ivm-bench and openivm-site commits. The measurement job stays on one `openivm-spark-azure` runner:
+For a same-repository, non-draft PR targeting `main`, `SF100 performance report` starts independently of the Spark 3.5/4.1 unit and inventory workflow. Like GCI, drafts allocate no self-hosted runner: marking a PR ready starts the benchmark, and converting it back to draft cancels an in-progress run. It resolves `main` once and uses the event's full PR **head** SHA, never the synthetic merge commit. It uses pinned ivm-bench and openivm-site commits. The measurement job stays on one `openivm-spark-azure` runner:
 
 1. Prepare both Spark 4.1 OpenIVM assemblies and native bundles using their respective Spark/OpenIVM/LPTS pins. No compilation overlaps either measured pass.
 2. Generate standard SF100 TPC-DI data (100/1/2 batch mix). Run vanilla Spark as a warm-up. There is no DuckDB workload; OpenIVM's native compiler is part of the Spark bundle.

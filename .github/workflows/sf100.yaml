@@ -3,6 +3,7 @@ name: SF100 performance report
 on:
   pull_request:
     branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   schedule:
     - cron: '43 2 * * *'
   workflow_dispatch: # Retention only, on main.
@@ -25,7 +26,7 @@ env:
 jobs:
   resolve:
     name: Resolve comparison inputs
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' && github.repository == 'openivm/openivm-spark'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' && github.repository == 'openivm/openivm-spark' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -341,7 +342,7 @@ jobs:
 
   delivery:
     name: SF100 report delivery
-    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' && github.repository == 'openivm/openivm-spark'
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' && github.repository == 'openivm/openivm-spark' && !github.event.pull_request.draft
     needs: [resolve, tests, measure, validate, snapshot, render, images]
     env:
       SNAPSHOT_ETAG: ${{ needs.snapshot.outputs.etag }}
