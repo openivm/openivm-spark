@@ -26,7 +26,7 @@ Candidate and website execution have no storage key or PR-write token. Publishin
 
 The initial `BENCH_SHA` is the tested ivm-bench feature commit. After that change is on ivm-bench main, advance the pin to a reviewed main commit; if switching to tracking its main, resolve the ref **once** in the resolve job and pass that SHA to every consumer. Likewise advance `SITE_SHA` only after testing its real export interface. `TOOLS_SHA` is the immutable Spark reporting-tool revision used by credentialed stages. Change tooling in one commit, then update the workflow pin to that commit, rather than executing arbitrary candidate tooling with credentials.
 
-The scheduled and manual workflow on `main` performs 30-day retention only. Age is the object's last modification time, not the age of either tested commit. Both a producer ownership tag and a recognized object path are required; deletion uses the listed ETag so it cannot remove an object refreshed after enumeration. No job in this workflow deletes from the historical `parquet` container or updates `_server.parquet`.
+The scheduled and manual workflow on `main` performs 30-day retention only. Age is the object's last modification time, not the age of either tested commit. Cleanup requires producer ownership in Azure **blob metadata** (not an index tag), a matching run and attempt, and a canonical object name; deletion uses the listed ETag so it cannot remove an object refreshed after enumeration. No job in this workflow deletes from the historical `parquet` container or updates `_server.parquet`.
 
 ## Required-check rollout (repository administrator)
 
