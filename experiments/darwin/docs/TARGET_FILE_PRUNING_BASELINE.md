@@ -1,7 +1,7 @@
 # Delta target-file pruning baseline
 
 **GAIN: NO.** N/A — not demonstrated; no Darwin finalist or paired SF100 result.
-This note records a controlled baseline, not a change to the refresh engine.
+This note records the baseline and synthetic candidate evidence, not a change to the refresh engine.
 
 ## Question
 
@@ -47,13 +47,43 @@ files removed and zero target bytes removed in each case. This does not imply
 zero target writes: inserts and deletion-vector changes need not remove an
 entire data file.
 
-## What remains unmeasured
+## Candidate result
 
-The baseline did not skip target files, even with data organized by date.
-An optimization would need to prove coverage of all old target rows that could
-match, including `NULL`, and preserve insertion of all new rows after the move.
-For a path where new rows can match existing rows, the proof must include both
-images. The scattered and missing-stat layouts are controls, not evidence of
-savings. No candidate was run and neither a scan reduction nor its refresh-time
-benefit was measured. A separate paired whole-project result is necessary for
-any benchmark gain claim.
+One candidate added bounded, typed DATE predicates for sparse net retractions.
+The exact null-safe bag match and the insert arm were unchanged. Three
+interleaved Spark 3.5 pairs passed bag, schema, and downstream parity. In
+every pair, the original unpartitioned date layout admitted 7 of 7 files in
+both arms. The partitioned layout admitted 3 instead of 8 files (666,940
+instead of 1,771,170 admitted bytes). Scattered and no-stat controls were
+unchanged. The candidate did not meet the predeclared clustered-file gate.
+
+The clustered relayout transaction contained no Delta `AddFile` statistics
+(0 of 7 files): the test JVM disables collection by default, and setting the
+indexed-column count did not enable it. Layout alone did not give Delta
+metadata with which to exclude those files.
+
+## Separate stats-present diagnostic
+
+An unscored rerun explicitly enabled statistics collection on both arms,
+retaining a separate layout with indexed-column statistics disabled.
+Both revisions passed the same four-layout bag, schema, and downstream
+checks on each Spark runtime. The stats-present date layout had six files
+with date null counts; inspected transactions had date min/max on five
+files. The partitioned layout used physical date partition values.
+
+| Layout | Spark 3.5 files; admitted bytes, baseline → candidate | Spark 4.1 files; admitted bytes, baseline → candidate |
+|---|---:|---:|
+| Unpartitioned, date-local with statistics | 6 → 3; 1,556,443 → 677,776 | 6 → 3; 1,556,541 → 677,825 |
+| Scattered with statistics | 8 → 8; 908,819 → 908,819 | 8 → 8; 908,939 → 908,939 |
+| Date-local without date statistics | 6 → 6; 1,556,443 → 1,556,443 | 6 → 6; 1,556,541 → 1,556,541 |
+| Partitioned by date | 8 → 3; 1,771,170 → 666,940 | 8 → 3; 1,771,282 → 666,982 |
+
+This shows file elimination under those synthetic layouts, not bytes
+physically read or a consistent elapsed-time gain. Whole-refresh observations
+(baseline → candidate) were 17.93 → 16.94 s and 20.82 → 20.34 s on the
+stats-present date layout, and 15.38 → 16.49 s and 14.55 → 12.48 s on the
+partitioned layout, respectively. Both no-stat observations were slower
+(15.26 → 17.11 s and 12.06 → 17.97 s); these are single observations, not
+repeatable estimates of overhead. No complete data files were removed in
+either arm; row effects were unchanged. Applicability to the stock benchmark
+was not established, and no paired SF100 runs were completed.
