@@ -3,6 +3,7 @@ name: gci
 on:
   pull_request:
     branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   workflow_dispatch:
 
 concurrency:
@@ -16,6 +17,7 @@ permissions:
 jobs:
   verify:
     name: Nx verify (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
     runs-on: [self-hosted, openivm-spark-azure]
     timeout-minutes: 350
     container:
