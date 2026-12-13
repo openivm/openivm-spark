@@ -95,6 +95,8 @@ private[commands] object AppendOnlyProjection {
       case _               => false
     }
 
+  final case class SignedDistinctInput(rows: DataFrame, hasGenerator: Boolean)
+
   /** Rebind the input of an exposed DISTINCT to signed rows. A single final
     * aggregation can count the projected tuples across all UNION ALL arms.
     */
@@ -103,7 +105,7 @@ private[commands] object AppendOnlyProjection {
       query: String,
       sources: Seq[String],
       countedSnapshot: Option[String]
-  ): Option[DataFrame] = try {
+  ): Option[SignedDistinctInput] = try {
     val input = InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed) match {
       case Distinct(child) => child
       case _               => return None
@@ -154,7 +156,9 @@ private[commands] object AppendOnlyProjection {
           val plan = delta.select(columns: _*).queryExecution.analyzed
           if (plan.output.dropRight(1).map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
         }
-    }.map(StreamingDatasetAccess.ofRows(spark, _))
+    }.map { plan =>
+      SignedDistinctInput(StreamingDatasetAccess.ofRows(spark, plan), input.exists(_.isInstanceOf[Generate]))
+    }
   } catch { case NonFatal(_) => None }
 
   def signedUnionInputs(batches: Seq[ChangeBatch]): Seq[String] = {

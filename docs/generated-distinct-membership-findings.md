@@ -1,7 +1,8 @@
 # Backing-count reads in generated DISTINCT refresh
 
-**N/A — no measured speedup.** This note describes the existing CDF refresh path at
-`899d03101d30bda09b91710bc172538a67f0553a`. It does not change runtime behavior.
+This note records the CDF baseline at
+`899d03101d30bda09b91710bc172538a67f0553a` and how to verify the direct-count merge.
+The synthetic counters are not an end-to-end Batch 2 speedup.
 
 ## What the baseline does
 
@@ -85,8 +86,13 @@ The synthetic parity check passed on Spark 3.5 and Spark 4.1, including a separa
 outer-join case where either side changed. The 4.1 run used a second fixture size
 (106,000 rows and 35,003 generated keys).
 
-A follow-up could apply signed counts directly against the already-matched target
-row in the CDF merge, retaining the staged path for interception. It would still
-need to prove null-safe key matching, invalid count and overflow handling, exact
-zero-crossing deletes, stable public cascades and safe replay. No candidate was
-qualified, and these baseline counters do not establish an end-to-end gain.
+The direct-count CDF merge aggregates signed changes before the merge and
+applies them against the matched target row. It retains null-safe key matching,
+validates count bounds before adding, and deletes the target row when its count
+reaches zero. The merge commit continues to supply Delta CDF for downstream
+views. Interception retains its staged counts and membership signs.
+
+In the refresh profile, `counted_distinct_projection_direct_merge` identifies
+the new path. Both it and the existing counted-projection step should be present
+on the generated CDF fixture. Compare task records read and written on the same
+fixture and apply the same parity checks before interpreting the counters.

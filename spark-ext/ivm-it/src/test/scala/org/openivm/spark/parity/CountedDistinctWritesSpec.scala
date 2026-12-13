@@ -81,6 +81,7 @@ abstract class CountedDistinctProjectionScenarios extends IvmParitySpecBase("cou
     val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
     steps.exists(s => s.stepName == "total_refresh" && s.detail.contains("refresh_type=GROUP_RECOMPUTE")) shouldBe true
     steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
+    steps.exists(_.stepName == "counted_distinct_projection_direct_merge") shouldBe false
     val statements = steps.filter(_.stepName == "execute_refresh_sql_stmt")
     statements.count(_.detail.contains("stmt_kind=merge")) shouldBe 1
     statements.exists(_.detail.contains("stmt_kind=view_delta_ctas")) shouldBe (modeLabel != "cdf")
@@ -146,8 +147,9 @@ class CountedDistinctProjectionCdfSpec extends CountedDistinctProjectionScenario
           |(1, DATE '2024-01-01', DATE '2024-01-03'), (1, DATE '2024-01-01', DATE '2024-01-02'),
           |(2, DATE '2024-01-01', DATE '2024-01-01'), (3, NULL, DATE '2024-01-01')""".stripMargin)
     sql("CREATE MATERIALIZED VIEW cve_staged REFRESH POLICY FULL AS SELECT * FROM cve_input")
-    val query = """SELECT DISTINCT expanded.cve FROM cve_staged p
+    val from = """FROM cve_staged p
                   |LATERAL VIEW EXPLODE(SEQUENCE(p.lo, TO_DATE(p.hi), INTERVAL 1 DAY)) expanded AS cve""".stripMargin
+    val query = s"SELECT DISTINCT expanded.cve $from"
     val view = "cves"
     val hash = "0123456789abcdef0123456789abcdef"
     sql(s"""CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')
@@ -159,7 +161,8 @@ class CountedDistinctProjectionCdfSpec extends CountedDistinctProjectionScenario
     for (
       mutation <- Seq(
         "UPDATE cve_input SET hi = DATE '2024-01-04' WHERE id = 1 AND hi = DATE '2024-01-03'",
-        "DELETE FROM cve_input WHERE id = 2"
+        "DELETE FROM cve_input WHERE id = 2",
+        "DELETE FROM cve_input WHERE id = 1"
       )
     ) {
       sql(mutation)
@@ -167,8 +170,13 @@ class CountedDistinctProjectionCdfSpec extends CountedDistinctProjectionScenario
       val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
       val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
       steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
+      steps.count(_.stepName == "counted_distinct_projection_direct_merge") shouldBe 1
       val statements = steps.filter(_.stepName == "execute_refresh_sql_stmt")
       statements.map(_.detail.contains("stmt_kind=merge")) shouldBe Seq(true)
+      val counts   = spark.read.format("delta").load(mvDataLocation(view)).select("cve", "openivm_distinct_count")
+      val expected = sql(s"SELECT expanded.cve, COUNT(*) AS openivm_distinct_count $from GROUP BY expanded.cve")
+      counts.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(counts).count() shouldBe 0L
       assertMvCorrect(view, query)
       refreshMv("cve_counts")
       assertMvCorrect("cve_counts", s"SELECT COUNT(*) n FROM ($query) q")

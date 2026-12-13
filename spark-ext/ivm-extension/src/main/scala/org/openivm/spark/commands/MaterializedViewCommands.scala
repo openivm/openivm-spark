@@ -8533,13 +8533,16 @@ case class RefreshMaterializedViewCommand(
                   else None
                 // For CDF, the aggregate DISTINCT layout stores exact counts and the
                 // target commit itself supplies public changes to downstream views.
+                // Generated-row CDF refreshes can apply signed counts in that commit;
+                // interception still needs absolute counts and membership in its stage.
                 if (countedDistinctWrites.isDefined || recomputeSnapshot.isDefined || cdfCountedAggregate)
                   DistinctPresence.countChanges(
                     spark,
                     meta.querySql,
                     meta.sourceTables,
                     spark.table(sqlIdent(mergeTargetId)),
-                    recomputeSnapshot
+                    recomputeSnapshot,
+                    allowDirectMerge = propagation.requiresMvCdf && !propagation.requiresDmlInterception
                   )
                 else None
               } else None
@@ -8897,30 +8900,36 @@ case class RefreshMaterializedViewCommand(
                 0L
               )
             } else if (countedProjection.isDefined) {
-              val rows      = countedProjection.get
-              val temporary = s"openivm_count_projection_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
+              val projection = countedProjection.get
+              val rows       = projection.rows
+              val temporary  = s"openivm_count_projection_${java.util.UUID.randomUUID().toString.replace("-", "_")}"
               rows.createOrReplaceTempView(temporary)
               sourceSnapshotTempViews += temporary
               val target  = sqlIdent(mergeTargetId)
               val staged  = propagation.requiresDmlInterception
               val stage   = if (staged) s"delta.${quoteCol(viewDeltaPath)}" else quoteCol(temporary)
-              val count   = quoteCol(DistinctPresence.CountColumn)
-              val columns = rows.columns.filterNot(_ == DistinctPresence.SignColumn).map(quoteCol).toSeq
-              val keys    = columns.filterNot(_ == count)
-              val on      = keys.map(c => s"v.$c <=> d.$c").mkString(" AND ")
-              val values  = columns.map(c => s"d.$c").mkString(", ")
               withPlanTimeBroadcastDisabled {
-                if (staged)
-                  executeSqlAt(s"CREATE OR REPLACE TABLE $stage USING DELTA AS SELECT * FROM ${quoteCol(temporary)}", 0)
-                executeSqlAt(
-                  s"""MERGE INTO $target v USING $stage d ON $on
-                     |WHEN MATCHED AND d.$count = 0 THEN DELETE
-                     |WHEN MATCHED THEN UPDATE SET $count = d.$count
-                     |WHEN NOT MATCHED AND d.$count > 0 THEN INSERT (${columns.mkString(
-                      ", "
-                    )}) VALUES ($values)""".stripMargin,
-                  if (staged) 2 else 0
-                )
+                if (projection.directMerge) {
+                  executeSqlAt(DistinctPresence.directCountMerge(target, stage, rows), 0)
+                  profile.appendStep("counted_distinct_projection_direct_merge", "", 0L)
+                } else {
+                  val count   = quoteCol(DistinctPresence.CountColumn)
+                  val columns = rows.columns.filterNot(_ == DistinctPresence.SignColumn).map(quoteCol).toSeq
+                  val keys    = columns.filterNot(_ == count)
+                  val on      = keys.map(c => s"v.$c <=> d.$c").mkString(" AND ")
+                  val values  = columns.map(c => s"d.$c").mkString(", ")
+                  if (staged)
+                    executeSqlAt(s"CREATE OR REPLACE TABLE $stage USING DELTA AS SELECT * FROM ${quoteCol(temporary)}", 0)
+                  executeSqlAt(
+                    s"""MERGE INTO $target v USING $stage d ON $on
+                       |WHEN MATCHED AND d.$count = 0 THEN DELETE
+                       |WHEN MATCHED THEN UPDATE SET $count = d.$count
+                       |WHEN NOT MATCHED AND d.$count > 0 THEN INSERT (${columns.mkString(
+                        ", "
+                      )}) VALUES ($values)""".stripMargin,
+                    if (staged) 2 else 0
+                  )
+                }
               }
               exactStagedPublicCascade = staged
               profile.appendStep("counted_distinct_projection", "", 0L)
