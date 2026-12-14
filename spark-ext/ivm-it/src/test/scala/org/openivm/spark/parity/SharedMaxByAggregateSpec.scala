@@ -129,6 +129,28 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     SharedMaxByAggregateRule.KeyedRecomputeEnabledKey        -> "true",
     "spark.openivm.refresh.terminalCurrentDiffMerge.enabled" -> "true"
   )
+  it("initializes independent filtered winners from one scan without matching NULL join keys") {
+    sql("CREATE TABLE max_by_initial (k STRING, t INT, v INT, tag INT) USING DELTA")
+    sql("""INSERT INTO max_by_initial VALUES
+          | ('A',4,10,1),('a',1,5,2),('a',2,3,2),('b',NULL,4,1),
+          | ('c',3,6,2),('d',2,9,0),(NULL,2,1,1),(NULL,3,2,2)""".stripMargin)
+    val query =
+      """WITH src AS (SELECT lower(k) AS id, t, v, tag FROM max_by_initial),
+        | base AS (SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM src GROUP BY id),
+        | a AS (SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM src WHERE tag=1 GROUP BY id),
+        | b AS (SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM src WHERE tag=2 GROUP BY id)
+        | SELECT m.id, m.w.t AS mt, m.w.v AS mv, a.w.t AS atime, a.w.v AS av, b.w.t AS btime, b.w.v AS bv
+        | FROM base m LEFT JOIN a ON m.id=a.id LEFT JOIN b ON m.id=b.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW combined_max_by REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect("combined_max_by", query)
+    RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("combined_max_by")).map(_.stepName) should contain(
+      "create_shared_max_by"
+    )
+    sql("INSERT INTO max_by_initial VALUES ('B',8,20,2),('c',4,7,1),(NULL,5,8,2)")
+    refreshMv("combined_max_by")
+    assertMvCorrect("combined_max_by", query)
+  }
+
   it("recovers earlier optional winners when a group first enters the result") {
     sql("CREATE TABLE max_by_feed (id INT, t INT, kind INT, v INT) USING DELTA")
     sql("INSERT INTO max_by_feed VALUES (1,9,2,70),(3,4,1,50)")
@@ -141,6 +163,11 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
         |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
         |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW max_by_current REFRESH POLICY INCREMENTAL STRICT AS $query")
+    assertMvCorrect("max_by_current", query)
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.viewName.endsWith("max_by_current"))
+      .map(_.stepName) should not contain "create_shared_max_by"
     sql("INSERT INTO max_by_feed VALUES (1,8,1,80),(2,NULL,1,20),(3,6,2,60)")
     refreshMv("max_by_current")
     assertMvCorrect("max_by_current", query)

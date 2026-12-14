@@ -4458,7 +4458,11 @@ case class CreateMaterializedViewCommand(
                   val grouped =
                     if (effectiveRefreshType == RefreshTypeCode.FullRefresh && rangeBaseline.isEmpty)
                       GroupedIntegerCount(initial)
-                    else initial
+                    else if (effectiveRefreshType == RefreshTypeCode.GroupRecompute && qualNames.size == 1) {
+                      val merged = SharedMaxByAggregateRule.initial(initial)
+                      if (merged ne initial) profile.appendStep("create_shared_max_by", "", 0L)
+                      merged
+                    } else initial
                   val interval =
                     if (
                       effectiveRefreshType == RefreshTypeCode.WindowPartition &&
