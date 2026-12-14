@@ -7927,8 +7927,15 @@ case class RefreshMaterializedViewCommand(
         )
       // The physical projection includes any hidden grouping keys and counts.
       val unionGroup = unionGroups && feedRepairAllowed && (!meta.usesBackingDataTable || countedUnion)
+      val groupedWinner = meta.refreshType == RefreshTypeCode.AggregateGroup && !meta.queryHasJoin &&
+        meta.sourceTables.size == 1 && meta.usesBackingDataTable && feedRepairAllowed &&
+        meta.properties
+          .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+          .exists(
+            _.toLowerCase(java.util.Locale.ROOT).contains("max_by")
+          )
       val keyedFeed =
-        unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
+        groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
           meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
           (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
            else
@@ -7950,7 +7957,8 @@ case class RefreshMaterializedViewCommand(
       ) {
         val groupTarget = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
         val strategy =
-          if (keyedFeed && meta.refreshType == RefreshTypeCode.AggregateGroup) "joined_aggregate_keys"
+          if (groupedWinner) "group_winner_keys"
+          else if (keyedFeed && meta.refreshType == RefreshTypeCode.AggregateGroup) "joined_aggregate_keys"
           else if (unionGroup) "union_group_keys"
           else if (unionRank) "union_rank_keys"
           else if (keyedFeed) "joined_window_keys"
@@ -8001,7 +8009,7 @@ case class RefreshMaterializedViewCommand(
             if (!keyedFeed) profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
             val predicate = profile.timeStep(strategy + "_predicate") {
               val fields = keys.schema.fields
-              if (unionGroup && fields.forall(_.dataType == StringType)) {
+              if ((unionGroup || groupedWinner) && fields.forall(_.dataType == StringType)) {
                 // Both the target and the recomputation use this identical predicate.
                 // A collision only widens the slice. Grouping still uses the original columns.
                 val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")

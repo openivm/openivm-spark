@@ -360,6 +360,33 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     RefreshProfileCatalog.scanAll(spark).count(_.stepName == "group_window_affected_keys") shouldBe 4
   }
 
+  it("repairs the hidden group of a MAX_BY struct when winners move or disappear") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE state_log(k STRING, ts INT, v STRING) USING DELTA")
+    sql("INSERT INTO state_log VALUES ('a',1,'early'), ('a',3,NULL), (NULL,4,'nil'), ('b',NULL,'unknown')")
+    sql(s"CREATE MATERIALIZED VIEW state_feed $policy AS SELECT k,ts,v FROM state_log")
+    val q = """SELECT winner.* FROM (
+      | SELECT MAX_BY(STRUCT(*), ts) AS winner FROM state_feed GROUP BY k
+      |) AS latest""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW last_known $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW consumers $policy AS SELECT k,ts,v FROM last_known")
+    def check(): Unit = {
+      Seq("state_feed", "last_known", "consumers").foreach(refreshMv(_))
+      assertMvCorrect("last_known", q)
+      assertMvCorrect("consumers", q)
+    }
+    sql("INSERT INTO state_log VALUES ('b',1,'new'), ('a',2,'late'), (NULL,5,'more')")
+    check()
+    sql("UPDATE state_log SET k='moved' WHERE ts=3")
+    sql("DELETE FROM state_log WHERE k IS NULL")
+    check()
+    sql("DELETE FROM state_log WHERE k='b' AND ts=1")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("last_known") && r.stepName == "group_winner_keys") shouldBe 3
+  }
+
   it("repairs visible keys across a projected UNION without losing siblings or null keys") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE a_issues(k STRING, n INT) USING DELTA")

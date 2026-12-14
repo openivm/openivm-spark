@@ -177,6 +177,16 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     val plainUnion = upstream.nonEmpty && root.exists(_.isInstanceOf[Union]) &&
       !root.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join])
     val (input, candidates) = root match {
+      // The public fields come from the winning struct and may all be
+      // NULL. A stored grouping key still identifies exactly which group to fix.
+      case p: Project
+          if upstream.size == 1 &&
+            p.exists {
+              case a: Aggregate => a.aggregateExpressions.exists(_.exists(_.isInstanceOf[MaxBy]))
+              case _            => false
+            } &&
+            !p.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union] || n.isInstanceOf[Join]) =>
+        p.child -> p.projectList.filter(_.name.matches("openivm_group_key_[0-9]+"))
       case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
         if (u.exists(_.isInstanceOf[Window])) u -> u.output.filter(_.dataType == org.apache.spark.sql.types.StringType)
         else u                                  -> u.output.filter(_.dataType == org.apache.spark.sql.types.DateType)
