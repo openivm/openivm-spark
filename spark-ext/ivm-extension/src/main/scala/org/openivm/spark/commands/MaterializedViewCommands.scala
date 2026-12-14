@@ -7833,31 +7833,46 @@ case class RefreshMaterializedViewCommand(
 
       // Prove the key directly on the query before compiling a separate
       // affected-row program for each occurrence of each UNION input.
+      val groupedWindow = meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable &&
+        AppendOnlyProjection.hasUnionAll(meta.querySql) && wrapperResets.isEmpty &&
+        meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
       if (
-        meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable &&
+        ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || groupedWindow) &&
         spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false) &&
         meta.lastVersion >= 0L && !filteredBackingCascade && cdfAppendAllowed &&
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
       ) {
-        val repair = profile.timeStep("group_projection_affected_keys_analysis") {
-          WindowActiveKeys
-            .projectionGroup(
-              spark,
-              meta.querySql,
-              meta.sourceTables,
-              changedInputs.keySet,
-              unlockedInputs.map { case (source, id) => bindInput(source, id) },
-              source => cdfRows(spark, source, Seq(changedInputs(source)))
-            )
-            .flatMap { case candidate @ (_, rows) =>
-              val target                     = spark.table(sqlIdent(name)).schema
-              def fields(schema: StructType) = schema.fields.map(f => f.name -> f.dataType).toSeq
-              if (fields(rows.schema) == fields(target)) Right(candidate) else Left("target_schema")
-            }
+        val groupTarget = sqlIdent(if (groupedWindow) dataTableId(name) else name)
+        val strategy    = if (groupedWindow) "group_window_affected_keys" else "group_projection_affected_keys"
+        val repair = profile.timeStep(strategy + "_analysis") {
+          val direct = () => unlockedInputs.map { case (source, id) => bindInput(source, id) }
+          val plan =
+            if (groupedWindow)
+              GroupedWindowKeys.repair(
+                spark,
+                meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty),
+                meta.sourceTables,
+                changedInputs.keySet,
+                direct()
+              )
+            else
+              WindowActiveKeys.projectionGroup(
+                spark,
+                meta.querySql,
+                meta.sourceTables,
+                changedInputs.keySet,
+                direct(),
+                source => cdfRows(spark, source, Seq(changedInputs(source)))
+              )
+          plan.flatMap { case candidate @ (_, rows) =>
+            val target                     = spark.table(groupTarget).schema
+            def fields(schema: StructType) = schema.fields.map(f => f.name -> f.dataType).toSeq
+            if (fields(rows.schema) == fields(target)) Right(candidate) else Left("target_schema")
+          }
         }
         repair match {
-          case Left(reason) => profile.appendStep("group_projection_affected_keys_rejected", reason, 0L)
+          case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
           case Right((keys, replacement)) =>
             val suffix   = UUID.randomUUID().toString.replace("-", "_")
             val affected = s"openivm_group_keys_$suffix"
@@ -7866,7 +7881,7 @@ case class RefreshMaterializedViewCommand(
               keys.createOrReplaceTempView(affected)
               replacement.createOrReplaceTempView(current)
               val merge = WindowActiveKeys.keyedReplaceMerge(
-                sqlIdent(name),
+                groupTarget,
                 replacement.schema,
                 keys.schema,
                 s"SELECT * FROM ${quoteCol(current)}",
@@ -7874,7 +7889,7 @@ case class RefreshMaterializedViewCommand(
                 keys.columns.toSeq
               )
               profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
-              return applyBoundedCdf(cdfChangeBatches, "group_projection_affected_keys") {
+              return applyBoundedCdf(cdfChangeBatches, strategy) {
                 spark.sql(merge).collect()
               }
             } finally {
