@@ -6570,7 +6570,17 @@ case class RefreshMaterializedViewCommand(
             source -> verdict
           }
 
-      lazy val originalAnalyzed = spark.sql(meta.querySql).queryExecution.analyzed
+      lazy val lockedInputs =
+        if (layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty && !forcedFull)
+          resolvedCdf.iterator.map { case (source, input) => source -> input.rows }.toMap
+        else Map.empty[String, DataFrame]
+      lazy val originalAnalyzed =
+        if (lockedInputs.isEmpty || SparkTimeTravelSql.hasSnapshotPin(meta.querySql))
+          spark.sql(meta.querySql).queryExecution.analyzed
+        else
+          AppendOnlyProjection
+            .analyzeWithResolvedSources(spark, meta.querySql, lockedInputs)
+            .getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
       val canConsumeCdfWithoutWrite =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh &&
@@ -10448,6 +10458,25 @@ case class RefreshMaterializedViewCommand(
                   Some(mergeTargetId)
                 else None
 
+              // A whole-snapshot window has one reader. Register the analyzed SELECT so
+              // looking up the snapshot and executing the replacement do not each
+              // re-resolve the same sources. Keep the normal SQL path for any other form.
+              def bindWindowSnapshot(sql: String, idx: Int): Boolean = {
+                val snapshot = s"openivm_new_${name.table}"
+                val prefix   = s"CREATE OR REPLACE TEMPORARY VIEW $snapshot AS"
+                if (!sql.startsWith(prefix) || lockedInputs.isEmpty || SparkTimeTravelSql.hasSnapshotPin(sql))
+                  return false
+                val body = sql.substring(prefix.length).trim
+                val plan = AppendOnlyProjection.analyzeWithResolvedSources(spark, body, lockedInputs)
+                plan.filter(stableWindowSnapshot).exists { query =>
+                  val rows = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, query)
+                  sourceSnapshotTempViews += snapshot
+                  rows.createOrReplaceTempView(snapshot)
+                  logSkippedStmt(idx, "window_snapshot_bound")
+                  true
+                }
+              }
+
               val compactWindowSnapshot = spark.sparkContext.getConf.getBoolean(WindowCompactSnapshot.Config, false) &&
                 globalWindowSnapshotTarget.nonEmpty && propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
                 changeBatches.size == 1 && cdfChangeBatches.size == 1 && meta.sourceTables == cdfChangeBatches.map(
@@ -11386,7 +11415,13 @@ case class RefreshMaterializedViewCommand(
                     // outer view body even when the USING source itself is tiny.
                     val isViewDeltaCtas =
                       SparkRefreshRewriter.extractViewDeltaCtasBody(stmt, viewDeltaPath).isDefined
-                    if (SparkRefreshRewriter.isMergeStatement(sql) || isViewDeltaCtas) {
+                    if (
+                      cacheWindowSinglePassSnapshot && globalWindowSnapshotTarget.nonEmpty &&
+                      propagation.requiresMvCdf && windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx > idx &&
+                      bindWindowSnapshot(sql, idx)
+                    ) {
+                      profile.appendStep("window_snapshot_bound", "", 0L)
+                    } else if (SparkRefreshRewriter.isMergeStatement(sql) || isViewDeltaCtas) {
                       withPlanTimeBroadcastDisabled {
                         executeSqlAt(sql, idx, sourceIndex = Some(idx))
                       }
@@ -12251,7 +12286,9 @@ case class RefreshMaterializedViewCommand(
     ) None
     else Some(((rows + 4095) / 4096).toInt)
 
-  private case class WindowSinglePassWrite(directSql: String, cascadeSql: String) extends WindowSinglePassPlan
+  private final class WindowSinglePassWrite(val directSql: String, cascade: => String) extends WindowSinglePassPlan {
+    lazy val cascadeSql: String = cascade
+  }
 
   /** `singleKey` is false when the ON clause has more than the parsed comparison, so the
     * delete scopes by a composite key that the single-column rewrites cannot reproduce.
@@ -12572,21 +12609,22 @@ case class RefreshMaterializedViewCommand(
   ): WindowSinglePassWrite = {
     val escapedLocation = meta.location.replace("`", "``")
     // Native snapshot names use the public MV name, including for backing-table layouts.
-    val view          = name.table.replace("`", "``")
-    val targetRef     = MvCommandHelper.sqlIdent(targetId)
-    val targetColumns = spark.table(targetRef).columns.toSeq.map(quoteCol).mkString(", ")
+    val view      = name.table.replace("`", "``")
+    val targetRef = MvCommandHelper.sqlIdent(targetId)
     val directSql =
       s"""|INSERT INTO delta.`$escapedLocation`
           |REPLACE WHERE $predicate
           |SELECT * FROM `openivm_new_$view`""".stripMargin
     val escapedDeltaPath = viewDeltaPath.replace("`", "``")
-    val cascadeSql =
+    def cascadeSql = {
+      val targetColumns = spark.table(targetRef).columns.toSeq.map(quoteCol).mkString(", ")
       s"""|INSERT INTO delta.`$escapedLocation`
           |REPLACE WHERE $predicate
           |SELECT $targetColumns
           |FROM delta.`$escapedDeltaPath`
           |WHERE `openivm_multiplicity` > 0""".stripMargin
-    WindowSinglePassWrite(directSql, cascadeSql)
+    }
+    new WindowSinglePassWrite(directSql, cascadeSql)
   }
 
   private def buildWindowCascadeMergeShape(
@@ -12742,7 +12780,7 @@ case class RefreshMaterializedViewCommand(
           |WHEN MATCHED THEN DELETE
           |WHEN NOT MATCHED AND NOT d.$deleteName THEN
           |  INSERT (${columns.mkString(", ")}) VALUES (${columns.map(c => s"d.$c").mkString(", ")})""".stripMargin
-    Some(WindowSinglePassWrite(sql, sql))
+    Some(new WindowSinglePassWrite(sql, sql))
   }
 
   private case class WindowKeyedMerge(

@@ -25,10 +25,13 @@ class WindowCascadeReuseCompileCacheCdfSpec
       refreshMv("wc_rank")
       assertMvCorrect("wc_rank", query)
       val steps = sql("SHOW OPENIVM REFRESH PROFILE")
-        .where("view_name IN ('wc_rank','default.wc_rank') AND step_name = 'generate_refresh_sql.compile'")
-        .select("detail")
+        .where("view_name IN ('wc_rank','default.wc_rank')")
+        .select("step_name", "detail")
         .collect()
-      steps.last.getString(0) should include(s"compile_cache_hit=$hit")
+      steps.filter(_.getString(0) == "generate_refresh_sql.compile").last.getString(1) should include(
+        s"compile_cache_hit=$hit"
+      )
+      steps.map(_.getString(0)) should contain("window_snapshot_bound")
     }
     sql("INSERT INTO wc_input VALUES (3,7)")
     refreshMv("wc_parent")
