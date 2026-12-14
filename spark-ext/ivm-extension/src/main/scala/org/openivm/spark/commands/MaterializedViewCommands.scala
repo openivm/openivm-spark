@@ -10990,10 +10990,55 @@ case class RefreshMaterializedViewCommand(
               }
               detectNetZeroDirectCdfWindow()
 
-              def cacheAppendDelta(input: WindowAppendCandidates, idx: Int): Unit = {
-                input.rows.createOrReplaceTempView(input.deltaName)
+              def registerAppendDelta(input: WindowAppendCandidates, idx: Int): Unit = {
+                val rows =
+                  if (propagation.requiresDmlInterception) input.rows
+                  else
+                    profile.timeStep("window_rank_candidates") { WindowRankOne.plannedCandidates(input.rows) }
+                rows.createOrReplaceTempView(input.deltaName)
                 sourceSnapshotTempViews += input.deltaName
-                executeSqlAt(s"CACHE TABLE ${quoteCol(input.deltaName)}", idx)
+                if (propagation.requiresDmlInterception) executeSqlAt(s"CACHE TABLE ${quoteCol(input.deltaName)}", idx)
+              }
+
+              def publishCdfWinners(input: WindowAppendCandidates, target: String, idx: Int)(onTie: => Unit): Unit = {
+                val flag    = quoteCol(input.storedFlag)
+                val changed = quoteCol(input.changedName)
+                val body =
+                  WindowRankOne.changedWinnersSql(input.shape, input.columns, target, input.deltaName, flag)
+                def result(outcome: String): Unit = {
+                  profile.appendStep("window_cdf_winners", outcome, 0L)
+                  if (cdfRankedWindowAppend && outcome != "tie")
+                    profile.appendStep("window_cdf_multi_source_append", "", 0L)
+                  RefreshPerf.emit(
+                    refreshId,
+                    viewLabel,
+                    "fast_path",
+                    s"outcome='window_cdf_append_winners' action=$outcome"
+                  )
+                }
+                val candidates = profile.timeStep("window_winner_candidates") { spark.sql(body) }
+                WindowRankOne.withStagedChanges(candidates) { winners =>
+                  winners.createOrReplaceTempView(input.changedName)
+                  sourceSnapshotTempViews += input.changedName
+                  val keys = input.shape.keys.map(quoteCol).mkString(", ")
+                  val summary = executeSqlRowsAt(
+                    s"SELECT MAX(n), MAX(action) FROM (SELECT count(*) n, MAX($flag) action FROM $changed GROUP BY $keys) ranked",
+                    idx
+                  ).head
+                  if (summary.isNullAt(0)) result("unchanged")
+                  else if (summary.getLong(0) > 1 || summary.getInt(1) == 2) {
+                    result("tie")
+                    onTie
+                  } else {
+                    val append = summary.getInt(1) == 0
+                    val write = if (append) {
+                      val cols = input.columns.map(quoteCol).mkString(", ")
+                      s"INSERT INTO $target SELECT $cols FROM $changed"
+                    } else WindowRankOne.appendMergeSql(target, input.columns, input.shape, input.changedName)
+                    withPlanTimeBroadcastDisabled { executeSqlAt(write, idx) }
+                    result(if (append) "append" else "upsert")
+                  }
+                }
               }
 
               def countTiedAppendKeys(input: WindowAppendCandidates, storedView: String, idx: Int): Long = {
@@ -11139,44 +11184,8 @@ case class RefreshMaterializedViewCommand(
                     if (retracted) replayOriginalProgram("retraction")
                     else {
                       val input = plan.candidates
-                      input.rows.createOrReplaceTempView(input.deltaName)
-                      sourceSnapshotTempViews += input.deltaName
-                      val flag    = quoteCol(input.storedFlag)
-                      val changed = quoteCol(input.changedName)
-                      val body =
-                        WindowRankOne.changedWinnersSql(input.shape, input.columns, target, input.deltaName, flag)
-                      def result(outcome: String): Unit = {
-                        profile.appendStep("window_cdf_winners", outcome, 0L)
-                        RefreshPerf.emit(
-                          refreshId,
-                          viewLabel,
-                          "fast_path",
-                          s"outcome='window_cdf_append_winners' action=$outcome"
-                        )
-                      }
-                      val candidates = profile.timeStep("window_winner_candidates") { spark.sql(body) }
-                      WindowRankOne.withStagedChanges(candidates) { winners =>
-                        winners.createOrReplaceTempView(input.changedName)
-                        sourceSnapshotTempViews += input.changedName
-                        val keys = input.shape.keys.map(quoteCol).mkString(", ")
-                        val summary = executeSqlRowsAt(
-                          s"SELECT MAX(n), MAX(action) FROM (SELECT count(*) n, MAX($flag) action FROM $changed GROUP BY $keys) ranked",
-                          idx
-                        ).head
-                        if (summary.isNullAt(0)) result("unchanged")
-                        else if (summary.getLong(0) > 1 || summary.getInt(1) == 2) {
-                          result("tie")
-                          replayOriginalProgram("tied_keys")
-                        } else {
-                          val append = summary.getInt(1) == 0
-                          val write = if (append) {
-                            val cols = input.columns.map(quoteCol).mkString(", ")
-                            s"INSERT INTO $target SELECT $cols FROM $changed"
-                          } else WindowRankOne.appendMergeSql(target, input.columns, input.shape, input.changedName)
-                          withPlanTimeBroadcastDisabled { executeSqlAt(write, idx) }
-                          result(if (append) "append" else "upsert")
-                        }
-                      }
+                      registerAppendDelta(input, idx)
+                      publishCdfWinners(input, target, idx)(replayOriginalProgram("tied_keys"))
                     }
                   } else if (terminalUnionApply.isDefined && idx == 1) {
                     withPlanTimeBroadcastDisabled {
@@ -11228,12 +11237,15 @@ case class RefreshMaterializedViewCommand(
                   } else if (appendWinners.exists(_.affectedIdx == idx)) {
                     val plan  = appendWinners.get
                     val input = plan.candidates
-                    cacheAppendDelta(input, idx)
+                    registerAppendDelta(input, idx)
                     executeSqlAt(
                       s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(plan.affectedView)} AS " +
                         s"SELECT DISTINCT ${quoteCol(input.shape.keys.head)} FROM ${quoteCol(input.deltaName)}",
                       idx
                     )
+                  } else if (cdfRankedWindowAppend && appendWinners.exists(_.newIdx == idx)) {
+                    // The native snapshot is a lazy view used only in the tie fallback.
+                    executeSqlAt(sql, idx, sourceIndex = Some(idx))
                   } else if (appendWinners.exists(_.newIdx == idx)) {
                     val input        = appendWinners.get.candidates
                     val newView      = s"openivm_new_${name.table}"
@@ -11249,9 +11261,7 @@ case class RefreshMaterializedViewCommand(
                       executeSqlAt(sql, idx, sourceIndex = Some(idx))
                     } else {
                       RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_append_winners'")
-                      val step =
-                        if (cdfRankedWindowAppend) "window_cdf_multi_source_append" else "window_append_winners"
-                      profile.appendStep(step, "", 0L)
+                      profile.appendStep("window_append_winners", "", 0L)
                       registerAppendWinners(input, newView, idx)
                       appendWinnerMerge = Some(
                         WindowRankOne.appendMergeSql(
@@ -11266,9 +11276,14 @@ case class RefreshMaterializedViewCommand(
                     logSkippedStmt(idx, "window_keyed_merge_replaces_write")
                   } else if (keyedWindowMerge.exists(_.insertIdx == idx)) {
                     val plan = keyedWindowMerge.get
-                    withPlanTimeBroadcastDisabled {
-                      executeSqlAt(appendWinnerMerge.getOrElse(plan.sql), idx)
-                    }
+                    if (cdfRankedWindowAppend) {
+                      publishCdfWinners(appendWinners.get.candidates, MvCommandHelper.sqlIdent(mergeTargetId), idx) {
+                        withPlanTimeBroadcastDisabled { executeSqlAt(plan.sql, idx) }
+                      }
+                    } else
+                      withPlanTimeBroadcastDisabled {
+                        executeSqlAt(appendWinnerMerge.getOrElse(plan.sql), idx)
+                      }
                     cascadeProducedChanges = false
                     RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_keyed_merge'")
                   } else if (skipCdfWindowRefresh) {

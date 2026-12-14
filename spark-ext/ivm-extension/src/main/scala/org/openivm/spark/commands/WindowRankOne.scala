@@ -266,6 +266,11 @@ private[commands] object WindowRankOne {
         |GROUP BY $projection""".stripMargin
   }
 
+  // Plan the incoming ranks separately. Propagating every projected expression
+  // through the winner join can expand constraints exponentially on wide views.
+  def plannedCandidates(rows: DataFrame): DataFrame =
+    StreamingDatasetAccess.fromInternalRows(rows.sparkSession, rows.queryExecution.toRdd, rows.schema)
+
   // A normal SQL cache references the target and is invalidated as soon as the
   // write commits. Keep only the changed rows for the tie check and the write.
   def withStagedChanges(rows: DataFrame)(use: DataFrame => Unit): Unit = {
