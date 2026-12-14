@@ -527,6 +527,32 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       } else Project(Seq(key), replaceLookup(node, source))
     }
 
+    // An equality to the preserved repair key provides that key directly on
+    // both images of a changed lookup. Further conjuncts can only rule out
+    // matches, and the repair replaces the whole key group in either case.
+    var directLookup = false
+    def lookupProbe(join: Join, leftKey: Attribute, source: String): LogicalPlan = {
+      val right     = replaceLookup(join.right, source)
+      val predicate = join.condition.get
+      def direct(a: Expression, b: Attribute): Boolean =
+        a.semanticEquals(leftKey) && right.outputSet.contains(b) && b.dataType == leftKey.dataType
+      val key =
+        if (!typedReplacement || !isCdf) None
+        else
+          splitConjunctivePredicates(predicate).collectFirst {
+            case EqualTo(a, b: Attribute) if direct(a, b) => b
+            case EqualTo(b: Attribute, a) if direct(a, b) => b
+          }
+      key match {
+        case Some(value) =>
+          directLookup = true
+          Project(Seq(Alias(value, leftKey.name)()), Filter(IsNotNull(value), right))
+        case None =>
+          val left = prune(join.left, (predicate.references + leftKey).intersect(join.left.outputSet))
+          Project(Seq(leftKey), join.copy(left = left, right = right, joinType = LeftSemi))
+      }
+    }
+
     // If an earlier source changed a key, its own probe already covers that key.
     // For every other key, the current preserved input equals the previous one.
     // Matching either signed image against the current prefix therefore covers
@@ -539,15 +565,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           case join: Join =>
             val source  = lookup(join.right).get
             val leftKey = join.left.output.find(_.exprId == key.exprId).get
-            val current = if (active(source)) {
-              val left = prune(join.left, (join.condition.get.references + leftKey).intersect(join.left.outputSet))
-              Seq(
-                Project(
-                  Seq(leftKey),
-                  join.copy(left = left, right = replaceLookup(join.right, source), joinType = LeftSemi)
-                )
-              )
-            } else Seq.empty
+            val current = if (active(source)) Seq(lookupProbe(join, leftKey, source)) else Seq.empty
             probes(join.left, leftKey) ++ current
           case Project(columns, child) =>
             val origin = columns.find(_.exprId == key.exprId).get match {
@@ -608,7 +626,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           targetKey.name,
           StreamingDatasetAccess.ofRows(spark, keys),
           compactedLookups.nonEmpty,
-          combined.map(_._2),
+          combined.map(_._2).orElse(Option.when(directLookup)("left_join_direct_lookup_keys")),
           appendFact,
           scopedRows,
           membershipJoins

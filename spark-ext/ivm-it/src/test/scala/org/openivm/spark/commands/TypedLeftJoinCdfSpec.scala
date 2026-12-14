@@ -83,6 +83,39 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     steps should not contain "generate_refresh_sql.compile"
   }
 
+  it("repairs every sibling on both sides of a moved lookup key with extra join conditions") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE orders_src(id BIGINT, part STRING, v INT) USING DELTA")
+    sql("CREATE TABLE rates_src(id BIGINT, part STRING, price INT) USING DELTA")
+    sql("INSERT INTO orders_src VALUES (1,'a',1),(1,'a',1),(1,'b',2),(2,'a',3),(NULL,'x',4)")
+    sql("INSERT INTO rates_src VALUES (1,'a',9),(1,'b',7),(NULL,'x',5)")
+    sql(s"CREATE MATERIALIZED VIEW orders $policy AS SELECT * FROM orders_src")
+    sql(s"CREATE MATERIALIZED VIEW rates $policy AS SELECT * FROM rates_src")
+    val query = """SELECT o.id, o.part, o.v, r.price, s.price AS alternate FROM orders o
+                  |LEFT JOIN rates r ON r.id = o.id AND o.part = r.part
+                  |LEFT JOIN rates s ON o.id = s.id AND s.part = 'b'""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW priced $policy AS $query")
+    def check(): Unit = {
+      Seq("orders", "rates", "priced").foreach(refreshMv)
+      assertMvCorrect("priced", query)
+    }
+    sql("UPDATE rates_src SET id=2 WHERE price=9")
+    sql("INSERT INTO orders_src VALUES (1,'b',2),(2,'a',3)")
+    check()
+    sql("DELETE FROM rates_src WHERE price=7 OR id IS NULL")
+    sql("INSERT INTO rates_src VALUES (2,'a',12),(2,'a',12),(3,'a',13)")
+    check()
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%priced'")
+      .select("step_name")
+      .collect()
+      .map(_.getString(0))
+    withClue(steps.distinct.mkString(" ")) {
+      steps.count(_ == "left_join_direct_lookup_keys") shouldBe 2
+      steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
+    }
+  }
+
   it("keeps all distinct lookup values per fact and restores unmatched facts") {
     sql("CREATE TABLE owners(id BIGINT, part STRING) USING DELTA")
     sql("CREATE TABLE parts(id INT, part STRING, sku STRING) USING DELTA")
