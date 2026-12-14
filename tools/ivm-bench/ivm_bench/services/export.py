@@ -105,10 +105,11 @@ class PngExport:
                         comparison_id=comparison.id, parquet_etag=etag, parquet_sha256=parquet_sha256,
                         png_sha256=digest, width=width, height=height, renderer_commit_sha=comparison.renderer.commit)
         require(isinstance(receipt, dict), f"The {role} renderer receipt is not a JSON object")
-        observed = {**receipt, "parquet_etag": canonical_etag(receipt.get("parquet_etag"))}
-        mismatched = sorted(key for key in expected.keys() | observed.keys()
-                            if observed.get(key) != expected.get(key)
-                            or type(observed.get(key)) is not type(expected.get(key)))
+        fields = sorted(receipt.keys() ^ expected.keys())
+        require(not fields, f"The {role} renderer receipt has missing or unexpected fields: {', '.join(fields)}")
+        observed = {**receipt, "parquet_etag": canonical_etag(receipt["parquet_etag"])}
+        mismatched = sorted(key for key in expected
+                            if observed[key] != expected[key] or type(observed[key]) is not type(expected[key]))
         require(not mismatched, f"The {role} renderer receipt disagrees on {', '.join(mismatched)}")
         return cls(role, data, digest, hashlib.sha256(canonical_json(expected).encode()).hexdigest())
 

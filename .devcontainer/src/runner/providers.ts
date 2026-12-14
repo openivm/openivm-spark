@@ -19,6 +19,7 @@ import {
 type Json = Record<string, unknown>;
 const arm = 'https://management.azure.com';
 const version = '2025-04-01';
+const authScheme = 'Bearer';
 const statuses = new Set(['Succeeded', 'Failed', 'Canceled', 'Cancelled']);
 
 export function selectRunnerVersion(downloads: unknown): string {
@@ -174,7 +175,7 @@ export class NativeProviders implements Providers {
         throw new Error('Azure CLI token contract/lifetime mismatch');
     }
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.token}`,
+      Authorization: `${authScheme} ${this.token}`,
       'Content-Type': 'application/json',
     };
     if (etag) headers['If-Match'] = etag;

@@ -85,8 +85,8 @@ class CommentRenderer:
         lines = [
             MARKER,
             f"<!-- run:{r['run_id']} attempt:{r['run_attempt']} head:{pr} -->",
-            f"## SF{sf} Spark OpenIVM · E2E {seconds_text(e2e['delta_s'], '+')} s ({percent_text(e2e)}) · "
-            f"{LABELS[e2e['verdict']]}", "",
+            f"## SF{sf} Spark OpenIVM · PR [`{pr[:12]}`]({source}/commit/{pr}) · "
+            f"E2E {seconds_text(e2e['delta_s'], '+')} s ({percent_text(e2e)}) · {LABELS[e2e['verdict']]}", "",
             "**Green check = benchmark and report delivered, not “no regression”.** "
             "One pass per revision (main, then PR, same runner): markers are advisory, not statistical. "
             f"Parity: {parity}.", "",
