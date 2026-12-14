@@ -1,6 +1,6 @@
 package org.openivm.spark.parity
 
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.delta.actions.AddFile
 import org.openivm.spark.common.{
   CdfChangeAvailability,
@@ -59,6 +59,36 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
     val bounded = CdfChangeAvailability.check(spark, checks.take(1), proveAppend = true)
     bounded.reasons shouldBe empty
     bounded.appends shouldBe empty
+  }
+
+  it("does not reuse append proofs for a different Delta log with the same table ID and version") {
+    val name = "cpsp_original"
+    sql(s"CREATE TABLE $name USING DELTA AS SELECT 1 AS k UNION ALL SELECT 2 AS k")
+    val log    = DeltaTableVersion.deltaLogOption(spark, name).get
+    val before = log.update()
+    val conf   = log.newDeltaHadoopConf()
+    val source = log.dataPath
+    val copy   = new Path(source.getParent, "cpsp_copy")
+    val fs     = source.getFileSystem(conf)
+    FileUtil.copy(fs, source, fs, copy, false, conf) shouldBe true
+    try {
+      sql(s"INSERT INTO $name VALUES (3)")
+      sql(s"DELETE FROM delta.`$copy` WHERE k = 1")
+      val other = DeltaTableVersion.deltaLogOption(spark, copy.toString).get.update()
+      other.metadata.id shouldBe before.metadata.id
+      other.version shouldBe log.update().version
+
+      def append(path: String): Boolean = {
+        val batch   = CdfChangeBatch(path, before.version, other.version)
+        val checked = CdfChangeAvailability.check(spark, Seq(batch), proveAppend = true)
+        checked.reasons shouldBe empty
+        checked.appends.contains(path)
+      }
+      append(name) shouldBe true
+      append(copy.toString) shouldBe false
+      DeltaCommitClassifier.classify(spark, copy.toString, before.version) shouldBe BatchVerdict.Mutating
+      DeltaCommitClassifier.classify(spark, name, before.version) shouldBe BatchVerdict.InsertOnly
+    } finally fs.delete(copy, true)
   }
 
   it("keeps multi-source refresh incremental and bag-equivalent after the availability preflight") {
