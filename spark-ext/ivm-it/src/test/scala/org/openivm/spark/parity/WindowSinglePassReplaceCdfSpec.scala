@@ -319,6 +319,36 @@ class WindowMultiSourceStoredWinnerCdfSpec extends IvmParitySpecBase("window-mul
     FeatureGate.WindowTopOneAppendEnabledKey -> "true"
   )
 
+  it("appends unseen partitions, upserts changed winners and leaves losing rows out of CDF") {
+    sql("CREATE TABLE deliveries (id INT, region STRING, score INT) USING DELTA")
+    sql("INSERT INTO deliveries VALUES (1,'a',5),(2,NULL,7)")
+    val query = "SELECT region,score,id FROM (SELECT *,ROW_NUMBER() OVER " +
+      "(PARTITION BY region ORDER BY score DESC, id ASC) AS rn FROM deliveries) r WHERE rn=1"
+    val hash  = "0123456789abcdef0123456789abcdef"
+    val props = s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash')"
+    sql(s"CREATE MATERIALIZED VIEW top_delivery $props REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("CREATE MATERIALIZED VIEW copied_top REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM top_delivery")
+
+    def refresh(expected: String): Unit = {
+      val receipt = sql(s"REFRESH MATERIALIZED VIEW top_delivery EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
+      steps.filter(_.stepName == "window_cdf_winners").map(_.detail).toSeq shouldBe Seq(expected)
+      assertMvCorrect("top_delivery", query)
+      refreshMv("copied_top")
+      assertMvCorrect("copied_top", query)
+    }
+
+    sql("INSERT INTO deliveries VALUES (3,'b',8),(3,'b',8),(4,NULL,5)")
+    refresh("append")
+    sql("INSERT INTO deliveries VALUES (5,'c',1),(6,'a',9),(7,NULL,10)")
+    refresh("upsert")
+    sql("INSERT INTO deliveries VALUES (6,'a',9),(8,NULL,3)")
+    refresh("unchanged")
+    sql("DELETE FROM deliveries WHERE id=7")
+    refreshMv("top_delivery")
+    assertMvCorrect("top_delivery", query)
+  }
+
   it("retains stored winners for appends across two change feeds and repairs retractions") {
     sql("CREATE TABLE observations_a (id INT, region STRING, amount INT) USING DELTA")
     sql("CREATE TABLE observations_b (id INT, region STRING, amount INT) USING DELTA")

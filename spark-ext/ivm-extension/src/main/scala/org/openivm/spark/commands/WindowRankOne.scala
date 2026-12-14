@@ -3,6 +3,8 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
+  Ascending,
+  NullsFirst,
   Attribute,
   Cast,
   DenseRank,
@@ -26,7 +28,11 @@ import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 private[commands] object WindowRankOne {
-  final case class Shape(keys: Seq[String], orderBy: Seq[String], stableInput: Boolean)
+  final case class Order(column: String, ascending: Boolean, nullsFirst: Boolean) {
+    def sql: String =
+      s"${quote(column)} ${if (ascending) "ASC" else "DESC"} NULLS ${if (nullsFirst) "FIRST" else "LAST"}"
+  }
+  final case class Shape(keys: Seq[String], orderBy: Seq[Order], stableInput: Boolean)
 
   private val sessionExpressions = Set(
     "current_date",
@@ -49,7 +55,7 @@ private[commands] object WindowRankOne {
     recognize(inlined).exists { case (_, shape) =>
       shape.stableInput && inlined.output.forall { column =>
         CdfNetChangeGrouping.lossless(column.dataType) &&
-        (shape.keys.contains(column.name) || shape.orderBy.exists(_.startsWith(s"${quote(column.name)} ")))
+        (shape.keys.contains(column.name) || shape.orderBy.exists(_.column == column.name))
       }
     }
   }
@@ -92,7 +98,7 @@ private[commands] object WindowRankOne {
     val orders = window.orderSpec.flatMap { sort =>
       sort.child match {
         case attribute: Attribute =>
-          exposed(attribute).map(column => s"${quote(column)} ${sort.direction.sql} ${sort.nullOrdering.sql}")
+          exposed(attribute).map(column => Order(column, sort.direction == Ascending, sort.nullOrdering == NullsFirst))
         case _ => None
       }
     }
@@ -250,7 +256,7 @@ private[commands] object WindowRankOne {
     )
     s"""|SELECT $projection, MAX($storedColumn) AS $storedColumn FROM (
         |  SELECT $projection, $storedColumn, DENSE_RANK() OVER (
-        |    PARTITION BY ${shape.keys.map(quote).mkString(", ")} ORDER BY ${shape.orderBy.mkString(", ")}
+        |    PARTITION BY ${shape.keys.map(quote).mkString(", ")} ORDER BY ${shape.orderBy.map(_.sql).mkString(", ")}
         |  ) AS $rankName
         |  FROM (
         |    SELECT $projection, true AS $storedColumn FROM ${quote(stored)}
@@ -258,6 +264,39 @@ private[commands] object WindowRankOne {
         |  ) AS candidates
         |) AS ranked WHERE $rankName = 1
         |GROUP BY $projection""".stripMargin
+  }
+
+  // A normal SQL cache references the target and is invalidated as soon as the
+  // write commits. Keep only the changed rows for the tie check and the write.
+  def withStagedChanges(rows: DataFrame)(use: DataFrame => Unit): Unit = {
+    val staged = rows.queryExecution.toRdd.map(_.copy()).persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+    try use(StreamingDatasetAccess.fromInternalRows(rows.sparkSession, staged, rows.schema))
+    finally staged.unpersist()
+  }
+
+  // The change input already contains only the top rows of each incoming partition, including ties.
+  // Compare each against its single stored winner. A new key can append (0), a better row needs
+  // an upsert (1), and an equal sort tuple with different payload needs the original program (2).
+  def changedWinnersSql(shape: Shape, columns: Seq[String], target: String, delta: String, flag: String): String = {
+    def equal(c: String) = s"d.${quote(c)} <=> v.${quote(c)}"
+    val same             = columns.map(equal).mkString(" AND ")
+    val keys             = shape.keys.map(equal).mkString(" AND ")
+    val compare = shape.orderBy
+      .map { order =>
+        val key = quote(order.column)
+        val op  = if (order.ascending) "<" else ">"
+        s"""|WHEN NOT (${equal(order.column)}) THEN
+          |  CASE WHEN d.$key IS NULL THEN ${if (order.nullsFirst) 1 else -1}
+          |       WHEN v.$key IS NULL THEN ${if (order.nullsFirst) -1 else 1}
+          |       WHEN d.$key $op v.$key THEN 1 ELSE -1 END""".stripMargin
+      }
+      .mkString(" ")
+    s"""|SELECT DISTINCT * FROM (
+        |  SELECT d.*, CASE WHEN v.$flag IS NULL THEN 0 $compare
+        |    WHEN $same THEN -1 ELSE 2 END AS $flag
+        |  FROM ${quote(delta)} d
+        |  LEFT JOIN (SELECT *, true AS $flag FROM $target) v ON $keys
+        |) changes WHERE $flag >= 0""".stripMargin
   }
 
   def appendMergeSql(target: String, cols: Seq[String], shape: Shape, incoming: String): String = {

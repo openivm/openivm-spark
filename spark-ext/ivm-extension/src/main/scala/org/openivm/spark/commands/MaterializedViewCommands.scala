@@ -11139,34 +11139,43 @@ case class RefreshMaterializedViewCommand(
                     if (retracted) replayOriginalProgram("retraction")
                     else {
                       val input = plan.candidates
-                      cacheAppendDelta(input, idx)
-                      val keyMatch = input.shape.keys.map(quoteCol).map(key => s"t.$key <=> d.$key").mkString(" AND ")
-                      executeSqlAt(
-                        s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(input.storedName)} AS SELECT t.* FROM $target t " +
-                          s"WHERE EXISTS (SELECT 1 FROM ${quoteCol(input.deltaName)} d WHERE $keyMatch)",
-                        idx
-                      )
-                      sourceSnapshotTempViews += input.storedName
-                      val tiedKeys = countTiedAppendKeys(input, input.storedName, idx)
-                      if (tiedKeys > 0) replayOriginalProgram(s"tied_keys=$tiedKeys")
-                      else {
-                        registerAppendWinners(input, input.changedName, idx)
-                        sourceSnapshotTempViews += input.changedName
-                        val changed = executeSqlRowsAt(s"SELECT 1 FROM ${quoteCol(input.changedName)} LIMIT 1", idx)
-                        if (changed.nonEmpty) {
-                          withPlanTimeBroadcastDisabled {
-                            executeSqlAt(
-                              WindowRankOne.appendMergeSql(target, input.columns, input.shape, input.changedName),
-                              idx
-                            )
-                          }
-                        }
+                      input.rows.createOrReplaceTempView(input.deltaName)
+                      sourceSnapshotTempViews += input.deltaName
+                      val flag    = quoteCol(input.storedFlag)
+                      val changed = quoteCol(input.changedName)
+                      val body =
+                        WindowRankOne.changedWinnersSql(input.shape, input.columns, target, input.deltaName, flag)
+                      def result(outcome: String): Unit = {
+                        profile.appendStep("window_cdf_winners", outcome, 0L)
                         RefreshPerf.emit(
                           refreshId,
                           viewLabel,
                           "fast_path",
-                          s"outcome='window_cdf_append_winners' changed=${changed.nonEmpty}"
+                          s"outcome='window_cdf_append_winners' action=$outcome"
                         )
+                      }
+                      val candidates = profile.timeStep("window_winner_candidates") { spark.sql(body) }
+                      WindowRankOne.withStagedChanges(candidates) { winners =>
+                        winners.createOrReplaceTempView(input.changedName)
+                        sourceSnapshotTempViews += input.changedName
+                        val keys = input.shape.keys.map(quoteCol).mkString(", ")
+                        val summary = executeSqlRowsAt(
+                          s"SELECT MAX(n), MAX(action) FROM (SELECT count(*) n, MAX($flag) action FROM $changed GROUP BY $keys) ranked",
+                          idx
+                        ).head
+                        if (summary.isNullAt(0)) result("unchanged")
+                        else if (summary.getLong(0) > 1 || summary.getInt(1) == 2) {
+                          result("tie")
+                          replayOriginalProgram("tied_keys")
+                        } else {
+                          val append = summary.getInt(1) == 0
+                          val write = if (append) {
+                            val cols = input.columns.map(quoteCol).mkString(", ")
+                            s"INSERT INTO $target SELECT $cols FROM $changed"
+                          } else WindowRankOne.appendMergeSql(target, input.columns, input.shape, input.changedName)
+                          withPlanTimeBroadcastDisabled { executeSqlAt(write, idx) }
+                          result(if (append) "append" else "upsert")
+                        }
                       }
                     }
                   } else if (terminalUnionApply.isDefined && idx == 1) {
@@ -12890,7 +12899,6 @@ case class RefreshMaterializedViewCommand(
     val deltaName           = s"openivm_append_delta_$suffix"
     val bestName            = s"openivm_append_best_$suffix"
     val storedFlag          = s"${storedFlagPrefix}_$suffix"
-    def storedName: String  = s"openivm_append_stored_$suffix"
     def changedName: String = s"openivm_append_changed_$suffix"
   }
 
