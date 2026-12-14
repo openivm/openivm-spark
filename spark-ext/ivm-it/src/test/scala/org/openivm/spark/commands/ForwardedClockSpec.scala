@@ -1,0 +1,90 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    Map("spark.sql.session.timeZone" -> "UTC", "spark.openivm.profile.refresh" -> "true")
+  private def metadata(name: String) =
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)).get
+
+  it("uses only the covered versions, carries source clocks and preserves outer padding and rank") {
+    sql("CREATE TABLE clk_base(id INT, n INT) USING DELTA")
+    sql("INSERT INTO clk_base VALUES (1,5),(1,8),(2,9)")
+    sql("CREATE MATERIALIZED VIEW clk_rows REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM clk_base")
+    for ((name, where) <- Seq("clk_fact" -> "", "clk_lookup" -> "WHERE id=1")) {
+      sql(
+        s"""CREATE MATERIALIZED VIEW $name REFRESH POLICY AUTO AS
+        |SELECT id,n,current_timestamp() AS placed FROM
+        |(SELECT *,row_number() OVER(PARTITION BY id ORDER BY n DESC) rn FROM clk_rows $where) t WHERE rn=1""".stripMargin
+      )
+    }
+    val q = """WITH ranked AS (
+      | SELECT f.id,f.n, f.placed AS event_clock, d.placed AS lookup_clock,
+      | row_number() OVER (PARTITION BY f.id ORDER BY f.placed DESC, d.placed DESC, f.n) rn
+      | FROM clk_fact f LEFT JOIN clk_lookup d ON f.id=d.id),
+      | combined AS (SELECT id,max(n) n,max(event_clock) AS latest,min(lookup_clock) AS other,
+      | concat_ws(',',sort_array(collect_set(cast(n AS STRING)))) AS labels FROM ranked WHERE rn=1 GROUP BY id)
+      | SELECT *,current_date() AS report_date,row_number() OVER(ORDER BY n DESC,id) AS position,
+      | dense_rank() OVER(ORDER BY n DESC) AS ties,current_timestamp() AS published FROM combined
+      | SORT BY position""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW clk_mart REFRESH POLICY AUTO AS $q")
+    val id = "clk_mart"
+    assert(metadata(id).properties.contains(StatementClockProjection.Property))
+    def steps = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "full_refresh_forwarded_clock")
+    def check(reused: Boolean): Unit = {
+      val before = steps
+      val clock  = sql("SELECT max(published) FROM clk_mart").collect().head.getTimestamp(0)
+      refreshMv(id)
+      val actual   = spark.table(id).drop("published")
+      val expected = spark.sql(q).drop("published")
+      actual.exceptAll(expected).take(1) shouldBe empty
+      expected.exceptAll(actual).take(1) shouldBe empty
+      val newClocks = sql("SELECT DISTINCT published FROM clk_mart").collect()
+      newClocks.length shouldBe 1
+      assert(newClocks.head.getTimestamp(0).after(clock))
+      steps shouldBe before + (if (reused) 1 else 0)
+    }
+    refreshMv("clk_fact")
+    refreshMv("clk_lookup")
+    assert(metadata("clk_fact").properties.contains(ForwardedClock.Property))
+    check(true)
+    refreshMv("clk_fact")
+    refreshMv("clk_fact")
+    check(false)
+    sql("INSERT INTO clk_base VALUES (2,25)")
+    refreshMv("clk_rows")
+    refreshMv("clk_fact")
+    assert(!metadata("clk_fact").properties.contains(ForwardedClock.Property))
+    check(false)
+    refreshMv("clk_fact")
+    check(true)
+    val old = spark.conf.get("spark.sql.session.timeZone")
+    try {
+      refreshMv("clk_fact")
+      spark.conf.set("spark.sql.session.timeZone", "America/Los_Angeles")
+      check(false)
+    } finally spark.conf.set("spark.sql.session.timeZone", old)
+  }
+
+  it("declines use of the clock in joins, filters, computed fields, grouping or computed ordering") {
+    sql("CREATE TABLE clk_table(i INT, ts TIMESTAMP) USING DELTA")
+    val source           = WindowRefreshSources.resolve(spark, Seq("clk_table")).get
+    def trace(q: String) = ForwardedClock.trace(spark.sql(q).queryExecution.analyzed, source, Map("clk_table" -> "ts"))
+    trace("SELECT ts AS t, i AS ts FROM clk_table") shouldBe Map("t" -> "clk_table")
+    for (
+      q <- Seq(
+        "SELECT * FROM clk_table WHERE ts < timestamp '2021-11-18 00:00:00'",
+        "SELECT f.i FROM clk_table f JOIN clk_table g ON f.ts=g.ts",
+        "SELECT coalesce(ts, timestamp '2022-01-01 01:00:00') FROM clk_table",
+        "SELECT count(*) FROM clk_table GROUP BY ts",
+        "SELECT row_number() OVER(ORDER BY hour(ts)) FROM clk_table",
+        "SELECT row_number() OVER(PARTITION BY ts ORDER BY i) FROM clk_table",
+        "SELECT min(ts) FILTER(WHERE ts IS NOT NULL) FROM clk_table",
+        "SELECT max(ts),sum(CAST(i AS DOUBLE)) FROM clk_table",
+        "SELECT max(ts),collect_set(i) FROM clk_table"
+      )
+    ) withClue(q) { intercept[IllegalArgumentException] { trace(q) } }
+  }
+}
