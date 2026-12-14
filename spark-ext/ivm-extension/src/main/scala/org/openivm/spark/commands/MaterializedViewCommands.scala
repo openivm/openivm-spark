@@ -8127,7 +8127,9 @@ case class RefreshMaterializedViewCommand(
             if (!keyedFeed) profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
             val predicate = profile.timeStep(strategy + "_predicate") {
               val fields = keys.schema.fields
-              if ((unionGroup || groupedWinner) && fields.forall(_.dataType == StringType)) {
+              // The lineage proof admits only lossless key types. The same hash on
+              // both sides also bounds a mixed tuple. Prefer an existing date slice.
+              if ((unionGroup || groupedWinner) && !fields.exists(_.dataType == DateType)) {
                 hashedKeyPredicate(keys)
               } else if (keyedFeed && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
               else

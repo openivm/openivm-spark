@@ -492,7 +492,8 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     val steps = RefreshProfileCatalog.scanAll(spark)
     steps.count(r => r.viewName.endsWith("recent_scores") && r.stepName == "group_winner_keys") shouldBe 2
-    steps.count(r => r.viewName.endsWith("score_ranges") && r.stepName == "group_winner_keys_merge") shouldBe 2
+    // score_ranges has a mixed (STRING, INT) key including NULL and retracted groups.
+    steps.count(r => r.viewName.endsWith("score_ranges") && r.stepName == "group_winner_keys") shouldBe 2
   }
 
   it("repairs visible keys across a projected UNION without losing siblings or null keys") {
