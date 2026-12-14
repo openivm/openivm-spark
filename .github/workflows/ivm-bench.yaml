@@ -27,7 +27,7 @@ concurrency:
 permissions: {}
 
 env:
-  IVM_BENCH_SCALE_FACTOR: '10'
+  IVM_BENCH_SCALE_FACTOR: '100'
   NX_DAEMON: 'false'
 
 jobs:
