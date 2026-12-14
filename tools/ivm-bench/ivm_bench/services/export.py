@@ -101,7 +101,8 @@ class PngExport:
         receipt = decode_json(read_bounded(exports / "diff.json", 64 << 10).decode("utf-8"))
         width, height = png_dimensions(data)
         digest = hashlib.sha256(data).hexdigest()
-        expected = dict(view="diff", main_execution_id=comparison.execution_id("main"), main_sha=comparison.main_sha,
+        expected = dict(view="diff", layout="compact",
+                        main_execution_id=comparison.execution_id("main"), main_sha=comparison.main_sha,
                         pr_execution_id=comparison.execution_id("pr"), pr_sha=comparison.head_sha,
                         comparison_id=comparison.id, parquet_etag=etag, parquet_sha256=parquet_sha256,
                         png_sha256=digest, width=width, height=height, renderer_commit_sha=comparison.renderer.commit)
@@ -166,10 +167,11 @@ class SiteExporter:
             query = urlencode({"data": data_url})
             log("exporting the native main-to-PR diff")
             selection = urlencode({"a": f"execution:{comparison.execution_id('main')}",
-                                   "b": f"execution:{comparison.execution_id('pr')}", "sf": comparison.scale_factor})
+                                   "b": f"execution:{comparison.execution_id('pr')}", "sf": comparison.scale_factor,
+                                   "layout": "compact"})
             url = f"{origin}/benchmark/?{query}#openivm/diff?{selection}"
             self.docker.run("exec", "--workdir", "/work/site", name, "node", "tools/render-benchmark.mjs",
-                            "--view", "diff", "--url", url,
+                            "--view", "diff", "--layout", "compact", "--url", url,
                             "--expected-main-execution-id", comparison.execution_id("main"),
                             "--expected-main-sha", comparison.main_sha,
                             "--expected-pr-execution-id", comparison.execution_id("pr"),

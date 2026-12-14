@@ -27,7 +27,8 @@ class ReportLinks:
     def public(cls, comparison: Comparison) -> "ReportLinks":
         parquet = f"{BASE_URL}/{comparison.parquet_name}"
         selection = urlencode({"a": f"execution:{comparison.execution_id('main')}",
-                               "b": f"execution:{comparison.execution_id('pr')}", "sf": comparison.scale_factor})
+                               "b": f"execution:{comparison.execution_id('pr')}", "sf": comparison.scale_factor,
+                               "layout": "compact"})
         view = f"{SITE_ORIGIN}/benchmark/?data={quote(parquet, safe='')}#openivm/diff?{selection}"
         return cls(parquet, f"{BASE_URL}/{comparison.image_name('diff')}", view,
                    f"{GITHUB}/{SOURCE_REPO}/actions/runs/{comparison.run_id}/attempts/{comparison.attempt}")
