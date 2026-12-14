@@ -423,6 +423,41 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       .count(r => r.viewName.endsWith("last_known") && r.stepName == "group_winner_keys") shouldBe 3
   }
 
+  it("refreshes projected extrema using visible keys on both a pinned source and a locked feed") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE scores_src(k STRING, ts INT, v INT) USING DELTA")
+    sql("INSERT INTO scores_src VALUES ('a',1,3), ('a',2,5), ('b',3,2), (NULL,4,0)")
+    sql(s"CREATE MATERIALIZED VIEW scores_feed $policy AS SELECT * FROM scores_src")
+    val latest =
+      """WITH winners AS (
+        |  SELECT k, MAX_BY(STRUCT(v,ts), STRUCT(ts)) AS winner FROM scores_feed GROUP BY k
+        |) SELECT k AS id, winner.v AS value, winner.ts AS observed FROM winners""".stripMargin
+    val summary =
+      """WITH grouped AS (
+        |  SELECT k, ts % 2 AS bucket, MAX(v) AS hi, MIN(v) AS lo, COUNT(*) AS n
+        |  FROM scores_src GROUP BY k, ts % 2
+        |) SELECT k AS id, bucket, CONCAT_WS('/',hi,lo) AS span, n FROM grouped""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW recent_scores $policy AS $latest")
+    sql(s"CREATE MATERIALIZED VIEW score_ranges $policy AS $summary")
+    sql(s"CREATE MATERIALIZED VIEW range_reader $policy AS SELECT id,bucket,span,n FROM score_ranges")
+
+    def check(): Unit = {
+      Seq("scores_feed", "recent_scores", "score_ranges", "range_reader").foreach(refreshMv)
+      assertMvCorrect("recent_scores", latest)
+      assertMvCorrect("score_ranges", summary)
+      assertMvCorrect("range_reader", summary)
+    }
+
+    sql("INSERT INTO scores_src VALUES ('a',5,9),('a',5,9),(NULL,6,3)")
+    check()
+    sql("UPDATE scores_src SET k='moved' WHERE ts=5")
+    sql("DELETE FROM scores_src WHERE k='b' OR k IS NULL")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark)
+    steps.count(r => r.viewName.endsWith("recent_scores") && r.stepName == "group_winner_keys") shouldBe 2
+    steps.count(r => r.viewName.endsWith("score_ranges") && r.stepName == "group_winner_keys_merge") shouldBe 2
+  }
+
   it("repairs visible keys across a projected UNION without losing siblings or null keys") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE a_issues(k STRING, n INT) USING DELTA")

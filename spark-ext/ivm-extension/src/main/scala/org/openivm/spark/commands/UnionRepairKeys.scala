@@ -13,7 +13,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   GetStructField,
   PredicateHelper
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, MaxBy}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Max, MaxBy, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -41,7 +41,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       if (upstream.nonEmpty && inlined.exists(_.isInstanceOf[Union])) WindowActiveKeys.decorrelateLookup(inlined)
       else inlined
     if (
-      (upstream.isEmpty && !root.exists(_.isInstanceOf[Union])) ||
+      (upstream.isEmpty && sources.size != 1 && !root.exists(_.isInstanceOf[Union])) ||
       root.exists(
         _.expressions
           .exists(e => !AppendOnlyProjection.rowLocal(e) || e.exists(FullSourceSnapshot.changesWithoutCommit))
@@ -199,26 +199,26 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     }
     val plainUnion = upstream.nonEmpty && root.exists(_.isInstanceOf[Union]) &&
       !root.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join])
+    val projectedExtrema = sources.size == 1 && joins.isEmpty && windows.isEmpty &&
+      !root.exists(_.isInstanceOf[Union]) && root.exists {
+        case a: Aggregate =>
+          a.aggregateExpressions.exists(_.exists {
+            case _: MaxBy | _: Min | _: Max => true
+            case _                          => false
+          })
+        case _ => false
+      }
     val (input, candidates) = root match {
-      // The public fields come from the winning struct and may all be
-      // NULL. A stored grouping key still identifies exactly which group to fix.
-      case p: Project
-          if upstream.size == 1 &&
-            p.exists {
-              case a: Aggregate => a.aggregateExpressions.exists(_.exists(_.isInstanceOf[MaxBy]))
-              case _            => false
-            } &&
-            !p.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union] || n.isInstanceOf[Join]) =>
-        p.child -> p.projectList.filter(_.name.matches("openivm_group_key_[0-9]+"))
       case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
         if (u.exists(_.isInstanceOf[Window])) u -> u.output.filter(_.dataType == org.apache.spark.sql.types.StringType)
         else u                                  -> u.output.filter(_.dataType == org.apache.spark.sql.types.DateType)
       case a: Aggregate
           if a.groupingExpressions.nonEmpty &&
             ((upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
-              (joinedGroup && !root.exists(_.isInstanceOf[Union])) || plainUnion) =>
+              (joinedGroup && !root.exists(_.isInstanceOf[Union])) || plainUnion || projectedExtrema) =>
         a.child -> a.aggregateExpressions.filter(e => a.groupingExpressions.exists(_.semanticEquals(strip(e))))
-      case p: Project if plainUnion && p.exists(n => n.isInstanceOf[Aggregate] || n.isInstanceOf[Distinct]) =>
+      case p: Project
+          if projectedExtrema || (plainUnion && p.exists(n => n.isInstanceOf[Aggregate] || n.isInstanceOf[Distinct])) =>
         // Prefer the physical keys before any lossy public projection. If none
         // are stored, a visible group column bounds a superset of changed rows.
         val hidden = p.projectList.filter(_.name.matches("openivm_group_key_[0-9]+"))
