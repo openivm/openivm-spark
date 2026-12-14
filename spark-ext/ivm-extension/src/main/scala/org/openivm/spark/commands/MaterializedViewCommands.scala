@@ -8001,13 +8001,13 @@ case class RefreshMaterializedViewCommand(
         resolvedCdf.keySet == meta.sourceTables.toSet
       lazy val hasUnion     = AppendOnlyProjection.hasUnionAll(meta.querySql)
       val partitionedWindow = meta.refreshType == RefreshTypeCode.WindowPartition
-      // A UNION rank may also read a direct fact alongside locked MVs.
+      // A rank or grouped lookup may read a direct fact alongside locked MVs.
       // Pin the fact and derive both the current rows and CDF at the same end version.
-      lazy val mixedRank = groupRepairEnabled && wrapperResets.isEmpty && resolvedCdf.nonEmpty &&
+      lazy val singleDirectInput = groupRepairEnabled && wrapperResets.isEmpty && resolvedCdf.nonEmpty &&
         (meta.sourceTables.toSet -- resolvedCdf.keySet).size == 1
       val unionRank =
         partitionedWindow && !meta.usesBackingDataTable && hasUnion && (
-          (!meta.queryHasJoin && (feedRepairAllowed || mixedRank)) ||
+          (!meta.queryHasJoin && (feedRepairAllowed || singleDirectInput)) ||
             (meta.queryHasJoin && groupRepairEnabled && wrapperResets.isEmpty && resolvedCdf.nonEmpty &&
               originalAnalyzed.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Union]))
         )
@@ -8026,8 +8026,13 @@ case class RefreshMaterializedViewCommand(
           normalized.contains("max_by") || (meta.usesBackingDataTable &&
             (normalized.contains("max(") || normalized.contains("min(")))
         }
+      // With unchanged lookups only the fact's group keys can move. The
+      // physical plan must still prove that a visible key reaches the feed.
+      val groupedLookup = meta.refreshType == RefreshTypeCode.GroupRecompute && meta.usesBackingDataTable &&
+        meta.queryHasJoin && !hasUnion && singleDirectInput && !changedInputs.keys.exists(resolvedCdf.contains) &&
+        meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
       val keyedFeed =
-        groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
+        groupedLookup || groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
           meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
           (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
            else
@@ -8050,7 +8055,8 @@ case class RefreshMaterializedViewCommand(
         val groupTarget = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
         val strategy =
           if (groupedWinner) "group_winner_keys"
-          else if (keyedFeed && meta.refreshType == RefreshTypeCode.AggregateGroup) "joined_aggregate_keys"
+          else if (groupedLookup || (keyedFeed && meta.refreshType == RefreshTypeCode.AggregateGroup))
+            "joined_aggregate_keys"
           else if (unionGroup) "union_group_keys"
           else if (unionRank) "union_rank_keys"
           else if (keyedFeed) "joined_window_keys"

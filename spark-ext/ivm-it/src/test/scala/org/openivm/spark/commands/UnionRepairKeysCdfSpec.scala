@@ -8,6 +8,43 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+  it("repairs a grouped fact by day while its lookup is unchanged and keeps lookup changes on the native path") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE usage_rows(id INT, meter STRING, ts TIMESTAMP, qty DOUBLE, note STRING) USING DELTA")
+    sql("CREATE TABLE meters(id STRING) USING DELTA")
+    sql("INSERT INTO meters VALUES ('a'), ('A'), (NULL)")
+    sql("""INSERT INTO usage_rows VALUES
+        | (1, 'a', TIMESTAMP '2024-01-01 01:00:00', 1.0, 'old'),
+        | (2, 'b', TIMESTAMP '2024-01-02 01:00:00', 2.0, 'keep'),
+        | (3, 'a', TIMESTAMP '2024-01-01 02:00:00', 2.0, 'new')""".stripMargin)
+    sql(s"CREATE MATERIALIZED VIEW meter_ref $policy AS SELECT id FROM meters")
+    val q = """WITH look AS (SELECT DISTINCT lower(id) AS k FROM meter_ref),
+        | classified AS (
+        |   SELECT cast(f.ts AS DATE) AS day_id, f.meter, d.k IS NOT NULL AS known, f.qty, f.ts, f.note
+        |   FROM usage_rows f LEFT JOIN look d ON f.meter=d.k),
+        | totals AS (
+        |   SELECT day_id,meter,known,COUNT(*) AS n,SUM(qty) AS total,MIN(ts) AS start_ts,
+        |          MIN(IF(known,note,NULL)) AS example
+        |   FROM classified GROUP BY day_id,meter,known)
+        | SELECT day_id, meter,known,n,total,start_ts,example,cast(day_id AS TIMESTAMP) AS event_time FROM totals""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW daily_usage $policy AS $q")
+    def check(): Unit = {
+      refreshMv("meter_ref")
+      refreshMv("daily_usage")
+      assertMvCorrect("daily_usage", q)
+    }
+    sql("UPDATE usage_rows SET ts=TIMESTAMP '2024-01-02 03:00:00',meter='b' WHERE id=1")
+    check()
+    sql("INSERT INTO usage_rows VALUES (4, NULL, NULL, NULL, 'missing')")
+    sql("DELETE FROM usage_rows WHERE id=3")
+    check()
+    sql("INSERT INTO meters VALUES ('b')")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("daily_usage") && r.stepName == "joined_aggregate_keys") shouldBe 2
+  }
+
   it("repairs joined groups from either side of an inner equality and maintains hidden counts") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE findings(machine STRING, ts INT, tag STRING) USING DELTA")
