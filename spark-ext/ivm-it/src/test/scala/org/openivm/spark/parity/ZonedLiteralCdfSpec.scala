@@ -11,7 +11,7 @@ class ZonedLiteralCdfSpec extends IvmParitySpecBase("zoned-literal-cdf") with Cd
   it("uses the same absolute microsecond boundary during CREATE and incremental refresh of ordinary Delta tables") {
     sql("CREATE TABLE ordinary_events (k INT, observed_at TIMESTAMP) USING DELTA")
     sql("INSERT INTO ordinary_events VALUES (1, TIMESTAMP '2026-01-08T00:02:00.123456Z')")
-    val query = "SELECT k FROM ordinary_events WHERE observed_at < TIMESTAMP '2026-01-08T00:03:00.789123Z'"
+    val query = "SELECT k FROM ordinary_events WHERE observed_at < TIMESTAMP /* UTC */ '2026-01-08T00:03:00.789123Z'"
     sql(s"CREATE MATERIALIZED VIEW zone_sensitive REFRESH POLICY INCREMENTAL STRICT AS $query")
     assertMvCorrect("zone_sensitive", query)
     sql("""INSERT INTO ordinary_events VALUES

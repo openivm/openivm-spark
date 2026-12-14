@@ -121,8 +121,8 @@ private[spark] object SparkExpressionPrepass {
     "date_format"     -> Text
   )
 
-  private val offsetTimestampLiteral =
-    """(?is)TIMESTAMP(?:_LTZ)?\s*'[^']*[ T]\d{2}:\d{2}[^']*(?:Z|[+-]\d{2}(?::?\d{2})?)\s*'""".r
+  private val timestampLiteralType = """(?i)TIMESTAMP(?:_LTZ)?\b""".r
+  private val offsetTimestampText  = """(?is)(['"])[^'"]*[ T]\d{2}:\d{2}[^'"]*(?:Z|[+-]\d{2}(?::?\d{2})?)\s*\1""".r
 
   private val constantRegexFunctions = Set("regexp_replace", "trim", "lower", "concat", "coalesce", "nullif")
 
@@ -841,7 +841,13 @@ private[spark] object SparkExpressionPrepass {
       literal.dataType == TimestampType && literal.value != null && (for {
         start <- literal.origin.startIndex
         end   <- literal.origin.stopIndex
-      } yield offsetTimestampLiteral.pattern.matcher(sql.substring(start, end + 1)).matches()).contains(true)
+      } yield {
+        val kind = timestampLiteralType.pattern.matcher(sql).region(start, end + 1)
+        kind.lookingAt() && {
+          val text = SparkFunctionShimSql.skipTriviaForward(sql, kind.end(), end + 1)
+          offsetTimestampText.pattern.matcher(sql).region(text, end + 1).matches()
+        }
+      }).contains(true)
 
     def expressions(expr: Expression, scope: Int): Unit = expr match {
       case literal: Literal if hasExplicitOffset(literal) =>
@@ -1178,11 +1184,22 @@ private[spark] object SparkExpressionPrepass {
       seedLiterals.getOrElse(span, encodeMarker(span, expr, result, scope))
 
     def encodeMarker(span: Span, expr: Expression, result: ResultType, scope: Int): String = {
+      def share(spelling: String, inputs: Seq[String], rowLocal: => Boolean)(render: Seq[String] => String): String = {
+        val key = (scope, spelling, result, inputs.toVector)
+        encodedExpressions.get(key) match {
+          case Some((previous, existing)) if expr.semanticEquals(previous) => existing
+          case _ =>
+            val created = markers.encode(inputs, result, publicationHavingScope.contains(scope), rowLocal)(render)
+            encodedExpressions.update(key, expr -> created)
+            created
+        }
+      }
+
       expr match {
         case Literal(micros: Long, TimestampType) if result == Timestamp =>
           // DuckDB serializes its TIMESTAMP without a zone. Keep the Spark-parsed instant
           // so the restored comparison does not interpret it again in the session zone.
-          return markers.encode(Seq(s"CAST($micros AS BIGINT)"), Timestamp, rowLocal = true)(args =>
+          return share(s"timestamp_micros($micros)", Seq(s"CAST($micros AS BIGINT)"), rowLocal = true)(args =>
             s"timestamp_micros(${args.head})"
           )
         case _ =>
@@ -1204,25 +1221,13 @@ private[spark] object SparkExpressionPrepass {
         case trim: String2TrimExpression => trim.sql
         case _                           => sql.substring(span.start, span.end)
       }
-      val key = (scope, spelling, result, inputs.toVector)
-      encodedExpressions.get(key) match {
-        case Some((previous, existing)) if expr.semanticEquals(previous) => existing
-        case _ =>
-          val rowLocal = canTemplate(expr) && !expr.exists {
-            case function: UnresolvedFunction =>
-              val name = function.nameParts.head.toLowerCase(Locale.ROOT)
-              name == "unix_timestamp" || name == "raise_error"
-            case _ => false
-          }
-          val created = markers.encode(
-            inputs,
-            result,
-            publicationHaving = publicationHavingScope.contains(scope),
-            rowLocal = rowLocal
-          )(args => body(args))
-          encodedExpressions.update(key, expr -> created)
-          created
+      def rowLocal = canTemplate(expr) && !expr.exists {
+        case function: UnresolvedFunction =>
+          val name = function.nameParts.head.toLowerCase(Locale.ROOT)
+          name == "unix_timestamp" || name == "raise_error"
+        case _ => false
       }
+      share(spelling, inputs, rowLocal)(body)
     }
 
     // Native inputs retain their scalar/aggregate structure; only their Spark-specific descendants are opaque.
