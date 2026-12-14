@@ -7976,7 +7976,9 @@ case class RefreshMaterializedViewCommand(
         )
       // The physical projection includes any hidden grouping keys and counts.
       val unionGroup = unionGroups && feedRepairAllowed && (!meta.usesBackingDataTable ||
-        meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).exists(AppendOnlyProjection.hasUnionAll))
+        meta.properties
+          .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+          .exists(AppendOnlyProjection.hasUnionAll))
       val groupedWinner = meta.refreshType == RefreshTypeCode.AggregateGroup && !meta.queryHasJoin &&
         meta.sourceTables.size == 1 && meta.usesBackingDataTable && feedRepairAllowed &&
         meta.properties
@@ -10468,7 +10470,9 @@ case class RefreshMaterializedViewCommand(
                 val body = sql.substring(prefix.length).trim
                 val plan = AppendOnlyProjection.analyzeWithResolvedSources(spark, body, lockedInputs)
                 plan.filter(stableWindowSnapshot).exists { query =>
-                  val rows = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, query)
+                  val ranked = if (groupRepairEnabled) UnionKeyLookups.ranked(query) else None
+                  if (ranked.isDefined) profile.appendStep("window_union_rank_lookup", "", 0L)
+                  val rows = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, ranked.getOrElse(query))
                   sourceSnapshotTempViews += snapshot
                   rows.createOrReplaceTempView(snapshot)
                   logSkippedStmt(idx, "window_snapshot_bound")

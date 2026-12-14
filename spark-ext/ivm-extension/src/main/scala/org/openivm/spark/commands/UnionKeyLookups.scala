@@ -1,7 +1,9 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.CollectList
+import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectList, First}
+import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
+import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, InlineCTE}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical._
 import scala.util.control.NonFatal
@@ -34,20 +36,26 @@ private[commands] object UnionKeyLookups extends PredicateHelper {
     require(keys.nonEmpty && keys.forall(k => CdfNetChangeGrouping.lossless(k.dataType)))
     val bySource = branches.map(p => source(p.child).get -> p).toMap
     require(bySource.size == branches.size && lookups.map(l => source(l.input).get).toSet == bySource.keySet)
+    lookups.foreach { lookup =>
+      val branch = bySource(source(lookup.input).get)
+      require(lookup.keys.size == keys.size && branch.child.sameResult(lookup.input))
+      val binding = AttributeMap(branch.child.output.zip(lookup.input.output))
+      keys.zip(branch.projectList).foreach { case (k, e) =>
+        val value    = lookup.keys(k)
+        val expected = strip(e).transform { case a: Attribute => binding(a) }
+        require(value.dataType == k.dataType && value.semanticEquals(expected))
+      }
+    }
+    combine(keys, lookups, unique = false)
+  }
+
+  private def combine(keys: Seq[Attribute], lookups: Seq[Lookup], unique: Boolean): LogicalPlan = {
     val structs = lookups.map { lookup =>
       val fields = lookup.payload.zipWithIndex.flatMap { case (a, i) => Seq(Literal(s"v$i"), a) }
       CreateNamedStruct(if (fields.isEmpty) Seq(Literal("present"), Literal(true)) else fields)
     }
     val input = Union(lookups.zipWithIndex.map { case (lookup, i) =>
-      val branch = bySource(source(lookup.input).get)
-      require(lookup.keys.size == keys.size && branch.child.sameResult(lookup.input))
-      val binding = AttributeMap(branch.child.output.zip(lookup.input.output))
-      val actual = keys.zip(branch.projectList).map { case (k, e) =>
-        val value    = lookup.keys(k)
-        val expected = strip(e).transform { case a: Attribute => binding(a) }
-        require(value.dataType == k.dataType && value.semanticEquals(expected))
-        Alias(value, k.name)()
-      }
+      val actual  = keys.map(k => Alias(lookup.keys(k), k.name)())
       val matched = actual.map(a => IsNotNull(a.child): Expression).reduce(And(_, _))
       val payload = structs.zipWithIndex.map { case (struct, j) =>
         val value = if (i == j) CaseWhen(Seq(matched -> struct)) else Literal.create(null, struct.dataType)
@@ -55,12 +63,21 @@ private[commands] object UnionKeyLookups extends PredicateHelper {
       }
       Project(actual ++ payload, lookup.input)
     })
-    val by       = input.output.take(keys.size)
-    val bags     = input.output.drop(keys.size).map(c => Alias(CollectList(c).toAggregateExpression(), c.name)())
-    val grouped  = Aggregate(by, by ++ bags, input)
-    val elements = structs.zipWithIndex.map { case (s, i) => AttributeReference(s"_row$i", s.dataType, true)() }
-    val expanded = bags.zip(elements).foldLeft[LogicalPlan](grouped) { case (plan, (bag, element)) =>
-      Generate(Explode(bag.toAttribute), Nil, true, None, Seq(element), plan)
+    val by      = input.output.take(keys.size)
+    val payload = input.output.drop(keys.size)
+    val (expanded, elements) = if (unique) {
+      // Each source contributes at most one row per key. A struct keeps NULL fields
+      // together, and a missing source contributes a null struct.
+      val values = payload.map(c => Alias(First(c, ignoreNulls = true).toAggregateExpression(), c.name)())
+      Aggregate(by, by ++ values, input) -> values.map(_.toAttribute)
+    } else {
+      val bags    = payload.map(c => Alias(CollectList(c).toAggregateExpression(), c.name)())
+      val grouped = Aggregate(by, by ++ bags, input)
+      val rows    = structs.zipWithIndex.map { case (s, i) => AttributeReference(s"_row$i", s.dataType, true)() }
+      val plan = bags.zip(rows).foldLeft[LogicalPlan](grouped) { case (child, (bag, element)) =>
+        Generate(Explode(bag.toAttribute), Nil, true, None, Seq(element), child)
+      }
+      plan -> rows
     }
     def restore(attr: Attribute, value: Expression): NamedExpression =
       Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier, explicitMetadata = Some(attr.metadata))
@@ -74,10 +91,10 @@ private[commands] object UnionKeyLookups extends PredicateHelper {
       plan: LogicalPlan,
       needed: AttributeSet,
       pending: Seq[Lookup],
-      source: LogicalPlan => Option[String]
+      source: Option[LogicalPlan => Option[String]]
   ): LogicalPlan = plan match {
     case alias: SubqueryAlias => fuse(alias.child, needed, pending, source)
-    case j: Join if j.joinType == LeftOuter && source(j.right).nonEmpty && j.hint == JoinHint.NONE =>
+    case j: Join if j.joinType == LeftOuter && source.forall(_(j.right).nonEmpty) && j.hint == JoinHint.NONE =>
       def pair(left: Expression, right: Expression): Option[(Attribute, Expression)] = left match {
         case a: Attribute if j.left.outputSet.contains(a) =>
           right match {
@@ -100,16 +117,84 @@ private[commands] object UnionKeyLookups extends PredicateHelper {
       )
       val child = fuse(p.child, p.references, rebound, source)
       Project(p.projectList ++ pending.flatMap(_.payload.map(_.withNullability(true))), child)
-    case d: Distinct => group(d, pending, source)
-    case _           => throw new IllegalArgumentException("Expected a left join over a union")
+    case d: Distinct if source.isDefined => group(d, pending, source.get)
+    case a: Aggregate if source.isEmpty  => rankGroup(a, pending)
+    case _                               => throw new IllegalArgumentException("Expected a left join over a union")
   }
+
+  // A grouped UNION of rank-one keys followed by lookups of those same ranks.
+  // Match by logical input and attribute position, never by column spelling.
+  private def rankGroup(grouped: Aggregate, lookups: Seq[Lookup]): LogicalPlan = {
+    def sameColumns(xs: Seq[Expression], ys: Seq[Attribute]): Boolean =
+      xs.size == ys.size && xs.zip(ys).forall { case (x, y) => strip(x).semanticEquals(y) }
+
+    val keys = grouped.output
+    require(keys.nonEmpty && keys.forall(k => CdfNetChangeGrouping.lossless(k.dataType)))
+    val branches = grouped.child match {
+      case Project(projections, union: Union) if sameColumns(projections, union.output) => arms(union)
+      case union: Union                                                                 => arms(union)
+      case _ => throw new IllegalArgumentException("Expected a grouped key union")
+    }
+    require(sameColumns(grouped.groupingExpressions, grouped.child.output))
+    require(sameColumns(grouped.aggregateExpressions, grouped.child.output))
+    require(branches.size == lookups.size && branches.size > 1)
+    branches.zip(lookups).foreach { case (branch, lookup) =>
+      require(sameRankKeys(keys, branch, lookup))
+    }
+    combine(keys, lookups, unique = true)
+  }
+
+  private def sameRankKeys(keys: Seq[Attribute], branch: Project, lookup: Lookup): Boolean = lookup.input match {
+    case right @ Project(columns, picked @ Filter(condition, Project(fields, w: Window)))
+        if columns.forall(AppendOnlyProjection.rowLocal) && branch.child.sameResult(picked) =>
+      val before = AttributeMap(picked.output.zip(fields.map(strip)))
+      val isWinner = w.windowExpressions match {
+        case Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)) =>
+          WindowRankOne.oneRankAttribute(condition).exists(rn => before(rn).semanticEquals(a.toAttribute))
+        case _ => false
+      }
+      val binding = AttributeMap(branch.child.output.zip(picked.output))
+      val attrs   = AttributeMap(right.output.zip(columns.map(strip)))
+      // One candidate per full partition, even if the order contains ties. The
+      // UNION consumes only partition keys, so it cannot observe who won a tie.
+      isWinner && lookup.keys.size == keys.size && branch.projectList.size == keys.size &&
+      w.partitionSpec.size == keys.size && {
+        val ranked = keys.zip(branch.projectList).map { case (key, expr) =>
+          (lookup.keys(key), strip(expr)) match {
+            case (matched: Attribute, input: Attribute) =>
+              val attr = binding(input)
+              require(key.dataType == attr.dataType && attrs(matched).semanticEquals(attr))
+              before(attr)
+            case _ => throw new IllegalArgumentException("Expected a direct rank partition key")
+          }
+        }
+        w.partitionSpec.forall(k => ranked.exists(_.semanticEquals(k)))
+      }
+    case _ => false
+  }
+
+  def ranked(root: LogicalPlan): Option[LogicalPlan] = try {
+    if (!root.exists(_.isInstanceOf[Union]) || !root.exists(_.isInstanceOf[Aggregate])) return None
+    val plan  = CollapseProject(EliminateSubqueryAliases(InlineCTE(alwaysInline = true)(root)))
+    var fused = false
+    val result = plan.transformDown {
+      case j: Join if j.joinType == LeftOuter =>
+        try {
+          val next = fuse(j, j.outputSet, Nil, None)
+          require(next.resolved && next.output == j.output)
+          fused = true
+          next
+        } catch { case NonFatal(_) => j }
+    }
+    Option(result).filter(p => fused && p.resolved && p.schema == root.schema)
+  } catch { case NonFatal(_) => None }
 
   def rewrite(root: LogicalPlan, source: LogicalPlan => Option[String]): Option[LogicalPlan] = {
     def walk(plan: LogicalPlan, needed: AttributeSet): Option[LogicalPlan] = plan match {
       case p: Project           => walk(p.child, p.references).map(child => p.copy(child = child))
       case alias: SubqueryAlias => walk(alias.child, needed)
       case j: Join if j.joinType == LeftOuter =>
-        try Some(fuse(j, needed, Nil, source))
+        try Some(fuse(j, needed, Nil, Some(source)))
         catch { case NonFatal(_) => walk(j.left, needed ++ j.references).map(child => j.copy(left = child)) }
       case _ => None
     }

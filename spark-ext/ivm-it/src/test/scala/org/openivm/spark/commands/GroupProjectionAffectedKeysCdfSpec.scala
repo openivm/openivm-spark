@@ -9,6 +9,35 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
 
+  it("shares the ranked inputs of a grouped key union only when each lookup returns at most one row") {
+    sql("CREATE TABLE scores(id INT, region INT, ts INT, v STRING) USING DELTA")
+    sql("CREATE TABLE tiers(id INT, region INT, ts INT, v STRING) USING DELTA")
+    sql("INSERT INTO scores VALUES (1,1,1,'first'), (1,1,2,NULL), (2,1,1,'only'), (NULL,1,1,'hidden')")
+    sql("INSERT INTO tiers VALUES (1,1,1,'a'), (1,2,2,'b'), (NULL,1,2,'ignored')")
+    def ranked(table: String): String =
+      s"""SELECT id AS k, region AS r, v AS value FROM (
+         | SELECT id,region,v,ROW_NUMBER() OVER (PARTITION BY id,region ORDER BY ts DESC) AS rn FROM $table
+         |) ranked WHERE rn = 1""".stripMargin
+    val q = s"""WITH a AS (${ranked("scores")}), b AS (${ranked("tiers")}),
+        | labels AS (SELECT k,r FROM a UNION ALL SELECT k,r FROM b),
+        | keys AS (SELECT k AS x,r AS y FROM labels GROUP BY k,r)
+        | SELECT k.x, k.y, a.value AS score, b.value AS tier
+        | FROM keys k LEFT JOIN a ON a.k=k.x AND a.r=k.y LEFT JOIN b ON k.x=b.k AND k.y=b.r""".stripMargin
+    def plan(query: String) = UnionKeyLookups.ranked(spark.sql(query).queryExecution.analyzed)
+    def check(): Unit = {
+      val fused = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan(q).get)
+      fused.collect().toSeq should contain theSameElementsAs spark.sql(q).collect().toSeq
+    }
+    check()
+    sql("UPDATE scores SET id=3 WHERE ts=2")
+    sql("DELETE FROM tiers WHERE region=1")
+    check()
+    plan(q.replace("rn = 1", "rn <= 2")) shouldBe None
+    plan(q.replace("k.x=b.k", "k.x <=> b.k")) shouldBe None
+    plan(q.replace("k.y=b.r", "k.y=1")) shouldBe None
+    plan(q.replace("SELECT k,r FROM b", "SELECT k,r FROM a")) shouldBe None
+  }
+
   it("joins a distinct key union to each locked input once and preserves its bag of matches") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE offers(k INT, tag STRING, v INT) USING DELTA")
