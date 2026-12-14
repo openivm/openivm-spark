@@ -6571,9 +6571,18 @@ case class RefreshMaterializedViewCommand(
             source -> verdict
           }
 
+      lazy val groupRepairEnabled =
+        spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
+      lazy val bindSnapshotFiles =
+        (meta.refreshType == RefreshTypeCode.WindowPartition && FeatureGate.windowSnapshotCacheEnabled(spark)) ||
+          (meta.refreshType == RefreshTypeCode.GroupRecompute && groupRepairEnabled)
       lazy val lockedInputs =
         if (layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty && !forcedFull)
-          resolvedCdf.iterator.map { case (source, input) => source -> input.rows }.toMap
+          resolvedCdf.iterator.map { case (source, input) =>
+            val rows = if (bindSnapshotFiles) LockedDeltaScan.bind(input) else input.rows
+            if (rows ne input.rows) profile.appendStep("locked_snapshot_files", "", 0L)
+            source -> rows
+          }.toMap
         else Map.empty[String, DataFrame]
       lazy val originalAnalyzed =
         if (lockedInputs.isEmpty || SparkTimeTravelSql.hasSnapshotPin(meta.querySql))
@@ -6871,9 +6880,6 @@ case class RefreshMaterializedViewCommand(
         spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.appendPublicAggregate.enabled", false) &&
           publicAggregateCascade && preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
           executionSnapshotPinsByQualified.isEmpty && targetHasCdf
-
-      lazy val groupRepairEnabled =
-        spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
 
       // Row-local UNION ALL branches preserve inserts from each input.
       // Appends to one side of an outer join can retract NULL-padded input rows.
@@ -7797,9 +7803,9 @@ case class RefreshMaterializedViewCommand(
       // Reuse resolved schema inputs for analysis only. A direct Delta source
       // is never a locked dependency: replace every such leaf with its bounded
       // change feed or its verified end-version snapshot before reading it.
-      lazy val projectionInputs = currentSourceRelations.filter { case (source, df) =>
-        lockedInputs.contains(source) || !df.queryExecution.analyzed.exists(_.isInstanceOf[View])
-      }
+      lazy val projectionInputs = currentSourceRelations.filterNot { case (_, df) =>
+        df.queryExecution.analyzed.exists(_.isInstanceOf[View])
+      } ++ lockedInputs
       def analyzeForRepair(sql: String): LogicalPlan = {
         val known =
           if (canBindCdf && projectionInputs.nonEmpty && !SparkTimeTravelSql.hasSnapshotPin(sql))
