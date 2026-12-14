@@ -39,6 +39,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   MergeIntoTable,
   Offset,
   Sort,
+  SubqueryAlias,
   Tail,
   View
 }
@@ -5820,8 +5821,11 @@ case class RefreshMaterializedViewCommand(
             throw new IllegalStateException(
               s"Materialized view ${sqlIdent(name)} is not the registered live target: ${ownership.reason}"
             )
-          val key  = MaterializedViewLifecycle.QueryHashKey
-          val path = if (ownership.resolvedDelta.isDefined) "direct_delta" else "catalog"
+          val key = MaterializedViewLifecycle.QueryHashKey
+          val path =
+            if (ownership.resolvedDelta.isDefined) "direct_delta"
+            else if (ownership.resolvedViewHash.isDefined) "public_view"
+            else "catalog"
           val liveHash = profile.timeObservedStep("guard_query_hash", s"resolution=$path") {
             MaterializedViewLifecycle.liveQueryHash(spark, name, ownership)
           }
@@ -13706,7 +13710,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       dataTableId: Option[String],
       reason: String,
       publicPresent: Boolean,
-      resolvedDelta: Option[DeltaTableV2]
+      resolvedDelta: Option[DeltaTableV2],
+      resolvedViewHash: Option[String]
   ) {
     def owned: Boolean = publicOwned && dataOwned
   }
@@ -13733,8 +13738,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       snapshot.metadata.configuration.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true"))
     val ident = sqlIdent(name)
     // A named Delta V2 table resolution proves table presence and supplies the
-    // same properties as SHOW TBLPROPERTIES. Views still need their backing
-    // plan inspected and their public properties read independently.
+    // same properties as SHOW TBLPROPERTIES. For a public view, inspect both
+    // its own descriptor and the underlying Delta relation from the same plan.
     val directDelta =
       if (reuseResolution && dataOwned && !meta.usesBackingDataTable) {
         val parts = spark.sessionState.sqlParser.parseMultipartIdentifier(ident)
@@ -13753,19 +13758,31 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     def qualified(path: Path): java.net.URI =
       path.getFileSystem(hadoopConf).makeQualified(path).toUri.normalize()
     val registeredData = qualified(new Path(meta.location))
+    lazy val analyzed =
+      try Some(spark.table(ident).queryExecution.analyzed)
+      catch { case _: AnalysisException => None }
     val publicOwned = dataOwned && publicExists && {
       directDelta match {
         case Some(table) => qualified(table.deltaLog.dataPath) == registeredData
         case None =>
-          val analyzed =
-            try Some(spark.table(ident).queryExecution.analyzed)
-            catch { case _: AnalysisException => None }
           analyzed.exists { plan =>
             plan.exists(_.isInstanceOf[View]) == meta.usesBackingDataTable &&
             DeltaTableVersion.deltaLogFromPlan(plan).exists(log => qualified(log.dataPath) == registeredData)
           }
       }
     }
+    // Never use properties from a child view or from the backing Delta table.
+    // Unknown wrappers, temporary views and missing hashes retain SHOW TBLPROPERTIES.
+    val viewHash =
+      if (reuseResolution && publicOwned && meta.usesBackingDataTable)
+        analyzed.flatMap {
+          case SubqueryAlias(_, v: View)
+              if !v.isTempView &&
+                v.desc.identifier.catalog.forall(_ == "spark_catalog") =>
+            v.desc.properties.get(QueryHashKey)
+          case _ => None
+        }
+      else None
     val expectedObject =
       if (meta.usesBackingDataTable) "the public view over its backing table" else "its materialized table"
     val reason =
@@ -13782,19 +13799,20 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       dataTableId,
       reason,
       publicExists,
-      directDelta.filter(_ => publicOwned)
+      directDelta.filter(_ => publicOwned),
+      viewHash
     )
   }
 
   val QueryHashKey = "dbt.fabricspark.materialized_view.query_hash"
 
   def liveQueryHash(spark: SparkSession, name: TableIdentifier, ownership: LiveOwnership): Option[String] =
-    ownership.resolvedDelta match {
-      case Some(table) =>
-        val properties = Option(table.properties().get(QueryHashKey)).map(QueryHashKey -> _).toMap
-        spark.sessionState.conf.redactOptions(properties).get(QueryHashKey)
-      case None => showLiveQueryHash(spark, name)
-    }
+    if (ownership.resolvedDelta.isDefined || ownership.resolvedViewHash.isDefined) {
+      val hash = ownership.resolvedViewHash.orElse(
+        ownership.resolvedDelta.flatMap(table => Option(table.properties().get(QueryHashKey)))
+      )
+      spark.sessionState.conf.redactOptions(hash.map(QueryHashKey -> _).toMap).get(QueryHashKey)
+    } else showLiveQueryHash(spark, name)
 
   private def showLiveQueryHash(spark: SparkSession, name: TableIdentifier): Option[String] = {
     val rows = spark.sql(s"SHOW TBLPROPERTIES ${MvCommandHelper.sqlIdent(name)} ('$QueryHashKey')").collect()

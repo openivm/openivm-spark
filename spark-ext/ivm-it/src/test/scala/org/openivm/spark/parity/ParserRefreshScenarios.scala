@@ -461,6 +461,12 @@ abstract class ParserRefreshScenarios extends IvmParitySpecBase("parser-refresh"
         meta.usesBackingDataTable shouldBe true
         val version = io.delta.tables.DeltaTable.forPath(spark, meta.location).history(1).head().getLong(0)
         eligibility(target).getString(0) shouldBe "eligible"
+        val other = spark.newSession()
+        other.sql(s"ALTER VIEW default.ensure_mv_p16 SET TBLPROPERTIES ('$key'='changed')").collect()
+        decline(target, "query_hash_policy")
+        intercept[Exception](guarded(target))
+        other.sql(s"ALTER VIEW default.ensure_mv_p16 SET TBLPROPERTIES ('$key'='$hash')").collect()
+        eligibility(target).getString(0) shouldBe "eligible"
         sql("DROP VIEW default.ensure_mv_p16")
         decline(target, "public_relation_missing")
         MvCatalog.upsert(
