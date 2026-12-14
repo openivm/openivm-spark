@@ -119,7 +119,7 @@ class SiteExporter:
                                 "--output", f"/work/out/{role}.png", "--receipt", f"/work/out/{role}.json",
                                 capture=False, timeout=600)
         finally:
-            self.docker.remove(name)
+            self.docker.discard("container", name)
         return verified_exports(out, comparison, report["parquet_sha256"], etag)
 
     def _await(self, origin: str, name: str) -> None:

@@ -1,4 +1,8 @@
 name: ivm-bench
+# PR events that never measure carry a fixed name, so the CLI does not treat them as a newer run.
+run-name: >-
+  ${{ (github.event.action == 'closed' || github.event.action == 'edited' && !github.event.changes.base.ref.from) &&
+  'ivm-bench: PR metadata event, not measured' || github.event.pull_request.title || github.workflow }}
 
 # Thin wrapper: every stage runs one `ivm-bench` CLI command (tools/ivm-bench) inside the pinned devcontainer.
 # Only the measure job uses the benchmark runner pool; credentials reach only the stage that needs them.
@@ -6,13 +10,14 @@ name: ivm-bench
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, closed]
   schedule:
     - cron: '43 2 * * *'
   workflow_dispatch: # Retention only, on main.
 
 concurrency:
   # A title or body edit gets its own group, so it neither runs nor cancels an active measurement.
+  # Closing, draft conversion, a retarget or a new head joins the PR's group and cancels it.
   group: ivm-bench-${{ github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -27,7 +32,7 @@ jobs:
     name: Resolve revisions
     if: >-
       github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
-      github.repository == 'openivm/openivm-spark' && !github.event.pull_request.draft &&
+      github.repository == 'openivm/openivm-spark' && !github.event.pull_request.draft && github.event.action != 'closed' &&
       (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -211,13 +216,13 @@ jobs:
         run: npx --no-install nx run ivm-bench:publish-images
 
   delivery:
-    # A skipped metadata edit must not stand in for the report-delivery check.
+    # A skipped event that never measures must not stand in for the report-delivery check.
     name: >-
-      ${{ github.event.action == 'edited' && !github.event.changes.base.ref.from &&
-      'ivm-bench report delivery (metadata edit)' || 'ivm-bench report delivery' }}
+      ${{ (github.event.action == 'closed' || github.event.action == 'edited' && !github.event.changes.base.ref.from) &&
+      'ivm-bench report delivery (not measured)' || 'ivm-bench report delivery' }}
     if: >-
       always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
-      github.repository == 'openivm/openivm-spark' && !github.event.pull_request.draft &&
+      github.repository == 'openivm/openivm-spark' && !github.event.pull_request.draft && github.event.action != 'closed' &&
       (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
     needs: [resolve, measure, report, snapshot, render, images]
     concurrency:

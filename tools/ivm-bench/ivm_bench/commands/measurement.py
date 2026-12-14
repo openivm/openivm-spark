@@ -64,11 +64,11 @@ def metadata(workspace: Workspace) -> RunMetadata:
 
 def measure(workspace: Workspace, comparison: Comparison) -> RunLayout:
     """One paired measurement; the machine is released whether it succeeds, fails or is cancelled."""
-    layout = workspace.save_comparison(comparison)
-    if workspace.actions:
-        workspace.actions.output("comparison", comparison.id)
     harness = PairedHarness(Docker(), workspace.work_dir)
     with harness.exclusive():
+        layout = workspace.save_comparison(comparison)
+        if workspace.actions:
+            workspace.actions.output("comparison", comparison.id)
         try:
             harness.measure(comparison, metadata(workspace), layout)
         except BaseException:

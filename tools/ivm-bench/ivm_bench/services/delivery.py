@@ -9,6 +9,8 @@ from ivm_bench.domain.errors import IvmBenchError, require
 from ivm_bench.services.markdown import COMMENT_LIMIT, MARKER
 
 BOT = "github-actions[bot]"
+# The workflow's run-name for PR events that never measure (metadata edits, closing); they supersede nothing.
+NOT_MEASURED = "ivm-bench: PR metadata event, not measured"
 STAMP = re.compile(r"<!-- run:([1-9][0-9]*) attempt:([1-9][0-9]*) head:([a-f0-9]{40}) -->")
 
 
@@ -44,7 +46,8 @@ class CommentDelivery:
         runs = self.api.get(f"actions/workflows/{identity['workflow_id']}/runs"
                             f"?event=pull_request&head_sha={self.head}&per_page=100")
         require(not any(item["id"] > self.run and item["head_branch"] == info["head"]["ref"]
-                        for item in runs["workflow_runs"]), "A newer workflow run exists for this PR head")
+                        and item["display_title"] != NOT_MEASURED for item in runs["workflow_runs"]),
+                "A newer workflow run exists for this PR head")
 
     def deliver(self, body: str, measured_attempt: int) -> str:
         require(1 <= measured_attempt <= self.attempt and stamp(body) == (self.run, measured_attempt, self.head),

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ivm_bench.adapters import process
 from ivm_bench.domain.comparison import Pin, is_sha
-from ivm_bench.domain.errors import require
+from ivm_bench.domain.errors import IvmBenchError, require
 
 # Checkouts are created by other users in containers; trust them for read-only queries.
 SAFE = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
@@ -30,6 +30,13 @@ class Git:
     def is_clean(self) -> bool:
         return self._run("status", "--porcelain", "--untracked-files=all") == ""
 
+    def _intact(self, commit: str) -> bool:
+        """An interrupted fetch leaves an unborn or broken repository; treat it as stale, never fatal."""
+        try:
+            return self.head() == commit and self.is_clean()
+        except IvmBenchError:
+            return False
+
     def remote_branch(self, url: str, branch: str) -> str:
         line = self._run("ls-remote", "--", url, f"refs/heads/{branch}", timeout=60)
         sha = line.split("\t", 1)[0]
@@ -40,7 +47,7 @@ class Git:
     def checkout(cls, pin: Pin, path: Path) -> "Git":
         """A shallow, detached, clean checkout of exactly pin.commit, reused when still intact."""
         repo = cls(path)
-        if (path / ".git").is_dir() and repo.head() == pin.commit and repo.is_clean():
+        if (path / ".git").is_dir() and repo._intact(pin.commit):
             return repo
         if path.exists():
             shutil.rmtree(path)
