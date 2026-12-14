@@ -7964,16 +7964,13 @@ case class RefreshMaterializedViewCommand(
             meta.location,
             meta.usesBackingDataTable,
             batchInsertOnly,
-            input =>
-              cdfChangeBatches.size == 1 &&
-                DistinctPresence.disjointInserts(input, cdfChangeBatches.head, meta.properties),
             changedRows
           )
         }
         if (direct.nonEmpty) {
           if (meta.usesBackingDataTable) profile.appendStep("counted_distinct_projection", "direct_cdf", 0L)
-          val (step, write) = direct.get
-          return applyBoundedCdf(cdfChangeBatches, step)(write())
+          val step = if (meta.usesBackingDataTable) "cdf_distinct_count_merge" else "cdf_distinct_union_append"
+          return applyBoundedCdf(cdfChangeBatches, step)(direct.get())
         }
       }
       lazy val unlockedInputs = {

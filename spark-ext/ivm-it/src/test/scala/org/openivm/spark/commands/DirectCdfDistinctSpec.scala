@@ -5,40 +5,9 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.databricks.delta.stats.collect"      -> "true",
     FeatureGate.ProfileRefreshKey               -> "true",
     DistinctPresence.SignedProjectionEnabledKey -> "true"
   )
-  it("appends distinct counts for a disjoint timestamp and merges ties, nulls and moved rows") {
-    val policy = "REFRESH POLICY INCREMENTAL STRICT"
-    sql(
-      "CREATE TABLE timed_events(id INT, k STRING, dt TIMESTAMP) USING DELTA TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='3')"
-    )
-    sql("INSERT INTO timed_events VALUES (1, 'a', TIMESTAMP '2024-01-01 01:00:00.001001')")
-    val query = "SELECT DISTINCT k, dt FROM timed_events"
-    sql(s"CREATE MATERIALIZED VIEW timed_keys $policy AS $query")
-    def check(): Unit = {
-      refreshMv("timed_keys")
-      assertMvCorrect("timed_keys", query)
-    }
-    sql(
-      """INSERT INTO timed_events VALUES
-        |(2, 'b', TIMESTAMP '2024-01-02 01:00:00.001999'), (3, 'b', TIMESTAMP '2024-01-02 01:00:00.001999')""".stripMargin
-    )
-    check()
-    sql("INSERT INTO timed_events VALUES (4, 'b', TIMESTAMP '2024-01-02 01:00:00.001999')")
-    check()
-    sql("INSERT INTO timed_events VALUES (5, NULL, NULL), (6, 'z', TIMESTAMP '2024-01-03 01:00:00')")
-    check()
-    sql("DELETE FROM timed_events WHERE id IN (2, 4)")
-    check()
-    sql("UPDATE timed_events SET dt=NULL WHERE id=3")
-    check()
-    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("timed_keys")).map(_.stepName)
-    steps.count(_ == "cdf_distinct_disjoint_append") shouldBe 1
-    steps.count(_ == "cdf_distinct_count_merge") shouldBe 4
-  }
-
   it("counts signed projection rows and appends only new UNION members") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE events (id INT, k STRING, x INT) USING DELTA")

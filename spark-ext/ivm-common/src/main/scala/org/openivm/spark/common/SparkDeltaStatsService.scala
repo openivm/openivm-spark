@@ -187,7 +187,7 @@ object SparkDeltaStatsService {
   private def catalogTableStats(spark: SparkSession, identifier: TableIdentifier) =
     spark.sessionState.catalog.getTableMetadata(identifier).stats
 
-  private[spark] def fileStat(file: AddFile): FileStat = {
+  private def fileStat(file: AddFile): FileStat = {
     val stats         = parseDeltaStats(file.stats)
     val dvCardinality = Option(file.deletionVector).map(_.cardinality).getOrElse(0L)
     FileStat(
