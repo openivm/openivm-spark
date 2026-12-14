@@ -8034,7 +8034,16 @@ case class RefreshMaterializedViewCommand(
                 // Keep wide sets relational. The same changed keys restrict the
                 // current input and drive one atomic delete/insert.
                 return applyBoundedCdf(cdfChangeBatches, if (keyedFeed) strategy + "_merge" else strategy) {
-                  WindowActiveKeys.replaceKeys(groupTarget, keys, UnionRepairKeys.restrict(current, keys))
+                  // With deletion vectors Delta re-tests the null-safe ON condition
+                  // on null-padded outer rows. An unmatched all-NULL delete marker
+                  // can then appear matched and fail its insert-clause check.
+                  val overrides =
+                    if (keys.schema.forall(_.nullable))
+                      Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+                    else Map.empty[String, String]
+                  withSessionConf(spark, overrides) {
+                    WindowActiveKeys.replaceKeys(groupTarget, keys, UnionRepairKeys.restrict(current, keys))
+                  }
                 }
             }
         }

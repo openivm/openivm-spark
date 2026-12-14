@@ -102,6 +102,8 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql("DELETE FROM recent_events WHERE k IS NULL")
     check("union_rank_keys")
     sql("INSERT INTO archive_events SELECT CAST(id AS STRING),5,'new' FROM range(1100)")
+    // The change list contains a NULL key that no longer has a stored row.
+    sql("INSERT INTO archive_events VALUES (NULL,6,'reappeared')")
     sql("DELETE FROM recent_events WHERE k='a'")
     check("union_rank_keys_merge")
   }
