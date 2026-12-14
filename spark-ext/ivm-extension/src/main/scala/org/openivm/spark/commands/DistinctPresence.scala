@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import io.delta.tables.DeltaTable
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Union}
 import org.apache.spark.sql.functions.{coalesce, col, count, lit, raise_error, sum, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 
@@ -28,42 +28,18 @@ private[commands] object DistinctPresence {
       insertOnly: Boolean,
       read: String => DataFrame
   ): Option[() => Unit] = try {
-    val plan = InlineCTE(alwaysInline = true)(query)
-    if (
-      MvDeterminism.varyingExpressions(plan).nonEmpty ||
-      plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-    ) return None
+    val plan  = InlineCTE(alwaysInline = true)(query)
     val input = AppendOnlyProjection.distinctInput(plan).getOrElse(return None)
-    if (input.exists(_.isInstanceOf[Generate]) || (!counted && !input.exists(_.isInstanceOf[Union]))) return None
-    val names = input.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
-    if (
-      names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
-      !input.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
-    ) return None
+    if (!counted && !input.exists(_.isInstanceOf[Union])) return None
     val target = spark.read.format("delta").load(path)
     if (counted) {
       if (!matchesBackingSchema(input.schema, target.schema)) return None
     } else if (target.schema.fields.map(f => f.name -> f.dataType).toSeq != input.output.map(a => a.name -> a.dataType))
       return None
 
-    def changes(source: String): DataFrame = {
-      val rows = read(source)
-      val kind = col("_change_type")
-      rows.withColumn(
-        SignColumn,
-        when(kind.isin("insert", "update_postimage"), lit(1))
-          .when(kind.isin("delete", "update_preimage"), lit(-1))
-          .otherwise(raise_error(lit("Unexpected CDF row in DISTINCT refresh")))
-      )
-    }
-    val signed = AppendOnlyProjection
-      .signedProjection(spark, input, sources, requireLosslessInput = false, Some(changes))
-      .getOrElse(return None)
-    val keys = input.output.map(a => quote(a.name))
-    val net = signed
-      .groupBy(keys.map(col): _*)
-      .agg(sum(col(SignColumn)).as(SignColumn))
-      .filter(col(SignColumn).isNull || col(SignColumn) =!= 0)
+    val signed   = NetProjection.signed(spark, input, sources, read).getOrElse(return None)
+    val keys     = input.output.map(a => quote(a.name))
+    lazy val net = NetProjection.consolidated(signed)
     if (counted) Some(() => {
       val matchKeys = keys.map(k => col(s"v.$k").eqNullSafe(col(s"d.$k"))).reduce(_ && _)
       val count     = col(s"v.$CountColumn")

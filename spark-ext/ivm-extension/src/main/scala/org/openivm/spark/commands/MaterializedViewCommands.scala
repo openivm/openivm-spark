@@ -7693,6 +7693,30 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
+      // The CDF can contain retractions even when the projected bag only grows.
+      if (
+        meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
+        !meta.usesBackingDataTable && !filteredBackingCascade && meta.sourceTables.size == 1 &&
+        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false) &&
+        cdfChangeBatches.size == 1 && changeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
+        !batchInsertOnly && cdfAppendAllowed && wrapperResets.isEmpty && meta.lastVersion >= 0L
+      ) {
+        val batch = cdfChangeBatches.head
+        val net = profile.timeStep("projection_cdf_analysis") {
+          NetProjection.changes(
+            spark,
+            originalAnalyzed,
+            batch.baseTable,
+            meta.location,
+            cdfRows(spark, batch.baseTable, Seq(batch))
+          )
+        }
+        if (net.nonEmpty)
+          return applyBoundedCdf(cdfChangeBatches, "projection_cdf_net") {
+            NetProjection.write(net.get, sqlIdent(name), meta.location, meta.lastVersion)
+          }
+      }
+
       val unionCdfAppend =
         if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false)) {
           def refused(reason: String): Option[DataFrame] = {
@@ -7844,7 +7868,8 @@ case class RefreshMaterializedViewCommand(
       // affected-row program for each occurrence of each UNION input.
       lazy val compiledUnion = groupRepairEnabled && AppendOnlyProjection.hasUnionAll(meta.querySql) &&
         wrapperResets.isEmpty && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
-      val groupedWindow = meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable && compiledUnion
+      val groupedWindow =
+        meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable && compiledUnion
       val unionLookup = meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin &&
         lockedUpstreams.isEmpty && compiledUnion
       if (
@@ -7887,27 +7912,9 @@ case class RefreshMaterializedViewCommand(
         repair match {
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
           case Right((keys, replacement)) =>
-            val suffix   = UUID.randomUUID().toString.replace("-", "_")
-            val affected = s"openivm_group_keys_$suffix"
-            val current  = s"openivm_group_rows_$suffix"
-            try {
-              keys.createOrReplaceTempView(affected)
-              replacement.createOrReplaceTempView(current)
-              val merge = WindowActiveKeys.keyedReplaceMerge(
-                groupTarget,
-                replacement.schema,
-                keys.schema,
-                s"SELECT * FROM ${quoteCol(current)}",
-                affected,
-                keys.columns.toSeq
-              )
-              profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
-              return applyBoundedCdf(cdfChangeBatches, strategy) {
-                spark.sql(merge).collect()
-              }
-            } finally {
-              spark.catalog.dropTempView(current)
-              spark.catalog.dropTempView(affected)
+            profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
+            return applyBoundedCdf(cdfChangeBatches, strategy) {
+              WindowActiveKeys.replaceKeys(groupTarget, keys, replacement)
             }
         }
       }

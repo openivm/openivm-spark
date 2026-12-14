@@ -898,6 +898,29 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
   }
 
+  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame): Unit = {
+    val spark    = rows.sparkSession
+    val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
+    val affected = s"openivm_keys_$suffix"
+    val current  = s"openivm_rows_$suffix"
+    try {
+      keys.createOrReplaceTempView(affected)
+      rows.createOrReplaceTempView(current)
+      val merge = keyedReplaceMerge(
+        target,
+        rows.schema,
+        keys.schema,
+        s"SELECT * FROM ${quote(current)}",
+        affected,
+        keys.columns.toSeq
+      )
+      spark.sql(merge).collect()
+    } finally {
+      spark.catalog.dropTempView(current)
+      spark.catalog.dropTempView(affected)
+    }
+  }
+
   /** One MERGE that deletes every stored row of the changed keys and inserts their recomputed rows.
     * The keys travel in separate, source-typed columns so the NULL-safe match is unchanged.
     */
