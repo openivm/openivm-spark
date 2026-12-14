@@ -82,4 +82,40 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
     steps should not contain "generate_refresh_sql.compile"
   }
+
+  it("keeps all distinct lookup values per fact and restores unmatched facts") {
+    sql("CREATE TABLE owners(id BIGINT, part STRING) USING DELTA")
+    sql("CREATE TABLE parts(id INT, part STRING, sku STRING) USING DELTA")
+    sql("INSERT INTO owners VALUES (1,'a'),(1,'a'),(2,'b'),(3,NULL)")
+    sql("INSERT INTO parts VALUES (1,'a','red'),(2,'a','red'),(3,'a','blue'),(4,NULL,'green')")
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW existing_parts $policy AS SELECT * FROM parts")
+    sql(s"CREATE MATERIALIZED VIEW existing_owners $policy AS SELECT * FROM owners")
+    val query = """SELECT o.id, p.item, r.sku
+                  |FROM existing_owners o LEFT JOIN
+                  |(SELECT DISTINCT part, sku AS item FROM existing_parts) p
+                  |ON o.part = p.part
+                  |LEFT JOIN existing_parts r ON o.id = r.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW by_owner $policy AS $query")
+    def check(): Unit = {
+      refreshMv("existing_owners")
+      refreshMv("existing_parts")
+      refreshMv("by_owner")
+      assertMvCorrect("by_owner", query)
+    }
+    sql("DELETE FROM parts WHERE id=2")
+    sql("UPDATE parts SET part='b' WHERE id=3")
+    check()
+    sql("DELETE FROM parts WHERE id IN (1,4)")
+    sql("INSERT INTO owners VALUES (4,'b')")
+    check()
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%by_owner'")
+      .select("step_name")
+      .collect()
+      .map(_.getString(0))
+    withClue(steps.distinct.mkString(" ")) {
+      steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
+    }
+  }
 }

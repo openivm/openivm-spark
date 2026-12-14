@@ -308,16 +308,20 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           case _                                               => None
         }
 
-    def selectsGroupingKey(a: Aggregate): Boolean = (a.groupingExpressions, a.aggregateExpressions) match {
-      case (Seq(key: Attribute), Seq(out: Attribute))           => key.exprId == out.exprId
-      case (Seq(key: Attribute), Seq(Alias(out: Attribute, _))) => key.exprId == out.exprId
-      case _                                                    => false
+    def selectsGroupingKeys(a: Aggregate): Boolean = {
+      val keys = a.groupingExpressions.collect { case k: Attribute => k.exprId }
+      val outputs = a.aggregateExpressions.collect {
+        case k: Attribute           => k.exprId
+        case Alias(k: Attribute, _) => k.exprId
+      }
+      keys.nonEmpty && keys.size == a.groupingExpressions.size && outputs.size == a.aggregateExpressions.size &&
+      keys.toSet == outputs.toSet
     }
     val plan =
       if (typedReplacement) ColumnPruning(analyzed).transformUp {
         // After unused bookkeeping counts have been pruned, the grouped
-        // lookup has exactly the same membership as DISTINCT on its key.
-        case a: Aggregate if selectsGroupingKey(a) => Distinct(Project(a.aggregateExpressions, a.child))
+        // lookup is DISTINCT only if all grouping columns are still present.
+        case a: Aggregate if selectsGroupingKeys(a) => Distinct(Project(a.aggregateExpressions, a.child))
       }
       else analyzed
     val observed = inputs(plan).getOrElse(return None)
