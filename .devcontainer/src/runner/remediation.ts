@@ -125,7 +125,7 @@ export interface Providers {
 export const workflowPaths = [
   '.github/workflows/gci.yaml',
   '.github/workflows/devcontainer-image.yaml',
-  '.github/workflows/sf100.yaml',
+  '.github/workflows/ivm-bench.yaml',
 ];
 export const platformWorkflowPaths = [
   'dynamic/agents/copilot-pull-request-reviewer',

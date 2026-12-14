@@ -1,0 +1,137 @@
+"""Export both overview PNGs through the pinned site's own Export button in a pinned Playwright browser."""
+
+import hashlib
+import io
+import secrets
+import socket
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+from ivm_bench.adapters import process
+from ivm_bench.adapters.docker import Docker
+from ivm_bench.adapters.storage import canonical_etag, strong
+from ivm_bench.cli import log
+from ivm_bench.domain.comparison import ROLES, Comparison
+from ivm_bench.domain.documents import canonical_json, decode_json, read_bounded
+from ivm_bench.domain.errors import IvmBenchError, require
+
+EXPORTS = {f"{role}.{kind}" for role in ROLES for kind in ("png", "json")}
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def png_dimensions(data: bytes) -> tuple[int, int]:
+    from PIL import Image
+
+    with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        width, height = image.size
+        require(width <= 16384 and height <= 16384 and width * height <= 32_000_000 and not image.is_animated,
+                "Invalid PNG dimensions")
+        image.verify()
+    with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+        image.load()
+    require(data.endswith(b"\0\0\0\0IEND\xaeB`\x82"), "Truncated or trailing PNG data")
+    return width, height
+
+
+@dataclass(frozen=True, repr=False)
+class PngExport:
+    """One decoded PNG whose renderer receipt names exactly this comparison, role and snapshot version."""
+
+    role: str
+    data: bytes
+    sha256: str
+    receipt_sha256: str
+
+    @classmethod
+    def load(cls, exports: Path, role: str, comparison: Comparison, parquet_sha256: str, etag: str) -> "PngExport":
+        data = read_bounded(exports / f"{role}.png", 32 << 20)
+        receipt = decode_json(read_bounded(exports / f"{role}.json", 64 << 10).decode("utf-8"))
+        width, height = png_dimensions(data)
+        digest = hashlib.sha256(data).hexdigest()
+        expected = dict(role=role, execution_id=comparison.execution_id(role), sha=comparison.sha(role),
+                        comparison_id=comparison.id, parquet_etag=etag, parquet_sha256=parquet_sha256,
+                        png_sha256=digest, width=width, height=height, renderer_commit_sha=comparison.renderer.commit)
+        require(isinstance(receipt, dict), f"The {role} renderer receipt is not a JSON object")
+        observed = {**receipt, "parquet_etag": canonical_etag(receipt.get("parquet_etag"))}
+        mismatched = sorted(key for key in expected.keys() | observed.keys()
+                            if observed.get(key) != expected.get(key)
+                            or type(observed.get(key)) is not type(expected.get(key)))
+        require(not mismatched, f"The {role} renderer receipt disagrees on {', '.join(mismatched)}")
+        return cls(role, data, digest, hashlib.sha256(canonical_json(expected).encode()).hexdigest())
+
+
+def verified_exports(exports: Path, comparison: Comparison, parquet_sha256: str, etag: str) -> list[PngExport]:
+    require(strong(etag), "Invalid snapshot ETag")
+    require(not exports.is_symlink() and exports.is_dir() and {p.name for p in exports.iterdir()} == EXPORTS,
+            "Expected exactly two flat PNG/receipt pairs")
+    return [PngExport.load(exports, role, comparison, parquet_sha256, etag) for role in ROLES]
+
+
+class SiteExporter:
+    def __init__(self, docker: Docker, image: str, site: Path) -> None:
+        self.docker = docker
+        self.image = image
+        self.site = site
+
+    def build(self) -> None:
+        """Install the site's locked dependencies and build it; astro stamps the checkout's commit."""
+        for argv in (["npm", "ci", "--no-audit", "--no-fund"], ["npm", "run", "build"]):
+            process.run(argv, cwd=self.site, timeout=1200)
+
+    def export(self, comparison: Comparison, report: dict[str, Any], data_url: str, etag: str,
+               out: Path) -> list[PngExport]:
+        """Export both roles, then prove each receipt names this comparison and the served snapshot version."""
+        require(not out.exists() or not any(out.iterdir()), f"{out} already holds exports")
+        out.mkdir(parents=True, exist_ok=True)
+        self.build()
+        port = free_port()
+        origin = f"http://127.0.0.1:{port}"
+        name = f"ivm-bench-render-{comparison.id.replace('.', '-')}-{secrets.token_hex(4)}"
+        user = f"{self.site.stat().st_uid}:{self.site.stat().st_gid}"
+        # Sharing this container's network lets the browser reach the preview and a local Parquet server.
+        self.docker.run("run", "--detach", "--name", name, "--network", f"container:{self.docker.container['id']}",
+                        "--shm-size", "2g", "--user", user, "--env", "HOME=/tmp",
+                        "--volume", f"{self.docker.host_path(self.site)}:/work/site",
+                        "--volume", f"{self.docker.host_path(out)}:/work/out", "--workdir", "/work/site",
+                        self.image, "npm", "run", "preview", "--", "--host", "127.0.0.1", "--port", str(port),
+                        "--strictPort")
+        try:
+            self._await(origin, name)
+            query = urlencode({"data": data_url})
+            for role in ROLES:
+                log(f"exporting the {role} overview")
+                record = report[role]
+                url = f"{origin}/benchmark/?{query}#openivm/overview?sf={comparison.scale_factor}&role={role}"
+                self.docker.run("exec", "--workdir", "/work/site", name, "node", "tools/render-benchmark.mjs",
+                                "--url", url, "--expected-role", role,
+                                "--expected-execution-id", record["execution_id"], "--expected-sha", record["sha"],
+                                "--expected-parquet-sha256", report["parquet_sha256"],
+                                "--output", f"/work/out/{role}.png", "--receipt", f"/work/out/{role}.json",
+                                capture=False, timeout=600)
+        finally:
+            self.docker.remove(name)
+        return verified_exports(out, comparison, report["parquet_sha256"], etag)
+
+    def _await(self, origin: str, name: str) -> None:
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if self.docker.run("inspect", "--format", "{{.State.Running}}", name) != "true":
+                raise IvmBenchError("The pinned site preview exited before serving")
+            try:
+                with urlopen(f"{origin}/benchmark/", timeout=2) as response:
+                    if response.status == 200:
+                        return
+            except (URLError, ConnectionError):
+                pass
+            time.sleep(0.5)
+        raise IvmBenchError("The pinned site preview did not start within 90 s")

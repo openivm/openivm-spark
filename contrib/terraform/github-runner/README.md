@@ -289,7 +289,7 @@ an explicit version, selection is pinned. Neither operation alone proves
 the expected image or a fixed running kernel; verify both after replacement.
 
 For an authorized repository-wide maintenance window, record the prior state
-of `gci.yaml`, `devcontainer-image.yaml`, and `sf100.yaml`, temporarily disable all three, then
+of `gci.yaml`, `devcontainer-image.yaml`, and `ivm-bench.yaml`, temporarily disable all three, then
 cancel or drain their outstanding runs. Preserve cancelled run IDs and any PR
 heads updated during the pause. Restore the prior workflow states in a
 `finally`/`trap` path even if servicing fails, rerun cancelled runs, and cover

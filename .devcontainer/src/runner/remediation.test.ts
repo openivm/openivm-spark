@@ -129,7 +129,7 @@ function fixture(script = original, runnerVersion = '2.332.0') {
   const workflows: Workflow[] = [
     { id: 1, path: '.github/workflows/gci.yaml', state: 'active' },
     { id: 2, path: '.github/workflows/devcontainer-image.yaml', state: 'active' },
-    { id: 5, path: '.github/workflows/sf100.yaml', state: 'active' },
+    { id: 5, path: '.github/workflows/ivm-bench.yaml', state: 'active' },
   ];
   const p: Providers = {
     repo: async () => ({ id: 123, full_name: 'new-owner/example', permissions: { admin: true } }),

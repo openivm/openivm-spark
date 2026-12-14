@@ -1,0 +1,180 @@
+"""Drive ivm-bench's paired harness in a sibling container on this machine's Docker engine."""
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from types import FrameType
+
+from ivm_bench.adapters.docker import Docker
+from ivm_bench.adapters.git import SAFE, Git
+from ivm_bench.cli import log
+from ivm_bench.context import RunLayout
+from ivm_bench.domain.comparison import SOURCE_REPO, Comparison
+from ivm_bench.domain.documents import file_sha256, read_json_object
+from ivm_bench.domain.errors import IvmBenchError, require
+
+HARNESS = "src/.scripts/paired-benchmark.sh"
+STAGES = {"build", "inputs", "warmup", "main", "pr", "verify", "convert"}
+OWNED_IMAGE = r"spark-openivm-build-[a-z0-9-]+:[a-z0-9._-]+"
+BUSY = 75
+
+
+@dataclass(frozen=True)
+class RunMetadata:
+    """Descriptive provenance the harness records but never uses to decide anything."""
+
+    runner: str
+    labels: str = ""
+    job_url: str = ""
+    pr_title: str = ""
+    pr_branch: str = ""
+    runner_os: str = ""
+    runner_arch: str = ""
+
+    @classmethod
+    def local(cls) -> "RunMetadata":
+        return cls(runner=f"local-{socket.gethostname()}")
+
+
+class PairedHarness:
+    def __init__(self, docker: Docker, work: Path) -> None:
+        self.docker = docker
+        self.work = work
+        self.bench = work / "bench"
+
+    @staticmethod
+    def container_name(comparison_id: str) -> str:
+        return f"ivm-bench-harness-{comparison_id.replace('.', '-')}"
+
+    def reclaim(self) -> None:
+        """Remove what an earlier, never-cleaned attempt left on this machine, unless one is still live."""
+        mount = self.bench / "mount"
+        lock = mount / "paired" / ".lock"
+        if lock.is_file():
+            with lock.open("rb") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise IvmBenchError("A live paired benchmark still holds this machine's workspace") from None
+        marker = mount / ".paired-owner"
+        if marker.is_file():
+            run = str(read_json_object(marker, 64 << 10).get("ivm_bench_run_id", ""))
+            if len(run) == 32 and all(c in "0123456789abcdef" for c in run):
+                label = f"org.ivm-bench.run-id={run}"
+                self.docker.remove(*self.docker.labelled("container", label))
+                for network in self.docker.labelled("network", label):
+                    self.docker.call("network", "rm", network)
+            images = set()
+            for owned in (mount / "paired").glob("*/work/owned-images.txt"):
+                images.update(line for line in owned.read_text().split() if re.fullmatch(OWNED_IMAGE, line))
+            if images:
+                self.docker.call("rmi", *sorted(images))
+        if self.work.exists():
+            self.docker.root_remove(self.work)
+        self.work.mkdir(parents=True)
+
+    def _sibling(self, name: str, command: str, env: dict[str, str]) -> int:
+        host_work = self.docker.host_path(self.work)
+        home = self.work / "home"
+        home.mkdir(exist_ok=True)
+        environment = {"HOME": str(host_work / "home"), **SAFE, **env}
+        argv = ["run", "--rm", "--init", "--name", name, "--network", "host",
+                "--user", f"{os.getuid()}:{os.getgid()}", "--group-add", str(self.docker.socket_gid()),
+                "--volume", f"{self.docker.host_socket()}:/var/run/docker.sock",
+                "--volume", f"{host_work}:{host_work}", "--workdir", str(host_work / "bench"),
+                *[arg for key, value in environment.items() for arg in ("--env", f"{key}={value}")],
+                "--entrypoint", "bash", self.docker.container["image"], HARNESS, command]
+        return self.docker.call(*argv)
+
+    @contextmanager
+    def _forward_termination(self, name: str) -> Iterator[None]:
+        def stop(signum: int, _: FrameType | None) -> None:
+            self.docker.call("kill", "--signal", "TERM", name, timeout=60)
+            raise KeyboardInterrupt if signum == signal.SIGINT else IvmBenchError("Measurement cancelled", 143)
+
+        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            yield
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+    def measure(self, comparison: Comparison, metadata: RunMetadata, layout: RunLayout) -> None:
+        """Build both revisions, warm up, measure main then PR once, and keep the verified outputs."""
+        self.reclaim()
+        Git.checkout(comparison.benchmark, self.bench)
+        output = self.work / "output" / comparison.id
+        output.mkdir(parents=True)
+        host_output = self.docker.host_path(output)
+        env = {
+            "PAIRED_MAIN_SHA": comparison.main_sha, "PAIRED_PR_SHA": comparison.head_sha,
+            "PAIRED_RUN_ID": comparison.run_id, "PAIRED_RUN_ATTEMPT": str(comparison.attempt),
+            "PAIRED_SCALE_FACTOR": str(comparison.scale_factor), "PAIRED_RENDERER_SHA": comparison.renderer.commit,
+            "PAIRED_OUTPUT_DIR": str(host_output), "PAIRED_SOURCE_REPO": SOURCE_REPO,
+            "PAIRED_BENCHMARK_REPO": comparison.benchmark.repository, "PAIRED_WORKFLOW_NAME": "ivm-bench",
+            "PAIRED_WORKFLOW_JOB": "measure", "PAIRED_PR_NUMBER": str(comparison.pr_number or ""),
+            "PAIRED_PR_TITLE": metadata.pr_title, "PAIRED_PR_BRANCH": metadata.pr_branch,
+            "PAIRED_JOB_URL": metadata.job_url, "PAIRED_RUNNER_LABELS": metadata.labels,
+            "RUNNER_NAME": metadata.runner, "RUNNER_OS": metadata.runner_os, "RUNNER_ARCH": metadata.runner_arch,
+        }
+        name = self.container_name(comparison.id)
+        log(f"measuring {comparison.workload}: main {comparison.main_sha[:12]} then PR {comparison.head_sha[:12]}")
+        with self._forward_termination(name):
+            code = self._sibling(name, "run", {k: v for k, v in env.items() if v})
+        layout.measurement.mkdir(parents=True, exist_ok=True)
+        result_path = output / "paired-result.json"
+        if code:
+            if result_path.is_file():
+                shutil.copyfile(result_path, layout.result)
+            raise IvmBenchError(self._failure(code, result_path, comparison), code)
+        self._accept(output, comparison, layout)
+
+    @staticmethod
+    def _failure(code: int, result_path: Path, comparison: Comparison) -> str:
+        if code == BUSY:
+            return "Another paired benchmark is running on this machine"
+        try:
+            result = read_json_object(result_path, 64 << 10)
+        except IvmBenchError:
+            return f"Paired benchmark failed with exit code {code} before recording a result"
+        stage = result.get("failure_stage")
+        if result.get("comparison_id") == comparison.id and stage in STAGES:
+            return f"Paired benchmark {result.get('status')} at stage {stage} (exit code {code})"
+        return f"Paired benchmark failed with exit code {code}"
+
+    @staticmethod
+    def _accept(output: Path, comparison: Comparison, layout: RunLayout) -> None:
+        names = {comparison.parquet_name, "paired-manifest.json", "paired-result.json"}
+        require(all((output / name).is_file() and not (output / name).is_symlink() for name in names),
+                "The paired harness did not write its Parquet, manifest and result")
+        result = read_json_object(output / "paired-result.json", 64 << 10)
+        require((result.get("schema"), result.get("status"), result.get("failure_stage"), result.get("comparison_id"))
+                == ("ivmbench.paired-result/1", "completed", None, comparison.id), "Paired result is not a completion")
+        manifest = read_json_object(output / "paired-manifest.json")
+        digest, size = file_sha256(output / comparison.parquet_name)
+        require((manifest.get("schema"), manifest.get("comparison_id"), manifest.get("benchmark_commit_sha"),
+                 manifest.get("parquet"), manifest.get("parquet_sha256"), manifest.get("parquet_bytes"))
+                == ("ivmbench.paired-manifest/1", comparison.id, comparison.benchmark.commit,
+                    comparison.parquet_name, f"sha256:{digest}", size) and size > 0,
+                "Paired manifest does not describe the Parquet the harness wrote")
+        for name in names:
+            shutil.copyfile(output / name, layout.measurement / name)
+        log(f"measured: {layout.parquet(comparison)} ({size} bytes, {json.dumps(result.get('status'))})")
+
+    def cleanup(self, comparison_id: str) -> None:
+        """Release this attempt's containers, networks, volumes and mutable state; idempotent."""
+        run_id, _, attempt = comparison_id.partition(".")
+        self.docker.remove(self.container_name(comparison_id))
+        if (self.bench / HARNESS).is_file():
+            code = self._sibling(f"{self.container_name(comparison_id)}-cleanup", "cleanup",
+                                 {"PAIRED_RUN_ID": run_id, "PAIRED_RUN_ATTEMPT": attempt})
+            require(code == 0, f"Paired harness cleanup failed with exit code {code}")
+        self.reclaim()

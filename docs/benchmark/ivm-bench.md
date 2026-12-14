@@ -1,0 +1,68 @@
+# ivm-bench pull request benchmark
+
+**Green means the benchmark ran and its report was delivered, not that the PR is fast.** Review the signed changes (PR minus main), the two live views and the exported images. A red cross is an advisory timing signal and never fails CI. A failed stage, missing model, mismatched input, stale snapshot, bad export or undelivered comment does fail CI.
+
+## What runs
+
+For a same-repository, non-draft PR into `main`, the `ivm-bench` workflow runs beside the Spark 3.5/4.1 `gci` checks. Marking a PR ready starts it; converting it back to draft cancels it. It resolves `main` once, uses the PR **head** SHA (never the merge commit), and uses the ivm-bench and openivm-site commits pinned in [`tools/ivm-bench/pins.json`](../../tools/ivm-bench/pins.json). The measurement holds one `openivm-spark-azure` runner:
+
+1. Build both Spark 4.1 OpenIVM assemblies and native bundles, each with its own Spark/OpenIVM/LPTS pins, before anything is timed.
+2. Generate standard TPC-DI data (SF100 in CI) and run vanilla Spark as a warm-up. No DuckDB workload runs.
+3. Measure main B1/B2/B3, then PR B1/B2/B3, once each, from the same verified inputs and configuration and with fresh mutable state per leg. No historical main timings are reused.
+
+Both passes must record identical effective Delta MERGE settings. The timings do not establish query correctness: parity validation is disabled at SF100 and the report says so; the `gci` parity suites are the correctness evidence.
+
+The measurement can take hours and shares the runner pool with `gci`. If that contention matters, give ivm-bench its own pool and label instead of lowering the shared pool's capacity.
+
+## Reading the numbers
+
+E2E is the sum of the three `engine_batch.duration_s` values of one execution; it excludes setup, builds, warm-up, rendering and publication. Queries use `model.execution_time_s`, matched on exact model ID and batch. Means are over the same matched set on both sides.
+
+The change is `PR - main`; the percentage is `100 * (PR - main) / main`, only for a positive baseline. **Slower** means the increase exceeds both 15% of main and 1 s per query (5 s for E2E); **faster** is the mirror image; anything else is within margin. A zero baseline has no percentage and no verdict. Two single passes cannot establish statistical significance, so read the raw changes too.
+
+## The CLI
+
+Every stage is one command of the Python CLI in [`tools/ivm-bench`](../../tools/ivm-bench), run through Nx inside the devcontainer:
+
+| Command | Stage |
+|---|---|
+| `resolve` | Resolve `main` once and verify every pinned revision |
+| `measure` / `cleanup` | Paired measurement on one machine; release its containers and state |
+| `report` | Validate the Parquet; write `report.json` and the review comment |
+| `render` | Download both PNGs through the pinned website's Export button |
+| `publish-snapshot` / `publish-images` | CI only: publish the Parquet and PNGs with the storage key |
+| `comment` | CI only: re-verify the public artifacts, then update the single bot comment |
+| `retention` | List, or with `--apply` delete, this producer's blobs older than 30 days |
+| `run` | Local: `measure`, `report` and `render` in one go |
+
+Run a real SF10 comparison of your pushed `HEAD` against `main` in the devcontainer:
+
+```bash
+npx --no-install nx run ivm-bench:run
+npx --no-install nx run ivm-bench:run -- --scale-factor 100 --main <sha>
+```
+
+Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/{main,pr}.png`). A local run never publishes or comments. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
+
+## Artifacts and trust boundary
+
+The bot links one `<full-head>.parquet` in the public `ivmbench/parquet-openivm-spark` container, the main/PR live views, and both website PNGs, which are immutable per attempt (`<full-head>.<run>.<attempt>.{main,pr}.png`). An eligible newer run may replace the Parquet, so the Actions artifacts (Parquet, `report.json`, comment, renderer receipts) preserve each attempt.
+
+Each stage is a separate job. Measurement, report and rendering hold no storage key and no PR-write token; only the publish and retention jobs receive `BASE64_ENV`, and only delivery can write to the PR. Every job checks out the exact PR head and the CLI refuses to run from any other commit. Downloaded artifacts are data: each stage rebuilds the comparison identity from the Actions context and checks it. Credentialed jobs never run renderer or candidate output, and the pinned ivm-bench publisher installs without lifecycle scripts. Python dependencies come from hash-locked wheels (`requirements.txt`; regenerate it from `requirements.in`). PRs use `pull_request`, never `pull_request_target`, so forks get no benchmark and no secrets.
+
+Advance the `benchmark` and `renderer` pins only to reviewed commits whose interfaces were tested.
+
+Scheduled and manual runs on `main` perform 30-day retention only, by last-modified time. A blob is deleted only if its metadata marks this producer and a matching run and attempt and its name is canonical; deletion is conditional on the listed ETag. Nothing touches the historical `parquet` container.
+
+## Required-check rollout (repository administrator)
+
+Do not require a check that exists only on a feature branch. Once this workflow is on `main` and has reported successfully on a same-repository PR, edit the ruleset **main: require PR and strict passing CI** (**Settings → Rules → Rulesets**). Under **Require status checks to pass**, add **ivm-bench report delivery**, source **GitHub Actions** (integration ID `15368`). Keep **Nx verify (spark-3.5)**, **Nx verify (spark-4.1)** and **Identical test inventory**. Never require an intermediate job or a timing threshold.
+
+With strict enforcement, each merge makes other open PRs stale and every update reruns a multi-hour benchmark. Accept that cost or adopt a merge queue, which also needs a `merge_group` trigger.
+
+Confirm the four contexts after activation:
+
+```bash
+gh api repos/openivm/openivm-spark/rules/branches/main \
+  --jq '.[] | select(.type=="required_status_checks") | .parameters.required_status_checks[].context'
+```
