@@ -9,7 +9,7 @@ import signal
 import socket
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -32,6 +32,8 @@ OWNED_IMAGE = r"spark-openivm-build-[a-z0-9-]+:[a-z0-9._-]+"
 OWNER = "org.openivm.ivm-bench.owner"
 # How often a CI measurement re-checks that its PR is still current.
 LIVENESS_S = 120.0
+# How long a stopped harness may take to exit before it is killed.
+STOP_GRACE_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -118,7 +120,7 @@ class PairedHarness:
     @contextmanager
     def _forward_termination(self, name: str) -> Iterator[None]:
         def stop(signum: int, _: FrameType | None) -> None:
-            self.docker.call("kill", "--signal", "TERM", name, timeout=60)
+            self._signal(name, "TERM")
             raise KeyboardInterrupt if signum == signal.SIGINT else IvmBenchError("Measurement cancelled", 143)
 
         previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT)}
@@ -128,11 +130,16 @@ class PairedHarness:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
-    def _stop(self, name: str) -> bool:
-        try:
-            return self.docker.call("kill", "--signal", "TERM", name, timeout=60) == 0
-        except IvmBenchError:
-            return False
+    def _signal(self, name: str, sig: str) -> None:
+        with suppress(IvmBenchError):
+            self.docker.call("kill", "--signal", sig, name, timeout=60)
+
+    def _halt(self, name: str, exited: threading.Event) -> None:
+        """TERM the harness, then KILL it after each grace period it outlives, until its `docker run --rm` returns."""
+        self._signal(name, "TERM")
+        while not exited.wait(STOP_GRACE_S):
+            log(f"the harness outlived its {STOP_GRACE_S:.0f} s grace period; killing it")
+            self._signal(name, "KILL")
 
     @contextmanager
     def _watchdog(self, name: str, still_current: Callable[[], None] | None) -> Iterator[None]:
@@ -153,8 +160,7 @@ class PairedHarness:
                             return
                         reasons.append(str(error))
                     log(f"stopping the measurement: {error}")
-                    while not self._stop(name) and not done.wait(30):
-                        pass
+                    self._halt(name, done)
                     return
                 except Exception as error:  # noqa: BLE001 - only a definitive answer may stop a measurement
                     if not done.is_set():

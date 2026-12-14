@@ -232,11 +232,14 @@ jobs:
         run: npx --no-install nx run ivm-bench:publish-images
 
   delivery:
-    # Only a PR event that can measure supplies the report-delivery check; every other event gets a distinct name.
+    # Only a PR event that can measure, in an attempt every stage found current, supplies the report-delivery
+    # check; any other event or attempt gets a distinct name, so its skipped job never satisfies the requirement.
     name: >-
       ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' &&
       github.event.action != 'closed' &&
       (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
+      needs.resolve.outputs.eligible != 'false' && needs.measure.outputs.eligible != 'false' &&
+      needs.snapshot.outputs.eligible != 'false' && needs.images.outputs.eligible != 'false' &&
       'ivm-bench report delivery' || 'ivm-bench report delivery (not measured)' }}
     # A stage that found its PR no longer current outputs eligible=false, and delivery is skipped;
     # any other upstream failure still runs delivery, which fails red.
