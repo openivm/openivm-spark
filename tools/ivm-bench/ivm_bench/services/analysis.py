@@ -10,14 +10,15 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from ivm_bench.domain.comparison import DBT_THREADS, ROLES, SOURCE_REPO, Comparison
+from ivm_bench.domain.comparison import BATCHES, DBT_THREADS, ROLES, SOURCE_REPO, Comparison
 from ivm_bench.domain.documents import canonical_json, evidence_id, file_sha256, json_object, read_json_object
 from ivm_bench.domain.errors import require
 from ivm_bench.domain.timing import E2E_FLOOR_S, LABELS, QUERY_FLOOR_S, difference, is_number, seconds
 
-BATCHES = (1, 2, 3)
 ENGINE = "spark-openivm"
-MIX = {"1": 100, "2": 1, "3": 2}
+# Insert percentage of every generated batch; a snapshot records only the batches it ran.
+INSERT_PCT = {1: 100, 2: 1, 3: 2}
+MIX = {str(b): INSERT_PCT[b] for b in BATCHES}
 SECTIONS = {"run", "engine_batch", "model", "operator", "lineage", "resource", "log"}
 # Every published snapshot is CI-shaped; producer fixtures use another dataset label and are refused.
 DATASET = "ci"
@@ -47,6 +48,20 @@ def recorded(value: object) -> str:
     """Quote a recorded setting in a diagnostic, bounded so malformed evidence cannot flood the log."""
     text = json.dumps(value)
     return text if len(text) <= 40 else text[:39] + "…"
+
+
+def unsupported(setting: str, value: object, supported: object, tooling_sha: str) -> str:
+    return (f"Measured with {setting}={recorded(value)}, but this tooling reports only {setting}={supported}; "
+            f"run report from the measurement's tooling commit {tooling_sha} instead of measuring again")
+
+
+def requested_batches(value: object) -> bool:
+    return isinstance(value, list) and all(type(b) is int for b in value) and value == list(BATCHES)
+
+
+def declared_batches(document: dict[str, Any]) -> object:
+    """The batches a run declares it executed; rows that merely lack a batch never prove it was skipped."""
+    return document.get("batches", [1, 2, 3])  # Harness versions before PAIRED_BATCHES always ran all three.
 
 
 def file_identity(path: Path) -> tuple[int, ...]:
@@ -130,13 +145,13 @@ class SnapshotAnalyzer:
                 and all(matches(DIGEST, h) for h in hashes.values()), "Invalid artifact hashes")
         require((versions["spark"], versions["scala"], versions["delta"]) == ("4.1.0", "2.13.17", "4.2.0")
                 and matches(JAVA_21, versions["java"]), "Invalid Spark runtime versions")
-        require(all(isinstance(v, (str, bool)) or is_number(v) for v in config.values()),
+        require(all(isinstance(v, (str, bool)) or is_number(v) for k, v in config.items() if k != "batches"),
                 "Invalid engine configuration")
         threads = config["dbt_threads"]
         require(type(threads) is int and threads == DBT_THREADS,
-                f"Measured with dbt_threads={recorded(threads)}, but this tooling reports only "
-                f"dbt_threads={DBT_THREADS}; run report from the measurement's tooling commit {c.tooling_sha} "
-                "instead of measuring again")
+                unsupported("dbt_threads", threads, DBT_THREADS, c.tooling_sha))
+        require(requested_batches(declared_batches(config)),
+                "The executions did not run the batches the manifest declares")
         require(type(config.get("delta_merge_materialize_source")) is str
                 and type(config.get("delta_merge_fail_source_cached")) is bool,
                 "Missing effective Delta MERGE settings")
@@ -177,6 +192,8 @@ class SnapshotAnalyzer:
                 and manifest["parquet_sha256"] == "sha256:" + digest
                 and type(manifest["parquet_bytes"]) is int and manifest["parquet_bytes"] == size,
                 "Manifest does not describe the supplied snapshot")
+        ran = declared_batches(manifest)
+        require(requested_batches(ran), unsupported("batches", ran, list(BATCHES), c.tooling_sha))
 
         report: dict[str, Any] = {
             "comparison_id": c.id, "origin": c.origin, "scale_factor": c.scale_factor, "workload": c.workload,
@@ -200,7 +217,7 @@ class SnapshotAnalyzer:
             claimed = json_object(meta["section_rows"])
             require(set(counts) <= SECTIONS and all(type(v) is int and v >= 0 for v in claimed.values())
                     and counts == {k: v for k, v in claimed.items() if v}
-                    and counts.get("run") == 2 and counts.get("engine_batch") == 6
+                    and counts.get("run") == 2 and counts.get("engine_batch") == 2 * len(BATCHES)
                     and counts.get("model") == 2 * len(BATCHES) * len(expected), "Wrong section coverage")
 
             for section, role, eid, sha, engine, batch in db.execute("""
@@ -276,7 +293,7 @@ class SnapshotAnalyzer:
             require(set(batches[role]) == set(BATCHES) and models[role] == keys,
                     "Missing or unexpected exact model/batch identities")
             elapsed = [batches[role][b] for b in BATCHES]
-            # Sum the three recorded decimals before applying a strict threshold.
+            # Sum the recorded batch decimals before applying a strict threshold.
             totals[role] = sum(Decimal(str(value)) for value in elapsed)
             require((leg["role"], leg["execution_id"], leg["commit_sha"])
                     == (role, report[role]["execution_id"], report[role]["sha"])
@@ -288,7 +305,8 @@ class SnapshotAnalyzer:
         verdicts = Counter(q["verdict"] for q in queries)
         report.update(
             e2e=difference(totals["main"], totals["pr"], E2E_FLOOR_S),
-            batches=[dict(batch=b, **difference(batches["main"][b], batches["pr"][b])) for b in BATCHES],
+            batches=[dict(batch=b, insert_pct=INSERT_PCT[b], **difference(batches["main"][b], batches["pr"][b]))
+                     for b in BATCHES],
             mean_query=mean,
             expected_queries=len(keys), matched_queries=len(queries),
             verdict_counts={key: verdicts[key] for key in LABELS},

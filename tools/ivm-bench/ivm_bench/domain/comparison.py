@@ -14,6 +14,8 @@ ROLES = ("main", "pr")
 SCALE_FACTORS = (10, 100)
 # dbt builds one model at a time, so no model's timing includes contention from concurrent models.
 DBT_THREADS = 1
+# The harness runs only these batches: B1 builds every model in full and B2 refreshes them incrementally.
+BATCHES = (1, 2)
 SCHEMA = "openivm-spark.ivm-bench.comparison/1"
 
 SHA = re.compile(r"[0-9a-f]{40}")

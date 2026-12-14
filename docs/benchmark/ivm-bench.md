@@ -8,7 +8,7 @@ For a same-repository, non-draft PR into `main`, the `ivm-bench` workflow runs b
 
 1. Build both Spark 4.1 OpenIVM assemblies and native bundles, each with its own Spark/OpenIVM/LPTS pins, before anything is timed.
 2. Generate standard TPC-DI data (SF100 in CI) and run vanilla Spark as a warm-up. No DuckDB workload runs.
-3. Measure main B1/B2/B3, then PR B1/B2/B3, once each, from the same verified inputs and configuration and with fresh mutable state per leg. No historical main timings are reused.
+3. Measure main B1/B2, then PR B1/B2, once each, from the same verified inputs and configuration and with fresh mutable state per leg. B1 builds every model in full and B2 refreshes them incrementally; the generated B3 never runs. No historical main timings are reused.
 
 dbt builds one model at a time in the warm-up and both measured legs, so no query's timing includes contention from models running beside it. Both passes must record identical effective Delta MERGE settings. The timings do not establish query correctness: parity validation is disabled at SF100 and the report says so; the `gci` parity suites are the correctness evidence.
 
@@ -16,7 +16,7 @@ The measurement can take hours and shares the runner pool with `gci`. If that co
 
 ## Reading the numbers
 
-E2E is the sum of the three `engine_batch.duration_s` values of one execution; it excludes setup, builds, warm-up, rendering and publication. Queries use `model.execution_time_s`, matched on exact model ID and batch. Means are over the same matched set on both sides.
+E2E is the sum of one execution's B1 and B2 `engine_batch.duration_s` values; it excludes setup, builds, warm-up, rendering and publication. Queries use `model.execution_time_s`, matched on exact model ID and batch. Means are over the same matched set on both sides. Both executions must record that they ran exactly B1 and B2 (`engine_config_json.batches` and the manifest's `batches`); a batch missing from the rows never counts as skipped.
 
 The change is `PR - main`; the percentage is `100 * (PR - main) / main`, only for a positive baseline. **Slower** means the increase exceeds both 15% of main and 1 s per query (5 s for E2E); **faster** is the mirror image; anything else is within margin. A zero baseline has no percentage and no verdict. Two single passes cannot establish statistical significance, so read the raw changes too.
 
@@ -42,7 +42,7 @@ npx --no-install nx run ivm-bench:run
 npx --no-install nx run ivm-bench:run -- --scale-factor 100 --main <sha>
 ```
 
-Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/{main,pr}.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. `comparison.json` records the ivm-bench, website and browser-image pins, so `report` and `render` reuse them for a saved run even after `pins.json` moves on; a measurement the current CLI refuses, such as one with another dbt thread count, can still be reported from its recorded `tooling_sha`. `measure`, `cleanup` and `render` share one lease per Docker engine: while another holds it, or a paired measurement is still running there, the command exits with code 75 and touches nothing. `measure` reclaims what this workspace's own dead run left behind once its workspace lock is free, but refuses a live harness or another run's containers. A holder that died releases the lease, and the next holder removes the site previews it left. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
+Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/{main,pr}.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. `comparison.json` records the ivm-bench, website and browser-image pins, so `report` and `render` reuse them for a saved run even after `pins.json` moves on; a measurement the current CLI refuses, such as one with another dbt thread count or batch set, can still be reported from its recorded `tooling_sha`. `measure`, `cleanup` and `render` share one lease per Docker engine: while another holds it, or a paired measurement is still running there, the command exits with code 75 and touches nothing. `measure` reclaims what this workspace's own dead run left behind once its workspace lock is free, but refuses a live harness or another run's containers. A holder that died releases the lease, and the next holder removes the site previews it left. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
 
 ## Artifacts and trust boundary
 

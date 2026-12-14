@@ -69,6 +69,8 @@ class CommentRenderer:
         source, harness, renderer = (f"{GITHUB}/{repo}" for repo in
                                      (SOURCE_REPO, "openivm/ivm-bench", "openivm/openivm-site"))
         e2e, merge = r["e2e"], r["delta_merge"]
+        measured = [f"B{b['batch']}" for b in r["batches"]]
+        mix = "/".join(f"{b['insert_pct']}%" for b in r["batches"])
         parity = ("not checked (validation disabled)" if r["validation_status"] == "not_run"
                   else f"passed ({r['validation_mode']} validation)")
         # Show the inventory's shared package prefix once instead of on every query row.
@@ -88,7 +90,7 @@ class CommentRenderer:
             "**Green check = benchmark and report delivered, not “no regression”.** "
             "One pass per revision (main, then PR, same runner): markers are advisory, not statistical. "
             f"Parity: {parity}.", "",
-            *self.TABLE, table_row("**E2E** (B1+B2+B3)", e2e),
+            *self.TABLE, table_row(f"**E2E** ({'+'.join(measured)})", e2e),
             *(table_row(f"B{b['batch']}", b) for b in r["batches"]),
             table_row(f"Mean query (n={r['matched_queries']})", r["mean_query"]), "",
             f"**{r['matched_queries']}/{r['expected_queries']}** queries matched · "
@@ -105,7 +107,7 @@ class CommentRenderer:
         attempt = f" · [Workflow attempt]({links.attempt})" if links.attempt else ""
         lines.extend([
             "", "<details><summary>Method and provenance</summary>", "",
-            f"- **Workload:** TPC-DI standard SF{sf}; B1/B2/B3 inserts 100%/1%/2% · "
+            f"- **Workload:** TPC-DI standard SF{sf}; {'/'.join(measured)} inserts {mix} · "
             f"[Configuration]({harness}/blob/{bench}/src/.scripts/paired-benchmark.sh) · "
             f"[Model inventory]({harness}/blob/{bench}/tools/spark-openivm-model-inventory.json)",
             "- **Method:** one measured pass of main, then PR, on the same runner after a separate vanilla "
