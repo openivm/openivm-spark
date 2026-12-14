@@ -129,6 +129,20 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         case _ => throw new IllegalArgumentException(node.nodeName)
       }
     }
+    def projectedRankOrJoin: Boolean = {
+      val joined  = root.exists(_.isInstanceOf[Join])
+      val union   = root.exists(_.isInstanceOf[Union])
+      val windows = root.collect { case w: Window => w }
+      if (upstream.isEmpty) joined && windows.isEmpty
+      else if (!joined) union && windows.size > 1
+      else {
+        // Independent ranks joined after filtering already get one bounded
+        // overwrite. Only fuse the join if it feeds a rank or a grouped rollup.
+        val grouped    = root.exists(_.isInstanceOf[Aggregate])
+        val rankedJoin = windows.exists(_.child.exists(_.isInstanceOf[Join]))
+        !union && ((windows.size > 1 && (rankedJoin || grouped)) || (windows.isEmpty && grouped))
+      }
+    }
     val (input, candidates) = root match {
       case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
         u -> u.output.filter(_.dataType == org.apache.spark.sql.types.DateType)
@@ -137,13 +151,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
             ((upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
               (joinedGroup && !root.exists(_.isInstanceOf[Union]))) =>
         a.child -> a.aggregateExpressions.filter(e => a.groupingExpressions.exists(_.semanticEquals(strip(e))))
-      case p: Project
-          if root.exists(_.isInstanceOf[Join]) &&
-            (if (upstream.nonEmpty) {
-               val windows = root.collect { case w: Window => w }.size
-               (windows > 1 || (windows == 0 && root.exists(_.isInstanceOf[Aggregate]))) &&
-               !root.exists(_.isInstanceOf[Union])
-             } else !root.exists(_.isInstanceOf[Window])) =>
+      case p: Project if projectedRankOrJoin =>
         p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute])
       case _ => return Left("query_shape")
     }

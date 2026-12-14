@@ -7907,37 +7907,39 @@ case class RefreshMaterializedViewCommand(
       // affected-row program for each occurrence of each UNION input.
       lazy val compiledUnion = groupRepairEnabled && AppendOnlyProjection.hasUnionAll(meta.querySql) &&
         wrapperResets.isEmpty && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
-      // Use the physical projection so a joined rank or group also repairs
-      // its hidden keys and counts. Keep UNION programs on their dedicated path.
-      val joinedRepair = (meta.refreshType == RefreshTypeCode.WindowPartition ||
-        meta.refreshType == RefreshTypeCode.AggregateGroup) &&
-        groupRepairEnabled && meta.queryHasJoin && !AppendOnlyProjection.hasUnionAll(
-          meta.querySql
-        ) && wrapperResets.isEmpty &&
-        resolvedCdf.keySet == meta.sourceTables.toSet &&
+      // Only fully locked feeds may supply a repair without direct source pins.
+      lazy val feedRepairAllowed = groupRepairEnabled && wrapperResets.isEmpty &&
+        resolvedCdf.keySet == meta.sourceTables.toSet
+      lazy val hasUnion     = AppendOnlyProjection.hasUnionAll(meta.querySql)
+      val partitionedWindow = meta.refreshType == RefreshTypeCode.WindowPartition
+      val unionRank =
+        partitionedWindow && !meta.usesBackingDataTable && !meta.queryHasJoin && hasUnion && feedRepairAllowed
+      // The physical projection includes any hidden grouping keys and counts.
+      val keyedFeed = unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
+        meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
         (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
          else
-           meta.refreshType == RefreshTypeCode.WindowPartition && originalAnalyzed.exists(
+           partitionedWindow && originalAnalyzed.exists(
              _.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]
-           ))
+           )))
       val dateUnion = meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
-        !meta.usesBackingDataTable && groupRepairEnabled && !batchInsertOnly && wrapperResets.isEmpty &&
-        AppendOnlyProjection.hasUnionAll(meta.querySql) && resolvedCdf.keySet == meta.sourceTables.toSet &&
+        !meta.usesBackingDataTable && !batchInsertOnly && hasUnion && feedRepairAllowed &&
         originalAnalyzed.output.exists(_.dataType == DateType)
       val groupedWindow =
         meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable && compiledUnion
       val unionLookup = meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin &&
         lockedUpstreams.isEmpty && compiledUnion
       if (
-        ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || joinedRepair || groupedWindow || unionLookup || dateUnion) &&
+        ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || keyedFeed || groupedWindow || unionLookup || dateUnion) &&
         groupRepairEnabled && meta.lastVersion >= 0L && !filteredBackingCascade && cdfAppendAllowed &&
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
       ) {
         val groupTarget = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
         val strategy =
-          if (joinedRepair && meta.refreshType == RefreshTypeCode.AggregateGroup) "joined_aggregate_keys"
-          else if (joinedRepair) "joined_window_keys"
+          if (keyedFeed && meta.refreshType == RefreshTypeCode.AggregateGroup) "joined_aggregate_keys"
+          else if (unionRank) "union_rank_keys"
+          else if (keyedFeed) "joined_window_keys"
           else if (groupedWindow) "group_window_affected_keys"
           else if (unionLookup) "union_lookup_affected_keys"
           else if (dateUnion) "union_date_affected_keys"
@@ -7945,15 +7947,15 @@ case class RefreshMaterializedViewCommand(
         val repair = profile.timeStep(strategy + "_analysis") {
           val direct = () => unlockedInputs.map { case (source, id) => bindInput(source, id) }
           val plan =
-            if (joinedRepair || groupedWindow || unionLookup || dateUnion)
+            if (keyedFeed || groupedWindow || unionLookup || dateUnion)
               UnionRepairKeys.repair(
                 spark,
-                if ((joinedRepair && !meta.usesBackingDataTable) || dateUnion) meta.querySql
+                if ((keyedFeed && !meta.usesBackingDataTable) || dateUnion) meta.querySql
                 else meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty),
                 meta.sourceTables,
                 changedInputs.keySet,
-                if (joinedRepair || dateUnion) Nil else direct(),
-                if (joinedRepair || dateUnion) currentSourceRelations else Map.empty,
+                if (keyedFeed || dateUnion) Nil else direct(),
+                if (keyedFeed || dateUnion) currentSourceRelations else Map.empty,
                 source => cdfRows(spark, source, Seq(changedInputs(source)))
               )
             else
@@ -7980,10 +7982,10 @@ case class RefreshMaterializedViewCommand(
         repair match {
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
           case Right((keys, current)) =>
-            if (!joinedRepair) profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
+            if (!keyedFeed) profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
             val predicate = profile.timeStep(strategy + "_predicate") {
               val fields = keys.schema.fields
-              if (joinedRepair && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
+              if (keyedFeed && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
               else
                 fields.find(_.dataType == DateType).flatMap { day =>
                   // Projecting a proved repair key onto the date gives a superset.
@@ -8009,7 +8011,7 @@ case class RefreshMaterializedViewCommand(
               case None              =>
                 // Keep wide sets relational. The same changed keys restrict the
                 // current input and drive one atomic delete/insert.
-                return applyBoundedCdf(cdfChangeBatches, if (joinedRepair) strategy + "_merge" else strategy) {
+                return applyBoundedCdf(cdfChangeBatches, if (keyedFeed) strategy + "_merge" else strategy) {
                   WindowActiveKeys.replaceKeys(groupTarget, keys, UnionRepairKeys.restrict(current, keys))
                 }
             }

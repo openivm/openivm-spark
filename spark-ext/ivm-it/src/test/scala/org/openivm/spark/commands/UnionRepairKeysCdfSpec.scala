@@ -72,6 +72,60 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       .count(r => r.viewName.endsWith("team_scores") && r.stepName == "joined_aggregate_keys") shouldBe 3
   }
 
+  it("replaces nested UNION rank winners after a key move and a wide mixed change") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE recent_events(k STRING, ts INT, v STRING) USING DELTA")
+    sql("CREATE TABLE archive_events(k STRING, ts INT, v STRING) USING DELTA")
+    sql("INSERT INTO recent_events VALUES ('a',2,'first'),('a',4,'second'),(NULL,2,'unknown')")
+    sql("INSERT INTO archive_events VALUES ('a',1,'old'),('untouched',3,'keep'),('b',2,'backup')")
+    sql(s"CREATE MATERIALIZED VIEW recent_feed $policy AS SELECT k,ts,v FROM recent_events")
+    sql(s"CREATE MATERIALIZED VIEW archive_feed $policy AS SELECT k,ts,v FROM archive_events")
+    val q = """WITH branch AS (
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS seq FROM recent_feed
+       |), candidates AS (
+       | SELECT k,ts,v,1 AS priority FROM branch WHERE seq=1
+       | UNION ALL SELECT k,ts,v,2 AS priority FROM archive_feed
+       |), ranked AS (
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY priority,ts DESC) AS rn FROM candidates
+       |) SELECT k,ts,v FROM ranked WHERE rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW event_winners $policy AS $q")
+    def check(step: String): Unit = {
+      refreshMv("recent_feed")
+      refreshMv("archive_feed")
+      refreshMv("event_winners")
+      assertMvCorrect("event_winners", q)
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .exists(r => r.viewName.endsWith("event_winners") && r.stepName == step) shouldBe true
+    }
+    sql("UPDATE recent_events SET k='b' WHERE ts=4")
+    sql("DELETE FROM recent_events WHERE k IS NULL")
+    check("union_rank_keys")
+    sql("INSERT INTO archive_events SELECT CAST(id AS STRING),5,'new' FROM range(1100)")
+    sql("DELETE FROM recent_events WHERE k='a'")
+    check("union_rank_keys_merge")
+  }
+
+  it("keeps the native write when two ranks finish independently before a join") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE ratings(k STRING, ts INT, v INT) USING DELTA")
+    sql("INSERT INTO ratings VALUES ('a',1,5),('b',2,1)")
+    sql(s"CREATE MATERIALIZED VIEW ratings_feed $policy AS SELECT k,ts,v FROM ratings")
+    val q = """WITH first_rank AS (
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts) AS rn FROM ratings_feed
+       |), last_rank AS (
+       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM ratings_feed
+       |) SELECT a.k, a.v AS first_v, b.v AS last_v FROM first_rank a LEFT JOIN last_rank b
+       | ON a.k=b.k AND b.rn=1 WHERE a.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW range_ratings $policy AS $q")
+    sql("INSERT INTO ratings VALUES ('a',3,6)")
+    refreshMv("ratings_feed")
+    refreshMv("range_ratings")
+    assertMvCorrect("range_ratings", q)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("range_ratings"))
+    steps.exists(s => s.stepName == "joined_window_keys" || s.stepName == "joined_window_keys_merge") shouldBe false
+  }
+
   it("uses both feed images for nested ranks whose outer partition is a lookup join key") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE edits(s STRING, k STRING, ts INT) USING DELTA")
