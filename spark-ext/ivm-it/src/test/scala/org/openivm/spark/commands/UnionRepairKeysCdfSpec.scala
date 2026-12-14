@@ -8,6 +8,106 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+  it("repairs joined groups from either side of an inner equality and maintains hidden counts") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE findings(machine STRING, ts INT, tag STRING) USING DELTA")
+    sql("CREATE TABLE audits(machine STRING, ts INT, region STRING) USING DELTA")
+    sql("INSERT INTO findings VALUES ('a',1,'x'),('a',1,'X'),('b',2,'y'),('b',3,'z')")
+    sql("INSERT INTO audits VALUES ('a',1,'east'),('b',2,'west')")
+    sql(s"CREATE MATERIALIZED VIEW finding_feed $policy AS SELECT DISTINCT machine,ts,tag FROM findings")
+    sql(s"CREATE MATERIALIZED VIEW audit_feed $policy AS SELECT machine,ts,region FROM audits")
+    val q = """SELECT a.machine,lower(f.tag) AS code,MAX(a.region) AS region,CAST(COUNT(*) AS INT) AS n
+       |FROM finding_feed f INNER JOIN audit_feed a ON f.machine=a.machine AND f.ts=a.ts
+       |GROUP BY a.machine,lower(f.tag)""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW summaries $policy AS $q")
+    val downstream = "SELECT machine,n FROM summaries"
+    sql(s"CREATE MATERIALIZED VIEW finding_counts $policy AS $downstream")
+    def check(): Unit = {
+      refreshMv("finding_feed")
+      refreshMv("audit_feed")
+      refreshMv("summaries")
+      refreshMv("finding_counts")
+      assertMvCorrect("summaries", q)
+      assertMvCorrect("finding_counts", s"SELECT machine,n FROM ($q)")
+    }
+    sql("DELETE FROM findings WHERE tag='X'")
+    check()
+    sql("UPDATE audits SET ts=3 WHERE machine='b'")
+    check()
+    sql("DELETE FROM audits WHERE machine='a'")
+    sql("INSERT INTO findings VALUES ('b',3,'Z')")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("summaries") && r.stepName == "joined_aggregate_keys") shouldBe 3
+  }
+
+  it("looks up the group when an inner join key differs from the output key") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE scores(id INT, v INT) USING DELTA")
+    sql("CREATE TABLE owners(id INT, team STRING) USING DELTA")
+    sql("INSERT INTO scores VALUES (1,10),(1,20),(2,30),(3,40)")
+    sql("INSERT INTO owners VALUES (1,'a'),(2,'a'),(3,'b')")
+    sql(s"CREATE MATERIALIZED VIEW score_feed $policy AS SELECT id,v FROM scores")
+    sql(s"CREATE MATERIALIZED VIEW owner_feed $policy AS SELECT id,team FROM owners")
+    val q = """SELECT o.team,MAX(s.v) AS peak,CAST(COUNT(*) AS INT) AS n
+       |FROM score_feed s INNER JOIN owner_feed o ON s.id=o.id GROUP BY o.team""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW team_scores $policy AS $q")
+    def check(): Unit = {
+      refreshMv("score_feed")
+      refreshMv("owner_feed")
+      refreshMv("team_scores")
+      assertMvCorrect("team_scores", q)
+    }
+    sql("DELETE FROM scores WHERE id=2")
+    check()
+    sql("UPDATE owners SET team='c' WHERE id=1")
+    sql("DELETE FROM scores WHERE id=1 AND v=10")
+    check()
+    sql("DELETE FROM owners WHERE id=3")
+    sql("DELETE FROM scores WHERE id=3")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("team_scores") && r.stepName == "joined_aggregate_keys") shouldBe 3
+  }
+
+  it("uses both feed images for nested ranks whose outer partition is a lookup join key") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE edits(s STRING, k STRING, ts INT) USING DELTA")
+    sql("CREATE TABLE commits(s STRING, k STRING, ts INT, tag STRING) USING DELTA")
+    sql("INSERT INTO edits VALUES ('m','X',1),('s','X',2),('t','Y',3),('u',NULL,4)")
+    sql("INSERT INTO commits VALUES ('s','X',10,'old'),('s','X',20,'new'),('t','Y',10,'stay')")
+    sql(s"CREATE MATERIALIZED VIEW edit_feed $policy AS SELECT s,k,ts FROM edits")
+    sql(s"CREATE MATERIALIZED VIEW commit_feed $policy AS SELECT s,k,ts,tag FROM commits")
+    val q = """WITH c AS (
+       | SELECT * FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY s,k ORDER BY ts DESC) AS r1 FROM commit_feed) a WHERE r1=1
+       |), ranked AS (
+       | SELECT e.*,c.tag,ROW_NUMBER() OVER (PARTITION BY e.k ORDER BY e.ts DESC) AS r2
+       | FROM edit_feed e LEFT JOIN c ON e.s=c.s AND e.k=c.k
+       |)
+       |SELECT s,k,ts,tag FROM ranked WHERE r2=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW latest_edit $policy AS $q")
+    val downstream = "SELECT k,tag FROM latest_edit"
+    sql(s"CREATE MATERIALIZED VIEW edit_tags $policy AS $downstream")
+    def check(): Unit = {
+      refreshMv("edit_feed")
+      refreshMv("commit_feed")
+      refreshMv("latest_edit")
+      refreshMv("edit_tags")
+      assertMvCorrect("latest_edit", q)
+      assertMvCorrect("edit_tags", s"SELECT k,tag FROM ($q)")
+    }
+    sql("DELETE FROM commits WHERE tag = 'new'")
+    check()
+    sql("UPDATE edits SET k=concat('Z',chr(39),'雪') WHERE s='s'")
+    sql("UPDATE commits SET k=concat('Z',chr(39),'雪') WHERE s='s'")
+    check()
+    sql("DELETE FROM edits WHERE k IS NULL")
+    check()
+    RefreshProfileCatalog.scanAll(spark).count(_.stepName == "joined_window_keys") shouldBe 3
+  }
+
   it("replaces grouped window rows for all changed dates, including old and null keys") {
     sql("CREATE TABLE a_feed(id INT, ts TIMESTAMP, v INT) USING DELTA")
     sql("CREATE TABLE b_feed(id INT, ts TIMESTAMP, v INT) USING DELTA")
@@ -100,7 +200,10 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     val inlined = RefreshProfileCatalog
       .scanAll(spark)
-      .count(r => r.stepName == "execute_refresh_sql_stmt" && r.detail.contains("stmt_kind=view_delta_inlined"))
+      .count(r =>
+        r.viewName.endsWith("combined") && r.stepName == "execute_refresh_sql_stmt" && r.detail
+          .contains("stmt_kind=view_delta_inlined")
+      )
     inlined shouldBe 2
   }
 }

@@ -7725,6 +7725,7 @@ case class RefreshMaterializedViewCommand(
       }
 
       // The CDF can contain retractions even when the projected bag only grows.
+      lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
       if (
         meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
         !meta.usesBackingDataTable && !filteredBackingCascade && meta.sourceTables.size == 1 &&
@@ -7836,7 +7837,6 @@ case class RefreshMaterializedViewCommand(
         if (replaceBatch) return executeFull("replacement_or_unavailable_classifier")
       }
 
-      lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
       if (
         ((meta.refreshType == RefreshTypeCode.AggregateGroup && meta.usesBackingDataTable) ||
           (meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable && AppendOnlyProjection
@@ -7899,31 +7899,42 @@ case class RefreshMaterializedViewCommand(
       // affected-row program for each occurrence of each UNION input.
       lazy val compiledUnion = groupRepairEnabled && AppendOnlyProjection.hasUnionAll(meta.querySql) &&
         wrapperResets.isEmpty && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
+      // Use the physical projection so a joined rank or group also repairs
+      // its hidden keys and counts. Keep UNION programs on their dedicated path.
+      val joinedRepair = (meta.refreshType == RefreshTypeCode.WindowPartition ||
+        meta.refreshType == RefreshTypeCode.AggregateGroup) && meta.usesBackingDataTable &&
+        groupRepairEnabled && meta.queryHasJoin && !compiledUnion && wrapperResets.isEmpty &&
+        meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty) &&
+        resolvedCdf.keySet == meta.sourceTables.toSet
       val groupedWindow =
         meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable && compiledUnion
       val unionLookup = meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin &&
         lockedUpstreams.isEmpty && compiledUnion
       if (
-        ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || groupedWindow || unionLookup) &&
+        ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || joinedRepair || groupedWindow || unionLookup) &&
         groupRepairEnabled && meta.lastVersion >= 0L && !filteredBackingCascade && cdfAppendAllowed &&
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
       ) {
         val groupTarget = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
         val strategy =
-          if (groupedWindow) "group_window_affected_keys"
+          if (joinedRepair && meta.refreshType == RefreshTypeCode.AggregateGroup) "joined_aggregate_keys"
+          else if (joinedRepair) "joined_window_keys"
+          else if (groupedWindow) "group_window_affected_keys"
           else if (unionLookup) "union_lookup_affected_keys"
           else "group_projection_affected_keys"
         val repair = profile.timeStep(strategy + "_analysis") {
           val direct = () => unlockedInputs.map { case (source, id) => bindInput(source, id) }
           val plan =
-            if (groupedWindow || unionLookup)
+            if (joinedRepair || groupedWindow || unionLookup)
               UnionRepairKeys.repair(
                 spark,
                 meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty),
                 meta.sourceTables,
                 changedInputs.keySet,
-                direct()
+                if (joinedRepair) Nil else direct(),
+                if (joinedRepair) currentSourceRelations else Map.empty,
+                source => cdfRows(spark, source, Seq(changedInputs(source)))
               )
             else
               WindowActiveKeys.projectionGroup(
@@ -7942,6 +7953,32 @@ case class RefreshMaterializedViewCommand(
         }
         repair match {
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
+          case Right((keys, current)) if joinedRepair =>
+            val predicate = profile.timeStep(strategy + "_predicate") {
+              val fields = keys.schema.fields
+              if (fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
+              else None
+            }
+            predicate match {
+              case Some(filter) =>
+                return applyBoundedCdf(cdfChangeBatches, strategy) {
+                  if (filter != "false")
+                    current
+                      .where(filter)
+                      .write
+                      .format("delta")
+                      .mode("overwrite")
+                      .option("replaceWhere", filter)
+                      .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+                      .save(meta.location)
+                }
+              case None =>
+                // Keep wide sets relational. The same changed keys restrict the
+                // current input and drive one atomic delete/insert.
+                return applyBoundedCdf(cdfChangeBatches, strategy + "_merge") {
+                  WindowActiveKeys.replaceKeys(groupTarget, keys, UnionRepairKeys.restrict(current, keys))
+                }
+            }
           case Right((keys, replacement)) =>
             profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
             return applyBoundedCdf(cdfChangeBatches, strategy) {
@@ -11810,6 +11847,14 @@ case class RefreshMaterializedViewCommand(
       }
       .take(4)
     val net = quoteCol(s"openivm_sp_net_${name.table}")
+    boundedKeyPredicate(spark.table(net).where("__openivm_net < 0"), fields, "v.")
+  }
+
+  private def boundedKeyPredicate(
+      keys: DataFrame,
+      fields: Array[StructField],
+      qualifier: String
+  ): Option[String] = {
     // Bound driver memory before collecting string keys, including a single
     // oversized value. Masked rows force the unpruned fallback, never a partial set.
     val stringFields = fields.filter(_.dataType.isInstanceOf[org.apache.spark.sql.types.StringType])
@@ -11831,20 +11876,15 @@ case class RefreshMaterializedViewCommand(
             else quoteCol(f.name)
           s"CASE WHEN $withinBudget THEN $value END"
         }
-    val select = (values :+ s"NOT ($withinBudget)").mkString(", ")
-    val limit  = if (fields.isEmpty) 1 else WindowReplaceMaxLiteralKeys + 1
-    val rows = spark
-      .sql(
-        s"SELECT $select FROM $net WHERE __openivm_net < 0 LIMIT $limit"
-      )
-      .collect()
+    val limit = if (fields.isEmpty) 1 else WindowReplaceMaxLiteralKeys + 1
+    val rows  = keys.selectExpr((values :+ s"NOT ($withinBudget)"): _*).limit(limit).collect()
     // Raw signed rows can cancel during consolidation. A false target
     // predicate makes a positive-only net batch avoid every target scan.
     if (rows.isEmpty) return Some("false")
     if (fields.isEmpty || rows.length > WindowReplaceMaxLiteralKeys) return None
     if (rows.exists(_.getBoolean(fields.length))) return None
     val predicates = fields.zipWithIndex.map { case (field, i) =>
-      val target = s"v.${quoteCol(field.name)}"
+      val target = qualifier + quoteCol(field.name)
       val values = rows
         .filterNot(_.isNullAt(i))
         .map { r =>
