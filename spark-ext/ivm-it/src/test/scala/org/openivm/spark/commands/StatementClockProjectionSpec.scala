@@ -64,6 +64,12 @@ class StatementClockProjectionSpec extends IvmParitySpecBase("statement-clock") 
     refreshMv("c_q")
     check(false)
     check(true)
+    val id      = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val current = MvCatalog.lookup(spark, id).get
+    MvCatalog.upsert(spark, current.copy(properties = current.properties - StatementClockProjection.Property))
+    check(false)
+    assert(hasProof(view))
+    check(true)
     val key  = "spark.sql.session.timeZone"
     val prev = spark.conf.get(key)
     try {

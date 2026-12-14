@@ -1,5 +1,6 @@
 package org.openivm.spark.common
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, RemoveFile}
 
@@ -10,7 +11,7 @@ import scala.util.Try
   * [[BatchVerdict]] and the bytes a change feed reads for it.
   *
   * Availability checks, classification, and sizing can inspect the same commits. A committed
-  * version is immutable in one log. Copied Delta directories retain the table ID but can diverge.
+  * version never changes, so each summary is kept per log path, table id, and version (at most 65536).
   * File availability is checked independently every time.
   */
 private[spark] object DeltaCommitSummaries {
@@ -19,13 +20,11 @@ private[spark] object DeltaCommitSummaries {
   final case class Summary(verdict: BatchVerdict, changeFeedBytes: Option[Long])
 
   private val MaxEntries = 65536
-
-  private case class Source(path: String, id: String)
-  private def source(log: DeltaLog, id: String): Source = Source(log.dataPath.toString, id)
+  private type CommitKey = (Path, String, Long)
 
   private val summaries =
-    new java.util.LinkedHashMap[(Source, Long), Summary](1024, 0.75f, true) {
-      override def removeEldestEntry(eldest: java.util.Map.Entry[(Source, Long), Summary]): Boolean =
+    new java.util.LinkedHashMap[CommitKey, Summary](1024, 0.75f, true) {
+      override def removeEldestEntry(eldest: java.util.Map.Entry[CommitKey, Summary]): Boolean =
         size() > MaxEntries
     }
 
@@ -50,23 +49,25 @@ private[spark] object DeltaCommitSummaries {
   private def summarize(actions: Seq[Action]): Summary =
     Summary(DeltaCommitClassifier.classifyCommit(actions), changeFeedBytes(actions))
 
-  private def cache(key: Source, entries: Iterable[(Long, Summary)]): Unit =
-    summaries.synchronized(entries.foreach { case (version, summary) => summaries.put((key, version), summary) })
+  private def cache(path: Path, tableId: String, entries: Iterable[(Long, Summary)]): Unit =
+    summaries.synchronized(entries.foreach { case (version, summary) =>
+      summaries.put((path, tableId, version), summary)
+    })
 
   /** Reuse immutable facts from commits the availability check has already read. */
   def rememberChecked(log: DeltaLog, tableId: String, commits: Seq[(Long, Seq[Action])]): Unit = {
-    val key = source(log, tableId)
+    val path = log.logPath
     val missing = summaries.synchronized(commits.filterNot { case (version, _) =>
-      summaries.containsKey((key, version))
+      summaries.containsKey((path, tableId, version))
     })
     // Classification failures must still be handled by the normal classifier caller.
     val entries = missing.flatMap { case (version, actions) => Try(summarize(actions)).toOption.map(version -> _) }
-    cache(key, entries)
+    cache(path, tableId, entries)
   }
 
   def verifiedAppend(log: DeltaLog, tableId: String, start: Long, end: Long): Boolean = summaries.synchronized {
-    val key   = source(log, tableId)
-    val known = (start to end).iterator.map(v => Option(summaries.get((key, v))).map(_.verdict)).toVector
+    val path  = log.logPath
+    val known = (start to end).iterator.map(v => Option(summaries.get((path, tableId, v))).map(_.verdict)).toVector
     known.contains(Some(BatchVerdict.InsertOnly)) &&
     known.forall(v => v.contains(BatchVerdict.InsertOnly) || v.contains(BatchVerdict.Noop))
   }
@@ -77,9 +78,9 @@ private[spark] object DeltaCommitSummaries {
     * @param tableId the table's metadata id; a table recreated at the same path gets a new one
     */
   def range(log: DeltaLog, tableId: String, start: Long, end: Long): Vector[(Long, Summary)] = {
-    val key = source(log, tableId)
+    val path = log.logPath
     val known = summaries.synchronized {
-      (start to end).iterator.map(version => version -> summaries.get((key, version))).toVector
+      (start to end).iterator.map(version => version -> summaries.get((path, tableId, version))).toVector
     }
     if (known.forall(_._2 != null)) known
     else {
@@ -91,7 +92,7 @@ private[spark] object DeltaCommitSummaries {
           version -> summarize(actions)
         }
         .toVector
-      cache(key, read)
+      cache(path, tableId, read)
       read
     }
   }

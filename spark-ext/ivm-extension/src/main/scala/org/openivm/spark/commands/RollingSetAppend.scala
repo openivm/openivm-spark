@@ -98,17 +98,18 @@ private[commands] object RollingSetAppend {
       case _ => false
     }
 
+  def candidate(spark: SparkSession, plan: LogicalPlan): Boolean =
+    spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
+      plan.exists(_.isInstanceOf[Distinct]) &&
+      plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[CurrentDate])))
+
   def capture(
       spark: SparkSession,
       query: String,
       analyzed: LogicalPlan,
       inputs: CdfCreateSnapshots.Captured
   ): Option[Plan] = Try {
-    if (
-      !spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) ||
-      !analyzed.exists(_.isInstanceOf[Distinct]) ||
-      !analyzed.exists(_.expressions.exists(_.exists(_.isInstanceOf[CurrentDate])))
-    ) None
+    if (!candidate(spark, analyzed)) None
     else {
       val day     = AppendOnlyProjection.dateSnapshot(spark, analyzed)
       val sources = inputs.sources.sortBy(_.name)

@@ -108,6 +108,10 @@ private[commands] object StatementClockProjection {
     }
   }
 
+  def candidate(plan: LogicalPlan): Boolean =
+    plan.exists(_.isInstanceOf[Window]) &&
+      plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[CurrentTimestamp])))
+
   def capture(
       spark: SparkSession,
       querySql: String,
@@ -116,9 +120,7 @@ private[commands] object StatementClockProjection {
   ): Option[Proof] = Try {
     for {
       plan <- Some(analyzed)
-        .filter(p =>
-          p.exists(_.isInstanceOf[Window]) && p.exists(_.expressions.exists(_.exists(_.isInstanceOf[CurrentTimestamp])))
-        )
+        .filter(candidate)
         .map(p => InlineCTE(alwaysInline = true)(p))
       column <- clock(plan)
       date =

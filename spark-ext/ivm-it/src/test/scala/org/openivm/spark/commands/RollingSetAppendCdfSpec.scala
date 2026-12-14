@@ -54,6 +54,8 @@ class RollingSetAppendCdfSpec extends IvmParitySpecBase("calendar-set") with Cdf
     refreshMv(view)
     assertMvCorrect(view, query)
     count shouldBe 2
+    val current = MvCatalog.lookup(spark, id).get
+    MvCatalog.upsert(spark, current.copy(properties = current.properties - RollingSetAppend.Property))
     sql("DELETE FROM calendar_b WHERE region = 'extra'")
     refreshMv(names(1))
     refreshMv(view)
