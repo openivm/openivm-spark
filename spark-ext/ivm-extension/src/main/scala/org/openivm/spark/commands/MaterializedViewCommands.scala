@@ -11074,15 +11074,36 @@ case class RefreshMaterializedViewCommand(
                 )
               }
 
-              // A keyed MAX_BY refresh avoids the full current snapshot used by the terminal MERGE.
-              val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else None
+              // A projection of MAX_BY groups joined on the common key has one
+              // row per base group. Appends cannot remove a base group, so the
+              // repaired groups can replace their prior winners in one write.
+              val winnerMerge = keyedMaxBy.filter(_ => cdfCurrentDiffMerge && batchInsertOnly).flatMap { plan =>
+                SparkRefreshRewriter
+                  .terminalCurrentDiff(rewritten.statements, mergeTargetId, name.table, meta.location, meta.lastVersion)
+                  .collect {
+                    case (stage, Seq(column), affected)
+                        if stage.name == plan.currentName && affected == plan.affectedName &&
+                          plan.keys.columns.toSeq == Seq(column) &&
+                          CdfNetChangeGrouping.lossless(plan.keys.schema.head.dataType) &&
+                          plan.current.schema.map(f => f.name -> f.dataType) ==
+                          spark.table(sqlIdent(mergeTargetId)).schema.map(f => f.name -> f.dataType) &&
+                          DeltaTableVersion.requireLatest(spark, meta.location) == meta.lastVersion =>
+                      val key = quoteCol(column)
+                      val sql = s"MERGE INTO ${sqlIdent(mergeTargetId)} AS v USING ${quoteCol(stage.name)} AS d " +
+                        s"ON v.$key <=> d.$key WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+                      (sql, Seq(stage.name), Some(plan.current))
+                  }
+              }
+              val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else winnerMerge
               if (terminalMerge.isDefined) {
                 val (merge, stages, reduced) = terminalMerge.get
                 withPlanTimeBroadcastDisabled {
                   stages.zipWithIndex.foreach { case (stage, index) =>
                     sourceSnapshotTempViews += stage
                     if (index == 0 && reduced.isDefined) {
-                      profile.timeStep("group_recompute_anti_join") {
+                      profile.timeStep(
+                        if (winnerMerge.isDefined) "max_by_keyed_recompute" else "group_recompute_anti_join"
+                      ) {
                         reduced.get.createOrReplaceTempView(stage)
                       }
                     } else executeSqlAt(SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(index)), index)
@@ -11091,12 +11112,13 @@ case class RefreshMaterializedViewCommand(
                     merge,
                     2,
                     sourceIndex = Some(2),
-                    sourceDispatchRule = "terminal-current-diff-merge@1"
+                    sourceDispatchRule =
+                      if (winnerMerge.isDefined) "max-by-winner-merge@1" else "terminal-current-diff-merge@1"
                   )
                 }
                 cascadeProducedChanges = false
                 profile.appendStep(
-                  "terminal_current_diff_merge",
+                  if (winnerMerge.isDefined) "max_by_winner_merge" else "terminal_current_diff_merge",
                   if (propagation.requiresMvCdf) "cascade=cdf" else "",
                   0L
                 )

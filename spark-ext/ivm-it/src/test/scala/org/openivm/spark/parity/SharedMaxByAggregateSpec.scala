@@ -146,6 +146,7 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     assertMvCorrect("max_by_current", query)
     val steps = RefreshProfileCatalog.scanAll(spark).map(_.stepName).toSet
     steps should contain("max_by_stored_winners")
+    steps should contain("max_by_winner_merge")
     sql("DELETE FROM max_by_feed WHERE id=1 AND kind=1")
     refreshMv("max_by_current")
     assertMvCorrect("max_by_current", query)

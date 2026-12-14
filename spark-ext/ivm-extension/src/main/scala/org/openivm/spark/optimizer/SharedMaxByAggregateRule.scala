@@ -329,9 +329,7 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
     // stored result does not imply absence from every aggregate's history.
     val mandatory = definitions.head._3
     val verifyMissing = mandatory.incomingRank.nullable || base.value.filter.nonEmpty ||
-      mandatory.incomingFilters.exists(p =>
-        definitions.tail.exists(d => !d._3.incomingFilters.exists(_.semanticEquals(p)))
-      )
+      !definitions.tail.forall(d => mandatory.covers(d._3))
     StoredMaxByAppend.repair(
       spark,
       StreamingDatasetAccess.ofRows(spark, incoming),

@@ -20,7 +20,11 @@ private[optimizer] object StoredMaxByAppend {
       incomingRank: Expression,
       incomingFilters: Seq[Expression],
       present: Attribute
-  )
+  ) {
+    def covers(other: Winner): Boolean =
+      incomingKey.semanticEquals(other.incomingKey) &&
+        incomingFilters.forall(p => other.incomingFilters.exists(_.semanticEquals(p)))
+  }
 
   private def bind(expression: Expression, columns: AttributeMap[Attribute]): Expression =
     expression.transform { case attribute: Attribute => columns(attribute) }
@@ -76,7 +80,11 @@ private[optimizer] object StoredMaxByAppend {
     // even though it has a base row. Check before filtering by presence.
     val ambiguous           = if (verifyMissing) Or(Not(savedExists), conflict) else conflict
     val conflictingExisting = Project(Seq(groupKey), Filter(ambiguous, joined))
-    val duplicateIncomingRanks = winners.map { winner =>
+    // A tie in a filtered subset is also a tie in the covering input
+    // when the grouping key and ordering expression are identical.
+    val base   = winners.head
+    val checks = base +: winners.tail.filterNot(w => base.incomingRank.semanticEquals(w.incomingRank) && base.covers(w))
+    val duplicateIncomingRanks = checks.map { winner =>
       val eligible = winner.incomingFilters.reduceLeftOption(And).fold(delta)(Filter(_, delta))
       val key      = Alias(winner.incomingKey, groupKey.name)()
       val size     = Alias(Count(Seq(Literal(1))).toAggregateExpression(), "__openivm_max_by_rank_count")()
