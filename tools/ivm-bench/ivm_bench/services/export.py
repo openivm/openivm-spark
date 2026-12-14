@@ -35,17 +35,21 @@ def require_cors(url: str, origin: str, etag: str) -> None:
 
     Each response must let that page read this snapshot's own ETag, not merely expose some ETag header.
     """
-    def preflight(method: str) -> bool:
+    def preflight(method: str, sent: list[str]) -> bool:
+        """The browser's preflight for exactly this method and the headers that request sends."""
         request = Request(url, method="OPTIONS", headers={"Origin": origin, "Access-Control-Request-Method": method,
-                                                           "Access-Control-Request-Headers": "range,if-match"})
+                                                           "Access-Control-Request-Headers": ",".join(sent)})
         with urlopen(request, timeout=30) as response:
             allowed = _tokens(response.headers.get("Access-Control-Allow-Headers"))
             return (response.headers.get("Access-Control-Allow-Origin") in (origin, "*")
                     and bool({method.lower(), "*"} & _tokens(response.headers.get("Access-Control-Allow-Methods")))
-                    and ({"range", "if-match"} <= allowed or "*" in allowed))
+                    and (set(sent) <= allowed or "*" in allowed))
 
     def read(method: str, headers: dict[str, str], status: int, prefix: bytes) -> bool:
-        request = Request(url, method=method, headers={"Origin": origin, "If-Match": etag, **headers})
+        headers = {"If-Match": etag, **headers}
+        if not preflight(method, sorted(name.lower() for name in headers)):
+            return False
+        request = Request(url, method=method, headers={"Origin": origin, **headers})
         with urlopen(request, timeout=30) as response:
             return (response.status == status
                     and response.headers.get("Access-Control-Allow-Origin") in (origin, "*")
@@ -54,8 +58,7 @@ def require_cors(url: str, origin: str, etag: str) -> None:
                     and response.read(len(prefix) + 1) == prefix)
 
     try:
-        admitted = (preflight("HEAD") and preflight("GET")
-                    and read("HEAD", {}, 200, b"") and read("GET", {"Range": "bytes=0-3"}, 206, b"PAR1"))
+        admitted = read("HEAD", {}, 200, b"") and read("GET", {"Range": "bytes=0-3"}, 206, b"PAR1")
     except (URLError, ConnectionError):
         admitted = False
     require(admitted, f"A page on {origin} could not HEAD the snapshot, read its ETag {etag} "

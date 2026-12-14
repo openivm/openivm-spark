@@ -4,7 +4,7 @@
 
 ## What runs
 
-For a same-repository, non-draft PR into `main`, the `ivm-bench` workflow runs beside the Spark 3.5/4.1 `gci` checks. Marking a PR ready or retargeting it to `main` starts it; converting it back to draft, retargeting it away from `main` or closing it cancels it; title and body edits leave it alone. It resolves `main` once, uses the PR **head** SHA (never the merge commit), and uses the ivm-bench and openivm-site commits pinned in [`tools/ivm-bench/pins.json`](../../tools/ivm-bench/pins.json). The measurement holds one `openivm-spark-azure` runner:
+For a same-repository, non-draft PR into `main`, the `ivm-bench` workflow runs beside the Spark 3.5/4.1 `gci` checks. Marking a PR ready or retargeting it to `main` starts it; converting it back to draft, retargeting it away from `main` or closing it cancels it; title and body edits leave it alone, and a re-run never cancels another run (a stale re-run fails its live-PR checks instead). It resolves `main` once, uses the PR **head** SHA (never the merge commit), and uses the ivm-bench and openivm-site commits pinned in [`tools/ivm-bench/pins.json`](../../tools/ivm-bench/pins.json). The measurement holds one `openivm-spark-azure` runner:
 
 1. Build both Spark 4.1 OpenIVM assemblies and native bundles, each with its own Spark/OpenIVM/LPTS pins, before anything is timed.
 2. Generate standard TPC-DI data (SF100 in CI) and run vanilla Spark as a warm-up. No DuckDB workload runs.
