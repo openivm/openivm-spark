@@ -4,14 +4,13 @@ import hashlib
 import io
 import secrets
 import shutil
-import socket
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from ivm_bench.adapters import process
 from ivm_bench.adapters.docker import Docker
@@ -22,12 +21,20 @@ from ivm_bench.domain.documents import canonical_json, decode_json, read_bounded
 from ivm_bench.domain.errors import IvmBenchError, require
 
 EXPORTS = {f"{role}.{kind}" for role in ROLES for kind in ("png", "json")}
+# The public container's CORS rules admit browser reads only from this preview origin (and openivm.org).
+PREVIEW_ORIGIN = "http://127.0.0.1:4175"
 
 
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+def require_cors(url: str, origin: str) -> None:
+    """Fail before the browser does when `url` would refuse the page's ranged, version-pinned reads."""
+    preflight = Request(url, method="OPTIONS", headers={"Origin": origin, "Access-Control-Request-Method": "GET",
+                                                         "Access-Control-Request-Headers": "range,if-match"})
+    try:
+        with urlopen(preflight, timeout=30) as response:
+            allowed = response.headers.get("Access-Control-Allow-Origin")
+    except (URLError, ConnectionError):
+        allowed = None
+    require(allowed in (origin, "*"), f"The snapshot URL does not admit browser reads from {origin} (CORS)")
 
 
 def png_dimensions(data: bytes) -> tuple[int, int]:
@@ -96,13 +103,16 @@ class SiteExporter:
         Exports land in a staging sibling that replaces `out` only once verified, so a failed render can be retried.
         """
         require(not out.exists() or not any(out.iterdir()), f"{out} already holds exports")
+        origin = PREVIEW_ORIGIN
+        require_cors(data_url, origin)
         staging = out.with_name(f"{out.name}.partial")
         if staging.exists():
             shutil.rmtree(staging)
         staging.mkdir(parents=True)
         self.build()
-        port = free_port()
-        origin = f"http://127.0.0.1:{port}"
+        # A killed earlier preview leaves Astro's lock behind, which would refuse this one.
+        (self.site / ".astro" / "preview.json").unlink(missing_ok=True)
+        port = origin.rsplit(":", 1)[1]
         name = f"ivm-bench-render-{comparison.id.replace('.', '-')}-{secrets.token_hex(4)}"
         user = f"{self.site.stat().st_uid}:{self.site.stat().st_gid}"
         # Sharing this container's network lets the browser reach the preview and a local Parquet server.
@@ -110,7 +120,7 @@ class SiteExporter:
                         "--shm-size", "2g", "--user", user, "--env", "HOME=/tmp",
                         "--volume", f"{self.docker.host_path(self.site)}:/work/site",
                         "--volume", f"{self.docker.host_path(staging)}:/work/out", "--workdir", "/work/site",
-                        self.image, "npm", "run", "preview", "--", "--host", "127.0.0.1", "--port", str(port),
+                        self.image, "npm", "run", "preview", "--", "--host", "127.0.0.1", "--port", port,
                         "--strictPort")
         try:
             self._await(origin, name)
@@ -137,7 +147,8 @@ class SiteExporter:
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             if self.docker.run("inspect", "--format", "{{.State.Running}}", name) != "true":
-                raise IvmBenchError("The pinned site preview exited before serving")
+                self.docker.run("logs", "--tail", "40", name, capture=False, check=False)
+                raise IvmBenchError(f"The pinned site preview exited before serving {origin}")
             try:
                 with urlopen(f"{origin}/benchmark/", timeout=2) as response:
                     if response.status == 200:
