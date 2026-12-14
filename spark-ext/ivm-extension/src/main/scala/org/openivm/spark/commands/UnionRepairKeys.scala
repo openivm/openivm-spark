@@ -163,6 +163,12 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
             ((upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
               (joinedGroup && !root.exists(_.isInstanceOf[Union]))) =>
         a.child -> a.aggregateExpressions.filter(e => a.groupingExpressions.exists(_.semanticEquals(strip(e))))
+      case p: Project
+          if upstream.nonEmpty && p.exists(_.isInstanceOf[Union]) &&
+            !p.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join]) && p.exists(_.isInstanceOf[Aggregate]) =>
+        // The key must be recoverable on both sides of any update, before
+        // applying the potentially many-to-one public projection.
+        p.child -> p.projectList.filter(_.name.matches("openivm_group_key_[0-9]+"))
       case p: Project if projectedRankOrJoin =>
         p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute])
       case _ => return Left("query_shape")

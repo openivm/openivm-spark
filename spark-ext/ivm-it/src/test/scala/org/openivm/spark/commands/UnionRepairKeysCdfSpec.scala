@@ -326,6 +326,41 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     RefreshProfileCatalog.scanAll(spark).count(_.stepName == "group_window_affected_keys") shouldBe 4
   }
 
+  it("repairs a UNION on its hidden keys before a many-to-one projection") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE north_ids(k STRING, tag STRING) USING DELTA")
+    sql("CREATE TABLE south_ids(k STRING, tag STRING) USING DELTA")
+    sql("INSERT INTO north_ids VALUES ('X','one'), ('x','one'), ('z','three'), (NULL,'nil'), (NULL,'X'), ('X',NULL)")
+    sql("INSERT INTO south_ids VALUES ('X','one'), ('y','two'), ('y','two')")
+    sql(s"CREATE MATERIALIZED VIEW north_feed $policy AS SELECT k,tag FROM north_ids")
+    sql(s"CREATE MATERIALIZED VIEW south_feed $policy AS SELECT k,tag FROM south_ids")
+    val q = """WITH identifiers AS (
+      | SELECT k,tag FROM north_feed UNION SELECT k,tag FROM south_feed
+      |)
+      |SELECT CASE WHEN trim(k) RLIKE '^[A-Za-z]' THEN lower(trim(k)) ELSE NULL END AS code, lower(tag) AS tag
+      |FROM identifiers""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW united_ids $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW id_copy $policy AS SELECT code,tag FROM united_ids")
+    def check(): Unit = {
+      Seq("north_feed", "south_feed", "united_ids", "id_copy").foreach(refreshMv(_))
+      assertMvCorrect("united_ids", q)
+      assertMvCorrect("id_copy", q)
+    }
+    // Hashing skips NULL fields. (NULL,'X') and ('X',NULL) collide, and the latter must survive.
+    sql("DELETE FROM north_ids WHERE (k='X' AND tag IS NOT NULL) OR k IS NULL")
+    check()
+    sql("UPDATE south_ids SET k='X' WHERE k='y'")
+    sql("UPDATE north_ids SET k=NULL WHERE k='x'")
+    check()
+    sql("INSERT INTO south_ids SELECT concat('d',cast(id AS STRING)), 'many' FROM range(1100)")
+    check()
+    sql("INSERT INTO south_ids SELECT concat('e',cast(id AS STRING)), 'many' FROM range(10040)")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("united_ids")).map(_.stepName)
+    steps.count(_ == "union_group_keys") shouldBe 3
+    steps.count(_ == "union_group_keys_merge") shouldBe 1
+  }
+
   it("uses every affected lookup key from a self-join, including the old side of a move") {
     sql("CREATE TABLE child_feed(k INT, d INT, parent INT) USING DELTA")
     sql("CREATE TABLE parent_feed(k INT, d INT, parent INT) USING DELTA")

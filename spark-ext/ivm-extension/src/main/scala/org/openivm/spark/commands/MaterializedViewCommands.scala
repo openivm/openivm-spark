@@ -7919,13 +7919,17 @@ case class RefreshMaterializedViewCommand(
       val unionRank =
         partitionedWindow && !meta.usesBackingDataTable && !meta.queryHasJoin && hasUnion && (feedRepairAllowed || mixedRank)
       // The physical projection includes any hidden grouping keys and counts.
-      val keyedFeed = unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
-        meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
-        (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
-         else
-           partitionedWindow && originalAnalyzed.exists(
-             _.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]
-           )))
+      val unionGroup = meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
+        meta.usesBackingDataTable && feedRepairAllowed &&
+        meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).exists(AppendOnlyProjection.hasUnionAll)
+      val keyedFeed =
+        unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
+          meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
+          (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
+           else
+             partitionedWindow && originalAnalyzed.exists(
+               _.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]
+             )))
       val dateUnion = meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
         !meta.usesBackingDataTable && !batchInsertOnly && hasUnion && feedRepairAllowed &&
         originalAnalyzed.output.exists(_.dataType == DateType)
@@ -7942,6 +7946,7 @@ case class RefreshMaterializedViewCommand(
         val groupTarget = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
         val strategy =
           if (keyedFeed && meta.refreshType == RefreshTypeCode.AggregateGroup) "joined_aggregate_keys"
+          else if (unionGroup) "union_group_keys"
           else if (unionRank) "union_rank_keys"
           else if (keyedFeed) "joined_window_keys"
           else if (groupedWindow) "group_window_affected_keys"
@@ -7991,7 +7996,14 @@ case class RefreshMaterializedViewCommand(
             if (!keyedFeed) profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
             val predicate = profile.timeStep(strategy + "_predicate") {
               val fields = keys.schema.fields
-              if (keyedFeed && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
+              if (unionGroup && fields.forall(_.dataType == StringType)) {
+                // Both the target and the recomputation use this identical predicate.
+                // A collision only widens the slice. Grouping still uses the original columns.
+                val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
+                collectWindowReplaceKeySet(keys.selectExpr(bucket), bucket, CdfWindowReplaceMaxLiteralKeys).map { set =>
+                  if (set.literals.isEmpty) "false" else s"$bucket IN (${set.literals.mkString(",")})"
+                }
+              } else if (keyedFeed && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
               else
                 fields.find(_.dataType == DateType).flatMap { day =>
                   // Projecting a proved repair key onto the date gives a superset.
