@@ -9,6 +9,25 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
 
+  it("joins just one UNION ALL arm when every other arm has a disqualifying literal") {
+    sql("CREATE TABLE inputs(id INT, v STRING) USING DELTA")
+    sql("CREATE TABLE matches(id INT, w STRING) USING DELTA")
+    sql("INSERT INTO inputs VALUES (1,'a'),(1,'a'),(2,'b'),(NULL,'c')")
+    sql("INSERT INTO matches VALUES (1,'x'),(1,NULL),(NULL,'z')")
+    val q = """SELECT a.*, b.w FROM (
+             | SELECT 'x' AS product, 'A' AS kind, id, v FROM inputs
+             | UNION ALL SELECT 'x', 'B', id, v FROM inputs
+             | UNION ALL SELECT CAST(NULL AS STRING), 'B', id, v FROM inputs
+             | UNION ALL SELECT 'y', 'B', id, v FROM inputs
+             |) a LEFT JOIN matches b ON a.id=b.id AND a.product=CAST('x' AS STRING) AND a.kind='B'""".stripMargin
+    def plan(query: String) = UnionKeyLookups.singleArm(spark.sql(query).queryExecution.analyzed)
+    val rewritten           = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan(q).get)
+    rewritten.collect().toSeq should contain theSameElementsAs spark.sql(q).collect().toSeq
+    plan(q.replace(" AND a.kind='B'", "")) shouldBe empty
+    plan(q.replace(" AND a.kind='B'", " OR a.kind='B'")) shouldBe empty
+    plan(q.replace("SELECT 'y'", "SELECT 'x'")) shouldBe empty
+  }
+
   it("shares the ranked inputs of a grouped key union only when each lookup returns at most one row") {
     sql("CREATE TABLE scores(id INT, region INT, ts INT, v STRING) USING DELTA")
     sql("CREATE TABLE tiers(id INT, region INT, ts INT, v STRING) USING DELTA")

@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{CollectList, First}
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
-import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, InlineCTE}
+import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, CombineUnions, InlineCTE, PushProjectionThroughUnion}
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical._
 import scala.util.control.NonFatal
@@ -28,6 +28,58 @@ private[commands] object UnionKeyLookups extends PredicateHelper {
     case p: Project                                  => Seq(p)
     case _                                           => throw new IllegalArgumentException("Expected a key projection")
   }
+
+  private def restore(attr: Attribute, value: Expression): NamedExpression =
+    Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier, explicitMetadata = Some(attr.metadata))
+
+  /** If the ON condition can match just one UNION ALL arm, only that arm
+    * needs a left join. The others keep every row, with a null lookup.
+    * Keep exactly one reader of the lookup, including for duplicate keys.
+    */
+  def singleArm(root: LogicalPlan): Option[LogicalPlan] = try {
+    def distribute(j: Join, condition: Expression): Option[LogicalPlan] = {
+      val tests = splitConjunctivePredicates(condition).collect {
+        case e: EqualTo if e.references.nonEmpty && e.references.subsetOf(j.left.outputSet) => e
+      }
+      if (tests.isEmpty || !j.deterministic || SubqueryExpression.hasSubquery(condition)) return None
+      val inputs = CombineUnions(CollapseProject(EliminateSubqueryAliases(j.left)))
+      val union = CollapseProject(PushProjectionThroughUnion(inputs)) match {
+        case u: Union if !u.byName && !u.allowMissingCol => u
+        case _                                           => return None
+      }
+      def constant(e: Expression): Boolean = e match {
+        case _: Literal => true
+        case c: Cast    => constant(c.child)
+        case _          => false
+      }
+      def excluded(arm: LogicalPlan): Boolean = arm match {
+        case Project(columns, _) =>
+          val binding = AttributeMap(j.left.output.zip(columns.map(strip)))
+          tests.exists { test =>
+            val l = test.left.transform { case a: Attribute => binding(a) }
+            val r = test.right.transform { case a: Attribute => binding(a) }
+            constant(l) && constant(r) && EqualTo(l, r).eval() != true
+          }
+        case _ => false
+      }
+      val arms = union.children.map(arm => arm -> excluded(arm))
+      if (arms.size < 2 || arms.count(!_._2) != 1) return None
+      val result = Union(arms.map {
+        case (arm, true) =>
+          val padding = j.right.output.map(a => Alias(Literal.create(null, a.dataType), a.name)())
+          Project(arm.output ++ padding, arm)
+        case (arm, false) =>
+          val binding = AttributeMap(j.left.output.zip(arm.output))
+          val on      = condition.transform { case a: Attribute if binding.contains(a) => binding(a) }
+          j.copy(left = arm, condition = Some(on))
+      })
+      Some(Project(j.output.zip(result.output).map { case (a, b) => restore(a, b) }, result))
+    }
+    val plan = root.transformUp { case j @ Join(_, _, LeftOuter, Some(condition), JoinHint.NONE) =>
+      distribute(j, condition).getOrElse(j)
+    }
+    Option(plan).filter(p => (p ne root) && p.resolved && p.output == root.output && p.schema == root.schema)
+  } catch { case NonFatal(_) => None }
 
   private def group(d: Distinct, lookups: Seq[Lookup], source: LogicalPlan => Option[String]): LogicalPlan = {
     val branches = arms(d)
@@ -79,8 +131,6 @@ private[commands] object UnionKeyLookups extends PredicateHelper {
       }
       plan -> rows
     }
-    def restore(attr: Attribute, value: Expression): NamedExpression =
-      Alias(value, attr.name)(exprId = attr.exprId, qualifier = attr.qualifier, explicitMetadata = Some(attr.metadata))
     val values = lookups.zip(elements).flatMap { case (l, elem) =>
       l.payload.zipWithIndex.map { case (a, i) => restore(a, GetStructField(elem, i)) }
     }
