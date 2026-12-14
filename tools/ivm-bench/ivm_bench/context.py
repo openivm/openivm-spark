@@ -188,6 +188,7 @@ class Workspace:
             require(run_id == self.actions.run_id and attempt <= self.actions.attempt,
                     "The comparison belongs to another workflow run")
             trusted = Comparison("github", run_id, attempt, self.scale_factor(None), main, self.actions.expected_head,
-                                 self.pins.benchmark, self.pins.renderer, self.tooling_sha, pull["number"])
+                                 self.pins.benchmark, self.pins.renderer, self.pins.renderer_image, self.tooling_sha,
+                                 pull["number"])
             require(comparison == trusted, "comparison.json does not match this workflow's trusted context")
         return comparison, layout

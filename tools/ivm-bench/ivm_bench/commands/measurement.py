@@ -47,11 +47,12 @@ def plan(workspace: Workspace, main_sha: str | None, scale_factor: int | None) -
         require(is_sha(main) and main_sha in (None, main), "CI measures the main SHA its resolve stage pinned")
         assert main is not None
         return Comparison("github", actions.run_id, actions.attempt, scale, main, actions.expected_head,
-                          pins.benchmark, pins.renderer, tooling, actions.pull_request["number"])
+                          pins.benchmark, pins.renderer, pins.renderer_image, tooling, actions.pull_request["number"])
     require(workspace.git.is_clean(), "Commit and push your changes first: the harness builds the pushed commit")
     main = resolve_main(workspace, main_sha)
     verify_revisions(workspace, main, tooling)
-    return Comparison("local", str(int(time.time())), 1, scale, main, tooling, pins.benchmark, pins.renderer, tooling)
+    return Comparison("local", str(int(time.time())), 1, scale, main, tooling, pins.benchmark, pins.renderer,
+                      pins.renderer_image, tooling)
 
 
 def metadata(workspace: Workspace) -> RunMetadata:

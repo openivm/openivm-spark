@@ -54,7 +54,7 @@ def render(workspace: Workspace, comparison: Comparison, layout: RunLayout, etag
     with engine.exclusive(docker):
         engine.require_idle(docker)
         site = workspace.checkout(comparison.renderer)
-        exporter = SiteExporter(docker, workspace.pins.renderer_image, site)
+        exporter = SiteExporter(docker, comparison.renderer_image, site)
         with served_snapshot(comparison, layout, etag) as (url, version):
             if comparison.origin == "github":
                 # The comment's live views load this same published blob from the public site.

@@ -91,6 +91,8 @@ class Comparison:
     head_sha: str
     benchmark: Pin
     renderer: Pin
+    # Re-rendering a saved comparison reuses its own browser image even after pins.json moves on.
+    renderer_image: str
     tooling_sha: str
     pr_number: int | None = None
 
@@ -102,6 +104,8 @@ class Comparison:
                 "Scale factor must be 10 or 100, the scales the benchmark site renders")
         require(all(is_sha(sha) for sha in (self.main_sha, self.head_sha, self.tooling_sha)),
                 "Expected full lowercase main, head and tooling SHAs")
+        require(isinstance(self.renderer_image, str) and IMAGE.fullmatch(self.renderer_image),
+                "Expected a digest-pinned renderer image")
         require((self.origin == "github") == (type(self.pr_number) is int and self.pr_number > 0),
                 "GitHub comparisons (and only those) belong to a pull request")
 
@@ -131,12 +135,13 @@ class Comparison:
             "schema": SCHEMA, "comparison_id": self.id, "origin": self.origin, "run_id": self.run_id,
             "attempt": self.attempt, "scale_factor": self.scale_factor, "main_sha": self.main_sha,
             "head_sha": self.head_sha, "benchmark": self.benchmark.to_json(), "renderer": self.renderer.to_json(),
-            "tooling_sha": self.tooling_sha, "pr_number": self.pr_number,
+            "renderer_image": self.renderer_image, "tooling_sha": self.tooling_sha, "pr_number": self.pr_number,
         }
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "Comparison":
-        fields = ("origin", "run_id", "attempt", "scale_factor", "main_sha", "head_sha", "tooling_sha", "pr_number")
+        fields = ("origin", "run_id", "attempt", "scale_factor", "main_sha", "head_sha", "renderer_image",
+                  "tooling_sha", "pr_number")
         require(set(data) == {"schema", "comparison_id", "benchmark", "renderer", *fields}
                 and data["schema"] == SCHEMA, "Unrecognised comparison document")
         try:

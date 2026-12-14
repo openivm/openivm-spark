@@ -43,6 +43,12 @@ def exact_mix(value: object) -> bool:
     return isinstance(value, dict) and value == MIX and all(is_number(x) for x in value.values())
 
 
+def recorded(value: object) -> str:
+    """Quote a recorded setting in a diagnostic, bounded so malformed evidence cannot flood the log."""
+    text = json.dumps(value)
+    return text if len(text) <= 40 else text[:39] + "…"
+
+
 def file_identity(path: Path) -> tuple[int, ...]:
     st = path.stat()
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
@@ -124,9 +130,13 @@ class SnapshotAnalyzer:
                 and all(matches(DIGEST, h) for h in hashes.values()), "Invalid artifact hashes")
         require((versions["spark"], versions["scala"], versions["delta"]) == ("4.1.0", "2.13.17", "4.2.0")
                 and matches(JAVA_21, versions["java"]), "Invalid Spark runtime versions")
-        require(type(config["dbt_threads"]) is int and config["dbt_threads"] == DBT_THREADS
-                and all(isinstance(v, (str, bool)) or is_number(v) for v in config.values()),
+        require(all(isinstance(v, (str, bool)) or is_number(v) for v in config.values()),
                 "Invalid engine configuration")
+        threads = config["dbt_threads"]
+        require(type(threads) is int and threads == DBT_THREADS,
+                f"Measured with dbt_threads={recorded(threads)}, but this tooling reports only "
+                f"dbt_threads={DBT_THREADS}; run report from the measurement's tooling commit {c.tooling_sha} "
+                "instead of measuring again")
         require(type(config.get("delta_merge_materialize_source")) is str
                 and type(config.get("delta_merge_fail_source_cached")) is bool,
                 "Missing effective Delta MERGE settings")
