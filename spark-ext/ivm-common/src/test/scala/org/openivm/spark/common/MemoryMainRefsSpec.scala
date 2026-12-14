@@ -73,6 +73,18 @@ class MemoryMainRefsSpec extends AnyFunSpec with Matchers {
       ) shouldBe "SELECT * FROM db.customer_address VERSION AS OF 7"
     }
 
+    it("binds a double-quoted relation but leaves identically spelled string values alone") {
+      val value = """/* source's memory.main.t */ SELECT 'prefix '' memory.main."names" '"""
+      val input = value + """ FROM memory.main."names" JOIN "memory"."main"."names_log" USING(id)"""
+      reattach(
+        input,
+        Map("names" -> "db.names", "names_log" -> "db.names_log"),
+        Map("names" -> "VERSION AS OF 2")
+      ) shouldBe
+        value + " FROM db.names VERSION AS OF 2 JOIN db.names_log USING(id)"
+      MemoryMainRefs.containsReference(value) shouldBe false
+    }
+
     it("does not match a `memory` segment inside a longer identifier") {
       val sql = "SELECT * FROM my_memory.main.customer"
       reattach(sql, qualified = Map("customer" -> "db.customer"), pins = Map.empty) shouldBe sql
