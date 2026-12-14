@@ -34,6 +34,7 @@ private[optimizer] object StoredMaxByAppend {
       affected: LogicalPlan,
       delta: LogicalPlan,
       winners: Seq[Winner],
+      verifyMissing: Boolean,
       recompute: LogicalPlan => LogicalPlan
   ): Option[(DataFrame, DataFrame, Boolean)] = {
     if (!originalOutput.forall(a => CdfNetChangeGrouping.lossless(a.dataType))) return None
@@ -70,10 +71,11 @@ private[optimizer] object StoredMaxByAppend {
       (winner.outputs, And(winner.present, newWins), needsRepair)
     }
 
-    val conflictingExisting = Project(
-      Seq(groupKey),
-      Filter(And(savedExists, decision.map(_._3).reduceLeft(Or)), rows)
-    )
+    val conflict = And(savedExists, decision.map(_._3).reduceLeft(Or))
+    // A group with only NULL order values can have a NULL MAX_BY result
+    // even though it has a base row. Check before filtering by presence.
+    val ambiguous           = if (verifyMissing) Or(Not(savedExists), conflict) else conflict
+    val conflictingExisting = Project(Seq(groupKey), Filter(ambiguous, joined))
     val duplicateIncomingRanks = winners.map { winner =>
       val eligible = winner.incomingFilters.reduceLeftOption(And).fold(delta)(Filter(_, delta))
       val key      = Alias(winner.incomingKey, groupKey.name)()

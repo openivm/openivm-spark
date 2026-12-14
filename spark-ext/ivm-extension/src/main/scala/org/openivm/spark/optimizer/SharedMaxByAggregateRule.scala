@@ -325,6 +325,13 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
     val key      = Alias(group, base.key.name)(exprId = base.key.exprId, qualifier = base.key.qualifier)
     val grouped  = Aggregate(Seq(group), key +: definitions.map(_._1), delta)
     val incoming = project.copy(projectList = project.projectList ++ definitions.map(_._2), child = grouped)
+    // If optional rows can predate their first base row, absence from the
+    // stored result does not imply absence from every aggregate's history.
+    val mandatory = definitions.head._3
+    val verifyMissing = mandatory.incomingRank.nullable || base.value.filter.nonEmpty ||
+      mandatory.incomingFilters.exists(p =>
+        definitions.tail.exists(d => !d._3.incomingFilters.exists(_.semanticEquals(p)))
+      )
     StoredMaxByAppend.repair(
       spark,
       StreamingDatasetAccess.ofRows(spark, incoming),
@@ -334,6 +341,7 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       affected,
       delta,
       definitions.map(_._3),
+      verifyMissing,
       restrict
     )
   }

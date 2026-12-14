@@ -3,7 +3,7 @@ package org.openivm.spark.parity
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.optimizer.SharedMaxByAggregateRule
-import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParitySpecBase}
 
 class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregate") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] =
@@ -20,7 +20,7 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     )
     sql("""INSERT INTO max_by_events VALUES
           |(' a ', 1, 4, 8), ('a', 2, 0, 16), ('a', 3, 0, NULL), ('b', 4, 0, 0),
-          |(NULL, 1, 2, 4), ('c', 1, NULL, 0)""".stripMargin)
+          |(NULL, 1, 2, 4), ('c', 1, NULL, 0), ('g', 1, 20, NULL)""".stripMargin)
     val query =
       """WITH candidates AS (
         |  SELECT trim(id) AS key, sequence, physical, logical FROM max_by_events
@@ -66,12 +66,13 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     eligibility shouldBe "applied"
     val expectedFiltered = sql(differentFilters).filter("key = 'a' OR key IS NULL").collect().toSeq
     filteredCurrent.collect().toSeq should contain theSameElementsAs expectedFiltered
+    // g has an older optional winner but does not yet satisfy the base filter.
     sql(s"CREATE TABLE saved_max_by USING DELTA AS $differentFilters")
     val appended = sql("""SELECT * FROM VALUES
-      |('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8)
+      |('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8), ('g', 2, 0, NULL)
       |AS delta(id, sequence, physical, logical)""".stripMargin)
     sql(
-      "INSERT INTO max_by_events VALUES ('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8)"
+      "INSERT INTO max_by_events VALUES ('a', 1, 0, 27), ('b', 1, 25, 30), ('x', 2, 3, 5), ('x', 2, 3, 5), (NULL, 2, 9, 9), ('w', 1, 4, 8), ('g', 2, 0, NULL)"
     )
     val scalarRank = differentFilters.replace("named_struct('seq', sequence)", "sequence")
     for (appendQuery <- Seq(differentFilters, scalarRank)) {
@@ -88,8 +89,8 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
         )
         .getOrElse(fail("expected stored-winner MAX_BY repair"))
       repaired shouldBe Some(true)
-      appendKeys.collect().map(_.getString(0)).toSet shouldBe Set("a", "b", "x", "w", null)
-      val expectedAppend = sql(appendQuery).filter("key IN ('a', 'b', 'x', 'w') OR key IS NULL").collect().toSeq
+      appendKeys.collect().map(_.getString(0)).toSet shouldBe Set("a", "b", "x", "w", "g", null)
+      val expectedAppend = sql(appendQuery).filter("key IN ('a', 'b', 'x', 'w', 'g') OR key IS NULL").collect().toSeq
       appendRows.collect().toSeq should contain theSameElementsAs expectedAppend
     }
 
@@ -118,5 +119,35 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     val steps = RefreshProfileCatalog.scanAll(spark).map(_.stepName).toSet
     steps should contain("max_by_stored_winners")
     steps should not contain "terminal_current_diff_merge"
+  }
+}
+
+class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = super.extraSparkConf ++ Map(
+    FeatureGate.ProfileRefreshKey                            -> "true",
+    SharedMaxByAggregateRule.StoredWinnersEnabledKey         -> "true",
+    SharedMaxByAggregateRule.KeyedRecomputeEnabledKey        -> "true",
+    "spark.openivm.refresh.terminalCurrentDiffMerge.enabled" -> "true"
+  )
+  it("recovers earlier optional winners when a group first enters the result") {
+    sql("CREATE TABLE max_by_feed (id INT, t INT, kind INT, v INT) USING DELTA")
+    sql("INSERT INTO max_by_feed VALUES (1,9,2,70),(3,4,1,50)")
+    val query =
+      """WITH mandatory AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_feed WHERE kind=1 GROUP BY id
+        |), optional AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_feed WHERE kind=2 GROUP BY id
+        |)
+        |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
+        |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW max_by_current REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql("INSERT INTO max_by_feed VALUES (1,8,1,80),(2,NULL,1,20),(3,6,2,60)")
+    refreshMv("max_by_current")
+    assertMvCorrect("max_by_current", query)
+    val steps = RefreshProfileCatalog.scanAll(spark).map(_.stepName).toSet
+    steps should contain("max_by_stored_winners")
+    sql("DELETE FROM max_by_feed WHERE id=1 AND kind=1")
+    refreshMv("max_by_current")
+    assertMvCorrect("max_by_current", query)
   }
 }
