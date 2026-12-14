@@ -1133,7 +1133,7 @@ private[commands] object MvCommandHelper {
       friendlyByShort: Map[String, String]
   )
 
-  private def normalizeDeltaPath(path: Path): String =
+  private[commands] def normalizeDeltaPath(path: Path): String =
     path.toUri.normalize().toString.stripSuffix("/")
 
   /** Physical identity `(normalized DeltaLog.dataPath, Delta metadata id)` of a
@@ -6170,6 +6170,29 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
+      // Resolve a managed CDF input once under its upstream read lock. Only the exact
+      // physical table named by the dependency is reusable, and only for this refresh.
+      lazy val resolvedCdf = if (
+        propagation.mode == ChangeFeedMode.Cdf && lockedUpstreams.nonEmpty &&
+        !initializingPolicy && !forcedFull && stateLag.isEmpty && preparedSourceAdvance.isEmpty && refreshResolvedPins.isEmpty
+      ) {
+        val locked = lockedUpstreams.map(dep => qualifiedSourceKey(spark, dep.key) -> dep).toMap
+        changeFeedSources.distinct.flatMap { source =>
+          locked.get(qualifiedSourceKey(spark, source)).flatMap { dep =>
+            Try {
+              val rows = spark.table(source)
+              val plan = rows.queryExecution.analyzed
+              for {
+                _   <- WindowRefreshSources.identifier(plan)
+                log <- DeltaTableVersion.deltaLogFromPlan(plan)
+                if normalizeDeltaPath(log.dataPath) == dep.deltaLogDataPath
+                snapshot = log.update()
+                if snapshot.metadata.id == dep.deltaTableMetadataId && snapshot.version >= 0L
+              } yield source -> CdfChangePropagation.ResolvedSource(rows, log, snapshot.version)
+            }.toOption.flatten
+          }
+        }.toMap
+      } else Map.empty[String, CdfChangePropagation.ResolvedSource]
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
           if (distinctPresence && !forcedFull && propagation.requiresDmlInterception) {
@@ -6202,12 +6225,12 @@ case class RefreshMaterializedViewCommand(
                 advance.retainFrozenStaging(pendingRegular)
                 advance.changeBatches
               case None =>
-                propagation.collectChanges(
-                  spark,
-                  viewNameStr,
-                  changeFeedSources,
-                  sourceWatermarks
-                )
+                propagation match {
+                  case cdf: CdfChangePropagation if resolvedCdf.nonEmpty =>
+                    profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
+                    cdf.collectChangesAt(spark, viewNameStr, changeFeedSources, sourceWatermarks, resolvedCdf)
+                  case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
+                }
             }
         }
       }
@@ -6470,7 +6493,12 @@ case class RefreshMaterializedViewCommand(
             s"phase=cdf_change_availability;source_count=${cdfChangeBatches.map(_.baseTable).distinct.size}"
           ) {
             RefreshPerf.timePhase(refreshId, viewLabel, "cdf_change_availability") {
-              CdfChangeAvailability.check(spark, ordinaryCdf, proveAppend = tryCheckedUnionAppend)
+              CdfChangeAvailability.check(
+                spark,
+                ordinaryCdf,
+                proveAppend = tryCheckedUnionAppend,
+                resolved = resolvedCdf
+              )
             }
           }
       val cdfRebaselineReasons = checkedCdf.reasons
@@ -6529,7 +6557,10 @@ case class RefreshMaterializedViewCommand(
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
-                    DeltaCommitClassifier.classify(spark, source, startVersion)
+                    resolvedCdf.get(source) match {
+                      case Some(input) => DeltaCommitClassifier.classify(input.log, startVersion)
+                      case None        => DeltaCommitClassifier.classify(spark, source, startVersion)
+                    }
                   }
                 catch { case _: Throwable => BatchVerdict.Replace }
             source -> verdict
@@ -6708,7 +6739,7 @@ case class RefreshMaterializedViewCommand(
                   SourceVersionDelta.validate(spark, batch, expected)
                 }
                 .getOrElse {
-                  val relation = spark.table(source)
+                  val relation = resolvedCdf.get(source).map(_.rows).getOrElse(spark.table(source))
                   relations += source -> relation
                   relation.schema
                 }
@@ -8246,10 +8277,16 @@ case class RefreshMaterializedViewCommand(
                       propagation match {
                         case _: CdfChangePropagation if layoutBatches.contains(qualTable) =>
                           RefreshPolicyTransition.registerLayoutDelta(spark, layoutBatches(qualTable), schema)
-                        case cdf: CdfChangePropagation if meta.refreshType == RefreshTypeCode.WindowPartition =>
-                          val (_, coverage) =
-                            cdf.registerSourceDeltaWithCoverage(spark, qualTable, schema, tableBatches)
-                          coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
+                        case cdf: CdfChangePropagation =>
+                          val (_, coverage) = cdf.registerSourceDeltaWithCoverage(
+                            spark,
+                            qualTable,
+                            schema,
+                            tableBatches,
+                            resolvedCdf.get(qualTable).map(_.rows)
+                          )
+                          if (meta.refreshType == RefreshTypeCode.WindowPartition)
+                            coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
                         case _ => propagation.registerSourceDeltaView(spark, qualTable, schema, tableBatches)
                       }
                   }

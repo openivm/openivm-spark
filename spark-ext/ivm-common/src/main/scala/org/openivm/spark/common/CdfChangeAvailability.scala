@@ -101,7 +101,12 @@ object CdfChangeAvailability {
   def unavailableReasons(spark: SparkSession, batches: Seq[CdfChangeBatch]): Map[String, String] =
     check(spark, batches, proveAppend = false).reasons
 
-  private[spark] def check(spark: SparkSession, batches: Seq[CdfChangeBatch], proveAppend: Boolean): Checked = {
+  private[spark] def check(
+      spark: SparkSession,
+      batches: Seq[CdfChangeBatch],
+      proveAppend: Boolean,
+      resolved: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
+  ): Checked = {
     val reasons = Map.newBuilder[String, String]
     val appends = Map.newBuilder[String, ProvenAppend]
     batches.groupBy(_.baseTable).toSeq.grouped(ProbeParallelism).foreach { group =>
@@ -115,7 +120,8 @@ object CdfChangeAvailability {
               sourceBatches.map(_.startVersionExclusive).min,
               sourceBatches.map(_.endVersionInclusive).max,
               overlap = group.size > 1,
-              proveAppend = proveAppend && sourceBatches.size == 1
+              proveAppend = proveAppend && sourceBatches.size == 1,
+              resolved = resolved.get(source).map(_.log)
             )
             () => check().left.map(detail => s"cdf_change_data_unavailable ($detail)")
           }
@@ -134,7 +140,8 @@ object CdfChangeAvailability {
       startVersionExclusive: Long,
       endVersionInclusive: Long,
       overlap: Boolean,
-      proveAppend: Boolean
+      proveAppend: Boolean,
+      resolved: Option[DeltaLog] = None
   ): () => Either[String, Option[ProvenAppend]] = {
     def unreadable[A](body: => A): Either[String, A] =
       try Right(body)
@@ -146,7 +153,7 @@ object CdfChangeAvailability {
     else {
       val check = unreadable(
         inspect(
-          DeltaTableVersion.deltaLogFor(spark, table),
+          resolved.getOrElse(DeltaTableVersion.deltaLogFor(spark, table)),
           startVersionExclusive,
           endVersionInclusive,
           overlap,

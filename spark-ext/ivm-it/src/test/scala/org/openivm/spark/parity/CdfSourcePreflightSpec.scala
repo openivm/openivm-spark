@@ -111,6 +111,28 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
       profile.filter(row => row.stepName == "metadata_pre_sql" && row.detail.contains("cdf_change_availability"))
     preflight.size shouldBe 1
     preflight.head.detail should include("source_count=2")
+    profile.map(_.stepName) should not contain "cdf_resolved_inputs"
     assertMvCorrect(mv, query)
+  }
+
+  it("resolves locked upstream projections once per refresh and sees later key moves and deletes") {
+    sql("CREATE TABLE cpsp_source (k INT, v INT) USING DELTA")
+    sql("INSERT INTO cpsp_source VALUES (1, 10), (1, 20), (2, 30)")
+    val parent = "SELECT k, COUNT(*) AS n FROM cpsp_source GROUP BY k"
+    val child  = "SELECT k, n FROM cpsp_parent"
+    sql(s"CREATE MATERIALIZED VIEW cpsp_parent REFRESH POLICY INCREMENTAL STRICT AS $parent")
+    sql(s"CREATE MATERIALIZED VIEW cpsp_child REFRESH POLICY INCREMENTAL STRICT AS $child")
+
+    Seq("UPDATE cpsp_source SET k = 3 WHERE v = 10", "DELETE FROM cpsp_source WHERE k = 2").foreach { sqlText =>
+      sql(sqlText)
+      refreshMv("cpsp_parent")
+      assertMvCorrect("cpsp_parent", parent)
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv("cpsp_child")
+      val steps = RefreshProfileCatalog.scanAll(spark)
+      steps.filter(_.stepName == "cdf_resolved_inputs").map(_.detail).toSeq shouldBe Seq("count=1")
+      steps.map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+      assertMvCorrect("cpsp_child", parent)
+    }
   }
 }
