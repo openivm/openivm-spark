@@ -33,6 +33,7 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     sql("DELETE FROM tiers WHERE region=1")
     check()
     plan(q.replace("rn = 1", "rn <= 2")) shouldBe None
+    plan(q.replace("PARTITION BY id,region", "PARTITION BY id,id")) shouldBe None
     plan(q.replace("k.x=b.k", "k.x <=> b.k")) shouldBe None
     plan(q.replace("k.y=b.r", "k.y=1")) shouldBe None
     plan(q.replace("SELECT k,r FROM b", "SELECT k,r FROM a")) shouldBe None

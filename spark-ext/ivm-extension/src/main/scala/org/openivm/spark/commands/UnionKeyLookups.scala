@@ -168,7 +168,8 @@ private[commands] object UnionKeyLookups extends PredicateHelper {
             case _ => throw new IllegalArgumentException("Expected a direct rank partition key")
           }
         }
-        w.partitionSpec.forall(k => ranked.exists(_.semanticEquals(k)))
+        w.partitionSpec.forall(k => ranked.exists(_.semanticEquals(k))) &&
+        ranked.forall(k => w.partitionSpec.exists(_.semanticEquals(k)))
       }
     case _ => false
   }
