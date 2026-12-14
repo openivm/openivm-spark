@@ -17,20 +17,23 @@ import scala.util.control.NonFatal
 object TempViewSql {
   private val log = LoggerFactory.getLogger(getClass)
 
+  // Unrolled possessive loops match iteratively; `(?:[^`]|``)+` recurses per character and overflows on long SQL.
+  private val NamePart = """`[^`]*+(?:``[^`]*+)*+`"""
   private val CreateTempView =
-    """(?is)\s*CREATE\s+OR\s+REPLACE\s+TEMP(?:ORARY)?\s+VIEW\s+(`(?:[^`]|``)+`|\w+)\s+AS\s+(.+)""".r
-  private val NamePart      = "`(?:[^`]|``)+`"
+    ("""(?is)\s*CREATE\s+OR\s+REPLACE\s+TEMP(?:ORARY)?\s+VIEW\s+(""" + NamePart + """|\w+)\s+AS\s+(.+)""").r
   private val ThreePartName = s"$NamePart\\s*\\.\\s*$NamePart\\s*\\.\\s*$NamePart".r
 
   def execute(spark: SparkSession, statement: String): DataFrame = {
     val result = spark.sql(statement)
     statement match {
-      case CreateTempView(view, body) if ThreePartName.findFirstIn(body).nonEmpty =>
+      case CreateTempView(view, body) if referencesThreePartName(body) =>
         rebindUnresolvableView(spark, view, body)
       case _ =>
     }
     result
   }
+
+  private[common] def referencesThreePartName(sql: String): Boolean = ThreePartName.findFirstIn(sql).nonEmpty
 
   private def rebindUnresolvableView(spark: SparkSession, view: String, body: String): Unit =
     try spark.table(view).queryExecution.assertAnalyzed()

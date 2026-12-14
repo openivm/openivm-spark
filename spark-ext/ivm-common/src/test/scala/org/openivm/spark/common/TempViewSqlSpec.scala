@@ -141,5 +141,14 @@ class TempViewSqlSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
         spark.sql("SELECT * FROM VALUES (1, 'a', -1), (3, 'c', 1) AS t(id, v, m)")
       )
     }
+
+    it("detects quoted three-part names, honouring escaped backticks") {
+      Seq(
+        "SELECT * FROM `lake`.`dbo`.`t`"            -> true,
+        "SELECT `x` FROM `la``ke` . `dbo` .\n`t```" -> true,
+        "SELECT `c` FROM `t`"                       -> false,
+        "SELECT `t`.`c` FROM `d``bo`.`t``x`"        -> false
+      ).foreach { case (sql, expected) => withClue(sql)(TempViewSql.referencesThreePartName(sql) shouldBe expected) }
+    }
   }
 }
