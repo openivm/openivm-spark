@@ -205,6 +205,42 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       .count(r => r.viewName.endsWith("current_moves") && r.stepName == "union_rank_keys") shouldBe 3
   }
 
+  it("finds ranked owners before the window when the lookup uses a different key") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE snapshots(k STRING, fk STRING, ts INT) USING DELTA")
+    sql("CREATE TABLE lookup_rows(id STRING, tag STRING) USING DELTA")
+    sql("INSERT INTO snapshots VALUES ('a','f',1),('a','g',2),('b','f',2),('c','g',1),(NULL,'x',4),('d',NULL,2)")
+    sql("INSERT INTO lookup_rows VALUES ('f','F'),('g','G'),('g',NULL),(NULL,'old')")
+    sql(s"CREATE MATERIALIZED VIEW history_feed $policy AS SELECT k,fk,ts FROM snapshots")
+    sql(s"CREATE MATERIALIZED VIEW lookup_feed $policy AS SELECT * FROM lookup_rows")
+    val q = """WITH ranked AS (
+      | SELECT k,fk,ts,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) AS rn FROM history_feed
+      |)
+      |SELECT a.k,a.fk,a.ts,b.tag FROM (SELECT * FROM ranked WHERE rn=1) a
+      |LEFT JOIN lookup_feed b ON a.fk=b.id""".stripMargin
+    val nullSafe = q.replace("a.fk=b.id", "a.fk <=> b.id")
+    sql(s"CREATE MATERIALIZED VIEW ranked_nulls $policy AS $nullSafe")
+    sql(s"CREATE MATERIALIZED VIEW ranked_owner $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW owner_copy $policy AS SELECT k,fk,ts,tag FROM ranked_owner")
+    def check(): Unit = {
+      Seq("history_feed", "lookup_feed", "ranked_owner", "owner_copy", "ranked_nulls").foreach(refreshMv(_))
+      assertMvCorrect("ranked_nulls", nullSafe)
+      assertMvCorrect("ranked_owner", q)
+      assertMvCorrect("owner_copy", q)
+    }
+    sql("UPDATE lookup_rows SET id='x' WHERE id='g'")
+    sql("UPDATE lookup_rows SET tag='new' WHERE id IS NULL")
+    check()
+    sql("UPDATE snapshots SET k='moved' WHERE k='a' AND ts=2")
+    sql("DELETE FROM lookup_rows WHERE id='f'")
+    check()
+    sql("DELETE FROM snapshots WHERE k IS NULL")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("ranked_owner") && r.stepName == "joined_window_keys") shouldBe 3
+  }
+
   it("keeps the native write when two ranks finish independently before a join") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE ratings(k STRING, ts INT, v INT) USING DELTA")
