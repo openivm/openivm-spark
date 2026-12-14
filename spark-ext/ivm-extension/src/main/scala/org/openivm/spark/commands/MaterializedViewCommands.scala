@@ -6176,10 +6176,10 @@ case class RefreshMaterializedViewCommand(
 
       // Resolve a managed CDF input once under its upstream read lock. Only the exact
       // physical table named by the dependency is reusable, and only for this refresh.
-      lazy val resolvedCdf = if (
-        propagation.mode == ChangeFeedMode.Cdf && lockedUpstreams.nonEmpty &&
-        !initializingPolicy && !forcedFull && stateLag.isEmpty && preparedSourceAdvance.isEmpty && refreshResolvedPins.isEmpty
-      ) {
+      val plainFull = forcedFull && meta.refreshType == RefreshTypeCode.FullRefresh
+      val canBindCdf = propagation.mode == ChangeFeedMode.Cdf && !initializingPolicy &&
+        stateLag.isEmpty && preparedSourceAdvance.isEmpty && refreshResolvedPins.isEmpty
+      lazy val resolvedCdf = if (canBindCdf && lockedUpstreams.nonEmpty && (!forcedFull || plainFull)) {
         val locked = lockedUpstreams.map(dep => qualifiedSourceKey(spark, dep.key) -> dep).toMap
         changeFeedSources.distinct.flatMap { source =>
           locked.get(qualifiedSourceKey(spark, source)).flatMap { dep =>
@@ -7141,7 +7141,20 @@ case class RefreshMaterializedViewCommand(
           }
         }
         lazy val fullRefreshRows = spark.sql(fullRefreshSql)
-        lazy val fullRefreshPlan = fullRefreshRows.queryExecution.analyzed
+        // Bind qualified input names from this command's schema check. The policy
+        // baseline still pins each read and verifies the live identities after writing.
+        lazy val policyInputs =
+          if (plainFull && canBindCdf && wrapperResets.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(fullRefreshSql))
+            currentSourceRelations.filter { case (_, df) =>
+              WindowRefreshSources.identifier(df.queryExecution.analyzed).isDefined
+            }
+          else Map.empty[String, DataFrame]
+        lazy val fullRefreshPlan =
+          if (policyInputs.isEmpty) fullRefreshRows.queryExecution.analyzed
+          else
+            AppendOnlyProjection
+              .analyzeWithResolvedSources(spark, fullRefreshSql, policyInputs)
+              .getOrElse(fullRefreshRows.queryExecution.analyzed)
         val datedQuery =
           if (
             !forcedFull && !initializingPolicy && meta.refreshType == RefreshTypeCode.FullRefresh &&
@@ -7298,7 +7311,10 @@ case class RefreshMaterializedViewCommand(
           val checkRange = canSeed && meta.properties.contains(RangeAggregateState.Property)
           val baseline =
             if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
-              Some(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshPlan))
+              Some(
+                RefreshPolicyTransition
+                  .baseline(spark, meta, freshSchemas, executionPins, fullRefreshPlan, policyInputs)
+              )
             else if (datedQuery.isDefined || checkClock || checkSet || checkRange)
               Try(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshPlan)).toOption
             else None
@@ -13753,14 +13769,16 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
             None
         }
       } else None
-    val publicExists = directDelta.isDefined || spark.catalog.tableExists(ident)
-    val hadoopConf   = spark.sessionState.newHadoopConf()
+    val hadoopConf = spark.sessionState.newHadoopConf()
     def qualified(path: Path): java.net.URI =
       path.getFileSystem(hadoopConf).makeQualified(path).toUri.normalize()
     val registeredData = qualified(new Path(meta.location))
     lazy val analyzed =
       try Some(spark.table(ident).queryExecution.analyzed)
       catch { case _: AnalysisException => None }
+    val publicExists = directDelta.isDefined ||
+      (reuseResolution && dataOwned && meta.usesBackingDataTable && analyzed.isDefined) ||
+      spark.catalog.tableExists(ident)
     val publicOwned = dataOwned && publicExists && {
       directDelta match {
         case Some(table) => qualified(table.deltaLog.dataPath) == registeredData

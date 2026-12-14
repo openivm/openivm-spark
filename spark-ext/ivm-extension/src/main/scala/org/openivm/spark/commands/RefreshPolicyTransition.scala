@@ -135,7 +135,8 @@ private[commands] object RefreshPolicyTransition {
       meta: MvMetadata,
       schemas: Map[String, StructType],
       pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
-      plan: LogicalPlan
+      plan: LogicalPlan,
+      resolved: Map[String, DataFrame] = Map.empty
   ): Baseline = {
     val propagation = ChangePropagationFactory.forSession(spark)
     val capture     = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, pins, plan)
@@ -154,7 +155,7 @@ private[commands] object RefreshPolicyTransition {
       }
     } else capture.versions.map { case (src, version) => src -> ChangeWatermark.DeltaVersion(version) }
     Baseline(
-      capture.initialRows(spark, plan),
+      capture.initialRows(spark, plan, resolved),
       capture,
       MvMetadata.changeWatermarkProperties(watermarks) ++
         (if (propagation.mode == ChangeFeedMode.Cdf) capture.properties else Map.empty[String, String])
