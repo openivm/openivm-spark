@@ -68,15 +68,16 @@ def measure(workspace: Workspace, comparison: Comparison) -> RunLayout:
     if workspace.actions:
         workspace.actions.output("comparison", comparison.id)
     harness = PairedHarness(Docker(), workspace.work_dir)
-    try:
-        harness.measure(comparison, metadata(workspace), layout)
-    except BaseException:
+    with harness.exclusive():
         try:
-            harness.cleanup(comparison.id)
-        except IvmBenchError as error:
-            log(f"cleanup after the failed measurement also failed: {error}")
-        raise
-    harness.cleanup(comparison.id)
+            harness.measure(comparison, metadata(workspace), layout)
+        except BaseException:
+            try:
+                harness.cleanup(comparison.id)
+            except IvmBenchError as error:
+                log(f"cleanup after the failed measurement also failed: {error}")
+            raise
+        harness.cleanup(comparison.id)
     return layout
 
 
@@ -129,7 +130,9 @@ class Cleanup:
         if not cid and workspace.actions:
             cid = f"{workspace.actions.run_id}.{workspace.actions.attempt}"
         run_id, attempt = parse_comparison_id(cid)
-        PairedHarness(Docker(), workspace.work_dir).cleanup(f"{run_id}.{attempt}")
+        harness = PairedHarness(Docker(), workspace.work_dir)
+        with harness.exclusive():
+            harness.cleanup(f"{run_id}.{attempt}")
         log(f"released {run_id}.{attempt}")
         return 0
 

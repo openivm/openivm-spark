@@ -156,7 +156,7 @@ class Workspace:
         return path
 
     def github(self) -> GitHubApi:
-        return GitHubApi(self.env.get("GITHUB_TOKEN") or self.env.get("GH_TOKEN"))
+        return GitHubApi(self.env)
 
     def ci(self, command: str) -> ActionsContext:
         require(self.actions, f"{command} only runs in the ivm-bench workflow")

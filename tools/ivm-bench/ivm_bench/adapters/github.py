@@ -1,57 +1,55 @@
-"""GitHub REST calls for one repository; errors carry the status, never a response body."""
+"""GitHub REST calls for one repository through the gh CLI, which owns authentication.
+
+gh reads GH_TOKEN or GITHUB_TOKEN in CI and its own login locally; errors carry the HTTP status, never a body.
+"""
 
 import json
 import re
-import urllib.error
-import urllib.request
+from collections.abc import Mapping
 from typing import Any
 
+from ivm_bench.adapters import process
 from ivm_bench.domain.comparison import Pin, SOURCE_REPO, is_sha
 from ivm_bench.domain.errors import IvmBenchError, require
 
-API = "https://api.github.com"
-NEXT = re.compile(r'<(https://api\.github\.com/[^>]+)>;\s*rel="next"')
+API_VERSION = "X-GitHub-Api-Version: 2022-11-28"
+STATUS = re.compile(r"\(HTTP (\d{3})\)")
 
 
 class GitHubApi:
-    def __init__(self, token: str | None, repository: str = SOURCE_REPO) -> None:
-        self._token = token
+    def __init__(self, env: Mapping[str, str], repository: str = SOURCE_REPO) -> None:
+        self.env = {**env, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1"}
         self.repository = repository
 
-    def _send(self, method: str, url: str, body: Any = None) -> tuple[Any, str]:
-        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
-                   "User-Agent": "openivm-spark-ivm-bench"}
-        if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
-        data = None if body is None else json.dumps(body).encode()
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, method=method, headers=headers)
+    def _gh(self, method: str, endpoint: str, body: Any = None, paginate: bool = False) -> Any:
+        argv = ["gh", "api", "--method", method, "--header", API_VERSION, f"repos/{self.repository}/{endpoint}"]
+        if paginate:
+            argv += ["--paginate", "--slurp"]
+        if body is not None:
+            argv += ["--input", "-"]
+        route = endpoint.split("?", 1)[0]
+        result = process.run(argv, env=self.env, timeout=120, capture=True, check=False,
+                             text=None if body is None else json.dumps(body))
+        if result.returncode:
+            status = STATUS.search(result.stderr or "")
+            reason = f"HTTP {status[1]}" if status else f"gh exit code {result.returncode}"
+            raise IvmBenchError(f"GitHub API {method} {route} failed: {reason}")
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                return json.loads(response.read(32 << 20)), response.headers.get("Link", "")
-        except urllib.error.HTTPError as error:
-            path = url.removeprefix(API).split("?", 1)[0]
-            raise IvmBenchError(f"GitHub API {method} {path} failed: HTTP {error.code}") from None
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
-            raise IvmBenchError(f"GitHub API {method} failed: {type(error).__name__}") from None
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            raise IvmBenchError(f"GitHub API {method} {route} returned invalid JSON") from None
 
     def call(self, method: str, endpoint: str, body: Any = None) -> Any:
-        return self._send(method, f"{API}/repos/{self.repository}/{endpoint}", body)[0]
+        return self._gh(method, endpoint, body)
 
     def get(self, endpoint: str) -> Any:
-        return self.call("GET", endpoint)
+        return self._gh("GET", endpoint)
 
     def get_all(self, endpoint: str) -> list[Any]:
-        items: list[Any] = []
-        url: str | None = f"{API}/repos/{self.repository}/{endpoint}"
-        while url:
-            page, link = self._send("GET", url)
-            require(isinstance(page, list), "Expected a paginated GitHub list")
-            items.extend(page)
-            match = NEXT.search(link)
-            url = match[1] if match else None
-        return items
+        pages = self._gh("GET", endpoint, paginate=True)
+        require(isinstance(pages, list) and all(isinstance(page, list) for page in pages),
+                "Expected a paginated GitHub list")
+        return [item for page in pages for item in page]
 
     def branch_head(self, branch: str) -> str:
         sha = self.get(f"git/ref/heads/{branch}")["object"]["sha"]
@@ -62,4 +60,4 @@ class GitHubApi:
         require(self.get(f"git/commits/{sha}").get("sha") == sha, f"{self.repository} has no commit {sha}")
 
     def require_pin(self, pin: Pin) -> None:
-        GitHubApi(self._token, pin.repository).require_commit(pin.commit)
+        GitHubApi(self.env, pin.repository).require_commit(pin.commit)

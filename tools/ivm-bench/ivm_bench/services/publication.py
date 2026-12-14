@@ -36,7 +36,8 @@ class SnapshotPublisher:
         subprocess_env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", "/tmp"),
                           "npm_config_update_notifier": "false"}
         # Install the publisher's locked dependencies with lifecycle scripts disabled and no credentials in scope.
-        self._node(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], tools, subprocess_env, 600)
+        installed = self._node(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], tools, subprocess_env, 600)
+        require(installed.returncode == 0, f"npm ci for the pinned publisher failed ({installed.returncode})")
         env = {**subprocess_env, "PAIRED_RUN_ID": comparison.run_id, "PAIRED_RUN_ATTEMPT": str(comparison.attempt),
                **self.settings.environment()}
         result = self._node(["node", str(self.bench / PUBLISHER), "paired", str(parquet.resolve(strict=True)),

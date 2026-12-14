@@ -49,13 +49,28 @@ class PairedHarness:
         self.docker = docker
         self.work = work
         self.bench = work / "bench"
+        self.lock = work.parent / f"{work.name}.lock"
 
     @staticmethod
     def container_name(comparison_id: str) -> str:
         return f"ivm-bench-harness-{comparison_id.replace('.', '-')}"
 
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Own the work directory from reclamation through result copy and cleanup; a busy caller touches nothing."""
+        self.lock.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock.open("a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise IvmBenchError(f"Another ivm-bench measurement holds {self.lock}", BUSY) from None
+            yield
+
     def reclaim(self) -> None:
-        """Remove what an earlier, never-cleaned attempt left on this machine, unless one is still live."""
+        """Remove what an earlier, never-cleaned attempt left on this machine, unless one is still live.
+
+        Ownership marker and inventory stay in place until every owned container, network and image is gone.
+        """
         mount = self.bench / "mount"
         lock = mount / "paired" / ".lock"
         if lock.is_file():
@@ -69,14 +84,12 @@ class PairedHarness:
             run = str(read_json_object(marker, 64 << 10).get("ivm_bench_run_id", ""))
             if len(run) == 32 and all(c in "0123456789abcdef" for c in run):
                 label = f"org.ivm-bench.run-id={run}"
-                self.docker.remove(*self.docker.labelled("container", label))
-                for network in self.docker.labelled("network", label):
-                    self.docker.call("network", "rm", network)
+                self.docker.discard("container", *self.docker.labelled("container", label))
+                self.docker.discard("network", *self.docker.labelled("network", label))
             images = set()
             for owned in (mount / "paired").glob("*/work/owned-images.txt"):
                 images.update(line for line in owned.read_text().split() if re.fullmatch(OWNED_IMAGE, line))
-            if images:
-                self.docker.call("rmi", *sorted(images))
+            self.docker.discard("image", *sorted(images))
         if self.work.exists():
             self.docker.root_remove(self.work)
         self.work.mkdir(parents=True)
@@ -172,7 +185,7 @@ class PairedHarness:
     def cleanup(self, comparison_id: str) -> None:
         """Release this attempt's containers, networks, volumes and mutable state; idempotent."""
         run_id, _, attempt = comparison_id.partition(".")
-        self.docker.remove(self.container_name(comparison_id))
+        self.docker.discard("container", self.container_name(comparison_id))
         if (self.bench / HARNESS).is_file():
             code = self._sibling(f"{self.container_name(comparison_id)}-cleanup", "cleanup",
                                  {"PAIRED_RUN_ID": run_id, "PAIRED_RUN_ATTEMPT": attempt})

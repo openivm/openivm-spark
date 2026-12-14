@@ -8,12 +8,13 @@ from ivm_bench.domain.errors import IvmBenchError
 
 
 def run(argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None,
-        timeout: float | None = None, capture: bool = False, check: bool = True) -> subprocess.CompletedProcess[str]:
-    """Run argv; captured output may hold credentials or candidate data, so errors never echo it."""
+        timeout: float | None = None, capture: bool = False, check: bool = True,
+        text: str | None = None) -> subprocess.CompletedProcess[str]:
+    """Run argv, optionally feeding text on stdin; captured output may hold credentials, so errors never echo it."""
     label = " ".join(argv[:2])
     try:
         result = subprocess.run(list(argv), cwd=cwd, env=None if env is None else dict(env), timeout=timeout,
-                                text=True, stdin=subprocess.DEVNULL,
+                                text=True, input=text, stdin=subprocess.DEVNULL if text is None else None,
                                 stdout=subprocess.PIPE if capture else None,
                                 stderr=subprocess.PIPE if capture else None)
     except FileNotFoundError:

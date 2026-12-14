@@ -65,9 +65,18 @@ class Docker:
     def socket_gid(self) -> int:
         return self.socket.stat().st_gid
 
-    def remove(self, *names: str) -> None:
-        if names:
-            self.call("rm", "--force", *names, timeout=300)
+    def discard(self, kind: str, *names: str) -> None:
+        """Remove containers, networks or images; already-absent ones count as removed, any survivor is an error."""
+        if not names:
+            return
+        command = {"container": ("rm", "--force"), "network": ("network", "rm"), "image": ("rmi",)}[kind]
+        process.run([*self.prefix, *command, *names], capture=True, check=False, timeout=600)
+        survivors = [name for name in names if self.exists(kind, name)]
+        require(not survivors, f"Could not remove {kind} {', '.join(survivors)}")
+
+    def exists(self, kind: str, name: str) -> bool:
+        argv = [*self.prefix, kind, "inspect", "--format", "{{.Id}}", name]
+        return process.run(argv, capture=True, check=False, timeout=60).returncode == 0
 
     def labelled(self, kind: str, label: str) -> list[str]:
         listing = self.run(kind, "ls", "--all", "--quiet", "--filter", f"label={label}") if kind == "container" \
