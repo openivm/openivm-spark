@@ -9,8 +9,10 @@ import org.apache.spark.sql.catalyst.expressions.{
   EqualNullSafe,
   EqualTo,
   Expression,
+  GetStructField,
   PredicateHelper
 }
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, MaxBy}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -57,7 +59,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       val mapping = AttributeMap(from.zip(to.map(strip)))
       key.transformUp { case a: Attribute => mapping(a) }
     }
-    final case class Lookup(owner: LogicalPlan, joinKey: Expression, output: Expression)
+    final case class Lookup(owner: LogicalPlan, joinKey: Expression, output: Expression, includeImages: Boolean = false)
     final case class Arm(source: String, key: Expression, attributes: Seq[Attribute], lookup: Option[Lookup] = None)
 
     def equiKeys(join: Join, side: LogicalPlan): Seq[(Attribute, Expression)] = {
@@ -91,16 +93,28 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           u.children.flatMap(c => trace(c, through(key, u.output, c.output)))
         case a: Aggregate if a.groupingExpressions.nonEmpty =>
           val childKey = through(key, a.output, a.aggregateExpressions)
-          require(
-            !childKey.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression])
-          )
-          require(
-            childKey.references.forall(ref =>
-              a.groupingExpressions.exists(_.semanticEquals(ref)) &&
-                CdfNetChangeGrouping.lossless(ref.dataType)
-            )
-          )
-          trace(a.child, childKey)
+          childKey match {
+            case field @ GetStructField(AggregateExpression(MaxBy(value, order), _, false, None, _), _, _)
+                if !order.nullable =>
+              // A new winner can move a group to a different owner. The old
+              // winner must still be in the current group or in a signed image.
+              val source = sourceOf(a.child).get
+              require(upstream.contains(source) && changed(source) && a.groupingExpressions.size == 1)
+              val id = a.groupingExpressions.head
+              require(CdfNetChangeGrouping.lossless(id.dataType))
+              val owner = field.copy(child = value)
+              Seq(Arm(source, id, a.child.output, Some(Lookup(a.child, id, owner, includeImages = true))))
+            case _ =>
+              require(!childKey.exists(_.isInstanceOf[AggregateExpression]))
+              require(
+                (CdfNetChangeGrouping.lossless(childKey.dataType) && a.groupingExpressions
+                  .exists(_.semanticEquals(childKey))) ||
+                  childKey.references.forall(ref =>
+                    a.groupingExpressions.exists(_.semanticEquals(ref)) && CdfNetChangeGrouping.lossless(ref.dataType)
+                  )
+              )
+              trace(a.child, childKey)
+          }
         case w: Window =>
           require(
             key.references.forall(ref =>
@@ -133,7 +147,10 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               // there (including a changed output key) is already covered by its CDF.
               require(joinedGroup && j.joinType == Inner && pairs.size == 1)
               val (id, foreign) = pairs.head
-              trace(other, foreign).map(_.copy(lookup = Some(Lookup(owner, id, key))))
+              trace(other, foreign).map { arm =>
+                require(arm.lookup.isEmpty)
+                arm.copy(lookup = Some(Lookup(owner, id, key)))
+              }
             }
             if (reverse) opposite ++ own else own ++ opposite
           }
@@ -152,7 +169,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         // overwrite. Only fuse the join if it feeds a rank or a grouped rollup.
         val grouped    = root.exists(_.isInstanceOf[Aggregate])
         val rankedJoin = windows.exists(_.child.exists(_.isInstanceOf[Join]))
-        (windows.size > 1 && (rankedJoin || grouped)) || (windows.isEmpty && grouped)
+        (windows.size > 1 && rankedJoin) || grouped
       }
     }
     val (input, candidates) = root match {
@@ -206,9 +223,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       val projected = Project(keys, delta)
       lookup match {
         case None => projected
-        case Some(Lookup(owner, id, key)) =>
+        case Some(Lookup(owner, id, key, includeImages)) =>
           val matched = Join(owner, projected, LeftSemi, Some(EqualNullSafe(id, projected.output.head)), JoinHint.NONE)
-          Project(Seq(Alias(key, proofs.head._1.name)()), matched)
+          val name    = proofs.head._1.name
+          val currentKeys = Project(Seq(Alias(key, name)()), matched)
+          if (includeImages) {
+            val changedKeys = Project(Seq(Alias(through(key, attrs, columns), name)()), delta)
+            Union(Seq(currentKeys, changedKeys))
+          } else currentKeys
       }
     }
     val unique  = scans.groupBy(_.canonicalized).values.map(_.head).toSeq

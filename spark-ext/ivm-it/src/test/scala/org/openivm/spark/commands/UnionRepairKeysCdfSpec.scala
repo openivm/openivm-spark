@@ -138,6 +138,38 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       .count(r => r.viewName.endsWith("resource_ranks") && r.stepName == "union_rank_keys") shouldBe 3
   }
 
+  it("repairs both owners when a grouped winner moves, is replaced or disappears") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE devices(owner STRING, ts INT) USING DELTA")
+    sql("CREATE TABLE deliveries(id STRING, owner STRING, ts INT, v INT) USING DELTA")
+    sql("INSERT INTO devices VALUES ('a',1),('a',2),('b',2),('c',1),(NULL,1)")
+    sql("INSERT INTO deliveries VALUES ('id','a',1,5),('ID','b',2,9),(NULL,'a',1,4)")
+    sql(s"CREATE MATERIALIZED VIEW device_feed $policy AS SELECT * FROM devices")
+    sql(s"CREATE MATERIALIZED VIEW delivery_feed $policy AS SELECT * FROM deliveries")
+    val q = """WITH ranked AS (
+       | SELECT owner,ts,ROW_NUMBER() OVER (PARTITION BY owner ORDER BY ts DESC) rn FROM device_feed
+       |), latest AS (
+       | SELECT MAX_BY(STRUCT(owner,v),STRUCT(ts,v)) winner FROM delivery_feed GROUP BY LOWER(id)
+       |), totals AS (
+       | SELECT winner.owner owner,SUM(winner.v) total FROM latest GROUP BY winner.owner
+       |) SELECT d.owner, d.ts, t.total FROM ranked d LEFT JOIN totals t ON d.owner=t.owner WHERE d.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW owner_totals $policy AS $q")
+    def check(): Unit = {
+      Seq("device_feed", "delivery_feed", "owner_totals").foreach(refreshMv)
+      assertMvCorrect("owner_totals", q)
+    }
+    sql("INSERT INTO devices VALUES ('b',3)")
+    sql("INSERT INTO deliveries VALUES ('id','c',3,2),(NULL,'b',2,6)")
+    check()
+    sql("DELETE FROM deliveries WHERE ts=3 OR id IS NULL")
+    check()
+    sql("UPDATE deliveries SET id='other', owner='c' WHERE ts=2")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("owner_totals") && r.stepName == "joined_window_keys") shouldBe 3
+  }
+
   it("uses the current left keys and both change feeds when an anti-join suppresses ranked rows") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE moves(old_k STRING, new_k STRING, t INT) USING DELTA")
