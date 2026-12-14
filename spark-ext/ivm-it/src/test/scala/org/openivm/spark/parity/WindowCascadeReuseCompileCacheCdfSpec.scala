@@ -11,6 +11,36 @@ class WindowCascadeReuseCompileCacheCdfSpec
     FeatureGate.WindowSnapshotCacheEnabledKey -> "true"
   )
 
+  it("binds a selective window once when the parent is locked and the target feed supplies the cascade") {
+    sql("CREATE TABLE sw_input(k INT, t INT, v INT) USING DELTA")
+    sql("INSERT INTO sw_input VALUES (1,1,7),(1,3,8),(2,2,9)")
+    sql("CREATE MATERIALIZED VIEW sw_parent AS SELECT * FROM default.sw_input")
+    val query = "SELECT k,v FROM (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) rn " +
+      "FROM default.sw_parent) ranked WHERE rn=1"
+    sql(s"CREATE MATERIALIZED VIEW sw_latest REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val child = "SELECT k, v + 1 AS next_v FROM default.sw_latest"
+    sql(s"CREATE MATERIALIZED VIEW sw_child REFRESH POLICY INCREMENTAL STRICT AS $child")
+
+    def check(): Unit = {
+      refreshMv("sw_parent")
+      refreshMv("sw_latest")
+      refreshMv("sw_child")
+      assertMvCorrect("sw_latest", query)
+      assertMvCorrect("sw_child", child)
+    }
+    sql("INSERT INTO sw_input VALUES (1,4,10),(3,3,5)")
+    check()
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name IN ('sw_latest','default.sw_latest')")
+      .select("step_name")
+      .collect()
+      .map(_.getString(0))
+    steps should contain("window_snapshot_bound")
+    steps should contain("window_single_reader")
+    sql("DELETE FROM sw_input WHERE k = 1 AND t = 4")
+    check()
+  }
+
   it("reuses a signed window program with fresh inputs but recompiles after a constraint change") {
     sql("CREATE TABLE wc_input(id INT,v INT) USING DELTA")
     sql("CREATE TABLE wc_dim(id INT,k INT) USING DELTA TBLPROPERTIES ('spark.openivm.unique_key'='id')")

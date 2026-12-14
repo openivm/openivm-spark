@@ -10535,7 +10535,7 @@ case class RefreshMaterializedViewCommand(
                   Some(mergeTargetId)
                 else None
 
-              // A whole-snapshot window has one reader. Register the analyzed SELECT so
+              // A single-reader window can register the analyzed SELECT so
               // looking up the snapshot and executing the replacement do not each
               // re-resolve the same sources. Keep the normal SQL path for any other form.
               def bindWindowSnapshot(sql: String, idx: Int): Boolean = {
@@ -11152,6 +11152,20 @@ case class RefreshMaterializedViewCommand(
                       !recomputeSnapshotPaths.contains(windowCurrentPath) &&
                       FeatureGate.windowSnapshotCacheEnabled(spark)
 
+                  // CDF publishes the replacement, so both a whole and a selective
+                  // overwrite have one reader of the new snapshot. A MERGE can
+                  // consume its input more than once.
+                  val oneWindowReader = cacheWindowSinglePassSnapshot &&
+                    (globalWindowSnapshotTarget.nonEmpty || (lockedInputs.nonEmpty && meta.sourceTables.forall(
+                      lockedInputs.contains
+                    ))) &&
+                    propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
+                    windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx > idx &&
+                    windowSinglePassPlan.exists {
+                      case p: WindowSinglePassWrite => p.directSql.startsWith("INSERT INTO ")
+                      case _                        => false
+                    }
+
                   val atomicApply = atomicAggregateApply.filter(_._1 == idx).map(_._2).filter { candidate =>
                     val current = spark.table(quoteCol(candidate.recompute)).queryExecution.optimizedPlan
                     val keys    = current.output.filter(a => candidate.keys.contains(a.name))
@@ -11518,11 +11532,7 @@ case class RefreshMaterializedViewCommand(
                     // outer view body even when the USING source itself is tiny.
                     val isViewDeltaCtas =
                       SparkRefreshRewriter.extractViewDeltaCtasBody(stmt, viewDeltaPath).isDefined
-                    if (
-                      cacheWindowSinglePassSnapshot && globalWindowSnapshotTarget.nonEmpty &&
-                      propagation.requiresMvCdf && windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx > idx &&
-                      bindWindowSnapshot(sql, idx)
-                    ) {
+                    if (oneWindowReader && bindWindowSnapshot(sql, idx)) {
                       profile.appendStep("window_snapshot_bound", "", 0L)
                     } else if (SparkRefreshRewriter.isMergeStatement(sql) || isViewDeltaCtas) {
                       withPlanTimeBroadcastDisabled {
@@ -11618,15 +11628,10 @@ case class RefreshMaterializedViewCommand(
                       materializedWindowAffectedView = None
                     }
                     if (cacheWindowSinglePassSnapshot) {
-                      // In a whole-window replacement the target feed supplies the cascade.
-                      // The INSERT is the only reader, so let it execute the window directly.
                       val snapshotName = s"openivm_new_${name.table}"
                       val snapshot     = quoteCol(snapshotName)
                       lazy val current = spark.table(snapshot)
-                      val singleReader = globalWindowSnapshotTarget.nonEmpty &&
-                        propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
-                        windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) &&
-                        windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx > idx &&
+                      val singleReader = oneWindowReader &&
                         Try(stableWindowSnapshot(current.queryExecution.analyzed)).getOrElse(false)
                       if (singleReader) {
                         Try(PrefixRangeMin(current)).toOption.flatten.foreach { rows =>
