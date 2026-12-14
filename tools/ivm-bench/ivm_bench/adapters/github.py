@@ -45,8 +45,11 @@ class GitHubApi:
     def get(self, endpoint: str) -> Any:
         return self._gh("GET", endpoint)
 
-    def get_all(self, endpoint: str) -> list[Any]:
+    def get_all(self, endpoint: str, key: str | None = None) -> list[Any]:
+        """Every item of a paginated list; `key` names the list inside each page object, if the pages are objects."""
         pages = self._gh("GET", endpoint, paginate=True)
+        if key is not None and isinstance(pages, list) and all(isinstance(page, dict) for page in pages):
+            pages = [page.get(key) for page in pages]
         require(isinstance(pages, list) and all(isinstance(page, list) for page in pages),
                 "Expected a paginated GitHub list")
         return [item for page in pages for item in page]

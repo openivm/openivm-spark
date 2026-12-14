@@ -68,6 +68,7 @@ def measure(workspace: Workspace, comparison: Comparison) -> RunLayout:
     docker = Docker()
     harness = PairedHarness(docker, workspace.work_dir)
     with engine.exclusive(docker):
+        harness.admit()
         layout = workspace.save_comparison(comparison)
         if workspace.actions:
             workspace.actions.output("comparison", comparison.id)
@@ -134,6 +135,8 @@ class Cleanup:
         run_id, attempt = parse_comparison_id(cid)
         docker = Docker()
         with engine.exclusive(docker):
+            # A live harness, even one under this ID, belongs to a controller that may still run: leave it alone.
+            engine.require_idle(docker, (engine.HARNESS,))
             PairedHarness(docker, workspace.work_dir).cleanup(f"{run_id}.{attempt}")
         log(f"released {run_id}.{attempt}")
         return 0

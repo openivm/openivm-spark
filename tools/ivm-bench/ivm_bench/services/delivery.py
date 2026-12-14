@@ -43,10 +43,10 @@ class CommentDelivery:
         require((identity["event"], identity["head_sha"], identity["run_attempt"])
                 == ("pull_request", self.head, self.attempt),
                 "Workflow execution is not the current attempt for this PR head")
-        runs = self.api.get(f"actions/workflows/{identity['workflow_id']}/runs"
-                            f"?event=pull_request&head_sha={self.head}&per_page=100")
+        runs = self.api.get_all(f"actions/workflows/{identity['workflow_id']}/runs"
+                                f"?event=pull_request&head_sha={self.head}&per_page=100", "workflow_runs")
         require(not any(item["id"] > self.run and item["head_branch"] == info["head"]["ref"]
-                        and item["display_title"].startswith(MEASURING) for item in runs["workflow_runs"]),
+                        and item["display_title"].startswith(MEASURING) for item in runs),
                 "A newer workflow run exists for this PR head")
 
     def deliver(self, body: str, measured_attempt: int) -> str:

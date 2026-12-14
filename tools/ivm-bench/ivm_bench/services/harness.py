@@ -119,11 +119,16 @@ class PairedHarness:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
-    def measure(self, comparison: Comparison, metadata: RunMetadata, layout: RunLayout) -> None:
-        """Build both revisions, warm up, measure main then PR once, and keep the verified outputs."""
-        require_idle(self.docker, (HARNESS_WORKLOAD,))
-        self.reclaim()
+    def admit(self) -> None:
+        """Refuse, before anything is written or removed, while any measurement on this engine may be live.
+
+        Admission is what entitles the caller to clean up afterwards: a busy caller owns nothing on the engine.
+        """
         require_idle(self.docker)
+        self.reclaim()
+
+    def measure(self, comparison: Comparison, metadata: RunMetadata, layout: RunLayout) -> None:
+        """Build both revisions, warm up, measure main then PR once, and keep the verified outputs; admit() first."""
         Git.checkout(comparison.benchmark, self.bench)
         output = self.work / "output" / comparison.id
         output.mkdir(parents=True)

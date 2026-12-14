@@ -562,7 +562,12 @@ export class NativeProviders implements Providers {
     const workflow = active('.github/workflows/gci.yaml');
     const bench = active('.github/workflows/ivm-bench.yaml');
     if ((!workflow && !bench) || !state.startedAt) return;
-    type Pull = { number: number; head: { sha: string; ref: string; repo: { id: number } | null } };
+    type Pull = {
+      number: number;
+      draft: boolean;
+      base: { ref: string };
+      head: { sha: string; ref: string; repo: { id: number } | null };
+    };
     const pulls: Pull[] = [];
     for (let page = 1; page <= 100; page++) {
       const values = (await this.gh(
@@ -574,9 +579,11 @@ export class NativeProviders implements Providers {
     }
     if (bench) {
       // ivm-bench measures only on PR events (its dispatch runs retention), so the operator reopens these PRs.
-      // Only a run the workflow named as measuring counts: a draft's or title edit's skipped run measured nothing.
+      // It measures only ready same-repository PRs into main; a run counts only if the workflow named it measuring.
       state.unbenchmarked = [];
-      for (const pull of pulls.filter((p) => p.head.repo?.id === state.repoId)) {
+      const measurable = (p: Pull) =>
+        p.head.repo?.id === state.repoId && !p.draft && p.base.ref === 'main';
+      for (const pull of pulls.filter(measurable)) {
         const runs = await this.pages<{
           event: string;
           head_branch: string;

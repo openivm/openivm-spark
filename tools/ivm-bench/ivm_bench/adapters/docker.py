@@ -17,6 +17,7 @@ from ivm_bench.domain.errors import BUSY, IvmBenchError, require
 SOCKETS = ("/var/run/docker.sock", "/var/run/docker-host.sock")
 CONTAINER_ID = re.compile(r"/containers/([0-9a-f]{64})/")
 LEASE_ID = "org.openivm.ivm-bench.lease-id"
+HOLDER = f'{{{{index .Config.Labels "{LEASE_ID}"}}}}'
 
 
 def absent(kind: str, name: str, stderr: str) -> bool:
@@ -133,9 +134,11 @@ class Docker:
                 self._release(holder, lease_id)
                 raise
             self._release(holder, lease_id)
-            held = self.inspect("container", name, "{{.Id}} {{.State.Status}}")
+            held = self.inspect("container", name, "{{.Id}} {{.State.Status}} " + HOLDER)
             if held is not None:
-                ident, _, status = held.partition(" ")
+                ident, status, holder_id = (held.split(" ") + ["", ""])[:3]
+                require(re.fullmatch(r"[0-9a-f]{32}", holder_id),
+                        f"A container ivm-bench did not start holds the name {name}; remove it to continue")
                 if status not in ("exited", "dead", "removing"):
                     raise IvmBenchError(f"Another ivm-bench command holds {name} on this Docker engine", BUSY)
                 self.discard("container", ident)
@@ -144,9 +147,8 @@ class Docker:
     def _started(self, holder: "subprocess.Popen[bytes]", name: str, lease_id: str) -> bool:
         """True once our holder runs under `name`; False if it exited, which means the name was taken."""
         deadline = time.monotonic() + 120
-        running = f'{{{{index .Config.Labels "{LEASE_ID}"}}}} {{{{.State.Running}}}}'
         while holder.poll() is None:
-            if self.inspect("container", name, running) == f"{lease_id} true":
+            if self.inspect("container", name, HOLDER + " {{.State.Running}}") == f"{lease_id} true":
                 return True
             require(time.monotonic() < deadline, f"Could not take the {name} lease on this Docker engine within 120 s")
             time.sleep(0.2)

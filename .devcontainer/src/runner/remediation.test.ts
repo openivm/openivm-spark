@@ -884,7 +884,12 @@ test('missed same-repository PR check is dispatched once and bound to its observ
     const path = args.find((value) => value.startsWith('repos/'))!;
     if (path.includes('/pulls?'))
       return [
-        { number: 7, head: { sha: 'abc123', ref: 'feature', repo: { id: 123 } } },
+        {
+          number: 7,
+          draft: false,
+          base: { ref: 'main' },
+          head: { sha: 'abc123', ref: 'feature', repo: { id: 123 } },
+        },
       ] as unknown as Record<string, unknown>;
     if (path.includes('/dispatches')) {
       assert.deepEqual(input, { ref: 'feature' });
@@ -923,6 +928,24 @@ test('missed same-repository PR check is dispatched once and bound to its observ
   assert.equal(state.missed?.[0]?.runId, 99);
   assert.deepEqual(state.unbenchmarked, [{ number: 7, sha: 'abc123', ref: 'feature' }]);
 });
+test('benchmark recovery lists only ready same-repository PRs into main', async () => {
+  const { state } = fixture();
+  state.workflows = [{ id: 5, path: '.github/workflows/ivm-bench.yaml', state: 'active' }];
+  state.startedAt = new Date().toISOString();
+  const pull = (number: number, draft: boolean, base: string) => ({
+    number,
+    draft,
+    base: { ref: base },
+    head: { sha: `sha${number}`, ref: `b${number}`, repo: { id: 123 } },
+  });
+  const pulls = [pull(7, false, 'main'), pull(8, true, 'main'), pull(9, false, 'release')];
+  const cli: typeof import('./providers.js').commandJson = (_command, args) =>
+    args.some((value) => value.includes('/pulls?'))
+      ? (pulls as unknown as Record<string, unknown>)
+      : { workflow_runs: [] };
+  await new NativeProviders(options, state, () => {}, fetch, cli).reconcileChecks(state);
+  assert.deepEqual(state.unbenchmarked, [{ number: 7, sha: 'sha7', ref: 'b7' }]);
+});
 test('uncertain missed-check dispatch is persisted and never replayed by recovery', async () => {
   const { state } = fixture();
   state.workflows = [{ id: 1, path: '.github/workflows/gci.yaml', state: 'active' }];
@@ -932,7 +955,12 @@ test('uncertain missed-check dispatch is persisted and never replayed by recover
     const path = args.find((value) => value.startsWith('repos/'))!;
     if (path.includes('/pulls?'))
       return [
-        { number: 7, head: { sha: 'abc123', ref: 'feature', repo: { id: 123 } } },
+        {
+          number: 7,
+          draft: false,
+          base: { ref: 'main' },
+          head: { sha: 'abc123', ref: 'feature', repo: { id: 123 } },
+        },
       ] as unknown as Record<string, unknown>;
     if (path.includes('/dispatches')) {
       submissions++;

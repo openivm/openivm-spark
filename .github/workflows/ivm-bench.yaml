@@ -105,7 +105,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
       - name: Release this attempt's containers, volumes and mutable state
-        if: always() && steps.measure.outcome != 'skipped'
+        # The comparison output exists only once this attempt was admitted; a busy attempt owns nothing to release.
+        if: always() && steps.measure.outputs.comparison != ''
         run: npx --no-install nx run ivm-bench:cleanup
 
   report:
