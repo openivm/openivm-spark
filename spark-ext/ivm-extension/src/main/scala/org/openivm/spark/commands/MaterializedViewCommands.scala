@@ -11005,8 +11005,6 @@ case class RefreshMaterializedViewCommand(
               def publishCdfWinners(input: WindowAppendCandidates, target: String, idx: Int)(onTie: => Unit): Unit = {
                 val flag    = quoteCol(input.storedFlag)
                 val changed = quoteCol(input.changedName)
-                val body =
-                  WindowRankOne.changedWinnersSql(input.shape, input.columns, target, input.deltaName, flag)
                 def result(outcome: String): Unit = {
                   profile.appendStep("window_cdf_winners", outcome, 0L)
                   if (cdfRankedWindowAppend && outcome != "tie")
@@ -11018,8 +11016,15 @@ case class RefreshMaterializedViewCommand(
                     s"outcome='window_cdf_append_winners' action=$outcome"
                   )
                 }
-                val candidates = profile.timeStep("window_winner_candidates") { spark.sql(body) }
-                WindowRankOne.withStagedChanges(candidates) { winners =>
+                def write(stored: String): Unit = {
+                  val candidates = profile.timeStep("window_winner_candidates") {
+                    spark.sql(
+                      WindowRankOne.changedWinnersSql(input.shape, input.columns, stored, input.deltaName, flag)
+                    )
+                  }
+                  WindowRankOne.withStagedChanges(candidates)(publish)
+                }
+                def publish(winners: DataFrame): Unit = {
                   winners.createOrReplaceTempView(input.changedName)
                   sourceSnapshotTempViews += input.changedName
                   val keys = input.shape.keys.map(quoteCol).mkString(", ")
@@ -11041,6 +11046,17 @@ case class RefreshMaterializedViewCommand(
                     result(if (append) "append" else "upsert")
                   }
                 }
+                if (cdfRankedWindowAppend && spark.sessionState.conf.runtimeFilterBloomFilterEnabled) {
+                  WindowRankOne.withStagedChanges(spark.table(quoteCol(input.deltaName))) { changes =>
+                    val filtered = profile.timeStep("window_rank_prefilter") {
+                      WindowRankOne.filterStored(spark.table(target), changes, input.shape)
+                    }
+                    filtered.createOrReplaceTempView(input.bestName)
+                    sourceSnapshotTempViews += input.bestName
+                    changes.createOrReplaceTempView(input.deltaName)
+                    write(quoteCol(input.bestName))
+                  }
+                } else write(target)
               }
 
               def countTiedAppendKeys(input: WindowAppendCandidates, storedView: String, idx: Int): Long = {

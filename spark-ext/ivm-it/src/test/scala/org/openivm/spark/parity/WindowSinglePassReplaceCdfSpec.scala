@@ -369,6 +369,7 @@ class WindowMultiSourceStoredWinnerCdfSpec extends IvmParitySpecBase("window-mul
       val windowSteps = steps.filter(r => r.stepName.startsWith("window_"))
       withClue(windowSteps.map(r => s"${r.stepName}=${r.detail}").mkString(", ") + ": ") {
         steps.exists(_.stepName == "window_cdf_multi_source_append") shouldBe stored
+        steps.exists(_.stepName == "window_rank_prefilter") shouldBe stored
       }
       assertMvCorrect("winners", query)
       refreshMv("copied_winners")

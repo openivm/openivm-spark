@@ -279,6 +279,30 @@ private[commands] object WindowRankOne {
     finally staged.unpersist()
   }
 
+  // Keep the full null-safe comparison below. A false positive can only
+  // admit an extra stored row to the join, never an extra winner.
+  def filterStored(stored: DataFrame, incoming: DataFrame, shape: Shape): DataFrame = {
+    import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, ScalarSubquery, XxHash64}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
+    import org.apache.spark.sql.catalyst.plans.logical.Aggregate
+
+    val current                 = stored.queryExecution.analyzed
+    val batch                   = incoming.queryExecution.analyzed
+    def keys(plan: LogicalPlan) = shape.keys.flatMap(k => plan.output.filter(_.name == k))
+    val sourceKeys              = keys(batch)
+    val targetKeys              = keys(current)
+    if (
+      sourceKeys.size != shape.keys.size || targetKeys.size != shape.keys.size ||
+      sourceKeys.map(_.dataType) != targetKeys.map(_.dataType)
+    ) return stored
+    val bloom = new BloomFilterAggregate(new XxHash64(sourceKeys)).toAggregateExpression()
+    val sub   = ScalarSubquery(Aggregate(Nil, Seq(Alias(bloom, "openivm_rank_filter")()), batch))
+    StreamingDatasetAccess.ofRows(
+      stored.sparkSession,
+      Filter(BloomFilterMightContain(sub, new XxHash64(targetKeys)), current)
+    )
+  }
+
   // The change input already contains only the top rows of each incoming partition, including ties.
   // Compare each against its single stored winner. A new key can append (0), a better row needs
   // an upsert (1), and an equal sort tuple with different payload needs the original program (2).
