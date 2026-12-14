@@ -18,12 +18,12 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import scala.util.control.NonFatal
 
-/** A grouping key can also identify the affected window partitions. Trace the
-  * output expression to each changing input, including a key computed from a
-  * base column. Changes to the nullable side of a join can only affect the
-  * matching preserved keys. Both images of a key move participate.
+/** Derive repair keys for UNION ALL queries with window groups or lookup joins.
+  * A key must reach every changing occurrence through projections, window
+  * partitions, grouping keys or join equalities. Changes on the nullable side
+  * can only affect matching preserved keys. Include both images of key moves.
   */
-private[commands] object GroupedWindowKeys extends PredicateHelper {
+private[commands] object UnionRepairKeys extends PredicateHelper {
   def repair(
       spark: SparkSession,
       physical: String,
@@ -32,13 +32,9 @@ private[commands] object GroupedWindowKeys extends PredicateHelper {
       facts: => Seq[BoundedLeftJoinFact]
   ): Either[String, (DataFrame, DataFrame)] = try {
     val root = InlineCTE(alwaysInline = true)(spark.sql(physical).queryExecution.analyzed)
-    val agg = root match {
-      case a: Aggregate if a.groupingExpressions.nonEmpty => a
-      case _                                              => return Left("no_grouping")
-    }
     if (
-      !agg.exists(_.isInstanceOf[Window]) ||
-      agg.exists(
+      !root.exists(_.isInstanceOf[Union]) ||
+      root.exists(
         _.expressions
           .exists(e => !AppendOnlyProjection.rowLocal(e) || e.exists(FullSourceSnapshot.changesWithoutCommit))
       )
@@ -110,12 +106,16 @@ private[commands] object GroupedWindowKeys extends PredicateHelper {
         case _ => throw new IllegalArgumentException(node.nodeName)
       }
     }
-    val candidates = agg.aggregateExpressions.filter(e =>
-      CdfNetChangeGrouping.lossless(e.dataType) && agg.groupingExpressions.exists(_.semanticEquals(strip(e)))
-    )
-    val proofs = candidates.flatMap { output =>
+    val (input, candidates) = root match {
+      case a: Aggregate if a.groupingExpressions.nonEmpty && root.exists(_.isInstanceOf[Window]) =>
+        a.child -> a.aggregateExpressions.filter(e => a.groupingExpressions.exists(_.semanticEquals(strip(e))))
+      case p: Project if root.exists(_.isInstanceOf[Join]) && !root.exists(_.isInstanceOf[Window]) =>
+        p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute])
+      case _ => return Left("query_shape")
+    }
+    val proofs = candidates.filter(e => CdfNetChangeGrouping.lossless(e.dataType)).flatMap { output =>
       scala.util.Try {
-        val arms = trace(agg.child, strip(output))
+        val arms = trace(input, strip(output))
         require(arms.map(_._1).toSet == changed)
         output.toAttribute -> arms
       }.toOption

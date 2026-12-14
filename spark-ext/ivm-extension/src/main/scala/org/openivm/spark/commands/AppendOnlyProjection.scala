@@ -215,6 +215,21 @@ private[commands] object AppendOnlyProjection {
     }
   }
 
+  private def rowLocalUnion(node: LogicalPlan): Boolean = node match {
+    case p: Project if p.projectList.forall(rowLocal) => rowLocalUnion(p.child)
+    case f: Filter if rowLocal(f.condition)           => rowLocalUnion(f.child)
+    case alias: SubqueryAlias                         => rowLocalUnion(alias.child)
+    case union: Union                                 => union.children.forall(rowLocalUnion)
+    case leaf                                         => WindowRefreshSources.identifier(leaf).isDefined
+  }
+
+  def appendAggregate(query: LogicalPlan): Boolean =
+    InlineCTE(alwaysInline = true)(query) match {
+      case group: Aggregate if group.groupingExpressions.nonEmpty =>
+        group.child.exists(_.isInstanceOf[Union]) && rowLocalUnion(group.child)
+      case _ => false
+    }
+
   /** DISTINCT over row-local UNION ALL can read only append rows. Reuse the
     * compiler's physical projection so the hidden group keys stay consistent.
     */
@@ -232,14 +247,6 @@ private[commands] object AppendOnlyProjection {
     val appends = sources.map { source =>
       parser.parseMultipartIdentifier(source) -> StagingDeltaView.deltaViewName(source)
     }.toMap
-
-    def rowLocalUnion(node: LogicalPlan): Boolean = node match {
-      case p: Project if p.projectList.forall(rowLocal) => rowLocalUnion(p.child)
-      case f: Filter if rowLocal(f.condition)           => rowLocalUnion(f.child)
-      case alias: SubqueryAlias                         => rowLocalUnion(alias.child)
-      case union: Union                                 => union.children.forall(rowLocalUnion)
-      case leaf                                         => WindowRefreshSources.identifier(leaf).isDefined
-    }
 
     val supported = distinctInput(analyzed).exists(child => child.exists(_.isInstanceOf[Union]) && rowLocalUnion(child))
     val reserved  = Set("openivm_multiplicity", "openivm_timestamp")

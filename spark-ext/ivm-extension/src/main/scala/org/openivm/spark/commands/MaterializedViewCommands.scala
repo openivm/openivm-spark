@@ -6809,13 +6809,23 @@ case class RefreshMaterializedViewCommand(
           publicAggregateCascade && preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
           executionSnapshotPinsByQualified.isEmpty && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
 
-      // Restrict insert-only aggregation to a single source without joins.
+      lazy val groupRepairEnabled =
+        spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
+      lazy val originalAnalyzed = spark.sql(meta.querySql).queryExecution.analyzed
+
+      // Row-local UNION ALL branches preserve inserts from each input.
       // Appends to one side of an outer join can retract NULL-padded input rows.
       lazy val insertOnlyAggregateShapeCandidate: Boolean =
         (!propagation.requiresDmlInterception || provenTerminal || appendPublicAggregate) &&
           meta.refreshType == RefreshTypeCode.AggregateGroup &&
-          meta.sourceTables.size == 1 &&
-          !meta.queryHasJoin
+          !meta.queryHasJoin &&
+          (meta.sourceTables.size == 1 ||
+            (groupRepairEnabled && propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
+              batchInsertOnly && cdfChangeBatches.size == changeBatches.size && layoutBatches.isEmpty &&
+              wrapperResets.isEmpty && cdfChangeBatches
+                .forall(b => b.hasBaseline && cdfBatchVerdicts.get(b.baseTable).contains(BatchVerdict.InsertOnly)) &&
+              AppendOnlyProjection.hasUnionAll(meta.querySql) &&
+              Try(AppendOnlyProjection.appendAggregate(originalAnalyzed)).getOrElse(false)))
 
       // Commit metrics classify most insert-only MERGEs without reading CDF.
       // For an otherwise eligible aggregate, retain a bounded fallback
@@ -6899,7 +6909,6 @@ case class RefreshMaterializedViewCommand(
       lazy val compiler = profile.timeStep("generate_refresh_sql.compiler_context", "native_session_compiler") {
         OpenIvmCompilers.forSession(compilerSession)
       }
-      lazy val originalAnalyzed = spark.sql(meta.querySql).queryExecution.analyzed
       lazy val compilerBody = {
         val body = SharedUnmatchedLookup.rewrite(spark, meta.querySql, originalAnalyzed)
         if (body.isDefined) profile.appendStep("shared_unmatched_lookup", "", 0L)
@@ -7833,23 +7842,27 @@ case class RefreshMaterializedViewCommand(
 
       // Prove the key directly on the query before compiling a separate
       // affected-row program for each occurrence of each UNION input.
-      val groupedWindow = meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable &&
-        AppendOnlyProjection.hasUnionAll(meta.querySql) && wrapperResets.isEmpty &&
-        meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
+      lazy val compiledUnion = groupRepairEnabled && AppendOnlyProjection.hasUnionAll(meta.querySql) &&
+        wrapperResets.isEmpty && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
+      val groupedWindow = meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable && compiledUnion
+      val unionLookup = meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin &&
+        lockedUpstreams.isEmpty && compiledUnion
       if (
-        ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || groupedWindow) &&
-        spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false) &&
-        meta.lastVersion >= 0L && !filteredBackingCascade && cdfAppendAllowed &&
+        ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || groupedWindow || unionLookup) &&
+        groupRepairEnabled && meta.lastVersion >= 0L && !filteredBackingCascade && cdfAppendAllowed &&
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
       ) {
-        val groupTarget = sqlIdent(if (groupedWindow) dataTableId(name) else name)
-        val strategy    = if (groupedWindow) "group_window_affected_keys" else "group_projection_affected_keys"
+        val groupTarget = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
+        val strategy =
+          if (groupedWindow) "group_window_affected_keys"
+          else if (unionLookup) "union_lookup_affected_keys"
+          else "group_projection_affected_keys"
         val repair = profile.timeStep(strategy + "_analysis") {
           val direct = () => unlockedInputs.map { case (source, id) => bindInput(source, id) }
           val plan =
-            if (groupedWindow)
-              GroupedWindowKeys.repair(
+            if (groupedWindow || unionLookup)
+              UnionRepairKeys.repair(
                 spark,
                 meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty),
                 meta.sourceTables,
