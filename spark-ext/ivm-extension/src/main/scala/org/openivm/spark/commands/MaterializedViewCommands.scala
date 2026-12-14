@@ -7831,7 +7831,14 @@ case class RefreshMaterializedViewCommand(
         }
         if (net.nonEmpty)
           return applyBoundedCdf(cdfChangeBatches, "projection_cdf_net") {
-            NetProjection.write(net.get, sqlIdent(name), meta.location, meta.lastVersion)
+            NetProjection.write(net.get, sqlIdent(name), meta.location, meta.lastVersion) { (keys, size) =>
+              if (size > CdfWindowReplaceMaxLiteralKeys) None
+              else
+                hashedKeyPredicate(keys).map { filter =>
+                  profile.appendStep("signed_projection_replace", "", 0L)
+                  filter
+                }
+            }
           }
       }
 
@@ -8115,12 +8122,7 @@ case class RefreshMaterializedViewCommand(
             val predicate = profile.timeStep(strategy + "_predicate") {
               val fields = keys.schema.fields
               if ((unionGroup || groupedWinner) && fields.forall(_.dataType == StringType)) {
-                // Both the target and the recomputation use this identical predicate.
-                // A collision only widens the slice. Grouping still uses the original columns.
-                val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
-                collectWindowReplaceKeySet(keys.selectExpr(bucket), bucket, CdfWindowReplaceMaxLiteralKeys).map { set =>
-                  if (set.literals.isEmpty) "false" else s"$bucket IN (${set.literals.mkString(",")})"
-                }
+                hashedKeyPredicate(keys)
               } else if (keyedFeed && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
               else
                 fields.find(_.dataType == DateType).flatMap { day =>
@@ -12061,6 +12063,15 @@ case class RefreshMaterializedViewCommand(
       .take(4)
     val net = quoteCol(s"openivm_sp_net_${name.table}")
     boundedKeyPredicate(spark.table(net).where("__openivm_net < 0"), fields, "v.")
+  }
+
+  // Apply the same predicate to both sides of a replacement. A collision
+  // only widens the slice. Grouping still uses the original columns.
+  private def hashedKeyPredicate(keys: DataFrame): Option[String] = {
+    val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
+    collectWindowReplaceKeySet(keys.selectExpr(bucket), bucket, CdfWindowReplaceMaxLiteralKeys).map { set =>
+      if (set.literals.isEmpty) "false" else s"$bucket IN (${set.literals.mkString(",")})"
+    }
   }
 
   private def boundedKeyPredicate(

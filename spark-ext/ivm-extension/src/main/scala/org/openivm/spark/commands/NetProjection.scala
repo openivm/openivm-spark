@@ -4,9 +4,10 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
-import org.apache.spark.sql.functions.{col, coalesce, lit, max, min, raise_error, sum, when}
+import org.apache.spark.sql.functions.{col, coalesce, count, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.LongType
+import org.openivm.spark.common.DeltaCommitClassifier
 
 import scala.util.control.NonFatal
 
@@ -74,27 +75,46 @@ private[commands] object NetProjection {
     StreamingDatasetAccess.ofRows(rows.sparkSession, output)
   }
 
-  def write(rows: DataFrame, target: String, path: String, version: Long): Unit = {
+  def write(rows: DataFrame, target: String, path: String, version: Long)(
+      bounded: (DataFrame, Long) => Option[String]
+  ): Unit = {
     val spark  = rows.sparkSession
     val net    = rows.persist()
     val weight = col(SignColumn)
     try {
-      val stats = net.agg(min(weight), max(weight)).head()
+      val stats = net.agg(min(weight), max(weight), count(lit(1))).head()
       if (stats.isNullAt(0)) return
       val positive = net.filter(weight > 0)
       val inserts  = if (stats.getDecimal(1).longValueExact() > 1) expand(positive) else positive.drop(SignColumn)
       if (stats.getDecimal(0).longValueExact() >= 0)
         inserts.write.format("delta").mode("append").save(path)
       else {
-        // Delete all copies of each retracted row and reinsert only the
-        // surviving copies from the prior target, plus true additions.
-        val old  = spark.read.format("delta").option("versionAsOf", version).load(path)
-        val neg  = net.filter(weight < 0).withColumn(SignColumn, -weight)
-        val keys = neg.drop(SignColumn)
-        val matches =
-          old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
-        val survivors = old.as("t").join(keys.as("d"), matches, "left_semi").exceptAll(expand(neg))
-        WindowActiveKeys.replaceKeys(target, keys, survivors.union(inserts))
+        val old = spark.read.format("delta").option("versionAsOf", version).load(path)
+        bounded(net.drop(SignColumn), stats.getLong(2)) match {
+          case Some(filter) =>
+            // Read every old row in the selected buckets. Add the signed changes
+            // and expand the new multiplicity of each *exact* projected row.
+            val prior = old.where(filter).withColumn(SignColumn, lit(1L))
+            val next  = consolidated(prior.unionByName(net))
+            val checked = next.where(
+              when(weight > 0 && weight <= Long.MaxValue, lit(true))
+                .otherwise(raise_error(lit("Invalid signed projection multiplicity")))
+            )
+            expand(checked).write
+              .format("delta")
+              .mode("overwrite")
+              .option("replaceWhere", filter)
+              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+              .save(path)
+          case None =>
+            // Wide change sets stay relational.
+            val neg  = net.filter(weight < 0).withColumn(SignColumn, -weight)
+            val keys = neg.drop(SignColumn)
+            val matches =
+              old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
+            val survivors = old.as("t").join(keys.as("d"), matches, "left_semi").exceptAll(expand(neg))
+            WindowActiveKeys.replaceKeys(target, keys, survivors.union(inserts))
+        }
       }
     } finally net.unpersist()
   }

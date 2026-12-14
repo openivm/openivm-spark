@@ -8,6 +8,26 @@ class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with 
     FeatureGate.ProfileRefreshKey   -> "true",
     AppendOnlyProjection.EnabledKey -> "true"
   )
+  it("reconciles all exact rows in a changed hash bucket and keeps large change sets relational") {
+    sql("CREATE TABLE names(id BIGINT, a STRING, b STRING) USING DELTA")
+    // xxhash64 skips NULL inputs. Only the first tuple changes.
+    sql("INSERT INTO names VALUES (1,NULL,'x'), (2,'x',NULL), (3,'x',NULL), (4,NULL,NULL)")
+    sql("INSERT INTO names SELECT id+10,cast(id AS STRING),'big' FROM range(10001)")
+    val q = "SELECT a,b FROM names"
+    sql(s"CREATE MATERIALIZED VIEW pairs REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("pairs")
+      assertMvCorrect("pairs", q)
+    }
+    sql("UPDATE names SET b='y' WHERE id=1")
+    check()
+    sql("DELETE FROM names WHERE id>=10")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("pairs"))
+    steps.count(_.stepName == "signed_projection_replace") shouldBe 1
+    steps.count(_.stepName == "projection_cdf_net") shouldBe 2
+  }
+
   it("preserves duplicate delivery counts when updates cancel after projection or remove only some copies") {
     sql("CREATE TABLE feed(id INT, k STRING, v INT) USING DELTA")
     sql("INSERT INTO feed VALUES(1, NULL, 1), (2, NULL, 1), (3, 'a', 1), (4, 'A', 1), (5, 'b', 0)")
