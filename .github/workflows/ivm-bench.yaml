@@ -1,0 +1,295 @@
+name: ivm-bench
+# Only runs that measure carry this prefix; the CLI never treats any other run as a newer measurement.
+run-name: >-
+  ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
+  github.event.pull_request.base.ref == 'main' && !github.event.pull_request.draft && github.event.action != 'closed' &&
+  (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
+  format('ivm-bench: measuring {0}', github.event.pull_request.title) ||
+  github.event_name == 'pull_request' && 'ivm-bench: PR event, not measured' || github.workflow }}
+
+# Thin wrapper: every stage runs one `ivm-bench` CLI command (tools/ivm-bench) inside the pinned devcontainer.
+# Only the measure job uses the benchmark runner pool; credentials reach only the stage that needs them.
+
+on:
+  # No base-branch filter: a retarget away from main must still reach the PR's group to cancel its measurement.
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, closed]
+  schedule:
+    - cron: '43 2 * * *'
+  workflow_dispatch: # Retention only, on main.
+
+concurrency:
+  # A title or body edit gets its own group, so it neither runs nor cancels an active measurement.
+  # A rerun gets its own group too and cancels nothing: only a fresh PR event may supersede a measurement.
+  # Every measurement, reruns included, re-checks the live PR every two minutes and stops once it is no longer current.
+  # Closing, draft conversion, a retarget or a new head joins the PR's group and cancels it.
+  group: >-
+    ${{ github.run_attempt != '1' && format('ivm-bench-rerun-{0}', github.run_id) ||
+    format('ivm-bench-{0}', github.event.action == 'edited' && !github.event.changes.base.ref.from && github.run_id ||
+    github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' }}
+
+permissions: {}
+
+env:
+  IVM_BENCH_SCALE_FACTOR: '100'
+  NX_DAEMON: 'false'
+
+jobs:
+  resolve:
+    name: Resolve revisions
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
+      github.repository == 'openivm/openivm-spark' && github.event.pull_request.base.ref == 'main' &&
+      !github.event.pull_request.draft && github.event.action != 'closed' &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: &devcontainer
+      image: ghcr.io/openivm/openivm-spark-devcontainer:3acf1f1cb5390409af147779ed6d3e9e766d03ee9cde0a16c7ef374dc8195829
+      options: --user root
+    permissions: &read-state
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      main: ${{ steps.resolve.outputs.main }}
+      eligible: ${{ steps.resolve.outputs.eligible }}
+    steps:
+      - &checkout
+        name: Checkout the exact head, never a merge commit
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - &tooling
+        name: Install locked tooling without lifecycle scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - id: resolve
+        name: Resolve main once and verify every pinned revision
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npx --no-install nx run ivm-bench:resolve
+
+  measure:
+    name: Measure main and PR on Spark 4.1
+    needs: resolve
+    runs-on: [self-hosted, openivm-spark-azure]
+    timeout-minutes: 720
+    container:
+      image: ghcr.io/openivm/openivm-spark-devcontainer:3acf1f1cb5390409af147779ed6d3e9e766d03ee9cde0a16c7ef374dc8195829
+    permissions: *read-state
+    env:
+      IVM_BENCH_MAIN_SHA: ${{ needs.resolve.outputs.main }}
+    outputs:
+      comparison: ${{ steps.measure.outputs.comparison }}
+      eligible: ${{ steps.measure.outputs.eligible }}
+    steps:
+      - *checkout
+      - *tooling
+      - id: measure
+        name: Build both revisions, warm up, then measure main and the head once each
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # Read-only; the harness container never receives it.
+          IVM_BENCH_JOB_URL: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/job/${{ job.check_run_id }}
+          IVM_BENCH_RUNNER_LABELS: self-hosted,openivm-spark-azure # Must match runs-on.
+        run: npx --no-install nx run ivm-bench:measure
+      - name: Preserve the exact measurement
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ivm-bench-measurement-${{ steps.measure.outputs.comparison }}
+          path: |
+            target/ivm-bench/runs/${{ steps.measure.outputs.comparison }}/comparison.json
+            target/ivm-bench/runs/${{ steps.measure.outputs.comparison }}/measurement/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Preserve this failed attempt's harness result
+        if: failure() && steps.measure.outputs.comparison != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ivm-bench-diagnostics-${{ steps.measure.outputs.comparison }}
+          path: target/ivm-bench/runs/${{ steps.measure.outputs.comparison }}/measurement/paired-result.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Release this attempt's containers, volumes and mutable state
+        # The comparison output exists only once this attempt was admitted; a busy attempt owns nothing to release.
+        if: always() && steps.measure.outputs.comparison != ''
+        run: npx --no-install nx run ivm-bench:cleanup
+
+  report:
+    name: Validate the snapshot and calculate changes
+    needs: [resolve, measure]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: *devcontainer
+    permissions:
+      contents: read
+    env: &comparison
+      IVM_BENCH_MAIN_SHA: ${{ needs.resolve.outputs.main }}
+      IVM_BENCH_COMPARISON: ${{ needs.measure.outputs.comparison }}
+    steps:
+      - *checkout
+      - *tooling
+      - &measurement
+        name: Download the measurement as data
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ivm-bench-measurement-${{ needs.measure.outputs.comparison }}
+          path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}
+      - name: Calculate the report (timings are advisory, never a failure)
+        run: npx --no-install nx run ivm-bench:report
+      - name: Preserve the report and review comment
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ivm-bench-report-${{ needs.measure.outputs.comparison }}
+          path: |
+            target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report/report.json
+            target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report/comment.md
+          if-no-files-found: error
+          retention-days: 30
+
+  snapshot:
+    name: Publish and verify the paired snapshot
+    needs: [resolve, measure, report]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: *devcontainer
+    permissions: *read-state
+    env: *comparison
+    outputs:
+      etag: ${{ steps.publish.outputs.etag }}
+      eligible: ${{ steps.publish.outputs.eligible }}
+    steps:
+      - *checkout
+      - *tooling
+      - *measurement
+      - &report
+        name: Download the report as data
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ivm-bench-report-${{ needs.measure.outputs.comparison }}
+          path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report
+      - id: publish
+        name: Conditionally publish the analysed Parquet with the storage account key
+        env:
+          BASE64_ENV: ${{ secrets.BASE64_ENV }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npx --no-install nx run ivm-bench:publish-snapshot
+
+  render:
+    name: Export the native diff from the pinned website
+    needs: [resolve, measure, report, snapshot]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: *devcontainer
+    permissions:
+      contents: read
+    env: &published
+      IVM_BENCH_MAIN_SHA: ${{ needs.resolve.outputs.main }}
+      IVM_BENCH_COMPARISON: ${{ needs.measure.outputs.comparison }}
+      IVM_BENCH_SNAPSHOT_ETAG: ${{ needs.snapshot.outputs.etag }}
+    steps:
+      - *checkout
+      - *tooling
+      - *measurement
+      - *report
+      - name: Download the native diff PNG through the website's Export button
+        run: npx --no-install nx run ivm-bench:render
+      - name: Preserve the exports and their identity receipts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ivm-bench-exports-${{ needs.measure.outputs.comparison }}
+          path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/exports/
+          if-no-files-found: error
+          retention-days: 30
+
+  images:
+    name: Publish the verified diff image
+    needs: [resolve, measure, report, snapshot, render]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: *devcontainer
+    permissions: *read-state
+    env: *published
+    outputs:
+      eligible: ${{ steps.publish.outputs.eligible }}
+    steps:
+      - *checkout
+      - *tooling
+      - *measurement
+      - *report
+      - &exports
+        name: Download the exports as data
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ivm-bench-exports-${{ needs.measure.outputs.comparison }}
+          path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/exports
+      - id: publish
+        name: Publish the immutable, attempt-specific diff PNG
+        env:
+          BASE64_ENV: ${{ secrets.BASE64_ENV }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npx --no-install nx run ivm-bench:publish-images
+
+  delivery:
+    # Only a PR event that can measure, in an attempt every stage found current, supplies the report-delivery
+    # check; any other event or attempt gets a distinct name, so its skipped job never satisfies the requirement.
+    name: >-
+      ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' &&
+      github.event.action != 'closed' &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
+      needs.resolve.outputs.eligible != 'false' && needs.measure.outputs.eligible != 'false' &&
+      needs.snapshot.outputs.eligible != 'false' && needs.images.outputs.eligible != 'false' &&
+      'ivm-bench report delivery' || 'ivm-bench report delivery (not measured)' }}
+    # A stage that found its PR no longer current outputs eligible=false, and delivery is skipped;
+    # any other upstream failure still runs delivery, which fails red.
+    if: >-
+      always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
+      github.repository == 'openivm/openivm-spark' && github.event.pull_request.base.ref == 'main' &&
+      !github.event.pull_request.draft && github.event.action != 'closed' &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
+      needs.resolve.outputs.eligible != 'false' && needs.measure.outputs.eligible != 'false' &&
+      needs.snapshot.outputs.eligible != 'false' && needs.images.outputs.eligible != 'false'
+    needs: [resolve, measure, report, snapshot, render, images]
+    concurrency:
+      # Per head: a stale attempt never shares, and so never evicts, the current head's pending delivery.
+      group: ivm-bench-comment-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: *devcontainer
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    env: *published
+    steps:
+      - name: Require actual success from every upstream stage
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: printf '%s\n' "$RESULTS" | jq -e 'all(.[]; .result == "success")'
+      - *checkout
+      - *tooling
+      - *measurement
+      - *report
+      - *exports
+      - name: Re-verify the public artifacts, then append the report comment
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npx --no-install nx run ivm-bench:comment
+
+  retention:
+    name: Expire ivm-bench artifacts after 30 days
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'openivm/openivm-spark'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: *devcontainer
+    permissions:
+      contents: read
+    steps:
+      - *checkout
+      - *tooling
+      - name: Delete only expired blobs this producer owns
+        env:
+          BASE64_ENV: ${{ secrets.BASE64_ENV }}
+        run: npx --no-install nx run ivm-bench:retention -- --apply
