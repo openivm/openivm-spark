@@ -7898,14 +7898,12 @@ case class RefreshMaterializedViewCommand(
 
       val unionGroups = meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
         meta.querySql.toUpperCase(java.util.Locale.ROOT).contains("UNION")
-      val countedUnion = unionGroups && meta.usesBackingDataTable &&
-        meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).exists(AppendOnlyProjection.hasUnionAll)
       if (
-        ((meta.refreshType == RefreshTypeCode.AggregateGroup && meta.usesBackingDataTable) || countedUnion ||
+        ((meta.refreshType == RefreshTypeCode.AggregateGroup && meta.usesBackingDataTable) ||
           (unionGroups && !meta.usesBackingDataTable && AppendOnlyProjection.hasUnionAll(meta.querySql))) &&
         !meta.queryHasJoin && !distinctPresence && !filteredBackingCascade && meta.lastVersion >= 0L &&
         spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) &&
-        (countedUnion || meta.querySql.toLowerCase(java.util.Locale.ROOT).contains("distinct")) &&
+        meta.querySql.toLowerCase(java.util.Locale.ROOT).contains("distinct") &&
         wrapperResets.isEmpty && cdfAppendAllowed &&
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
         changedInputs.keySet == meta.sourceTables.toSet && cdfChangeBatches.forall(_.hasBaseline)
@@ -7977,7 +7975,8 @@ case class RefreshMaterializedViewCommand(
               originalAnalyzed.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Union]))
         )
       // The physical projection includes any hidden grouping keys and counts.
-      val unionGroup = unionGroups && feedRepairAllowed && (!meta.usesBackingDataTable || countedUnion)
+      val unionGroup = unionGroups && feedRepairAllowed && (!meta.usesBackingDataTable ||
+        meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).exists(AppendOnlyProjection.hasUnionAll))
       val groupedWinner = meta.refreshType == RefreshTypeCode.AggregateGroup && !meta.queryHasJoin &&
         meta.sourceTables.size == 1 && meta.usesBackingDataTable && feedRepairAllowed &&
         meta.properties
