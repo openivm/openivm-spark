@@ -8129,9 +8129,8 @@ case class RefreshMaterializedViewCommand(
               val fields = keys.schema.fields
               // The lineage proof admits only lossless key types. The same hash on
               // both sides also bounds a mixed tuple. Prefer an existing date slice.
-              if ((unionGroup || groupedWinner) && !fields.exists(_.dataType == DateType)) {
-                hashedKeyPredicate(keys)
-              } else if (keyedFeed && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
+              if (keyedFeed && !unionRank && !fields.exists(_.dataType == DateType)) hashedKeyPredicate(keys)
+              else if (unionRank && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
               else
                 fields.find(_.dataType == DateType).flatMap { day =>
                   // Projecting a proved repair key onto the date gives a superset.
@@ -12144,8 +12143,34 @@ case class RefreshMaterializedViewCommand(
   // only widens the slice. Grouping still uses the original columns.
   private def hashedKeyPredicate(keys: DataFrame): Option[String] = {
     val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
-    collectWindowReplaceKeySet(keys.selectExpr(bucket), bucket, CdfWindowReplaceMaxLiteralKeys).map { set =>
-      if (set.literals.isEmpty) "false" else s"$bucket IN (${set.literals.mkString(",")})"
+    val limit  = WindowReplaceMaxPredicateBytes / java.lang.Long.BYTES
+    // A duplicate cannot add a bucket. Avoid shuffling wide keys just to
+    // eliminate duplicates before the bounded driver collection.
+    val input = keys.queryExecution.analyzed match {
+      case org.apache.spark.sql.catalyst.plans.logical.Distinct(child) =>
+        org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(keys.sparkSession, child)
+      case _ => keys
+    }
+    val raw = input.selectExpr(bucket).limit(limit + 1).collect()
+    if (raw.length > limit) return None
+    val hashes = raw.map(_.getLong(0)).distinct
+    if (hashes.isEmpty) Some("false")
+    else if (hashes.length <= CdfWindowReplaceMaxLiteralKeys)
+      Some(s"$bucket IN (${hashes.mkString(",")})")
+    else {
+      // Use one word per key, seven bits per byte so each byte is valid
+      // ASCII. Both sides use a positive modulus even for Long.MinValue.
+      val bytes = new Array[Byte](hashes.length * java.lang.Long.BYTES)
+      val bits  = 7 * bytes.length
+      hashes.foreach { h =>
+        val i = Math.floorMod(h, bits.toLong).toInt
+        bytes(i / 7) = (bytes(i / 7) | (1 << (i % 7))).toByte
+      }
+      val payload   = java.util.Base64.getEncoder.encodeToString(bytes)
+      val slot      = s"cast(pmod($bucket, $bits) AS INT)"
+      val value     = s"ascii(substring(unbase64('$payload'), cast($slot DIV 7 AS INT) + 1, 1))"
+      val predicate = s"getbit($value, $slot % 7) = 1"
+      Option(predicate).filter(_.length <= WindowReplaceMaxPredicateBytes)
     }
   }
 

@@ -573,10 +573,18 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     sql("INSERT INTO south_ids SELECT concat('d',cast(id AS STRING)), 'many' FROM range(1100)")
     check()
+    // The compressed predicate must select the same buckets on both sides.
+    // Include the NULL hash collision again, this time with an unchanged sibling.
+    sql("INSERT INTO south_ids VALUES (NULL,'X')")
     sql("INSERT INTO south_ids SELECT concat('e',cast(id AS STRING)), 'many' FROM range(10040)")
     check()
+    sql("DELETE FROM south_ids WHERE k LIKE 'e%' OR k IS NULL")
+    check()
+    // More than one MiB of hash values must use the relational repair.
+    sql("INSERT INTO south_ids SELECT concat('f',cast(id AS STRING)), 'many' FROM range(131073)")
+    check()
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("united_ids")).map(_.stepName)
-    steps.count(_ == "union_group_keys") shouldBe 3
+    steps.count(_ == "union_group_keys") shouldBe 5
     steps.count(_ == "union_group_keys_merge") shouldBe 1
   }
 
