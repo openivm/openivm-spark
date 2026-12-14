@@ -3,6 +3,7 @@
 import hashlib
 import io
 import secrets
+import shutil
 import socket
 import time
 from dataclasses import dataclass
@@ -90,9 +91,15 @@ class SiteExporter:
 
     def export(self, comparison: Comparison, report: dict[str, Any], data_url: str, etag: str,
                out: Path) -> list[PngExport]:
-        """Export both roles, then prove each receipt names this comparison and the served snapshot version."""
+        """Export both roles, then prove each receipt names this comparison and the served snapshot version.
+
+        Exports land in a staging sibling that replaces `out` only once verified, so a failed render can be retried.
+        """
         require(not out.exists() or not any(out.iterdir()), f"{out} already holds exports")
-        out.mkdir(parents=True, exist_ok=True)
+        staging = out.with_name(f"{out.name}.partial")
+        if staging.exists():
+            shutil.rmtree(staging)
+        staging.mkdir(parents=True)
         self.build()
         port = free_port()
         origin = f"http://127.0.0.1:{port}"
@@ -102,7 +109,7 @@ class SiteExporter:
         self.docker.run("run", "--detach", "--name", name, "--network", f"container:{self.docker.container['id']}",
                         "--shm-size", "2g", "--user", user, "--env", "HOME=/tmp",
                         "--volume", f"{self.docker.host_path(self.site)}:/work/site",
-                        "--volume", f"{self.docker.host_path(out)}:/work/out", "--workdir", "/work/site",
+                        "--volume", f"{self.docker.host_path(staging)}:/work/out", "--workdir", "/work/site",
                         self.image, "npm", "run", "preview", "--", "--host", "127.0.0.1", "--port", str(port),
                         "--strictPort")
         try:
@@ -120,7 +127,11 @@ class SiteExporter:
                                 capture=False, timeout=600)
         finally:
             self.docker.discard("container", name)
-        return verified_exports(out, comparison, report["parquet_sha256"], etag)
+        exports = verified_exports(staging, comparison, report["parquet_sha256"], etag)
+        if out.exists():
+            out.rmdir()
+        staging.rename(out)
+        return exports
 
     def _await(self, origin: str, name: str) -> None:
         deadline = time.monotonic() + 90

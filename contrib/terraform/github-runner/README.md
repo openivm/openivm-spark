@@ -293,9 +293,10 @@ of `gci.yaml`, `devcontainer-image.yaml`, and `ivm-bench.yaml`, temporarily disa
 cancel or drain their outstanding runs. Preserve cancelled run IDs and any PR
 heads updated during the pause. Restore the prior workflow states in a
 `finally`/`trap` path even if servicing fails, rerun cancelled runs, and cover
-checks missed during the pause. For a same-repo PR head that missed SF100 entirely,
-reopen the PR after restoring SF100 to trigger its PR event (the manual SF100 dispatch
-only performs storage retention). After successful boot checks, dispatch `gci.yaml`
+checks missed during the pause. For a same-repo PR head that missed ivm-bench entirely,
+the recovery record's `unbenchmarked` list names it; reopen that PR after restoring
+ivm-bench to trigger its PR event (a manual ivm-bench dispatch only performs storage
+retention). After successful boot checks, dispatch `gci.yaml`
 on `main` and record its green run URL and per-job runner names; an older green
 run or an online runner is not new-image proof.
 

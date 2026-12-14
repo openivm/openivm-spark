@@ -56,7 +56,7 @@ Scheduled and manual runs on `main` perform 30-day retention only, by last-modif
 
 ## Required-check rollout (repository administrator)
 
-Do not require a check that exists only on a feature branch. Once this workflow is on `main` and has reported successfully on a same-repository PR, edit the ruleset **main: require PR and strict passing CI** (**Settings → Rules → Rulesets**). Under **Require status checks to pass**, add **ivm-bench report delivery**, source **GitHub Actions** (integration ID `15368`). Keep **Nx verify (spark-3.5)**, **Nx verify (spark-4.1)** and **Identical test inventory**. Never require an intermediate job or a timing threshold.
+Do not require a check that exists only on a feature branch. Once this workflow is on `main` and has reported successfully on a same-repository PR, edit the ruleset **main: require PR and strict passing CI** (**Settings → Rules → Rulesets**). Under **Require status checks to pass**, add **ivm-bench report delivery**, source **GitHub Actions** (integration ID `15368`). Keep **Nx verify (spark-3.5)**, **Nx verify (spark-4.1)** and **Identical test inventory**. Never require an intermediate job or a timing threshold. Draft and fork PRs report this check as skipped, like the `gci` checks on drafts, so activation strands no PR: a draft cannot merge and is measured once marked ready, but a fork is never measured, so its skipped check is not a report. Retention runs and title or body edits report a differently named job and never supply it.
 
 With strict enforcement, each merge makes other open PRs stale and every update reruns a multi-hour benchmark. Accept that cost or adopt a merge queue, which also needs a `merge_group` trigger.
 

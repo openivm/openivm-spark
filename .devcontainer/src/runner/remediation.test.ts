@@ -873,7 +873,10 @@ test('missing ETag and insufficient Azure permissions fail before outage', async
 test('missed same-repository PR check is dispatched once and bound to its observed run ID', async () => {
   const { state } = fixture();
   state.repo = 'new-owner/example';
-  state.workflows = [{ id: 1, path: '.github/workflows/gci.yaml', state: 'active' }];
+  state.workflows = [
+    { id: 1, path: '.github/workflows/gci.yaml', state: 'active' },
+    { id: 5, path: '.github/workflows/ivm-bench.yaml', state: 'active' },
+  ];
   state.startedAt = new Date(Date.now() - 60_000).toISOString();
   let dispatched = false;
   let submissions = 0;
@@ -889,6 +892,7 @@ test('missed same-repository PR check is dispatched once and bound to its observ
       submissions++;
       return {};
     }
+    if (path.includes('/workflows/5/')) return { workflow_runs: [] };
     return {
       workflow_runs: dispatched
         ? [
@@ -907,6 +911,7 @@ test('missed same-repository PR check is dispatched once and bound to its observ
   await p.reconcileChecks(state);
   assert.equal(submissions, 1);
   assert.equal(state.missed?.[0]?.runId, 99);
+  assert.deepEqual(state.unbenchmarked, [{ number: 7, sha: 'abc123', ref: 'feature' }]);
 });
 test('uncertain missed-check dispatch is persisted and never replayed by recovery', async () => {
   const { state } = fixture();

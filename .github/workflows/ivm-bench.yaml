@@ -1,8 +1,11 @@
 name: ivm-bench
-# PR events that never measure carry a fixed name, so the CLI does not treat them as a newer run.
+# Only runs that measure carry this prefix; the CLI never treats any other run as a newer measurement.
 run-name: >-
-  ${{ (github.event.action == 'closed' || github.event.action == 'edited' && !github.event.changes.base.ref.from) &&
-  'ivm-bench: PR metadata event, not measured' || github.event.pull_request.title || github.workflow }}
+  ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
+  !github.event.pull_request.draft && github.event.action != 'closed' &&
+  (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
+  format('ivm-bench: measuring {0}', github.event.pull_request.title) ||
+  github.event_name == 'pull_request' && 'ivm-bench: PR event, not measured' || github.workflow }}
 
 # Thin wrapper: every stage runs one `ivm-bench` CLI command (tools/ivm-bench) inside the pinned devcontainer.
 # Only the measure job uses the benchmark runner pool; credentials reach only the stage that needs them.
@@ -216,10 +219,11 @@ jobs:
         run: npx --no-install nx run ivm-bench:publish-images
 
   delivery:
-    # A skipped event that never measures must not stand in for the report-delivery check.
+    # Only a PR event that can measure supplies the report-delivery check; every other event gets a distinct name.
     name: >-
-      ${{ (github.event.action == 'closed' || github.event.action == 'edited' && !github.event.changes.base.ref.from) &&
-      'ivm-bench report delivery (not measured)' || 'ivm-bench report delivery' }}
+      ${{ github.event_name == 'pull_request' && github.event.action != 'closed' &&
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
+      'ivm-bench report delivery' || 'ivm-bench report delivery (not measured)' }}
     if: >-
       always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
       github.repository == 'openivm/openivm-spark' && !github.event.pull_request.draft && github.event.action != 'closed' &&

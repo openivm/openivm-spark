@@ -12,19 +12,21 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
-from ivm_bench.adapters.docker import Docker
+from ivm_bench.adapters.docker import LEASE_OWNER, Docker
 from ivm_bench.adapters.git import SAFE, Git
 from ivm_bench.cli import log
 from ivm_bench.context import RunLayout
 from ivm_bench.domain.comparison import SOURCE_REPO, Comparison
-from ivm_bench.domain.documents import file_sha256, read_json_object
-from ivm_bench.domain.errors import IvmBenchError, require
+from ivm_bench.domain.documents import file_sha256, json_object, read_bounded, read_json_object
+from ivm_bench.domain.errors import BUSY, IvmBenchError, require
 
 HARNESS = "src/.scripts/paired-benchmark.sh"
 STAGES = {"build", "inputs", "warmup", "main", "pr", "verify", "convert"}
 OWNED_IMAGE = r"spark-openivm-build-[a-z0-9-]+:[a-z0-9._-]+"
-BUSY = 75
+# One measurement per Docker engine, across every checkout, worktree and devcontainer that shares it.
+ENGINE_LEASE = "ivm-bench-engine-lease"
 
 
 @dataclass(frozen=True)
@@ -55,16 +57,25 @@ class PairedHarness:
     def container_name(comparison_id: str) -> str:
         return f"ivm-bench-harness-{comparison_id.replace('.', '-')}"
 
+    @property
+    def owner(self) -> str:
+        """This checkout's identity on the engine host: its lock file's host path."""
+        return str(self.docker.host_path(self.lock))
+
     @contextmanager
     def exclusive(self) -> Iterator[None]:
-        """Own the work directory from reclamation through result copy and cleanup; a busy caller touches nothing."""
+        """Own the work directory and the Docker engine from reclamation through result copy and cleanup.
+
+        A busy caller touches nothing: neither this checkout's state nor anything on the engine.
+        """
         self.lock.parent.mkdir(parents=True, exist_ok=True)
         with self.lock.open("a") as handle:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise IvmBenchError(f"Another ivm-bench measurement holds {self.lock}", BUSY) from None
-            yield
+            with self.docker.lease(ENGINE_LEASE, self.owner):
+                yield
 
     def reclaim(self) -> None:
         """Remove what an earlier, never-cleaned attempt left on this machine, unless one is still live.
@@ -100,7 +111,8 @@ class PairedHarness:
         home.mkdir(exist_ok=True)
         environment = {"HOME": str(host_work / "home"), **SAFE, **env}
         argv = ["run", "--rm", "--init", "--name", name, "--network", "host",
-                "--user", f"{os.getuid()}:{os.getgid()}", "--group-add", str(self.docker.socket_gid()),
+                "--label", f"{LEASE_OWNER}={self.owner}", "--user", f"{os.getuid()}:{os.getgid()}",
+                "--group-add", str(self.docker.socket_gid()),
                 "--volume", f"{self.docker.host_socket()}:/var/run/docker.sock",
                 "--volume", f"{host_work}:{host_work}", "--workdir", str(host_work / "bench"),
                 *[arg for key, value in environment.items() for arg in ("--env", f"{key}={value}")],
@@ -145,18 +157,25 @@ class PairedHarness:
         layout.measurement.mkdir(parents=True, exist_ok=True)
         result_path = output / "paired-result.json"
         if code:
-            if result_path.is_file():
-                shutil.copyfile(result_path, layout.result)
-            raise IvmBenchError(self._failure(code, result_path, comparison), code)
+            raise IvmBenchError(self._failure(code, self._keep_result(result_path, layout.result), comparison), code)
         self._accept(output, comparison, layout)
 
     @staticmethod
-    def _failure(code: int, result_path: Path, comparison: Comparison) -> str:
+    def _keep_result(source: Path, target: Path) -> dict[str, Any] | None:
+        """Keep a failed attempt's result for diagnosis only when it is a small, regular JSON object file."""
+        try:
+            data = read_bounded(source, 64 << 10)
+            result = json_object(data.decode("utf-8"))
+        except (IvmBenchError, UnicodeDecodeError):
+            return None
+        target.write_bytes(data)
+        return result
+
+    @staticmethod
+    def _failure(code: int, result: dict[str, Any] | None, comparison: Comparison) -> str:
         if code == BUSY:
             return "Another paired benchmark is running on this machine"
-        try:
-            result = read_json_object(result_path, 64 << 10)
-        except IvmBenchError:
+        if result is None:
             return f"Paired benchmark failed with exit code {code} before recording a result"
         stage = result.get("failure_stage")
         if result.get("comparison_id") == comparison.id and stage in STAGES:
@@ -183,11 +202,15 @@ class PairedHarness:
         log(f"measured: {layout.parquet(comparison)} ({size} bytes, {json.dumps(result.get('status'))})")
 
     def cleanup(self, comparison_id: str) -> None:
-        """Release this attempt's containers, networks, volumes and mutable state; idempotent."""
+        """Release this attempt's containers, networks, volumes and mutable state; idempotent.
+
+        A harness container is removed only when its label proves this checkout started it.
+        """
         run_id, _, attempt = comparison_id.partition(".")
-        self.docker.discard("container", self.container_name(comparison_id))
+        name = self.container_name(comparison_id)
+        if self.docker.label(name, LEASE_OWNER) == self.owner:
+            self.docker.discard("container", name)
         if (self.bench / HARNESS).is_file():
-            code = self._sibling(f"{self.container_name(comparison_id)}-cleanup", "cleanup",
-                                 {"PAIRED_RUN_ID": run_id, "PAIRED_RUN_ATTEMPT": attempt})
+            code = self._sibling(f"{name}-cleanup", "cleanup", {"PAIRED_RUN_ID": run_id, "PAIRED_RUN_ATTEMPT": attempt})
             require(code == 0, f"Paired harness cleanup failed with exit code {code}")
         self.reclaim()
