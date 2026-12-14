@@ -108,6 +108,67 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     RefreshProfileCatalog.scanAll(spark).count(_.stepName == "joined_window_keys") shouldBe 3
   }
 
+  it("replaces a shared group for aggregate windows but keeps an unrelated lookup on its normal path") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE rollups_src(product STRING, k INT, part INT, v INT) USING DELTA")
+    sql("CREATE TABLE mapping_src(k INT, descr STRING) USING DELTA")
+    sql("INSERT INTO rollups_src VALUES ('a',1,1,1),('a',1,2,2),('b',2,1,4),(NULL,1,3,7)")
+    sql("INSERT INTO mapping_src VALUES (1,'one'), (2,'two')")
+    sql(s"CREATE MATERIALIZED VIEW rollups_daily $policy AS SELECT * FROM rollups_src")
+    sql(s"CREATE MATERIALIZED VIEW rollups_map $policy AS SELECT * FROM mapping_src")
+    val q = """WITH slices AS (
+       | SELECT product,k,part,min(v) AS lo FROM rollups_daily GROUP BY product,k,part
+       |), groups_all AS (
+       | SELECT product,min(v) AS lo FROM rollups_daily GROUP BY product
+       |), w AS (
+       | SELECT product,k,part,min(lo) OVER (PARTITION BY product,k) AS first_k,
+       | min(lo) OVER (PARTITION BY product,k,part) AS first_part FROM slices
+       |)
+       |SELECT w.*,g.lo,m.descr FROM w LEFT JOIN rollups_map m ON w.k=m.k
+       |LEFT JOIN groups_all g ON w.product=g.product""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW rollups_joined $policy AS $q")
+    def check(): Unit = {
+      Seq("rollups_daily", "rollups_map", "rollups_joined").foreach(refreshMv)
+      assertMvCorrect("rollups_joined", q)
+    }
+    sql("UPDATE rollups_src SET product='b' WHERE product='a' AND part=1")
+    sql("DELETE FROM rollups_src WHERE product IS NULL")
+    check()
+    sql("UPDATE mapping_src SET descr='other' WHERE k=1")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("rollups_joined") && r.stepName == "joined_window_keys") shouldBe 1
+  }
+
+  it("replaces only changed dates in projected feeds and carries along unchanged duplicates") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE day_a(k INT, d DATE, value DOUBLE) USING DELTA")
+    sql("CREATE TABLE day_b(k INT, d DATE, value DOUBLE) USING DELTA")
+    sql("INSERT INTO day_a VALUES(1,DATE'2026-01-01',2.5D),(2,NULL,NULL),(3,DATE'2026-03-01',0D)")
+    sql("INSERT INTO day_b VALUES(1,DATE'2026-01-01',2.5D),(1,DATE'2026-01-01',2.5D),(8,NULL,3D)")
+    sql(s"CREATE MATERIALIZED VIEW active_days $policy AS SELECT * FROM day_a")
+    sql(s"CREATE MATERIALIZED VIEW stable_days $policy AS SELECT * FROM day_b")
+    val q = "SELECT d,k,value FROM active_days WHERE k>0 UNION ALL SELECT d,k,value FROM stable_days"
+    sql(s"CREATE MATERIALIZED VIEW day_history $policy AS $q")
+    val totals = "SELECT d,count(*) AS n FROM day_history GROUP BY d"
+    sql(s"CREATE MATERIALIZED VIEW day_totals $policy AS $totals")
+    def check(): Unit = {
+      Seq("active_days", "stable_days", "day_history", "day_totals").foreach(refreshMv)
+      assertMvCorrect("day_history", q)
+      assertMvCorrect("day_totals", totals)
+    }
+    sql("UPDATE day_a SET d=DATE'2026-01-02' WHERE k=1")
+    sql("DELETE FROM day_a WHERE d IS NULL")
+    check()
+    sql("UPDATE day_b SET d=NULL WHERE k=1")
+    sql("UPDATE day_a SET k=-k WHERE k=3")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("day_history") && r.stepName == "union_date_affected_keys") shouldBe 2
+  }
+
   it("replaces grouped window rows for all changed dates, including old and null keys") {
     sql("CREATE TABLE a_feed(id INT, ts TIMESTAMP, v INT) USING DELTA")
     sql("CREATE TABLE b_feed(id INT, ts TIMESTAMP, v INT) USING DELTA")

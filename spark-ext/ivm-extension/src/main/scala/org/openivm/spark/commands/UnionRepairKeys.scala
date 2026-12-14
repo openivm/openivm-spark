@@ -130,6 +130,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       }
     }
     val (input, candidates) = root match {
+      case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
+        u -> u.output.filter(_.dataType == org.apache.spark.sql.types.DateType)
       case a: Aggregate
           if a.groupingExpressions.nonEmpty &&
             ((upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
@@ -186,16 +188,16 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     val keys    = Distinct(Union(unique))
     val changes = StreamingDatasetAccess.ofRows(spark, keys)
     val rows    = StreamingDatasetAccess.ofRows(spark, current)
-    Right(changes -> (if (upstream.nonEmpty) rows else restrict(rows, changes)))
+    Right(changes -> rows)
   } catch { case NonFatal(e) => Left("proof_failed:" + e.getClass.getSimpleName) }
 
   def restrict(current: DataFrame, keys: DataFrame): DataFrame = {
     val plan       = current.queryExecution.analyzed
     val changePlan = keys.queryExecution.analyzed
+    val resolve    = current.sparkSession.sessionState.conf.resolver
     val conditions = changePlan.output.map { key =>
-      val outputs = plan.output.filter(_.name == key.name)
-      require(outputs.size == 1)
-      EqualNullSafe(outputs.head, key): Expression
+      val output = plan.output.find(a => resolve(a.name, key.name)).get
+      EqualNullSafe(output, key): Expression
     }
     val replacement = Join(plan, changePlan, LeftSemi, Some(conditions.reduce(And(_, _))), JoinHint.NONE)
     StreamingDatasetAccess.ofRows(current.sparkSession, replacement)

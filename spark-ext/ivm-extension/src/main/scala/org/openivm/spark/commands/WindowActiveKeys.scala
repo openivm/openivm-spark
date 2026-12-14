@@ -120,18 +120,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
           }
           .reduce(_ unionByName _)
           .distinct()
-        val keyPlan  = keys.queryExecution.analyzed
-        val resolver = spark.sessionState.conf.resolver
-        val terms = plan.keys.map { output =>
-          val left  = root.output.filter(a => resolver(a.name, output))
-          val right = keyPlan.output.filter(a => resolver(a.name, output))
-          require(left.size == 1 && right.size == 1 && left.head.dataType == right.head.dataType)
-          EqualNullSafe(left.head, right.head): Expression
-        }
-        // Restrict the result once. Spark can push the semi join through the
-        // preserved side without duplicating it at every nullable lookup.
-        val replacement = Join(current, keyPlan, LeftSemi, Some(terms.reduce(And(_, _))), JoinHint.NONE)
-        Right(keys -> StreamingDatasetAccess.ofRows(spark, replacement))
+        Right(keys -> StreamingDatasetAccess.ofRows(spark, current))
       }
     }
   } catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }

@@ -7902,16 +7902,26 @@ case class RefreshMaterializedViewCommand(
       // Use the physical projection so a joined rank or group also repairs
       // its hidden keys and counts. Keep UNION programs on their dedicated path.
       val joinedRepair = (meta.refreshType == RefreshTypeCode.WindowPartition ||
-        meta.refreshType == RefreshTypeCode.AggregateGroup) && meta.usesBackingDataTable &&
-        groupRepairEnabled && meta.queryHasJoin && !compiledUnion && wrapperResets.isEmpty &&
-        meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty) &&
-        resolvedCdf.keySet == meta.sourceTables.toSet
+        meta.refreshType == RefreshTypeCode.AggregateGroup) &&
+        groupRepairEnabled && meta.queryHasJoin && !AppendOnlyProjection.hasUnionAll(
+          meta.querySql
+        ) && wrapperResets.isEmpty &&
+        resolvedCdf.keySet == meta.sourceTables.toSet &&
+        (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
+         else
+           meta.refreshType == RefreshTypeCode.WindowPartition && originalAnalyzed.exists(
+             _.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]
+           ))
+      val dateUnion = meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
+        !meta.usesBackingDataTable && groupRepairEnabled && !batchInsertOnly && wrapperResets.isEmpty &&
+        AppendOnlyProjection.hasUnionAll(meta.querySql) && resolvedCdf.keySet == meta.sourceTables.toSet &&
+        originalAnalyzed.output.exists(_.dataType == DateType)
       val groupedWindow =
         meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable && compiledUnion
       val unionLookup = meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin &&
         lockedUpstreams.isEmpty && compiledUnion
       if (
-        ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || joinedRepair || groupedWindow || unionLookup) &&
+        ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || joinedRepair || groupedWindow || unionLookup || dateUnion) &&
         groupRepairEnabled && meta.lastVersion >= 0L && !filteredBackingCascade && cdfAppendAllowed &&
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
@@ -7922,18 +7932,20 @@ case class RefreshMaterializedViewCommand(
           else if (joinedRepair) "joined_window_keys"
           else if (groupedWindow) "group_window_affected_keys"
           else if (unionLookup) "union_lookup_affected_keys"
+          else if (dateUnion) "union_date_affected_keys"
           else "group_projection_affected_keys"
         val repair = profile.timeStep(strategy + "_analysis") {
           val direct = () => unlockedInputs.map { case (source, id) => bindInput(source, id) }
           val plan =
-            if (joinedRepair || groupedWindow || unionLookup)
+            if (joinedRepair || groupedWindow || unionLookup || dateUnion)
               UnionRepairKeys.repair(
                 spark,
-                meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty),
+                if ((joinedRepair && !meta.usesBackingDataTable) || dateUnion) meta.querySql
+                else meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty),
                 meta.sourceTables,
                 changedInputs.keySet,
-                if (joinedRepair) Nil else direct(),
-                if (joinedRepair) currentSourceRelations else Map.empty,
+                if (joinedRepair || dateUnion) Nil else direct(),
+                if (joinedRepair || dateUnion) currentSourceRelations else Map.empty,
                 source => cdfRows(spark, source, Seq(changedInputs(source)))
               )
             else
@@ -7945,19 +7957,32 @@ case class RefreshMaterializedViewCommand(
                 direct(),
                 source => cdfRows(spark, source, Seq(changedInputs(source)))
               )
-          plan.flatMap { case candidate @ (_, rows) =>
+          plan.flatMap { case candidate @ (keys, rows) =>
             val target                     = spark.table(groupTarget).schema
+            val resolve                    = spark.sessionState.conf.resolver
             def fields(schema: StructType) = schema.fields.map(f => f.name -> f.dataType).toSeq
-            if (fields(rows.schema) == fields(target)) Right(candidate) else Left("target_schema")
+            def validKey(field: StructField): Boolean = {
+              val matches = target.fields.filter(f => resolve(f.name, field.name))
+              matches.length == 1 && matches.head.dataType == field.dataType
+            }
+            if (fields(rows.schema) == fields(target) && keys.schema.fields.forall(validKey)) Right(candidate)
+            else Left("target_schema")
           }
         }
         repair match {
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
-          case Right((keys, current)) if joinedRepair =>
+          case Right((keys, current)) =>
+            if (!joinedRepair) profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
             val predicate = profile.timeStep(strategy + "_predicate") {
               val fields = keys.schema.fields
-              if (fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
-              else None
+              if (joinedRepair && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
+              else
+                fields.find(_.dataType == DateType).flatMap { day =>
+                  // Projecting a proved repair key onto the date gives a superset.
+                  // Re-read that entire slice, including unchanged rows and duplicates.
+                  val days = keys.select(col(quoteCol(day.name))).distinct()
+                  boundedKeyPredicate(days, Array(day), "")
+                }
             }
             predicate match {
               case Some(filter) =>
@@ -7972,17 +7997,13 @@ case class RefreshMaterializedViewCommand(
                       .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
                       .save(meta.location)
                 }
-              case None =>
+              case None if dateUnion => () // Keep the standard signed projection program.
+              case None              =>
                 // Keep wide sets relational. The same changed keys restrict the
                 // current input and drive one atomic delete/insert.
-                return applyBoundedCdf(cdfChangeBatches, strategy + "_merge") {
+                return applyBoundedCdf(cdfChangeBatches, if (joinedRepair) strategy + "_merge" else strategy) {
                   WindowActiveKeys.replaceKeys(groupTarget, keys, UnionRepairKeys.restrict(current, keys))
                 }
-            }
-          case Right((keys, replacement)) =>
-            profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
-            return applyBoundedCdf(cdfChangeBatches, strategy) {
-              WindowActiveKeys.replaceKeys(groupTarget, keys, replacement)
             }
         }
       }
@@ -11873,6 +11894,7 @@ case class RefreshMaterializedViewCommand(
           val value =
             if (f.dataType.isInstanceOf[org.apache.spark.sql.types.StringType])
               s"CAST(${quoteCol(f.name)} AS BINARY)"
+            else if (f.dataType == DateType) s"unix_date(${quoteCol(f.name)})"
             else quoteCol(f.name)
           s"CASE WHEN $withinBudget THEN $value END"
         }
@@ -11892,7 +11914,8 @@ case class RefreshMaterializedViewCommand(
             // Keep valid UTF-8 bytes exact under either string-literal parser
             // setting; unsafe encodings abandon the entire static predicate.
             case bytes: Array[Byte] => SparkRefreshRewriter.stringTargetKeyLiteral(bytes).getOrElse(return None)
-            case value              => literalSql(value).get
+            case value if field.dataType == DateType => s"date_from_unix_date($value)"
+            case value                               => literalSql(value).get
           }
         }
         .distinct
