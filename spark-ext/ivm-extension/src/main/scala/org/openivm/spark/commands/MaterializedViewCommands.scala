@@ -7912,8 +7912,12 @@ case class RefreshMaterializedViewCommand(
         resolvedCdf.keySet == meta.sourceTables.toSet
       lazy val hasUnion     = AppendOnlyProjection.hasUnionAll(meta.querySql)
       val partitionedWindow = meta.refreshType == RefreshTypeCode.WindowPartition
+      // A UNION rank may also read a direct fact alongside locked MVs.
+      // Pin the fact and derive both the current rows and CDF at the same end version.
+      lazy val mixedRank = groupRepairEnabled && wrapperResets.isEmpty && resolvedCdf.nonEmpty &&
+        (meta.sourceTables.toSet -- resolvedCdf.keySet).size == 1
       val unionRank =
-        partitionedWindow && !meta.usesBackingDataTable && !meta.queryHasJoin && hasUnion && feedRepairAllowed
+        partitionedWindow && !meta.usesBackingDataTable && !meta.queryHasJoin && hasUnion && (feedRepairAllowed || mixedRank)
       // The physical projection includes any hidden grouping keys and counts.
       val keyedFeed = unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
         meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
@@ -7954,8 +7958,8 @@ case class RefreshMaterializedViewCommand(
                 else meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty),
                 meta.sourceTables,
                 changedInputs.keySet,
-                if (keyedFeed || dateUnion) Nil else direct(),
-                if (keyedFeed || dateUnion) currentSourceRelations else Map.empty,
+                if ((keyedFeed && feedRepairAllowed) || dateUnion) Nil else direct(),
+                if (keyedFeed || dateUnion) resolvedCdf.map { case (s, r) => s -> r.rows } else Map.empty,
                 source => cdfRows(spark, source, Seq(changedInputs(source)))
               )
             else

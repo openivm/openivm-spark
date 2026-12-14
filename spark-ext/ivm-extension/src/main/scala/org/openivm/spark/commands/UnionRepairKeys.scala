@@ -134,7 +134,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       val union   = root.exists(_.isInstanceOf[Union])
       val windows = root.collect { case w: Window => w }
       if (upstream.isEmpty) joined && windows.isEmpty
-      else if (!joined) union && windows.size > 1
+      else if (!joined) union && (windows.size > 1 || (windows.nonEmpty && root.exists(_.isInstanceOf[Aggregate])))
       else {
         // Independent ranks joined after filtering already get one bounded
         // overwrite. Only fuse the join if it feeds a rank or a grouped rollup.

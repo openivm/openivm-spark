@@ -106,6 +106,35 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check("union_rank_keys_merge")
   }
 
+  it("maintains grouped ranks across a feed and a directly written UNION input") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE recent_resources(k STRING, tag STRING, t INT) USING DELTA")
+    sql("CREATE TABLE other_resources(k STRING, tag STRING, t INT) USING DELTA")
+    sql("INSERT INTO recent_resources VALUES ('a','red',6),('a','red',7),(NULL,'old',2)")
+    sql("INSERT INTO other_resources VALUES ('A','blue',4),('b','green',3),(NULL,'new',4)")
+    sql(s"CREATE MATERIALIZED VIEW recent_resources_mv $policy AS SELECT * FROM recent_resources")
+    val q = """WITH events AS (
+       | SELECT * FROM recent_resources_mv
+       | UNION ALL SELECT lower(k),tag,t FROM other_resources
+       |), latest AS (SELECT k,tag,MAX(t) t FROM events GROUP BY k,tag)
+       |SELECT k,tag,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC,tag) rn FROM latest""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW resource_ranks $policy AS $q")
+    def check(): Unit = {
+      refreshMv("recent_resources_mv")
+      refreshMv("resource_ranks")
+      assertMvCorrect("resource_ranks",q)
+    }
+    sql("UPDATE other_resources SET k='B' WHERE tag='blue'")
+    sql("DELETE FROM recent_resources WHERE t=7 OR k IS NULL")
+    check()
+    sql("UPDATE recent_resources SET k='b' WHERE k='a'")
+    check()
+    sql("DELETE FROM other_resources WHERE tag='new'")
+    check()
+    RefreshProfileCatalog.scanAll(spark)
+      .count(r => r.viewName.endsWith("resource_ranks") && r.stepName=="union_rank_keys") shouldBe 3
+  }
+
   it("keeps the native write when two ranks finish independently before a join") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE ratings(k STRING, ts INT, v INT) USING DELTA")
