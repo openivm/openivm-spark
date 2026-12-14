@@ -7791,6 +7791,18 @@ case class RefreshMaterializedViewCommand(
           cdfBatchVerdicts.get(source)
         )
 
+      if (
+        meta.refreshType == RefreshTypeCode.WindowPartition && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) &&
+        AppendOnlyProjection.hasUnionAll(meta.querySql) && !filteredBackingCascade &&
+        meta.lastVersion >= 0L && cdfAppendAllowed && !staticSettingsChanged &&
+        wrapperResets.isEmpty && changedInputs.nonEmpty &&
+        changedInputs.size == changeBatches.size && cdfChangeBatches.forall(_.hasBaseline) &&
+        profile.timeStep("window_empty_input_probe") {
+          lazy val identities = unlockedInputs.toMap
+          EmptyWindowInputs.unchanged(spark, meta, source => bindInput(source, identities(source)))
+        }
+      ) return applyBoundedCdf(cdfChangeBatches, "window_empty_input_skip") { () }
+
       // Prove the key directly on the query before compiling a separate
       // affected-row program for each occurrence of each UNION input.
       if (
