@@ -22,7 +22,7 @@ PRODUCER = "openivm_spark_sf100"
 NAME, KEY, DEST = ("BENCHMARK_STORAGE_ACCOUNT_" + x for x in ("NAME", "KEY", "CONTAINER_PARQUET_PUBLIC"))
 SHA, NUM = r"[a-f0-9]{40}", r"[1-9][0-9]{0,19}"
 PARQUET = re.compile(rf"{SHA}\.parquet")
-IMAGE = re.compile(rf"({SHA})\.({NUM})\.({NUM})\.(main|pr)\.png")
+IMAGE = re.compile(rf"({SHA})\.({NUM})\.({NUM})\.(main|pr|diff)\.png")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PARQUET_MAGIC = b"PAR1"
 

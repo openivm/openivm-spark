@@ -1,4 +1,4 @@
-"""Turn a verified measurement into report.json, the review comment, and the two genuine site exports."""
+"""Turn a verified measurement into report.json, the review comment, and the genuine native site diff."""
 
 import argparse
 import contextlib
@@ -79,7 +79,7 @@ class Report:
 
 class Render:
     name = "render"
-    help = "export the main and PR overview PNGs through the pinned site's Export button"
+    help = "export the native main-to-PR diff PNG through the pinned site's Export button"
 
     def configure(self, parser: argparse.ArgumentParser) -> None:
         comparison_option(parser)

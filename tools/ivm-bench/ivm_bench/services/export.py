@@ -1,4 +1,4 @@
-"""Export both overview PNGs through the pinned site's own Export button in a pinned Playwright browser."""
+"""Export the native main-to-PR diff through the pinned site's own Export button."""
 
 import hashlib
 import io
@@ -16,12 +16,12 @@ from ivm_bench.adapters import process
 from ivm_bench.adapters.docker import Docker
 from ivm_bench.adapters.storage import canonical_etag, strong
 from ivm_bench.cli import log
-from ivm_bench.domain.comparison import ROLES, Comparison
+from ivm_bench.domain.comparison import Comparison
 from ivm_bench.domain.documents import canonical_json, decode_json, read_bounded
 from ivm_bench.domain.errors import IvmBenchError, require
 from ivm_bench.services.engine import PREVIEW
 
-EXPORTS = {f"{role}.{kind}" for role in ROLES for kind in ("png", "json")}
+EXPORTS = {"diff.png", "diff.json"}
 # The public container's CORS rules admit browser reads only from this preview origin and the live site.
 PREVIEW_ORIGIN = "http://127.0.0.1:4175"
 
@@ -88,7 +88,7 @@ def png_dimensions(data: bytes) -> tuple[int, int]:
 
 @dataclass(frozen=True, repr=False)
 class PngExport:
-    """One decoded PNG whose renderer receipt names exactly this comparison, role and snapshot version."""
+    """A native diff PNG whose receipt names both executions and the exact snapshot version."""
 
     role: str
     data: bytes
@@ -96,29 +96,30 @@ class PngExport:
     receipt_sha256: str
 
     @classmethod
-    def load(cls, exports: Path, role: str, comparison: Comparison, parquet_sha256: str, etag: str) -> "PngExport":
-        data = read_bounded(exports / f"{role}.png", 32 << 20)
-        receipt = decode_json(read_bounded(exports / f"{role}.json", 64 << 10).decode("utf-8"))
+    def load(cls, exports: Path, comparison: Comparison, parquet_sha256: str, etag: str) -> "PngExport":
+        data = read_bounded(exports / "diff.png", 32 << 20)
+        receipt = decode_json(read_bounded(exports / "diff.json", 64 << 10).decode("utf-8"))
         width, height = png_dimensions(data)
         digest = hashlib.sha256(data).hexdigest()
-        expected = dict(role=role, execution_id=comparison.execution_id(role), sha=comparison.sha(role),
+        expected = dict(view="diff", main_execution_id=comparison.execution_id("main"), main_sha=comparison.main_sha,
+                        pr_execution_id=comparison.execution_id("pr"), pr_sha=comparison.head_sha,
                         comparison_id=comparison.id, parquet_etag=etag, parquet_sha256=parquet_sha256,
                         png_sha256=digest, width=width, height=height, renderer_commit_sha=comparison.renderer.commit)
-        require(isinstance(receipt, dict), f"The {role} renderer receipt is not a JSON object")
+        require(isinstance(receipt, dict), "The diff renderer receipt is not a JSON object")
         fields = sorted(receipt.keys() ^ expected.keys())
-        require(not fields, f"The {role} renderer receipt has missing or unexpected fields: {', '.join(fields)}")
+        require(not fields, f"The diff renderer receipt has missing or unexpected fields: {', '.join(fields)}")
         observed = {**receipt, "parquet_etag": canonical_etag(receipt["parquet_etag"])}
         mismatched = sorted(key for key in expected
                             if observed[key] != expected[key] or type(observed[key]) is not type(expected[key]))
-        require(not mismatched, f"The {role} renderer receipt disagrees on {', '.join(mismatched)}")
-        return cls(role, data, digest, hashlib.sha256(canonical_json(expected).encode()).hexdigest())
+        require(not mismatched, f"The diff renderer receipt disagrees on {', '.join(mismatched)}")
+        return cls("diff", data, digest, hashlib.sha256(canonical_json(expected).encode()).hexdigest())
 
 
 def verified_exports(exports: Path, comparison: Comparison, parquet_sha256: str, etag: str) -> list[PngExport]:
     require(strong(etag), "Invalid snapshot ETag")
     require(not exports.is_symlink() and exports.is_dir() and {p.name for p in exports.iterdir()} == EXPORTS,
-            "Expected exactly two flat PNG/receipt pairs")
-    return [PngExport.load(exports, role, comparison, parquet_sha256, etag) for role in ROLES]
+            "Expected exactly one flat diff PNG/receipt pair")
+    return [PngExport.load(exports, comparison, parquet_sha256, etag)]
 
 
 class SiteExporter:
@@ -134,7 +135,7 @@ class SiteExporter:
 
     def export(self, comparison: Comparison, report: dict[str, Any], data_url: str, etag: str,
                out: Path) -> list[PngExport]:
-        """Export both roles, then prove each receipt names this comparison and the served snapshot version.
+        """Export the diff, then prove its receipt names both executions and the served snapshot version.
 
         Exports land in a staging sibling that replaces `out` only once verified, so a failed render can be retried.
         The caller holds the engine lease, so nothing else uses this checkout, its staging or the preview port.
@@ -163,16 +164,19 @@ class SiteExporter:
         try:
             self._await(origin, name)
             query = urlencode({"data": data_url})
-            for role in ROLES:
-                log(f"exporting the {role} overview")
-                record = report[role]
-                url = f"{origin}/benchmark/?{query}#openivm/overview?sf={comparison.scale_factor}&role={role}"
-                self.docker.run("exec", "--workdir", "/work/site", name, "node", "tools/render-benchmark.mjs",
-                                "--url", url, "--expected-role", role,
-                                "--expected-execution-id", record["execution_id"], "--expected-sha", record["sha"],
-                                "--expected-parquet-sha256", report["parquet_sha256"],
-                                "--output", f"/work/out/{role}.png", "--receipt", f"/work/out/{role}.json",
-                                capture=False, timeout=600)
+            log("exporting the native main-to-PR diff")
+            selection = urlencode({"a": f"execution:{comparison.execution_id('main')}",
+                                   "b": f"execution:{comparison.execution_id('pr')}", "sf": comparison.scale_factor})
+            url = f"{origin}/benchmark/?{query}#openivm/diff?{selection}"
+            self.docker.run("exec", "--workdir", "/work/site", name, "node", "tools/render-benchmark.mjs",
+                            "--view", "diff", "--url", url,
+                            "--expected-main-execution-id", comparison.execution_id("main"),
+                            "--expected-main-sha", comparison.main_sha,
+                            "--expected-pr-execution-id", comparison.execution_id("pr"),
+                            "--expected-pr-sha", comparison.head_sha,
+                            "--expected-parquet-sha256", report["parquet_sha256"],
+                            "--output", "/work/out/diff.png", "--receipt", "/work/out/diff.json",
+                            capture=False, timeout=600)
         finally:
             self.docker.discard("container", name)
         exports = verified_exports(staging, comparison, report["parquet_sha256"], etag)

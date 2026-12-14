@@ -11,7 +11,7 @@ from ivm_bench.domain.errors import require
 
 class Run:
     name = "run"
-    help = "measure main against your pushed HEAD, then write the report and both PNGs under target/ivm-bench"
+    help = "measure main against your pushed HEAD, then write the report and native diff PNG under target/ivm-bench"
 
     def configure(self, parser: argparse.ArgumentParser) -> None:
         main_option(parser)

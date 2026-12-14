@@ -53,7 +53,7 @@ class PublishSnapshot:
 
 class PublishImages:
     name = "publish-images"
-    help = "publish both receipt-checked PNG exports as immutable, attempt-specific blobs"
+    help = "publish the receipt-checked native diff PNG as an immutable, attempt-specific blob"
 
     def configure(self, parser: argparse.ArgumentParser) -> None:
         comparison_option(parser)
@@ -72,7 +72,7 @@ class PublishImages:
 
 class Comment:
     name = "comment"
-    help = "re-verify the public artifacts, then create or update the single report comment"
+    help = "re-verify public artifacts, then append a report or verify an identical already-delivered attempt"
 
     def configure(self, parser: argparse.ArgumentParser) -> None:
         comparison_option(parser)

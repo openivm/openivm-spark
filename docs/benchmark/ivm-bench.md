@@ -1,6 +1,6 @@
 # ivm-bench pull request benchmark
 
-**Green means the benchmark ran and its report was delivered, not that the PR is fast.** Review the signed changes (PR minus main), the two live views and the exported images. A red cross is an advisory timing signal and never fails CI. A failed stage, missing model, mismatched input, stale snapshot, bad export or undelivered comment does fail CI.
+**Green means the benchmark ran and its report was delivered, not that the PR is fast.** Review the signed changes (PR minus main) in the native main-to-PR diff image or its live view. Timing changes never fail CI. A failed stage, missing model, mismatched input, stale snapshot, bad export or undelivered comment does fail CI.
 
 ## What runs
 
@@ -18,7 +18,7 @@ The measurement can take hours and shares the runner pool with `gci`. If that co
 
 E2E is the sum of one execution's B1 and B2 `engine_batch.duration_s` values; it excludes setup, builds, warm-up, rendering and publication. Queries use `model.execution_time_s`, matched on exact model ID and batch. Means are over the same matched set on both sides. Both executions must record that they ran exactly B1 and B2 (`engine_config_json.batches` and the manifest's `batches`); a batch missing from the rows never counts as skipped.
 
-The change is `PR - main`; the percentage is `100 * (PR - main) / main`, only for a positive baseline. **Slower** means the increase exceeds both 15% of main and 1 s per query (5 s for E2E); **faster** is the mirror image; anything else is within margin. A zero baseline has no percentage and no verdict. Two single passes cannot establish statistical significance, so read the raw changes too.
+The change is `PR - main`; the percentage is `100 * (PR - main) / main`, only for a positive baseline. A zero baseline has no percentage. Two single passes cannot establish statistical significance. The comment shows one factual E2E line, one native website diff export (revision cards, batch timings and superimposed query movements), and links to the live diff, Parquet and workflow. It contains no advisory verdicts, emojis or per-query Markdown tables; the full numerical analysis remains in `report.json`.
 
 ## The CLI
 
@@ -29,9 +29,9 @@ Every stage is one command of the Python CLI in [`tools/ivm-bench`](../../tools/
 | `resolve` | Resolve `main` once and verify every pinned revision |
 | `measure` / `cleanup` | Paired measurement on one machine; release its containers and state |
 | `report` | Validate the Parquet; write `report.json` and the review comment |
-| `render` | Download both PNGs through the pinned website's Export button |
+| `render` | Download one native diff PNG through the pinned website's Export button |
 | `publish-snapshot` / `publish-images` | CI only: publish the Parquet and PNGs with the storage key |
-| `comment` | CI only: re-verify the public artifacts, then update the single bot comment |
+| `comment` | CI only: re-verify public artifacts, then append a new bot report; identical-attempt retries only verify |
 | `retention` | List, or with `--apply` delete, this producer's blobs older than 30 days |
 | `run` | Local: `measure`, `report` and `render` in one go |
 
@@ -42,11 +42,13 @@ npx --no-install nx run ivm-bench:run
 npx --no-install nx run ivm-bench:run -- --scale-factor 100 --main <sha>
 ```
 
-Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/{main,pr}.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. `comparison.json` records the ivm-bench, website and browser-image pins, so `report` and `render` reuse them for a saved run even after `pins.json` moves on; a measurement the current CLI refuses, such as one with another dbt thread count or batch set, can still be reported from its recorded `tooling_sha`. `measure`, `cleanup` and `render` share one lease per Docker engine: while another holds it, or a paired measurement is still running there, the command exits with code 75 and touches nothing. `measure` reclaims what this workspace's own dead run left behind once its workspace lock is free, but refuses a live harness or another run's containers. A holder that died releases the lease, and the next holder removes the site previews it left. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
+Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/diff.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. The same `CommentRenderer` generates local previews and the posted Markdown. `comparison.json` records the ivm-bench, website and browser-image pins, so `report` and `render` reuse them for a saved run even after `pins.json` moves on; a measurement the current CLI refuses, such as one with another dbt thread count or batch set, can still be reported from its recorded `tooling_sha`. `measure`, `cleanup` and `render` share one lease per Docker engine: while another holds it, or a paired measurement is still running there, the command exits with code 75 and touches nothing. `measure` reclaims what this workspace's own dead run left behind once its workspace lock is free, but refuses a live harness or another run's containers. A holder that died releases the lease, and the next holder removes the site previews it left. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
 
 ## Artifacts and trust boundary
 
-The bot links one `<full-head>.parquet` in the public `ivmbench/parquet-openivm-spark` container, the main/PR live views, and both website PNGs, which are immutable per attempt (`<full-head>.<run>.<attempt>.{main,pr}.png`). An eligible newer run may replace the Parquet, so the Actions artifacts (Parquet, `report.json`, comment, renderer receipts) preserve each attempt. The container's CORS rules must admit `HEAD` and `GET` from `https://openivm.org` and from the renderer's preview origin `http://127.0.0.1:4175`, allow the `If-Match` request header (a single `Range` is CORS-safelisted, so browsers do not preflight it) and expose `ETag` and `Content-Range`; before it builds the site, rendering replays those browser requests from both origins.
+The bot links one `<full-head>.parquet` in the public `ivmbench/parquet-openivm-spark` container, the exact main/PR execution pair in the live diff view, and one immutable website export (`<full-head>.<run>.<attempt>.diff.png`). Its receipt must identify both execution IDs and tested SHAs, the comparison, exact Parquet digest and ETag, renderer commit, and PNG digest and dimensions. Overview images cannot substitute for a diff export.
+
+Each delivered run/attempt/head gets a **new** bot comment. Historical comments are never patched or deleted. Retrying an identical attempt verifies that the exact marker and body already exist; conflicting content or duplicate identities fail rather than overwrite history. An eligible newer run may replace the head-named Parquet, so each comment records its measured revisions and the Actions artifacts (Parquet, `report.json`, comment, renderer receipts) preserve that attempt. The container's CORS rules must admit `HEAD` and `GET` from `https://openivm.org` and from the renderer's preview origin `http://127.0.0.1:4175`, allow the `If-Match` request header (a single `Range` is CORS-safelisted, so browsers do not preflight it) and expose `ETag` and `Content-Range`; before it builds the site, rendering replays those browser requests from both origins.
 
 Each stage is a separate job. Measurement, report and rendering hold no storage key and no PR-write token; measurement re-checks the live PR with a read-only token before it starts (re-running failed jobs skips resolve) and every two minutes while it runs; only the publish and retention jobs receive `BASE64_ENV`, and only delivery can write to the PR. Every job checks out the exact PR head and the CLI refuses to run from any other commit. Downloaded artifacts are data: each stage rebuilds the comparison identity from the Actions context and checks it. Credentialed jobs never run renderer or candidate output, and the pinned ivm-bench publisher installs without lifecycle scripts. Python dependencies come from hash-locked wheels (`requirements.txt`; regenerate it from `requirements.in`). PRs use `pull_request`, never `pull_request_target`, so forks get no benchmark and no secrets.
 

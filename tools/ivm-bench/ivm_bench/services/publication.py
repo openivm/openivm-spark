@@ -1,4 +1,4 @@
-"""Publish the paired snapshot and its two PNG exports, then prove anonymous readers see exactly them."""
+"""Publish the paired snapshot and native diff PNG, then prove anonymous readers see exactly them."""
 
 import os
 import subprocess
@@ -69,7 +69,7 @@ class SnapshotPublisher:
 
 
 class ImagePublication:
-    """The two receipt-checked PNG exports of one comparison, bound to the published snapshot's ETag."""
+    """The receipt-checked native diff of one comparison, bound to the published snapshot's ETag."""
 
     def __init__(self, comparison: Comparison, report: dict[str, Any], exports: Path, snapshot: Blob) -> None:
         require(report["comparison_id"] == comparison.id and report["pr"]["sha"] == comparison.head_sha
@@ -107,7 +107,7 @@ class ImagePublication:
         self.snapshot.require_current()
 
     def verify(self) -> None:
-        """Read-only proof that the snapshot and both images are public and current."""
+        """Read-only proof that the snapshot and diff image are public and current."""
         self.snapshot.verify_public()
         for image in self.images:
             image.verify_public()

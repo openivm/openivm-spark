@@ -1,4 +1,4 @@
-"""Keep exactly one up-to-date report comment on the pull request, never letting a stale attempt win."""
+"""Append immutable report comments, deduplicating retries without letting a stale attempt win."""
 
 import re
 
@@ -62,15 +62,19 @@ class CommentDelivery:
         comments = [c for c in self.api.get_all(f"issues/{self.pr}/comments?per_page=100")
                     if c["user"]["login"] == BOT and c["user"]["type"] == "Bot"
                     and c["body"].splitlines()[:1] == [MARKER]]
-        require(len(comments) <= 1, "Multiple bot-owned report comments; refusing to overwrite an ambiguous report")
-        if comments and stamp(comments[0]["body"])[:2] > (self.run, self.attempt):
+        identities = [(comment, stamp(comment["body"])) for comment in comments]
+        if any(identity[:2] > (self.run, self.attempt) for _, identity in identities):
             raise IvmBenchError("A newer report has already been delivered")
+        matching = [comment for comment, identity in identities
+                    if identity == (self.run, self.attempt, self.head)]
+        require(len(matching) <= 1, "Multiple bot-owned report comments have the same delivery identity")
+        if matching:
+            require(matching[0]["body"] == body,
+                    "Report body differs from the already delivered run, attempt, and head; refusing to edit history")
         self.require_current()
-        if comments:
-            result = self.api.call("PATCH", f"issues/comments/{comments[0]['id']}", {"body": body})
-        else:
-            result = self.api.call("POST", f"issues/{self.pr}/comments", {"body": body})
+        result = matching[0] if matching else self.api.call("POST", f"issues/{self.pr}/comments", {"body": body})
         saved = self.api.get(f"issues/comments/{result['id']}")
-        require(saved["body"] == body and saved["user"]["login"] == BOT, "Posted report did not match readback")
+        require(saved["body"] == body and saved["user"]["login"] == BOT and saved["user"]["type"] == "Bot",
+                "Posted report did not match readback")
         self.require_current()
         return saved["html_url"]

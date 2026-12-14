@@ -177,7 +177,7 @@ jobs:
         run: npx --no-install nx run ivm-bench:publish-snapshot
 
   render:
-    name: Export main and PR from the pinned website
+    name: Export the native diff from the pinned website
     needs: [resolve, measure, report, snapshot]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -193,7 +193,7 @@ jobs:
       - *tooling
       - *measurement
       - *report
-      - name: Download both PNGs through the website's Export button
+      - name: Download the native diff PNG through the website's Export button
         run: npx --no-install nx run ivm-bench:render
       - name: Preserve the exports and their identity receipts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -204,7 +204,7 @@ jobs:
           retention-days: 30
 
   images:
-    name: Publish the verified images
+    name: Publish the verified diff image
     needs: [resolve, measure, report, snapshot, render]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -225,7 +225,7 @@ jobs:
           name: ivm-bench-exports-${{ needs.measure.outputs.comparison }}
           path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/exports
       - id: publish
-        name: Publish immutable, attempt-specific PNGs
+        name: Publish the immutable, attempt-specific diff PNG
         env:
           BASE64_ENV: ${{ secrets.BASE64_ENV }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -273,7 +273,7 @@ jobs:
       - *measurement
       - *report
       - *exports
-      - name: Re-verify the public artifacts, then update the single report comment
+      - name: Re-verify the public artifacts, then append the report comment
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: npx --no-install nx run ivm-bench:comment
