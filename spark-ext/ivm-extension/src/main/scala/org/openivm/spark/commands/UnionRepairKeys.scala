@@ -12,7 +12,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   PredicateHelper
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import scala.util.control.NonFatal
@@ -36,7 +36,10 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       if (upstream.nonEmpty)
         AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, upstream)
       else None
-    val root = InlineCTE(alwaysInline = true)(plan.getOrElse(spark.sql(physical).queryExecution.analyzed))
+    val inlined = InlineCTE(alwaysInline = true)(plan.getOrElse(spark.sql(physical).queryExecution.analyzed))
+    val root =
+      if (upstream.nonEmpty && inlined.exists(_.isInstanceOf[Union])) WindowActiveKeys.decorrelateLookup(inlined)
+      else inlined
     if (
       (upstream.isEmpty && !root.exists(_.isInstanceOf[Union])) ||
       root.exists(
@@ -54,7 +57,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       val mapping = AttributeMap(from.zip(to.map(strip)))
       key.transformUp { case a: Attribute => mapping(a) }
     }
-    final case class Lookup(owner: LogicalPlan, joinKey: Attribute, output: Expression)
+    final case class Lookup(owner: LogicalPlan, joinKey: Expression, output: Expression)
     final case class Arm(source: String, key: Expression, attributes: Seq[Attribute], lookup: Option[Lookup] = None)
 
     def equiKeys(join: Join, side: LogicalPlan): Seq[(Attribute, Expression)] = {
@@ -106,6 +109,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
             )
           )
           trace(w.child, key)
+        case j: Join if j.joinType == LeftAnti && upstream.keySet == sources.toSet =>
+          val own           = trace(j.left, key)
+          val (id, foreign) = WindowActiveKeys.antiJoinEquality(j).get
+          val others        = trace(j.right, foreign)
+          own ++ others.map { arm =>
+            require(arm.lookup.isEmpty)
+            arm.copy(lookup = Some(Lookup(j.left, id, key)))
+          }
         case j: Join if j.joinType == Inner || j.joinType == LeftOuter =>
           val reverse = j.joinType == Inner && key.references.nonEmpty && key.references.subsetOf(j.right.outputSet)
           val (owner, other) = if (reverse) (j.right, j.left) else (j.left, j.right)
@@ -134,13 +145,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       val union   = root.exists(_.isInstanceOf[Union])
       val windows = root.collect { case w: Window => w }
       if (upstream.isEmpty) joined && windows.isEmpty
-      else if (!joined) union && (windows.size > 1 || (windows.nonEmpty && root.exists(_.isInstanceOf[Aggregate])))
+      else if (!joined) union && windows.nonEmpty
+      else if (union) windows.nonEmpty && root.collect { case j: Join => j.joinType }.forall(_ == LeftAnti)
       else {
         // Independent ranks joined after filtering already get one bounded
         // overwrite. Only fuse the join if it feeds a rank or a grouped rollup.
         val grouped    = root.exists(_.isInstanceOf[Aggregate])
         val rankedJoin = windows.exists(_.child.exists(_.isInstanceOf[Join]))
-        !union && ((windows.size > 1 && (rankedJoin || grouped)) || (windows.isEmpty && grouped))
+        (windows.size > 1 && (rankedJoin || grouped)) || (windows.isEmpty && grouped)
       }
     }
     val (input, candidates) = root match {

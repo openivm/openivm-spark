@@ -122,7 +122,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     def check(): Unit = {
       refreshMv("recent_resources_mv")
       refreshMv("resource_ranks")
-      assertMvCorrect("resource_ranks",q)
+      assertMvCorrect("resource_ranks", q)
     }
     sql("UPDATE other_resources SET k='B' WHERE tag='blue'")
     sql("DELETE FROM recent_resources WHERE t=7 OR k IS NULL")
@@ -131,8 +131,44 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     sql("DELETE FROM other_resources WHERE tag='new'")
     check()
-    RefreshProfileCatalog.scanAll(spark)
-      .count(r => r.viewName.endsWith("resource_ranks") && r.stepName=="union_rank_keys") shouldBe 3
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("resource_ranks") && r.stepName == "union_rank_keys") shouldBe 3
+  }
+
+  it("uses the current left keys and both change feeds when an anti-join suppresses ranked rows") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE moves(old_k STRING, new_k STRING, t INT) USING DELTA")
+    sql("CREATE TABLE known(k STRING) USING DELTA")
+    sql("INSERT INTO moves VALUES ('Ab','dest',1),('ab','dest',2),('saved','keep',3),(NULL,'backup',7)")
+    sql("INSERT INTO known VALUES ('saved'),(NULL)")
+    sql(s"CREATE MATERIALIZED VIEW moves_mv $policy AS SELECT * FROM moves")
+    sql(s"CREATE MATERIALIZED VIEW known_mv $policy AS SELECT * FROM known")
+    val q = """WITH registry AS (SELECT DISTINCT lower(k) x FROM known_mv WHERE k IS NOT NULL),
+      |candidates AS (
+      | SELECT old_k k,t FROM moves_mv m WHERE old_k IS NOT NULL AND
+      | NOT EXISTS (SELECT 1 FROM registry r WHERE r.x=lower(m.old_k))
+      | UNION ALL SELECT new_k,t FROM moves_mv
+      |), ranked AS (SELECT k,t,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) rn FROM candidates)
+      |SELECT k,t FROM ranked WHERE rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW current_moves $policy AS $q")
+    def check(): Unit = {
+      refreshMv("moves_mv")
+      refreshMv("known_mv")
+      refreshMv("current_moves")
+      assertMvCorrect("current_moves", q)
+    }
+    sql("INSERT INTO known VALUES ('AB'), ('ab')")
+    check()
+    sql("DELETE FROM known WHERE k='saved'")
+    sql("UPDATE moves SET old_k='fresh',new_k='other' WHERE old_k='ab'")
+    check()
+    sql("DELETE FROM known WHERE k IS NOT NULL")
+    sql("DELETE FROM moves WHERE old_k='Ab'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("current_moves") && r.stepName == "union_rank_keys") shouldBe 3
   }
 
   it("keeps the native write when two ranks finish independently before a join") {

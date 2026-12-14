@@ -7959,7 +7959,8 @@ case class RefreshMaterializedViewCommand(
                 meta.sourceTables,
                 changedInputs.keySet,
                 if ((keyedFeed && feedRepairAllowed) || dateUnion) Nil else direct(),
-                if (keyedFeed || dateUnion) resolvedCdf.map { case (s, r) => s -> r.rows } else Map.empty,
+                if (keyedFeed || dateUnion) resolvedCdf.map { case (s, r) => s -> r.rows }
+                else Map.empty,
                 source => cdfRows(spark, source, Seq(changedInputs(source)))
               )
             else

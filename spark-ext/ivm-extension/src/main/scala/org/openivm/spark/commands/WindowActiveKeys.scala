@@ -125,6 +125,28 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
   } catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
 
+  def decorrelateLookup(query: LogicalPlan): LogicalPlan = {
+    val hasNotExists = query.exists {
+      case filter: Filter =>
+        filter.condition.exists {
+          case Not(_: Exists) => true
+          case _              => false
+        }
+      case _ => false
+    }
+    if (hasNotExists) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
+  }
+
+  def antiJoinEquality(join: Join): Option[(Expression, Expression)] =
+    join.condition.collect { case EqualTo(a, b) => a -> b }.flatMap { case (a, b) =>
+      def leftRight(x: Expression, y: Expression): Boolean =
+        x.references.nonEmpty && x.references.subsetOf(join.left.outputSet) &&
+          y.references.nonEmpty && y.references.subsetOf(join.right.outputSet) && x.dataType == y.dataType
+      if (leftRight(a, b)) Some(a -> b)
+      else if (leftRight(b, a)) Some(b -> a)
+      else None
+    }
+
   /** Derive repair keys from signed inputs when each window partition determines the key.
     * The key can be a deterministic normalization of a partition. Equality on a preserved
     * join key also bounds changes from a lookup, including one with its own window.
@@ -165,14 +187,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     // Map the signed lookup keys through current left rows. The separate left-delta arm
     // also covers partitions of deleted left rows that no longer appear in this join.
     def antiJoinKeys(join: Join, key: Expression): Option[LogicalPlan] = {
-      val operands = join.condition.collect { case EqualTo(a, b) => a -> b }.flatMap { case (a, b) =>
-        def leftRight(x: Expression, y: Expression): Boolean =
-          x.references.nonEmpty && x.references.subsetOf(join.left.outputSet) &&
-            y.references.nonEmpty && y.references.subsetOf(join.right.outputSet) && x.dataType == y.dataType
-        if (leftRight(a, b)) Some(a -> b)
-        else if (leftRight(b, a)) Some(b -> a)
-        else None
-      }
+      val operands = antiJoinEquality(join)
       if (!key.references.subsetOf(join.left.outputSet)) return None
       operands.flatMap { case (leftKey, rightKey) =>
         for {
@@ -271,15 +286,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       case _ => None
     }
 
-    val hasNotExists = query.exists {
-      case filter: Filter =>
-        filter.condition.exists {
-          case Not(_: Exists) => true
-          case _              => false
-        }
-      case _ => false
-    }
-    val decorrelated = if (hasNotExists) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
+    val decorrelated = decorrelateLookup(query)
     projectKey(decorrelated, keys.head).map(plan => StreamingDatasetAccess.ofRows(spark, plan).distinct())
   } catch { case NonFatal(_) => None }
 
