@@ -361,6 +361,34 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     steps.count(_ == "union_group_keys_merge") shouldBe 1
   }
 
+  it("repairs a union of a window and a join when a direct source or its ranked feed changes") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE readings(k STRING, ts INT, v INT) USING DELTA")
+    sql("CREATE TABLE ends(k STRING, ts INT, v INT) USING DELTA")
+    sql("INSERT INTO readings VALUES ('a',1,10),('a',3,20),('b',1,5),(NULL,1,7)")
+    sql("INSERT INTO ends VALUES ('a',4,0),('a',4,0),('c',4,1),(NULL,4,0)")
+    sql(s"CREATE MATERIALIZED VIEW daily_feed $policy AS SELECT k,ts,v FROM readings")
+    val q = """SELECT k,ts,LAG(v) OVER (PARTITION BY k ORDER BY ts) AS previous_v FROM daily_feed
+      |UNION ALL
+      |SELECT e.k,e.ts,e.v FROM ends e JOIN (SELECT DISTINCT k FROM daily_feed) d ON e.k=d.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW all_events $policy AS $q")
+    def check(): Unit = {
+      refreshMv("daily_feed")
+      refreshMv("all_events")
+      assertMvCorrect("all_events", q)
+    }
+    sql("INSERT INTO readings VALUES ('a',2,14),('c',1,3),(NULL,2,9)")
+    check()
+    sql("UPDATE ends SET k='b' WHERE k='a'")
+    check()
+    sql("DELETE FROM readings WHERE k='c' OR k IS NULL")
+    sql("DELETE FROM ends WHERE k='b'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("all_events") && r.stepName == "union_rank_keys") shouldBe 3
+  }
+
   it("uses every affected lookup key from a self-join, including the old side of a move") {
     sql("CREATE TABLE child_feed(k INT, d INT, parent INT) USING DELTA")
     sql("CREATE TABLE parent_feed(k INT, d INT, parent INT) USING DELTA")

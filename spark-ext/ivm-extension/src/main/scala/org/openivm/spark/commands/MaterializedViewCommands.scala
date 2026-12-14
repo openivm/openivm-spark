@@ -7917,7 +7917,11 @@ case class RefreshMaterializedViewCommand(
       lazy val mixedRank = groupRepairEnabled && wrapperResets.isEmpty && resolvedCdf.nonEmpty &&
         (meta.sourceTables.toSet -- resolvedCdf.keySet).size == 1
       val unionRank =
-        partitionedWindow && !meta.usesBackingDataTable && !meta.queryHasJoin && hasUnion && (feedRepairAllowed || mixedRank)
+        partitionedWindow && !meta.usesBackingDataTable && hasUnion && (
+          (!meta.queryHasJoin && (feedRepairAllowed || mixedRank)) ||
+            (meta.queryHasJoin && groupRepairEnabled && wrapperResets.isEmpty && resolvedCdf.nonEmpty &&
+              originalAnalyzed.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Union]))
+        )
       // The physical projection includes any hidden grouping keys and counts.
       val unionGroup = meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
         meta.usesBackingDataTable && feedRepairAllowed &&

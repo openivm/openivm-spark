@@ -157,7 +157,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     }
     val (input, candidates) = root match {
       case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
-        u -> u.output.filter(_.dataType == org.apache.spark.sql.types.DateType)
+        if (u.exists(_.isInstanceOf[Window])) u -> u.output.filter(_.dataType == org.apache.spark.sql.types.StringType)
+        else u                                  -> u.output.filter(_.dataType == org.apache.spark.sql.types.DateType)
       case a: Aggregate
           if a.groupingExpressions.nonEmpty &&
             ((upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
