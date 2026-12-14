@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   And,
   Attribute,
   AttributeMap,
+  Cast,
   EqualNullSafe,
   EqualTo,
   Expression,
@@ -17,6 +18,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.StringType
 import scala.util.control.NonFatal
 
 /** Derive repair keys for UNION ALL queries and joined window partitions.
@@ -172,6 +174,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         (windows.size > 1 && rankedJoin) || grouped
       }
     }
+    val plainUnion = upstream.nonEmpty && root.exists(_.isInstanceOf[Union]) &&
+      !root.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join])
     val (input, candidates) = root match {
       case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
         if (u.exists(_.isInstanceOf[Window])) u -> u.output.filter(_.dataType == org.apache.spark.sql.types.StringType)
@@ -179,14 +183,20 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       case a: Aggregate
           if a.groupingExpressions.nonEmpty &&
             ((upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
-              (joinedGroup && !root.exists(_.isInstanceOf[Union]))) =>
+              (joinedGroup && !root.exists(_.isInstanceOf[Union])) || plainUnion) =>
         a.child -> a.aggregateExpressions.filter(e => a.groupingExpressions.exists(_.semanticEquals(strip(e))))
-      case p: Project
-          if upstream.nonEmpty && p.exists(_.isInstanceOf[Union]) &&
-            !p.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join]) && p.exists(_.isInstanceOf[Aggregate]) =>
-        // The key must be recoverable on both sides of any update, before
-        // applying the potentially many-to-one public projection.
-        p.child -> p.projectList.filter(_.name.matches("openivm_group_key_[0-9]+"))
+      case p: Project if plainUnion && p.exists(n => n.isInstanceOf[Aggregate] || n.isInstanceOf[Distinct]) =>
+        // Prefer the physical keys before any lossy public projection. If none
+        // are stored, a visible group column bounds a superset of changed rows.
+        val hidden = p.projectList.filter(_.name.matches("openivm_group_key_[0-9]+"))
+        val visible = p.projectList.filter(e =>
+          e.dataType == StringType && (strip(e) match {
+            case _: Attribute => true
+            case c: Cast      => c.child.dataType == c.dataType && c.child.isInstanceOf[Attribute]
+            case _            => false
+          })
+        )
+        p.child -> (if (hidden.nonEmpty) hidden else visible)
       case p: Project if projectedRankOrJoin =>
         p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute])
       case _ => return Left("query_shape")

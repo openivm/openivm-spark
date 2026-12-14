@@ -8,6 +8,32 @@ class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") wit
     FeatureGate.ProfileRefreshKey               -> "true",
     DistinctPresence.SignedProjectionEnabledKey -> "true"
   )
+  it("updates hidden UNION counts when copies disappear from either branch") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE east(id INT, k STRING) USING DELTA")
+    sql("CREATE TABLE west(id INT, k STRING) USING DELTA")
+    sql("INSERT INTO east VALUES (1,'x'),(2,'x'),(3,NULL)")
+    sql("INSERT INTO west VALUES (1,'x'),(2,NULL)")
+    val q = "SELECT k FROM east UNION SELECT k FROM west"
+    sql(s"CREATE MATERIALIZED VIEW issues $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW issue_copy $policy AS SELECT k FROM issues")
+    def check(): Unit = {
+      refreshMv("issues")
+      refreshMv("issue_copy")
+      assertMvCorrect("issues", q)
+      assertMvCorrect("issue_copy", q)
+    }
+    sql("DELETE FROM east WHERE id IN (2,3)")
+    sql("UPDATE west SET k='y' WHERE id=1")
+    check()
+    sql("DELETE FROM east WHERE k='x'")
+    sql("DELETE FROM west WHERE k IS NULL")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("issues") && r.stepName == "cdf_distinct_count_merge") shouldBe 2
+  }
+
   it("counts signed projection rows and appends only new UNION members") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE events (id INT, k STRING, x INT) USING DELTA")

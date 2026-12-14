@@ -360,6 +360,31 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     RefreshProfileCatalog.scanAll(spark).count(_.stepName == "group_window_affected_keys") shouldBe 4
   }
 
+  it("repairs visible keys across a projected UNION without losing siblings or null keys") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE a_issues(k STRING, n INT) USING DELTA")
+    sql("CREATE TABLE b_issues(k STRING, n INT) USING DELTA")
+    sql("INSERT INTO a_issues VALUES ('X',1),('X',1),('X',2),(NULL,1)")
+    sql("INSERT INTO b_issues VALUES ('X',1),('X',3),(NULL,2)")
+    sql(s"CREATE MATERIALIZED VIEW a_feed $policy AS SELECT k,n FROM a_issues")
+    sql(s"CREATE MATERIALIZED VIEW b_feed $policy AS SELECT k,n FROM b_issues")
+    val q = """WITH issues AS (SELECT * FROM a_feed UNION SELECT * FROM b_feed)
+      |SELECT CAST(k AS STRING) AS code, CAST(n AS INT) AS issue_count FROM issues""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW issues_mv $policy AS $q")
+    def check(): Unit = {
+      Seq("a_feed", "b_feed", "issues_mv").foreach(refreshMv(_))
+      assertMvCorrect("issues_mv", q)
+    }
+    sql("UPDATE a_issues SET k=NULL WHERE n=2")
+    check()
+    sql("DELETE FROM a_issues WHERE n=1")
+    sql("UPDATE b_issues SET k='moved' WHERE k IS NULL")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("issues_mv") && r.stepName == "union_group_keys") shouldBe 2
+  }
+
   it("repairs a UNION on its hidden keys before a many-to-one projection") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE north_ids(k STRING, tag STRING) USING DELTA")
