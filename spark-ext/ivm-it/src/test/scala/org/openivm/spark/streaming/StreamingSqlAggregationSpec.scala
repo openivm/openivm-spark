@@ -6,6 +6,39 @@ import org.scalatest.funspec.AnyFunSpec
 class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSupport {
 
   describe("stateful streaming SQL") {
+    it("reuses deterministic normalization across stream projections without changing nulls or aliases") {
+      val source = "strsql_agg_normalized"
+      createDeltaSource(source, "id INT, part STRING")
+      val norm = "regexp_replace(lower(part), '/+', '/')"
+      val rule = new org.openivm.spark.optimizer.ReuseStreamProjection(spark)
+      def query(frame: org.apache.spark.sql.DataFrame) = frame
+        .selectExpr("*", s"$norm AS normalized")
+        .selectExpr(
+          "normalized",
+          s"CASE WHEN normalized = '' THEN NULL ELSE $norm END AS label",
+          "regexp_replace(lower(part), '/+', '-') AS other"
+        )
+
+      val stream    = query(spark.readStream.table(source)).queryExecution.analyzed
+      val optimized = rule(stream)
+      assert(optimized.output == stream.output)
+      assert(rule(optimized) == optimized)
+      def replacements(plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan) =
+        plan.expressions.flatMap(_.collect { case e: org.apache.spark.sql.catalyst.expressions.RegExpReplace => e })
+      assert(replacements(stream).size == 2)
+      assert(replacements(optimized).size == 1)
+      val batch = query(spark.table(source)).queryExecution.analyzed
+      assert(rule(batch) == batch)
+
+      val target = "strsql_agg_normalized_out"
+      insertRows(source, "(1, 'A///B'), (2, NULL), (3, ''), (4, 'Å///C')")
+      createStreamingSqlToCompletion(s"""CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow') AS
+           |SELECT normalized, CASE WHEN normalized = '' THEN NULL ELSE $norm END AS label,
+           |       regexp_replace(lower(part), '/+', '-') AS other
+           |FROM (SELECT *, $norm AS normalized FROM STREAM $source) src""".stripMargin)
+      assertFramesBagEqual(spark.table(target), query(spark.table(source)))
+    }
+
     it("emits a closed event-time window after deterministic watermark advancement") {
       val source = "strsql_agg_window_source"
       val target = "strsql_agg_window_target"
