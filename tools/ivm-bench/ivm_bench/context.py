@@ -181,6 +181,7 @@ class Workspace:
             comparison = Comparison.from_json(read_json_object(layout.comparison, 64 << 10))
         except IvmBenchError as error:
             raise IvmBenchError(f"No valid comparison {cid} in {layout.root}: {error}") from None
+        require(comparison.id == f"{run_id}.{attempt}", "comparison.json does not match the requested comparison")
         if self.actions:
             pull = self.actions.pull_request
             main = main_sha or self.env.get("IVM_BENCH_MAIN_SHA")

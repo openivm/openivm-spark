@@ -28,7 +28,7 @@ def report(workspace: Workspace, comparison: Comparison, layout: RunLayout) -> N
         result = analyzer.analyze(layout.parquet(comparison), layout.manifest)
     except (KeyError, TypeError, ValueError) as error:
         raise IvmBenchError(f"Malformed snapshot evidence ({type(error).__name__})") from None
-    links = ReportLinks.public(comparison) if comparison.origin == "github" else ReportLinks.local(comparison)
+    links = ReportLinks.public(comparison) if workspace.actions else ReportLinks.local(comparison)
     comment = CommentRenderer(links).render(result)
     require(len(comment.encode()) <= COMMENT_LIMIT, "The review comment exceeds GitHub's size limit")
     write_json(layout.report, result)
@@ -38,9 +38,10 @@ def report(workspace: Workspace, comparison: Comparison, layout: RunLayout) -> N
 
 
 @contextlib.contextmanager
-def served_snapshot(comparison: Comparison, layout: RunLayout, etag: str | None) -> Iterator[tuple[str, str]]:
+def served_snapshot(workspace: Workspace, comparison: Comparison, layout: RunLayout,
+                    etag: str | None) -> Iterator[tuple[str, str]]:
     """CI renders the published blob at its published version; a local run serves its Parquet from disk."""
-    if comparison.origin == "github":
+    if workspace.actions:
         require(strong(etag), "Rendering needs the published snapshot's ETag (IVM_BENCH_SNAPSHOT_ETAG)")
         assert etag is not None
         yield public_url(comparison.parquet_name), etag
@@ -55,8 +56,8 @@ def render(workspace: Workspace, comparison: Comparison, layout: RunLayout, etag
         engine.require_idle(docker)
         site = workspace.checkout(comparison.renderer)
         exporter = SiteExporter(docker, comparison.renderer_image, site)
-        with served_snapshot(comparison, layout, etag) as (url, version):
-            if comparison.origin == "github":
+        with served_snapshot(workspace, comparison, layout, etag) as (url, version):
+            if workspace.actions:
                 # The comment's live views load this same published blob from the public site.
                 require_cors(url, SITE_ORIGIN, version)
             exports = exporter.export(comparison, read_json_object(layout.report), url, version, layout.exports)
