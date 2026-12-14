@@ -12,6 +12,8 @@ SOURCE_REPO = "openivm/openivm-spark"
 ROLES = ("main", "pr")
 # The benchmark site only renders these two published scales.
 SCALE_FACTORS = (10, 100)
+# dbt builds one model at a time, so no model's timing includes contention from concurrent models.
+DBT_THREADS = 1
 SCHEMA = "openivm-spark.ivm-bench.comparison/1"
 
 SHA = re.compile(r"[0-9a-f]{40}")

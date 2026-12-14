@@ -10,7 +10,7 @@ For a same-repository, non-draft PR into `main`, the `ivm-bench` workflow runs b
 2. Generate standard TPC-DI data (SF100 in CI) and run vanilla Spark as a warm-up. No DuckDB workload runs.
 3. Measure main B1/B2/B3, then PR B1/B2/B3, once each, from the same verified inputs and configuration and with fresh mutable state per leg. No historical main timings are reused.
 
-Both passes must record identical effective Delta MERGE settings. The timings do not establish query correctness: parity validation is disabled at SF100 and the report says so; the `gci` parity suites are the correctness evidence.
+dbt builds one model at a time in the warm-up and both measured legs, so no query's timing includes contention from models running beside it. Both passes must record identical effective Delta MERGE settings. The timings do not establish query correctness: parity validation is disabled at SF100 and the report says so; the `gci` parity suites are the correctness evidence.
 
 The measurement can take hours and shares the runner pool with `gci`. If that contention matters, give ivm-bench its own pool and label instead of lowering the shared pool's capacity.
 

@@ -19,7 +19,7 @@ from ivm_bench.adapters.docker import Docker
 from ivm_bench.adapters.git import SAFE, Git
 from ivm_bench.cli import log
 from ivm_bench.context import RunLayout
-from ivm_bench.domain.comparison import SOURCE_REPO, Comparison
+from ivm_bench.domain.comparison import DBT_THREADS, SOURCE_REPO, Comparison
 from ivm_bench.domain.documents import file_sha256, json_object, read_bounded, read_json_object
 from ivm_bench.domain.errors import BUSY, Ineligible, IvmBenchError, require
 from ivm_bench.services.engine import HARNESS as HARNESS_WORKLOAD
@@ -209,6 +209,7 @@ class PairedHarness:
             "PAIRED_PR_TITLE": metadata.pr_title, "PAIRED_PR_BRANCH": metadata.pr_branch,
             "PAIRED_JOB_URL": metadata.job_url, "PAIRED_RUNNER_LABELS": metadata.labels,
             "RUNNER_NAME": metadata.runner, "RUNNER_OS": metadata.runner_os, "RUNNER_ARCH": metadata.runner_arch,
+            "DBT_THREADS": str(DBT_THREADS),
         }
         name = self.container_name(comparison.id)
         log(f"measuring {comparison.workload}: main {comparison.main_sha[:12]} then PR {comparison.head_sha[:12]}")

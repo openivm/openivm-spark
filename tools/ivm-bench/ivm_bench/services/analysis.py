@@ -10,7 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from ivm_bench.domain.comparison import ROLES, SOURCE_REPO, Comparison
+from ivm_bench.domain.comparison import DBT_THREADS, ROLES, SOURCE_REPO, Comparison
 from ivm_bench.domain.documents import canonical_json, evidence_id, file_sha256, json_object, read_json_object
 from ivm_bench.domain.errors import require
 from ivm_bench.domain.timing import E2E_FLOOR_S, LABELS, QUERY_FLOOR_S, difference, is_number, seconds
@@ -124,7 +124,7 @@ class SnapshotAnalyzer:
                 and all(matches(DIGEST, h) for h in hashes.values()), "Invalid artifact hashes")
         require((versions["spark"], versions["scala"], versions["delta"]) == ("4.1.0", "2.13.17", "4.2.0")
                 and matches(JAVA_21, versions["java"]), "Invalid Spark runtime versions")
-        require(type(config["dbt_threads"]) is int and config["dbt_threads"] == 4
+        require(type(config["dbt_threads"]) is int and config["dbt_threads"] == DBT_THREADS
                 and all(isinstance(v, (str, bool)) or is_number(v) for v in config.values()),
                 "Invalid engine configuration")
         require(type(config.get("delta_merge_materialize_source")) is str

@@ -1,7 +1,7 @@
 {
   "benchmark": {
     "repository": "openivm/ivm-bench",
-    "commit": "de8592391fed8c05bd450ce948a6bc149fcf69a6"
+    "commit": "0802ee5422f499057575c902362a55a23f3c2b25"
   },
   "renderer": {
     "repository": "openivm/openivm-site",
