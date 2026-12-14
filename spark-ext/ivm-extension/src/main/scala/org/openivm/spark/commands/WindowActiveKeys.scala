@@ -91,7 +91,8 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       sources: Seq[String],
       changed: Set[String],
       unlocked: => Seq[BoundedLeftJoinFact],
-      readChanges: String => DataFrame
+      readChanges: String => DataFrame,
+      onGroupedLookup: () => Unit
   ): Either[String, (DataFrame, DataFrame)] = try {
     // Every occurrence of a changed input must determine the output key.
     // A fixed lookup can supply payload without coarsening that key.
@@ -120,7 +121,11 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
           }
           .reduce(_ unionByName _)
           .distinct()
-        Right(keys -> StreamingDatasetAccess.ofRows(spark, current))
+        val grouped =
+          if (direct.isEmpty) UnionKeyLookups.rewrite(current, sourceOf)
+          else None
+        if (grouped.isDefined) onGroupedLookup()
+        Right(keys -> StreamingDatasetAccess.ofRows(spark, grouped.getOrElse(current)))
       }
     }
   } catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }

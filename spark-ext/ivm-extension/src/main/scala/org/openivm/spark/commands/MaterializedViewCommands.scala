@@ -7970,7 +7970,8 @@ case class RefreshMaterializedViewCommand(
                 meta.sourceTables,
                 changedInputs.keySet,
                 direct(),
-                source => cdfRows(spark, source, Seq(changedInputs(source)))
+                source => cdfRows(spark, source, Seq(changedInputs(source))),
+                () => profile.appendStep("group_projection_lookup_union", "", 0L)
               )
           plan.flatMap { case candidate @ (keys, rows) =>
             val target                     = spark.table(groupTarget).schema

@@ -9,6 +9,52 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
 
+  it("joins a distinct key union to each locked input once and preserves its bag of matches") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE offers(k INT, tag STRING, v INT) USING DELTA")
+    sql("CREATE TABLE charges(k INT, amount INT) USING DELTA")
+    sql("INSERT INTO offers VALUES (1,'sale',1),(1,'sale',1),(NULL,'sale',2),(2,'regular',NULL)")
+    sql("INSERT INTO charges VALUES (1,9),(1,9),(NULL,4),(3,NULL)")
+    sql(s"CREATE MATERIALIZED VIEW offer_mv $policy AS SELECT * FROM offers")
+    sql(s"CREATE MATERIALIZED VIEW charge_mv $policy AS SELECT * FROM charges")
+    val keys = "SELECT k,tag FROM offer_mv UNION SELECT k,'sale' tag FROM charge_mv"
+    val q = s"""WITH ks AS ($keys), delivered AS (
+       | SELECT a.k, a.tag, COALESCE(o.v,0) v FROM ks a LEFT JOIN offer_mv o ON a.k=o.k AND a.tag=o.tag)
+       |SELECT a.*,b.amount FROM delivered a LEFT JOIN charge_mv b ON a.k=b.k AND a.tag='sale'""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW delivery $policy AS $q")
+    val downstream = "SELECT k, COUNT(*) n FROM delivery GROUP BY k"
+    sql(s"CREATE MATERIALIZED VIEW delivery_counts $policy AS $downstream")
+    def check(): Unit = {
+      refreshMv("offer_mv")
+      refreshMv("charge_mv")
+      refreshMv("delivery")
+      assertMvCorrect("delivery", q)
+      refreshMv("delivery_counts")
+      assertMvCorrect("delivery_counts", downstream)
+    }
+    sql("INSERT INTO offers VALUES (1,'sale',NULL),(1,'discount',7),(NULL,'sale',3)")
+    sql("INSERT INTO charges VALUES (1,NULL),(NULL,1),(3,NULL)")
+    check()
+    sql("DELETE FROM charges WHERE k=1")
+    sql("UPDATE offers SET k=4 WHERE k IS NULL")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("delivery") && r.stepName == "group_projection_lookup_union") shouldBe 2
+
+    val source = WindowRefreshSources.resolve(spark, Seq("default.offer_mv", "default.charge_mv")).get
+    def eligible(query: String): Boolean = {
+      val parsed =
+        org.apache.spark.sql.catalyst.optimizer.InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      UnionKeyLookups.rewrite(parsed, source).isDefined
+    }
+    eligible(q) shouldBe true
+    eligible(q.replace("a.k=b.k", "a.k <=> b.k")) shouldBe false
+    eligible(q.replace("a.tag='sale'", "a.tag='other'")) shouldBe false
+    eligible(q.replace(" AND a.tag=o.tag", "")) shouldBe false
+    eligible(q.replace(" UNION ", " UNION ALL ")) shouldBe false
+  }
+
   it("preserves duplicate rows and NULL keys when both fact and lookup rows change") {
     sql("CREATE TABLE repair_inventory(k INT, subscription INT, item STRING) USING DELTA")
     sql("CREATE TABLE repair_billing(k INT, subscription INT, amount INT) USING DELTA")
