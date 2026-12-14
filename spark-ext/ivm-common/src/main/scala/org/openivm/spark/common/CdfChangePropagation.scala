@@ -256,10 +256,11 @@ object CdfChangePropagation {
     // VIEW. Other views may filter/join rows and cannot expose the backing feed.
     if (plan.exists(_.isInstanceOf[View]) && MvProjectionSource.projection(plan).isEmpty)
       return false
-    DeltaTableVersion.deltaLogFromPlan(plan).exists { log =>
-      log.update().metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
-    }
+    DeltaTableVersion.deltaLogFromPlan(plan).exists(logHasCdf)
   }
+
+  private[spark] def logHasCdf(log: org.apache.spark.sql.delta.DeltaLog): Boolean =
+    log.update().metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
 
   /** Current Delta `version` of `name`, or `None` if the table cannot be loaded as Delta. */
   def tableLatestVersion(spark: SparkSession, name: String): Option[Long] =

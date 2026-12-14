@@ -5808,7 +5808,7 @@ case class RefreshMaterializedViewCommand(
             Map("relationName" -> sqlIdent(name))
           )
         }
-      expectedQueryHash.foreach { hash =>
+      val guardedTarget = expectedQueryHash.flatMap { hash =>
         profile.timeObservedStep("ensure_refresh_validation") {
           val ownership =
             MaterializedViewLifecycle.liveOwnership(
@@ -5844,6 +5844,7 @@ case class RefreshMaterializedViewCommand(
               throw new IllegalStateException(s"Materialized view ${sqlIdent(name)} expected table ID mismatch")
           }
           recordTargetId(tableId)
+          ownership.resolvedDelta.map(_.deltaLog).orElse(ownership.resolvedProjection)
         }
       }
       val recoveredMeta = recoverInterruptedSourceVersionAdvance(spark, loadedMeta)
@@ -6852,8 +6853,16 @@ case class RefreshMaterializedViewCommand(
       lazy val provenTerminal: Boolean =
         provenTerminalMv(allMvsListing, Set(metaName(name), metaName(meta.name)), name.identifier)
 
+      // In a guarded CDF refresh the ownership check has already resolved this
+      // exact target under its write lock. Only a direct Delta table or a
+      // certified public projection can supply the feed. Re-read the Delta
+      // configuration when checking CDF, never reuse a previous command's plan.
+      lazy val targetLog = guardedTarget.filter(_ => canBindCdf && (meta eq loadedMeta) && !forcedFull)
+      def targetHasCdf: Boolean = targetLog.fold(CdfChangePropagation.tableHasCdf(spark, sqlIdent(name)))(
+        CdfChangePropagation.logHasCdf
+      )
       lazy val filteredBackingCascade: Boolean =
-        meta.usesBackingDataTable && !MvProjectionSource.isProjection(spark, sqlIdent(name))
+        meta.usesBackingDataTable && targetLog.isEmpty && !MvProjectionSource.isProjection(spark, sqlIdent(name))
       lazy val publicAggregateCascade: Boolean =
         !distinctPresence && propagation.requiresDmlInterception && meta.refreshType == RefreshTypeCode.AggregateGroup &&
           meta.emitsCascadeViewDelta && meta.usesBackingDataTable && !filteredBackingCascade &&
@@ -6861,7 +6870,7 @@ case class RefreshMaterializedViewCommand(
       lazy val appendPublicAggregate: Boolean =
         spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.appendPublicAggregate.enabled", false) &&
           publicAggregateCascade && preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
-          executionSnapshotPinsByQualified.isEmpty && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+          executionSnapshotPinsByQualified.isEmpty && targetHasCdf
 
       lazy val groupRepairEnabled =
         spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
@@ -6947,7 +6956,7 @@ case class RefreshMaterializedViewCommand(
       lazy val cdfCurrentDiffMerge =
         groupSnapshotMergeEnabled && !propagation.requiresDmlInterception && propagation.requiresMvCdf &&
           cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
-          !filteredBackingCascade && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+          !filteredBackingCascade && targetHasCdf
       lazy val cacheTierFacts = WorkloadFacts(
         // Delta CDF supplies pre/post images to downstream consumers of these grouped aggregates.
         forceViewDeltaCascade = !insertOnlyAggregate && !unconsumedCascade && !cdfCurrentDiffMerge,
@@ -7016,7 +7025,7 @@ case class RefreshMaterializedViewCommand(
           propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
           layoutBatches.isEmpty &&
           preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
-          !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+          !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && targetHasCdf
 
       lazy val cdfAppendAllowed = cdfRebaselineReasons.isEmpty && stateLag.isEmpty && cdfStateAllowed
 
@@ -7785,6 +7794,20 @@ case class RefreshMaterializedViewCommand(
 
       // The CDF can contain retractions even when the projected bag only grows.
       lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
+      // Signed projection replaces every source leaf with the bounded feed.
+      // Reuse the schema binding for that analysis only. A raw Delta source
+      // still reads by name and version range, never from a cached snapshot.
+      lazy val projectionInputs = currentSourceRelations.filter { case (source, df) =>
+        lockedInputs.contains(source) || !df.queryExecution.analyzed.exists(_.isInstanceOf[View])
+      }
+      lazy val signedPlan =
+        if (canBindCdf && projectionInputs.nonEmpty && projectionInputs.size > lockedInputs.size)
+          AppendOnlyProjection
+            .analyzeWithResolvedSources(spark, meta.querySql, projectionInputs)
+            .getOrElse(originalAnalyzed)
+        else originalAnalyzed
+      def changedRows(source: String): DataFrame =
+        cdfRows(spark, source, Seq(changedInputs(source)), if (canBindCdf) projectionInputs.get(source) else None)
       if (
         meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
         !meta.usesBackingDataTable && !filteredBackingCascade && meta.sourceTables.size == 1 &&
@@ -7796,10 +7819,10 @@ case class RefreshMaterializedViewCommand(
         val net = profile.timeStep("projection_cdf_analysis") {
           NetProjection.changes(
             spark,
-            originalAnalyzed,
+            signedPlan,
             batch.baseTable,
             meta.location,
-            cdfRows(spark, batch.baseTable, Seq(batch))
+            changedRows(batch.baseTable)
           )
         }
         if (net.nonEmpty)
@@ -7816,6 +7839,14 @@ case class RefreshMaterializedViewCommand(
             None
           }
           if (meta.refreshType != RefreshTypeCode.SimpleProjection || filteredBackingCascade) refused("projection")
+          else if (
+            !meta.querySql.toUpperCase(java.util.Locale.ROOT).contains("UNION") &&
+            !meta.properties
+              .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+              .exists(
+                _.toUpperCase(java.util.Locale.ROOT).contains("UNION")
+              )
+          ) None
           else if (
             cdfChangeBatches.isEmpty || cdfChangeBatches.size != changeBatches.size ||
             cdfChangeBatches.map(_.baseTable).distinct.size != cdfChangeBatches.size ||
@@ -7911,12 +7942,12 @@ case class RefreshMaterializedViewCommand(
         val direct = profile.timeStep("cdf_distinct_analysis") {
           DistinctPresence.cdfWrite(
             spark,
-            originalAnalyzed,
+            signedPlan,
             meta.sourceTables,
             meta.location,
             meta.usesBackingDataTable,
             batchInsertOnly,
-            s => cdfRows(spark, s, Seq(changedInputs(s)))
+            changedRows
           )
         }
         if (direct.nonEmpty) {
@@ -7928,6 +7959,7 @@ case class RefreshMaterializedViewCommand(
       lazy val unlockedInputs = {
         val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
         meta.sourceTables.distinct
+          .filterNot(resolvedCdf.contains)
           .map(s => s -> deltaPhysicalIdentity(spark, s).get)
           .filterNot { case (_, id) => locked.contains(id) }
       }
@@ -8031,7 +8063,7 @@ case class RefreshMaterializedViewCommand(
                 if ((keyedFeed && feedRepairAllowed) || dateUnion) Nil else direct(),
                 if (keyedFeed || dateUnion) resolvedCdf.map { case (s, r) => s -> r.rows }
                 else Map.empty,
-                source => cdfRows(spark, source, Seq(changedInputs(source)))
+                changedRows
               )
             else
               WindowActiveKeys.projectionGroup(
@@ -8040,7 +8072,7 @@ case class RefreshMaterializedViewCommand(
                 meta.sourceTables,
                 changedInputs.keySet,
                 direct(),
-                source => cdfRows(spark, source, Seq(changedInputs(source))),
+                changedRows,
                 () => profile.appendStep("group_projection_lookup_union", "", 0L)
               )
           plan.flatMap { case candidate @ (keys, rows) =>
@@ -8127,7 +8159,7 @@ case class RefreshMaterializedViewCommand(
         cdfChangeBatches.map(_.baseTable).distinct.size == cdfChangeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable)) &&
         lockedUpstreams.nonEmpty && lockedUpstreams.size + 1 >= meta.sourceTables.distinct.size &&
-        CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+        targetHasCdf
       ) {
         val views      = scala.collection.mutable.ArrayBuffer.empty[String]
         var cachedKeys = Option.empty[DataFrame]
@@ -8168,7 +8200,17 @@ case class RefreshMaterializedViewCommand(
                       for ((source, batch) <- changed if !fact.exists(_.name == source)) {
                         views += StagingDeltaView.deltaViewName(source)
                         views += "_openivm_cdf_raw_" + source.split("\\.").last
-                        propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
+                        propagation match {
+                          case cdf: CdfChangePropagation =>
+                            cdf.registerSourceDeltaWithCoverage(
+                              spark,
+                              source,
+                              freshSchemas(source),
+                              Seq(batch),
+                              resolvedCdf.get(source).map(_.rows)
+                            )
+                          case _ => propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
+                        }
                       }
                     },
                   appendOnlySources =
@@ -9409,7 +9451,7 @@ case class RefreshMaterializedViewCommand(
                     if (
                       !propagation.requiresDmlInterception && propagation.requiresMvCdf &&
                       cdfRebaselineReasons.isEmpty && !filteredBackingCascade &&
-                      CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+                      targetHasCdf
                     ) {
                       val marker = quoteCol(s"${probeViewName}_insert")
                       val tombstones = columns
@@ -12056,7 +12098,12 @@ case class RefreshMaterializedViewCommand(
     if (predicate.length > WindowReplaceMaxPredicateBytes) None else Some(predicate)
   }
 
-  private def cdfRows(spark: SparkSession, source: String, batches: Seq[CdfChangeBatch]): DataFrame =
+  private def cdfRows(
+      spark: SparkSession,
+      source: String,
+      batches: Seq[CdfChangeBatch],
+      resolved: Option[DataFrame] = None
+  ): DataFrame =
     MvProjectionSource.read(
       spark,
       source,
@@ -12064,7 +12111,8 @@ case class RefreshMaterializedViewCommand(
         "readChangeFeed"  -> "true",
         "startingVersion" -> (batches.map(_.startVersionExclusive).min + 1L).toString,
         "endingVersion"   -> batches.map(_.endVersionInclusive).max.toString
-      )
+      ),
+      resolved.getOrElse(spark.table(source))
     )
 
   private def cdfBatchesContainOnlyInserts(spark: SparkSession, batches: Seq[CdfChangeBatch]): Boolean =
@@ -13779,7 +13827,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       reason: String,
       publicPresent: Boolean,
       resolvedDelta: Option[DeltaTableV2],
-      resolvedViewHash: Option[String]
+      resolvedViewHash: Option[String],
+      resolvedProjection: Option[DeltaLog]
   ) {
     def owned: Boolean = publicOwned && dataOwned
   }
@@ -13843,13 +13892,13 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     }
     // Never use properties from a child view or from the backing Delta table.
     // Unknown wrappers, temporary views and missing hashes retain SHOW TBLPROPERTIES.
-    val viewHash =
+    val publicView =
       if (reuseResolution && publicOwned && meta.usesBackingDataTable)
         analyzed.flatMap {
           case SubqueryAlias(_, v: View)
               if !v.isTempView &&
                 v.desc.identifier.catalog.forall(_ == "spark_catalog") =>
-            v.desc.properties.get(QueryHashKey)
+            Some(v)
           case _ => None
         }
       else None
@@ -13870,7 +13919,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       reason,
       publicExists,
       directDelta.filter(_ => publicOwned),
-      viewHash
+      publicView.flatMap(_.desc.properties.get(QueryHashKey)),
+      publicView.filter(MvProjectionSource.isProjection).flatMap(DeltaTableVersion.deltaLogFromPlan)
     )
   }
 

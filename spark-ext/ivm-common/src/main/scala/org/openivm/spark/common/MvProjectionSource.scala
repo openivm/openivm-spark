@@ -61,7 +61,7 @@ object MvProjectionSource {
   def read(spark: SparkSession, source: String, options: Map[String, String]): DataFrame =
     read(spark, source, options, spark.table(source))
 
-  private[common] def read(
+  private[spark] def read(
       spark: SparkSession,
       source: String,
       options: Map[String, String],
