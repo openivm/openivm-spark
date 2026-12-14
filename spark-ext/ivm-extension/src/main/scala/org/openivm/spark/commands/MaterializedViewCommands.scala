@@ -6945,7 +6945,18 @@ case class RefreshMaterializedViewCommand(
         assumeInsertOnly = insertOnlyAggregate ||
           (FeatureGate.windowRunningIncrementalEnabled(spark) &&
             meta.refreshType == RefreshTypeCode.WindowPartition && batchInsertOnly),
-        deltaShape = sourceDeltaShape,
+        // A non-running CDF window compiles a signed program over every source.
+        // Leave the native request at the CREATE shape. Runtime selection, source
+        // binding and rewriting still use each batch's actual changes.
+        deltaShape =
+          if (
+            meta.refreshType == RefreshTypeCode.WindowPartition &&
+            canBindCdf && !FeatureGate.windowRunningIncrementalEnabled(spark) &&
+            FeatureGate.compileClassificationCacheEnabled(spark) &&
+            layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty &&
+            cdfChangeBatches.size == changeBatches.size
+          ) Map.empty
+          else sourceDeltaShape,
         fkRelations = constraintFacts.fkRelations,
         uniqueKeys = constraintFacts.uniqueKeys
       )
