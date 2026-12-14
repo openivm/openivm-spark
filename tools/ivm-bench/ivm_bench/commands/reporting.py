@@ -46,6 +46,7 @@ def served_snapshot(workspace: Workspace, comparison: Comparison, layout: RunLay
         assert etag is not None
         yield public_url(comparison.parquet_name), etag
         return
+    require(etag is None, "Local replay reads disk, not a published blob; omit --etag and IVM_BENCH_SNAPSHOT_ETAG")
     with ParquetServer(layout.parquet(comparison)) as server:
         yield server.url, server.etag
 

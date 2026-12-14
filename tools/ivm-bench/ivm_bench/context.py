@@ -192,4 +192,9 @@ class Workspace:
                                  self.pins.benchmark, self.pins.renderer, self.pins.renderer_image, self.tooling_sha,
                                  pull["number"])
             require(comparison == trusted, "comparison.json does not match this workflow's trusted context")
+        else:
+            require((comparison.benchmark, comparison.renderer, comparison.renderer_image)
+                    == (self.pins.benchmark, self.pins.renderer, self.pins.renderer_image),
+                    "Archived pins do not match this trusted checkout's pins.json; use an independently trusted "
+                    "tooling checkout with matching pins, not a revision selected by the archive")
         return comparison, layout
