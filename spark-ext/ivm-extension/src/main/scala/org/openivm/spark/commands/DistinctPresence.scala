@@ -1,7 +1,9 @@
 package org.openivm.spark.commands
 
+import io.delta.tables.DeltaTable
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan, Union}
 import org.apache.spark.sql.functions.{coalesce, col, count, lit, raise_error, sum, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 
@@ -13,6 +15,84 @@ private[commands] object DistinctPresence {
   val Property                   = "_ivm_distinct_presence"
   val CountColumn                = "openivm_distinct_count"
   val SignColumn                 = "openivm_multiplicity"
+
+  /** A row-local DISTINCT can count signed CDF rows directly. If the target
+    * stores membership only, negative weights need the regular recomputation.
+    */
+  def cdfWrite(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      path: String,
+      counted: Boolean,
+      insertOnly: Boolean,
+      read: String => DataFrame
+  ): Option[() => Unit] = try {
+    val plan = InlineCTE(alwaysInline = true)(query)
+    if (
+      MvDeterminism.varyingExpressions(plan).nonEmpty ||
+      plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+    ) return None
+    val input = AppendOnlyProjection.distinctInput(plan).getOrElse(return None)
+    if (input.exists(_.isInstanceOf[Generate]) || (!counted && !input.exists(_.isInstanceOf[Union]))) return None
+    val names = input.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
+    if (
+      names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
+      !input.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
+    ) return None
+    val target = spark.read.format("delta").load(path)
+    if (counted) {
+      if (!matchesBackingSchema(input.schema, target.schema)) return None
+    } else if (target.schema.fields.map(f => f.name -> f.dataType).toSeq != input.output.map(a => a.name -> a.dataType))
+      return None
+
+    def changes(source: String): DataFrame = {
+      val rows = read(source)
+      val kind = col("_change_type")
+      rows.withColumn(
+        SignColumn,
+        when(kind.isin("insert", "update_postimage"), lit(1))
+          .when(kind.isin("delete", "update_preimage"), lit(-1))
+          .otherwise(raise_error(lit("Unexpected CDF row in DISTINCT refresh")))
+      )
+    }
+    val signed = AppendOnlyProjection
+      .signedProjection(spark, input, sources, requireLosslessInput = false, Some(changes))
+      .getOrElse(return None)
+    val keys = input.output.map(a => quote(a.name))
+    val net = signed
+      .groupBy(keys.map(col): _*)
+      .agg(sum(col(SignColumn)).as(SignColumn))
+      .filter(col(SignColumn).isNull || col(SignColumn) =!= 0)
+    if (counted) Some(() => {
+      val matchKeys = keys.map(k => col(s"v.$k").eqNullSafe(col(s"d.$k"))).reduce(_ && _)
+      val count     = col(s"v.$CountColumn")
+      val change    = col(s"d.$SignColumn")
+      val invalid   = raise_error(lit("Invalid count in CDF DISTINCT refresh"))
+      val next = when(count > 0 && change > -count && change <= lit(Long.MaxValue) - count, count + change)
+        .otherwise(invalid)
+        .cast(LongType)
+      val initial = when(change > 0 && change <= Long.MaxValue, change).otherwise(invalid).cast(LongType)
+      val columns = input.output.map(a => a.name -> col(s"d.${quote(a.name)}")).toMap
+      DeltaTable
+        .forPath(spark, path)
+        .as("v")
+        .merge(net.as("d"), matchKeys)
+        .whenMatched(count > 0 && change === -count)
+        .delete()
+        .whenMatched()
+        .update(Map(CountColumn -> next))
+        .whenNotMatched()
+        .insert(columns + (CountColumn -> initial))
+        .execute()
+    })
+    else if (!insertOnly && !net.filter(col(SignColumn).isNull || col(SignColumn) < 0L).isEmpty) None
+    else
+      Some(() => {
+        val rows = if (insertOnly) signed.drop(SignColumn).distinct() else net.drop(SignColumn)
+        scope(rows, target, "left_anti").write.format("delta").mode("append").save(path)
+      })
+  } catch { case NonFatal(_) => None }
 
   def matchesBackingSchema(visible: StructType, backing: StructType): Boolean = {
     val columns = visible.fields.map(field => field.name -> field.dataType).toSeq

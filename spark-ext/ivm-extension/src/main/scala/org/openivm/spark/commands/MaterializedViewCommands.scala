@@ -7773,6 +7773,34 @@ case class RefreshMaterializedViewCommand(
       }
 
       lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
+      if (
+        ((meta.refreshType == RefreshTypeCode.AggregateGroup && meta.usesBackingDataTable) ||
+          (meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable && AppendOnlyProjection
+            .hasUnionAll(meta.querySql))) &&
+        !meta.queryHasJoin && !distinctPresence && !filteredBackingCascade && meta.lastVersion >= 0L &&
+        spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) &&
+        meta.querySql.toLowerCase(java.util.Locale.ROOT).contains("distinct") &&
+        wrapperResets.isEmpty && cdfAppendAllowed &&
+        changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
+        changedInputs.keySet == meta.sourceTables.toSet && cdfChangeBatches.forall(_.hasBaseline)
+      ) {
+        val direct = profile.timeStep("cdf_distinct_analysis") {
+          DistinctPresence.cdfWrite(
+            spark,
+            originalAnalyzed,
+            meta.sourceTables,
+            meta.location,
+            meta.usesBackingDataTable,
+            batchInsertOnly,
+            s => cdfRows(spark, s, Seq(changedInputs(s)))
+          )
+        }
+        if (direct.nonEmpty) {
+          if (meta.usesBackingDataTable) profile.appendStep("counted_distinct_projection", "direct_cdf", 0L)
+          val step = if (meta.usesBackingDataTable) "cdf_distinct_count_merge" else "cdf_distinct_union_append"
+          return applyBoundedCdf(cdfChangeBatches, step)(direct.get())
+        }
+      }
       lazy val unlockedInputs = {
         val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
         meta.sourceTables.distinct
