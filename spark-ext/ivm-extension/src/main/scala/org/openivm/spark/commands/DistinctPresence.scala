@@ -5,7 +5,9 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Union}
 import org.apache.spark.sql.functions.{coalesce, col, count, lit, raise_error, sum, when}
-import org.apache.spark.sql.types.{LongType, StructType}
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, Metadata, Protocol, RemoveFile}
+import org.apache.spark.sql.types.{LongType, StructType, TimestampType}
+import org.openivm.spark.common.{CdfChangeBatch, DeltaTableVersion, SparkDeltaStatsService}
 
 import scala.util.control.NonFatal
 
@@ -15,6 +17,54 @@ private[commands] object DistinctPresence {
   val Property                   = "_ivm_distinct_presence"
   val CountColumn                = "openivm_distinct_count"
   val SignColumn                 = "openivm_multiplicity"
+
+  // A directly projected timestamp is part of every DISTINCT key. If the
+  // inserts are beyond every prior file, no old multiplicity can change.
+  def disjointInserts(input: LogicalPlan, batch: CdfChangeBatch, properties: Map[String, String]): Boolean = try {
+    val leaves = input.collectLeaves()
+    if (leaves.size != 1) return false
+    val time = leaves.head.output
+      .find(a => a.dataType == TimestampType && input.output.exists(_.exprId == a.exprId))
+      .getOrElse(return false)
+    val log      = DeltaTableVersion.registeredDeltaLogOption(input).getOrElse(return false)
+    val snapshot = log.update()
+    val metadata = snapshot.metadata
+    if (
+      snapshot.version != batch.endVersionInclusive || snapshot.version >= log.checkpointInterval(metadata) ||
+      metadata.configuration.get("delta.columnMapping.mode").exists(_ != "none") ||
+      !CdfCreateSnapshots.trackedAtCreate(
+        properties,
+        batch.baseTable,
+        log.dataPath.toString,
+        metadata.id,
+        batch.startVersionExclusive
+      )
+    ) return false
+    var prevMax  = Long.MinValue
+    var nextMin  = Long.MaxValue
+    var expected = 0L
+    log.getChanges(0L, failOnDataLoss = true).takeWhile(_._1 <= snapshot.version).foreach { case (version, actions) =>
+      if (version != expected) return false
+      expected += 1
+      actions.foreach {
+        case f: AddFile if f.dataChange && f.deletionVector == null =>
+          val stats = SparkDeltaStatsService.fileStat(f)
+          if (stats.numRecords <= 0L || !stats.tightBounds) return false
+          if (version <= batch.startVersionExclusive)
+            prevMax = math.max(prevMax, java.time.Instant.parse(stats.maxValues(time.name)).toEpochMilli)
+          else {
+            if (!stats.nullCount.get(time.name).contains(0L)) return false
+            nextMin = math.min(nextMin, java.time.Instant.parse(stats.minValues(time.name)).toEpochMilli)
+          }
+        case _: AddFile | _: RemoveFile | _: AddCDCFile => return false
+        case _: Metadata | _: Protocol if version > 0L  => return false
+        case _                                          => ()
+      }
+    }
+    // Delta stores millisecond bounds. Allow a full millisecond for truncated maxima.
+    expected == snapshot.version + 1 && prevMax != Long.MinValue && nextMin != Long.MaxValue &&
+      prevMax < nextMin && prevMax + 1L < nextMin
+  } catch { case NonFatal(_) => false }
 
   /** A row-local DISTINCT can count signed CDF rows directly. If the target
     * stores membership only, negative weights need the regular recomputation.
@@ -26,8 +76,9 @@ private[commands] object DistinctPresence {
       path: String,
       counted: Boolean,
       insertOnly: Boolean,
+      disjoint: LogicalPlan => Boolean,
       read: String => DataFrame
-  ): Option[() => Unit] = try {
+  ): Option[(String, () => Unit)] = try {
     val plan  = InlineCTE(alwaysInline = true)(query)
     val input = AppendOnlyProjection.distinctInput(plan).getOrElse(return None)
     if (!counted && !input.exists(_.isInstanceOf[Union])) return None
@@ -40,7 +91,11 @@ private[commands] object DistinctPresence {
     val signed   = NetProjection.signed(spark, input, sources, read).getOrElse(return None)
     val keys     = input.output.map(a => quote(a.name))
     lazy val net = NetProjection.consolidated(signed)
-    if (counted) Some(() => {
+    if (counted && insertOnly && disjoint(input)) Some("cdf_distinct_disjoint_append" -> (() => {
+      val counts = signed.drop(SignColumn).groupBy(keys.map(col): _*).agg(count(lit(1L)).as(CountColumn))
+      counts.write.format("delta").mode("append").save(path)
+    }))
+    else if (counted) Some("cdf_distinct_count_merge" -> (() => {
       val matchKeys = keys.map(k => col(s"v.$k").eqNullSafe(col(s"d.$k"))).reduce(_ && _)
       val count     = col(s"v.$CountColumn")
       val change    = col(s"d.$SignColumn")
@@ -61,13 +116,13 @@ private[commands] object DistinctPresence {
         .whenNotMatched()
         .insert(columns + (CountColumn -> initial))
         .execute()
-    })
+    }))
     else if (!insertOnly && !net.filter(col(SignColumn).isNull || col(SignColumn) < 0L).isEmpty) None
     else
-      Some(() => {
+      Some("cdf_distinct_union_append" -> (() => {
         val rows = if (insertOnly) signed.drop(SignColumn).distinct() else net.drop(SignColumn)
         scope(rows, target, "left_anti").write.format("delta").mode("append").save(path)
-      })
+      }))
   } catch { case NonFatal(_) => None }
 
   def matchesBackingSchema(visible: StructType, backing: StructType): Boolean = {
