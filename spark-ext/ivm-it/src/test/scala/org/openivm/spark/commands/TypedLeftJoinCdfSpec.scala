@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.openivm.spark.common.RefreshProfileCatalog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with CdfMode {
@@ -81,6 +82,33 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     steps.count(_ == "left_join_typed_append_facts") shouldBe 1
     steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
     steps should not contain "generate_refresh_sql.compile"
+  }
+
+  it("replaces all siblings of appended facts when a lookup changes in the same refresh") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE entry_src(k STRING, v INT) USING DELTA")
+    sql("CREATE TABLE price_src(k STRING, p INT) USING DELTA")
+    sql("INSERT INTO entry_src VALUES ('a',1),('a',1),('b',2),(NULL,3)")
+    sql("INSERT INTO price_src VALUES ('a',9),(NULL,5)")
+    sql(s"CREATE MATERIALIZED VIEW entries $policy AS SELECT * FROM entry_src")
+    sql(s"CREATE MATERIALIZED VIEW prices $policy AS SELECT * FROM price_src")
+    val query = "SELECT e.k, e.v, p.p FROM entries e LEFT JOIN prices p ON e.k=p.k"
+    sql(s"CREATE MATERIALIZED VIEW rated $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW rated_copy $policy AS SELECT * FROM rated")
+    def check(): Unit = {
+      Seq("entries", "prices", "rated", "rated_copy").foreach(refreshMv)
+      assertMvCorrect("rated", query)
+      assertMvCorrect("rated_copy", query)
+    }
+    sql("INSERT INTO entry_src VALUES ('a',1), ('c',4), (NULL,3)")
+    sql("INSERT INTO price_src VALUES ('b',6), ('b',6), ('c',7)")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("rated") && r.stepName == "left_join_group_replace") shouldBe 1
+    sql("DELETE FROM price_src WHERE k='b'")
+    sql("INSERT INTO entry_src VALUES ('b',2), ('c',5)")
+    check()
   }
 
   it("repairs every sibling on both sides of a moved lookup key with extra join conditions") {

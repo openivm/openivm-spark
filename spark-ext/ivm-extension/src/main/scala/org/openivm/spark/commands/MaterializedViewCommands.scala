@@ -7089,6 +7089,17 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
+      def overwriteKeySlice(current: DataFrame, filter: String): Unit =
+        if (filter != "false")
+          current
+            .where(filter)
+            .write
+            .format("delta")
+            .mode("overwrite")
+            .option("replaceWhere", filter)
+            .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+            .save(meta.location)
+
       lazy val scratchColumnMapping = DeltaTableVersion.committedColumnMappingMode(spark, meta.location)
       def writeDeltaStage(rows: DataFrame, path: String, overwriteSchema: Boolean = false): Unit = {
         val writer = rows.write.format("delta").mode("overwrite")
@@ -8142,15 +8153,7 @@ case class RefreshMaterializedViewCommand(
             predicate match {
               case Some(filter) =>
                 return applyBoundedCdf(cdfChangeBatches, strategy) {
-                  if (filter != "false")
-                    current
-                      .where(filter)
-                      .write
-                      .format("delta")
-                      .mode("overwrite")
-                      .option("replaceWhere", filter)
-                      .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-                      .save(meta.location)
+                  overwriteKeySlice(current, filter)
                 }
               case None if dateUnion => () // Keep the standard signed projection program.
               case None              =>
@@ -8258,8 +8261,19 @@ case class RefreshMaterializedViewCommand(
           }
           if (repair.isDefined) {
             val plan = repair.get
-            if (plan.targetKey != "openivm_left_key") profile.appendStep("left_join_projected_fact_key", "", 0L)
             plan.probeStep.foreach(step => profile.appendStep(step, "", 0L))
+            val subset = plan.snapshot.flatMap { case (keys, current) =>
+              profile.timeStep("left_join_group_predicate") {
+                hashedKeyPredicate(keys).map(filter => current -> filter)
+              }
+            }
+            if (subset.nonEmpty) {
+              val (current, filter) = subset.get
+              return applyBoundedCdf(cdfChangeBatches, "left_join_group_replace") {
+                overwriteKeySlice(current, filter)
+              }
+            }
+            if (plan.targetKey != "openivm_left_key") profile.appendStep("left_join_projected_fact_key", "", 0L)
             if (plan.appendedFacts) profile.appendStep("left_join_typed_append_facts", "", 0L)
             if (plan.membershipJoins > 0)
               profile.appendStep("left_join_distinct_membership", s"count=${plan.membershipJoins}", 0L)

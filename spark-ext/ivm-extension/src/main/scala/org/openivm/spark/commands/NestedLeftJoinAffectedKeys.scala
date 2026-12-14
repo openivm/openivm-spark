@@ -34,7 +34,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       probeStep: Option[String],
       appendedFacts: Boolean,
       scopedRows: Option[DataFrame],
-      membershipJoins: Int
+      membershipJoins: Int,
+      snapshot: Option[(DataFrame, DataFrame)]
   )
 
   /** A LEFT JOIN against a single DISTINCT equality key returns exactly one
@@ -620,6 +621,17 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           }
       }
       val scopedRows = if (typedReplacement) Some(StreamingDatasetAccess.ofRows(spark, scoped(plan))) else None
+      // A replacement must also cover appended facts. An inserted row can
+      // share its key with any number of preexisting facts, so recompute
+      // the entire current group even if none of its lookups changed.
+      val snapshot =
+        if (
+          appendFact && directLookup && useHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty
+        ) {
+          val added = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
+          val all   = StreamingDatasetAccess.ofRows(spark, rows).union(added).toDF(targetKey.name)
+          Some(all -> StreamingDatasetAccess.ofRows(spark, plan))
+        } else None
       Some(
         Repair(
           baseKey.name,
@@ -629,7 +641,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           combined.map(_._2).orElse(if (directLookup) Some("left_join_direct_lookup_keys") else None),
           appendFact,
           scopedRows,
-          membershipJoins
+          membershipJoins,
+          snapshot
         )
       )
     }
