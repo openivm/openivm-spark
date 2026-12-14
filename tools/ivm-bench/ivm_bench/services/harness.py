@@ -63,11 +63,8 @@ class PairedHarness:
         """This checkout's identity on the engine host: its work directory's host path."""
         return str(self.docker.host_path(self.work))
 
-    def reclaim(self) -> None:
-        """Remove what an earlier, never-cleaned attempt left on this machine, unless one is still live.
-
-        Ownership marker and inventory stay in place until every owned container, network and image is gone.
-        """
+    def _dead_run(self) -> str:
+        """This workspace's last paired run once nothing holds its lock, or "" when it recorded none."""
         mount = self.bench / "mount"
         lock = mount / "paired" / ".lock"
         if lock.is_file():
@@ -77,12 +74,21 @@ class PairedHarness:
                 except BlockingIOError:
                     raise IvmBenchError("A live paired benchmark still holds this machine's workspace", BUSY) from None
         marker = mount / ".paired-owner"
-        if marker.is_file():
-            run = str(read_json_object(marker, 64 << 10).get("ivm_bench_run_id", ""))
-            if len(run) == 32 and all(c in "0123456789abcdef" for c in run):
-                label = f"{RUN_LABEL}={run}"
-                self.docker.discard("container", *self.docker.labelled("container", label))
-                self.docker.discard("network", *self.docker.labelled("network", label))
+        run = str(read_json_object(marker, 64 << 10).get("ivm_bench_run_id", "")) if marker.is_file() else ""
+        return run if re.fullmatch(r"[0-9a-f]{32}", run) else ""
+
+    def reclaim(self) -> None:
+        """Remove what an earlier, never-cleaned attempt left on this machine, unless one is still live.
+
+        Ownership marker and inventory stay in place until every owned container, network and image is gone.
+        """
+        mount = self.bench / "mount"
+        run = self._dead_run()
+        if run:
+            label = f"{RUN_LABEL}={run}"
+            self.docker.discard("container", *self.docker.labelled("container", label))
+            self.docker.discard("network", *self.docker.labelled("network", label))
+        if (mount / ".paired-owner").is_file():
             images = set()
             for owned in (mount / "paired").glob("*/work/owned-images.txt"):
                 images.update(line for line in owned.read_text().split() if re.fullmatch(OWNED_IMAGE, line))
@@ -122,9 +128,15 @@ class PairedHarness:
     def admit(self) -> None:
         """Refuse, before anything is written or removed, while any measurement on this engine may be live.
 
+        A live harness or another workspace's running benchmark refuses; this workspace's own dead run is reclaimed.
         Admission is what entitles the caller to clean up afterwards: a busy caller owns nothing on the engine.
         """
-        require_idle(self.docker)
+        require_idle(self.docker, (HARNESS_WORKLOAD,))
+        own = self._dead_run()
+        running = self.docker.run("container", "ls", "--filter", f"label={RUN_LABEL}",
+                                  "--format", f'{{{{.Label "{RUN_LABEL}"}}}}').split()
+        if any(run != own for run in running):
+            raise IvmBenchError("Another paired measurement is still running on this Docker engine", BUSY)
         self.reclaim()
 
     def measure(self, comparison: Comparison, metadata: RunMetadata, layout: RunLayout) -> None:

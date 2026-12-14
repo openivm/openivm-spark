@@ -31,24 +31,35 @@ def _tokens(header: str | None) -> set[str]:
 
 
 def require_cors(url: str, origin: str, etag: str) -> None:
-    """Fail before the browser does when a page on `origin` could not make its ranged, version-pinned reads."""
-    preflight = Request(url, method="OPTIONS", headers={"Origin": origin, "Access-Control-Request-Method": "GET",
-                                                         "Access-Control-Request-Headers": "range,if-match"})
-    read = Request(url, headers={"Origin": origin, "Range": "bytes=0-3", "If-Match": etag})
+    """Fail before the browser does when a page on `origin` could not make its version-pinned HEAD and ranged reads.
+
+    Each response must let that page read this snapshot's own ETag, not merely expose some ETag header.
+    """
+    def preflight(method: str) -> bool:
+        request = Request(url, method="OPTIONS", headers={"Origin": origin, "Access-Control-Request-Method": method,
+                                                           "Access-Control-Request-Headers": "range,if-match"})
+        with urlopen(request, timeout=30) as response:
+            allowed = _tokens(response.headers.get("Access-Control-Allow-Headers"))
+            return (response.headers.get("Access-Control-Allow-Origin") in (origin, "*")
+                    and bool({method.lower(), "*"} & _tokens(response.headers.get("Access-Control-Allow-Methods")))
+                    and ({"range", "if-match"} <= allowed or "*" in allowed))
+
+    def read(method: str, headers: dict[str, str], status: int, prefix: bytes) -> bool:
+        request = Request(url, method=method, headers={"Origin": origin, "If-Match": etag, **headers})
+        with urlopen(request, timeout=30) as response:
+            return (response.status == status
+                    and response.headers.get("Access-Control-Allow-Origin") in (origin, "*")
+                    and bool({"etag", "*"} & _tokens(response.headers.get("Access-Control-Expose-Headers")))
+                    and canonical_etag(response.headers.get("ETag")) == etag
+                    and response.read(len(prefix) + 1) == prefix)
+
     try:
-        with urlopen(preflight, timeout=30) as response:
-            admitted = (response.headers.get("Access-Control-Allow-Origin") in (origin, "*")
-                        and bool({"get", "*"} & _tokens(response.headers.get("Access-Control-Allow-Methods")))
-                        and ({"range", "if-match"} <= _tokens(response.headers.get("Access-Control-Allow-Headers"))
-                             or "*" in _tokens(response.headers.get("Access-Control-Allow-Headers"))))
-        with urlopen(read, timeout=30) as response:
-            admitted = (admitted and response.status == 206
-                        and response.headers.get("Access-Control-Allow-Origin") in (origin, "*")
-                        and bool({"etag", "*"} & _tokens(response.headers.get("Access-Control-Expose-Headers")))
-                        and response.read(5) == b"PAR1")
+        admitted = (preflight("HEAD") and preflight("GET")
+                    and read("HEAD", {}, 200, b"") and read("GET", {"Range": "bytes=0-3"}, 206, b"PAR1"))
     except (URLError, ConnectionError):
         admitted = False
-    require(admitted, f"A page on {origin} could not read the snapshot's ETag and pinned byte ranges (CORS)")
+    require(admitted, f"A page on {origin} could not HEAD the snapshot, read its ETag {etag} "
+                      "or its pinned byte ranges (CORS)")
 
 
 def png_dimensions(data: bytes) -> tuple[int, int]:

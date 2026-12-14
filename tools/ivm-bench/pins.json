@@ -5,7 +5,7 @@
   },
   "renderer": {
     "repository": "openivm/openivm-site",
-    "commit": "f32cafa4eb5398bb3d1a85e4f31e69e95b913e31"
+    "commit": "c57734eec0a031d4a7f12fc7284b4cec8d427f40"
   },
   "renderer_image": "mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe"
 }

@@ -116,6 +116,8 @@ class Measure:
         scale_option(parser)
 
     def execute(self, args: argparse.Namespace, workspace: Workspace) -> int:
+        # "Re-run failed jobs" skips resolve, so measuring re-checks the live PR before it starts the harness.
+        require_current(workspace)
         layout = measure(workspace, plan(workspace, args.main, args.scale_factor))
         log(f"measurement saved in {layout.measurement}")
         return 0
