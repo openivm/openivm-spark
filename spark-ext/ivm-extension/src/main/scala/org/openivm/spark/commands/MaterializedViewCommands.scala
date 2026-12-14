@@ -7772,6 +7772,78 @@ case class RefreshMaterializedViewCommand(
         if (replaceBatch) return executeFull("replacement_or_unavailable_classifier")
       }
 
+      lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
+      lazy val unlockedInputs = {
+        val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
+        meta.sourceTables.distinct
+          .map(s => s -> deltaPhysicalIdentity(spark, s).get)
+          .filterNot { case (_, id) => locked.contains(id) }
+      }
+
+      def bindInput(source: String, id: (String, String)): BoundedLeftJoinFact =
+        BoundedLeftJoinFact.capture(
+          spark,
+          meta,
+          viewNameStr,
+          source,
+          id,
+          changedInputs.get(source),
+          cdfBatchVerdicts.get(source)
+        )
+
+      // Prove the key directly on the query before compiling a separate
+      // affected-row program for each occurrence of each UNION input.
+      if (
+        meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable &&
+        spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false) &&
+        meta.lastVersion >= 0L && !filteredBackingCascade && cdfAppendAllowed &&
+        changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
+        cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
+      ) {
+        val repair = profile.timeStep("group_projection_affected_keys_analysis") {
+          WindowActiveKeys
+            .projectionGroup(
+              spark,
+              meta.querySql,
+              meta.sourceTables,
+              changedInputs.keySet,
+              unlockedInputs.map { case (source, id) => bindInput(source, id) },
+              source => cdfRows(spark, source, Seq(changedInputs(source)))
+            )
+            .flatMap { case candidate @ (_, rows) =>
+              val target                     = spark.table(sqlIdent(name)).schema
+              def fields(schema: StructType) = schema.fields.map(f => f.name -> f.dataType).toSeq
+              if (fields(rows.schema) == fields(target)) Right(candidate) else Left("target_schema")
+            }
+        }
+        repair match {
+          case Left(reason) => profile.appendStep("group_projection_affected_keys_rejected", reason, 0L)
+          case Right((keys, replacement)) =>
+            val suffix   = UUID.randomUUID().toString.replace("-", "_")
+            val affected = s"openivm_group_keys_$suffix"
+            val current  = s"openivm_group_rows_$suffix"
+            try {
+              keys.createOrReplaceTempView(affected)
+              replacement.createOrReplaceTempView(current)
+              val merge = WindowActiveKeys.keyedReplaceMerge(
+                sqlIdent(name),
+                replacement.schema,
+                keys.schema,
+                s"SELECT * FROM ${quoteCol(current)}",
+                affected,
+                keys.columns.toSeq
+              )
+              profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
+              return applyBoundedCdf(cdfChangeBatches, "group_projection_affected_keys") {
+                spark.sql(merge).collect()
+              }
+            } finally {
+              spark.catalog.dropTempView(current)
+              spark.catalog.dropTempView(affected)
+            }
+        }
+      }
+
       // The preserved key can be a hidden column or an unchanged fact column
       // in the public output. Prove its lineage before the one-commit repair.
       if (
@@ -7796,7 +7868,6 @@ case class RefreshMaterializedViewCommand(
         try {
           val repair = profile.timeStep("left_join_typed_repair_plan") {
             Try {
-              val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
               val target = spark.read.format("delta").load(meta.location).schema
               val physical =
                 if (target.fieldNames.contains("openivm_left_key"))
@@ -7813,22 +7884,9 @@ case class RefreshMaterializedViewCommand(
                 query.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
               ) None
               else {
-                val changed = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
-                val unlocked = meta.sourceTables.distinct
-                  .map(s => s -> deltaPhysicalIdentity(spark, s).get)
-                  .filterNot { case (_, id) => locked.contains(id) }
-                require(unlocked.size <= 1)
-                val fact = unlocked.headOption.map { case (source, id) =>
-                  BoundedLeftJoinFact.capture(
-                    spark,
-                    meta,
-                    viewNameStr,
-                    source,
-                    id,
-                    changed.get(source),
-                    cdfBatchVerdicts.get(source)
-                  )
-                }
+                val changed = changedInputs
+                require(unlockedInputs.size <= 1)
+                val fact = unlockedInputs.headOption.map { case (source, id) => bindInput(source, id) }
                 val derived = NestedLeftJoinAffectedKeys.derive(
                   spark,
                   query,
@@ -9103,31 +9161,6 @@ case class RefreshMaterializedViewCommand(
                 }
               } else None
 
-            val groupProjectionRepair =
-              if (
-                spark.sparkContext.getConf.getBoolean(
-                  "spark.openivm.refresh.groupProjectionAffectedKeys.enabled",
-                  false
-                ) && cdfCurrentDiffMerge && !meta.usesBackingDataTable
-              ) {
-                val result = profile.timeStep("group_projection_affected_keys_analysis") {
-                  WindowActiveKeys
-                    .projectionGroup(
-                      spark,
-                      meta.querySql,
-                      meta.sourceTables,
-                      cdfChangeBatches.map(_.baseTable).toSet
-                    )
-                    .flatMap { case candidate @ (_, replacement) =>
-                      val target                     = spark.table(sqlIdent(mergeTargetId)).schema
-                      def fields(schema: StructType) = schema.fields.map(f => f.name -> f.dataType).toSeq
-                      if (fields(replacement.schema) == fields(target)) Right(candidate) else Left("target_schema")
-                    }
-                }
-                result.left.foreach(reason => profile.appendStep("group_projection_affected_keys_rejected", reason, 0L))
-                result.toOption
-              } else None
-
             val groupedWindowRefresh =
               if (
                 FeatureGate.groupedWindowStateEnabled(spark) && meta.refreshType == RefreshTypeCode.WindowPartition &&
@@ -9184,28 +9217,6 @@ case class RefreshMaterializedViewCommand(
               }
               executeSqlAt(write, if (staged) 1 else 0)
               profile.appendStep("distinct_presence", s"append_only=$batchInsertOnly;staged=$staged", 0L)
-            } else if (groupProjectionRepair.nonEmpty) {
-              val (keys, replacement) = groupProjectionRepair.get
-              val suffix              = UUID.randomUUID().toString.replace("-", "_")
-              val affected            = s"openivm_group_keys_$suffix"
-              val current             = s"openivm_group_rows_$suffix"
-              keys.createOrReplaceTempView(affected)
-              sourceSnapshotTempViews += affected
-              replacement.createOrReplaceTempView(current)
-              sourceSnapshotTempViews += current
-              val merge = WindowActiveKeys.keyedReplaceMerge(
-                sqlIdent(mergeTargetId),
-                spark.table(sqlIdent(mergeTargetId)).schema,
-                keys.schema,
-                s"SELECT * FROM ${quoteCol(current)}",
-                affected,
-                keys.columns.toSeq
-              )
-              withPlanTimeBroadcastDisabled {
-                executeSqlAt(merge, 0, sourceIndex = Some(0), sourceDispatchRule = "group-projection-keyed-replace@1")
-              }
-              cascadeProducedChanges = false
-              profile.appendStep("group_projection_affected_keys", "", 0L)
             } else if (groupedWindowRefresh.nonEmpty) {
               val update = groupedWindowRefresh.get
               val select = update.register(); sourceSnapshotTempViews += update.temporaryView

@@ -89,44 +89,48 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       spark: SparkSession,
       querySql: String,
       sources: Seq[String],
-      changed: Set[String]
+      changed: Set[String],
+      unlocked: => Seq[BoundedLeftJoinFact],
+      readChanges: String => DataFrame
   ): Either[String, (DataFrame, DataFrame)] = try {
-    // Prove the key for all occurrences, including unchanged lookups, so both
-    // UNION arms and nullable join inputs can be restricted before recomputation.
+    // Every occurrence of a changed input must determine the output key.
+    // A fixed lookup can supply payload without coarsening that key.
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
     val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
-    analyzePlan(root, sourceOf, sources, projectionGroup = true).flatMap { plan =>
-      val bySource = plan.arms.groupBy(_.source)
-      val active   = plan.arms.filter(a => changed(a.source))
-      if (active.map(_.source).toSet != changed || bySource.exists(_._2.size != 1)) Left("ambiguous_source_key")
+    analyzePlan(root, sourceOf, changed.toSeq, projectionGroup = true).flatMap { plan =>
+      if (plan.arms.map(_.source).toSet != changed) Left("ambiguous_source_key")
       else {
-        val keys = keysFrame(
-          spark,
-          plan.copy(arms = active),
-          StagingDeltaView.deltaViewName,
-          Set.empty,
-          CdfChangePropagation.SignColumn,
-          CdfChangePropagation.TimestampColumn
-        )
+        if (
+          root.exists(
+            _.expressions
+              .exists(e => SubqueryExpression.hasSubquery(e) || e.exists(FullSourceSnapshot.changesWithoutCommit))
+          )
+        ) return Left("session_or_subquery_expression")
+        // Read both images of changes. Direct Delta inputs have no MV lock,
+        // so bind the replacement and its change feed at the same end version.
+        val direct  = unlocked
+        val current = direct.foldLeft(root)((input, fact) => fact.bind(input, sourceOf))
+        val unbound = direct.iterator.map(_.name).toSet
+        if (unbound.nonEmpty && current.exists(node => sourceOf(node).exists(unbound))) return Left("unbound_source")
+        val keys = plan.arms
+          .map { arm =>
+            val changes = direct.find(_.name == arm.source).flatMap(_.changes).getOrElse(readChanges(arm.source))
+            changes.select(arm.columns.map { case (in, out) => col(quote(in)).as(out) }: _*)
+          }
+          .reduce(_ unionByName _)
+          .distinct()
         val keyPlan  = keys.queryExecution.analyzed
         val resolver = spark.sessionState.conf.resolver
-        def restrict(node: LogicalPlan, mapping: Seq[(String, String)]): LogicalPlan = {
-          val terms = mapping.map { case (source, output) =>
-            val left  = node.output.filter(a => resolver(a.name, source))
-            val right = keyPlan.output.filter(a => resolver(a.name, output))
-            require(left.size == 1 && right.size == 1 && left.head.dataType == right.head.dataType)
-            EqualNullSafe(left.head, right.head): Expression
-          }
-          Join(node, keyPlan, LeftSemi, Some(terms.reduce(And(_, _))), JoinHint.NONE)
+        val terms = plan.keys.map { output =>
+          val left  = root.output.filter(a => resolver(a.name, output))
+          val right = keyPlan.output.filter(a => resolver(a.name, output))
+          require(left.size == 1 && right.size == 1 && left.head.dataType == right.head.dataType)
+          EqualNullSafe(left.head, right.head): Expression
         }
-        def scope(node: LogicalPlan): LogicalPlan = sourceOf(node) match {
-          case Some(source) => restrict(node, bySource(source).head.columns)
-          case None         => node.mapChildren(scope)
-        }
-        // Retain the output check as well. A scoped input is not a substitute
-        // for restricting the rows emitted by each set-operation arm.
-        val replacement = restrict(scope(root), plan.keys.map(key => key -> key))
+        // Restrict the result once. Spark can push the semi join through the
+        // preserved side without duplicating it at every nullable lookup.
+        val replacement = Join(current, keyPlan, LeftSemi, Some(terms.reduce(And(_, _))), JoinHint.NONE)
         Right(keys -> StreamingDatasetAccess.ofRows(spark, replacement))
       }
     }

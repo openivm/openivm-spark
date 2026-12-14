@@ -6,7 +6,6 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projection-affected-keys") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                               -> "true",
-    "spark.openivm.refresh.terminalCurrentDiffMerge.enabled"    -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
 
@@ -45,6 +44,21 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     sql("UPDATE repair_subscription SET name = 'renamed' WHERE subscription = 10")
     refreshMv("repair_resources")
     RefreshProfileCatalog.scanAll(spark).exists(_.stepName == "group_projection_affected_keys") shouldBe true
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.stepName == "group_projection_key_count" && r.detail == "columns=1") shouldBe true
+    assertMvCorrect("repair_resources", query)
+    refreshMv("repair_counts")
+    assertMvCorrect("repair_counts", downstream)
+
+    // The lookup stays fixed. Repair both images of a key move without rewriting
+    // unrelated rows from the same subscription or losing duplicate inventory.
+    sql("UPDATE repair_billing SET k = 6 WHERE k = 1")
+    sql("INSERT INTO repair_inventory VALUES (NULL, 30, 'another'), (6, 10, 'new')")
+    refreshMv("repair_resources")
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("repair_resources"))
+    steps.exists(r => r.stepName == "group_projection_key_count" && r.detail == "columns=2") shouldBe true
+    steps.exists(_.stepName == "generate_refresh_sql.compile") shouldBe false
     assertMvCorrect("repair_resources", query)
     refreshMv("repair_counts")
     assertMvCorrect("repair_counts", downstream)
