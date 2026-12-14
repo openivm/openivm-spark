@@ -29,18 +29,14 @@ import scala.util.control.NonFatal
 private[commands] object UnionRepairKeys extends PredicateHelper {
   def repair(
       spark: SparkSession,
-      physical: String,
+      analyzed: => LogicalPlan,
       sources: Seq[String],
       changed: Set[String],
       facts: => Seq[BoundedLeftJoinFact],
       upstream: Map[String, DataFrame],
       cdf: String => DataFrame
   ): Either[String, (DataFrame, DataFrame)] = try {
-    val plan =
-      if (upstream.nonEmpty)
-        AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, upstream)
-      else None
-    val inlined = InlineCTE(alwaysInline = true)(plan.getOrElse(spark.sql(physical).queryExecution.analyzed))
+    val inlined = InlineCTE(alwaysInline = true)(analyzed)
     val root =
       if (upstream.nonEmpty && inlined.exists(_.isInstanceOf[Union])) WindowActiveKeys.decorrelateLookup(inlined)
       else inlined

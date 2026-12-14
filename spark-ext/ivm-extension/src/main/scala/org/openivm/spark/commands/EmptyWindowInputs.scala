@@ -18,6 +18,7 @@ private[commands] object EmptyWindowInputs extends PredicateHelper with org.apac
   def unchanged(
       spark: SparkSession,
       meta: MvMetadata,
+      analyzed: => LogicalPlan,
       fact: String => BoundedLeftJoinFact
   ): Boolean = try {
     val target = DeltaTableVersion.deltaLogOption(spark, meta.location).get.update()
@@ -37,7 +38,7 @@ private[commands] object EmptyWindowInputs extends PredicateHelper with org.apac
       CdfCreateSnapshots.verifyRead(old, meta.name.table, meta.location, target.metadata.id, meta.lastVersion)
       if (!old.isEmpty) return false
     }
-    val plan = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
+    val plan = InlineCTE(alwaysInline = true)(analyzed)
     if (
       !plan.exists(_.isInstanceOf[Union]) || !plan.exists(_.isInstanceOf[Window]) ||
       plan.exists(n => !n.expressions.forall(AppendOnlyProjection.rowLocal))

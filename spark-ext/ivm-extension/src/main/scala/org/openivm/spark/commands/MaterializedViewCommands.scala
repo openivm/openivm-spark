@@ -7794,17 +7794,21 @@ case class RefreshMaterializedViewCommand(
 
       // The CDF can contain retractions even when the projected bag only grows.
       lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
-      // Signed projection replaces every source leaf with the bounded feed.
-      // Reuse the schema binding for that analysis only. A raw Delta source
-      // still reads by name and version range, never from a cached snapshot.
+      // Reuse resolved schema inputs for analysis only. A direct Delta source
+      // is never a locked dependency: replace every such leaf with its bounded
+      // change feed or its verified end-version snapshot before reading it.
       lazy val projectionInputs = currentSourceRelations.filter { case (source, df) =>
         lockedInputs.contains(source) || !df.queryExecution.analyzed.exists(_.isInstanceOf[View])
       }
+      def analyzeForRepair(sql: String): LogicalPlan = {
+        val known =
+          if (canBindCdf && projectionInputs.nonEmpty && !SparkTimeTravelSql.hasSnapshotPin(sql))
+            AppendOnlyProjection.analyzeWithResolvedSources(spark, sql, projectionInputs)
+          else None
+        known.getOrElse(spark.sql(sql).queryExecution.analyzed)
+      }
       lazy val signedPlan =
-        if (canBindCdf && projectionInputs.nonEmpty && projectionInputs.size > lockedInputs.size)
-          AppendOnlyProjection
-            .analyzeWithResolvedSources(spark, meta.querySql, projectionInputs)
-            .getOrElse(originalAnalyzed)
+        if (canBindCdf && projectionInputs.size > lockedInputs.size) analyzeForRepair(meta.querySql)
         else originalAnalyzed
       def changedRows(source: String): DataFrame =
         cdfRows(spark, source, Seq(changedInputs(source)), if (canBindCdf) projectionInputs.get(source) else None)
@@ -7972,7 +7976,8 @@ case class RefreshMaterializedViewCommand(
           source,
           id,
           changedInputs.get(source),
-          cdfBatchVerdicts.get(source)
+          cdfBatchVerdicts.get(source),
+          projectionInputs.get(source)
         )
 
       if (
@@ -7983,7 +7988,7 @@ case class RefreshMaterializedViewCommand(
         changedInputs.size == changeBatches.size && cdfChangeBatches.forall(_.hasBaseline) &&
         profile.timeStep("window_empty_input_probe") {
           lazy val identities = unlockedInputs.toMap
-          EmptyWindowInputs.unchanged(spark, meta, source => bindInput(source, identities(source)))
+          EmptyWindowInputs.unchanged(spark, meta, signedPlan, source => bindInput(source, identities(source)))
         }
       ) return applyBoundedCdf(cdfChangeBatches, "window_empty_input_skip") { () }
 
@@ -8056,8 +8061,8 @@ case class RefreshMaterializedViewCommand(
             if (keyedFeed || groupedWindow || unionLookup || dateUnion)
               UnionRepairKeys.repair(
                 spark,
-                if ((keyedFeed && !meta.usesBackingDataTable) || dateUnion) meta.querySql
-                else meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty),
+                if ((keyedFeed && !meta.usesBackingDataTable) || dateUnion) signedPlan
+                else analyzeForRepair(meta.properties(SparkExpressionPrepass.RestoredInitialLoadProperty)),
                 meta.sourceTables,
                 changedInputs.keySet,
                 if ((keyedFeed && feedRepairAllowed) || dateUnion) Nil else direct(),

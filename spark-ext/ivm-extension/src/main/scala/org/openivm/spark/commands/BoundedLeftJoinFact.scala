@@ -49,9 +49,14 @@ private[commands] object BoundedLeftJoinFact {
       source: String,
       identity: (String, String),
       batch: Option[CdfChangeBatch],
-      verdict: Option[BatchVerdict]
+      verdict: Option[BatchVerdict],
+      resolved: Option[DataFrame] = None
   ): BoundedLeftJoinFact = {
-    val log     = DeltaTableVersion.registeredDeltaLogOption(spark, source).get
+    val log = resolved
+      .fold(DeltaTableVersion.registeredDeltaLogOption(spark, source)) { df =>
+        DeltaTableVersion.registeredDeltaLogOption(df.queryExecution.analyzed)
+      }
+      .get
     val current = log.update()
     val path    = log.dataPath.toString
     val id      = current.metadata.id
