@@ -80,7 +80,24 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     val clocks = spark.table("running_ranges").select("as_of").distinct().collect()
     assert(clocks.length == 1 && clocks.head.getTimestamp(0).after(before))
     assertMvCorrect("live_ranges", input)
-    val phases = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split('.').last == "running_ranges")
-    assert(phases.exists(_.stepName == "range_input_groups_apply"))
+    def steps(name: String): Int =
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .count(r => r.viewName.split('.').last == "running_ranges" && r.stepName == name)
+    val applied = steps("range_input_groups_apply")
+    assert(applied == 1)
+
+    sql("INSERT OVERWRITE TABLE segments_live VALUES ('a',4,7), ('b',3,5)")
+    refreshMv("running_ranges")
+    refreshMv("live_ranges")
+    assertMvCorrect("live_ranges", input)
+    assert(steps("range_input_groups_rebaseline") == 1)
+    assert(steps("range_input_groups_apply") == applied)
+
+    sql("INSERT INTO segments_live VALUES ('b',6,8)")
+    refreshMv("running_ranges")
+    refreshMv("live_ranges")
+    assertMvCorrect("live_ranges", input)
+    assert(steps("range_input_groups_apply") == applied + 1)
   }
 }

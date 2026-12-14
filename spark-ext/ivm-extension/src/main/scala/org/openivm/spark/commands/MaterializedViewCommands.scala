@@ -6938,12 +6938,14 @@ case class RefreshMaterializedViewCommand(
       // FULL_REFRESH at CREATE.
       lazy val replaceBatch: Boolean =
         hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
-      lazy val cdfAppendAllowed =
+      lazy val cdfStateAllowed =
         !forcedFull && !initializingPolicy && policyChange.isEmpty &&
           propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
-          cdfRebaselineReasons.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+          layoutBatches.isEmpty &&
           preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
           !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && CdfChangePropagation.tableHasCdf(spark, sqlIdent(name))
+
+      lazy val cdfAppendAllowed = cdfRebaselineReasons.isEmpty && stateLag.isEmpty && cdfStateAllowed
 
       lazy val cdfAppendEligible = batchInsertOnly && cdfAppendAllowed
 
@@ -7086,6 +7088,8 @@ case class RefreshMaterializedViewCommand(
               )
           }
         }
+        lazy val fullRefreshRows = spark.sql(fullRefreshSql)
+        lazy val fullRefreshPlan = fullRefreshRows.queryExecution.analyzed
         val datedQuery =
           if (
             !forcedFull && !initializingPolicy && meta.refreshType == RefreshTypeCode.FullRefresh &&
@@ -7097,7 +7101,7 @@ case class RefreshMaterializedViewCommand(
             spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false)
           )
             Try {
-              val query = spark.sql(fullRefreshSql).queryExecution.analyzed
+              val query = fullRefreshPlan
               val date  = AppendOnlyProjection.dateSnapshot(spark, query)
               AppendOnlyProjection
                 .dateFilteredPlan(spark, query, meta.sourceTables.head, date)
@@ -7187,8 +7191,9 @@ case class RefreshMaterializedViewCommand(
               MvCommandHelper.fullRefreshReplaceWhereWriterLog(meta.location, fullRefreshSql)
             )
           )
-        var stmtCounter = 0
-        var journalPath = Option.empty[String]
+        var stmtCounter     = 0
+        var journalPath     = Option.empty[String]
+        var rangeRebaseline = Option.empty[RangeAggregateState.Prepared]
         try {
           // The signed view-delta of this recompute. Produced for THIS view,
           // not merely for cascade propagation: a FULL_REFRESH MV that
@@ -7229,17 +7234,21 @@ case class RefreshMaterializedViewCommand(
           val cascadePath = s"$warehouse/_ivm/view_deltas/$safeMvName/${UUID.randomUUID()}"
           fullSourceSnapshot =
             if (forcedFull)
-              FullSourceSnapshot.capture(spark, meta.sourceTables, spark.sql(fullRefreshSql).queryExecution.analyzed)
+              FullSourceSnapshot.capture(spark, meta.sourceTables, fullRefreshPlan)
             else None
-          val checkClock = meta.properties.contains(StatementClockProjection.Property) &&
-            meta.refreshType == RefreshTypeCode.FullRefresh && cdfAppendAllowed &&
-            !staticSettingsChanged && wrapperResets.isEmpty && lockedUpstreams.nonEmpty &&
-            lockedUpstreams.size == meta.sourceTables.distinct.size
+          val canSeed = meta.refreshType == RefreshTypeCode.FullRefresh &&
+            !staticSettingsChanged && wrapperResets.isEmpty && cdfStateAllowed
+          val checkClock = canSeed && lockedUpstreams.nonEmpty &&
+            lockedUpstreams.size == meta.sourceTables.distinct.size && StatementClockProjection.candidate(
+              fullRefreshPlan
+            )
+          val checkSet   = canSeed && RollingSetAppend.candidate(spark, fullRefreshPlan)
+          val checkRange = canSeed && meta.properties.contains(RangeAggregateState.Property)
           val baseline =
             if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
-              Some(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql))
-            else if (datedQuery.isDefined || checkClock || meta.properties.contains(RollingSetAppend.Property))
-              Try(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshSql)).toOption
+              Some(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshPlan))
+            else if (datedQuery.isDefined || checkClock || checkSet || checkRange)
+              Try(RefreshPolicyTransition.baseline(spark, meta, freshSchemas, executionPins, fullRefreshPlan)).toOption
             else None
           if (checkClock) {
             val locked = lockedUpstreams.map(dep => dep.deltaLogDataPath -> dep.deltaTableMetadataId).toSet
@@ -7249,10 +7258,16 @@ case class RefreshMaterializedViewCommand(
                 .filter(_.snapshot.sources.map(s => s.path -> s.tableId).toSet == locked)
             }
           }
-          if (meta.properties.contains(RollingSetAppend.Property) && cdfAppendAllowed)
+          if (checkSet)
             calendarSet = baseline.flatMap(b =>
               RollingSetAppend.capture(spark, meta.querySql, b.rows.queryExecution.analyzed, b.capture)
             )
+          if (checkRange)
+            rangeRebaseline = baseline.flatMap { pinned =>
+              profile.timeStep("range_input_groups_rebaseline") {
+                RangeAggregateState.attempt(spark, meta.location, fullRefreshPlan, pinned.capture, None, Nil)
+              }
+            }
           policyBaselineProperties = baseline.map(_.properties).getOrElse {
             if (forcedFull && propagation.requiresDmlInterception)
               MvMetadata.changeWatermarkProperties(changeBatches.collect { case b: StagingChangeBatch =>
@@ -7260,6 +7275,7 @@ case class RefreshMaterializedViewCommand(
               }.toMap)
             else Map.empty
           }
+          policyBaselineProperties ++= rangeRebaseline.map(update => RangeAggregateState.Property -> update.stamp)
           policyBaselineProperties ++= staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
@@ -7307,9 +7323,12 @@ case class RefreshMaterializedViewCommand(
                             s"action_id=$qOrder:${attempt - 1}:statement;origin_class=executor_helper;credit_ns=0"
                         ) {
                           withPlanTimeBroadcastDisabled {
-                            val fresh = baseline.map(_.rows).getOrElse(spark.sql(fullRefreshSql))
+                            val fresh =
+                              rangeRebaseline.map(_.rows).orElse(baseline.map(_.rows)).getOrElse(fullRefreshRows)
                             val reused =
-                              if (changeBatches.size == cdfChangeBatches.size)
+                              if (
+                                statementClock.nonEmpty && cdfAppendAllowed && changeBatches.size == cdfChangeBatches.size
+                              )
                                 statementClock.flatMap(_.prior(spark, meta, fresh, cdfChangeBatches))
                               else None
                             rewrittenClock = statementClock
@@ -7497,6 +7516,8 @@ case class RefreshMaterializedViewCommand(
               finalizeRefresh(meta)
             }
           }
+          rangeRebaseline.foreach(_ => RangeAggregateState.retireStored(spark, meta))
+          rangeRebaseline = None
           // Full success: identity gate passed, cascade + markConsumed + metadata
           // commit all succeeded -> clear the write-ahead guard.
           clearPinnedGuardOnSuccess()
@@ -7539,7 +7560,7 @@ case class RefreshMaterializedViewCommand(
               s"Full refresh of '${sqlIdent(name)}' failed: ${t.getMessage}\nAssembled SQL:\n$sqlSnippet",
               t
             )
-        }
+        } finally rangeRebaseline.foreach(_.discardIfUnpublished(meta))
         Seq.empty
       }
       if (
@@ -7616,18 +7637,7 @@ case class RefreshMaterializedViewCommand(
             return result
           } catch {
             case NonFatal(e) =>
-              // A failure in post-commit telemetry must not delete published state.
-              if (
-                Try(
-                  MvCatalog
-                    .lookupStored(spark, name)
-                    .exists(
-                      _.properties
-                        .get(RangeAggregateState.Property)
-                        .contains(update.stamp)
-                    )
-                ).toOption.contains(false)
-              ) update.discard()
+              update.discardIfUnpublished(meta)
               throw e
           }
         }

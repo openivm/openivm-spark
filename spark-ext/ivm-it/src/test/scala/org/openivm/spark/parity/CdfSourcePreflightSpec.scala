@@ -1,6 +1,6 @@
 package org.openivm.spark.parity
 
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.delta.actions.AddFile
 import org.openivm.spark.common.{
   CdfChangeAvailability,
@@ -19,6 +19,31 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") with CdfMode {
 
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
+
+  it("does not use an append verdict from a copied Delta log with the same table ID and version") {
+    sql("CREATE TABLE cpsp_original (k INT) USING DELTA")
+    sql("INSERT INTO cpsp_original VALUES (1), (2)")
+    val log      = DeltaTableVersion.deltaLogOption(spark, "cpsp_original").get
+    val snapshot = log.update()
+    val copy     = new Path(log.dataPath.getParent, "cpsp_log_copy")
+    val conf     = log.newDeltaHadoopConf()
+    val fs       = copy.getFileSystem(conf)
+    FileUtil.copy(fs, log.dataPath, fs, copy, false, conf) shouldBe true
+
+    sql("INSERT INTO cpsp_original VALUES (3)")
+    sql(s"DELETE FROM delta.`$copy` WHERE k = 1")
+    val copied = DeltaTableVersion.deltaLogOption(spark, copy.toString).get.update()
+    copied.metadata.id shouldBe snapshot.metadata.id
+    copied.version shouldBe log.update().version
+
+    val append   = CdfChangeBatch("cpsp_original", snapshot.version, copied.version)
+    val deletion = append.copy(baseTable = copy.toString)
+    CdfChangeAvailability.check(spark, Seq(append), proveAppend = true).appends.keySet shouldBe Set("cpsp_original")
+    val checked = CdfChangeAvailability.check(spark, Seq(deletion), proveAppend = true)
+    checked.reasons shouldBe empty
+    checked.appends shouldBe empty
+    DeltaCommitClassifier.classify(spark, copy.toString, snapshot.version) shouldBe BatchVerdict.Mutating
+  }
 
   it("preserves source availability results and propagates invalid source failures") {
     sql("CREATE TABLE cpsp_a (k INT, v INT) USING DELTA")

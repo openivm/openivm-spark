@@ -27,7 +27,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 import org.apache.spark.sql.functions.{array, col, explode, lit, raise_error, struct, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ByteType, DataType, DecimalType, IntegerType, LongType, ShortType, StringType}
-import org.openivm.spark.common.{CdfChangeBatch, MvMetadata, MvProjectionSource}
+import org.openivm.spark.common.{CdfChangeBatch, MvCatalog, MvMetadata, MvProjectionSource}
 import org.openivm.spark.commands.CdfCreateSnapshots.{Captured, Source}
 
 /** Keep the additive inputs to a range sweep. The final window, grid, lookups
@@ -272,6 +272,14 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     def stamp: String     = next.encode
     def committed(): Unit = previous.foreach(retire(rows.sparkSession, location, _))
     def discard(): Unit   = retire(rows.sparkSession, location, next)
+
+    def discardIfUnpublished(meta: MvMetadata): Unit = {
+      // Publication may have succeeded before a later cleanup or telemetry failure.
+      val published = scala.util.Try {
+        MvCatalog.lookupStored(rows.sparkSession, meta.name).exists(_.properties.get(Property).contains(stamp))
+      }
+      if (published.toOption.contains(false)) discard()
+    }
   }
 
   def candidate(query: LogicalPlan): Boolean =

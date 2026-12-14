@@ -216,12 +216,12 @@ object CdfChangeAvailability {
           val missing = checkFiles()
           if (missing.isEmpty) {
             val tableId = snapshot.metadata.id
-            DeltaCommitSummaries.rememberChecked(tableId, range)
+            DeltaCommitSummaries.rememberChecked(deltaLog, tableId, range)
             val proof =
               if (
                 proveAppend && snapshot.version == endVersionInclusive && metadataChanges.isEmpty &&
                 !range.exists(_._2.exists(_.isInstanceOf[Protocol])) &&
-                DeltaCommitSummaries.verifiedAppend(tableId, first, endVersionInclusive)
+                DeltaCommitSummaries.verifiedAppend(deltaLog, tableId, first, endVersionInclusive)
               )
                 Some(ProvenAppend(deltaLog.dataPath.toString, tableId))
               else None
