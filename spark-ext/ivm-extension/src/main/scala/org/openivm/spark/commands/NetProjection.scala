@@ -4,7 +4,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
-import org.apache.spark.sql.functions.{col, coalesce, count, lit, max, min, raise_error, sum, when}
+import org.apache.spark.sql.functions.{col, coalesce, count, first, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.LongType
 import org.openivm.spark.common.DeltaCommitClassifier
@@ -21,12 +21,15 @@ private[commands] object NetProjection {
       spark: SparkSession,
       input: LogicalPlan,
       sources: Seq[String],
-      read: String => DataFrame
+      read: String => DataFrame,
+      exactFloats: Boolean = false
   ): Option[DataFrame] = {
     val names = input.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
     if (
       names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
-      !input.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType)) ||
+      !input.output.forall(a =>
+        if (exactFloats) CdfNetChangeGrouping.supports(a.dataType) else CdfNetChangeGrouping.lossless(a.dataType)
+      ) ||
       input.exists(_.isInstanceOf[Generate]) ||
       MvDeterminism.varyingExpressions(input).nonEmpty ||
       input.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
@@ -47,9 +50,19 @@ private[commands] object NetProjection {
   }
 
   def consolidated(rows: DataFrame): DataFrame = {
-    val keys   = rows.columns.filterNot(_ == SignColumn).toSeq.map(k => col(quote(k)))
+    val fields = rows.schema.fields.toSeq.filterNot(_.name == SignColumn)
     val weight = coalesce(sum(col(SignColumn)), raise_error(lit("Invalid net row count")))
-    rows.groupBy(keys: _*).agg(weight.as(SignColumn)).filter(col(SignColumn) =!= 0)
+    // SQL grouping equates the signs of zero and normalizes NaN payloads.
+    // Group on the raw bits and keep one original value per exact group.
+    val floats = fields.filterNot(f => CdfNetChangeGrouping.lossless(f.dataType))
+    val keys = fields.zipWithIndex.map { case (field, i) =>
+      val key = CdfNetChangeGrouping.key(field)
+      if (CdfNetChangeGrouping.lossless(field.dataType)) key else key.as(s"openivm_float_bits_$i")
+    }
+    val representatives = floats.map(f => first(col(quote(f.name))).as(f.name))
+    val net = rows.groupBy(keys: _*).agg(weight.as(SignColumn), representatives: _*).filter(col(SignColumn) =!= 0)
+    if (floats.isEmpty) net
+    else net.select((fields.map(f => col(quote(f.name))) :+ col(SignColumn)): _*)
   }
 
   def changes(
@@ -63,7 +76,7 @@ private[commands] object NetProjection {
     val target = spark.read.format("delta").load(path)
     if (target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType))
       None
-    else signed(spark, plan, Seq(source), _ => read).map(consolidated)
+    else signed(spark, plan, Seq(source), _ => read, exactFloats = true).map(consolidated)
   } catch { case NonFatal(_) => None }
 
   // Spark's EXCEPT ALL generator. Avoid materializing an array of row indices.
@@ -90,29 +103,39 @@ private[commands] object NetProjection {
         inserts.write.format("delta").mode("append").save(path)
       else {
         val old = spark.read.format("delta").option("versionAsOf", version).load(path)
-        bounded(net.drop(SignColumn), stats.getLong(2)) match {
-          case Some(filter) =>
-            // Read every old row in the selected buckets. Add the signed changes
-            // and expand the new multiplicity of each *exact* projected row.
-            val prior = old.where(filter).withColumn(SignColumn, lit(1L))
-            val next  = consolidated(prior.unionByName(net))
-            val checked = next.where(
+        def affected(keys: DataFrame): DataFrame = {
+          val matches =
+            old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
+          old.as("t").join(keys.as("d"), matches, "left_semi")
+        }
+        def replacement(current: DataFrame): DataFrame = {
+          val next = consolidated(current.withColumn(SignColumn, lit(1L)).unionByName(net))
+          expand(
+            next.where(
               when(weight > 0 && weight <= Long.MaxValue, lit(true))
                 .otherwise(raise_error(lit("Invalid signed projection multiplicity")))
             )
-            expand(checked).write
+          )
+        }
+        bounded(net.drop(SignColumn), stats.getLong(2)) match {
+          case Some(filter) =>
+            replacement(old.where(filter)).write
               .format("delta")
               .mode("overwrite")
               .option("replaceWhere", filter)
               .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
               .save(path)
+          case None if old.schema.fields.exists(f => !CdfNetChangeGrouping.lossless(f.dataType)) =>
+            // A SQL match can include both signs of zero. Replace every row in
+            // the affected SQL groups, with multiplicities computed by bits.
+            val keys    = net.drop(SignColumn).distinct()
+            val current = affected(keys)
+            WindowActiveKeys.replaceKeys(target, keys, replacement(current))
           case None =>
             // Wide change sets stay relational.
-            val neg  = net.filter(weight < 0).withColumn(SignColumn, -weight)
-            val keys = neg.drop(SignColumn)
-            val matches =
-              old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
-            val survivors = old.as("t").join(keys.as("d"), matches, "left_semi").exceptAll(expand(neg))
+            val neg       = net.filter(weight < 0).withColumn(SignColumn, -weight)
+            val keys      = neg.drop(SignColumn)
+            val survivors = affected(keys).exceptAll(expand(neg))
             WindowActiveKeys.replaceKeys(target, keys, survivors.union(inserts))
         }
       }
