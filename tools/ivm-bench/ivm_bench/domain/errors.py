@@ -12,3 +12,12 @@ class IvmBenchError(Exception):
 def require(condition: object, message: str) -> None:
     if not condition:
         raise IvmBenchError(message)
+
+
+class Ineligible(IvmBenchError):
+    """The PR or this attempt is no longer current: later stages must not act, and delivery is skipped."""
+
+
+def require_eligible(condition: object, message: str) -> None:
+    if not condition:
+        raise Ineligible(message)

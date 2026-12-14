@@ -5,7 +5,7 @@ import re
 from ivm_bench.adapters.github import GitHubApi
 from ivm_bench.context import ActionsContext
 from ivm_bench.domain.comparison import SOURCE_REPO
-from ivm_bench.domain.errors import IvmBenchError, require
+from ivm_bench.domain.errors import IvmBenchError, require, require_eligible
 from ivm_bench.services.markdown import COMMENT_LIMIT, MARKER
 
 BOT = "github-actions[bot]"
@@ -36,18 +36,18 @@ class CommentDelivery:
     def require_current(self) -> None:
         """This attempt still measures the open, ready PR's head, and no newer run for that head exists."""
         info = self.api.get(f"pulls/{self.pr}")
-        require((info["state"], info["draft"], info["base"]["ref"], info["head"]["repo"]["full_name"],
-                 info["head"]["sha"]) == ("open", False, "main", SOURCE_REPO, self.head),
-                "The PR is closed or a draft, no longer targets main, or its head was superseded")
+        require_eligible((info["state"], info["draft"], info["base"]["ref"], info["head"]["repo"]["full_name"],
+                          info["head"]["sha"]) == ("open", False, "main", SOURCE_REPO, self.head),
+                         "The PR is closed or a draft, no longer targets main, or its head was superseded")
         identity = self.api.get(f"actions/runs/{self.run}")
-        require((identity["event"], identity["head_sha"], identity["run_attempt"])
-                == ("pull_request", self.head, self.attempt),
-                "Workflow execution is not the current attempt for this PR head")
+        require_eligible((identity["event"], identity["head_sha"], identity["run_attempt"])
+                         == ("pull_request", self.head, self.attempt),
+                         "Workflow execution is not the current attempt for this PR head")
         runs = self.api.get_all(f"actions/workflows/{identity['workflow_id']}/runs"
                                 f"?event=pull_request&head_sha={self.head}&per_page=100", "workflow_runs")
-        require(not any(item["id"] > self.run and item["head_branch"] == info["head"]["ref"]
-                        and item["display_title"].startswith(MEASURING) for item in runs),
-                "A newer workflow run exists for this PR head")
+        require_eligible(not any(item["id"] > self.run and item["head_branch"] == info["head"]["ref"]
+                                 and item["display_title"].startswith(MEASURING) for item in runs),
+                         "A newer workflow run exists for this PR head")
 
     def deliver(self, body: str, measured_attempt: int) -> str:
         require(1 <= measured_attempt <= self.attempt and stamp(body) == (self.run, measured_attempt, self.head),

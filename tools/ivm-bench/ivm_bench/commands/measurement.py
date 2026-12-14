@@ -2,6 +2,7 @@
 
 import argparse
 import time
+from functools import partial
 
 from ivm_bench.adapters.docker import Docker
 from ivm_bench.cli import CommandRegistry, comparison_option, log, main_option, scale_option
@@ -73,7 +74,9 @@ def measure(workspace: Workspace, comparison: Comparison) -> RunLayout:
         if workspace.actions:
             workspace.actions.output("comparison", comparison.id)
         try:
-            harness.measure(comparison, metadata(workspace), layout)
+            # In CI a measurement, re-runs included, stops once its PR is closed, drafted, retargeted or superseded.
+            still_current = partial(require_current, workspace) if workspace.actions else None
+            harness.measure(comparison, metadata(workspace), layout, still_current)
         except BaseException:
             try:
                 harness.cleanup(comparison.id)

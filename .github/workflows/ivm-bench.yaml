@@ -21,6 +21,7 @@ on:
 concurrency:
   # A title or body edit gets its own group, so it neither runs nor cancels an active measurement.
   # A rerun gets its own group too and cancels nothing: only a fresh PR event may supersede a measurement.
+  # Every measurement, reruns included, re-checks the live PR every two minutes and stops once it is no longer current.
   # Closing, draft conversion, a retarget or a new head joins the PR's group and cancels it.
   group: >-
     ${{ github.run_attempt != '1' && format('ivm-bench-rerun-{0}', github.run_id) ||
@@ -53,6 +54,7 @@ jobs:
       pull-requests: read
     outputs:
       main: ${{ steps.resolve.outputs.main }}
+      eligible: ${{ steps.resolve.outputs.eligible }}
     steps:
       - &checkout
         name: Checkout the exact head, never a merge commit
@@ -81,6 +83,7 @@ jobs:
       IVM_BENCH_MAIN_SHA: ${{ needs.resolve.outputs.main }}
     outputs:
       comparison: ${{ steps.measure.outputs.comparison }}
+      eligible: ${{ steps.measure.outputs.eligible }}
     steps:
       - *checkout
       - *tooling
@@ -155,6 +158,7 @@ jobs:
     env: *comparison
     outputs:
       etag: ${{ steps.publish.outputs.etag }}
+      eligible: ${{ steps.publish.outputs.eligible }}
     steps:
       - *checkout
       - *tooling
@@ -207,6 +211,8 @@ jobs:
     container: *devcontainer
     permissions: *read-state
     env: *published
+    outputs:
+      eligible: ${{ steps.publish.outputs.eligible }}
     steps:
       - *checkout
       - *tooling
@@ -218,7 +224,8 @@ jobs:
         with:
           name: ivm-bench-exports-${{ needs.measure.outputs.comparison }}
           path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/exports
-      - name: Publish immutable, attempt-specific PNGs
+      - id: publish
+        name: Publish immutable, attempt-specific PNGs
         env:
           BASE64_ENV: ${{ secrets.BASE64_ENV }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -231,14 +238,19 @@ jobs:
       github.event.action != 'closed' &&
       (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
       'ivm-bench report delivery' || 'ivm-bench report delivery (not measured)' }}
+    # A stage that found its PR no longer current outputs eligible=false, and delivery is skipped;
+    # any other upstream failure still runs delivery, which fails red.
     if: >-
       always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
       github.repository == 'openivm/openivm-spark' && github.event.pull_request.base.ref == 'main' &&
       !github.event.pull_request.draft && github.event.action != 'closed' &&
-      (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
+      (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
+      needs.resolve.outputs.eligible != 'false' && needs.measure.outputs.eligible != 'false' &&
+      needs.snapshot.outputs.eligible != 'false' && needs.images.outputs.eligible != 'false'
     needs: [resolve, measure, report, snapshot, render, images]
     concurrency:
-      group: ivm-bench-comment-${{ github.event.pull_request.number }}
+      # Per head: a stale attempt never shares, and so never evicts, the current head's pending delivery.
+      group: ivm-bench-comment-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30

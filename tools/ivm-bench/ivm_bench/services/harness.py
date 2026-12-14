@@ -7,7 +7,8 @@ import re
 import shutil
 import signal
 import socket
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +21,7 @@ from ivm_bench.cli import log
 from ivm_bench.context import RunLayout
 from ivm_bench.domain.comparison import SOURCE_REPO, Comparison
 from ivm_bench.domain.documents import file_sha256, json_object, read_bounded, read_json_object
-from ivm_bench.domain.errors import BUSY, IvmBenchError, require
+from ivm_bench.domain.errors import BUSY, Ineligible, IvmBenchError, require
 from ivm_bench.services.engine import HARNESS as HARNESS_WORKLOAD
 from ivm_bench.services.engine import RUN_LABEL, require_idle
 
@@ -29,6 +30,8 @@ STAGES = {"build", "inputs", "warmup", "main", "pr", "verify", "convert"}
 OWNED_IMAGE = r"spark-openivm-build-[a-z0-9-]+:[a-z0-9._-]+"
 # The checkout that started a harness container; cleanup removes only its own.
 OWNER = "org.openivm.ivm-bench.owner"
+# How often a CI measurement re-checks that its PR is still current.
+LIVENESS_S = 120.0
 
 
 @dataclass(frozen=True)
@@ -125,6 +128,50 @@ class PairedHarness:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
+    def _stop(self, name: str) -> bool:
+        try:
+            return self.docker.call("kill", "--signal", "TERM", name, timeout=60) == 0
+        except IvmBenchError:
+            return False
+
+    @contextmanager
+    def _watchdog(self, name: str, still_current: Callable[[], None] | None) -> Iterator[None]:
+        """Stop the harness once its PR is definitively no longer current; a failed check never stops it."""
+        if still_current is None:
+            yield
+            return
+        done, guard = threading.Event(), threading.Lock()
+        reasons: list[str] = []
+
+        def watch() -> None:
+            while not done.wait(LIVENESS_S):
+                try:
+                    still_current()
+                except Ineligible as error:
+                    with guard:
+                        if done.is_set():
+                            return
+                        reasons.append(str(error))
+                    log(f"stopping the measurement: {error}")
+                    while not self._stop(name) and not done.wait(30):
+                        pass
+                    return
+                except Exception as error:  # noqa: BLE001 - only a definitive answer may stop a measurement
+                    if not done.is_set():
+                        detail = str(error) if isinstance(error, IvmBenchError) else type(error).__name__
+                        log(f"liveness check failed; the measurement continues: {detail}")
+
+        thread = threading.Thread(target=watch, name="ivm-bench-liveness", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            with guard:
+                done.set()
+            thread.join(timeout=10)
+        if reasons:
+            raise Ineligible(f"Measurement stopped: superseded or no longer eligible ({reasons[0]})")
+
     def admit(self) -> None:
         """Refuse, before anything is written or removed, while any measurement on this engine may be live.
 
@@ -139,7 +186,8 @@ class PairedHarness:
             raise IvmBenchError("Another paired measurement is still running on this Docker engine", BUSY)
         self.reclaim()
 
-    def measure(self, comparison: Comparison, metadata: RunMetadata, layout: RunLayout) -> None:
+    def measure(self, comparison: Comparison, metadata: RunMetadata, layout: RunLayout,
+                still_current: Callable[[], None] | None = None) -> None:
         """Build both revisions, warm up, measure main then PR once, and keep the verified outputs; admit() first."""
         Git.checkout(comparison.benchmark, self.bench)
         output = self.work / "output" / comparison.id
@@ -158,7 +206,7 @@ class PairedHarness:
         }
         name = self.container_name(comparison.id)
         log(f"measuring {comparison.workload}: main {comparison.main_sha[:12]} then PR {comparison.head_sha[:12]}")
-        with self._forward_termination(name):
+        with self._forward_termination(name), self._watchdog(name, still_current):
             code = self._sibling(name, "run", {k: v for k, v in env.items() if v})
         layout.measurement.mkdir(parents=True, exist_ok=True)
         result_path = output / "paired-result.json"

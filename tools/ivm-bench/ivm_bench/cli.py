@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from ivm_bench.context import Workspace
-from ivm_bench.domain.errors import IvmBenchError
+from ivm_bench.domain.errors import Ineligible, IvmBenchError
 
 
 class Command(Protocol):
@@ -51,10 +51,15 @@ class CommandRegistry:
 
     def run(self, argv: Sequence[str]) -> int:
         args = self.parser().parse_args(argv)
+        workspace: Workspace | None = None
         try:
-            return args.handler.execute(args, Workspace.discover())
+            workspace = Workspace.discover()
+            return args.handler.execute(args, workspace)
         except IvmBenchError as error:
             print(f"[ivm-bench] error: {error}", file=sys.stderr)
+            if isinstance(error, Ineligible) and workspace is not None and workspace.actions:
+                # Later stages must not act for a PR that is no longer current; delivery reads this and skips.
+                workspace.actions.output("eligible", "false")
             return error.exit_code
         except KeyboardInterrupt:
             return 130
