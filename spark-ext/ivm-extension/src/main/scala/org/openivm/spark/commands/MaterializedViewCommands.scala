@@ -7849,7 +7849,7 @@ case class RefreshMaterializedViewCommand(
         if (net.nonEmpty)
           return applyBoundedCdf(cdfChangeBatches, "projection_cdf_net") {
             NetProjection.write(net.get, sqlIdent(name), meta.location, meta.lastVersion) { (keys, size) =>
-              if (size > CdfWindowReplaceMaxLiteralKeys) None
+              if (size > MaxHashedRepairKeys) None
               else
                 hashedKeyPredicate(keys).map { filter =>
                   profile.appendStep("signed_projection_replace", "", 0L)
@@ -12157,7 +12157,7 @@ case class RefreshMaterializedViewCommand(
   // only widens the slice. Grouping still uses the original columns.
   private def hashedKeyPredicate(keys: DataFrame): Option[String] = {
     val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
-    val limit  = WindowReplaceMaxPredicateBytes / java.lang.Long.BYTES
+    val limit  = MaxHashedRepairKeys
     // A duplicate cannot add a bucket. Avoid shuffling wide keys just to
     // eliminate duplicates before the bounded driver collection.
     val input = keys.queryExecution.analyzed match {
@@ -12527,6 +12527,7 @@ case class RefreshMaterializedViewCommand(
   private val WindowActiveKeysMaxFraction    = 0.5
   private val RegularNtermMaxLiteralKeys     = 10000
   private val WindowReplaceMaxPredicateBytes = 1024 * 1024
+  private val MaxHashedRepairKeys            = WindowReplaceMaxPredicateBytes / java.lang.Long.BYTES
 
   private def buildWindowNetChangeProbeSql(
       spark: SparkSession,

@@ -12,7 +12,7 @@ class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with 
     sql("CREATE TABLE names(id BIGINT, a STRING, b STRING) USING DELTA")
     // xxhash64 skips NULL inputs. Only the first tuple changes.
     sql("INSERT INTO names VALUES (1,NULL,'x'), (2,'x',NULL), (3,'x',NULL), (4,NULL,NULL)")
-    sql("INSERT INTO names SELECT id+10,cast(id AS STRING),'big' FROM range(10001)")
+    sql("INSERT INTO names SELECT id+10,cast(id AS STRING),'big' FROM range(150001)")
     val q = "SELECT a,b FROM names"
     sql(s"CREATE MATERIALIZED VIEW pairs REFRESH POLICY INCREMENTAL STRICT AS $q")
     def check(): Unit = {
@@ -21,11 +21,13 @@ class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with 
     }
     sql("UPDATE names SET b='y' WHERE id=1")
     check()
+    sql("DELETE FROM names WHERE id BETWEEN 10 AND 10010")
+    check()
     sql("DELETE FROM names WHERE id>=10")
     check()
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("pairs"))
-    steps.count(_.stepName == "signed_projection_replace") shouldBe 1
-    steps.count(_.stepName == "projection_cdf_net") shouldBe 2
+    steps.count(_.stepName == "signed_projection_replace") shouldBe 2
+    steps.count(_.stepName == "projection_cdf_net") shouldBe 3
   }
 
   it("preserves duplicate delivery counts when updates cancel after projection or remove only some copies") {
