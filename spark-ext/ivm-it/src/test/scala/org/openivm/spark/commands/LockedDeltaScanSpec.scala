@@ -38,8 +38,17 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
     ids(updated.where("region IS NULL OR region='c'")) shouldBe Seq(3, 3, 4)
     val pinned = sql(s"SELECT * FROM scan_items VERSION AS OF $first")
     assert(bind(pinned, first) eq pinned)
+    assert(LockedDeltaScan.pinned(after, first + 2) eq after)
+    assert(LockedDeltaScan.pinned(pinned, first + 2) eq pinned)
+    val versioned = LockedDeltaScan.pinned(pinned, first)
+    ids(versioned) shouldBe Seq(1, 2, 3, 3)
+    val now   = sql(s"SELECT * FROM scan_items VERSION AS OF ${first + 2}")
+    val fixed = LockedDeltaScan.pinned(now, first + 2)
+    assert((fixed ne now) == hasFileList)
+    ids(fixed) shouldBe Seq(2, 3, 3, 4)
     sql("INSERT INTO scan_items VALUES (5,'a')")
     val later = spark.table("scan_items")
     assert(bind(later, first + 3) eq later)
+    ids(fixed) shouldBe Seq(2, 3, 3, 4)
   }
 }

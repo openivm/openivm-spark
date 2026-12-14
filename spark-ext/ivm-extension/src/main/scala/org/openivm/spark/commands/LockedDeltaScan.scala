@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.Expression
-import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
@@ -12,21 +12,27 @@ import org.openivm.spark.common.CdfChangePropagation.ResolvedSource
 import scala.util.control.NonFatal
 
 /** Bind a small upstream MV to the files at its locked Delta version. Avoid submitting both
-  * the planning and execution file-listing jobs on each read. Never used for an unlocked source.
+  * the planning and execution file-listing jobs on each read. An unlocked source must be version-pinned.
   */
 private[commands] object LockedDeltaScan {
-  def bind(source: ResolvedSource): DataFrame = try {
-    val spark = source.rows.sparkSession
-    val plan  = source.rows.queryExecution.analyzed
-    if (plan.collectLeaves().size != 1) return source.rows
+  def bind(source: ResolvedSource): DataFrame           = scan(source.rows, source.version, Some(source.log))
+  def pinned(rows: DataFrame, version: Long): DataFrame = scan(rows, version, None)
+
+  private def scan(rows: DataFrame, version: Long, lock: Option[DeltaLog]): DataFrame = try {
+    val spark = rows.sparkSession
+    val plan  = rows.queryExecution.analyzed
+    if (plan.collectLeaves().size != 1) return rows
     val updated = plan.transformUp {
       case leaf: LogicalRelation if !leaf.isStreaming =>
         val data = for {
           relation <- Option(leaf.relation).collect { case r: HadoopFsRelation => r }
           index    <- Option(relation.location).collect { case t: TahoeLogFileIndex => t }
-          if (index.deltaLog eq source.log) && index.partitionFilters.isEmpty && index.versionToUse.isEmpty
+          if index.partitionFilters.isEmpty &&
+            lock.fold(index.versionToUse.contains(version))(log =>
+              (index.deltaLog eq log) && index.versionToUse.isEmpty
+            )
           snap = index.getSnapshot
-          if snap.version == source.version && index.metadata.id == snap.metadata.id
+          if snap.version == version && index.metadata.id == snap.metadata.id
           files <- committedFiles(snap, spark.sessionState.conf.filesMaxPartitionBytes)
         } yield {
           val local = new TahoeBatchFileIndex(spark, "openivm_locked_source", files, index.deltaLog, index.path, snap) {
@@ -37,8 +43,8 @@ private[commands] object LockedDeltaScan {
         }
         data.getOrElse(leaf)
     }
-    if (updated eq plan) source.rows else StreamingDatasetAccess.ofRows(spark, updated)
-  } catch { case NonFatal(_) => source.rows }
+    if (updated eq plan) rows else StreamingDatasetAccess.ofRows(spark, updated)
+  } catch { case NonFatal(_) => rows }
 
   // The checksum only bounds the work. Derive the actual scan from a complete, contiguous
   // transaction log. Leave checkpointed histories and deletion vectors to Delta.

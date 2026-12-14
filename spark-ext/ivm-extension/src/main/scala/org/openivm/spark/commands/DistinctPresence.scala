@@ -63,7 +63,7 @@ private[commands] object DistinctPresence {
     }
     // Delta stores millisecond bounds. Allow a full millisecond for truncated maxima.
     expected == snapshot.version + 1 && prevMax != Long.MinValue && nextMin != Long.MaxValue &&
-      prevMax < nextMin && prevMax + 1L < nextMin
+    prevMax < nextMin && prevMax + 1L < nextMin
   } catch { case NonFatal(_) => false }
 
   /** A row-local DISTINCT can count signed CDF rows directly. If the target

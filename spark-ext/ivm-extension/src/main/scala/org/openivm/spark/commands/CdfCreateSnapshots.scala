@@ -3,11 +3,18 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View, Window}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{ChangeWatermark, DeltaTableVersion, MvMetadata, MvProjectionSource, PublicOutputNames}
+import org.openivm.spark.common.{
+  ChangeWatermark,
+  DeltaTableVersion,
+  FeatureGate,
+  MvMetadata,
+  MvProjectionSource,
+  PublicOutputNames
+}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 private[spark] object CdfCreateSnapshots {
@@ -70,9 +77,15 @@ private[spark] object CdfCreateSnapshots {
         onSource: (LogicalPlan, Source) => Unit,
         resolved: Map[String, DataFrame] = Map.empty
     ): LogicalPlan = {
+      val bindFiles = resolved.nonEmpty && FeatureGate.windowSnapshotCacheEnabled(spark) &&
+        plan.exists(_.isInstanceOf[Window])
       val frames = sources.map { source =>
-        val raw = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
-        verifyRead(raw, source.name, source.dataPath, source.tableId, source.version)
+        val reader = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
+        verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
+        val raw =
+          if (bindFiles && resolved.contains(source.name))
+            LockedDeltaScan.pinned(reader, source.version)
+          else reader
         val schemaChanged = source.schema.fields.exists { field =>
           val matches = raw.schema.fields.filter(_.name.equalsIgnoreCase(field.name))
           matches.length != 1 || matches.head.dataType != field.dataType
