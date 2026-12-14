@@ -626,7 +626,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           targetKey.name,
           StreamingDatasetAccess.ofRows(spark, keys),
           compactedLookups.nonEmpty,
-          combined.map(_._2).orElse(Option.when(directLookup)("left_join_direct_lookup_keys")),
+          combined.map(_._2).orElse(if (directLookup) Some("left_join_direct_lookup_keys") else None),
           appendFact,
           scopedRows,
           membershipJoins
