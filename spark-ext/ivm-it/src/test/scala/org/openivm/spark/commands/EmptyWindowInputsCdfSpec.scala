@@ -8,6 +8,37 @@ class EmptyWindowInputsCdfSpec extends IvmParitySpecBase("empty-window-inputs") 
     FeatureGate.ProfileRefreshKey               -> "true",
     FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true"
   )
+  it("keeps projected CDF verdicts separate for sibling rankings and observes filters") {
+    sql("CREATE TABLE offers(id INT, offer STRING, workload STRING, active BOOLEAN) USING DELTA")
+    sql("INSERT INTO offers VALUES (1,'a','dev',true),(2,'b',NULL,true),(3,'a','ops',false)")
+    def ranked(column: String): String =
+      s"""SELECT v, ROW_NUMBER() OVER (ORDER BY v) AS rn
+         |FROM (SELECT DISTINCT $column AS v FROM offers WHERE active) t""".stripMargin
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW offer_rank $policy AS ${ranked("offer")}")
+    sql(s"CREATE MATERIALIZED VIEW workload_rank $policy AS ${ranked("workload")}")
+
+    val initialVersion = mvDataVersion("offer_rank")
+    sql("UPDATE offers SET workload='prod' WHERE id=1")
+    refreshMv("offer_rank")
+    mvDataVersion("offer_rank") shouldBe initialVersion
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r =>
+        r.viewName.endsWith("offer_rank") &&
+          r.stepName == "total_refresh" && r.detail.contains("outcome=cdf_net_zero_skip")
+      ) shouldBe true
+    refreshMv("workload_rank")
+    assertMvCorrect("offer_rank", ranked("offer"))
+    assertMvCorrect("workload_rank", ranked("workload"))
+
+    sql("UPDATE offers SET active=false WHERE id=2")
+    refreshMv("offer_rank")
+    refreshMv("workload_rank")
+    assertMvCorrect("offer_rank", ranked("offer"))
+    assertMvCorrect("workload_rank", ranked("workload"))
+  }
+
   it("proves emptiness across a filtered union and left join until the first late fact") {
     sql("CREATE TABLE recent(k INT, d DATE) USING DELTA")
     sql("CREATE TABLE archive(k INT, d DATE) USING DELTA")

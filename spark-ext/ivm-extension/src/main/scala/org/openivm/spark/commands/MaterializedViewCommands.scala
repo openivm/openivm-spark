@@ -6566,6 +6566,7 @@ case class RefreshMaterializedViewCommand(
             source -> verdict
           }
 
+      lazy val originalAnalyzed = spark.sql(meta.querySql).queryExecution.analyzed
       val canConsumeCdfWithoutWrite =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh &&
@@ -6592,7 +6593,15 @@ case class RefreshMaterializedViewCommand(
               s"phase=cdf_net_change_probe;sources=${cdfChangeBatches.map(_.baseTable).distinct.size}"
             ) {
               RefreshPerf.timePhase(refreshId, viewLabel, "cdf_net_change_probe") {
-                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches)
+                val observed =
+                  if (
+                    meta.refreshType == RefreshTypeCode.WindowPartition &&
+                    meta.sourceTables.size == 1 && meta.querySql.toLowerCase(java.util.Locale.ROOT).contains("distinct")
+                  )
+                    Try(CdfNetChangeGrouping.windowColumns(spark, originalAnalyzed, meta.sourceTables.head))
+                      .getOrElse(Map.empty[String, Set[String]])
+                  else Map.empty[String, Set[String]]
+                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches, observed)
               }
             }
             !hasNetChanges
@@ -6842,7 +6851,6 @@ case class RefreshMaterializedViewCommand(
 
       lazy val groupRepairEnabled =
         spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
-      lazy val originalAnalyzed = spark.sql(meta.querySql).queryExecution.analyzed
 
       // Row-local UNION ALL branches preserve inserts from each input.
       // Appends to one side of an outer join can retract NULL-padded input rows.
@@ -11955,12 +11963,26 @@ case class RefreshMaterializedViewCommand(
     }
 
   /** Whether the signed change feed of the given source batches nets to any row change. */
-  private def cdfSourceBatchesHaveNetChanges(spark: SparkSession, batches: Seq[CdfChangeBatch]): Boolean =
+  private def cdfSourceBatchesHaveNetChanges(
+      spark: SparkSession,
+      batches: Seq[CdfChangeBatch],
+      observed: Map[String, Set[String]] = Map.empty
+  ): Boolean =
     try {
       batches
         .groupBy(_.baseTable)
         .exists { case (source, sourceBatches) =>
-          val sourceSchema = spark.table(source).schema
+          val schema = spark.table(source).schema
+          // The projected schema is also part of the memo key. Sibling views
+          // reading different columns must never share a net-zero verdict.
+          val sourceSchema = observed
+            .get(source)
+            .filter(_.nonEmpty)
+            .flatMap { names =>
+              val fields = schema.fields.filter(f => names(f.name))
+              if (fields.length == names.size) Some(StructType(fields)) else None
+            }
+            .getOrElse(schema)
           if (sourceSchema.isEmpty || !sourceSchema.forall(field => CdfNetChangeGrouping.supports(field.dataType))) true
           else {
             def probe(): Boolean = {
