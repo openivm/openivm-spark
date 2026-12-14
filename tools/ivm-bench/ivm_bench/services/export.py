@@ -19,22 +19,36 @@ from ivm_bench.cli import log
 from ivm_bench.domain.comparison import ROLES, Comparison
 from ivm_bench.domain.documents import canonical_json, decode_json, read_bounded
 from ivm_bench.domain.errors import IvmBenchError, require
+from ivm_bench.services.engine import PREVIEW
 
 EXPORTS = {f"{role}.{kind}" for role in ROLES for kind in ("png", "json")}
-# The public container's CORS rules admit browser reads only from this preview origin (and openivm.org).
+# The public container's CORS rules admit browser reads only from this preview origin and the live site.
 PREVIEW_ORIGIN = "http://127.0.0.1:4175"
 
 
-def require_cors(url: str, origin: str) -> None:
-    """Fail before the browser does when `url` would refuse the page's ranged, version-pinned reads."""
+def _tokens(header: str | None) -> set[str]:
+    return {token.strip().lower() for token in (header or "").split(",")}
+
+
+def require_cors(url: str, origin: str, etag: str) -> None:
+    """Fail before the browser does when a page on `origin` could not make its ranged, version-pinned reads."""
     preflight = Request(url, method="OPTIONS", headers={"Origin": origin, "Access-Control-Request-Method": "GET",
                                                          "Access-Control-Request-Headers": "range,if-match"})
+    read = Request(url, headers={"Origin": origin, "Range": "bytes=0-3", "If-Match": etag})
     try:
         with urlopen(preflight, timeout=30) as response:
-            allowed = response.headers.get("Access-Control-Allow-Origin")
+            admitted = (response.headers.get("Access-Control-Allow-Origin") in (origin, "*")
+                        and bool({"get", "*"} & _tokens(response.headers.get("Access-Control-Allow-Methods")))
+                        and ({"range", "if-match"} <= _tokens(response.headers.get("Access-Control-Allow-Headers"))
+                             or "*" in _tokens(response.headers.get("Access-Control-Allow-Headers"))))
+        with urlopen(read, timeout=30) as response:
+            admitted = (admitted and response.status == 206
+                        and response.headers.get("Access-Control-Allow-Origin") in (origin, "*")
+                        and bool({"etag", "*"} & _tokens(response.headers.get("Access-Control-Expose-Headers")))
+                        and response.read(5) == b"PAR1")
     except (URLError, ConnectionError):
-        allowed = None
-    require(allowed in (origin, "*"), f"The snapshot URL does not admit browser reads from {origin} (CORS)")
+        admitted = False
+    require(admitted, f"A page on {origin} could not read the snapshot's ETag and pinned byte ranges (CORS)")
 
 
 def png_dimensions(data: bytes) -> tuple[int, int]:
@@ -101,23 +115,25 @@ class SiteExporter:
         """Export both roles, then prove each receipt names this comparison and the served snapshot version.
 
         Exports land in a staging sibling that replaces `out` only once verified, so a failed render can be retried.
+        The caller holds the engine lease, so nothing else uses this checkout, its staging or the preview port.
         """
         require(not out.exists() or not any(out.iterdir()), f"{out} already holds exports")
         origin = PREVIEW_ORIGIN
-        require_cors(data_url, origin)
+        require_cors(data_url, origin, etag)
         staging = out.with_name(f"{out.name}.partial")
         if staging.exists():
             shutil.rmtree(staging)
         staging.mkdir(parents=True)
         self.build()
-        # A killed earlier preview leaves Astro's lock behind, which would refuse this one.
+        # Under the engine lease, an Astro preview lock can only be left by a killed render.
+        host = self.docker.container["id"]
         (self.site / ".astro" / "preview.json").unlink(missing_ok=True)
         port = origin.rsplit(":", 1)[1]
         name = f"ivm-bench-render-{comparison.id.replace('.', '-')}-{secrets.token_hex(4)}"
         user = f"{self.site.stat().st_uid}:{self.site.stat().st_gid}"
         # Sharing this container's network lets the browser reach the preview and a local Parquet server.
-        self.docker.run("run", "--detach", "--name", name, "--network", f"container:{self.docker.container['id']}",
-                        "--shm-size", "2g", "--user", user, "--env", "HOME=/tmp",
+        self.docker.run("run", "--detach", "--name", name, "--network", f"container:{host}",
+                        "--label", PREVIEW, "--shm-size", "2g", "--user", user, "--env", "HOME=/tmp",
                         "--volume", f"{self.docker.host_path(self.site)}:/work/site",
                         "--volume", f"{self.docker.host_path(staging)}:/work/out", "--workdir", "/work/site",
                         self.image, "npm", "run", "preview", "--", "--host", "127.0.0.1", "--port", port,

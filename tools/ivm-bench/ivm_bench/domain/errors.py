@@ -1,6 +1,6 @@
 """Expected failures: the CLI prints their message and exits with their code."""
 
-BUSY = 75  # Another measurement owns this machine; the busy caller changed nothing.
+BUSY = 75  # Another ivm-bench command holds this Docker engine; the busy caller changed nothing.
 
 
 class IvmBenchError(Exception):

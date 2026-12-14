@@ -3,9 +3,9 @@
 import json
 import os
 import re
-import secrets
 import subprocess
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -16,8 +16,7 @@ from ivm_bench.domain.errors import BUSY, IvmBenchError, require
 
 SOCKETS = ("/var/run/docker.sock", "/var/run/docker-host.sock")
 CONTAINER_ID = re.compile(r"/containers/([0-9a-f]{64})/")
-LEASE_OWNER = "org.openivm.ivm-bench.owner"
-LEASE_TOKEN = "org.openivm.ivm-bench.lease"
+LEASE_ID = "org.openivm.ivm-bench.lease-id"
 
 
 def absent(kind: str, name: str, stderr: str) -> bool:
@@ -106,54 +105,54 @@ class Docker:
         return self.inspect("container", container, f'{{{{index .Config.Labels "{key}"}}}}')
 
     @contextmanager
-    def lease(self, name: str, owner: str) -> Iterator[None]:
+    def lease(self, name: str) -> Iterator[None]:
         """Hold `name` on this engine while this process lives; Docker keeps container names unique.
 
         The holder container echoes nothing and exits when its stdin, open only in this process, closes, so a
-        crashed holder releases the lease. The caller must already exclude other holders with the same owner.
-        Release touches only the container carrying this lease's random token, never whatever now holds the name.
+        killed process releases the lease. A running holder means busy; only an exited one is reclaimed.
+        Release touches only the container carrying this lease's random ID, never whatever now holds the name.
         """
-        token = secrets.token_hex(16)
-        holder = self._hold(name, owner, token)
+        lease_id = uuid.uuid4().hex
+        holder = self._hold(name, lease_id)
         try:
             yield
         finally:
-            self._release(holder, token)
+            self._release(holder, lease_id)
 
-    def _hold(self, name: str, owner: str, token: str) -> "subprocess.Popen[bytes]":
+    def _hold(self, name: str, lease_id: str) -> "subprocess.Popen[bytes]":
         argv = [*self.prefix, "run", "--rm", "--interactive", "--name", name, "--network", "none",
-                "--log-driver", "none", "--label", f"{LEASE_OWNER}={owner}", "--label", f"{LEASE_TOKEN}={token}",
+                "--log-driver", "none", "--label", f"{LEASE_ID}={lease_id}",
                 "--entrypoint", "cat", self.container["image"]]
         for _ in range(3):
             holder = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL)
             try:
-                if self._started(holder, name, token):
+                if self._started(holder, name, lease_id):
                     return holder
             except BaseException:
-                self._release(holder, token)
+                self._release(holder, lease_id)
                 raise
-            self._release(holder, token)
-            held = self.inspect("container", name, f'{{{{.Id}}}} {{{{index .Config.Labels "{LEASE_OWNER}"}}}}')
+            self._release(holder, lease_id)
+            held = self.inspect("container", name, "{{.Id}} {{.State.Status}}")
             if held is not None:
-                ident, _, current = held.partition(" ")
-                if current != owner:
-                    raise IvmBenchError(f"Another ivm-bench measurement holds {name} on this Docker engine", BUSY)
+                ident, _, status = held.partition(" ")
+                if status not in ("exited", "dead", "removing"):
+                    raise IvmBenchError(f"Another ivm-bench command holds {name} on this Docker engine", BUSY)
                 self.discard("container", ident)
         raise IvmBenchError(f"Could not take the {name} lease on this Docker engine")
 
-    def _started(self, holder: "subprocess.Popen[bytes]", name: str, token: str) -> bool:
+    def _started(self, holder: "subprocess.Popen[bytes]", name: str, lease_id: str) -> bool:
         """True once our holder runs under `name`; False if it exited, which means the name was taken."""
         deadline = time.monotonic() + 120
-        running = f'{{{{index .Config.Labels "{LEASE_TOKEN}"}}}} {{{{.State.Running}}}}'
+        running = f'{{{{index .Config.Labels "{LEASE_ID}"}}}} {{{{.State.Running}}}}'
         while holder.poll() is None:
-            if self.inspect("container", name, running) == f"{token} true":
+            if self.inspect("container", name, running) == f"{lease_id} true":
                 return True
             require(time.monotonic() < deadline, f"Could not take the {name} lease on this Docker engine within 120 s")
             time.sleep(0.2)
         return False
 
-    def _release(self, holder: "subprocess.Popen[bytes]", token: str) -> None:
+    def _release(self, holder: "subprocess.Popen[bytes]", lease_id: str) -> None:
         assert holder.stdin is not None
         holder.stdin.close()
         try:
@@ -161,7 +160,7 @@ class Docker:
         except subprocess.TimeoutExpired:
             holder.kill()
             holder.wait(timeout=60)
-        self.discard("container", *self.labelled("container", f"{LEASE_TOKEN}={token}"))
+        self.discard("container", *self.labelled("container", f"{LEASE_ID}={lease_id}"))
 
     def labelled(self, kind: str, label: str) -> list[str]:
         listing = self.run(kind, "ls", "--all", "--quiet", "--filter", f"label={label}") if kind == "container" \

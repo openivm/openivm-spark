@@ -574,13 +574,24 @@ export class NativeProviders implements Providers {
     }
     if (bench) {
       // ivm-bench measures only on PR events (its dispatch runs retention), so the operator reopens these PRs.
+      // Only a run the workflow named as measuring counts: a draft's or title edit's skipped run measured nothing.
       state.unbenchmarked = [];
       for (const pull of pulls.filter((p) => p.head.repo?.id === state.repoId)) {
-        const runs = await this.pages<{ id: number }>(
+        const runs = await this.pages<{
+          event: string;
+          head_branch: string;
+          display_title: string;
+        }>(
           `repos/${this.canonical}/actions/workflows/${bench.id}/runs?head_sha=${pull.head.sha}`,
           'workflow_runs',
         );
-        if (!runs.length)
+        const measured = runs.some(
+          (run) =>
+            run.event === 'pull_request' &&
+            run.head_branch === pull.head.ref &&
+            run.display_title.startsWith('ivm-bench: measuring '),
+        );
+        if (!measured)
           state.unbenchmarked.push({ number: pull.number, sha: pull.head.sha, ref: pull.head.ref });
       }
       this.save(state);

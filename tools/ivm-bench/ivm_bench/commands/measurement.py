@@ -8,6 +8,7 @@ from ivm_bench.cli import CommandRegistry, comparison_option, log, main_option, 
 from ivm_bench.context import RunLayout, Workspace
 from ivm_bench.domain.comparison import SOURCE_REPO, Comparison, is_sha, parse_comparison_id
 from ivm_bench.domain.errors import IvmBenchError, require
+from ivm_bench.services import engine
 from ivm_bench.services.delivery import CommentDelivery
 from ivm_bench.services.harness import PairedHarness, RunMetadata
 
@@ -64,8 +65,9 @@ def metadata(workspace: Workspace) -> RunMetadata:
 
 def measure(workspace: Workspace, comparison: Comparison) -> RunLayout:
     """One paired measurement; the machine is released whether it succeeds, fails or is cancelled."""
-    harness = PairedHarness(Docker(), workspace.work_dir)
-    with harness.exclusive():
+    docker = Docker()
+    harness = PairedHarness(docker, workspace.work_dir)
+    with engine.exclusive(docker):
         layout = workspace.save_comparison(comparison)
         if workspace.actions:
             workspace.actions.output("comparison", comparison.id)
@@ -130,9 +132,9 @@ class Cleanup:
         if not cid and workspace.actions:
             cid = f"{workspace.actions.run_id}.{workspace.actions.attempt}"
         run_id, attempt = parse_comparison_id(cid)
-        harness = PairedHarness(Docker(), workspace.work_dir)
-        with harness.exclusive():
-            harness.cleanup(f"{run_id}.{attempt}")
+        docker = Docker()
+        with engine.exclusive(docker):
+            PairedHarness(docker, workspace.work_dir).cleanup(f"{run_id}.{attempt}")
         log(f"released {run_id}.{attempt}")
         return 0
 

@@ -2,7 +2,7 @@ name: ivm-bench
 # Only runs that measure carry this prefix; the CLI never treats any other run as a newer measurement.
 run-name: >-
   ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
-  !github.event.pull_request.draft && github.event.action != 'closed' &&
+  github.event.pull_request.base.ref == 'main' && !github.event.pull_request.draft && github.event.action != 'closed' &&
   (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
   format('ivm-bench: measuring {0}', github.event.pull_request.title) ||
   github.event_name == 'pull_request' && 'ivm-bench: PR event, not measured' || github.workflow }}
@@ -11,8 +11,8 @@ run-name: >-
 # Only the measure job uses the benchmark runner pool; credentials reach only the stage that needs them.
 
 on:
+  # No base-branch filter: a retarget away from main must still reach the PR's group to cancel its measurement.
   pull_request:
-    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, closed]
   schedule:
     - cron: '43 2 * * *'
@@ -35,7 +35,8 @@ jobs:
     name: Resolve revisions
     if: >-
       github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
-      github.repository == 'openivm/openivm-spark' && !github.event.pull_request.draft && github.event.action != 'closed' &&
+      github.repository == 'openivm/openivm-spark' && github.event.pull_request.base.ref == 'main' &&
+      !github.event.pull_request.draft && github.event.action != 'closed' &&
       (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -221,12 +222,14 @@ jobs:
   delivery:
     # Only a PR event that can measure supplies the report-delivery check; every other event gets a distinct name.
     name: >-
-      ${{ github.event_name == 'pull_request' && github.event.action != 'closed' &&
+      ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' &&
+      github.event.action != 'closed' &&
       (github.event.action != 'edited' || github.event.changes.base.ref.from != '') &&
       'ivm-bench report delivery' || 'ivm-bench report delivery (not measured)' }}
     if: >-
       always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == 'openivm/openivm-spark' &&
-      github.repository == 'openivm/openivm-spark' && !github.event.pull_request.draft && github.event.action != 'closed' &&
+      github.repository == 'openivm/openivm-spark' && github.event.pull_request.base.ref == 'main' &&
+      !github.event.pull_request.draft && github.event.action != 'closed' &&
       (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
     needs: [resolve, measure, report, snapshot, render, images]
     concurrency:

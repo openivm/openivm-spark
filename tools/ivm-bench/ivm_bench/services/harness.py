@@ -14,19 +14,21 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from ivm_bench.adapters.docker import LEASE_OWNER, Docker
+from ivm_bench.adapters.docker import Docker
 from ivm_bench.adapters.git import SAFE, Git
 from ivm_bench.cli import log
 from ivm_bench.context import RunLayout
 from ivm_bench.domain.comparison import SOURCE_REPO, Comparison
 from ivm_bench.domain.documents import file_sha256, json_object, read_bounded, read_json_object
 from ivm_bench.domain.errors import BUSY, IvmBenchError, require
+from ivm_bench.services.engine import HARNESS as HARNESS_WORKLOAD
+from ivm_bench.services.engine import RUN_LABEL, require_idle
 
 HARNESS = "src/.scripts/paired-benchmark.sh"
 STAGES = {"build", "inputs", "warmup", "main", "pr", "verify", "convert"}
 OWNED_IMAGE = r"spark-openivm-build-[a-z0-9-]+:[a-z0-9._-]+"
-# One measurement per Docker engine, across every checkout, worktree and devcontainer that shares it.
-ENGINE_LEASE = "ivm-bench-engine-lease"
+# The checkout that started a harness container; cleanup removes only its own.
+OWNER = "org.openivm.ivm-bench.owner"
 
 
 @dataclass(frozen=True)
@@ -51,7 +53,6 @@ class PairedHarness:
         self.docker = docker
         self.work = work
         self.bench = work / "bench"
-        self.lock = work.parent / f"{work.name}.lock"
 
     @staticmethod
     def container_name(comparison_id: str) -> str:
@@ -59,23 +60,8 @@ class PairedHarness:
 
     @property
     def owner(self) -> str:
-        """This checkout's identity on the engine host: its lock file's host path."""
-        return str(self.docker.host_path(self.lock))
-
-    @contextmanager
-    def exclusive(self) -> Iterator[None]:
-        """Own the work directory and the Docker engine from reclamation through result copy and cleanup.
-
-        A busy caller touches nothing: neither this checkout's state nor anything on the engine.
-        """
-        self.lock.parent.mkdir(parents=True, exist_ok=True)
-        with self.lock.open("a") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise IvmBenchError(f"Another ivm-bench measurement holds {self.lock}", BUSY) from None
-            with self.docker.lease(ENGINE_LEASE, self.owner):
-                yield
+        """This checkout's identity on the engine host: its work directory's host path."""
+        return str(self.docker.host_path(self.work))
 
     def reclaim(self) -> None:
         """Remove what an earlier, never-cleaned attempt left on this machine, unless one is still live.
@@ -89,12 +75,12 @@ class PairedHarness:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    raise IvmBenchError("A live paired benchmark still holds this machine's workspace") from None
+                    raise IvmBenchError("A live paired benchmark still holds this machine's workspace", BUSY) from None
         marker = mount / ".paired-owner"
         if marker.is_file():
             run = str(read_json_object(marker, 64 << 10).get("ivm_bench_run_id", ""))
             if len(run) == 32 and all(c in "0123456789abcdef" for c in run):
-                label = f"org.ivm-bench.run-id={run}"
+                label = f"{RUN_LABEL}={run}"
                 self.docker.discard("container", *self.docker.labelled("container", label))
                 self.docker.discard("network", *self.docker.labelled("network", label))
             images = set()
@@ -111,7 +97,8 @@ class PairedHarness:
         home.mkdir(exist_ok=True)
         environment = {"HOME": str(host_work / "home"), **SAFE, **env}
         argv = ["run", "--rm", "--init", "--name", name, "--network", "host",
-                "--label", f"{LEASE_OWNER}={self.owner}", "--user", f"{os.getuid()}:{os.getgid()}",
+                "--label", HARNESS_WORKLOAD, "--label", f"{OWNER}={self.owner}",
+                "--user", f"{os.getuid()}:{os.getgid()}",
                 "--group-add", str(self.docker.socket_gid()),
                 "--volume", f"{self.docker.host_socket()}:/var/run/docker.sock",
                 "--volume", f"{host_work}:{host_work}", "--workdir", str(host_work / "bench"),
@@ -134,7 +121,9 @@ class PairedHarness:
 
     def measure(self, comparison: Comparison, metadata: RunMetadata, layout: RunLayout) -> None:
         """Build both revisions, warm up, measure main then PR once, and keep the verified outputs."""
+        require_idle(self.docker, (HARNESS_WORKLOAD,))
         self.reclaim()
+        require_idle(self.docker)
         Git.checkout(comparison.benchmark, self.bench)
         output = self.work / "output" / comparison.id
         output.mkdir(parents=True)
@@ -208,7 +197,7 @@ class PairedHarness:
         """
         run_id, _, attempt = comparison_id.partition(".")
         name = self.container_name(comparison_id)
-        if self.docker.label(name, LEASE_OWNER) == self.owner:
+        if self.docker.label(name, OWNER) == self.owner:
             self.docker.discard("container", name)
         if (self.bench / HARNESS).is_file():
             code = self._sibling(f"{name}-cleanup", "cleanup", {"PAIRED_RUN_ID": run_id, "PAIRED_RUN_ATTEMPT": attempt})

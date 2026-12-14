@@ -15,6 +15,8 @@ from ivm_bench.domain.errors import IvmBenchError, require
 ACCOUNT, CONTAINER = "ivmbench", "parquet-openivm-spark"
 HOST = f"{ACCOUNT}.blob.core.windows.net"
 BASE_URL = f"https://{HOST}/{CONTAINER}"
+# The public site the report links to; the container's CORS rules must admit its reads.
+SITE_ORIGIN = "https://openivm.org"
 # Every published blob carries this producer marker; retention deletes nothing else.
 PRODUCER = "openivm_spark_sf100"
 NAME, KEY, DEST = ("BENCHMARK_STORAGE_ACCOUNT_" + x for x in ("NAME", "KEY", "CONTAINER_PARQUET_PUBLIC"))

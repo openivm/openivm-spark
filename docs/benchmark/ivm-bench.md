@@ -4,7 +4,7 @@
 
 ## What runs
 
-For a same-repository, non-draft PR into `main`, the `ivm-bench` workflow runs beside the Spark 3.5/4.1 `gci` checks. Marking a PR ready or retargeting it to `main` starts it; converting it back to draft or closing it cancels it; title and body edits leave it alone. It resolves `main` once, uses the PR **head** SHA (never the merge commit), and uses the ivm-bench and openivm-site commits pinned in [`tools/ivm-bench/pins.json`](../../tools/ivm-bench/pins.json). The measurement holds one `openivm-spark-azure` runner:
+For a same-repository, non-draft PR into `main`, the `ivm-bench` workflow runs beside the Spark 3.5/4.1 `gci` checks. Marking a PR ready or retargeting it to `main` starts it; converting it back to draft, retargeting it away from `main` or closing it cancels it; title and body edits leave it alone. It resolves `main` once, uses the PR **head** SHA (never the merge commit), and uses the ivm-bench and openivm-site commits pinned in [`tools/ivm-bench/pins.json`](../../tools/ivm-bench/pins.json). The measurement holds one `openivm-spark-azure` runner:
 
 1. Build both Spark 4.1 OpenIVM assemblies and native bundles, each with its own Spark/OpenIVM/LPTS pins, before anything is timed.
 2. Generate standard TPC-DI data (SF100 in CI) and run vanilla Spark as a warm-up. No DuckDB workload runs.
@@ -42,11 +42,11 @@ npx --no-install nx run ivm-bench:run
 npx --no-install nx run ivm-bench:run -- --scale-factor 100 --main <sha>
 ```
 
-Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/{main,pr}.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. One measurement owns a machine at a time: a second `run` or `measure` exits with code 75 and touches nothing. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
+Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/{main,pr}.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. `measure`, `cleanup` and `render` share one lease per Docker engine: while another holds it, or a paired measurement is still running there, the command exits with code 75 and touches nothing. A holder that died releases the lease, and the next holder removes the site previews it left. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
 
 ## Artifacts and trust boundary
 
-The bot links one `<full-head>.parquet` in the public `ivmbench/parquet-openivm-spark` container, the main/PR live views, and both website PNGs, which are immutable per attempt (`<full-head>.<run>.<attempt>.{main,pr}.png`). An eligible newer run may replace the Parquet, so the Actions artifacts (Parquet, `report.json`, comment, renderer receipts) preserve each attempt. The container's CORS rules must admit `HEAD`, `GET`, `Range` and `If-Match` reads from `https://openivm.org` and from the renderer's preview origin `http://127.0.0.1:4175`; rendering checks this before it builds the site.
+The bot links one `<full-head>.parquet` in the public `ivmbench/parquet-openivm-spark` container, the main/PR live views, and both website PNGs, which are immutable per attempt (`<full-head>.<run>.<attempt>.{main,pr}.png`). An eligible newer run may replace the Parquet, so the Actions artifacts (Parquet, `report.json`, comment, renderer receipts) preserve each attempt. The container's CORS rules must admit `HEAD`, `GET`, `Range` and `If-Match` reads from `https://openivm.org` and from the renderer's preview origin `http://127.0.0.1:4175`, and expose `ETag`; rendering checks both origins before it builds the site.
 
 Each stage is a separate job. Measurement, report and rendering hold no storage key and no PR-write token; only the publish and retention jobs receive `BASE64_ENV`, and only delivery can write to the PR. Every job checks out the exact PR head and the CLI refuses to run from any other commit. Downloaded artifacts are data: each stage rebuilds the comparison identity from the Actions context and checks it. Credentialed jobs never run renderer or candidate output, and the pinned ivm-bench publisher installs without lifecycle scripts. Python dependencies come from hash-locked wheels (`requirements.txt`; regenerate it from `requirements.in`). PRs use `pull_request`, never `pull_request_target`, so forks get no benchmark and no secrets.
 

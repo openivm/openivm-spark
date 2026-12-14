@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
-from ivm_bench.adapters.storage import BASE_URL
+from ivm_bench.adapters.storage import BASE_URL, SITE_ORIGIN
 from ivm_bench.domain.comparison import ROLES, SOURCE_REPO, Comparison
 from ivm_bench.domain.errors import require
 from ivm_bench.domain.timing import LABELS, percent_text, seconds_text
@@ -28,7 +28,7 @@ class ReportLinks:
     @classmethod
     def public(cls, comparison: Comparison) -> "ReportLinks":
         parquet = f"{BASE_URL}/{comparison.parquet_name}"
-        view = (f"https://openivm.org/benchmark/?data={quote(parquet, safe='')}"
+        view = (f"{SITE_ORIGIN}/benchmark/?data={quote(parquet, safe='')}"
                 f"#openivm/overview?sf={comparison.scale_factor}&role=")
         return cls(parquet, {role: f"{BASE_URL}/{comparison.image_name(role)}" for role in ROLES},
                    {role: view + role for role in ROLES},

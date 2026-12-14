@@ -892,7 +892,17 @@ test('missed same-repository PR check is dispatched once and bound to its observ
       submissions++;
       return {};
     }
-    if (path.includes('/workflows/5/')) return { workflow_runs: [] };
+    if (path.includes('/workflows/5/'))
+      return {
+        workflow_runs: [
+          {
+            id: 3,
+            event: 'pull_request',
+            head_branch: 'feature',
+            display_title: 'ivm-bench: PR event, not measured',
+          },
+        ],
+      };
     return {
       workflow_runs: dispatched
         ? [

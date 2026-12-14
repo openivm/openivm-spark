@@ -34,11 +34,11 @@ class CommentDelivery:
         return cls(api, actions.pull_request["number"], actions.expected_head, int(actions.run_id), actions.attempt)
 
     def require_current(self) -> None:
-        """This attempt still measures the open PR's head, and no newer run for that head exists."""
+        """This attempt still measures the open, ready PR's head, and no newer run for that head exists."""
         info = self.api.get(f"pulls/{self.pr}")
-        require((info["state"], info["base"]["ref"], info["head"]["repo"]["full_name"], info["head"]["sha"])
-                == ("open", "main", SOURCE_REPO, self.head),
-                "The PR is closed, no longer targets main, or its head was superseded")
+        require((info["state"], info["draft"], info["base"]["ref"], info["head"]["repo"]["full_name"],
+                 info["head"]["sha"]) == ("open", False, "main", SOURCE_REPO, self.head),
+                "The PR is closed or a draft, no longer targets main, or its head was superseded")
         identity = self.api.get(f"actions/runs/{self.run}")
         require((identity["event"], identity["head_sha"], identity["run_attempt"])
                 == ("pull_request", self.head, self.attempt),

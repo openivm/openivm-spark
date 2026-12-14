@@ -6,14 +6,15 @@ from collections.abc import Iterator
 
 from ivm_bench.adapters.docker import Docker
 from ivm_bench.adapters.http_server import ParquetServer
-from ivm_bench.adapters.storage import public_url, strong
+from ivm_bench.adapters.storage import SITE_ORIGIN, public_url, strong
 from ivm_bench.cli import CommandRegistry, comparison_option, etag_option, log, main_option, snapshot_etag
 from ivm_bench.context import RunLayout, Workspace
 from ivm_bench.domain.comparison import Comparison
 from ivm_bench.domain.documents import read_json_object, write_json
 from ivm_bench.domain.errors import IvmBenchError, require
+from ivm_bench.services import engine
 from ivm_bench.services.analysis import ModelInventory, SnapshotAnalyzer
-from ivm_bench.services.export import SiteExporter
+from ivm_bench.services.export import SiteExporter, require_cors
 from ivm_bench.services.markdown import COMMENT_LIMIT, CommentRenderer, ReportLinks
 
 INVENTORY = "tools/spark-openivm-model-inventory.json"
@@ -49,10 +50,16 @@ def served_snapshot(comparison: Comparison, layout: RunLayout, etag: str | None)
 
 
 def render(workspace: Workspace, comparison: Comparison, layout: RunLayout, etag: str | None) -> None:
-    site = workspace.checkout(comparison.renderer)
-    exporter = SiteExporter(Docker(), workspace.pins.renderer_image, site)
-    with served_snapshot(comparison, layout, etag) as (url, version):
-        exports = exporter.export(comparison, read_json_object(layout.report), url, version, layout.exports)
+    docker = Docker()
+    with engine.exclusive(docker):
+        engine.require_idle(docker)
+        site = workspace.checkout(comparison.renderer)
+        exporter = SiteExporter(docker, workspace.pins.renderer_image, site)
+        with served_snapshot(comparison, layout, etag) as (url, version):
+            if comparison.origin == "github":
+                # The comment's live views load this same published blob from the public site.
+                require_cors(url, SITE_ORIGIN, version)
+            exports = exporter.export(comparison, read_json_object(layout.report), url, version, layout.exports)
     for png in exports:
         log(f"{png.role}: {layout.exports / f'{png.role}.png'} (sha256 {png.sha256[:12]}, receipt verified)")
 
