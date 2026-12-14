@@ -18,7 +18,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.StringType
+import org.apache.spark.sql.types.{BooleanType, StringType}
 import scala.util.control.NonFatal
 
 /** Derive repair keys for UNION ALL queries and joined window partitions.
@@ -233,7 +233,10 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
             case _            => false
           })
         )
-        p.child -> (if (hidden.nonEmpty) hidden else visible)
+        // A lossy projection can leave only boolean flags as hidden keys.
+        // Prefer visible string keys to repairing every row with the same flags.
+        val flagsOnly = hidden.forall(_.dataType == BooleanType)
+        p.child -> (if (flagsOnly && visible.nonEmpty) visible else hidden)
       case p: Project if projectedRankOrJoin =>
         p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute])
       case _ => return Left("query_shape")

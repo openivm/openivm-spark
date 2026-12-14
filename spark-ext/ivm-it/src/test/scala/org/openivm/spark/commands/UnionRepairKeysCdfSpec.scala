@@ -448,6 +448,30 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
       .count(r => r.viewName.endsWith("issues_mv") && r.stepName == "union_group_keys") shouldBe 2
   }
 
+  it("uses a visible UNION key when the only hidden grouping columns are flags") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE flags_a(k STRING, f BOOLEAN) USING DELTA")
+    sql("CREATE TABLE flags_b(k STRING, f BOOLEAN) USING DELTA")
+    sql("INSERT INTO flags_a VALUES ('X',true),('Y',true),('Y',false),(NULL,true)")
+    sql("INSERT INTO flags_b VALUES ('X',true),('Y',NULL),('Z',true)")
+    sql(s"CREATE MATERIALIZED VIEW feed_a_flags $policy AS SELECT * FROM flags_a")
+    sql(s"CREATE MATERIALIZED VIEW feed_b_flags $policy AS SELECT * FROM flags_b")
+    val q = """WITH u AS (SELECT * FROM feed_a_flags UNION SELECT * FROM feed_b_flags)
+      |SELECT CAST(k AS STRING) AS id, CAST(f AS INT) AS active FROM u""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW flag_config $policy AS $q")
+    def check(): Unit = {
+      Seq("feed_a_flags", "feed_b_flags", "flag_config").foreach(refreshMv(_))
+      assertMvCorrect("flag_config", q)
+    }
+    sql("UPDATE flags_a SET k=NULL WHERE k='Y' AND f")
+    check()
+    sql("DELETE FROM flags_a WHERE k='X'")
+    sql("UPDATE flags_b SET f=FALSE WHERE k='Z'")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("flag_config"))
+    steps.count(_.stepName == "union_group_keys") shouldBe 2
+  }
+
   it("repairs a UNION on its hidden keys before a many-to-one projection") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE north_ids(k STRING, tag STRING) USING DELTA")
