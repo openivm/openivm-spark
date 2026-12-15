@@ -218,7 +218,22 @@ class CalendarFilteredAppendCdfSpec extends IvmParitySpecBase("calendar-filtered
     sql(s"INSERT INTO $source VALUES (2,current_date())")
     refreshMv(view)
     assertMvCorrect(view, query)
-    val invalid = s"SELECT id, current_timestamp() AS t FROM $source WHERE d <= current_date()"
+    // A projected clock is now tracked independently of the date predicate.
+    // Exercise both an unchanged source and a signed change at the recorded instant.
+    val timed = s"SELECT id, current_timestamp() AS t FROM $source WHERE d <= current_date()"
+    sql(s"CREATE MATERIALIZED VIEW tracked_clock REFRESH POLICY INCREMENTAL STRICT AS $timed")
+    val name = spark.sessionState.sqlParser.parseTableIdentifier("tracked_clock")
+    def checkClock(): Unit = {
+      refreshMv("tracked_clock")
+      val meta    = MvCatalog.lookup(spark, name).get
+      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+      val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
+      assertMvCorrect("tracked_clock", timed.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    }
+    checkClock()
+    sql(s"UPDATE $source SET d = date_add(current_date(), 1) WHERE id = 1")
+    checkClock()
+    val invalid = s"SELECT id FROM $source WHERE CAST(d AS TIMESTAMP) <= current_timestamp()"
     intercept[Exception](sql(s"CREATE MATERIALIZED VIEW unknown_clock REFRESH POLICY INCREMENTAL STRICT AS $invalid"))
     spark.catalog.tableExists("unknown_clock") shouldBe false
   }
