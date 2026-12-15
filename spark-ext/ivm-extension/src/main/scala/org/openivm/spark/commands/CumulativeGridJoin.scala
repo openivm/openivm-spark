@@ -46,6 +46,43 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
       case _ => None
     }
 
+  private def directKeys(join: Join, left: LogicalPlan): Seq[(Attribute, Attribute)] =
+    join.condition.toSeq
+      .flatMap(splitConjunctivePredicates)
+      .flatMap {
+        case EqualTo(a: Attribute, b: Attribute)
+            if a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) =>
+          Seq(a -> b, b -> a)
+        case _ => Nil
+      }
+      .filter { case (a, b) => left.outputSet.contains(a) && join.right.outputSet.contains(b) }
+
+  /** The target predicate restricts the preserved side. A right match must
+    * carry the same key, so copy the predicate to the histogram and fact
+    * inputs before the sweep and join. Keep the original output filter.
+    */
+  def restrictInputs(selected: DataFrame): DataFrame = selected.queryExecution.analyzed match {
+    case f @ Filter(test, root) if test.deterministic && test.references.nonEmpty =>
+      val refs = test.references
+      def push(node: LogicalPlan): LogicalPlan = node match {
+        case p: Project if refs.forall(a => p.projectList.exists(_.semanticEquals(a))) =>
+          p.copy(child = push(p.child))
+        case g: Generate if refs.subsetOf(g.child.outputSet) => g.copy(child = push(g.child))
+        case r: RepartitionByExpression                      => r.copy(child = push(r.child))
+        case j: Join
+            if (product(j) || j.joinType == Inner || j.joinType == LeftOuter) &&
+              refs.subsetOf(j.left.outputSet) =>
+          val bindings = AttributeMap(directKeys(j, j.left))
+          val right = if (refs.forall(bindings.contains)) {
+            Filter(test.transformDown { case a: Attribute => bindings(a) }, j.right)
+          } else j.right
+          j.copy(left = push(j.left), right = right)
+        case _ => node
+      }
+      StreamingDatasetAccess.ofRows(selected.sparkSession, f.copy(child = push(root)))
+    case _ => selected
+  }
+
   def rewrite(rows: DataFrame, unpartitioned: => Boolean): Option[IntervalGridJoin.Plan] = {
     val result = rows.queryExecution.optimizedPlan
     if (!result.deterministic) return None
@@ -72,14 +109,8 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
       if group.outputSet == grid.outputSet + total
       if fact.condition.exists(e => !e.references.contains(total) && !e.references.contains(threshold))
       terms <- join.condition.map(splitConjunctivePredicates)
-      equalities = terms.collect {
-        case EqualTo(a: Attribute, b: Attribute) if base.outputSet.contains(a) && join.right.outputSet.contains(b) =>
-          a -> b
-        case EqualTo(a: Attribute, b: Attribute) if base.outputSet.contains(b) && join.right.outputSet.contains(a) =>
-          b -> a
-      }
-      if equalities.nonEmpty && equalities.size + 1 == terms.size &&
-        equalities.forall { case (a, b) => a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) }
+      equalities = directKeys(join, base)
+      if equalities.nonEmpty && equalities.size + 1 == terms.size
       bin <- terms.collectFirst {
         case GreaterThanOrEqual(t: Attribute, h: Attribute) if threshold.semanticEquals(t) => h
         case LessThanOrEqual(h: Attribute, t: Attribute) if threshold.semanticEquals(t)    => h

@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.catalyst.expressions.XxHash64
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Window}
 import org.openivm.spark.common.RefreshProfileCatalog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -52,6 +54,18 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     rewritten.writers shouldBe 2
     rewritten.rows.exceptAll(rows).take(1) shouldBe empty
     rows.exceptAll(rewritten.rows).take(1) shouldBe empty
+    val scope    = "xxhash64(k,z) = xxhash64('a','u')"
+    val selected = CumulativeGridJoin.restrictInputs(rewritten.rows.where(scope))
+    val windows  = selected.queryExecution.optimizedPlan.collect { case w: Window => w }
+    windows.size shouldBe 2
+    windows.foreach { w =>
+      w.child.exists {
+        case f: Filter => f.condition.exists(_.isInstanceOf[XxHash64])
+        case _         => false
+      } shouldBe true
+    }
+    selected.exceptAll(rows.where(scope)).take(1) shouldBe empty
+    rows.where(scope).exceptAll(selected).take(1) shouldBe empty
     for (
       other <- Seq(
         query.replace("GROUP BY k, z", ""),

@@ -7119,16 +7119,17 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
-      def overwriteKeySlice(current: DataFrame, filter: String): Unit =
-        if (filter != "false")
-          current
-            .where(filter)
-            .write
+      def overwriteKeySlice(current: DataFrame, filter: String, grid: Boolean = false): Unit =
+        if (filter != "false") {
+          val selected = current.where(filter)
+          val rows     = if (grid) CumulativeGridJoin.restrictInputs(selected) else selected
+          rows.write
             .format("delta")
             .mode("overwrite")
             .option("replaceWhere", filter)
             .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
             .save(meta.location)
+        }
 
       lazy val scratchColumnMapping = DeltaTableVersion.committedColumnMappingMode(spark, meta.location)
       def writeDeltaStage(rows: DataFrame, path: String, overwriteSchema: Boolean = false): Unit = {
@@ -8245,7 +8246,7 @@ case class RefreshMaterializedViewCommand(
             predicate match {
               case Some(filter) =>
                 return applyBoundedCdf(cdfChangeBatches, strategy) {
-                  overwriteKeySlice(current, filter)
+                  overwriteKeySlice(current, filter, grid.isDefined)
                 }
               case None if dateUnion => () // Keep the standard signed projection program.
               case None              =>
