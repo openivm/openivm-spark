@@ -121,6 +121,58 @@ class SourceIdentityRepairSpec extends IvmParitySpecBase("source-identity-repair
     assertMvCorrect(s"${p}_mv", body(p))
   }
 
+  it("forgets the old table's consumed version of a source replaced while the view recomputes") {
+    val p = "srp_cap"
+    create(p, "INCREMENTAL")
+    sql(s"INSERT INTO ${p}_fact VALUES (2, 2)")
+    sql(s"INSERT INTO ${p}_fact VALUES (3, 3)")
+    sql(s"DROP TABLE ${p}_seed")
+    sql(s"CREATE TABLE ${p}_seed (k INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO ${p}_seed VALUES (1, 'a2'), (2, 'b2'), (3, 'c2')")
+    var fired = false
+    val receipt = CommandConcurrencyInjection.withBeforeRefreshCapture {
+      if (!fired) {
+        fired = true
+        sql(s"DROP TABLE ${p}_fact")
+        sql(s"CREATE TABLE ${p}_fact (k INT, v BIGINT) USING DELTA")
+        sql(s"INSERT INTO ${p}_fact VALUES (1, 7)")
+      }
+    }(guarded(p))
+    fired shouldBe true
+    receipt.getAs[String]("reason") shouldBe "cdf_rebaseline"
+    assertMvCorrect(s"${p}_mv", body(p))
+    (1 to 4).foreach(i => sql(s"INSERT INTO ${p}_fact VALUES ($i, ${i * 100})"))
+    guarded(p).getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(s"${p}_mv", body(p))
+  }
+
+  it("rejects a repair whose source also crosses an upstream HAVING switch") {
+    val p = "srp_wrap"
+    sql(s"CREATE TABLE ${p}_src (k INT, v INT) USING DELTA")
+    sql(s"INSERT INTO ${p}_src VALUES (1, 4), (1, 9), (2, 3), (3, 20)")
+    sql(
+      s"CREATE MATERIALIZED VIEW ${p}_mid REFRESH POLICY FULL AS " +
+        s"SELECT k, SUM(v) AS total FROM ${p}_src GROUP BY k HAVING SUM(v) > 10"
+    ).collect()
+    sql(
+      s"CREATE MATERIALIZED VIEW ${p}_mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}' = '$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS SELECT SUM(total) AS grand, COUNT(*) AS n FROM ${p}_mid"
+    ).collect()
+    sql(s"INSERT INTO ${p}_src VALUES (2, 9)")
+    sql(s"ALTER MATERIALIZED VIEW ${p}_mid SET REFRESH POLICY INCREMENTAL").collect()
+    val backing = MvCatalog
+      .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(s"${p}_mid"))
+      .getOrElse(fail(s"Missing MV ${p}_mid"))
+      .location
+    Seq("false", "true").foreach { enabled =>
+      sql(s"ALTER TABLE delta.`$backing` SET TBLPROPERTIES ('delta.enableChangeDataFeed' = '$enabled')")
+    }
+    val before = spark.table(s"${p}_mv").collect().toSet
+    val error  = intercept[Exception](withRepair(guarded(p)))
+    error.getMessage should include("INCREMENTAL STRICT refuses a full refresh")
+    spark.table(s"${p}_mv").collect().toSet shouldBe before
+  }
+
   it("rejects a replaced source under STRICT unless the repair is enabled") {
     val p = "srp_off"
     create(p, "INCREMENTAL STRICT")

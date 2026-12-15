@@ -133,6 +133,59 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
       sourceNames(row) shouldBe Seq(src)
       assertReplays(mv, row)
     }
+    sql(s"CREATE OR REPLACE VIEW rev_view_positive AS SELECT k, v FROM $src WHERE v < 0")
+    intercept[IllegalArgumentException](
+      RefreshEvidence.expected(spark, mv, rows.last.get("refresh_id").asText())
+    ).getMessage should include("rev_view_mv reads changed")
+  }
+
+  it("refuses to replay committed rows through a changed public filter or limit") {
+    val src = "rev_topk_src"
+    val mv  = "rev_topk_mv"
+    sql(s"CREATE TABLE $src (id INT, amount INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10), (2, 40), (3, 20), (4, 50), (5, 30)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL AS " +
+        s"SELECT id, amount FROM $src ORDER BY amount DESC, id LIMIT 3"
+    )
+    sql(s"INSERT INTO $src VALUES (6, 45)")
+    refreshMv(mv)
+    val limited = latest(mv)
+    assertReplays(mv, limited)
+    sql(s"ALTER MATERIALIZED VIEW $mv SET REFRESH POLICY FULL").collect()
+    intercept[IllegalArgumentException](
+      RefreshEvidence.actual(spark, mv, limited.get("refresh_id").asText())
+    ).getMessage should include("public filter or limit")
+  }
+
+  it("binds consumed versions to the source the view recorded, not the table now under its name") {
+    val src = "rev_bind_src"
+    val mv  = "rev_bind_mv"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT k, SUM(v) AS total FROM $src GROUP BY k"
+    )
+    val tableId = latest(mv).get("sources").get(0).get("table_id").asText()
+    sql(s"INSERT INTO $src VALUES (1, 5), (2, 20)")
+    var fired = false
+    CommandConcurrencyInjection.withBeforeRefreshFinalize {
+      if (!fired) {
+        fired = true
+        sql(s"DROP TABLE $src")
+        sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+        sql(s"INSERT INTO $src VALUES (1, 1)")
+        sql(s"INSERT INTO $src VALUES (2, 2)")
+      }
+    }(refreshMv(mv))
+    fired shouldBe true
+    val consumed = latest(mv)
+    consumed.get("outcome").asText() shouldBe "incremental_executed"
+    consumed.get("sources").get(0).get("table_id").asText() shouldBe tableId
+    intercept[IllegalArgumentException](
+      RefreshEvidence.expected(spark, mv, consumed.get("refresh_id").asText())
+    ).getMessage should include("was replaced")
   }
 
   it("keeps the evidence replayable after local state is lost") {
@@ -158,7 +211,7 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
     RefreshEvidence.createRefreshId(spark, mv) shouldBe after.head.get("refresh_id").asText()
   }
 
-  it("refuses to replay under changed SQL settings or unknown query flags") {
+  it("refuses to replay under changed SQL settings, session values or unknown query flags") {
     val src  = "rev_guard_src"
     val mv   = "rev_guard_mv"
     val body = s"SELECT k, SUM(v) AS total FROM $src GROUP BY k"
@@ -205,5 +258,11 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
       intercept[IllegalArgumentException](RefreshEvidence.expected(spark, mv, unknownId)).getMessage should
         include(s"did not record whether its query is $field")
     }
+
+    val session = "rev_guard_db"
+    sql(s"CREATE MATERIALIZED VIEW $session REFRESH POLICY FULL AS SELECT k, CURRENT_DATABASE() AS db FROM $src")
+    intercept[IllegalArgumentException](
+      RefreshEvidence.expected(spark, session, RefreshEvidence.createRefreshId(spark, session))
+    ).getMessage should include("session value")
   }
 }

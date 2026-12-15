@@ -10,6 +10,7 @@ import scala.util.control.NonFatal
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
@@ -147,7 +148,16 @@ object RefreshEvidence extends Logging {
       !flag(row, "clock_dependent", refreshId) || (clock != null && !clock.isNull),
       s"Refresh $refreshId did not record the clock its query read"
     )
-    val plan    = spark.sql(meta.querySql).queryExecution.analyzed
+    val plan  = spark.sql(meta.querySql).queryExecution.analyzed
+    val views = text(row, "views_sha256")
+    require(views.nonEmpty, s"Refresh $refreshId did not record the definitions of the views its query reads")
+    require(viewDefinitions(plan) == views, s"A view that $view reads changed after refresh $refreshId")
+    require(
+      plan.collectWithSubqueries {
+        case node if node.expressions.exists(_.find(FullSourceSnapshot.changesWithoutCommit).nonEmpty) => node
+      }.isEmpty,
+      s"$view reads a session value or function that refresh evidence does not record"
+    )
     val schemas = meta.sourceTables.distinct.map(source => source -> spark.table(source).schema).toMap
     val recorded = sources.map { source =>
       CdfCreateSnapshots.Recorded(
@@ -176,6 +186,11 @@ object RefreshEvidence extends Logging {
     require(
       text(row, "mv_path").contains(meta.location) && tableId.exists(id => text(row, "mv_table_id").contains(id)),
       s"$view was replaced after refresh $refreshId"
+    )
+    require(
+      row.has("public_filter") && row.has("public_suffix") &&
+        (text(row, "public_filter"), text(row, "public_suffix")) == RefreshPolicyTransition.wrapper(meta),
+      s"The public filter or limit of $view changed after refresh $refreshId"
     )
     RefreshPolicyTransition.publicSnapshot(
       spark,
@@ -248,10 +263,16 @@ object RefreshEvidence extends Logging {
         CdfWatermarkCatalog.getAll(spark, viewKey, sources)
       else Map.empty[String, Long]
     val persisted = meta.changeWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
+    val recorded =
+      createSnapshot(meta).filter(_.tracked).map(s => s.name.toLowerCase(java.util.Locale.ROOT) -> s).toMap
     val tracked = sources.map { name =>
-      val (path, tableId) = identity(spark, name)
-      val version         = (live.get(name) ++ persisted.get(name)).reduceOption(_ max _)
-      Source(name, path, tableId, version, tracked = true, if (version.isDefined) "consumed" else "unbound")
+      val version = (live.get(name) ++ persisted.get(name)).reduceOption(_ max _)
+      recorded.get(name.toLowerCase(java.util.Locale.ROOT)).filter(_ => version.isDefined) match {
+        case Some(source) => source.copy(name = name, version = version, binding = "consumed")
+        case None =>
+          val (path, tableId) = identity(spark, name)
+          Source(name, path, tableId, None, tracked = true, "unbound")
+      }
     }
     tracked ++ createSnapshot(meta).filterNot(_.tracked).map(_.copy(version = None, binding = "unbound"))
   }
@@ -281,9 +302,13 @@ object RefreshEvidence extends Logging {
     node.put("policy", meta.refreshPolicy.sql)
     node.put("basis", basis)
     node.put("query_sha256", sha256(meta.querySql))
+    analyzed.flatMap(viewDefinitions).fold(node.putNull("views_sha256"))(node.put("views_sha256", _))
     node.put("mv_path", meta.location)
     identity(spark, meta.location)._2.fold(node.putNull("mv_table_id"))(node.put("mv_table_id", _))
     node.put("mv_version", meta.lastVersion)
+    val (filter, suffix) = RefreshPolicyTransition.wrapper(meta)
+    filter.fold(node.putNull("public_filter"))(node.put("public_filter", _))
+    suffix.fold(node.putNull("public_suffix"))(node.put("public_suffix", _))
     node.put("session_time_zone", spark.conf.get("spark.sql.session.timeZone"))
     node.put("settings_digest", sha256(FullSourceSnapshot.settings(spark)))
     if (analyzed.isEmpty) {
@@ -324,6 +349,27 @@ object RefreshEvidence extends Logging {
               s"not recorded: $e"
           )
       }
+
+  /** Digest of the definitions of the views `plan` reads, or None when one has no SQL text. */
+  private def viewDefinitions(plan: LogicalPlan): Option[String] = {
+    val views = plan.collectWithSubqueries { case view: View => view.desc }
+    if (views.exists(_.viewText.isEmpty)) None
+    else {
+      val array = json.createArrayNode()
+      views.foreach { desc =>
+        val entry = array.addArray()
+        Seq(
+          desc.identifier.unquotedString,
+          desc.viewText.get,
+          desc.viewCatalogAndNamespace.mkString("."),
+          desc.viewSQLConfigs.toSeq.sorted.mkString(","),
+          desc.viewQueryColumnNames.mkString(","),
+          desc.schema.catalogString
+        ).foreach(entry.add(_))
+      }
+      Some(sha256(json.writeValueAsString(array)))
+    }
+  }
 
   private def text(node: JsonNode, field: String): Option[String] =
     Option(node.get(field)).filter(_.isTextual).map(_.asText())

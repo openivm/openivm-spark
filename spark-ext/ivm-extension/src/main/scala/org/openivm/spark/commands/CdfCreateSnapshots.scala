@@ -357,14 +357,12 @@ private[spark] object CdfCreateSnapshots {
     new Captured(trackedSources ++ untracked)
   }
 
-  /** Current versions of the tracked `sources` that are no longer the physical Delta table the view recorded
-    * (same data path and table ID). Views without a recorded vector report none.
-    */
-  def replacedSources(spark: SparkSession, properties: Map[String, String], sources: Seq[String]): Map[String, Long] =
-    properties.get(Property).fold(Map.empty[String, Long]) { encoded =>
+  /** The recorded data path and table ID of each tracked source, by lower-case name. */
+  private def recordedIdentities(properties: Map[String, String]): Map[String, (String, String)] =
+    properties.get(Property).fold(Map.empty[String, (String, String)]) { encoded =>
       val nodes = json.readTree(encoded)
       require(nodes != null && nodes.isArray, "invalid CREATE source vector")
-      val recorded = (0 until nodes.size())
+      (0 until nodes.size())
         .map(i => nodes.get(i))
         .collect {
           case node if node.path("tracked").asBoolean(false) =>
@@ -372,16 +370,35 @@ private[spark] object CdfCreateSnapshots {
               (node.path("path").asText(), node.path("tableId").asText())
         }
         .toMap
-      sources.flatMap { source =>
-        recorded.get(source.toLowerCase(java.util.Locale.ROOT)).flatMap { case (dataPath, tableId) =>
-          DeltaTableVersion.deltaLogOption(spark, source).flatMap { log =>
-            val snapshot = log.update()
-            val replaced = path(log.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
-            if (replaced && snapshot.version >= 0L) Some(source -> snapshot.version) else None
-          }
-        }
-      }.toMap
     }
+
+  /** Current versions of the tracked `sources` that are no longer the physical Delta table the view recorded
+    * (same data path and table ID). Views without a recorded vector report none.
+    */
+  def replacedSources(spark: SparkSession, properties: Map[String, String], sources: Seq[String]): Map[String, Long] = {
+    val recorded = recordedIdentities(properties)
+    sources.flatMap { source =>
+      recorded.get(source.toLowerCase(java.util.Locale.ROOT)).flatMap { case (dataPath, tableId) =>
+        DeltaTableVersion.deltaLogOption(spark, source).flatMap { log =>
+          val snapshot = log.update()
+          val replaced = path(log.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
+          if (replaced && snapshot.version >= 0L) Some(source -> snapshot.version) else None
+        }
+      }
+    }.toMap
+  }
+
+  /** Tracked sources that `captured` read from a different physical Delta table than the view recorded. */
+  def changedIdentities(properties: Map[String, String], captured: Captured): Seq[String] = {
+    val recorded = recordedIdentities(properties)
+    captured.sources
+      .filter { source =>
+        source.tracked && recorded.get(source.name.toLowerCase(java.util.Locale.ROOT)).exists {
+          case (dataPath, tableId) => path(dataPath) != path(source.dataPath) || tableId != source.tableId
+        }
+      }
+      .map(_.name)
+  }
 
   /** One source snapshot a refresh recorded. */
   final case class Recorded(name: String, dataPath: String, tableId: String, version: Long, tracked: Boolean)

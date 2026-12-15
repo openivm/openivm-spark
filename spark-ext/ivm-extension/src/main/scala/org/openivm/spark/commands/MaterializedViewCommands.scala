@@ -734,6 +734,21 @@ private[spark] object CommandConcurrencyInjection {
     if (hook != null) hook()
   }
 
+  @volatile private var beforeRefreshCapture: () => Unit = null
+
+  /** Fires after a REFRESH checked its sources' identities, before its recompute captures their snapshots. */
+  def withBeforeRefreshCapture[A](hook: => Unit)(body: => A): A = synchronized {
+    val previous = beforeRefreshCapture
+    beforeRefreshCapture = () => hook
+    try body
+    finally beforeRefreshCapture = previous
+  }
+
+  private[commands] def maybePauseBeforeRefreshCapture(): Unit = {
+    val hook = beforeRefreshCapture
+    if (hook != null) hook()
+  }
+
   @volatile private var beforeReplacePublication: () => Unit = null
 
   /** Fires after CREATE OR REPLACE detached the old registrations and published
@@ -6672,6 +6687,7 @@ case class RefreshMaterializedViewCommand(
 
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
+      var identityResetSources     = Set.empty[String]
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
       var statementClock           = Option.empty[StatementClockProjection.Proof]
@@ -6730,7 +6746,9 @@ case class RefreshMaterializedViewCommand(
             Some(snapshotMeta.copy(properties = snapshotMeta.properties ++ policyBaselineProperties))
           else None
         }
-        val consumedBatches = preparedSourceAdvance.map(_.consumedBatches).getOrElse(changeBatches)
+        val consumedBatches = preparedSourceAdvance
+          .map(_.consumedBatches)
+          .getOrElse(changeBatches.filterNot(b => identityResetSources(b.baseTable.toLowerCase(java.util.Locale.ROOT))))
         postRefreshCleanup(
           spark,
           name,
@@ -7029,14 +7047,14 @@ case class RefreshMaterializedViewCommand(
         val replaced = cdfBatchVerdicts.collect { case (source, BatchVerdict.Replace) => source }.toSeq.sorted
         val typed = replaced.map { source =>
           cdfRebaselineReasons.get(source).map(_.takeWhile(c => c != ' ' && c != '(')).orElse {
-            if (wrapperResets.contains(source) || classifierFailedSources.contains(source)) None
-            else Some("source_replaced")
+            if (classifierFailedSources.contains(source)) None else Some("source_replaced")
           }
         }
         if (
           FeatureGate.strictRepairEnabled(spark) && propagation.mode == ChangeFeedMode.Cdf && !forcedFull &&
           !initializingPolicy && stateLag.isEmpty && !staticSettingsChanged && preparedSourceAdvance.isEmpty &&
-          policyChange.isEmpty && layoutBatches.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh &&
+          policyChange.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
+          meta.refreshType != RefreshTypeCode.FullRefresh &&
           meta.refreshType != RefreshTypeCode.Static && cdfChangeBatches.size == changeBatches.size &&
           replaced.nonEmpty && typed.forall(_.nonEmpty)
         ) Some(typed.flatten.distinct.sorted)
@@ -7348,6 +7366,7 @@ case class RefreshMaterializedViewCommand(
           val warehouse   = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
           val safeMvName  = metaName(name).replace(".", "_").replace(" ", "_")
           val cascadePath = s"$warehouse/_ivm/view_deltas/$safeMvName/${UUID.randomUUID()}"
+          CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
           fullSourceSnapshot =
             if (forcedFull)
               FullSourceSnapshot.capture(spark, meta.sourceTables, fullRefreshPlan)
@@ -7641,9 +7660,15 @@ case class RefreshMaterializedViewCommand(
             baseline.flatMap(_.capture.sources.find(_.tracked)).map(source => (date, source.version, source.tableId))
           }
           // A replaced source restarts its versions: drop its consumed version before the metadata
-          // records the recomputed snapshot, so neither can hide commits of the new table.
-          if (replacedSources.nonEmpty)
-            CdfWatermarkCatalog.removeSources(spark, viewNameStr, replacedSources.keys.toSeq.sorted)
+          // records the recomputed snapshot, so neither can hide commits of the new table. This includes
+          // a source replaced after the identity check, which the recompute read as the new table.
+          val resetSources = replacedSources.keySet ++ baseline
+            .filter(_ => propagation.mode == ChangeFeedMode.Cdf && preparedSourceAdvance.isEmpty)
+            .toSeq
+            .flatMap(b => CdfCreateSnapshots.changedIdentities(previous.properties, b.capture))
+          if (resetSources.nonEmpty)
+            CdfWatermarkCatalog.removeSources(spark, viewNameStr, resetSources.toSeq.sorted)
+          identityResetSources = resetSources.map(_.toLowerCase(java.util.Locale.ROOT))
           profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
             RefreshPerf.timePhase(refreshId, viewLabel, "post_cleanup") {
               finalizeRefresh(meta)
