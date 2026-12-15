@@ -6,11 +6,13 @@ import org.apache.spark.sql.catalyst.expressions.{
   EqualNullSafe,
   EqualTo,
   PredicateHelper,
+  RowNumber,
+  WindowExpression,
   SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.LeftSemi
+import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
@@ -125,7 +127,32 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   }
 
-  def apply(rows: DataFrame, compactUnion: Option[Long => Unit] = None)(observe: Int => Unit): DataFrame = try {
+  // ROW_NUMBER predicates in LEFT JOIN ... ON restrict only the lookup.
+  // Prove it contributes at most one row per key before grouping the inputs
+  // locally. Do not actually push the predicate through the outer join.
+  private def rankedLookups(plan: LogicalPlan): Boolean = {
+    val joins = plan.collect { case j: Join => j }
+    joins.nonEmpty && joins.forall { j =>
+      val terms = j.condition.toSeq.flatMap(splitConjunctivePredicates)
+      j.joinType == LeftOuter && terms.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e)) &&
+      terms.exists { term =>
+        term.references.subsetOf(j.right.outputSet) && WindowRankOne.oneRankAttribute(term).isDefined &&
+        WindowRankOne.uniqueOn(Filter(term, j.right), joinKeys(j))
+      }
+    } && !plan.exists {
+      case _: View | _: Join => false
+      case w: Window =>
+        !bounded(w) || w.partitionSpec.isEmpty || w.child.exists(_.isInstanceOf[Join]) ||
+        !w.windowExpressions.forall(_.exists {
+          case WindowExpression(_: RowNumber, _) => true
+          case _                                 => false
+        })
+      case _: Aggregate => true
+      case n            => !bounded(n)
+    }
+  }
+
+  def apply(rows: DataFrame, compact: Option[(String, Long) => Unit] = None)(observe: Int => Unit): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     val cost  = conf.filesOpenCostInBytes
@@ -138,18 +165,23 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         case _            => false
       }
     ) return rows
-    val root = InlineCTE(alwaysInline = true)(plan)
-    if (root.exists(n => !bounded(n))) return rows
+    val root   = InlineCTE(alwaysInline = true)(plan)
+    val ranked = compact.nonEmpty && root.exists(_.isInstanceOf[Window]) && rankedLookups(root)
+    if (!ranked && root.exists(n => !bounded(n))) return rows
     val bytes = root.collectLeaves().foldLeft(BigInt(0)) { (sum, leaf) =>
       sum + sourceBytes(leaf).filter(_ >= 0L).getOrElse(return rows)
     }
     val writers = ((bytes + cost - 1) / cost).max(1)
-    if (writers >= conf.numShufflePartitions || bytes > conf.filesMaxPartitionBytes) rows
+    if (writers >= conf.numShufflePartitions || bytes > conf.filesMaxPartitionBytes || (ranked && writers > 1)) rows
     else {
-      val grouped = compactUnion.filter(_ => writers == 1).flatMap { record =>
-        compactDistinct(root).map { local =>
-          val result = StreamingDatasetAccess.ofRows(spark, local)
-          record(bytes.toLong)
+      val grouped = compact.filter(_ => writers == 1).flatMap { record =>
+        val local =
+          if (ranked)
+            Some(root.transformUp { case w: Window => w.copy(child = Repartition(1, shuffle = false, w.child)) })
+          else compactDistinct(root)
+        local.map { input =>
+          val result = StreamingDatasetAccess.ofRows(spark, input)
+          record(if (ranked) "coalesced_window_rank" else "coalesced_union_distinct", bytes.toLong)
           result
         }
       }
@@ -178,18 +210,22 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     // Only join two ranked sides on all of their partition keys. General
     // many-to-many joins can expand even when both inputs are tiny.
     case j: Join =>
-      val pairs = j.condition.toSeq.flatMap(splitConjunctivePredicates).collect {
-        case EqualTo(a: Attribute, b: Attribute)       => a -> b
-        case EqualNullSafe(a: Attribute, b: Attribute) => a -> b
-      }
-      val keys = pairs.flatMap { case (a, b) =>
-        if (
-          (j.left.outputSet.contains(a) && j.right.outputSet.contains(b)) ||
-          (j.left.outputSet.contains(b) && j.right.outputSet.contains(a))
-        ) Seq(a, b)
-        else Nil
-      }
+      val keys = joinKeys(j)
       keys.nonEmpty && WindowRankOne.uniqueOn(j.left, keys) && WindowRankOne.uniqueOn(j.right, keys)
     case _ => false
+  }
+
+  private def joinKeys(j: Join): Seq[Attribute] = {
+    val pairs = j.condition.toSeq.flatMap(splitConjunctivePredicates).collect {
+      case EqualTo(a: Attribute, b: Attribute)       => a -> b
+      case EqualNullSafe(a: Attribute, b: Attribute) => a -> b
+    }
+    pairs.flatMap { case (a, b) =>
+      if (
+        (j.left.outputSet.contains(a) && j.right.outputSet.contains(b)) ||
+        (j.left.outputSet.contains(b) && j.right.outputSet.contains(a))
+      ) Seq(a, b)
+      else Nil
+    }
   }
 }

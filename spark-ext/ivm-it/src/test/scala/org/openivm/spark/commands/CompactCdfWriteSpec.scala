@@ -20,7 +20,7 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     var bytes = Option.empty[Long]
     def hinted(query: String) = {
       bytes = None
-      CompactCdfWrite(sql(query), Some(n => bytes = Some(n)))(_ => ())
+      CompactCdfWrite(sql(query), Some((_, n) => bytes = Some(n)))(_ => ())
     }
     val actual = hinted(q)
     val measured = Seq("dup_a", "dup_b").forall(name =>
@@ -50,6 +50,36 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
       bytes shouldBe None
     } finally spark.conf.set(option, saved)
     spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
+
+  it("shrinks joined ranks only when every right side has at most one match") {
+    sql("CREATE TABLE deliveries(k INT, t INT, v STRING) USING DELTA")
+    sql("INSERT INTO deliveries VALUES (1,1,'a'),(1,2,'b'),(2,2,'b'),(NULL,2,'c')")
+    val rank = "(SELECT *,row_number() OVER (PARTITION BY k ORDER BY t DESC) rn FROM deliveries)"
+    val pair = s"""SELECT a.k,a.t,b.v FROM $rank a
+      | LEFT JOIN $rank b ON a.k <=> b.k AND b.rn = 1 WHERE a.rn=1""".stripMargin
+    def planned(q: String) = {
+      var hint   = Option.empty[(String, Long)]
+      val result = CompactCdfWrite(sql(q), Some((label, n) => hint = Some(label -> n)))(_ => ())
+      (hint, result)
+    }
+    val (hit, result) = planned(pair)
+    val size = DeltaTableVersion.deltaLogOption(spark, "deliveries").get.update().checksumOpt.map(_.tableSizeBytes)
+    hit shouldBe size.map(n => "coalesced_window_rank" -> (2L * n))
+    val order = org.apache.spark.sql.functions.col("k").asc_nulls_last
+    result.orderBy(order).collect().toSeq shouldBe sql(pair).orderBy(order).collect().toSeq
+    planned(pair.replace("b.rn = 1", "b.rn <= 2"))._1 shouldBe None
+    planned(pair.replace("a.k <=> b.k", "a.t = b.t"))._1 shouldBe None
+    planned(pair.replace("b.rn = 1", "a.rn = 1"))._1 shouldBe None
+    planned(pair.replace("row_number()", "rank()"))._1 shouldBe None
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      size.foreach { n =>
+        spark.conf.set(option, n.toString)
+        planned(pair)._1 shouldBe None
+      }
+    } finally spark.conf.set(option, saved)
   }
 
   it("budgets small grouped and ranked writes without changing shuffle or partition columns") {

@@ -7172,7 +7172,7 @@ case class RefreshMaterializedViewCommand(
             else
               CompactCdfWrite(
                 selected,
-                Some(bytes => profile.appendStep("coalesced_union_distinct", s"estimated_bytes=$bytes", 0L))
+                Some((label, bytes) => profile.appendStep(label, s"estimated_bytes=$bytes", 0L))
               ) { writers =>
                 profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
               }
