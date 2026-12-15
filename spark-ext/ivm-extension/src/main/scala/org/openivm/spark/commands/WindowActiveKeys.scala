@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   And,
   Attribute,
   AttributeMap,
+  AttributeReference,
   AttributeSet,
   Cast,
   EqualNullSafe,
@@ -212,7 +213,21 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       }
     }
 
+    // An input built only from literal rows reads no source, so it holds the same rows before
+    // and after the refresh and moves no partition.
+    def constant(plan: LogicalPlan): Boolean = plan match {
+      case _: OneRowRelation             => true
+      case local: LocalRelation          => !local.isStreaming
+      case _: View                       => false
+      case leaf if leaf.children.isEmpty => false
+      case node =>
+        node.expressions.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e)) &&
+        node.children.forall(constant)
+    }
+
     def projectKey(plan: LogicalPlan, key: Expression): Option[LogicalPlan] = plan match {
+      case fixed if constant(fixed) && key.deterministic && !SubqueryExpression.hasSubquery(key) =>
+        Some(LocalRelation(AttributeReference(keyName, key.dataType)()))
       case project: Project =>
         val inputs = AttributeMap(project.projectList.zip(project.output).map {
           case (alias: Alias, output) => output -> alias.child

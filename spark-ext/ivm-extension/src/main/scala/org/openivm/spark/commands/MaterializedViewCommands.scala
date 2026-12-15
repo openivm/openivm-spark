@@ -1066,6 +1066,23 @@ private[commands] object MvStateLag {
 
 private[commands] object MvCommandHelper {
 
+  /** Rebind a SQL temp view to one analyzed plan before caching it.
+    *
+    * Spark analyzes a SQL temp view again on every read and gives each WITH clause fresh
+    * CTE ids, so the cache never matches a later read of a view whose body has a CTE (every
+    * native window program does) and each reader recomputes the whole body. One stored
+    * plan makes the key-size probe, the key collection and the snapshot filters read the cache.
+    */
+  def pinTempViewPlan(spark: SparkSession, view: String): Unit = {
+    import org.apache.spark.sql.catalyst.plans.logical.{SubqueryAlias, View}
+    val body = spark.table("`" + view.replace("`", "``") + "`").queryExecution.analyzed match {
+      case SubqueryAlias(_, stored: View) if stored.isTempView => stored.child
+      case stored: View if stored.isTempView                   => stored.child
+      case _                                                   => return
+    }
+    org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, body).createOrReplaceTempView(view)
+  }
+
   /** Upper bound on `compiled.sql` length for which the SIMPLE_PROJECTION
     * has-data-apply probe runs the full (allocation-heavy) rewrite. Feeds larger
     * than this are assumed to have a data apply — see
@@ -10504,11 +10521,22 @@ case class RefreshMaterializedViewCommand(
                       .map(body => s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(shape.affectedViewName)} AS\n$body")
                   }
                 }
+              // Each source's signed CDF rows are registered once, under a unique short name,
+              // so the staged-row derivation reads every changed input of the batch.
+              lazy val cdfDeltaViewsCoverSources = {
+                val bySource = cdfChangeBatches.groupBy(_.baseTable)
+                bySource.size == meta.sourceTables.size && bySource.values.forall { batches =>
+                  batches.size == 1 && registeredCdfDeltaViews.get(batches.head).exists { view =>
+                    tempViewShortNames.count(short => view.name.equalsIgnoreCase(s"openivm_delta_$short")) == 1
+                  }
+                }
+              }
               lazy val derivedWindowKeys =
                 if (
                   (propagation.requiresDmlInterception ||
-                    (propagation.requiresMvCdf && meta.sourceTables.size == 1 && cdfRebaselineReasons.isEmpty &&
-                      cdfChangeBatches.size == changeBatches.size)) && preparedSourceAdvance.isEmpty &&
+                    (propagation.requiresMvCdf && cdfRebaselineReasons.isEmpty &&
+                      cdfChangeBatches.size == changeBatches.size &&
+                      (meta.sourceTables.size == 1 || cdfDeltaViewsCoverSources))) && preparedSourceAdvance.isEmpty &&
                   layoutBatches.isEmpty && stateLag.isEmpty && executionSnapshotPinsByQualified.isEmpty
                 )
                   windowCascadeMergeShape.flatMap { shape =>
@@ -10524,7 +10552,7 @@ case class RefreshMaterializedViewCommand(
                           meta.querySql,
                           meta.sourceTables,
                           stripSqlIdent(shape.affectedCol),
-                          if (propagation.requiresDmlInterception) None
+                          if (propagation.requiresDmlInterception || meta.sourceTables.size != 1) None
                           else
                             meta.sourceTables.headOption.filter { source =>
                               MvCatalog
@@ -11117,6 +11145,7 @@ case class RefreshMaterializedViewCommand(
                 }
 
               def activateMaterializedWindowKeys(shape: WindowCascadeMergeShape, stmtIdx: Int): Unit = {
+                MvCommandHelper.pinTempViewPlan(spark, shape.affectedViewName)
                 executeSqlAt(s"CACHE TABLE ${quoteCol(shape.affectedViewName)}", stmtIdx)
                 materializedWindowAffectedView = Some(shape.affectedViewName)
                 windowSinglePassPlan =
@@ -12949,10 +12978,15 @@ case class RefreshMaterializedViewCommand(
     // Native snapshot names use the public MV name, including for backing-table layouts.
     val view      = name.table.replace("`", "``")
     val targetRef = MvCommandHelper.sqlIdent(targetId)
+    // REPLACE WHERE rejects any row outside the predicate, so repeating it on the snapshot
+    // keeps the same rows. As a literal key filter Spark pushes it through the snapshot's
+    // window partitions, grouping keys and UNION arms to the scans, unlike the snapshot's
+    // EXISTS against the affected keys, which runs above the windows over every source row.
+    val keyFilter = if (predicate == "true") "" else s"\nWHERE $predicate"
     val directSql =
       s"""|INSERT INTO delta.`$escapedLocation`
           |REPLACE WHERE $predicate
-          |SELECT * FROM `openivm_new_$view`""".stripMargin
+          |SELECT * FROM `openivm_new_$view`""".stripMargin + keyFilter
     val escapedDeltaPath = viewDeltaPath.replace("`", "``")
     def cascadeSql = {
       val targetColumns = spark.table(targetRef).columns.toSeq.map(quoteCol).mkString(", ")
