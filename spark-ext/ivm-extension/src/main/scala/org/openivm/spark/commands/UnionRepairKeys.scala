@@ -31,7 +31,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       spark: SparkSession,
       analyzed: => LogicalPlan,
       sources: Seq[String],
-      changed: Set[String],
+      changedSources: Set[String],
       facts: => Seq[BoundedLeftJoinFact],
       upstream: Map[String, DataFrame],
       cdf: String => DataFrame
@@ -81,8 +81,30 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
             (a, b, nullSafe)
         }
     }
-    val joins       = root.collect { case j: Join => j }
-    val windows     = root.collect { case w: Window => w }
+    val joins   = root.collect { case j: Join => j }
+    val windows = root.collect { case w: Window => w }
+    // A changed direct fact can be bounded by its groups only if the
+    // other inputs cannot change an owner outside those groups.
+    val rankedFact = upstream.nonEmpty && (sources.toSet -- upstream.keySet).size == 1 &&
+      windows.nonEmpty && joins.nonEmpty && !root.exists(_.isInstanceOf[Union]) &&
+      root.exists(_.isInstanceOf[Aggregate]) && (changedSources -- upstream.keySet).nonEmpty
+    val changed = if (rankedFact) {
+      def occurrences(plan: LogicalPlan): Seq[String] = sourceOf(plan) match {
+        case Some(s) => Seq(s)
+        case None    => plan.children.flatMap(occurrences)
+      }
+      val refs    = occurrences(root)
+      val lookups = changedSources.intersect(upstream.keySet)
+      if (
+        !lookups.forall { source =>
+          refs.count(_ == source) == 1 && joins.exists { j =>
+            j.joinType == LeftOuter && occurrences(j.right) == Seq(source) &&
+            WindowRankOne.unchangedLookup(j.right, upstream(source), cdf(source))
+          }
+        }
+      ) return Left("ranked_lookup_changed")
+      changedSources -- lookups
+    } else changedSources
     val singleJoin  = upstream.nonEmpty && joins.size == 1
     val joinedGroup = singleJoin && root.exists(_.isInstanceOf[Aggregate]) && windows.isEmpty
     val rankedLookup = singleJoin && windows.size == 1 && joins.head.joinType == LeftOuter &&
@@ -208,6 +230,11 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           })
         case _ => false
       }
+    def directField(e: Expression): Boolean = strip(e) match {
+      case _: Attribute => true
+      case c: Cast      => c.child.dataType == c.dataType && c.child.isInstanceOf[Attribute]
+      case _            => false
+    }
     val (input, candidates) = root match {
       case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
         if (u.exists(_.isInstanceOf[Window])) u -> u.output.filter(_.dataType == org.apache.spark.sql.types.StringType)
@@ -221,20 +248,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           if projectedExtrema || (plainUnion && p.exists(n => n.isInstanceOf[Aggregate] || n.isInstanceOf[Distinct])) =>
         // Prefer the physical keys before any lossy public projection. If none
         // are stored, a visible group column bounds a superset of changed rows.
-        val hidden = p.projectList.filter(_.name.matches("openivm_group_key_[0-9]+"))
-        val visible = p.projectList.filter(e =>
-          e.dataType == StringType && (strip(e) match {
-            case _: Attribute => true
-            case c: Cast      => c.child.dataType == c.dataType && c.child.isInstanceOf[Attribute]
-            case _            => false
-          })
-        )
+        val hidden  = p.projectList.filter(_.name.matches("openivm_group_key_[0-9]+"))
+        val visible = p.projectList.filter(e => e.dataType == StringType && directField(e))
         // A lossy projection can leave only boolean flags as hidden keys.
         // Prefer visible string keys to repairing every row with the same flags.
         val flagsOnly = hidden.forall(_.dataType == BooleanType)
         p.child -> (if (flagsOnly && visible.nonEmpty) visible else hidden)
       case p: Project if projectedRankOrJoin =>
-        p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute])
+        p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute] || (rankedFact && directField(e)))
       case _ => return Left("query_shape")
     }
     val attempts = candidates.filter(e => CdfNetChangeGrouping.lossless(e.dataType)).flatMap { output =>

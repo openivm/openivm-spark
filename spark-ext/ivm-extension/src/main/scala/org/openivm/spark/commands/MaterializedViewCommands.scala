@@ -8059,8 +8059,12 @@ case class RefreshMaterializedViewCommand(
       val groupedLookup = meta.refreshType == RefreshTypeCode.GroupRecompute && meta.usesBackingDataTable &&
         meta.queryHasJoin && !hasUnion && singleDirectInput && !changedInputs.keys.exists(resolvedCdf.contains) &&
         meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
+      val directRankedGroup = partitionedWindow && !meta.usesBackingDataTable && meta.queryHasJoin && !hasUnion &&
+        singleDirectInput && changedInputs.keys.count(resolvedCdf.contains) <= 1 &&
+        changedInputs.keys.exists(s => !resolvedCdf.contains(s)) &&
+        originalAnalyzed.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate])
       val keyedFeed =
-        groupedLookup || groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
+        directRankedGroup || groupedLookup || groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
           meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
           (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
            else

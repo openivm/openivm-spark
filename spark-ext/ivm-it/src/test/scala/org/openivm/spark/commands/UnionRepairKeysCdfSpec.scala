@@ -8,6 +8,42 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+  it("limits a grouped fact to its keys only when a ranked lookup preserves every winning payload") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE deliveries(id STRING, meter STRING, units INT) USING DELTA")
+    sql("CREATE TABLE catalog_history(meter STRING, ts INT, label STRING) USING DELTA")
+    sql("INSERT INTO deliveries VALUES ('old','m',1), ('spot','x',1), ('unknown','z',1)")
+    sql("INSERT INTO catalog_history VALUES ('m',1,'a'), ('m',2,'a'), ('x',1,NULL)")
+    sql(s"CREATE MATERIALIZED VIEW catalog_feed $policy AS SELECT * FROM catalog_history")
+    val q = """WITH g AS (SELECT id, MIN(meter) AS meter, SUM(units) AS units FROM deliveries GROUP BY id),
+      | ranked AS (SELECT meter,label,ROW_NUMBER() OVER (PARTITION BY meter ORDER BY ts DESC) AS rn FROM catalog_feed),
+      | lookup AS (SELECT meter,label FROM ranked WHERE rn=1)
+      | SELECT CAST(g.id AS STRING) AS id,g.units,lookup.label FROM g LEFT JOIN lookup ON g.meter=lookup.meter""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW charges $policy AS $q")
+    val counts = "SELECT label, COUNT(*) n FROM charges GROUP BY label"
+    sql(s"CREATE MATERIALIZED VIEW label_counts $policy AS $counts")
+    def check(expected: Int): Unit = {
+      sql("UPDATE deliveries SET units=units+1 WHERE id='spot'")
+      refreshMv("catalog_feed")
+      refreshMv("charges")
+      refreshMv("label_counts")
+      assertMvCorrect("charges", q)
+      assertMvCorrect("label_counts", counts)
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .count(r => r.viewName.endsWith("charges") && r.stepName == "joined_window_keys") shouldBe expected
+    }
+    sql("UPDATE catalog_history SET ts=3 WHERE ts=1")
+    check(1)
+    // A lower ranked row can become the winner without its own row changing.
+    sql("UPDATE catalog_history SET label='b' WHERE ts=2")
+    check(1)
+    sql("UPDATE catalog_history SET ts=0 WHERE meter='m' AND ts=3")
+    check(1)
+    sql("INSERT INTO catalog_history VALUES ('z', 1, 'new')")
+    check(1)
+  }
+
   it("repairs a grouped fact by day while its lookup is unchanged and keeps lookup changes on the native path") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE usage_rows(id INT, meter STRING, ts TIMESTAMP, qty DOUBLE, note STRING) USING DELTA")

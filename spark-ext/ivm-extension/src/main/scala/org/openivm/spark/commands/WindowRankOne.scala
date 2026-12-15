@@ -50,6 +50,41 @@ private[commands] object WindowRankOne {
     try recognize(InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)).map(_._2)
     catch { case NonFatal(_) => None }
 
+  /** The order of a ranked lookup can change without changing its exposed
+    * payload. A closed key has the same cardinality on both sides when the
+    * signs cancel. If every current row and every change image for that key
+    * exposes the same tuple, then either winner yields that tuple.
+    */
+  def unchangedLookup(plan: LogicalPlan, current: DataFrame, changes: => DataFrame): Boolean = try {
+    import org.apache.spark.sql.functions.{col, countDistinct, lit, raise_error, struct, sum, when}
+    val (prefix, window, key) = rankedInput(plan).getOrElse(return false)
+    @tailrec def base(node: LogicalPlan): LogicalPlan = node match {
+      case p: Project if p.projectList.forall(_.isInstanceOf[Attribute]) => base(p.child)
+      case a: SubqueryAlias                                              => base(a.child)
+      case t                                                             => t
+    }
+    val raw = base(window.child)
+    require(WindowRefreshSources.identifier(raw).nonEmpty && !raw.isInstanceOf[View])
+    val values = plan.output.map(x => atWindow(x, prefix).get)
+    if (values.isEmpty) return false
+    val fields = (key ++ values).distinct
+    require(fields.forall(a => raw.outputSet.contains(a) && CdfNetChangeGrouping.lossless(a.dataType)))
+    require(fields.forall(a => current.schema.fields.count(f => f.name == a.name && f.dataType == a.dataType) == 1))
+    val group = struct(key.map(a => col(quote(a.name))): _*).as("k")
+    val value = struct(values.map(a => col(quote(a.name))): _*).as("v")
+    val kind  = col("_change_type")
+    val sign = when(kind.isin("insert", "update_postimage"), lit(1L))
+      .when(kind.isin("delete", "update_preimage"), lit(-1L))
+      .otherwise(raise_error(lit("Unexpected CDF kind")))
+    current
+      .select(group, value, lit(0L).as("w"))
+      .union(changes.select(group, value, sign.as("w")))
+      .groupBy("k")
+      .agg(sum("w").as("net"), countDistinct("v").as("kinds"))
+      .where("net IS NULL OR net <> 0 OR kinds <> 1")
+      .isEmpty
+  } catch { case NonFatal(_) => false }
+
   def outputOnlyRankFields(plan: LogicalPlan): Boolean = {
     val inlined = InlineCTE(alwaysInline = true)(plan)
     recognize(inlined).exists { case (_, shape) =>
@@ -60,7 +95,7 @@ private[commands] object WindowRankOne {
     }
   }
 
-  private def recognize(plan: LogicalPlan): Option[(Window, Shape)] = {
+  private def rankedInput(plan: LogicalPlan): Option[(List[LogicalPlan], Window, Seq[Attribute])] = {
     val (prefix, window) = findWindow(plan, Nil).getOrElse(return None)
     if (window.child.exists(_.isInstanceOf[Window])) return None
     val rank = window.windowExpressions match {
@@ -77,6 +112,12 @@ private[commands] object WindowRankOne {
         if (!atWindow(rankRef, prefix.drop(index + 1)).exists(_.exprId == rank.exprId)) return None
       case _ => return None
     }
+
+    Some((prefix, window, partitionKeys))
+  }
+
+  private def recognize(plan: LogicalPlan): Option[(Window, Shape)] = {
+    val (prefix, window, partitionKeys) = rankedInput(plan).getOrElse(return None)
 
     // Spark places a select-list rename such as `k AS k` below the window, which then
     // partitions and orders on the source attribute while the query exposes the alias.
