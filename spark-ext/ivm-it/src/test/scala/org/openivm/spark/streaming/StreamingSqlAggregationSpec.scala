@@ -119,6 +119,55 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
       )
     }
 
+    it("reads closed MAX_BY winners after the state store without sorting them again") {
+      val source = "strsql_final_winners"
+      val target = "strsql_final_out"
+      createDeltaSource(source, "id INT, ts TIMESTAMP, part STRING, payload STRING")
+      insertRows(
+        source,
+        "(1, TIMESTAMP '2024-01-01 00:01:00', 'a', 'old'), " +
+          "(2, TIMESTAMP '2024-01-01 00:01:00', 'a', NULL), " +
+          "(3, TIMESTAMP '2024-01-01 00:02:00', NULL, 'b'), " +
+          "(4, TIMESTAMP '2024-01-01 01:00:00', 'a', 'next')"
+      )
+      val direct = new java.util.concurrent.CountDownLatch(1)
+      val listener = new org.apache.spark.scheduler.SparkListener {
+        override def onOtherEvent(event: org.apache.spark.scheduler.SparkListenerEvent): Unit = event match {
+          case start: org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart =>
+            def visit(node: org.apache.spark.sql.execution.SparkPlanInfo): Unit = {
+              def state(child: org.apache.spark.sql.execution.SparkPlanInfo): Boolean =
+                child.nodeName == "StateStoreSave" || (child.nodeName == "InputAdapter" && child.children.exists(state))
+              if (node.nodeName == "Project" && node.children.exists(state)) direct.countDown()
+              node.children.foreach(visit)
+            }
+            visit(start.sparkPlanInfo)
+          case _ =>
+        }
+      }
+      spark.sparkContext.addSparkListener(listener)
+      val statement = s"""CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow') AS
+        |SELECT winner.part, winner.id, winner.payload FROM (
+        |  SELECT MAX_BY(named_struct('part',e.part,'id',e.id,'payload',e.payload),
+        |                named_struct('ts',e.ts,'id',e.id)) AS winner
+        |  FROM STREAM $source WATERMARK e.ts DELAY OF INTERVAL 1 MINUTE AS e
+        |  GROUP BY e.part, window(e.ts, '10 minutes')
+        |)""".stripMargin
+      try {
+        createStreamingSqlToCompletion(statement)
+        assert(direct.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        val first = "SELECT * FROM VALUES ('a',2,CAST(NULL AS STRING)), (NULL,3,'b') AS t(part,id,payload)"
+        assertFramesBagEqual(spark.table(target), spark.sql(first))
+        // Reopen the checkpoint. A late observation cannot replace a closed winner.
+        insertRows(
+          source,
+          "(5,TIMESTAMP '2024-01-01 00:04:00','a','late'), " +
+            "(6,TIMESTAMP '2024-01-01 02:00:00','z','advance')"
+        )
+        createStreamingSqlToCompletion(statement)
+        assertFramesBagEqual(spark.table(target), spark.sql(first + " UNION ALL SELECT 'a',4,'next'"))
+      } finally spark.sparkContext.removeSparkListener(listener)
+    }
+
     it("keeps one deterministic latest payload per key in a closed event-time window") {
       val source = "strsql_agg_latest_source"
       val target = "strsql_agg_latest_target"
