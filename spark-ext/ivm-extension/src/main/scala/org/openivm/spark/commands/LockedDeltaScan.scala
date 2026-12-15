@@ -20,6 +20,7 @@ private[commands] object LockedDeltaScan {
 
   private def scan(rows: DataFrame, version: Long, lock: Option[DeltaLog]): DataFrame = try {
     val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
     val plan  = rows.queryExecution.analyzed
     if (plan.collectLeaves().size != 1) return rows
     val updated = plan.transformUp {
@@ -33,7 +34,7 @@ private[commands] object LockedDeltaScan {
             )
           snap = index.getSnapshot
           if snap.version == version && index.metadata.id == snap.metadata.id
-          files <- committedFiles(snap, spark.sessionState.conf.filesMaxPartitionBytes)
+          files <- committedFiles(snap, conf.filesMaxPartitionBytes, conf.filesOpenCostInBytes)
         } yield {
           val local = new TahoeBatchFileIndex(spark, "openivm_locked_source", files, index.deltaLog, index.path, snap) {
             override def matchingFiles(partitionFilters: Seq[Expression], dataFilters: Seq[Expression]): Seq[AddFile] =
@@ -46,32 +47,38 @@ private[commands] object LockedDeltaScan {
     if (updated eq plan) rows else StreamingDatasetAccess.ofRows(spark, updated)
   } catch { case NonFatal(_) => rows }
 
-  // The checksum only bounds the work. Derive the actual scan from a complete, contiguous
-  // transaction log. Leave checkpointed histories and deletion vectors to Delta.
-  private def committedFiles(snapshot: Snapshot, maxBytes: Long): Option[Seq[AddFile]] = {
+  // A checksum may omit its file list. Replay only small, contiguous logs
+  // starting at version zero, and cross-check the result against the CRC.
+  private def committedFiles(snapshot: Snapshot, maxBytes: Long, logBudget: Long): Option[Seq[AddFile]] = {
     val log = snapshot.deltaLog
     if (snapshot.version < 0 || snapshot.version >= log.checkpointInterval(snapshot.metadata)) return None
-    val crc   = snapshot.checksumOpt.filter(_.tableSizeBytes <= maxBytes).getOrElse(return None)
-    val known = crc.allFiles.filter(_.size == crc.numFiles).getOrElse(return None)
-    if (known.exists(_.deletionVector != null)) return None
+    val crc    = snapshot.checksumOpt.filter(_.tableSizeBytes <= maxBytes).getOrElse(return None)
+    val deltas = snapshot.logSegment.deltas
+    if (deltas.size != snapshot.version + 1L || deltas.iterator.map(_.getLen).sum > logBudget) return None
     val active   = scala.collection.mutable.LinkedHashMap.empty[String, AddFile]
     var expected = 0L
     log.getChanges(0L, failOnDataLoss = true).takeWhile(_._1 <= snapshot.version).foreach { case (version, actions) =>
       if (version != expected) return None
       expected += 1
-      actions.foreach {
-        case f: AddFile =>
-          if (f.deletionVector != null || active.put(f.path, f).isDefined) return None
+      // A deletion-vector update removes and adds the same data path in
+      // one commit. Match the old descriptor before installing the new one.
+      val files = actions.toVector
+      files.foreach {
         case r: RemoveFile =>
-          if (r.deletionVector != null || active.remove(r.path).isEmpty) return None
+          if (!active.remove(r.path).exists(_.deletionVector == r.deletionVector)) return None
         case _ => ()
       }
+      files.foreach {
+        case f: AddFile => if (active.put(f.path, f).isDefined) return None
+        case _          => ()
+      }
     }
-    if (
-      expected == snapshot.version + 1 && active.keySet == known.map(_.path).toSet &&
+    val complete = expected == snapshot.version + 1L && active.size == crc.numFiles &&
       active.valuesIterator.map(_.size).sum == crc.tableSizeBytes
-    )
-      Some(active.values.toVector)
-    else None
+    val consistent = crc.allFiles.forall { files =>
+      files.size == crc.numFiles && active.keySet == files.map(_.path).toSet &&
+      files.forall(f => active(f.path).deletionVector == f.deletionVector)
+    }
+    if (complete && consistent) Some(active.values.toVector) else None
   }
 }

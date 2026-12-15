@@ -22,18 +22,18 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
     assert(bind(other, first) eq other)
     val multi = current.unionByName(current)
     assert(bind(multi, first) eq multi)
-    // Delta 3.2 doesn't populate the file list. Missing proof must leave the relation alone.
-    val hasFileList = log.update().checksumOpt.flatMap(_.allFiles).isDefined
-    if (spark.version.startsWith("4.")) assert(hasFileList)
-    assert((captured ne current) == hasFileList)
+    // Without a checksum, Delta remains responsible for file discovery.
+    val hasChecksum = log.update().checksumOpt.isDefined
+    if (spark.version.startsWith("4.")) assert(hasChecksum)
+    assert((captured ne current) == hasChecksum)
     sql("DELETE FROM scan_items WHERE region='a'")
     sql("INSERT INTO scan_items VALUES (4,'c')")
     val after = spark.table("scan_items")
     assert(bind(after, first) eq after)
     def ids(rows: DataFrame): Seq[Int] = rows.collect().toSeq.map(_.getInt(0)).sorted
-    if (hasFileList) ids(captured) shouldBe Seq(1, 2, 3, 3)
+    if (hasChecksum) ids(captured) shouldBe Seq(1, 2, 3, 3)
     val updated = bind(after, first + 2)
-    assert((updated ne after) == hasFileList)
+    assert((updated ne after) == hasChecksum)
     ids(updated) shouldBe Seq(2, 3, 3, 4)
     ids(updated.where("region IS NULL OR region='c'")) shouldBe Seq(3, 3, 4)
     val pinned = sql(s"SELECT * FROM scan_items VERSION AS OF $first")
@@ -44,11 +44,40 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
     ids(versioned) shouldBe Seq(1, 2, 3, 3)
     val now   = sql(s"SELECT * FROM scan_items VERSION AS OF ${first + 2}")
     val fixed = LockedDeltaScan.pinned(now, first + 2)
-    assert((fixed ne now) == hasFileList)
+    assert((fixed ne now) == hasChecksum)
     ids(fixed) shouldBe Seq(2, 3, 3, 4)
     sql("INSERT INTO scan_items VALUES (5,'a')")
     val later = spark.table("scan_items")
     assert(bind(later, first + 3) eq later)
     ids(fixed) shouldBe Seq(2, 3, 3, 4)
+  }
+
+  it("uses the current deletion vector when the CRC omits AddFiles") {
+    val option = "spark.databricks.delta.allFilesInCrc.enabled"
+    val saved  = spark.conf.getOption(option)
+    try {
+      spark.conf.set(option, "false")
+      sql("""CREATE TABLE scan_vectors USING DELTA
+            |TBLPROPERTIES ('delta.enableDeletionVectors'='true')
+            |AS SELECT id FROM range(100)""".stripMargin)
+      def capture(): DataFrame = {
+        val df    = spark.table("scan_vectors")
+        val log   = DeltaTableVersion.deltaLogFromPlan(df.queryExecution.analyzed).get
+        val snap  = log.update()
+        val bound = LockedDeltaScan.bind(ResolvedSource(df, log, snap.version))
+        if (spark.version.startsWith("4.")) {
+          assert(snap.checksumOpt.exists(_.allFiles.isEmpty))
+          assert(bound ne df)
+        }
+        bound
+      }
+      sql("DELETE FROM scan_vectors WHERE id = 6")
+      val first = capture()
+      sql("DELETE FROM scan_vectors WHERE id IN (7,8)")
+      val second             = capture()
+      def ids(df: DataFrame) = df.where("id BETWEEN 5 AND 9").collect().map(_.getLong(0)).sorted.toSeq
+      if (spark.version.startsWith("4.")) ids(first) shouldBe Seq(5L, 7L, 8L, 9L)
+      ids(second) shouldBe Seq(5L, 9L)
+    } finally saved.fold(spark.conf.unset(option))(v => spark.conf.set(option, v))
   }
 }

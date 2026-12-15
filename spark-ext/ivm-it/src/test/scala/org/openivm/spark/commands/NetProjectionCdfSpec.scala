@@ -4,12 +4,9 @@ import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class NetProjectionSnapshotCdfSpec extends IvmParitySpecBase("projection-snapshot-cdf") with CdfMode {
-  // The direct file scan only applies to parents without deletion vectors.
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.databricks.delta.properties.defaults.enableDeletionVectors" -> "false",
-    "spark.databricks.delta.delete.deletionVectors.persistent"         -> "false",
-    FeatureGate.ProfileRefreshKey                                      -> "true",
-    AppendOnlyProjection.EnabledKey                                    -> "true"
+    FeatureGate.ProfileRefreshKey   -> "true",
+    AppendOnlyProjection.EnabledKey -> "true"
   )
 
   it("reprojects a pinned parent without dropping colliding rows or duplicate deliveries") {
@@ -35,15 +32,14 @@ class NetProjectionSnapshotCdfSpec extends IvmParitySpecBase("projection-snapsho
     check()
     sql("INSERT INTO source_bag VALUES (5,'z',NULL)")
     check()
-    // Delta 3.2 omits the checksum file list. Preserve the signed repair
-    // when the parent snapshot cannot be proved from the transaction log.
-    val plan     = spark.table("parent_bag").queryExecution.analyzed
-    val log      = org.openivm.spark.common.DeltaTableVersion.deltaLogFromPlan(plan).get
-    val hasFiles = log.update().checksumOpt.flatMap(_.allFiles).isDefined
-    if (spark.version.startsWith("4.")) assert(hasFiles)
+    // Preserve the signed repair when the log does not have a checksum.
+    val plan        = spark.table("parent_bag").queryExecution.analyzed
+    val log         = org.openivm.spark.common.DeltaTableVersion.deltaLogFromPlan(plan).get
+    val hasChecksum = log.update().checksumOpt.isDefined
+    if (spark.version.startsWith("4.")) assert(hasChecksum)
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("projected_bag"))
     steps.count(_.stepName == "signed_projection_replace") shouldBe 2
-    steps.count(_.stepName == "signed_projection_snapshot") shouldBe (if (hasFiles) 2 else 0)
+    steps.count(_.stepName == "signed_projection_snapshot") shouldBe (if (hasChecksum) 2 else 0)
   }
 }
 
