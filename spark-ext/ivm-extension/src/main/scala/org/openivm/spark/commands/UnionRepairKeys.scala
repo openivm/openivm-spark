@@ -60,7 +60,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       cdf: String => DataFrame,
       windowSlice: Boolean = false,
       grid: Boolean = false,
-      bindCalendar: Option[LogicalPlan => LogicalPlan] = None
+      bindCalendar: Option[LogicalPlan => LogicalPlan] = None,
+      calendarDomain: Option[CalendarDomain] = None
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
     val root =
@@ -253,6 +254,17 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           // Only inherited key columns survive the child output check.
           trace(g.child, key)
         case d: Distinct => trace(d.child, key)
+        // A GROUPING SETS expansion preserves a partition only when all
+        // alternatives carry the same key. A subtotal that drops it must decline.
+        case e: Expand if calendarDomain.nonEmpty =>
+          val mapped = e.projections.map(p => through(key, e.output, p))
+          require(mapped.forall(_.semanticEquals(mapped.head)))
+          trace(e.child, mapped.head)
+        case j: Join if calendarDomain.exists(_.join == j) =>
+          // The grid contributes no per-source keys. Changes to its shared
+          // bounds contribute all of the literal keys in CalendarDomain.
+          require(key.semanticEquals(j.left.output.head))
+          Nil
         // A constant UNION arm has no changes of its own. It still participates
         // in replacement when its key coincides with a changed group.
         case _: OneRowRelation if bindCalendar.nonEmpty => Nil
@@ -442,13 +454,15 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         require(arms.map(_.source).toSet == changed)
         // A projected constant is not a direct partition key. Prefer a
         // reverse lookup to letting it hide a usable group identifier.
-        require(!windowSlice || arms.exists(_.key.references.nonEmpty))
+        // Each UNION arm can supply a literal group from the constant grid.
+        require(!windowSlice || calendarDomain.nonEmpty || arms.exists(_.key.references.nonEmpty))
         output.toAttribute -> arms
       }.toOption
     }
     val simple = attempts.filterNot(_._2.exists(_.lookup.isDefined))
     val proofs = if (simple.nonEmpty) simple else attempts.take(1)
-    if (!proofs.exists(_._2.exists(_.key.references.nonEmpty))) return Left("no_common_key")
+    if (proofs.isEmpty || (calendarDomain.isEmpty && !proofs.exists(_._2.exists(_.key.references.nonEmpty))))
+      return Left("no_common_key")
     val direct = facts.map(f => f.name -> f).toMap
     if (direct.keySet ++ upstream.keySet != sources.toSet) return Left("indirect_source")
     def pin(plan: LogicalPlan): LogicalPlan = {

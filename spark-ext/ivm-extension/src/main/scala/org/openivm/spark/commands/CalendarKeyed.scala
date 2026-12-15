@@ -73,6 +73,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     // Expose an anti-join's inputs to both the source snapshot and the key
     // tracer. Leaving a correlated source inside an expression would miss it.
     val root = WindowActiveKeys.decorrelateLookup(inlined).transformAllExpressions {
+      case s: ScalarSubquery if s.children.isEmpty => CalendarDomain.constant(s)
       case c: Cast if c.dataType == TimestampType && c.child.isInstanceOf[CurrentTimestamp] => c.child
     }
     val sourceOf             = WindowRefreshSources.resolve(spark, sources).get
@@ -132,6 +133,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         bounded.transformAllExpressions { case _: CurrentTimestamp =>
           Literal(projected.get._2, TimestampType)
         }
+    val grid = CalendarDomain.find(frozen)
+    grid.foreach { d =>
+      require(boundaries.isEmpty && d.bounds.collect {
+        case n if sourceOf(n).isDefined => sourceOf(n).get
+      }.toSet == sources.toSet)
+    }
     // Reject unsupported key paths at CREATE even if the first batch would
     // change only a subset of the inputs. No data are read for this proof.
     val empty = root.collect {
@@ -149,13 +156,15 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         empty,
         empty,
         windowSlice = true,
-        bindCalendar = Some(identity)
+        bindCalendar = Some(identity),
+        calendarDomain = grid
       )
       .toOption
       .get
     require(UnionRepairKeys.matches(keys, rows, root.schema))
+    require(grid.isEmpty || keys.columns.length == 1)
     require(projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1))))
-    Keyed(frozen, timeZone, today, boundaries, projected)
+    Keyed(frozen, timeZone, today, boundaries, projected, grid)
   }.toOption
 
   private final case class Keyed(
@@ -163,10 +172,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       zone: ZoneId,
       today: Int,
       boundaries: Seq[Boundary],
-      projected: Option[(String, Long)]
+      projected: Option[(String, Long)],
+      grid: Option[CalendarDomain]
   ) extends Plan {
     val reason =
-      if (projected.isDefined) "keyed_clock_repair"
+      if (grid.nonEmpty) "calendar_grid_repair"
+      else if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
       else if (frozen.isInstanceOf[Union]) "union_partition_repair"
       else if (
@@ -242,10 +253,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             current,
             feeds,
             windowSlice = true,
-            bindCalendar = Some(bind)
+            bindCalendar = Some(bind),
+            calendarDomain = grid
           )
           .toOption
-        (keys, rows) = pair
+        (changes, rows) = pair
+        keys            = grid.fold(changes)(_.affected(input, bind, changes))
         if UnionRepairKeys.matches(keys, rows, frozen.schema)
         if projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1)))
       } yield Update(

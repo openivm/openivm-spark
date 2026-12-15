@@ -21,6 +21,53 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     assertMvCorrect(name, query.replace("current_date()", "date_add(current_date(),1)"))
   }
 
+  it("widens a running grid to every literal group when the global calendar changes") {
+    sql("CREATE TABLE red_events(d INT, v INT) USING DELTA")
+    sql("CREATE TABLE blue_events(d INT, v INT) USING DELTA")
+    sql("INSERT INTO red_events VALUES (4,1),(4,1)")
+    sql("INSERT INTO blue_events VALUES (5,3)")
+    val q = """WITH entries AS (
+      | SELECT 'red' k,d,v FROM red_events UNION ALL SELECT 'blue' k,d,v FROM blue_events
+      |), tags AS (
+      | SELECT 'red' k UNION ALL SELECT 'blue' k UNION ALL SELECT 'missing' k
+      |), params AS (SELECT 7 AS last_day), bounds AS (
+      | SELECT coalesce(min(d),(SELECT last_day FROM params)) AS first_day
+      | FROM entries WHERE d <= (SELECT last_day FROM params)
+      |), days AS (
+      | SELECT d FROM bounds CROSS JOIN params LATERAL VIEW explode(sequence(first_day,last_day)) t AS d
+      |), totals AS (
+      | SELECT k,d,sum(v) AS amount FROM entries GROUP BY GROUPING SETS ((k,d),(k))
+      |)
+      | SELECT t.k,c.d,sum(coalesce(a.amount,0)) OVER (
+      | PARTITION BY t.k ORDER BY c.d ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n,
+      | current_timestamp() AS refreshed FROM tags t CROSS JOIN days c
+      | LEFT JOIN totals a ON t.k=a.k AND c.d=a.d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW running_grid REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val id = spark.sessionState.sqlParser.parseTableIdentifier("running_grid")
+    def check(dml: String): Unit = {
+      sql(dml)
+      refreshMv("running_grid")
+      val meta     = MvCatalog.lookup(spark, id).get
+      val instant  = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+      val micros   = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
+      val analyzed = sql(q).queryExecution.analyzed
+      ClockedCdf.prepare(spark, q, analyzed, meta.sourceTables).get.plan.reason shouldBe "calendar_grid_repair"
+      assertMvCorrect("running_grid", q.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    }
+    check("INSERT INTO red_events VALUES (6,2)")
+    check("INSERT INTO blue_events VALUES (2,7)")
+    check("DELETE FROM blue_events WHERE d = 2")
+    check("DELETE FROM red_events")
+    check("DELETE FROM blue_events")
+    val unsafe = q.replace("((k,d),(k))", "((k,d),(d))")
+    ClockedCdf.prepare(
+      spark,
+      unsafe,
+      sql(unsafe).queryExecution.analyzed,
+      MvCatalog.lookup(spark, id).get.sourceTables
+    ) shouldBe None
+  }
+
   it("keeps hashed text keys valid across binary display settings without ignoring real binary values") {
     sql("CREATE TABLE hashed_history(k STRING, rev INT, observed DATE) USING DELTA")
     sql("INSERT INTO hashed_history VALUES ('a',1,current_date()),('b',2,current_date())")
