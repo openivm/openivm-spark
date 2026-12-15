@@ -46,12 +46,12 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
 
   it("limits a grouped fact to its keys only when a ranked lookup preserves every winning payload") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
-    sql("CREATE TABLE deliveries(id STRING, meter STRING, units INT) USING DELTA")
+    sql("CREATE TABLE meter_deliveries(id STRING, meter STRING, units INT) USING DELTA")
     sql("CREATE TABLE catalog_history(meter STRING, ts INT, label STRING) USING DELTA")
-    sql("INSERT INTO deliveries VALUES ('old','m',1), ('spot','x',1), ('unknown','z',1)")
+    sql("INSERT INTO meter_deliveries VALUES ('old','m',1), ('spot','x',1), ('unknown','z',1)")
     sql("INSERT INTO catalog_history VALUES ('m',1,'a'), ('m',2,'a'), ('x',1,NULL)")
     sql(s"CREATE MATERIALIZED VIEW catalog_feed $policy AS SELECT * FROM catalog_history")
-    val q = """WITH g AS (SELECT id, MIN(meter) AS meter, SUM(units) AS units FROM deliveries GROUP BY id),
+    val q = """WITH g AS (SELECT id, MIN(meter) AS meter, SUM(units) AS units FROM meter_deliveries GROUP BY id),
       | ranked AS (SELECT meter,label,ROW_NUMBER() OVER (PARTITION BY meter ORDER BY ts DESC) AS rn FROM catalog_feed),
       | lookup AS (SELECT meter,label FROM ranked WHERE rn=1)
       | SELECT CAST(g.id AS STRING) AS id,g.units,lookup.label FROM g LEFT JOIN lookup ON g.meter=lookup.meter""".stripMargin
@@ -59,7 +59,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     val counts = "SELECT label, COUNT(*) n FROM charges GROUP BY label"
     sql(s"CREATE MATERIALIZED VIEW label_counts $policy AS $counts")
     def check(expected: Int): Unit = {
-      sql("UPDATE deliveries SET units=units+1 WHERE id='spot'")
+      sql("UPDATE meter_deliveries SET units=units+1 WHERE id='spot'")
       refreshMv("catalog_feed")
       refreshMv("charges")
       refreshMv("label_counts")
@@ -403,10 +403,12 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     sql("DELETE FROM edits WHERE k IS NULL")
     check()
-    RefreshProfileCatalog.scanAll(spark).count(_.stepName == "joined_window_keys") shouldBe 3
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("latest_edit") && r.stepName == "joined_window_keys") shouldBe 3
   }
 
-  it("replaces a shared group for aggregate windows but keeps an unrelated lookup on its normal path") {
+  it("repairs aggregate windows by product or mapping key and falls back when both sources change") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE rollups_src(product STRING, k INT, part INT, v INT) USING DELTA")
     sql("CREATE TABLE mapping_src(k INT, descr STRING) USING DELTA")
@@ -434,9 +436,16 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     sql("UPDATE mapping_src SET descr='other' WHERE k=1")
     check()
-    RefreshProfileCatalog
+    def repairs: Int = RefreshProfileCatalog
       .scanAll(spark)
-      .count(r => r.viewName.endsWith("rollups_joined") && r.stepName == "joined_window_keys") shouldBe 1
+      .count(r => r.viewName.endsWith("rollups_joined") && r.stepName == "joined_window_keys")
+    // The mapping-only edit can be repaired by k. A rollup edit can
+    // change every k for a product, so a mixed batch has no common key.
+    repairs shouldBe 2
+    sql("UPDATE rollups_src SET v=0 WHERE product='b' AND k=2")
+    sql("UPDATE mapping_src SET descr='again' WHERE k=1")
+    check()
+    repairs shouldBe 2
   }
 
   it("replaces only changed dates in projected feeds and carries along unchanged duplicates") {
@@ -601,13 +610,13 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     sql("CREATE TABLE b_issues(k STRING, n INT) USING DELTA")
     sql("INSERT INTO a_issues VALUES ('X',1),('X',1),('X',2),(NULL,1)")
     sql("INSERT INTO b_issues VALUES ('X',1),('X',3),(NULL,2)")
-    sql(s"CREATE MATERIALIZED VIEW a_feed $policy AS SELECT k,n FROM a_issues")
-    sql(s"CREATE MATERIALIZED VIEW b_feed $policy AS SELECT k,n FROM b_issues")
-    val q = """WITH issues AS (SELECT * FROM a_feed UNION SELECT * FROM b_feed)
+    sql(s"CREATE MATERIALIZED VIEW issues_a_feed $policy AS SELECT k,n FROM a_issues")
+    sql(s"CREATE MATERIALIZED VIEW issues_b_feed $policy AS SELECT k,n FROM b_issues")
+    val q = """WITH issues AS (SELECT * FROM issues_a_feed UNION SELECT * FROM issues_b_feed)
       |SELECT CAST(k AS STRING) AS code, CAST(n AS INT) AS issue_count FROM issues""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW issues_mv $policy AS $q")
     def check(): Unit = {
-      Seq("a_feed", "b_feed", "issues_mv").foreach(refreshMv(_))
+      Seq("issues_a_feed", "issues_b_feed", "issues_mv").foreach(refreshMv(_))
       assertMvCorrect("issues_mv", q)
     }
     sql("UPDATE a_issues SET k=NULL WHERE n=2")
