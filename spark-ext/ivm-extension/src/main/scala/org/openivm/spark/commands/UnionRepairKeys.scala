@@ -15,6 +15,8 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   GetStructField,
   Literal,
+  Md5,
+  Sha2,
   Stack,
   PredicateHelper
 }
@@ -420,6 +422,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       case c: Cast      => c.child.dataType == c.dataType && c.child.isInstanceOf[Attribute]
       case _            => false
     }
+    // A digest need not identify a unique row. The same predicate replaces
+    // the complete bucket in every branch, including collisions and copies.
+    def digest(e: Expression): Boolean = strip(e) match {
+      case _: Md5 | _: Sha2 => true
+      case _                => false
+    }
+    val signedUnion = plainUnion && !windowSlice && root.isInstanceOf[Project] &&
+      !root.exists(n => n.isInstanceOf[Aggregate] || n.isInstanceOf[Distinct])
     val (input, candidates) = root match {
       case s: Sort if bindCalendar.nonEmpty && !s.global => s.child -> s.output
       case p: Project if (windowSlice && windows.nonEmpty) || bindCalendar.nonEmpty =>
@@ -445,6 +455,11 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         // Prefer visible string keys to repairing every row with the same flags.
         val flagsOnly = hidden.forall(_.dataType == BooleanType)
         p.child -> (if (flagsOnly && visible.nonEmpty) visible else hidden)
+      case p: Project if signedUnion =>
+        val hashes = p.projectList.filter(digest)
+        // Repeated reads of one feed can share a scan when the same
+        // physical attributes reach the output in all branches.
+        p.child -> (if (hashes.nonEmpty || sources.size > 1) hashes else p.projectList.filter(directField))
       case p: Project if projectedRankOrJoin =>
         p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute] || (rankedFact && directField(e)))
       case _ => return Left("query_shape")
@@ -454,6 +469,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       scala.util.Try {
         val arms = trace(input, strip(output))
         require(arms.map(_.source).toSet == changed)
+        require(!signedUnion || digest(output) || arms.forall(_.key.isInstanceOf[Attribute]))
         // A projected constant is not a direct partition key. Prefer a
         // reverse lookup to letting it hide a usable group identifier.
         // Each UNION arm can supply a literal group from the constant grid.

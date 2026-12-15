@@ -8253,17 +8253,17 @@ case class RefreshMaterializedViewCommand(
             DeltaTableVersion.deltaLogOption(spark, meta.location).exists(_.update().metadata.partitionColumns.isEmpty)
           )
         else None
+      val projectedUnion = meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
+        !meta.usesBackingDataTable && !batchInsertOnly && hasUnion && feedRepairAllowed
+      val dateUnion = projectedUnion && originalAnalyzed.output.exists(_.dataType == DateType)
       val keyedFeed =
-        grid.isDefined || directRankedGroup || groupedLookup || groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
+        (projectedUnion && !dateUnion) || grid.isDefined || directRankedGroup || groupedLookup || groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
           meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
           (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
            else
              partitionedWindow && originalAnalyzed.exists(
                _.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate]
              )))
-      val dateUnion = meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
-        !meta.usesBackingDataTable && !batchInsertOnly && hasUnion && feedRepairAllowed &&
-        originalAnalyzed.output.exists(_.dataType == DateType)
       val groupedWindow =
         meta.refreshType == RefreshTypeCode.WindowPartition && meta.usesBackingDataTable && compiledUnion
       val unionLookup = meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin &&
@@ -8282,6 +8282,7 @@ case class RefreshMaterializedViewCommand(
             "joined_aggregate_keys"
           else if (unionGroup) "union_group_keys"
           else if (unionRank) "union_rank_keys"
+          else if (projectedUnion && !dateUnion) "union_projection_keys"
           else if (keyedFeed) "joined_window_keys"
           else if (groupedWindow) "group_window_affected_keys"
           else if (unionLookup) "union_lookup_affected_keys"

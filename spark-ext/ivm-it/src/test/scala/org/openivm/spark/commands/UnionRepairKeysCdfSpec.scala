@@ -8,6 +8,61 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+  it("replaces signed UNION ALL hash buckets including duplicates and unchanged siblings") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    for (name <- List("first", "second")) {
+      sql(s"CREATE TABLE ${name}_raw(id INT, a STRING, payload INT) USING DELTA")
+      sql(s"INSERT INTO ${name}_raw VALUES (1,'A',1),(2,'a',1),(3,NULL,2),(4,'x',9)")
+      sql(s"CREATE MATERIALIZED VIEW ${name}_mv $policy AS SELECT * FROM ${name}_raw")
+    }
+    val q = """WITH u AS (
+      | SELECT a, payload FROM first_mv WHERE payload > 0
+      | UNION ALL SELECT a, payload FROM second_mv
+      |)
+      | SELECT md5(lower(a)) AS bucket, payload FROM u""".stripMargin
+    val rollup = "SELECT bucket, count(*) AS n FROM bucket_mv GROUP BY bucket"
+    sql(s"CREATE MATERIALIZED VIEW bucket_mv $policy AS $q")
+    sql(s"CREATE MATERIALIZED VIEW bucket_counts $policy AS $rollup")
+    def check(): Unit = {
+      Seq("first_mv", "second_mv", "bucket_mv", "bucket_counts").foreach(refreshMv)
+      assertMvCorrect("bucket_mv", q)
+      assertMvCorrect("bucket_counts", rollup)
+    }
+    sql("DELETE FROM first_raw WHERE id IN (1,3)")
+    check()
+    sql("UPDATE second_raw SET a='b' WHERE id=2")
+    sql("UPDATE first_raw SET payload=0 WHERE id=2")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("bucket_mv") && r.stepName == "union_projection_keys") shouldBe 2
+  }
+
+  it("repairs repeated UNION ALL branches by unchanged input fields, including null keys") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE metric_inputs(id STRING, n INT) USING DELTA")
+    sql("INSERT INTO metric_inputs VALUES ('a',2),('b',1),(NULL,1),(NULL,2)")
+    sql(s"CREATE MATERIALIZED VIEW metrics $policy AS SELECT * FROM metric_inputs")
+    val q = """WITH u AS (
+      | SELECT id, n + 1 AS value, 'start' AS stage FROM metrics WHERE n>0
+      | UNION ALL SELECT id, n - 1 AS value, 'end' AS stage FROM metrics WHERE n>1
+      |)
+      | SELECT id,value,stage FROM u WHERE value >= 1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW slices_mv $policy AS $q")
+    def check(): Unit = {
+      refreshMv("metrics")
+      refreshMv("slices_mv")
+      assertMvCorrect("slices_mv", q)
+    }
+    sql("UPDATE metric_inputs SET id='b',n=1 WHERE id='a'")
+    check()
+    sql("DELETE FROM metric_inputs WHERE id IS NULL AND n=2")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("slices_mv") && r.stepName == "union_projection_keys") shouldBe 2
+  }
+
   it("limits a grouped fact to its keys only when a ranked lookup preserves every winning payload") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE meter_deliveries(id STRING, meter STRING, units INT) USING DELTA")
