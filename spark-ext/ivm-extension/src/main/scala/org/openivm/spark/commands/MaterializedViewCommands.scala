@@ -8144,7 +8144,22 @@ case class RefreshMaterializedViewCommand(
               val fields = keys.schema.fields
               // The lineage proof admits only lossless key types. The same hash on
               // both sides also bounds a mixed tuple. Prefer an existing date slice.
-              if (keyedFeed && !unionRank && !fields.exists(_.dataType == DateType)) hashedKeyPredicate(keys)
+              if (keyedFeed && !unionRank && !fields.exists(_.dataType == DateType))
+                hashedKeyPredicate(keys).orElse {
+                  // If the row keys exceed the local budget, a projection onto
+                  // all physical partition columns can still be small. Replace
+                  // that same superset on both sides, including unchanged siblings.
+                  val partitions = DeltaLog.forTable(spark, new Path(meta.location)).update().metadata.partitionColumns
+                  val layout     = fields.filter(f => partitions.contains(f.name) && f.dataType == StringType)
+                  if (layout.isEmpty || layout.length != partitions.size) None
+                  else {
+                    val groups = keys.select(layout.map(f => col(quoteCol(f.name))).toSeq: _*).distinct()
+                    boundedKeyPredicate(groups, layout, "").map { result =>
+                      profile.appendStep(strategy + "_partition_keys", "", 0L)
+                      result
+                    }
+                  }
+                }
               else if (unionRank && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
               else
                 fields.find(_.dataType == DateType).flatMap { day =>

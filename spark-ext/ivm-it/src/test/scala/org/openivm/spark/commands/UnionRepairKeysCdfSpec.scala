@@ -433,6 +433,33 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     RefreshProfileCatalog.scanAll(spark).count(_.stepName == "group_window_affected_keys") shouldBe 4
   }
 
+  it("bounds oversized group repairs by their physical partitions including nulls and moves") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE readings_src(k STRING, zone STRING, v INT) USING DELTA")
+    sql("INSERT INTO readings_src VALUES ('other','west',0),('sibling','east',1),('unknown',NULL,2)")
+    val q = """WITH ranges AS (
+      |  SELECT k, zone, MAX(v) AS hi, MIN(v) AS lo, COUNT(*) AS n FROM readings_src GROUP BY k, zone
+      |) SELECT k, zone, concat_ws('/',hi,lo) AS span, n FROM ranges""".stripMargin
+    sql(
+      s"CREATE MATERIALIZED VIEW readings_mv USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') PARTITIONED BY (zone) $policy AS $q"
+    )
+    val consumer = "SELECT k, zone, span FROM readings_mv"
+    sql(s"CREATE MATERIALIZED VIEW readings_copy $policy AS $consumer")
+    def check(): Unit = {
+      refreshMv("readings_mv")
+      refreshMv("readings_copy")
+      assertMvCorrect("readings_mv", q)
+      assertMvCorrect("readings_copy", consumer)
+    }
+    sql("INSERT INTO readings_src SELECT cast(id AS STRING), IF(id % 2 = 0, 'east', NULL), 3 FROM range(131073)")
+    check()
+    sql("UPDATE readings_src SET zone = 'north' WHERE v = 3")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("readings_mv") && r.stepName == "group_winner_keys_partition_keys") shouldBe 2
+  }
+
   it("repairs the hidden group of a MAX_BY struct when winners move or disappear") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE state_log(k STRING, ts INT, v STRING) USING DELTA")
