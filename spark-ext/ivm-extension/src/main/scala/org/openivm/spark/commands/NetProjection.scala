@@ -17,6 +17,13 @@ import scala.util.control.NonFatal
 private[commands] object NetProjection {
   import DistinctPresence.{quote, SignColumn}
 
+  def changeWeight: org.apache.spark.sql.Column = {
+    val kind = col("_change_type")
+    when(kind.isin("insert", "update_postimage"), lit(1))
+      .when(kind.isin("delete", "update_preimage"), lit(-1))
+      .otherwise(raise_error(lit("Unexpected CDF row in signed projection")))
+  }
+
   def signed(
       spark: SparkSession,
       input: LogicalPlan,
@@ -35,13 +42,7 @@ private[commands] object NetProjection {
     def changes(source: String): DataFrame = {
       val rows = read(source)
       require(!rows.columns.exists(_.equalsIgnoreCase(SignColumn)))
-      val kind = col("_change_type")
-      rows.withColumn(
-        SignColumn,
-        when(kind.isin("insert", "update_postimage"), lit(1))
-          .when(kind.isin("delete", "update_preimage"), lit(-1))
-          .otherwise(raise_error(lit("Unexpected CDF row in signed projection")))
-      )
+      rows.withColumn(SignColumn, changeWeight)
     }
     AppendOnlyProjection.signedProjection(spark, input, sources, requireLosslessInput = false, Some(changes))
   }
