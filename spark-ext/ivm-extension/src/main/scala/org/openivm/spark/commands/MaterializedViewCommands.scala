@@ -7718,10 +7718,16 @@ case class RefreshMaterializedViewCommand(
       }
       if (clocked && !initializingPolicy) {
         def writeSlice(keys: DataFrame, rows: String => DataFrame): Boolean =
-          hashedKeyPredicate(keys).exists { filter =>
-            if (filter != "false")
+          profile.timeStep("clocked_slice_keys") { hashedKeyPredicate(keys) } match {
+            case Some("false") =>
+              profile.appendStep("clocked_slice_empty", "", 0L)
+              true
+            case Some(filter) =>
               profile.timeStep("clocked_slice_replace") { overwriteKeySlice(rows(filter), filter) }
-            true
+              true
+            case None =>
+              profile.appendStep("clocked_slice_relational", "", 0L)
+              false
           }
         val result =
           if (
