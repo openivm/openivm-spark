@@ -27,6 +27,18 @@ import scala.util.Try
 private[commands] object StatementClockProjection {
   val Property = "_ivm_statement_clock_snapshot"
 
+  def previousRows(spark: SparkSession, meta: MvMetadata): DataFrame = {
+    val old = spark.read
+      .format("delta")
+      .option("ignoreMissingFiles", "false")
+      .option("ignoreCorruptFiles", "false")
+      .option("versionAsOf", meta.lastVersion)
+      .load(meta.location)
+    val id = meta.properties(MvMetadata.TargetDeltaTableIdKey)
+    CdfCreateSnapshots.verifyRead(old, meta.name.table, meta.location, id, meta.lastVersion)
+    old
+  }
+
   final case class Proof(
       column: String,
       snapshot: FullSourceSnapshot.Snapshot,
@@ -48,13 +60,7 @@ private[commands] object StatementClockProjection {
           .get(MvMetadata.TargetDeltaTableIdKey)
           .contains(head.metadata.id)
       )
-      val old = spark.read
-        .format("delta")
-        .option("ignoreMissingFiles", "false")
-        .option("ignoreCorruptFiles", "false")
-        .option("versionAsOf", meta.lastVersion)
-        .load(meta.location)
-      CdfCreateSnapshots.verifyRead(old, meta.name.table, meta.location, head.metadata.id, meta.lastVersion)
+      val old                      = previousRows(spark, meta)
       def layout(frame: DataFrame) = frame.schema.fields.toSeq.map(f => f.name -> f.dataType)
       require(layout(old) == layout(original))
       require(old.columns.count(_.equalsIgnoreCase(column)) == 1)

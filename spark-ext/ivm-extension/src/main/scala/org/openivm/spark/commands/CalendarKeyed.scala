@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DateType, TimestampType}
-import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
 
 import java.time.{Instant, ZoneId}
 import scala.util.Try
@@ -198,9 +198,18 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         Update(
           "clock_column_advance",
           () => {
-            val quoted = "`" + column.replace("`", "``") + "`"
-            spark.sql(s"UPDATE ${input.target} SET $quoted = timestamp_micros($micros)").collect()
-            ()
+            // Every row gets the same new timestamp. Reuse the pinned values
+            // and let Delta report removed and added files through CDF instead
+            // of producing separate UPDATE images for every row.
+            StatementClockProjection
+              .previousRows(spark, input.meta)
+              .withColumn(column, org.apache.spark.sql.functions.expr(s"timestamp_micros($micros)"))
+              .write
+              .format("delta")
+              .mode("overwrite")
+              .option("replaceWhere", "true")
+              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+              .save(input.meta.location)
           },
           uniformClock = Some(column)
         )

@@ -82,6 +82,8 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       |)
       | SELECT k,v,n,current_timestamp() AS refreshed FROM picked WHERE r=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW timed_view REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val child = "SELECT k, v, refreshed FROM timed_view WHERE v > 3"
+    sql(s"CREATE MATERIALIZED VIEW timed_child REFRESH POLICY INCREMENTAL STRICT AS $child")
     val id = spark.sessionState.sqlParser.parseTableIdentifier("timed_view")
     def check(clockOnly: Boolean): Unit = {
       val start = mvDataVersion("timed_view")
@@ -92,6 +94,8 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       mvDataVersion("timed_view") shouldBe start + 1
       meta.properties.contains(ForwardedClock.Property) shouldBe clockOnly
       assertMvCorrect("timed_view", q.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      refreshMv("timed_child")
+      assertMvCorrect("timed_child", child)
     }
     check(clockOnly = true)
     sql("INSERT INTO timed_items VALUES ('a',array(7,8),4), (NULL,array(5),5)")
