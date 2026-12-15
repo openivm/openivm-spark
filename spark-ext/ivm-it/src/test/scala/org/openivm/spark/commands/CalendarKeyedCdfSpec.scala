@@ -461,4 +461,60 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       java.time.Instant.now()
     ) shouldBe None
   }
+
+  it("writes only new or expired days and skips changes inside the same calendar") {
+    val source = "span_events"
+    val mv     = "span_dates"
+    sql(s"CREATE TABLE $source (k INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (NULL),(-1),(0)")
+    val q = s"""WITH days AS (SELECT k FROM $source UNION SELECT k FROM $source),
+      | bounds AS (SELECT min(k) lo, max(k) hi FROM days),
+      | calendar AS (SELECT explode(sequence(
+      |   date_add(current_date(),least(-2,lo)),
+      |   date_add(current_date(),greatest(0,hi)), INTERVAL 1 DAY)) d FROM bounds)
+      | SELECT d, year(d) y, dayofweek(d) w FROM calendar""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val first = mvDataVersion(mv)
+    def refresh(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql(s"INSERT INTO $source VALUES (0),(-2)")
+    refresh()
+    mvDataVersion(mv) shouldBe first
+    sql(s"INSERT INTO $source VALUES (-4),(2)")
+    refresh()
+    def changes(version: Long, change: String): Unit = {
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", version + 1)
+        .load(mvDataLocation(mv))
+      feed
+        .filter(s"_change_type <> '$change' OR d BETWEEN date_add(current_date(), -2) AND current_date()")
+        .count() shouldBe 0L
+      feed.count() shouldBe 4L
+    }
+    changes(first, "insert")
+    val grown = mvDataVersion(mv)
+    sql(s"DELETE FROM $source WHERE k < -2 OR k > 0")
+    refresh()
+    changes(grown, "delete")
+    checkNextDay(mv, q, "calendar_span_repair")
+  }
+
+  it("rejects strided calendars and outputs that depend on the bounds or the clock") {
+    val t = "calendar_limits"
+    sql(s"CREATE TABLE $t (d DATE) USING DELTA")
+    val q = s"""WITH bounds AS (SELECT min(d) lo, max(d) hi FROM $t),
+    | days AS (SELECT explode(sequence(lo, greatest(hi,current_date()), INTERVAL 1 DAY)) AS day FROM bounds)
+    | SELECT day FROM days""".stripMargin
+    def plan(sqlText: String) = CalendarSpan.plan(spark, sql(sqlText).queryExecution.analyzed, java.time.Instant.now())
+    plan(q).isDefined shouldBe true
+    plan(q.replace("1 DAY", "2 DAYS")) shouldBe None
+    plan(q.replace("SELECT explode", "SELECT lo, explode").replace("SELECT day", "SELECT day, lo")) shouldBe None
+    plan(q.replace("SELECT day", "SELECT day,current_date()")) shouldBe None
+    plan(q.replace("SELECT day", "SELECT day,rand()")) shouldBe None
+    plan(q.replace("explode(", "explode_outer(")) shouldBe None
+  }
 }
