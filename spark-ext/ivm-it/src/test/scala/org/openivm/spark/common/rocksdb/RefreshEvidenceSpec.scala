@@ -161,6 +161,15 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
     sql(s"INSERT INTO $src VALUES (3, 4)")
     CommandConcurrencyInjection.withBeforeRefreshFinalize(swap("v < 0"))(refreshMv("rev_race_refresh_mv"))
     failure("rev_race_refresh_mv") should include("reads changed")
+
+    swap("v > 0")
+    create("rev_race_writer_mv")
+    sql(s"INSERT INTO $src VALUES (4, 6)")
+    val catalog  = spark.sessionState.catalog
+    val recorded = catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(view))
+    CommandConcurrencyInjection.withBeforeRefreshCapture(swap("v < 0"))(refreshMv("rev_race_writer_mv"))
+    catalog.alterTable(recorded)
+    failure("rev_race_writer_mv") should include("did not record whether its query is nondeterministic")
   }
 
   it("replays the public names of a view whose reserved output alias is stored under a physical name") {

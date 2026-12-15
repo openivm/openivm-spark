@@ -7594,6 +7594,9 @@ case class RefreshMaterializedViewCommand(
                           withPlanTimeBroadcastDisabled {
                             val fresh =
                               rangeRebaseline.map(_.rows).orElse(baseline.map(_.rows)).getOrElse(fullRefreshRows)
+                            // The evidence holds only if the plan written read the view definitions it recorded.
+                            val written = fresh.queryExecution.analyzed
+                            evidenceQuery = evidenceQuery.filter(RefreshEvidence.readsRecordedViews(_, written))
                             val reused =
                               if (
                                 statementClock.nonEmpty && cdfAppendAllowed && changeBatches.size == cdfChangeBatches.size

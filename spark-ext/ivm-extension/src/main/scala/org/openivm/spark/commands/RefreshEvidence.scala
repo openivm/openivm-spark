@@ -77,6 +77,13 @@ object RefreshEvidence extends Logging {
   ): Option[LogicalPlan] =
     if (profile.isActive) Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption else None
 
+  /** Whether every view definition `written` reads is one `recorded` also read. */
+  private[commands] def readsRecordedViews(recorded: LogicalPlan, written: LogicalPlan): Boolean =
+    (viewEntries(recorded), viewEntries(written)) match {
+      case (Some(known), Some(read)) => read.forall(known.contains)
+      case _                         => false
+    }
+
   private[commands] def recordRefresh(
       spark: SparkSession,
       profile: RefreshProfile,
@@ -372,14 +379,11 @@ object RefreshEvidence extends Logging {
           )
       }
 
-  /** Digest of the definitions of the views `plan` reads, or None when one has no SQL text. */
-  private def viewDefinitions(plan: LogicalPlan): Option[String] = {
+  private def viewEntries(plan: LogicalPlan): Option[Seq[Seq[String]]] = {
     val views = plan.collectWithSubqueries { case view: View => view.desc }
     if (views.exists(_.viewText.isEmpty)) None
-    else {
-      val array = json.createArrayNode()
-      views.foreach { desc =>
-        val entry = array.addArray()
+    else
+      Some(views.map { desc =>
         Seq(
           desc.identifier.unquotedString,
           desc.viewText.get,
@@ -387,11 +391,20 @@ object RefreshEvidence extends Logging {
           desc.viewSQLConfigs.toSeq.sorted.mkString(","),
           desc.viewQueryColumnNames.mkString(","),
           desc.schema.catalogString
-        ).foreach(entry.add(_))
-      }
-      Some(sha256(json.writeValueAsString(array)))
-    }
+        )
+      })
   }
+
+  /** Digest of the definitions of the views `plan` reads, or None when one has no SQL text. */
+  private def viewDefinitions(plan: LogicalPlan): Option[String] =
+    viewEntries(plan).map { entries =>
+      val array = json.createArrayNode()
+      entries.foreach { entry =>
+        val row = array.addArray()
+        entry.foreach(row.add(_))
+      }
+      sha256(json.writeValueAsString(array))
+    }
 
   private def text(node: JsonNode, field: String): Option[String] =
     Option(node.get(field)).filter(_.isTextual).map(_.asText())
