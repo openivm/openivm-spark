@@ -190,9 +190,26 @@ private[commands] object InventorySnapshot extends PredicateHelper {
     val refreshType         = RefreshTypeCode.WindowPartition
     val refreshTypeName     = "WINDOW_PARTITION"
 
-    def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = Some(
-      ClockedCdf.Update(reason, () => replace(input))
-    )
+    def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = {
+      val local = for {
+        scalar <- scalars.headOption if scalars.size == 1
+        // A second time-dependent lookup can reuse these same bounds.
+        // Keep the shared aggregate in that case.
+        grid <- lookups.find(l => l.clock && l.index < scalar.index) if lookups.count(_.clock) == 1
+        path = Iterator.iterate(query)(_.children.head).take(scalar.index + 1).toVector
+        rewritten <- InventoryCalendar.local(
+          query,
+          path.last.asInstanceOf[Join],
+          path(grid.index).asInstanceOf[Join],
+          input.previous,
+          at
+        )
+        fast <- InventorySnapshot.plan(input.spark, rewritten, input.meta.sourceTables, at).collect {
+          case s: Snapshot if s.scalars.isEmpty => s
+        }
+      } yield ClockedCdf.Update("clocked_window_local_calendar", () => fast.replace(input))
+      local.orElse(Some(ClockedCdf.Update(reason, () => replace(input))))
+    }
 
     private def replace(input: ClockedCdf.Inputs): Unit = {
       val spark                           = input.spark
