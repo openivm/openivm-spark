@@ -620,7 +620,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   }
 
   /** The window-input attribute an output attribute passes through unchanged, if any. */
-  private def toWindow(window: Window, node: LogicalPlan, id: ExprId): Option[ExprId] =
+  private[commands] def toWindow(window: Window, node: LogicalPlan, id: ExprId): Option[ExprId] =
     if (node eq window) Some(id).filter(i => window.child.output.exists(_.exprId == i)).map { i =>
       // `SELECT k AS k, ... OVER (PARTITION BY k)` aliases the key beside the partition column
       // in the projection under the window; both carry the same value on every row.
