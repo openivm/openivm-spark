@@ -64,7 +64,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       grid: Boolean = false,
       bindCalendar: Option[LogicalPlan => LogicalPlan] = None,
       calendarDomain: Option[CalendarDomain] = None,
-      eligibleKeys: Option[Set[String]] = None
+      eligibleKeys: Option[Set[String]] = None,
+      useCurrentOwner: Boolean = false
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
     val root =
@@ -366,7 +367,16 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
                     e.references.nonEmpty && e.references.subsetOf(owner.outputSet)
                   }.get
               val lookup =
-                if (rankedLookup || (windowSlice && owner.exists(_.isInstanceOf[Window])))
+                if (useCurrentOwner && owner.exists(_.isInstanceOf[Window])) {
+                  // Match the projected owner after its ranking. A missing
+                  // or changed owner is already covered by its own trace.
+                  require(
+                    bindCalendar.nonEmpty && id.references.nonEmpty &&
+                      id.references.subsetOf(owner.outputSet) && key.references.nonEmpty &&
+                      key.references.subsetOf(owner.outputSet)
+                  )
+                  Lookup(owner, id, key)
+                } else if (rankedLookup || (windowSlice && owner.exists(_.isInstanceOf[Window])))
                   beforeRank(owner, id, key, nonNull = windowSlice && !nullSafe)
                 else {
                   // Prior LEFT JOINs can repeat preserved rows, but never

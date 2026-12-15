@@ -160,13 +160,22 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     val inlined = InlineCTE(alwaysInline = true)(query)
     // Expose an anti-join's inputs to both the source snapshot and the key
     // tracer. Leaving a correlated source inside an expression would miss it.
-    val root = WindowActiveKeys.decorrelateLookup(inlined).transformAllExpressions {
+    val original = WindowActiveKeys.decorrelateLookup(inlined).transformAllExpressions {
       case s: ScalarSubquery if s.children.isEmpty => CalendarDomain.constant(s)
       case c: Cast if c.dataType == TimestampType && c.child.isInstanceOf[CurrentTimestamp] => c.child
     }
     val sourceOf = WindowRefreshSources.resolve(spark, sources).get
     val zone     = spark.sessionState.conf.sessionLocalTimeZone
 
+    val clockRank =
+      if (
+        !staticKeys && original.exists {
+          case w: Window => w.partitionSpec.isEmpty
+          case _         => false
+        }
+      ) Some(RetainedClock.analyze(original, now, zone))
+      else None
+    val root = clockRank.fold(original)(_.frozen)
     def boundary(node: LogicalPlan, predicate: Expression): Boundary = {
       require(predicate.references.nonEmpty && predicate.references.subsetOf(node.outputSet))
       node match {
@@ -246,7 +255,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         require(flags.size == 1 && proof.isDefined)
         proof
       }
-    require(boundaries.nonEmpty || projected.nonEmpty || flag.nonEmpty || staticKeys)
+    require(boundaries.nonEmpty || projected.nonEmpty || flag.nonEmpty || staticKeys || clockRank.nonEmpty)
     val bounded = root.transformDown {
       case p: Project if flag.nonEmpty && p.projectList.exists(clockLabel) =>
         p.copy(projectList = p.projectList.map {
@@ -281,7 +290,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         sourceOf(leaf).get -> StreamingDatasetAccess.ofRows(spark, LocalRelation(leaf.output.map(_.newInstance())))
     }.toMap
     require(empty.keySet == sources.toSet)
-    val ordinal = if (globalRank) Some(OrdinalSuffix.analyze(frozen).get) else None
+    val ordinal = if (globalRank || clockRank.nonEmpty) Some(OrdinalSuffix.analyze(frozen, clockRank).get) else None
     val (keys, rows) = UnionRepairKeys
       .repair(
         spark,
@@ -294,7 +303,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         windowSlice = true,
         bindCalendar = Some(identity),
         calendarDomain = grid,
-        eligibleKeys = ordinal.map(o => Set(o.key)).orElse(flag.map(_.stable))
+        eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)),
+        useCurrentOwner = ordinal.exists(_.clock.isDefined)
       )
       .toOption
       .get
@@ -336,7 +346,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     val refreshTypeName              = if (ranked) "WINDOW_PARTITION" else "GROUP_RECOMPUTE"
     private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt
     override def unchanged(previous: Instant): Boolean =
-      projected.isEmpty && !flag.exists(_.perRefresh) &&
+      ordinal.flatMap(_.clock).forall(c => !c.continuous && day(previous) == today) &&
+        projected.isEmpty && !flag.exists(_.perRefresh) &&
         ((boundaries.isEmpty && flag.isEmpty) || day(previous) == today)
 
     def changes(input: Inputs): Option[Update] = {
@@ -388,6 +399,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         if (flag.nonEmpty && previous == today && projected.nonEmpty && input.batches.nonEmpty)
           ForwardedClock.onPinned(input, frozen)
         else None
+      if (feeds.isEmpty && ordinal.nonEmpty) return ordinal.flatMap(_.tick(input))
       if (feeds.isEmpty || forwarded.nonEmpty) return projected.map { case (column, micros) =>
         Update(
           if (forwarded.isDefined) "clock_column_forward" else "clock_column_advance",
@@ -422,7 +434,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             windowSlice = true,
             bindCalendar = Some(bind),
             calendarDomain = grid,
-            eligibleKeys = ordinal.map(o => Set(o.key)).orElse(flag.map(_.stable))
+            eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)),
+            useCurrentOwner = ordinal.exists(_.clock.isDefined)
           )
           .toOption
         (changes, rows) = pair

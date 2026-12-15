@@ -10,33 +10,53 @@ import org.openivm.spark.common.DeltaCommitClassifier
 
 /** A projected global ROW_NUMBER can shift following rows, even when the
   * groups that produced those rows are unchanged. Recompute just the changed
-  * groups, then number them together with the retained suffix in key order.
+  * groups, then number them together with retained rows in visible key order.
   */
-private[commands] final case class OrdinalSuffix(key: String, rank: String, unnumbered: LogicalPlan) {
+private[commands] final case class OrdinalSuffix(
+    order: Seq[String],
+    rank: String,
+    unnumbered: LogicalPlan,
+    clock: Option[RetainedClock]
+) {
   import DistinctPresence.quote
 
+  private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit =
+    rows.write
+      .format("delta")
+      .mode("overwrite")
+      .option("replaceWhere", filter)
+      .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+      .save(input.meta.location)
+
+  def tick(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = clock.map { labels =>
+    ClockedCdf.Update(
+      "ordinal_clock_only",
+      () => publish(labels.update(StatementClockProjection.previousRows(input.spark, input.meta)), input, "true")
+    )
+  }
+
   def write(input: ClockedCdf.Inputs, keys: DataFrame, rows: DataFrame): Unit = {
-    val sort = col(quote(key))
-    require(keys.columns.toList == List(key))
+    val sort = order.map(k => col(quote(k)).asc_nulls_first)
+    val key  = col(quote(order.head))
+    require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
     keys.persist()
     try {
-      // Both update images contribute. The earliest key includes all ties
-      // and the NULL bucket precedes any non-null key.
-      keys.orderBy(sort.asc_nulls_first).take(1).headOption.foreach { first =>
+      // Only a change set with a single leading key can prove which
+      // prefix is untouched. A clock tick can also change the prefix.
+      val prefix = if (clock.isEmpty && keys.columns.toList == List(order.head)) {
+        keys.orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
+      } else Some(None)
+      prefix.foreach { first =>
         val old      = StatementClockProjection.previousRows(input.spark, input.meta)
-        val before   = if (first.isNullAt(0)) lit(false) else sort.isNull || sort < lit(first.get(0))
-        val offset   = if (first.isNullAt(0)) 0L else old.where(before).count()
-        val retained = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
+        val before   = first.fold(lit(false))(v => key.isNull || key < lit(v))
+        val offset   = if (first.isEmpty) 0L else old.where(before).count()
+        val saved    = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
+        val retained = clock.fold(saved)(_.update(saved))
         val changed  = UnionRepairKeys.restrict(rows, keys)
         val numbered = retained
           .unionByName(changed)
-          .withColumn(rank, (row_number().over(Ordered.orderBy(sort.asc_nulls_first)) + lit(offset)).cast(IntegerType))
-        numbered.write
-          .format("delta")
-          .mode("overwrite")
-          .option("replaceWhere", s"${quote(rank)} > $offset")
-          .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-          .save(input.meta.location)
+          .withColumn(rank, (row_number().over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType))
+        publish(numbered, input, s"${quote(rank)} > $offset")
       }
     } finally keys.unpersist()
   }
@@ -45,25 +65,25 @@ private[commands] final case class OrdinalSuffix(key: String, rank: String, unnu
 private[commands] object OrdinalSuffix {
   // Above the window the rank must only be copied, never used to select
   // rows or calculate another column. The ordering key must survive too.
-  def analyze(root: LogicalPlan): Option[OrdinalSuffix] = scala.util.Try {
-    val win = root.collect { case w: Window => w } match {
+  def analyze(root: LogicalPlan, clock: Option[RetainedClock] = None): Option[OrdinalSuffix] = scala.util.Try {
+    val win = root.collect { case w: Window if w.partitionSpec.isEmpty => w } match {
       case Seq(w) => w
       case _      => return None
     }
     require(win.partitionSpec.isEmpty && win.child.exists(_.isInstanceOf[Aggregate]))
-    val key = win.orderSpec match {
-      case Seq(SortOrder(a: Attribute, Ascending, NullsFirst, _)) => a
-      case _                                                      => return None
+    val keys = win.orderSpec.collect { case SortOrder(a: Attribute, Ascending, NullsFirst, _) =>
+      a
     }
-    require(
+    require(keys.nonEmpty && keys.size == win.orderSpec.size && (clock.nonEmpty || keys.size == 1))
+    require(keys.forall { key =>
       key.dataType == StringType || key.dataType == IntegerType || key.dataType == LongType || key.dataType == DateType
-    )
+    })
     val rank = win.windowExpressions match {
       case Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)) => a.toAttribute
       case _                                                    => return None
     }
-    def exposed(p: LogicalPlan): (Attribute, AttributeSet) = p match {
-      case w if w eq win    => key -> AttributeSet(Seq(rank))
+    def exposed(p: LogicalPlan): (Seq[Attribute], AttributeSet) = p match {
+      case w if w eq win    => keys -> AttributeSet(Seq(rank))
       case a: SubqueryAlias => exposed(a.child)
       case p: Project =>
         val (k, r) = exposed(p.child)
@@ -75,7 +95,7 @@ private[commands] object OrdinalSuffix {
         }
         val outputs = p.projectList.filter(_.references.intersect(r).nonEmpty)
         require(outputs.nonEmpty && outputs.forall(e => r.exists(direct(e, _))))
-        p.projectList.find(direct(_, k)).get.toAttribute -> AttributeSet(outputs.map(_.toAttribute))
+        k.map(a => p.projectList.find(direct(_, a)).get.toAttribute) -> AttributeSet(outputs.map(_.toAttribute))
       case _ => throw new IllegalArgumentException("rank is consumed")
     }
     val (visibleKey, visibleRank) = exposed(root)
@@ -86,7 +106,7 @@ private[commands] object OrdinalSuffix {
     val unnumbered = root.transformDown {
       case w if w eq win => Project(win.child.output :+ Alias(Literal(0), rank.name)(exprId = rank.exprId), win.child)
     }
-    require(!unnumbered.exists(_.isInstanceOf[Window]))
-    OrdinalSuffix(visibleKey.name, visibleRank.head.name, unnumbered)
+    require(clock.nonEmpty || !unnumbered.exists(_.isInstanceOf[Window]))
+    OrdinalSuffix(visibleKey.map(_.name), visibleRank.head.name, unnumbered, clock)
   }.toOption
 }

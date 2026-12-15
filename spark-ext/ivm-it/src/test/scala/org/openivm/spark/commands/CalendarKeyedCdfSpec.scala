@@ -517,4 +517,42 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     plan(q.replace("SELECT day", "SELECT day,rand()")) shouldBe None
     plan(q.replace("explode(", "explode_outer(")) shouldBe None
   }
+
+  it("renumbers grouped rows and updates clock labels from retained values without changing group membership") {
+    sql("CREATE TABLE released(team STRING, env INT, at_ts TIMESTAMP) USING DELTA")
+    sql("""INSERT INTO released VALUES ('b', 1, TIMESTAMP '2024-06-11 13:15:00'),
+      | ('a', 2, TIMESTAMP '2024-02-01 01:01:00'),('b', 1, TIMESTAMP '2024-02-02 00:01:00')""".stripMargin)
+    val grouped = """SELECT team,env,max(at_ts) AS last_ts FROM released GROUP BY team,env"""
+    val ranked = """SELECT row_number() OVER (ORDER BY team, env) AS seq, team, env,
+      | last_ts, days, days > 1 AS stale, current_timestamp() AS checked
+      | FROM labeled""".stripMargin
+    val q = s"""WITH grouped AS ($grouped), labeled AS (
+      | SELECT *, datediff(current_date(),CAST(last_ts AS DATE)) AS days FROM grouped)
+      | $ranked""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW last_release REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("last_release")
+      val id    = spark.sessionState.sqlParser.parseTableIdentifier("last_release")
+      val state = MvCatalog.lookup(spark, id).get.properties(ClockedCdf.Property)
+      val now   = java.time.Instant.parse(state.takeWhile(_ != '|'))
+      val us    = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(now)
+      assertMvCorrect("last_release", q.replace("current_timestamp()", s"timestamp_micros($us)"))
+    }
+    sql("INSERT INTO released VALUES ('a', 1, timestamp '2024-06-11 00:00:00'), (null, 1, null)")
+    check()
+    sql("UPDATE released SET team='c' WHERE team='a' AND env=2")
+    check()
+    sql("DELETE FROM released WHERE team IS NULL OR at_ts > timestamp '2024-05-01 00:00:00'")
+    check()
+    checkNextDay("last_release", q, "ordinal_suffix_repair")
+
+    Seq(
+      q.replace(" last_ts, days,", " days,"),
+      q.replace("team, env) AS seq", "days, team, env) AS seq"),
+      q + " WHERE days > 10"
+    ).foreach { unsafe =>
+      val plan = sql(unsafe).queryExecution.analyzed
+      CalendarKeyed.plan(spark, plan, Seq("default.released"), java.time.Instant.now()) shouldBe None
+    }
+  }
 }
