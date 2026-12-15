@@ -7,18 +7,72 @@ import java.time.{LocalDate, ZoneOffset}
 class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map("spark.sql.session.timeZone" -> "UTC")
 
-  private def checkNextDay(name: String, query: String): Unit = {
+  private def checkNextDay(name: String, query: String, reason: String = "calendar_keyed_repair"): Unit = {
     val table   = spark.sessionState.sqlParser.parseTableIdentifier(name)
     val meta    = MvCatalog.lookup(spark, table).get
     val instant = LocalDate.now(ZoneOffset.UTC).plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant
     val program = ClockedCdf
       .prepare(spark, meta.querySql, sql(meta.querySql).queryExecution.analyzed, meta.sourceTables, instant)
       .get
-    program.plan.reason shouldBe "calendar_keyed_repair"
+    program.plan.reason shouldBe reason
     val schemas = meta.sourceTables.map(n => n -> spark.table(n).schema).toMap
     val update  = program.refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false)
     CommandLocalState.withDmlBypass(update.collect { case u: ClockedCdf.Update => u }.get.write())
-    assertMvCorrect(name, query.replace("current_date()", "date_add(current_date(),1)"))
+    val next = query.replace("current_date()", "date_add(current_date(),1)")
+    assertMvCorrect(
+      name,
+      next.replace("current_timestamp()", s"timestamp_micros(${instant.getEpochSecond * 1000000L})")
+    )
+  }
+
+  it("reranks the full partition of a projected freshness flag across date boundaries") {
+    sql("CREATE TABLE offers(region STRING, item INT, observed DATE, score INT) USING DELTA")
+    sql("""INSERT INTO offers VALUES
+          | ('a',1,current_date()-7,20),('a',2,current_date(),10),
+          | ('b',3,NULL,4),('b',4,current_date()-9,6),(NULL,5,current_date()-7,3)""".stripMargin)
+    val ranked = """WITH scored AS (
+          | SELECT region, item, observed, score, datediff(current_date(),observed)>7 AS expired
+          | FROM offers
+          |), aliased AS (SELECT region AS area, observed AS stamp, item, score, expired FROM scored)
+          |SELECT *, row_number() OVER(PARTITION BY area ORDER BY expired ASC NULLS LAST,score DESC,item) AS pos,
+          | current_timestamp() AS refreshed
+          |FROM aliased SORT BY area, pos""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW offer_rank REFRESH POLICY INCREMENTAL STRICT AS $ranked")
+    val table = spark.sessionState.sqlParser.parseTableIdentifier("offer_rank")
+    def check(): Unit = {
+      refreshMv("offer_rank")
+      val meta    = MvCatalog.lookup(spark, table).get
+      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+      val micros  = instant.getEpochSecond * 1000000L + instant.getNano / 1000
+      assertMvCorrect("offer_rank", ranked.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    }
+    check()
+    sql("UPDATE offers SET region='a' WHERE item=3")
+    check()
+    sql("DELETE FROM offers WHERE item=4")
+    check()
+    checkNextDay("offer_rank", ranked, "calendar_flag_repair")
+    sql("SELECT item FROM offer_rank WHERE area='a' AND pos=1").head().getInt(0) shouldBe 2
+  }
+
+  it("rejects a projected day flag with lost inputs, lost rows, or date-dependent partition identity") {
+    sql("CREATE TABLE dated(k STRING, d DATE) USING DELTA")
+    val flag = "SELECT k,d,d<current_date() AS old FROM dated"
+    for (
+      q <- Seq(
+        s"SELECT k,old FROM ($flag)",
+        s"SELECT * FROM ($flag) WHERE NOT old",
+        s"SELECT *, row_number() OVER(PARTITION BY old ORDER BY k) AS rn FROM ($flag)",
+        s"SELECT k,d,old FROM ($flag) UNION ALL SELECT * FROM ($flag)"
+      )
+    ) {
+      CalendarKeyed.plan(
+        spark,
+        sql(q).queryExecution.analyzed,
+        Seq("default.dated"),
+        java.time.Instant.now()
+      ) shouldBe None
+    }
   }
 
   it("propagates signed group changes through a full outer join and a constant parameter row") {

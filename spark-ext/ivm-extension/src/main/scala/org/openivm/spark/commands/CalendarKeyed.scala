@@ -1,12 +1,12 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{DateType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, DateType, TimestampType}
 import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
 
 import java.time.{Instant, ZoneId}
@@ -22,6 +22,48 @@ private[commands] object CalendarKeyed extends PredicateHelper {
 
   private def at(e: Expression, day: Int): Expression =
     e.transform { case _: CurrentDate => Literal(day, DateType) }
+
+  // A date-dependent flag can change without a source commit. Follow direct
+  // aliases through row-preserving operators so that both its prior value and
+  // its inputs are available on every stored row. A filter above this point
+  // could hide rows that become eligible tomorrow.
+  private final case class DayFlag(changed: Expression, stable: Set[String]) {
+    def affected(input: Inputs, frozen: LogicalPlan, keys: DataFrame): DataFrame = {
+      val old      = StatementClockProjection.previousRows(input.spark, input.meta).queryExecution.analyzed
+      val outputs  = AttributeMap(frozen.output.zip(old.output))
+      val crossing = changed.transformUp { case a: Attribute => outputs(a) }
+      val fields   = keys.columns.toSeq.map(name => old.output.find(_.name == name).get)
+      StreamingDatasetAccess.ofRows(input.spark, Project(fields, Filter(crossing, old)))
+    }
+  }
+
+  private def dated(e: Expression): Boolean = e.exists(_.isInstanceOf[CurrentDate])
+
+  private def dayFlag(root: LogicalPlan, today: Int, zone: String): Option[DayFlag] = {
+    @scala.annotation.tailrec
+    def trace(node: LogicalPlan, visible: AttributeMap[Attribute]): Option[DayFlag] = node match {
+      case a: SubqueryAlias     => trace(a.child, visible)
+      case s: Sort if !s.global => trace(s.child, visible)
+      case w: Window            => trace(w.child, visible)
+      case p: Project =>
+        val inputs = AttributeMap(p.projectList.flatMap {
+          case a: Attribute                => visible.get(a).map(a -> _)
+          case a @ Alias(in: Attribute, _) => visible.get(a.toAttribute).map(in -> _)
+          case _                           => None
+        })
+        p.projectList.filter(dated) match {
+          case Nil => trace(p.child, inputs)
+          case Seq(a: Alias) if a.dataType == BooleanType && a.references.nonEmpty =>
+            require(a.collect { case c: CurrentDate => c }.forall(_.timeZoneId.forall(_ == zone)))
+            val now     = at(a.child, today).transformUp { case col: Attribute => inputs(col) }
+            val changed = Not(EqualNullSafe(visible(a.toAttribute), now))
+            Some(DayFlag(changed, inputs.values.map(_.name).toSet))
+          case _ => None
+        }
+      case _ => None
+    }
+    trace(root, AttributeMap(root.output.map(a => a -> a)))
+  }
 
   private def joinedGroups(plan: LogicalPlan): Boolean =
     plan.exists {
@@ -89,9 +131,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       case s: ScalarSubquery if s.children.isEmpty => CalendarDomain.constant(s)
       case c: Cast if c.dataType == TimestampType && c.child.isInstanceOf[CurrentTimestamp] => c.child
     }
-    val sourceOf             = WindowRefreshSources.resolve(spark, sources).get
-    val zone                 = spark.sessionState.conf.sessionLocalTimeZone
-    def dated(e: Expression) = e.exists(_.isInstanceOf[CurrentDate])
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).get
+    val zone     = spark.sessionState.conf.sessionLocalTimeZone
 
     def boundary(node: LogicalPlan, predicate: Expression): Boundary = {
       require(predicate.references.nonEmpty && predicate.references.subsetOf(node.outputSet))
@@ -128,7 +169,6 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       require(root.output.count(_.name.equalsIgnoreCase(a.name)) == 1)
       a.name -> org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(now)
     }
-    require(boundaries.nonEmpty || projected.nonEmpty || staticKeys)
     // Delta-key expansion replays the generator and its input on both
     // images. A changing filter below it would hide yesterday's elements.
     require(!root.exists {
@@ -137,7 +177,21 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     })
     val timeZone = ZoneId.of(zone, ZoneId.SHORT_IDS)
     val today    = now.atZone(timeZone).toLocalDate.toEpochDay.toInt
+    val flags    = root.collect { case p: Project if p.projectList.exists(dated) => p }
+    val flag =
+      if (flags.isEmpty) None
+      else {
+        val proof = dayFlag(root, today, zone)
+        require(flags.size == 1 && proof.isDefined)
+        proof
+      }
+    require(boundaries.nonEmpty || projected.nonEmpty || flag.nonEmpty || staticKeys)
     val bounded = root.transformDown {
+      case p: Project if flag.nonEmpty && p.projectList.exists(dated) =>
+        p.copy(projectList = p.projectList.map {
+          case a: Alias if dated(a) => at(a, today).asInstanceOf[NamedExpression]
+          case other                => other
+        })
       case f: Filter if dated(f.condition) => f.copy(condition = at(f.condition, today))
     }
     val frozen =
@@ -148,7 +202,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         }
     val grid = CalendarDomain.find(frozen)
     grid.foreach { d =>
-      require(boundaries.isEmpty && d.bounds.collect {
+      require(boundaries.isEmpty && flag.isEmpty && d.bounds.collect {
         case n if sourceOf(n).isDefined => sourceOf(n).get
       }.toSet == sources.toSet)
     }
@@ -177,7 +231,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     require(UnionRepairKeys.matches(keys, rows, root.schema))
     require(grid.isEmpty || keys.columns.length == 1)
     require(projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1))))
-    Keyed(frozen, timeZone, today, boundaries, projected, grid)
+    // The label may affect scores and ranking, never partition identity.
+    flag.foreach(f => require(keys.columns.forall(f.stable)))
+    Keyed(frozen, timeZone, today, boundaries, projected, grid, flag)
   }.toOption
 
   private final case class Keyed(
@@ -186,10 +242,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       today: Int,
       boundaries: Seq[Boundary],
       projected: Option[(String, Long)],
-      grid: Option[CalendarDomain]
+      grid: Option[CalendarDomain],
+      flag: Option[DayFlag]
   ) extends Plan {
     val reason =
       if (grid.nonEmpty) "calendar_grid_repair"
+      else if (flag.nonEmpty) "calendar_flag_repair"
       else if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
       else if (joinedGroups(frozen)) "scoped_group_repair"
@@ -206,7 +264,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     val refreshTypeName              = if (ranked) "WINDOW_PARTITION" else "GROUP_RECOMPUTE"
     private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt
     override def unchanged(previous: Instant): Boolean =
-      projected.isEmpty && (boundaries.isEmpty || day(previous) == today)
+      projected.isEmpty && ((boundaries.isEmpty && flag.isEmpty) || day(previous) == today)
 
     def changes(input: Inputs): Option[Update] = {
       val spark     = input.spark
@@ -235,7 +293,22 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             val crossing         = Filter(Not(EqualTo(included(previous), included(today))), rows)
             b.source -> StreamingDatasetAccess.ofRows(spark, crossing)
           }
-      val feeds = (cdf ++ clock).groupBy(_._1).map { case (n, parts) => n -> parts.map(_._2).reduce(_ unionByName _) }
+      val dayChange = flag.filter(_ => previous != today)
+      val updates = (cdf ++ clock).groupBy(_._1).map { case (n, parts) => n -> parts.map(_._2).reduce(_ unionByName _) }
+      // On a date transition use the same all-source key proof as CREATE.
+      // Empty relations provide the schema without reading unchanged sources.
+      val feeds =
+        if (dayChange.isEmpty) updates
+        else
+          current.map { case (name, rows) =>
+            name -> updates.getOrElse(
+              name,
+              StreamingDatasetAccess.ofRows(
+                spark,
+                LocalRelation(rows.queryExecution.analyzed.output.map(_.newInstance()))
+              )
+            )
+          }
       if (feeds.isEmpty) return projected.map { case (column, micros) =>
         Update(
           "clock_column_advance",
@@ -272,7 +345,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           )
           .toOption
         (changes, rows) = pair
-        keys            = grid.fold(changes)(_.affected(input, bind, changes))
+        keys = dayChange match {
+          case None => grid.fold(changes)(_.affected(input, bind, changes))
+          case Some(f) =>
+            require(changes.columns.forall(f.stable))
+            changes.unionByName(f.affected(input, frozen, changes)).distinct()
+        }
         if UnionRepairKeys.matches(keys, rows, frozen.schema)
         if projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1)))
       } yield Update(
