@@ -67,7 +67,10 @@ private[commands] object BoundedLeftJoinFact {
     require(
       start >= 0L && current.version >= end && batch.forall(b =>
         b.baseTable == source && b.startVersionExclusive == start && end > start &&
-          verdict.exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Mutating)
+          // A stream can advance its offset without writing any output rows.
+          // Still pin and verify that version, and let its empty feed contribute
+          // no keys. Other inputs in this refresh can have real changes.
+          verdict.exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Mutating || v == BatchVerdict.Noop)
       )
     )
     require(CdfCreateSnapshots.trackedAtCreate(meta.properties, source, path, id, start))

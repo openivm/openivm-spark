@@ -8,6 +8,54 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+  it("uses the empty feed of an offset-only commit while repairing the other input") {
+    sql("CREATE TABLE slice_offsets (g STRING, ts INT) USING DELTA")
+    sql("CREATE TABLE slice_updates (id STRING, ts INT) USING DELTA")
+    sql("INSERT INTO slice_offsets VALUES ('a',1),('a',2),('stable',9)")
+    sql("INSERT INTO slice_updates VALUES ('a',3),('x',1)")
+    val q = """WITH l AS (
+      | SELECT g,ts,ROW_NUMBER() OVER (PARTITION BY g ORDER BY ts) AS rn FROM slice_offsets
+      |), r AS (
+      | SELECT id,ts,ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) AS rn FROM slice_updates
+      |)
+      |SELECT COALESCE(r.id,l.g) AS k,l.ts AS began,r.ts AS finished
+      |FROM (SELECT * FROM l WHERE rn=1) l FULL JOIN (SELECT * FROM r WHERE rn=1) r ON l.g=r.id""".stripMargin
+    val view = "offset_only_rank"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val version = mvDataVersion(view)
+    val path    = sql("DESCRIBE DETAIL slice_offsets").head().getAs[String]("location")
+    def offset(i: Long): Unit = {
+      spark
+        .range(0)
+        .selectExpr("CAST(id AS STRING) g", "CAST(id AS INT) ts")
+        .write
+        .format("delta")
+        .mode("append")
+        .option("txnAppId", "offsets")
+        .option("txnVersion", i)
+        .save(path)
+    }
+    offset(1L)
+    refreshMv(view)
+    mvDataVersion(view) shouldBe version
+    offset(2L)
+    sql("INSERT INTO slice_updates VALUES ('a',4)")
+    refreshMv(view)
+    assertMvCorrect(view, q)
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+      .where("k = 'stable'")
+      .count() shouldBe 0L
+    sql("INSERT INTO slice_offsets VALUES ('a',0)")
+    refreshMv(view)
+    assertMvCorrect(view, q)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
+    steps.count(_.stepName == "window_slice_replace") shouldBe 3
+  }
+
   it("restricts whole-target windows on either side of a full outer join to the coalesced partition") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE starts(g STRING, ts INT) USING DELTA")
