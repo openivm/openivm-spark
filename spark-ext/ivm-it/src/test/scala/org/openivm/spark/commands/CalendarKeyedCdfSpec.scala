@@ -264,11 +264,11 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     ) shouldBe None
   }
 
-  it("keeps hashed text keys valid across binary display settings without ignoring real binary values") {
+  it("ignores binary display changes for text hashes and encoded window ordering only") {
     sql("CREATE TABLE hashed_history(k STRING, rev INT, observed DATE) USING DELTA")
     sql("INSERT INTO hashed_history VALUES ('a',1,current_date()),('b',2,current_date())")
     val query = """WITH ranked AS (
-      | SELECT k, rev, row_number() OVER (PARTITION BY k ORDER BY rev DESC, md5(k)) AS r
+      | SELECT k, rev, row_number() OVER (PARTITION BY k ORDER BY rev DESC, md5(k), encode(k, 'UTF-8')) AS r
       | FROM hashed_history WHERE observed <= current_date()
       |)
       | SELECT md5(k) AS id, rev FROM ranked WHERE r=1""".stripMargin
@@ -283,6 +283,15 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       assertMvCorrect("hashed_result", query)
       FullSourceSnapshot.usesBinary(sql("SELECT md5(cast(X'FF' AS STRING))").queryExecution.analyzed) shouldBe true
       FullSourceSnapshot.usesBinary(sql("SELECT md5(X'FF')").queryExecution.analyzed) shouldBe true
+      FullSourceSnapshot.usesBinary(
+        sql("SELECT encode(k, 'UTF-8') FROM hashed_history").queryExecution.analyzed
+      ) shouldBe true
+      FullSourceSnapshot.usesBinary(
+        sql(query.replace("encode(k,", "encode(cast(X'01' AS STRING),")).queryExecution.analyzed
+      ) shouldBe true
+      FullSourceSnapshot.usesBinary(
+        sql(query.replace("md5(k) AS id", "cast(encode(k, 'UTF-8') AS STRING) AS id")).queryExecution.analyzed
+      ) shouldBe true
     } finally initial.fold(spark.conf.unset(key))(spark.conf.set(key, _))
   }
 
