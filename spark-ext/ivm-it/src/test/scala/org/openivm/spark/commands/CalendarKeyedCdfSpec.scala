@@ -185,6 +185,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       assertMvCorrect("running_grid", q.replace("current_timestamp()", s"timestamp_micros($micros)"))
     }
     check("INSERT INTO red_events VALUES (6,2)")
+    // Both sources changed, but 'missing' has no source. A coverage test
+    // based only on the list of changed sources would miss its new days.
+    sql("INSERT INTO red_events VALUES (5,8)")
     check("INSERT INTO blue_events VALUES (2,7)")
     check("DELETE FROM blue_events WHERE d = 2")
     check("DELETE FROM red_events")

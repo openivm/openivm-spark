@@ -14,10 +14,17 @@ import org.apache.spark.sql.types.{IntegerType, LongType}
 private[commands] final case class CalendarDomain(join: Join, bounds: LogicalPlan) {
   def affected(input: ClockedCdf.Inputs, bind: LogicalPlan => LogicalPlan, keys: DataFrame): DataFrame = {
     require(keys.columns.length == 1)
-    val spark    = input.spark
+    val spark  = input.spark
+    val domain = StreamingDatasetAccess.ofRows(spark, join.left)
+    // If changes already cover every calendar partition, an endpoint
+    // change cannot widen the repair. Avoid rereading both histories.
+    // Test coverage only when all inputs advanced and the types match.
+    if (
+      input.batches.size == input.pinned.sources.size &&
+      domain.schema.head.dataType == keys.schema.head.dataType && domain.except(keys).isEmpty
+    ) return keys
     val previous = input.before.initialRows(spark, bounds)
     val current  = StreamingDatasetAccess.ofRows(spark, bind(bounds))
-    val domain   = StreamingDatasetAccess.ofRows(spark, join.left)
     // Each side has exactly one row. A one-way difference distinguishes
     // both growth and shrinkage, including NULL transitions.
     val changed = previous.exceptAll(current).select()
