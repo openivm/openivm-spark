@@ -61,7 +61,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       windowSlice: Boolean = false,
       grid: Boolean = false,
       bindCalendar: Option[LogicalPlan => LogicalPlan] = None,
-      calendarDomain: Option[CalendarDomain] = None
+      calendarDomain: Option[CalendarDomain] = None,
+      orderKey: Option[String] = None
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
     val root =
@@ -448,7 +449,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute] || (rankedFact && directField(e)))
       case _ => return Left("query_shape")
     }
-    val attempts = candidates.filter(e => CdfNetChangeGrouping.lossless(e.dataType)).flatMap { output =>
+    val allowed = orderKey.fold(candidates)(key => candidates.filter(_.name == key))
+    val attempts = allowed.filter(e => CdfNetChangeGrouping.lossless(e.dataType)).flatMap { output =>
       scala.util.Try {
         val arms = trace(input, strip(output))
         require(arms.map(_.source).toSet == changed)
@@ -538,7 +540,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     }
   }
 
-  def restrict(current: DataFrame, keys: DataFrame): DataFrame = {
+  def restrict(current: DataFrame, keys: DataFrame, exclude: Boolean = false): DataFrame = {
     val plan       = current.queryExecution.analyzed
     val changePlan = keys.queryExecution.analyzed
     val resolve    = current.sparkSession.sessionState.conf.resolver
@@ -546,7 +548,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       val output = plan.output.find(a => resolve(a.name, key.name)).get
       EqualNullSafe(output, key): Expression
     }
-    val replacement = Join(plan, changePlan, LeftSemi, Some(conditions.reduce(And(_, _))), JoinHint.NONE)
+    val replacement =
+      Join(plan, changePlan, if (exclude) LeftAnti else LeftSemi, Some(conditions.reduce(And(_, _))), JoinHint.NONE)
     StreamingDatasetAccess.ofRows(current.sparkSession, replacement)
   }
 }

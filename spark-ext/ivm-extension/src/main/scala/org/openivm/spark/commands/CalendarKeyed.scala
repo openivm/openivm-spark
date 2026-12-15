@@ -99,6 +99,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             build(spark, exposed, sources, now, staticKeys = true)
           else None
         }
+      case plan if plan.exists { case w: Window => w.partitionSpec.isEmpty; case _ => false } =>
+        build(spark, plan, sources, now, staticKeys = true, globalRank = true)
       // In a dimension chain a projected digest can identify an affected
       // group without identifying a unique row. The key proof below covers
       // every join input and repair replaces the whole group, including ties.
@@ -138,7 +140,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       query: LogicalPlan,
       sources: Seq[String],
       now: Instant,
-      staticKeys: Boolean
+      staticKeys: Boolean,
+      globalRank: Boolean = false
   ): Option[Plan] = Try {
     val inlined = InlineCTE(alwaysInline = true)(query)
     // Expose an anti-join's inputs to both the source snapshot and the key
@@ -255,10 +258,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         sourceOf(leaf).get -> StreamingDatasetAccess.ofRows(spark, LocalRelation(leaf.output.map(_.newInstance())))
     }.toMap
     require(empty.keySet == sources.toSet)
+    val ordinal = if (globalRank) Some(OrdinalSuffix.analyze(frozen).get) else None
     val (keys, rows) = UnionRepairKeys
       .repair(
         spark,
-        frozen,
+        ordinal.fold(frozen)(_.unnumbered),
         sources,
         sources.toSet,
         Nil,
@@ -266,7 +270,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         empty,
         windowSlice = true,
         bindCalendar = Some(identity),
-        calendarDomain = grid
+        calendarDomain = grid,
+        orderKey = ordinal.map(_.key)
       )
       .toOption
       .get
@@ -275,7 +280,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     require(projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1))))
     // The label may affect scores and ranking, never partition identity.
     flag.foreach(f => require(keys.columns.forall(f.stable)))
-    Keyed(frozen, timeZone, today, boundaries, projected, grid, flag)
+    Keyed(frozen, timeZone, today, boundaries, projected, grid, flag, ordinal)
   }.toOption
 
   private final case class Keyed(
@@ -285,10 +290,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       boundaries: Seq[Boundary],
       projected: Option[(String, Long)],
       grid: Option[CalendarDomain],
-      flag: Option[DayFlag]
+      flag: Option[DayFlag],
+      ordinal: Option[OrdinalSuffix]
   ) extends Plan {
     val reason =
-      if (grid.nonEmpty) "calendar_grid_repair"
+      if (ordinal.nonEmpty) "ordinal_suffix_repair"
+      else if (grid.nonEmpty) "calendar_grid_repair"
       else if (flag.nonEmpty) "calendar_flag_repair"
       else if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
@@ -382,7 +389,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         pair <- UnionRepairKeys
           .repair(
             spark,
-            frozen,
+            ordinal.fold(frozen)(_.unnumbered),
             sources,
             feeds.keySet,
             Nil,
@@ -390,7 +397,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             feeds,
             windowSlice = true,
             bindCalendar = Some(bind),
-            calendarDomain = grid
+            calendarDomain = grid,
+            orderKey = ordinal.map(_.key)
           )
           .toOption
         (changes, rows) = pair
@@ -404,18 +412,19 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         if projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1)))
       } yield Update(
         reason,
-        () => {
-          // A lookup change can match many rows in each UNION arm. Collapse
-          // repeated keys before applying the driver's row budget. Direct
-          // images still take the cheaper bounded scan.
-          val expanded = frozen.isInstanceOf[Union] && keys.queryExecution.analyzed.exists {
-            case j: Join => j.joinType == LeftSemi
-            case _       => false
-          }
-          input.replaceKeys(keys, _ => rows, projected, keepDistinct = grid.isDefined || expanded) {
-            UnionRepairKeys.restrict(rows, keys)
-          }
-        }
+        () =>
+          ordinal.fold {
+            // A lookup change can match many rows in each UNION arm. Collapse
+            // repeated keys before applying the driver's row budget. Direct
+            // images still take the cheaper bounded scan.
+            val expanded = frozen.isInstanceOf[Union] && keys.queryExecution.analyzed.exists {
+              case j: Join => j.joinType == LeftSemi
+              case _       => false
+            }
+            input.replaceKeys(keys, _ => rows, projected, keepDistinct = grid.isDefined || expanded) {
+              UnionRepairKeys.restrict(rows, keys)
+            }
+          }(_.write(input, keys, rows))
       )
     }
   }
