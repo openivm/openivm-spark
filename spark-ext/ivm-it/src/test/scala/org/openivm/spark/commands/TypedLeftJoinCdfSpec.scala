@@ -111,6 +111,33 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     check()
   }
 
+  it("keeps mixed direct and indirect lookup keys in Spark when facts are appended") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE mixed_entries_src(k STRING, v INT) USING DELTA")
+    sql("CREATE TABLE mixed_prices_src(k STRING, p INT) USING DELTA")
+    sql("CREATE TABLE mixed_units_src(v INT, unit STRING) USING DELTA")
+    sql("INSERT INTO mixed_entries_src VALUES ('a',1),('a',1),('b',2),(NULL,3)")
+    sql("INSERT INTO mixed_prices_src VALUES ('a',9),(NULL,5)")
+    sql(s"CREATE MATERIALIZED VIEW mixed_entries $policy AS SELECT * FROM mixed_entries_src")
+    sql(s"CREATE MATERIALIZED VIEW mixed_prices $policy AS SELECT * FROM mixed_prices_src")
+    sql(s"CREATE MATERIALIZED VIEW mixed_units $policy AS SELECT * FROM mixed_units_src")
+    val query = """SELECT e.k, e.v, p.p, u.unit FROM mixed_entries e
+                  |LEFT JOIN mixed_prices p ON e.k=p.k
+                  |LEFT JOIN mixed_units u ON e.v=u.v""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW mixed_rates $policy AS $query")
+    sql("INSERT INTO mixed_entries_src VALUES ('a',1), ('c',4), (NULL,3)")
+    sql("INSERT INTO mixed_prices_src VALUES ('b',6), ('b',6), ('c',7)")
+    sql("INSERT INTO mixed_units_src VALUES (1,'one'),(2,'two')")
+    Seq("mixed_entries", "mixed_prices", "mixed_units", "mixed_rates").foreach(refreshMv)
+    assertMvCorrect("mixed_rates", query)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("mixed_rates")).map(_.stepName)
+    withClue(steps.mkString(", ")) {
+      steps should contain("left_join_direct_lookup_keys")
+      steps should contain("left_join_typed_keyed_replace")
+      steps should not contain "left_join_group_replace"
+    }
+  }
+
   it("repairs every sibling on both sides of a moved lookup key with extra join conditions") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE orders_src(id BIGINT, part STRING, v INT) USING DELTA")

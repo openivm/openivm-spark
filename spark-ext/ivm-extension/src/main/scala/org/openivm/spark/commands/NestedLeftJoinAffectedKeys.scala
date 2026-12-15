@@ -531,7 +531,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     // An equality to the preserved repair key provides that key directly on
     // both images of a changed lookup. Further conjuncts can only rule out
     // matches, and the repair replaces the whole key group in either case.
-    var directLookup = false
+    var directLookup   = false
+    var indirectLookup = false
     def lookupProbe(join: Join, leftKey: Attribute, source: String): LogicalPlan = {
       val right     = replaceLookup(join.right, source)
       val predicate = join.condition.get
@@ -549,6 +550,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           directLookup = true
           Project(Seq(Alias(value, leftKey.name)()), Filter(IsNotNull(value), right))
         case None =>
+          indirectLookup = true
           val left = prune(join.left, (predicate.references + leftKey).intersect(join.left.outputSet))
           Project(Seq(leftKey), join.copy(left = left, right = right, joinType = LeftSemi))
       }
@@ -624,9 +626,11 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       // A replacement must also cover appended facts. An inserted row can
       // share its key with any number of preexisting facts, so recompute
       // the entire current group even if none of its lookups changed.
+      // When a changed lookup also needs a semi join, keep the keys in
+      // Spark instead of evaluating that join to build a literal predicate.
       val snapshot =
         if (
-          appendFact && directLookup && useHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty
+          appendFact && directLookup && !indirectLookup && useHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty
         ) {
           val added = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
           val all   = StreamingDatasetAccess.ofRows(spark, rows).union(added).toDF(targetKey.name)
