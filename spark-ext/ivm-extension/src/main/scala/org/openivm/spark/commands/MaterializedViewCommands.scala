@@ -2266,7 +2266,9 @@ private[commands] object MvCommandHelper {
       properties.get(CreateRecoveryWatermarksMarker) match {
         case Some(value) if value.equalsIgnoreCase("true") =>
           Some(properties.filter { case (key, _) =>
-            key.startsWith(MvMetadata.WatermarkKeyPrefix) || key == CdfCreateSnapshots.Property
+            key.startsWith(
+              MvMetadata.WatermarkKeyPrefix
+            ) || key == CdfCreateSnapshots.Property || key == ClockedCdf.Property
           })
         case Some("pending") =>
           val (name, dataIdent) = reclaimPendingFor.getOrElse {
@@ -3696,7 +3698,11 @@ case class CreateMaterializedViewCommand(
     )
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
-    val compiled = if (forceFull) {
+    val clocked                     = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames)
+    val compiled = if (clocked.isDefined) {
+      authoritativeClassification = clocked.map(_.classification)
+      clocked.get.compiled
+    } else if (forceFull) {
       authoritativeClassification = Some(
         authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "policy_full")
           .copy(emitsCascadeViewDelta = true)
@@ -3956,7 +3962,7 @@ case class CreateMaterializedViewCommand(
     // refresh touches, so a random or time-dependent one leaves the view diverging from a
     // recompute of its query. A FULL_REFRESH view is recomputed on every refresh and unaffected.
     if (effectiveRefreshType != RefreshTypeCode.FullRefresh) {
-      val varying = MvDeterminism.varyingExpressions(analyzed)
+      val varying = MvDeterminism.varyingExpressions(clocked.fold(analyzed)(_.plan.frozen))
       if (varying.nonEmpty) {
         val described = varying.map(MvDeterminism.describe).mkString(", ")
         if (FeatureGate.allowNonDeterministic(spark))
@@ -4010,7 +4016,7 @@ case class CreateMaterializedViewCommand(
       if (effectiveRefreshType == RefreshTypeCode.FullRefresh || compiled.initialLoadSql.isEmpty) fullQuery
       else sparkInitialLoadSql
     val physicalInitialPlan = profile.timeStep("create_analyze_physical_schema") {
-      spark.sql(viewBodySql).queryExecution.analyzed
+      clocked.fold(spark.sql(viewBodySql).queryExecution.analyzed)(_.plan.frozen)
     }
     val initialCountPlan =
       if (DistinctCountPredicates.enabled(spark)) DistinctCountPredicates.rewrite(physicalInitialPlan)
@@ -4134,7 +4140,7 @@ case class CreateMaterializedViewCommand(
     val cacheCompiledProps =
       if (
         !FeatureGate.compileClassificationCacheEnabled(spark) || effectiveRefreshType == RefreshTypeCode.FullRefresh ||
-        effectiveRefreshType == RefreshTypeCode.Static
+        effectiveRefreshType == RefreshTypeCode.Static || clocked.nonEmpty
       )
         Map.empty[String, String]
       else
@@ -4182,6 +4188,8 @@ case class CreateMaterializedViewCommand(
               s"Existing Delta path $dataLocation lacks a verified CREATE source snapshot; refusing CDF recovery"
             )
           CdfCreateSnapshots.verifyRecovered(spark, recovered, qualNames)
+          require(recovered.contains(ClockedCdf.Property) == clocked.isDefined, "CREATE clock proof changed")
+          clocked.foreach(_.previous(recovered))
           recovered
         case None =>
           if (propagation.mode == ChangeFeedMode.Cdf) {
@@ -4195,7 +4203,7 @@ case class CreateMaterializedViewCommand(
             cdfCreateSnapshots = Some(captured)
             MvMetadata.changeWatermarkProperties(
               captured.versions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
-            ) ++ captured.properties
+            ) ++ captured.properties ++ clocked.toSeq.flatMap(_.state)
           } else {
             val tracked = qualNames.filterNot(pinnedVersions.contains)
             if (!forceFull && propagation.requiresDmlInterception) SourceChangeLedger.reconcile(spark, tracked)
@@ -4244,7 +4252,7 @@ case class CreateMaterializedViewCommand(
       )
     }
     val userProps =
-      properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey - DistinctPresence.Property
+      properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey - DistinctPresence.Property - ClockedCdf.Property
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
     // persist a strict, versioned map so REFRESH/ADVANCE can take the upstream
@@ -4256,7 +4264,9 @@ case class CreateMaterializedViewCommand(
       }
     val groupedWindowPlan =
       if (
-        FeatureGate.groupedWindowStateEnabled(spark) && effectiveRefreshType == RefreshTypeCode.WindowPartition &&
+        clocked.isEmpty && FeatureGate.groupedWindowStateEnabled(
+          spark
+        ) && effectiveRefreshType == RefreshTypeCode.WindowPartition &&
         propagation.requiresMvCdf && !propagation.requiresDmlInterception && pinBinding.resolvedPins.isEmpty &&
         topKViewSuffix.isEmpty
       )
@@ -5888,8 +5898,12 @@ case class RefreshMaterializedViewCommand(
       val meta = policyChange.map(RefreshPolicyTransition.prepare(spark, previous, _)).getOrElse(previous)
       // `spark` is the per-refresh clone, so this only covers this refresh's writes.
       deletionVectorColumnConflictConf(spark, meta.location).foreach { case (k, v) => spark.conf.set(k, v) }
-      val forcedFull         = meta.refreshPolicy == RefreshPolicy.Full
-      val initializingPolicy = policyChange.nonEmpty && previous.refreshPolicy == RefreshPolicy.Full
+      val forcedFull = meta.refreshPolicy == RefreshPolicy.Full
+      val clocked    = meta.properties.contains(ClockedCdf.Property)
+      val initializingPolicy = policyChange.nonEmpty &&
+        (previous.refreshPolicy == RefreshPolicy.Full || (clocked && !previous.properties.contains(
+          ClockedCdf.Property
+        )))
       if (policyChange.nonEmpty && !forcedFull && !initializingPolicy) {
         require(staleWitness.isEmpty, s"Materialized view $viewLabel requires recovery before changing its policy")
         MvCatalog.upsert(spark, meta)
@@ -6431,7 +6445,7 @@ case class RefreshMaterializedViewCommand(
       // can diverge if another refresh consumes the same rows before we collect.
       if (
         !initializingPolicy && !forcedFull && meta.refreshType != RefreshTypeCode.FullRefresh && changeBatches.isEmpty &&
-        stateLag.isEmpty && !staticSettingsChanged
+        stateLag.isEmpty && !staticSettingsChanged && !clocked
       ) {
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
@@ -6597,7 +6611,7 @@ case class RefreshMaterializedViewCommand(
             .getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
       val canConsumeCdfWithoutWrite =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty &&
-          meta.refreshType != RefreshTypeCode.FullRefresh &&
+          meta.refreshType != RefreshTypeCode.FullRefresh && !clocked &&
           cdfChangeBatches.size == changeBatches.size &&
           cdfChangeBatches.nonEmpty
       val noWriteOutcome =
@@ -7112,6 +7126,10 @@ case class RefreshMaterializedViewCommand(
         writer.save(path)
       }
 
+      lazy val clockedProgram =
+        if (clocked) ClockedCdf.prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables)
+        else None
+
       def executeFull(reason: String): Seq[Row] = {
         decisionReason = Some(reason)
         if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict && !initializingPolicy) {
@@ -7144,7 +7162,7 @@ case class RefreshMaterializedViewCommand(
           // ADVANCE SOURCE VERSIONS changes the pinned query but not CREATE's stored initial load.
           val recompileBridge =
             if (
-              !initializingPolicy && meta.refreshType != RefreshTypeCode.FullRefresh &&
+              !clocked && !initializingPolicy && meta.refreshType != RefreshTypeCode.FullRefresh &&
               meta.refreshType != RefreshTypeCode.Static &&
               (restoredInitialLoad.isEmpty || refreshResolvedPins.nonEmpty) &&
               ((expressionBridge.supportsNativeCompile && expressionBridge.sql != meta.querySql) ||
@@ -7201,7 +7219,9 @@ case class RefreshMaterializedViewCommand(
             }
           else Map.empty[String, DataFrame]
         lazy val fullRefreshPlan =
-          if (policyInputs.isEmpty) fullRefreshRows.queryExecution.analyzed
+          if (clocked)
+            clockedProgram.getOrElse(throw new IllegalStateException("Clocked CDF plan no longer valid")).plan.frozen
+          else if (policyInputs.isEmpty) fullRefreshRows.queryExecution.analyzed
           else
             AppendOnlyProjection
               .analyzeWithResolvedSources(spark, fullRefreshSql, policyInputs)
@@ -7361,7 +7381,7 @@ case class RefreshMaterializedViewCommand(
           val checkSet   = canSeed && RollingSetAppend.candidate(spark, fullRefreshPlan)
           val checkRange = canSeed && meta.properties.contains(RangeAggregateState.Property)
           val baseline =
-            if (initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
+            if (clocked || initializingPolicy || (forcedFull && propagation.mode == ChangeFeedMode.Cdf))
               Some(
                 RefreshPolicyTransition
                   .baseline(spark, meta, freshSchemas, executionPins, fullRefreshPlan, policyInputs)
@@ -7396,6 +7416,7 @@ case class RefreshMaterializedViewCommand(
           }
           policyBaselineProperties ++= rangeRebaseline.map(update => RangeAggregateState.Property -> update.stamp)
           policyBaselineProperties ++= staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
+          policyBaselineProperties ++= clockedProgram.toSeq.flatMap(_.state)
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)
           // HAVING and Top-K change the public view's filter or limit together with the backing rows.
@@ -7681,6 +7702,27 @@ case class RefreshMaterializedViewCommand(
             )
         } finally rangeRebaseline.foreach(_.discardIfUnpublished(meta))
         Seq.empty
+      }
+      if (clocked && !initializingPolicy) {
+        val result =
+          if (
+            cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.size == changeBatches.size &&
+            (checkedUnionAppends.nonEmpty || !replaceBatch)
+          )
+            clockedProgram.flatMap(
+              _.refresh(spark, meta, freshSchemas, cdfChangeBatches, checkedUnionAppends, batchInsertOnly)
+            )
+          else None
+        result match {
+          case Some(ClockedCdf.Unchanged) =>
+            enforcePinnedSourceIdentityGate(meta)
+            consumeFrozenSourceDeltas()
+            emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
+            return Seq.empty
+          case Some(update: ClockedCdf.Update) =>
+            return applyBoundedCdf(cdfChangeBatches, update.step, clockedProgram.get.state)(update.write())
+          case None => return executeFull("clocked_cdf_plan_unavailable")
+        }
       }
       if (
         meta.properties.contains(RollingSetAppend.Property) &&

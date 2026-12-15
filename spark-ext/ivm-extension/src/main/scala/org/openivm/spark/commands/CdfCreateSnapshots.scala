@@ -8,6 +8,7 @@ import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common.{
+  CdfChangeBatch,
   ChangeWatermark,
   DeltaTableVersion,
   FeatureGate,
@@ -37,6 +38,11 @@ private[spark] object CdfCreateSnapshots {
       val sources: Seq[Source]
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
+
+    def before(batches: Seq[CdfChangeBatch]): Captured = {
+      val starts = batches.map(b => b.baseTable -> b.startVersionExclusive).toMap
+      new Captured(sources.map(s => s.copy(version = starts.getOrElse(s.name, s.version))))
+    }
 
     def properties: Map[String, String] = {
       val array = json.createArrayNode()

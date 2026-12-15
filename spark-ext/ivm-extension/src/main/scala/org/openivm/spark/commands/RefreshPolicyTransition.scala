@@ -244,12 +244,17 @@ private[commands] object RefreshPolicyTransition {
       else if (hasSparkGenerator(plan))
         Some(authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta"))
       else None
+    val clocked =
+      if (meta.refreshType == RefreshTypeCode.FullRefresh && needsIncremental)
+        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables)
+      else None
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,
         SparkExpressionPrepass.RestoredInitialLoadProperty,
         MvMetadata.LastCostModelHintKey,
         CdfCreateSnapshots.Property,
+        ClockedCdf.Property,
         "_ivm_grouped_window_input_v1",
         "_ivm_group_keys",
         "_ivm_count_col",
@@ -266,6 +271,17 @@ private[commands] object RefreshPolicyTransition {
         refreshTypeName = RefreshTypeCode.FullRefreshName,
         properties = retained ++ backing ++ requested ++ MvMetadata.cascadeViewDeltaProperties(true) ++
           MvMetadata.refreshClassificationProperties(RefreshTypeCode.FullRefreshName, "policy_full")
+      )
+    } else if (clocked.nonEmpty) {
+      val program = clocked.get
+      ChangePropagationFactory.forSession(spark).validateSources(spark, meta.sourceTables)
+      val c = program.classification
+      meta.copy(
+        refreshType = c.refreshType,
+        refreshTypeName = c.refreshTypeName,
+        properties = meta.properties ++ requested ++ program.state ++
+          MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
+          MvMetadata.refreshClassificationProperties(c.compileRefreshTypeName, c.reason)
       )
     } else if (sourceFreeClassification.nonEmpty) {
       val classification = sourceFreeClassification.get

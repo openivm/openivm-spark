@@ -1,0 +1,106 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{DataFrame, Row, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.{And, Coalesce, CurrentDate, Expression, Literal, Not}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Union}
+import org.apache.spark.sql.functions.lit
+import org.apache.spark.sql.types.{DateType, StringType}
+import org.openivm.spark.common.RefreshTypeCode
+
+import java.time.{Instant, ZoneId}
+
+/** Project both CDF images through the previous predicate. When the day moves,
+  * add the signed boundary of the two predicates over the new pinned snapshot.
+  * Each source row then contributes its new visibility minus its old visibility.
+  */
+private[commands] object CalendarProjection {
+  import ClockedCdf.{Inputs, Plan, Update}
+  import DistinctPresence.SignColumn
+
+  private def dated(e: Expression): Boolean = e.exists(_.isInstanceOf[CurrentDate])
+
+  private def onDay(condition: Expression, day: Int): Expression =
+    condition.transform { case _: CurrentDate => Literal(day, DateType) }
+
+  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] = {
+    val zone     = spark.sessionState.conf.sessionLocalTimeZone
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
+    val inlined  = InlineCTE(alwaysInline = true)(query)
+    // Each path must have exactly one clock-sensitive filter. Multiple date
+    // comparisons within that same predicate are evaluated together.
+    def valid(node: LogicalPlan, filtered: Boolean): Boolean = node match {
+      case p: Project       => p.projectList.forall(AppendOnlyProjection.rowLocal) && valid(p.child, filtered)
+      case a: SubqueryAlias => valid(a.child, filtered)
+      case f: Filter if dated(f.condition) =>
+        !filtered && AppendOnlyProjection.rowLocal(onDay(f.condition, 0)) &&
+        f.condition.collect { case c: CurrentDate => c }.forall(_.timeZoneId.forall(_ == zone)) &&
+        valid(f.child, true)
+      case f: Filter => AppendOnlyProjection.rowLocal(f.condition) && valid(f.child, filtered)
+      case u: Union if !u.byName && !u.allowMissingCol => u.children.forall(valid(_, filtered))
+      case leaf => filtered && sourceOf(leaf).nonEmpty && !leaf.output.exists(_.name.equalsIgnoreCase(SignColumn))
+    }
+    val names = inlined.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
+    if (
+      names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
+      !inlined.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)) || !valid(inlined, false)
+    ) None
+    else Some(Projection(inlined, ZoneId.of(zone, ZoneId.SHORT_IDS), now))
+  }
+
+  private final case class Projection(query: LogicalPlan, zone: ZoneId, now: Instant) extends Plan {
+    val reason          = "calendar_projection_cdf"
+    val refreshType     = RefreshTypeCode.SimpleProjection
+    val refreshTypeName = "SIMPLE_PROJECTION"
+
+    private def day(t: Instant): Int                   = t.atZone(zone).toLocalDate.toEpochDay.toInt
+    private val today                                  = day(now)
+    override def unchanged(previous: Instant): Boolean = day(previous) == today
+
+    private def at(date: Int, excluding: Option[Int] = None): LogicalPlan = query.transformDown {
+      case f: Filter if dated(f.condition) =>
+        val included = onDay(f.condition, date)
+        f.copy(condition = excluding.fold(included) { other =>
+          And(included, Not(Coalesce(Seq(onDay(f.condition, other), Literal(false)))))
+        })
+    }
+
+    val frozen: LogicalPlan = at(today)
+
+    def changes(input: Inputs): Option[Update] = {
+      val old     = day(input.previous)
+      val changes = input.batches.map(b => b.baseTable -> input.read(b)).toMap
+      def feed(source: String): DataFrame = changes.getOrElse(
+        source, {
+          val schema = input.pinned.sources.find(_.name == source).get.schema.add("_change_type", StringType)
+          input.spark.createDataFrame(java.util.Collections.emptyList[Row](), schema)
+        }
+      )
+      val prior = if (old == today) frozen else at(old)
+      NetProjection.signed(input.spark, prior, input.meta.sourceTables, feed, exactFloats = true).map { signed =>
+        if (input.insertOnly && old == today)
+          Update(
+            "calendar_projection_append",
+            () => signed.drop(SignColumn).write.format("delta").mode("append").save(input.meta.location)
+          )
+        else {
+          def boundary(added: Int, removed: Int, weight: Int): DataFrame =
+            input.pinned.initialRows(input.spark, at(added, Some(removed))).withColumn(SignColumn, lit(weight))
+          val all =
+            if (old == today) signed
+            else signed.union(boundary(today, old, 1)).union(boundary(old, today, -1))
+          Update(
+            "calendar_projection_net",
+            () =>
+              NetProjection.write(
+                NetProjection.consolidated(all),
+                input.target,
+                input.meta.location,
+                input.meta.lastVersion
+              )((_, _) => None)
+          )
+        }
+      }
+    }
+  }
+}
