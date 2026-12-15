@@ -77,18 +77,17 @@ private[spark] object CdfCreateSnapshots {
         onSource: (LogicalPlan, Source) => Unit,
         resolved: Map[String, DataFrame] = Map.empty
     ): LogicalPlan = {
-      val raws = sources.map { source =>
-        source.name -> spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
-      }.toMap
       val bindFiles = resolved.nonEmpty && FeatureGate.windowSnapshotCacheEnabled(spark) &&
         plan.exists(_.isInstanceOf[Window])
-      val frames = sources.map { source =>
-        val reader = raws(source.name)
+      val raws = sources.map { source =>
+        val reader = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
         verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
         val raw =
-          if (bindFiles && resolved.contains(source.name))
-            LockedDeltaScan.pinned(reader, source.version)
-          else reader
+          if (bindFiles && resolved.contains(source.name)) LockedDeltaScan.pinned(reader, source.version) else reader
+        source.name -> raw
+      }.toMap
+      val frames = sources.map { source =>
+        val raw = raws(source.name)
         val schemaChanged = source.schema.fields.exists { field =>
           val matches = raw.schema.fields.filter(_.name.equalsIgnoreCase(field.name))
           matches.length != 1 || matches.head.dataType != field.dataType

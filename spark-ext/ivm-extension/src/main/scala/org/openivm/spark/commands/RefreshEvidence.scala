@@ -10,7 +10,7 @@ import scala.util.control.NonFatal
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Sample, View}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
@@ -67,6 +67,16 @@ object RefreshEvidence extends Logging {
       binding: String
   )
 
+  /** The defining query as analyzed before the operation writes any rows, so the evidence names the views
+    * those rows were read through.
+    */
+  private[commands] def analyzedQuery(
+      spark: SparkSession,
+      profile: RefreshProfile,
+      meta: MvMetadata
+  ): Option[LogicalPlan] =
+    if (profile.isActive) Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption else None
+
   private[commands] def recordRefresh(
       spark: SparkSession,
       profile: RefreshProfile,
@@ -75,7 +85,8 @@ object RefreshEvidence extends Logging {
       meta: => Option[MvMetadata],
       capture: Option[CdfCreateSnapshots.Captured],
       clock: EvaluationClock,
-      liveRead: Boolean
+      liveRead: Boolean,
+      query: Option[LogicalPlan]
   ): Unit = safely(profile) {
     meta.foreach { m =>
       val (basis, sources) = capture match {
@@ -83,7 +94,7 @@ object RefreshEvidence extends Logging {
         case None if liveRead => LiveRead          -> unbound(spark, m)
         case None             => ConsumedWatermark -> consumed(spark, profile.viewName, m)
       }
-      write(spark, profile, "refresh", outcome, refreshType, m, basis, sources, clock)
+      write(spark, profile, "refresh", outcome, refreshType, m, basis, sources, clock, query)
     }
   }
 
@@ -92,14 +103,15 @@ object RefreshEvidence extends Logging {
       profile: RefreshProfile,
       refreshType: String,
       meta: => Option[MvMetadata],
-      clock: EvaluationClock
+      clock: EvaluationClock,
+      query: LogicalPlan
   ): Unit = safely(profile) {
     meta.foreach { m =>
       val recorded = createSnapshot(m)
       val (basis, sources) =
         if (m.properties.contains(CdfCreateSnapshots.Property)) SnapshotBound -> recorded
         else LiveRead                                                         -> unbound(spark, m)
-      write(spark, profile, "create", "create_executed", refreshType, m, basis, sources, clock)
+      write(spark, profile, "create", "create_executed", refreshType, m, basis, sources, clock, Some(query))
     }
   }
 
@@ -127,7 +139,8 @@ object RefreshEvidence extends Logging {
       throw new IllegalStateException(s"$view was created before CREATE refresh ids were recorded")
     )
 
-  /** The defining query of `view` evaluated at the source snapshots and clock `refreshId` recorded.
+  /** The defining query of `view` evaluated at the source snapshots and clock `refreshId` recorded, with the
+    * public column names of `view`.
     *
     * Fails when that refresh did not record an exact snapshot of every source, the clock it read,
     * or the query it evaluated, rather than substituting current values.
@@ -169,12 +182,15 @@ object RefreshEvidence extends Logging {
       )
     }
     val rows = CdfCreateSnapshots.recorded(spark, recorded, meta.sourceTables, schemas, plan).initialRows(spark, plan)
-    if (clock == null || clock.isNull) rows
-    else {
-      val (bound, binding) = EvaluationClock.bindFrame(spark, rows, clock.get("micros").asLong())
-      require(binding.binding == EvaluationClock.Bound, s"Cannot bind the recorded clock into $view")
-      bound
-    }
+    val replayed =
+      if (clock == null || clock.isNull) rows
+      else {
+        val (bound, binding) = EvaluationClock.bindFrame(spark, rows, clock.get("micros").asLong())
+        require(binding.binding == EvaluationClock.Bound, s"Cannot bind the recorded clock into $view")
+        bound
+      }
+    val names = PublicOutputNames.of(meta.properties)
+    if (names.isEmpty) replayed else replayed.toDF(replayed.columns.toSeq.map(names.publicName): _*)
   }
 
   /** The public rows of `view` that `refreshId` committed. */
@@ -286,9 +302,9 @@ object RefreshEvidence extends Logging {
       meta: MvMetadata,
       basis: String,
       sources: Seq[Source],
-      clock: EvaluationClock
+      clock: EvaluationClock,
+      analyzed: Option[LogicalPlan]
   ): Unit = {
-    val analyzed  = Try(spark.sql(meta.querySql).queryExecution.analyzed).toOption
     val varying   = analyzed.toSeq.flatMap(MvDeterminism.varyingExpressions)
     val dependent = clock.dependent || analyzed.exists(EvaluationClock.dependsOn)
     val binding   = if (dependent && clock.micros.isEmpty) EvaluationClock.Unbound else clock.binding
@@ -316,7 +332,7 @@ object RefreshEvidence extends Logging {
       node.putNull("nondeterministic")
     } else {
       node.put("clock_dependent", dependent)
-      node.put("nondeterministic", varying.exists(e => !MvDeterminism.isTimeDependent(e)))
+      node.put("nondeterministic", varying.exists(e => !MvDeterminism.isTimeDependent(e)) || analyzed.exists(sampled))
     }
     clock.micros match {
       case Some(micros) =>
@@ -338,6 +354,12 @@ object RefreshEvidence extends Logging {
     }
     profile.recordNow(StepName, json.writeValueAsString(node))
   }
+
+  /** An unseeded TABLESAMPLE draws a new seed each time Spark parses it and the plan does not say whether a seed was
+    * given, so no sample is treated as replayable.
+    */
+  private def sampled(plan: LogicalPlan): Boolean =
+    plan.collectWithSubqueries { case sample: Sample => sample }.nonEmpty
 
   private def safely(profile: RefreshProfile)(body: => Unit): Unit =
     if (profile.isActive)

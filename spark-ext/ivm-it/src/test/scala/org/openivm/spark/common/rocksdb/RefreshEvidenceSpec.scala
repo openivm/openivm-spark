@@ -139,6 +139,44 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
     ).getMessage should include("rev_view_mv reads changed")
   }
 
+  it("records the views an operation read, not the views present when it finished") {
+    val src  = "rev_race_src"
+    val view = "rev_race_positive"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10), (2, -1)")
+    sql(s"CREATE VIEW $view AS SELECT k, v FROM $src WHERE v > 0")
+    def swap(predicate: String): Unit = sql(s"CREATE OR REPLACE VIEW $view AS SELECT k, v FROM $src WHERE $predicate")
+    def create(mv: String): Unit =
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY FULL AS SELECT k, SUM(v) AS total FROM $view GROUP BY k")
+    def failure(mv: String): String =
+      intercept[IllegalArgumentException](
+        RefreshEvidence.expected(spark, mv, latest(mv).get("refresh_id").asText())
+      ).getMessage
+
+    CommandConcurrencyInjection.withAfterCreateDataWrite(swap("v < 0"))(create("rev_race_create_mv"))
+    failure("rev_race_create_mv") should include("reads changed")
+
+    swap("v > 0")
+    create("rev_race_refresh_mv")
+    sql(s"INSERT INTO $src VALUES (3, 4)")
+    CommandConcurrencyInjection.withBeforeRefreshFinalize(swap("v < 0"))(refreshMv("rev_race_refresh_mv"))
+    failure("rev_race_refresh_mv") should include("reads changed")
+  }
+
+  it("replays the public names of a view whose reserved output alias is stored under a physical name") {
+    val src = "rev_alias_src"
+    val mv  = "rev_alias_mv"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10), (2, 20)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT k, SUM(v) AS openivm_total FROM $src GROUP BY k"
+    )
+    sql(s"INSERT INTO $src VALUES (1, 5)")
+    refreshMv(mv)
+    evidence(mv).foreach(assertReplays(mv, _))
+  }
+
   it("refuses to replay committed rows through a changed public filter or limit") {
     val src = "rev_topk_src"
     val mv  = "rev_topk_mv"
@@ -264,5 +302,12 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
     intercept[IllegalArgumentException](
       RefreshEvidence.expected(spark, session, RefreshEvidence.createRefreshId(spark, session))
     ).getMessage should include("session value")
+
+    val sampled = "rev_guard_sample"
+    sql(s"CREATE MATERIALIZED VIEW $sampled REFRESH POLICY FULL AS SELECT k, v FROM $src TABLESAMPLE (50 PERCENT)")
+    latest(sampled).get("nondeterministic").asBoolean() shouldBe true
+    intercept[IllegalArgumentException](
+      RefreshEvidence.expected(spark, sampled, RefreshEvidence.createRefreshId(spark, sampled))
+    ).getMessage should include("nondeterministic")
   }
 }

@@ -4869,7 +4869,8 @@ case class CreateMaterializedViewCommand(
       profile,
       classification.refreshTypeName,
       MvCatalog.lookupReadOnly(spark, name),
-      createClock
+      createClock,
+      analyzed
     )
     "create_executed"
   }
@@ -5815,6 +5816,7 @@ case class RefreshMaterializedViewCommand(
     var decisionReason = Option.empty[String]
 
     var evidenceCapture = Option.empty[CdfCreateSnapshots.Captured]
+    var evidenceQuery   = Option.empty[LogicalPlan]
     var evaluationClock = EvaluationClock.NotEvaluated
 
     def emitEnd(outcome: String, refreshTypeName: String, pendingDeltas: Int): Unit = {
@@ -5855,7 +5857,8 @@ case class RefreshMaterializedViewCommand(
             MvCatalog.lookupReadOnly(spark, name),
             evidenceCapture,
             evaluationClock,
-            liveRead = outcome == "full_refresh_executed" && evidenceCapture.isEmpty
+            liveRead = outcome == "full_refresh_executed" && evidenceCapture.isEmpty,
+            query = evidenceQuery
           )
         profile.timeStep("profile_persist") {
           profile.persist()
@@ -5960,6 +5963,7 @@ case class RefreshMaterializedViewCommand(
         emitEnd("policy_changed", meta.refreshTypeName, 0)
         return Seq.empty
       }
+      evidenceQuery = RefreshEvidence.analyzedQuery(spark, profile, meta)
       val compileRefreshType = meta.properties
         .get(MvMetadata.CompileRefreshTypeKey)
         .map(_.trim)
