@@ -57,7 +57,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       upstream: Map[String, DataFrame],
       cdf: String => DataFrame,
       windowSlice: Boolean = false,
-      grid: Boolean = false
+      grid: Boolean = false,
+      bindCalendar: Option[LogicalPlan => LogicalPlan] = None
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
     val root =
@@ -90,7 +91,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     )
     final case class Arm(source: String, key: Expression, attributes: Seq[Attribute], lookup: Option[Lookup] = None)
 
-    def equiKeys(join: Join, side: LogicalPlan): Seq[(Attribute, Expression, Boolean)] = {
+    def equalities(join: Join, side: LogicalPlan): Seq[(Expression, Expression, Boolean)] = {
       val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
       terms
         .flatMap {
@@ -99,12 +100,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           case _                   => Nil
         }
         .collect {
-          case (a: Attribute, b, nullSafe)
+          case (a, b, nullSafe)
               if a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) &&
                 b.references.nonEmpty && b.references.subsetOf(side.outputSet) =>
             (a, b, nullSafe)
         }
     }
+    def equiKeys(join: Join, side: LogicalPlan): Seq[(Attribute, Expression, Boolean)] =
+      equalities(join, side).collect { case (a: Attribute, b, safe) => (a, b, safe) }
     val joins   = root.collect { case j: Join => j }
     val windows = root.collect { case w: Window => w }
     // Catalyst puts a computed partition expression in a Project under the
@@ -229,6 +232,9 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           // Only inherited key columns survive the child output check.
           trace(g.child, key)
         case d: Distinct => trace(d.child, key)
+        // A constant UNION arm has no changes of its own. It still participates
+        // in replacement when its key coincides with a changed group.
+        case _: OneRowRelation if bindCalendar.nonEmpty => Nil
         case u: Union if !u.byName && !u.allowMissingCol =>
           u.children.flatMap(c => trace(c, through(key, u.output, c.output)))
         case a: Aggregate if a.groupingExpressions.nonEmpty =>
@@ -251,6 +257,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           }
         case w: Window if partitionLocal(w, key) =>
           trace(w.child, key)
+        case _: Window if bindCalendar.nonEmpty => throw new IllegalArgumentException("key crosses partitions")
         case w: Window if windowSlice && w.child.exists(_.isInstanceOf[Aggregate]) =>
           // Both images identify disappearing groups. A count or rank
           // change can also affect surviving peers of the same partition.
@@ -302,7 +309,12 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               // output group. Look it up on the current owner. Any old owner missing
               // there (including a changed output key) is already covered by its CDF.
               require(windowSlice || (pairs.size == 1 && ((joinedGroup && j.joinType == Inner) || rankedLookup)))
-              val (id, foreign, nullSafe) = pairs.head
+              val (id, foreign, nullSafe) =
+                if (bindCalendar.isEmpty) pairs.head
+                else
+                  equalities(j, other).find { case (e, _, _) =>
+                    e.references.nonEmpty && e.references.subsetOf(owner.outputSet)
+                  }.get
               val lookup =
                 if (rankedLookup || (windowSlice && owner.exists(_.isInstanceOf[Window])))
                   beforeRank(owner, id, key, nonNull = windowSlice && !nullSafe)
@@ -348,8 +360,9 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       case _            => false
     }
     val (input, candidates) = root match {
-      case p: Project if windowSlice && windows.nonEmpty =>
+      case p: Project if (windowSlice && windows.nonEmpty) || bindCalendar.nonEmpty =>
         p.child -> p.projectList.filter(_.references.nonEmpty)
+      case u: Union if bindCalendar.nonEmpty && !u.byName && !u.allowMissingCol => u -> u.output
       case a: Aggregate if windowSlice && windows.nonEmpty && a.groupingExpressions.nonEmpty =>
         a -> a.output
       case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
@@ -390,7 +403,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     val direct = facts.map(f => f.name -> f).toMap
     if (direct.keySet ++ upstream.keySet != sources.toSet) return Left("indirect_source")
     def pin(plan: LogicalPlan): LogicalPlan = {
-      val bound = direct.values.foldLeft(plan)((query, fact) => fact.bind(query, sourceOf))
+      val bound = bindCalendar.fold(direct.values.foldLeft(plan)((query, fact) => fact.bind(query, sourceOf)))(_(plan))
       require(!bound.exists(n => sourceOf(n).exists(direct.contains)))
       bound
     }
