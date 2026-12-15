@@ -8,6 +8,137 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+  it("restricts whole-target windows on either side of a full outer join to the coalesced partition") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE starts(g STRING, ts INT) USING DELTA")
+    sql("CREATE TABLE ends(id STRING, ts INT) USING DELTA")
+    sql("INSERT INTO starts VALUES ('a',1),('a',2),('b',2),('stable',9),(NULL,0)")
+    sql("INSERT INTO ends VALUES ('a',3),('x',1),(NULL,7)")
+    sql(s"CREATE MATERIALIZED VIEW start_feed $policy AS SELECT * FROM starts")
+    sql(s"CREATE MATERIALIZED VIEW end_feed $policy AS SELECT * FROM ends")
+    val q = """WITH l AS (
+      | SELECT g,ts,ROW_NUMBER() OVER (PARTITION BY g ORDER BY ts) AS rn FROM start_feed
+      |), r AS (
+      | SELECT id,ts,ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) AS rn FROM end_feed
+      |)
+      |SELECT COALESCE(r.id,l.g) AS k,l.ts AS began,r.ts AS finished
+      |FROM (SELECT * FROM l WHERE rn=1) l FULL OUTER JOIN (SELECT * FROM r WHERE rn=1) r ON l.g=r.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW ranked_process $policy AS $q")
+    def check(): Unit = {
+      val start = mvDataVersion("ranked_process")
+      Seq("start_feed", "end_feed", "ranked_process").foreach(refreshMv)
+      assertMvCorrect("ranked_process", q)
+      val cdf = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", start + 1)
+        .load(mvDataLocation("ranked_process"))
+      cdf.where("k='stable'").count() shouldBe 0L
+    }
+    sql("INSERT INTO ends VALUES ('b',4),('x',3),(NULL,10)")
+    check()
+    sql("UPDATE starts SET g='x' WHERE ts=1")
+    sql("DELETE FROM ends WHERE id='b' OR id IS NULL")
+    check()
+    sql("DELETE FROM starts WHERE g='a'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("ranked_process") && r.stepName == "window_slice_replace") shouldBe 3
+  }
+
+  it("uses a repeated normalized partition expression without narrowing to the original string") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE observations(code STRING, ts INT) USING DELTA")
+    sql("INSERT INTO observations VALUES ('A',1),(' a ',2),('untouched',3),(NULL,9)")
+    sql(s"CREATE MATERIALIZED VIEW observation_feed $policy AS SELECT * FROM observations")
+    val q = """WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY LOWER(TRIM(code)) ORDER BY ts DESC) rn FROM observation_feed
+      |) SELECT LOWER(TRIM(code)) AS k,ts FROM ranked WHERE rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW normalized_latest $policy AS $q")
+    val start = mvDataVersion("normalized_latest")
+    sql("UPDATE observations SET code=' B ' WHERE ts=2")
+    sql("DELETE FROM observations WHERE code IS NULL")
+    refreshMv("observation_feed")
+    refreshMv("normalized_latest")
+    assertMvCorrect("normalized_latest", q)
+    val cdf = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .load(mvDataLocation("normalized_latest"))
+    cdf.where("k='untouched'").count() shouldBe 0L
+  }
+
+  it("covers both old and new parent groups when a ranked winner moves on delete") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE snapshots(k STRING, owner STRING, t INT, n INT) USING DELTA")
+    sql("INSERT INTO snapshots VALUES ('x','a',1,5),('x','b',2,3),('x','b',3,2),('y','keep',1,8)")
+    sql(s"CREATE MATERIALIZED VIEW snapshot_feed $policy AS SELECT * FROM snapshots")
+    val q = """WITH ranked AS (
+      | SELECT k,owner,n,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) AS rn FROM snapshot_feed
+      |) SELECT owner,SUM(n) AS units,0 AS failed FROM ranked WHERE rn=1 GROUP BY owner""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW owner_rollup $policy AS $q")
+    val start = mvDataVersion("owner_rollup")
+    sql("DELETE FROM snapshots WHERE t>=2")
+    refreshMv("snapshot_feed")
+    refreshMv("owner_rollup")
+    assertMvCorrect("owner_rollup", q)
+    sql("INSERT INTO snapshots VALUES ('x',NULL,4,0)")
+    refreshMv("snapshot_feed")
+    refreshMv("owner_rollup")
+    assertMvCorrect("owner_rollup", q)
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .load(mvDataLocation("owner_rollup"))
+      .where("owner='keep'")
+      .count() shouldBe 0L
+  }
+
+  it("propagates signed lookup changes through both hops to the ranked owner") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE requests(id STRING, tag STRING, t INT) USING DELTA")
+    sql("CREATE TABLE roles(tag STRING, team STRING, t INT) USING DELTA")
+    sql("CREATE TABLE labels(team STRING, label STRING, t INT) USING DELTA")
+    sql("INSERT INTO requests VALUES ('x','a',1),('x','b',2),('keep','c',1)")
+    sql("INSERT INTO roles VALUES ('a','t1',1),('b','t2',1),('c','t3',1)")
+    sql("INSERT INTO labels VALUES ('t1','1',1),('t2','2',1),('t3','3',1)")
+    sql(s"CREATE MATERIALIZED VIEW role_feed $policy AS SELECT * FROM roles")
+    sql(s"CREATE MATERIALIZED VIEW label_feed $policy AS SELECT * FROM labels")
+    val q = """WITH a AS (
+      | SELECT id,tag,ROW_NUMBER() OVER(PARTITION BY id ORDER BY t DESC) AS rn FROM requests
+      |), b AS (
+      | SELECT tag,team,ROW_NUMBER() OVER(PARTITION BY tag ORDER BY t DESC) AS rn FROM role_feed
+      |), c AS (
+      | SELECT team,label,ROW_NUMBER() OVER(PARTITION BY team ORDER BY t DESC) AS rn FROM label_feed
+      |), active AS (
+      | SELECT b.tag,c.label FROM (SELECT * FROM b WHERE rn=1) b LEFT JOIN (SELECT * FROM c WHERE rn=1) c ON b.team=c.team
+      |)
+      |SELECT COALESCE(a.id,'-') AS public_id, active.label FROM (SELECT * FROM a WHERE rn=1) a
+      |LEFT JOIN active ON a.tag=active.tag""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW request_labels $policy AS $q")
+    val start = mvDataVersion("request_labels")
+    def check(): Unit = {
+      Seq("role_feed", "label_feed", "request_labels").foreach(refreshMv)
+      assertMvCorrect("request_labels", q)
+    }
+    sql("DELETE FROM labels WHERE team='t2'")
+    check()
+    sql("UPDATE roles SET team='t1' WHERE tag='b'")
+    sql("INSERT INTO labels VALUES ('t1','next',2)")
+    sql("INSERT INTO requests VALUES ('new','b',2)")
+    check()
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .load(mvDataLocation("request_labels"))
+      .where("public_id='keep'")
+      .count() shouldBe 0L
+  }
+
   it("limits a grouped fact to its keys only when a ranked lookup preserves every winning payload") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE meter_deliveries(id STRING, meter STRING, units INT) USING DELTA")

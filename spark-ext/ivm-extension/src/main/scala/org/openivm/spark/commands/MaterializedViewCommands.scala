@@ -8164,14 +8164,7 @@ case class RefreshMaterializedViewCommand(
                 () => profile.appendStep("group_projection_lookup_union", "", 0L)
               )
           plan.flatMap { case candidate @ (keys, rows) =>
-            val target                     = spark.table(groupTarget).schema
-            val resolve                    = spark.sessionState.conf.resolver
-            def fields(schema: StructType) = schema.fields.map(f => f.name -> f.dataType).toSeq
-            def validKey(field: StructField): Boolean = {
-              val matches = target.fields.filter(f => resolve(f.name, field.name))
-              matches.length == 1 && matches.head.dataType == field.dataType
-            }
-            if (fields(rows.schema) == fields(target) && keys.schema.fields.forall(validKey)) Right(candidate)
+            if (UnionRepairKeys.matches(keys, rows, spark.table(groupTarget).schema)) Right(candidate)
             else Left("target_schema")
           }
         }
@@ -10662,6 +10655,58 @@ case class RefreshMaterializedViewCommand(
                 }
               }
 
+              // The native whole-target fallback can hide a usable key. Only
+              // attempt this for snapshots with a complete and pinned CDF.
+              def tryWindowSlice(idx: Int): Boolean = {
+                if (
+                  globalWindowSnapshotTarget.isEmpty || !groupRepairEnabled || !cdfAppendAllowed ||
+                  filteredBackingCascade || wrapperResets.nonEmpty || staticSettingsChanged || replaceBatch ||
+                  meta.lastVersion < 0L || changedInputs.isEmpty || changedInputs.size != changeBatches.size ||
+                  !cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable))
+                ) return false
+                val repair = profile.timeStep("window_slice_analysis") {
+                  UnionRepairKeys.repair(
+                    spark,
+                    if (meta.usesBackingDataTable)
+                      meta.properties
+                        .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+                        .map(analyzeForRepair)
+                        .getOrElse(signedPlan)
+                    else signedPlan,
+                    meta.sourceTables,
+                    changedInputs.keySet,
+                    unlockedInputs.map { case (s, id) => bindInput(s, id) },
+                    lockedInputs,
+                    changedRows,
+                    windowSlice = true
+                  )
+                }
+                repair match {
+                  case Left(reason) =>
+                    profile.appendStep("window_slice", s"rejected=$reason", 0L)
+                    false
+                  case Right((keys, current)) =>
+                    val target = sqlIdent(mergeTargetId)
+                    if (!UnionRepairKeys.matches(keys, current, spark.table(target).schema)) {
+                      profile.appendStep("window_slice", "rejected=target_schema", 0L)
+                      return false
+                    }
+                    val predicate = profile.timeStep("window_slice_predicate") { hashedKeyPredicate(keys) }
+                    withPlanTimeBroadcastDisabled {
+                      predicate match {
+                        case Some(filter) =>
+                          profile.timeStep("window_slice_replace") { overwriteKeySlice(current, filter) }
+                        case None =>
+                          profile.timeStep("window_slice_merge") {
+                            WindowActiveKeys.replaceKeys(target, keys, UnionRepairKeys.restrict(current, keys))
+                          }
+                      }
+                    }
+                    advanceStmtCounterPast(idx)
+                    true
+                }
+              }
+
               // The native program recomputes the whole target when any source, changed or
               // not, lacks a window partition column. Replace only the partitions the changed
               // sources can reach, and among those only the keys whose rows differ.
@@ -11524,6 +11569,7 @@ case class RefreshMaterializedViewCommand(
                             "outcome='window_target_write_deferred' reason='reuse_cascade_snapshot'"
                         )
                       case _: WindowSinglePassWrite if tryWindowActiveKeys(idx) => ()
+                      case _: WindowSinglePassWrite if tryWindowSlice(idx)      => ()
                       case plan: WindowSinglePassWrite =>
                         RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_single_pass_replace'")
                         logInfo(
