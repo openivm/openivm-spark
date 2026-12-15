@@ -801,9 +801,23 @@ private[parser] object StreamingQuerySql {
         Character.isDigit(ch) ||
         (ch == '.' && index + 1 < sqlText.length && Character.isDigit(sqlText.charAt(index + 1)))
       ) {
-        val start = index
-        index = scanNumber(sqlText, index)
-        tokens += SqlToken(NumberToken, sqlText.substring(start, index), start, index)
+        val start     = index
+        val numberEnd = scanNumber(sqlText, start)
+        val digits    = if (ch == '.') start + 1 else start
+        val digitLeadingName = numberEnd < sqlText.length && sqlText.charAt(numberEnd) == '_' &&
+          sqlText.substring(digits, numberEnd).forall(Character.isDigit)
+        if (digitLeadingName && ch == '.') {
+          // In catalog.1000_events the dot separates identifier parts.
+          index += 1
+          tokens += SqlToken(SymbolToken, ".", start, index)
+        } else if (digitLeadingName) {
+          index = numberEnd + 1
+          while (index < sqlText.length && isWordPart(sqlText.charAt(index))) index += 1
+          tokens += SqlToken(WordToken, sqlText.substring(start, index), start, index)
+        } else {
+          index = numberEnd
+          tokens += SqlToken(NumberToken, sqlText.substring(start, index), start, index)
+        }
       } else {
         val start = index
         index += 1

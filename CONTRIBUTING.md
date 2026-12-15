@@ -74,3 +74,22 @@ well.
    source ~/.bashrc
    gh repo list
    ```
+
+## Pull request validation
+
+For pull requests targeting `main`, GCI runs both Spark checks and the test inventory
+comparison when a non-draft PR is opened, reopened, updated with new commits,
+marked ready for review, or retargeted to `main`. Editing only the title or body
+does not allocate runners, cancel a validation, or replace its required checks.
+Drafts may show skipped checks, but they allocate no self-hosted GCI runners.
+Converting a PR back to draft requests cancellation of its in-progress automatic run.
+
+To run GCI once on a draft, select its head branch in **Actions > gci > Run workflow**,
+or replace `my-feature-branch` with the branch name in this repository:
+
+```bash
+gh workflow run gci.yaml --repo openivm/openivm-spark --ref my-feature-branch
+```
+
+This tests the selected branch head, not the PR merge ref. Later draft pushes still
+skip GCI.

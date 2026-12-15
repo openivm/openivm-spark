@@ -2,6 +2,9 @@ import {
   bootstrapContracts,
   cloudInit,
   GuestNotReady,
+  servicingContract,
+  servicingDefaults,
+  servicingTimerUnits,
   sha256,
   unitHash,
   validateGuest,
@@ -87,6 +90,7 @@ export interface RecordState {
   runnerVersion?: string;
   startedAt?: string;
   missed?: { number: number; sha: string; ref: string; runId?: number; state: string }[];
+  unbenchmarked?: { number: number; sha: string; ref: string }[];
   reruns?: { id: number; before: number; after?: number; state: string }[];
   previousImage?: Image;
   modelFingerprint?: string;
@@ -122,6 +126,7 @@ export interface Providers {
 export const workflowPaths = [
   '.github/workflows/gci.yaml',
   '.github/workflows/devcontainer-image.yaml',
+  '.github/workflows/ivm-bench.yaml',
 ];
 export const platformWorkflowPaths = [
   'dynamic/agents/copilot-pull-request-reviewer',
@@ -240,8 +245,10 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
   const guests = await Promise.all(instances.map((i) => p.guest(i.instanceId)));
   for (const guest of guests) validateGuest(guest, repo, o.labels);
   assert(new Set(guests.map((g) => g.name)).size === guests.length, 'Duplicate runner names');
+  const bootstrapSettings = (guest: Guest): string =>
+    JSON.stringify(sort({ ...servicingDefaults, ...guest.config, RUNNER_VERSION: runnerVersion }));
   assert(
-    guests.every((g) => JSON.stringify(g.config) === JSON.stringify(guests[0]!.config)),
+    guests.every((g) => bootstrapSettings(g) === bootstrapSettings(guests[0]!)),
     'Inconsistent guest bootstrap settings',
   );
   const runners = await p.runners();
@@ -264,6 +271,7 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
   );
   const image = await p.image(model, o.imageVersion);
   const desiredConfig = {
+    ...servicingDefaults,
     ...guests[0]!.config,
     GH_REPO: `https://github.com/${repo}`,
     RUNNER_VERSION: runnerVersion,
@@ -486,6 +494,12 @@ export async function remediate(o: Options, p: Providers, state: RecordState): P
             !hasDesiredBootstrap(g) ||
             g.boot === guests.find((old) => old.id === g.id)!.boot ||
             !g.ready ||
+            g.servicingScriptHash !== servicingContract.hash ||
+            !servicingTimerUnits.every(
+              (unit) =>
+                g.servicingTimers?.[unit]?.enabled === true &&
+                g.servicingTimers[unit]?.active === true,
+            ) ||
             !g.policy ||
             !online.some(
               (r) =>

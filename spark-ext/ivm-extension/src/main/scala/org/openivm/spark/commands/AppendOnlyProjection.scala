@@ -38,6 +38,7 @@ import org.openivm.spark.parser.SparkParserCompat
 
 import java.time.{LocalDate, ZoneId}
 import org.apache.spark.sql.types.DateType
+import org.apache.spark.sql.types.StringType
 
 import scala.util.control.NonFatal
 
@@ -108,10 +109,6 @@ private[commands] object AppendOnlyProjection {
       case Distinct(child) => child
       case _               => return None
     }
-    val resolver = spark.sessionState.conf.resolver
-    val parser   = spark.sessionState.sqlParser
-    val refs     = sources.map(source => parser.parseTableIdentifier(source) -> source)
-    val weight   = "openivm_multiplicity"
     if (
       countedSnapshot.exists { sql =>
         // A recompute program can instead maintain counts when its physical snapshot
@@ -139,21 +136,39 @@ private[commands] object AppendOnlyProjection {
           .sameResult(stripAliases(spark.sql(sql).queryExecution.optimizedPlan))
       }
     ) return None
+    signedProjection(spark, input, sources, requireLosslessInput = false)
+  } catch { case NonFatal(_) => None }
+
+  /** Keep the sign alongside each projected input row, before any bag consolidation. */
+  def signedProjection(
+      spark: SparkSession,
+      input: LogicalPlan,
+      sources: Seq[String],
+      requireLosslessInput: Boolean,
+      feeds: Option[String => DataFrame] = None
+  ): Option[DataFrame] = try {
+    val resolver = spark.sessionState.conf.resolver
+    val parser   = spark.sessionState.sqlParser
+    val refs     = sources.map(source => parser.parseTableIdentifier(source) -> source)
+    val weight   = "openivm_multiplicity"
+    if (requireLosslessInput && input.output.exists(a => resolver(a.name, weight))) return None
     rewriteInputs(input, allowUnion = true, allowExplode = true) { leaf =>
-      WindowRefreshSources
-        .identifier(leaf)
-        .flatMap { id =>
-          refs.collectFirst {
-            case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source
+      if (requireLosslessInput && leaf.output.exists(a => !CdfNetChangeGrouping.lossless(a.dataType))) None
+      else
+        WindowRefreshSources
+          .identifier(leaf)
+          .flatMap { id =>
+            refs.collectFirst {
+              case (ref, source) if ref.database == id.database && resolver(ref.table, id.table) => source
+            }
           }
-        }
-        .flatMap { source =>
-          val delta = changeRows(spark, source)
-          val columns = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
-            delta.col(quoteIdent(weight)).cast(DecimalType(38, 0)).as(weight)
-          val plan = delta.select(columns: _*).queryExecution.analyzed
-          if (plan.output.dropRight(1).map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
-        }
+          .flatMap { source =>
+            val delta = feeds.fold(changeRows(spark, source))(_(source))
+            val columns = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
+              delta.col(quoteIdent(weight)).cast(DecimalType(38, 0)).as(weight)
+            val plan = delta.select(columns: _*).queryExecution.analyzed
+            if (plan.output.dropRight(1).map(_.dataType) == leaf.output.map(_.dataType)) Some(plan) else None
+          }
     }.map(StreamingDatasetAccess.ofRows(spark, _))
   } catch { case NonFatal(_) => None }
 
@@ -179,6 +194,42 @@ private[commands] object AppendOnlyProjection {
     case NonFatal(_) => false
   }
 
+  def distinctInput(analyzed: LogicalPlan): Option[LogicalPlan] = {
+    def forwardsColumns(project: Project): Boolean =
+      project.projectList.size == project.child.output.size &&
+        project.projectList.zip(project.child.output).forall {
+          case (alias: Alias, column) => alias.name == column.name && alias.child == column
+          case (expression, column)   => expression == column
+        }
+
+    @scala.annotation.tailrec
+    def unwrap(node: LogicalPlan): LogicalPlan = node match {
+      case p: Project if forwardsColumns(p) => unwrap(p.child)
+      case alias: SubqueryAlias             => unwrap(alias.child)
+      case _                                => node
+    }
+
+    unwrap(analyzed) match {
+      case Distinct(child) => Some(child)
+      case _               => None
+    }
+  }
+
+  private def rowLocalUnion(node: LogicalPlan): Boolean = node match {
+    case p: Project if p.projectList.forall(rowLocal) => rowLocalUnion(p.child)
+    case f: Filter if rowLocal(f.condition)           => rowLocalUnion(f.child)
+    case alias: SubqueryAlias                         => rowLocalUnion(alias.child)
+    case union: Union                                 => union.children.forall(rowLocalUnion)
+    case leaf                                         => WindowRefreshSources.identifier(leaf).isDefined
+  }
+
+  def appendAggregate(query: LogicalPlan): Boolean =
+    InlineCTE(alwaysInline = true)(query) match {
+      case group: Aggregate if group.groupingExpressions.nonEmpty =>
+        group.child.exists(_.isInstanceOf[Union]) && rowLocalUnion(group.child)
+      case _ => false
+    }
+
   /** DISTINCT over row-local UNION ALL can read only append rows. Reuse the
     * compiler's physical projection so the hidden group keys stay consistent.
     */
@@ -197,33 +248,8 @@ private[commands] object AppendOnlyProjection {
       parser.parseMultipartIdentifier(source) -> StagingDeltaView.deltaViewName(source)
     }.toMap
 
-    def forwardsColumns(project: Project): Boolean =
-      project.projectList.size == project.child.output.size &&
-        project.projectList.zip(project.child.output).forall {
-          case (alias: Alias, column) => alias.name == column.name && alias.child == column
-          case (expression, column)   => expression == column
-        }
-
-    @scala.annotation.tailrec
-    def unwrap(node: LogicalPlan): LogicalPlan = node match {
-      case p: Project if forwardsColumns(p) => unwrap(p.child)
-      case alias: SubqueryAlias             => unwrap(alias.child)
-      case _                                => node
-    }
-
-    def rowLocalUnion(node: LogicalPlan): Boolean = node match {
-      case p: Project if p.projectList.forall(rowLocal) => rowLocalUnion(p.child)
-      case f: Filter if rowLocal(f.condition)           => rowLocalUnion(f.child)
-      case alias: SubqueryAlias                         => rowLocalUnion(alias.child)
-      case union: Union                                 => union.children.forall(rowLocalUnion)
-      case leaf                                         => WindowRefreshSources.identifier(leaf).isDefined
-    }
-
-    val supported = unwrap(analyzed) match {
-      case Distinct(child) => child.exists(_.isInstanceOf[Union]) && rowLocalUnion(child)
-      case _               => false
-    }
-    val reserved = Set("openivm_multiplicity", "openivm_timestamp")
+    val supported = distinctInput(analyzed).exists(child => child.exists(_.isInstanceOf[Union]) && rowLocalUnion(child))
+    val reserved  = Set("openivm_multiplicity", "openivm_timestamp")
     if (
       !supported || visible.isEmpty || visible.distinct != visible ||
       visible.exists(name => reserved.contains(name.toLowerCase(java.util.Locale.ROOT))) ||
@@ -420,7 +446,10 @@ private[commands] object AppendOnlyProjection {
       query: LogicalPlan,
       source: String,
       date: DateSnapshot
-  ): Option[LogicalPlan] = {
+  ): Option[LogicalPlan] =
+    freezeDateFilters(query, date).flatMap(fixed => replaceSource(spark, fixed, source)(Some(_)))
+
+  def freezeDateFilters(query: LogicalPlan, date: DateSnapshot): Option[LogicalPlan] = {
     var found = false
     val fixed = query.transformDown { case filter: Filter =>
       filter.copy(condition = filter.condition.transform {
@@ -432,7 +461,7 @@ private[commands] object AppendOnlyProjection {
     if (
       found && MvDeterminism.varyingExpressions(fixed).isEmpty &&
       !fixed.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-    ) replaceSource(spark, fixed, source)(Some(_))
+    ) Some(fixed)
     else None
   }
 
@@ -450,6 +479,35 @@ private[commands] object AppendOnlyProjection {
     }.map(StreamingDatasetAccess.ofRows(spark, _))
   }
 
+  /** Reuse already resolved relations for explicitly qualified sources in the same refresh. */
+  def analyzeWithResolvedSources(
+      spark: SparkSession,
+      sql: String,
+      sources: Map[String, DataFrame]
+  ): Option[LogicalPlan] = try {
+    val parser = spark.sessionState.sqlParser
+    val plans = sources.iterator.map { case (name, relation) =>
+      parser.parseMultipartIdentifier(name) -> relation.queryExecution.analyzed
+    }.toMap
+    var rebound = false
+    def bind(plan: LogicalPlan): LogicalPlan = plan match {
+      case withCtes: UnresolvedWith =>
+        SparkParserCompat.rebindCtes(withCtes, bind).copy(child = bind(withCtes.child))
+      case relation: UnresolvedRelation
+          if relation.multipartIdentifier.size > 1 && relation.options.isEmpty && !relation.isStreaming =>
+        val name = relation.multipartIdentifier
+        plans.get(name).fold[LogicalPlan](relation) { source =>
+          rebound = true
+          SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), source)
+        }
+      case other => other.mapChildren(bind)
+    }
+    val plan = bind(parser.parsePlan(sql))
+    if (rebound) Some(StreamingDatasetAccess.ofRows(spark, plan).queryExecution.analyzed) else None
+  } catch {
+    case NonFatal(_) => None
+  }
+
   /** UNION ALL, projections, filters and joins to unchanged right-hand lookups
     * preserve the multiplicity of each append. Unchanged driving arms contribute
     * an empty input rather than reading their stored rows.
@@ -459,14 +517,15 @@ private[commands] object AppendOnlyProjection {
       query: LogicalPlan,
       sources: Seq[String],
       rowsBySource: Map[String, DataFrame],
-      lockedLookups: Seq[String]
+      lockedLookups: Seq[String],
+      preserveDistinct: Boolean = false
   ): Option[DataFrame] = {
     val plan = InlineCTE(alwaysInline = true)(query)
     if (!plan.exists(_.isInstanceOf[Union])) return None
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
     val lookup   = fixedLookup(spark, lockedLookups).getOrElse(return None)
     val rebound  = scala.collection.mutable.Set.empty[String]
-    rewriteInputs(plan, allowUnion = true, fixedLookup = lookup) { leaf =>
+    rewriteInputs(plan, allowUnion = true, fixedLookup = lookup, preserveDistinct = preserveDistinct) { leaf =>
       sourceOf(leaf).flatMap { source =>
         rowsBySource.get(source) match {
           case Some(rows) =>
@@ -517,7 +576,8 @@ private[commands] object AppendOnlyProjection {
       plan: LogicalPlan,
       allowUnion: Boolean,
       allowExplode: Boolean = false,
-      fixedLookup: LogicalPlan => Boolean = _ => false
+      fixedLookup: LogicalPlan => Boolean = _ => false,
+      preserveDistinct: Boolean = false
   )(replacement: LogicalPlan => Option[LogicalPlan]): Option[LogicalPlan] = {
     def replace(node: LogicalPlan): Option[LogicalPlan] = node match {
       case p: Project if p.projectList.forall(rowLocal) =>
@@ -550,6 +610,8 @@ private[commands] object AppendOnlyProjection {
           j.copy(left = left, condition = condition)
         }
       case alias: SubqueryAlias => replace(alias.child).map(child => alias.copy(child = child))
+      case Distinct(child) if preserveDistinct && child.output.forall(_.dataType == StringType) =>
+        replace(child).map(Distinct(_))
       case union: Union if allowUnion && !union.byName && !union.allowMissingCol =>
         val children = union.children.map(replace)
         if (children.forall(_.isDefined)) Some(union.copy(children = children.flatten)) else None

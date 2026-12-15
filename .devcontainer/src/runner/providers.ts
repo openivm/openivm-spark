@@ -408,6 +408,14 @@ export class NativeProviders implements Providers {
     if (frame.probeError === 'runner_metadata_missing') {
       throw new GuestNotReady(`Guest ${id} runner metadata is not ready`);
     }
+    if (frame.probeError === 'servicing_script_unreadable') {
+      throw new Error(`Guest ${id} servicing script is unreadable (content suppressed)`);
+    }
+    if (frame.probeError === 'servicing_script_unsupported') {
+      throw new Error(
+        `Guest ${id} servicing script has unsupported type or size (content suppressed)`,
+      );
+    }
     if (frame.probeError) {
       throw new Error(`Guest ${id} has invalid runner metadata (content suppressed)`);
     }
@@ -549,9 +557,17 @@ export class NativeProviders implements Providers {
     await this.mutate(this.resource('/manualupgrade'), 'POST', { instanceIds: ids });
   }
   async reconcileChecks(state: RecordState): Promise<void> {
-    const workflow = state.workflows.find((w) => w.path === '.github/workflows/gci.yaml');
-    if (!workflow || workflow.state !== 'active' || !state.startedAt) return;
-    type Pull = { number: number; head: { sha: string; ref: string; repo: { id: number } | null } };
+    const active = (path: string) =>
+      state.workflows.find((w) => w.path === path && w.state === 'active');
+    const workflow = active('.github/workflows/gci.yaml');
+    const bench = active('.github/workflows/ivm-bench.yaml');
+    if ((!workflow && !bench) || !state.startedAt) return;
+    type Pull = {
+      number: number;
+      draft: boolean;
+      base: { ref: string };
+      head: { sha: string; ref: string; repo: { id: number } | null };
+    };
     const pulls: Pull[] = [];
     for (let page = 1; page <= 100; page++) {
       const values = (await this.gh(
@@ -561,6 +577,33 @@ export class NativeProviders implements Providers {
       if (values.length < 100) break;
       if (page === 100) throw new Error('PR inventory exceeds bounded pagination');
     }
+    if (bench) {
+      // ivm-bench measures only on PR events (its dispatch runs retention), so the operator reopens these PRs.
+      // It measures only ready same-repository PRs into main; a run counts only if the workflow named it measuring.
+      state.unbenchmarked = [];
+      const measurable = (p: Pull) =>
+        p.head.repo?.id === state.repoId && !p.draft && p.base.ref === 'main';
+      for (const pull of pulls.filter(measurable)) {
+        const runs = await this.pages<{
+          event: string;
+          head_branch: string;
+          display_title: string;
+        }>(
+          `repos/${this.canonical}/actions/workflows/${bench.id}/runs?head_sha=${pull.head.sha}`,
+          'workflow_runs',
+        );
+        const measured = runs.some(
+          (run) =>
+            run.event === 'pull_request' &&
+            run.head_branch === pull.head.ref &&
+            run.display_title.startsWith('ivm-bench: measuring '),
+        );
+        if (!measured)
+          state.unbenchmarked.push({ number: pull.number, sha: pull.head.sha, ref: pull.head.ref });
+      }
+      this.save(state);
+    }
+    if (!workflow) return;
     state.missed ??= [];
     for (const pull of pulls) {
       const runs = await this.pages<{ id: number; head_sha: string; created_at: string }>(

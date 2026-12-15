@@ -55,6 +55,7 @@ private[commands] object WindowResultDiffProgram {
 
   final case class SharedCurrent(
       affected: Int,
+      old: Int,
       replacement: Int,
       query: String,
       affectedSql: String,
@@ -121,6 +122,7 @@ private[commands] object WindowResultDiffProgram {
       current <- shared
     } yield SharedCurrent(
       plan.affected._1,
+      plan.old._1,
       plan.current._1,
       query,
       diff.substring(0, x.end) + current + diff.substring(diffEnd),

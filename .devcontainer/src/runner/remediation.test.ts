@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import {
   cloudInit,
   GuestNotReady,
   hardened,
+  legacyHardened,
+  safeV2,
+  released,
+  servicingContract,
+  servicingDefaults,
+  servicingTimerUnits,
   sha256,
   unitHash,
   validateGuest,
@@ -48,10 +55,13 @@ const original = readFileSync(
   new URL('./templates/bootstrap-github-runner.sh', import.meta.url),
   'utf8',
 );
-const makeGuest = (id: string, fresh = false): Guest => {
+const makeGuest = (id: string, fresh = false, script = original, runnerVersion?: string): Guest => {
+  const servicing = fresh || [released, safeV2].includes(script);
   const settings = {
     ...config,
-    RUNNER_VERSION: fresh ? '2.332.0' : config.RUNNER_VERSION,
+    ...(servicing ? servicingDefaults : {}),
+    RUNNER_VERSION:
+      runnerVersion ?? (fresh ? '2.332.0' : servicing ? '2.338.2' : config.RUNNER_VERSION),
     GH_REPO: fresh ? 'https://github.com/new-owner/example' : config.GH_REPO,
   };
   return {
@@ -59,20 +69,24 @@ const makeGuest = (id: string, fresh = false): Guest => {
     name: `runner-${id}`,
     boot: `${fresh ? 'new' : 'old'}-${id}`,
     config: settings,
-    scriptHash: sha256(fresh ? hardened : original),
+    scriptHash: sha256(fresh ? hardened : script),
     unitHash,
-    dataHash: sha256(cloudInit(settings, 'REDACTED', fresh ? hardened : original)),
+    dataHash: sha256(cloudInit(settings, 'REDACTED', fresh ? hardened : script)),
     ready: true,
+    servicingScriptHash: servicing ? servicingContract.hash : null,
+    servicingTimers: Object.fromEntries(
+      servicingTimerUnits.map((unit) => [unit, { enabled: servicing, active: servicing }]),
+    ),
     kernel: '6.0.0-1-azure',
     packageVersion: '6.0.0-1.1',
     policy: true,
     runnerId: Number(id) + 10,
     architecture: 'x86_64',
     generation: 'V2',
-    runningVersion: fresh ? '2.332.0' : '2.331.0',
+    runningVersion: settings.RUNNER_VERSION,
   };
 };
-function fixture() {
+function fixture(script = original, runnerVersion = '2.332.0') {
   let changed = false;
   const calls: string[] = [];
   const image = {
@@ -115,6 +129,7 @@ function fixture() {
   const workflows: Workflow[] = [
     { id: 1, path: '.github/workflows/gci.yaml', state: 'active' },
     { id: 2, path: '.github/workflows/devcontainer-image.yaml', state: 'active' },
+    { id: 5, path: '.github/workflows/ivm-bench.yaml', state: 'active' },
   ];
   const p: Providers = {
     repo: async () => ({ id: 123, full_name: 'new-owner/example', permissions: { admin: true } }),
@@ -137,8 +152,8 @@ function fixture() {
         },
       })),
     image: async () => ({ ...image, version: '2.0.0' }),
-    supportedRunnerVersion: async () => '2.332.0',
-    guest: async (id) => makeGuest(id, changed),
+    supportedRunnerVersion: async () => runnerVersion,
+    guest: async (id) => makeGuest(id, changed, script, changed ? runnerVersion : undefined),
     workflows: async () => structuredClone(workflows),
     verifyPlatformWorkflows: async () => {},
     runs: async () => [],
@@ -172,7 +187,7 @@ function fixture() {
       const decoded = Buffer.from(data, 'base64').toString();
       assert.ok(decoded.includes('GH_REPO=https://github.com/new-owner/example'));
       assert.ok(decoded.includes('GH_RUNNER_TOKEN=short-lived-test-input'));
-      assert.ok(decoded.includes('RUNNER_VERSION=2.332.0'));
+      assert.ok(decoded.includes(`RUNNER_VERSION=${runnerVersion}`));
       changed = true;
       model.etag = 'after';
       model.properties.virtualMachineProfile.storageProfile.imageReference = target;
@@ -203,6 +218,211 @@ test('preview verifies immutable identity and every guest without pausing or tok
   );
   assert.deepEqual(calls, []);
   assert.equal(state.runnerVersion, '2.332.0');
+});
+test('rotation accepts mixed known legacy and released guests and retains pinned servicing with token-safe registration', async () => {
+  for (const script of [legacyHardened, released, safeV2]) {
+    const { p, state } = fixture(script, '2.338.2');
+    const probe = p.guest;
+    p.guest = async (id) => {
+      const guest = await probe(id);
+      return id === '1' && guest.boot.startsWith('old') ? makeGuest(id) : guest;
+    };
+    const patch = p.patch;
+    p.patch = async (model, image, data) => {
+      const rendered = Buffer.from(data, 'base64').toString();
+      const payload = rendered.match(/encoding: gz\+b64\n    content: ([A-Za-z0-9+/=]+)\n/)![1]!;
+      assert.equal(
+        sha256(gunzipSync(Buffer.from(payload, 'base64')).toString()),
+        servicingContract.hash,
+      );
+      assert.ok(rendered.includes('[/bin/bash, /opt/gh-runner/gh-runner-servicing.sh, install]'));
+      assert.ok(rendered.includes('EXTRA_APT_PACKAGES=""\n      JOB_CLEANUP_ENABLED=true'));
+      assert.ok(!rendered.includes('%{'));
+      const bootstrap = Buffer.from(
+        rendered.match(/encoding: b64\n    content: ([A-Za-z0-9+/=]+)\n/)![1]!,
+        'base64',
+      ).toString();
+      assert.equal(bootstrap, hardened);
+      assert.ok(bootstrap.includes('ACTIONS_RUNNER_HOOK_JOB_COMPLETED'));
+      await patch(model, image, data);
+    };
+    await remediate(options, p, state);
+    assert.equal(state.stage, 'complete');
+    assert.equal(state.verified.length, 2);
+    assert.ok(state.verified.every((guest) => guest.runningVersion === '2.338.2'));
+  }
+});
+test('mixed-version rotation still rejects other differing validated bootstrap settings before writes', async () => {
+  for (const different of [
+    { GH_REPO: 'https://github.com/another-owner/example' },
+    { RUNNER_USER: 'another-user' },
+  ]) {
+    const { p, state, calls } = fixture();
+    p.guest = async (id) => {
+      if (id === '0') return makeGuest(id);
+      const guest = makeGuest(id, false, released);
+      guest.config = { ...guest.config, ...different };
+      guest.dataHash = sha256(cloudInit(guest.config, 'REDACTED', released));
+      return guest;
+    };
+    await assert.rejects(remediate(options, p, state), /Inconsistent guest bootstrap settings/);
+    assert.deepEqual(calls, []);
+  }
+});
+test('legacy cloud-init does not conceal a standalone custom servicing policy during admission', async () => {
+  for (const servicingScriptHash of [
+    null,
+    servicingContract.hash,
+    sha256('standalone-disabled-or-rescheduled-servicing'),
+  ]) {
+    const { p, state, calls } = fixture();
+    const probe = p.guest;
+    p.guest = async (id) => {
+      const guest = await probe(id);
+      if (id === '1' && guest.boot.startsWith('old'))
+        guest.servicingScriptHash = servicingScriptHash;
+      return guest;
+    };
+    if (servicingScriptHash === null || servicingScriptHash === servicingContract.hash) {
+      await remediate(options, p, state);
+      assert.equal(state.stage, 'complete');
+    } else {
+      await assert.rejects(
+        remediate(options, p, state),
+        /Installed servicing script.*will not be overwritten/,
+      );
+      assert.deepEqual(calls, []);
+    }
+  }
+});
+test('native unsupported servicing evidence stops admission before workflow or rollout mutations', async () => {
+  const { p, state, calls } = fixture();
+  const request: typeof fetch = async (_url, init) =>
+    init?.method === 'POST'
+      ? new Response('', {
+          status: 202,
+          headers: { Location: 'https://management.azure.com/operations/fixture' },
+        })
+      : Response.json({
+          value: [
+            {
+              code: 'ProvisioningState/succeeded',
+              message: JSON.stringify({ probeError: 'servicing_script_unsupported' }),
+            },
+          ],
+        });
+  const native = new NativeProviders(
+    options,
+    state,
+    () => {},
+    request,
+    () => ({
+      accessToken: 'memory-only-test-auth',
+      expires_on: Math.floor(Date.now() / 1000) + 3600,
+    }),
+  );
+  p.guest = (id) => native.guest(id);
+  await assert.rejects(
+    remediate(options, p, state),
+    (error: unknown) =>
+      error instanceof Error &&
+      !(error instanceof GuestNotReady) &&
+      /servicing script has unsupported type or size/.test(error.message),
+  );
+  assert.deepEqual(calls, []);
+  assert.deepEqual(state.paused, []);
+  assert.deepEqual(state.verified, []);
+});
+test('post-rotation servicing failures cannot produce a verified receipt despite ready runners and expected user-data', async () => {
+  const failures: [fail: (guest: Guest) => void, expected: RegExp][] = [
+    [
+      (guest) => {
+        guest.servicingScriptHash = null;
+      },
+      /readiness deadline/,
+    ],
+    [
+      (guest) => {
+        guest.servicingScriptHash = sha256('unexpected-installed-servicing');
+      },
+      /Installed servicing script/,
+    ],
+  ];
+  for (const unit of servicingTimerUnits) {
+    failures.push(
+      [
+        (guest) => {
+          delete guest.servicingTimers[unit];
+        },
+        /readiness deadline/,
+      ],
+      [
+        (guest) => {
+          guest.servicingTimers[unit]!.enabled = false;
+        },
+        /readiness deadline/,
+      ],
+      [
+        (guest) => {
+          guest.servicingTimers[unit]!.active = false;
+        },
+        /readiness deadline/,
+      ],
+    );
+  }
+  for (const [fail, expected] of failures) {
+    const { p, state, calls } = fixture();
+    const probe = p.guest;
+    p.guest = async (id) => {
+      const guest = await probe(id);
+      if (id === '1' && guest.boot.startsWith('new')) fail(guest);
+      return guest;
+    };
+    const receipts: RecordState[] = [];
+    const save = p.save;
+    p.save = (record) => {
+      save(record);
+      receipts.push(structuredClone(record));
+    };
+    await assert.rejects(remediate(options, p, state), expected);
+    assert.deepEqual(state.verified, []);
+    assert.equal(state.verifiedInstances, undefined);
+    assert.equal(state.rotationFinishedAt, undefined);
+    assert.ok(receipts.every((receipt) => !['verified', 'complete'].includes(receipt.stage)));
+    assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
+  }
+});
+test('disabled, rescheduled and unknown servicing or bootstrap customizations fail before any rotation mutation', async () => {
+  const guest = makeGuest('0', false, released);
+  const data = cloudInit(guest.config, 'REDACTED', released);
+  const payload = data.match(/encoding: gz\+b64\n    content: ([A-Za-z0-9+/=]+)\n/)![1]!;
+  const servicing = gunzipSync(Buffer.from(payload, 'base64')).toString();
+  const changedServicing = (from: string, to: string): string =>
+    data.replace(payload, gzipSync(servicing.replace(from, to)).toString('base64'));
+  for (const altered of [
+    changedServicing('ENABLED="true"', 'ENABLED="false"'),
+    changedServicing('START_TIME="03:00"', 'START_TIME="04:00"'),
+    changedServicing('MAX_WAIT_MINUTES="240"', 'MAX_WAIT_MINUTES="120"'),
+    data.replace(', install]', ', run]'),
+    data + '\n# unknown customization\n',
+  ]) {
+    const { p, state, calls } = fixture(released);
+    p.guest = async (id) => ({ ...makeGuest(id, false, released), dataHash: sha256(altered) });
+    await assert.rejects(
+      remediate(options, p, state),
+      /Unknown bootstrap.*will not be overwritten/,
+    );
+    assert.deepEqual(calls, []);
+  }
+  for (const config of [
+    { ...guest.config, JOB_CLEANUP_ENABLED: 'false' },
+    { ...guest.config, EXTRA_APT_PACKAGES: '"custom-package"' },
+  ]) {
+    const { p, state, calls } = fixture(released);
+    p.guest = async (id) => ({ ...makeGuest(id, false, released), config });
+    await assert.rejects(remediate(options, p, state), /custom settings will not be overwritten/);
+    assert.deepEqual(calls, []);
+  }
 });
 test('supported runner selector validates exact official release provenance and numeric version ordering', () => {
   const download = (version: string) => ({
@@ -314,14 +534,14 @@ test('recognized platform workflows are checked but never paused, drained, or re
     checks++;
   };
   p.runs = async (id) => {
-    assert.ok(id < 3, 'platform runs must not enter cancellation/drain');
+    assert.ok(id < 3 || id === 5, 'platform runs must not enter cancellation/drain');
     return [];
   };
   await remediate(options, p, state);
   assert.equal(checks, 3);
   assert.deepEqual(
     state.workflows.map((w) => w.id),
-    [1, 2],
+    [1, 2, 5],
   );
   assert.ok(calls.every((call) => !/^(disable|enable):[34]$/.test(call)));
   assert.ok(platform.every((w) => w.state === 'active'));
@@ -361,7 +581,15 @@ test('new pool-targeting platform work immediately before PATCH restores admissi
     if (++checks === 3) throw new Error('Platform job may consume the selected runner pool');
   };
   await assert.rejects(remediate(options, p, state), /selected runner pool/);
-  assert.deepEqual(calls, ['disable:1', 'disable:2', 'registration', 'enable:1', 'enable:2']);
+  assert.deepEqual(calls, [
+    'disable:1',
+    'disable:2',
+    'disable:5',
+    'registration',
+    'enable:1',
+    'enable:2',
+    'enable:5',
+  ]);
 });
 test('native platform guard accepts hosted jobs and refuses unreadable or pool-compatible requests', async () => {
   const cases = [
@@ -420,11 +648,13 @@ test('Automatic rollout avoids duplicate reimage and restores admission before r
   assert.deepEqual(calls, [
     'disable:1',
     'disable:2',
+    'disable:5',
     'cancel:42',
     'registration',
     'patch',
     'enable:1',
     'enable:2',
+    'enable:5',
     'rerun:42',
   ]);
 });
@@ -447,10 +677,12 @@ test('uncertain PATCH is never replayed and every paused workflow is restored', 
   assert.deepEqual(calls, [
     'disable:1',
     'disable:2',
+    'disable:5',
     'registration',
     'patch',
     'enable:1',
     'enable:2',
+    'enable:5',
   ]);
   assert.deepEqual(state.paused, []);
 });
@@ -471,7 +703,7 @@ test('failed kernel/fresh-boot verification is bounded and restores workflows', 
   p.guest = async (id) => ({ ...(await read(id)), policy: false });
   await assert.rejects(remediate(options, p, state), /deadline/);
   assert.equal(state.verified.length, 0);
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
 });
 test('functional diff permits computed timeCreated but detects identity/network changes', () => {
   const { model } = fixture();
@@ -641,7 +873,10 @@ test('missing ETag and insufficient Azure permissions fail before outage', async
 test('missed same-repository PR check is dispatched once and bound to its observed run ID', async () => {
   const { state } = fixture();
   state.repo = 'new-owner/example';
-  state.workflows = [{ id: 1, path: '.github/workflows/gci.yaml', state: 'active' }];
+  state.workflows = [
+    { id: 1, path: '.github/workflows/gci.yaml', state: 'active' },
+    { id: 5, path: '.github/workflows/ivm-bench.yaml', state: 'active' },
+  ];
   state.startedAt = new Date(Date.now() - 60_000).toISOString();
   let dispatched = false;
   let submissions = 0;
@@ -649,7 +884,12 @@ test('missed same-repository PR check is dispatched once and bound to its observ
     const path = args.find((value) => value.startsWith('repos/'))!;
     if (path.includes('/pulls?'))
       return [
-        { number: 7, head: { sha: 'abc123', ref: 'feature', repo: { id: 123 } } },
+        {
+          number: 7,
+          draft: false,
+          base: { ref: 'main' },
+          head: { sha: 'abc123', ref: 'feature', repo: { id: 123 } },
+        },
       ] as unknown as Record<string, unknown>;
     if (path.includes('/dispatches')) {
       assert.deepEqual(input, { ref: 'feature' });
@@ -657,6 +897,17 @@ test('missed same-repository PR check is dispatched once and bound to its observ
       submissions++;
       return {};
     }
+    if (path.includes('/workflows/5/'))
+      return {
+        workflow_runs: [
+          {
+            id: 3,
+            event: 'pull_request',
+            head_branch: 'feature',
+            display_title: 'ivm-bench: PR event, not measured',
+          },
+        ],
+      };
     return {
       workflow_runs: dispatched
         ? [
@@ -675,6 +926,25 @@ test('missed same-repository PR check is dispatched once and bound to its observ
   await p.reconcileChecks(state);
   assert.equal(submissions, 1);
   assert.equal(state.missed?.[0]?.runId, 99);
+  assert.deepEqual(state.unbenchmarked, [{ number: 7, sha: 'abc123', ref: 'feature' }]);
+});
+test('benchmark recovery lists only ready same-repository PRs into main', async () => {
+  const { state } = fixture();
+  state.workflows = [{ id: 5, path: '.github/workflows/ivm-bench.yaml', state: 'active' }];
+  state.startedAt = new Date().toISOString();
+  const pull = (number: number, draft: boolean, base: string) => ({
+    number,
+    draft,
+    base: { ref: base },
+    head: { sha: `sha${number}`, ref: `b${number}`, repo: { id: 123 } },
+  });
+  const pulls = [pull(7, false, 'main'), pull(8, true, 'main'), pull(9, false, 'release')];
+  const cli: typeof import('./providers.js').commandJson = (_command, args) =>
+    args.some((value) => value.includes('/pulls?'))
+      ? (pulls as unknown as Record<string, unknown>)
+      : { workflow_runs: [] };
+  await new NativeProviders(options, state, () => {}, fetch, cli).reconcileChecks(state);
+  assert.deepEqual(state.unbenchmarked, [{ number: 7, sha: 'sha7', ref: 'b7' }]);
 });
 test('uncertain missed-check dispatch is persisted and never replayed by recovery', async () => {
   const { state } = fixture();
@@ -685,7 +955,12 @@ test('uncertain missed-check dispatch is persisted and never replayed by recover
     const path = args.find((value) => value.startsWith('repos/'))!;
     if (path.includes('/pulls?'))
       return [
-        { number: 7, head: { sha: 'abc123', ref: 'feature', repo: { id: 123 } } },
+        {
+          number: 7,
+          draft: false,
+          base: { ref: 'main' },
+          head: { sha: 'abc123', ref: 'feature', repo: { id: 123 } },
+        },
       ] as unknown as Record<string, unknown>;
     if (path.includes('/dispatches')) {
       submissions++;
@@ -829,7 +1104,7 @@ test('refuses model drift after just-in-time token mint before conditional PATCH
   };
   await assert.rejects(remediate(options, p, state), /immediately before PATCH/);
   assert.ok(!calls.includes('patch'));
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
 });
 test('maintenance preserves a previously disabled workflow without enabling it on exit', async () => {
   const { p, state, calls, workflows } = fixture();
@@ -907,7 +1182,7 @@ test('expiry during receipt polling restores workflows and retains the single su
   assert.equal(submitted, 1);
   assert.equal(state.operations.length, 1);
   assert.equal(state.operations[0]?.receipt, 'https://management.azure.com/operations/rotation');
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
   assert.deepEqual(state.paused, []);
 });
 
@@ -924,6 +1199,8 @@ function withExactVersion(instance: Instance, exactVersion: string): Instance {
 }
 function legacyAfterReboot(id: string): Guest {
   const guest = makeGuest(id, true);
+  delete guest.config.EXTRA_APT_PACKAGES;
+  delete guest.config.JOB_CLEANUP_ENABLED;
   guest.config.RUNNER_VERSION = '2.331.0';
   guest.runningVersion = '2.331.0';
   return {
@@ -970,7 +1247,7 @@ test('requested model version never proves actual image when exactVersion remain
   );
   assert.deepEqual(state.verified, []);
   assert.equal(state.verifiedInstances, undefined);
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
 });
 test('fresh boot and exact target image with legacy bootstrap still require one scoped reimage', async () => {
   const { p, state, calls } = fixture();
@@ -1005,5 +1282,5 @@ test('postverification rejects known legacy bootstrap even after fresh boot and 
   );
   assert.deepEqual(state.verified, []);
   assert.equal(state.verifiedInstances, undefined);
-  assert.deepEqual(calls.slice(-2), ['enable:1', 'enable:2']);
+  assert.deepEqual(calls.slice(-3), ['enable:1', 'enable:2', 'enable:5']);
 });

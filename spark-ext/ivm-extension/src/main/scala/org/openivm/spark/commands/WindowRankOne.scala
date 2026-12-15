@@ -3,6 +3,8 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
+  Ascending,
+  NullsFirst,
   Attribute,
   Cast,
   DenseRank,
@@ -26,7 +28,11 @@ import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 private[commands] object WindowRankOne {
-  final case class Shape(keys: Seq[String], orderBy: Seq[String], stableInput: Boolean)
+  final case class Order(column: String, ascending: Boolean, nullsFirst: Boolean) {
+    def sql: String =
+      s"${quote(column)} ${if (ascending) "ASC" else "DESC"} NULLS ${if (nullsFirst) "FIRST" else "LAST"}"
+  }
+  final case class Shape(keys: Seq[String], orderBy: Seq[Order], stableInput: Boolean)
 
   private val sessionExpressions = Set(
     "current_date",
@@ -44,7 +50,52 @@ private[commands] object WindowRankOne {
     try recognize(InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)).map(_._2)
     catch { case NonFatal(_) => None }
 
-  private def recognize(plan: LogicalPlan): Option[(Window, Shape)] = {
+  /** The order of a ranked lookup can change without changing its exposed
+    * payload. A closed key has the same cardinality on both sides when the
+    * signs cancel. If every current row and every change image for that key
+    * exposes the same tuple, then either winner yields that tuple.
+    */
+  def unchangedLookup(plan: LogicalPlan, current: DataFrame, changes: => DataFrame): Boolean = try {
+    import org.apache.spark.sql.functions.{col, countDistinct, lit, raise_error, struct, sum, when}
+    val (prefix, window, key) = rankedInput(plan).getOrElse(return false)
+    @tailrec def base(node: LogicalPlan): LogicalPlan = node match {
+      case p: Project if p.projectList.forall(_.isInstanceOf[Attribute]) => base(p.child)
+      case a: SubqueryAlias                                              => base(a.child)
+      case t                                                             => t
+    }
+    val raw = base(window.child)
+    require(WindowRefreshSources.identifier(raw).nonEmpty && !raw.isInstanceOf[View])
+    val values = plan.output.map(x => atWindow(x, prefix).get)
+    if (values.isEmpty) return false
+    val fields = (key ++ values).distinct
+    require(fields.forall(a => raw.outputSet.contains(a) && CdfNetChangeGrouping.lossless(a.dataType)))
+    require(fields.forall(a => current.schema.fields.count(f => f.name == a.name && f.dataType == a.dataType) == 1))
+    val group = struct(key.map(a => col(quote(a.name))): _*).as("k")
+    val value = struct(values.map(a => col(quote(a.name))): _*).as("v")
+    val kind  = col("_change_type")
+    val sign = when(kind.isin("insert", "update_postimage"), lit(1L))
+      .when(kind.isin("delete", "update_preimage"), lit(-1L))
+      .otherwise(raise_error(lit("Unexpected CDF kind")))
+    current
+      .select(group, value, lit(0L).as("w"))
+      .union(changes.select(group, value, sign.as("w")))
+      .groupBy("k")
+      .agg(sum("w").as("net"), countDistinct("v").as("kinds"))
+      .where("net IS NULL OR net <> 0 OR kinds <> 1")
+      .isEmpty
+  } catch { case NonFatal(_) => false }
+
+  def outputOnlyRankFields(plan: LogicalPlan): Boolean = {
+    val inlined = InlineCTE(alwaysInline = true)(plan)
+    recognize(inlined).exists { case (_, shape) =>
+      shape.stableInput && inlined.output.forall { column =>
+        CdfNetChangeGrouping.lossless(column.dataType) &&
+        (shape.keys.contains(column.name) || shape.orderBy.exists(_.column == column.name))
+      }
+    }
+  }
+
+  private def rankedInput(plan: LogicalPlan): Option[(List[LogicalPlan], Window, Seq[Attribute])] = {
     val (prefix, window) = findWindow(plan, Nil).getOrElse(return None)
     if (window.child.exists(_.isInstanceOf[Window])) return None
     val rank = window.windowExpressions match {
@@ -61,6 +112,12 @@ private[commands] object WindowRankOne {
         if (!atWindow(rankRef, prefix.drop(index + 1)).exists(_.exprId == rank.exprId)) return None
       case _ => return None
     }
+
+    Some((prefix, window, partitionKeys))
+  }
+
+  private def recognize(plan: LogicalPlan): Option[(Window, Shape)] = {
+    val (prefix, window, partitionKeys) = rankedInput(plan).getOrElse(return None)
 
     // Spark places a select-list rename such as `k AS k` below the window, which then
     // partitions and orders on the source attribute while the query exposes the alias.
@@ -82,7 +139,7 @@ private[commands] object WindowRankOne {
     val orders = window.orderSpec.flatMap { sort =>
       sort.child match {
         case attribute: Attribute =>
-          exposed(attribute).map(column => s"${quote(column)} ${sort.direction.sql} ${sort.nullOrdering.sql}")
+          exposed(attribute).map(column => Order(column, sort.direction == Ascending, sort.nullOrdering == NullsFirst))
         case _ => None
       }
     }
@@ -240,7 +297,7 @@ private[commands] object WindowRankOne {
     )
     s"""|SELECT $projection, MAX($storedColumn) AS $storedColumn FROM (
         |  SELECT $projection, $storedColumn, DENSE_RANK() OVER (
-        |    PARTITION BY ${shape.keys.map(quote).mkString(", ")} ORDER BY ${shape.orderBy.mkString(", ")}
+        |    PARTITION BY ${shape.keys.map(quote).mkString(", ")} ORDER BY ${shape.orderBy.map(_.sql).mkString(", ")}
         |  ) AS $rankName
         |  FROM (
         |    SELECT $projection, true AS $storedColumn FROM ${quote(stored)}
@@ -248,6 +305,68 @@ private[commands] object WindowRankOne {
         |  ) AS candidates
         |) AS ranked WHERE $rankName = 1
         |GROUP BY $projection""".stripMargin
+  }
+
+  // Plan the incoming ranks separately. Propagating every projected expression
+  // through the winner join can expand constraints exponentially on wide views.
+  def plannedCandidates(rows: DataFrame): DataFrame =
+    StreamingDatasetAccess.fromInternalRows(rows.sparkSession, rows.queryExecution.toRdd, rows.schema)
+
+  // A normal SQL cache references the target and is invalidated as soon as the
+  // write commits. Keep only the changed rows for the tie check and the write.
+  def withStagedChanges(rows: DataFrame)(use: DataFrame => Unit): Unit = {
+    val staged = rows.queryExecution.toRdd.map(_.copy()).persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+    try use(StreamingDatasetAccess.fromInternalRows(rows.sparkSession, staged, rows.schema))
+    finally staged.unpersist()
+  }
+
+  // Keep the full null-safe comparison below. A false positive can only
+  // admit an extra stored row to the join, never an extra winner.
+  def filterStored(stored: DataFrame, incoming: DataFrame, shape: Shape): DataFrame = {
+    import org.apache.spark.sql.catalyst.expressions.{BloomFilterMightContain, ScalarSubquery, XxHash64}
+    import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
+    import org.apache.spark.sql.catalyst.plans.logical.Aggregate
+
+    val current                 = stored.queryExecution.analyzed
+    val batch                   = incoming.queryExecution.analyzed
+    def keys(plan: LogicalPlan) = shape.keys.flatMap(k => plan.output.filter(_.name == k))
+    val sourceKeys              = keys(batch)
+    val targetKeys              = keys(current)
+    if (
+      sourceKeys.size != shape.keys.size || targetKeys.size != shape.keys.size ||
+      sourceKeys.map(_.dataType) != targetKeys.map(_.dataType)
+    ) return stored
+    val bloom = new BloomFilterAggregate(new XxHash64(sourceKeys)).toAggregateExpression()
+    val sub   = ScalarSubquery(Aggregate(Nil, Seq(Alias(bloom, "openivm_rank_filter")()), batch))
+    StreamingDatasetAccess.ofRows(
+      stored.sparkSession,
+      Filter(BloomFilterMightContain(sub, new XxHash64(targetKeys)), current)
+    )
+  }
+
+  // The change input already contains only the top rows of each incoming partition, including ties.
+  // Compare each against its single stored winner. A new key can append (0), a better row needs
+  // an upsert (1), and an equal sort tuple with different payload needs the original program (2).
+  def changedWinnersSql(shape: Shape, columns: Seq[String], target: String, delta: String, flag: String): String = {
+    def equal(c: String) = s"d.${quote(c)} <=> v.${quote(c)}"
+    val same             = columns.map(equal).mkString(" AND ")
+    val keys             = shape.keys.map(equal).mkString(" AND ")
+    val compare = shape.orderBy
+      .map { order =>
+        val key = quote(order.column)
+        val op  = if (order.ascending) "<" else ">"
+        s"""|WHEN NOT (${equal(order.column)}) THEN
+          |  CASE WHEN d.$key IS NULL THEN ${if (order.nullsFirst) 1 else -1}
+          |       WHEN v.$key IS NULL THEN ${if (order.nullsFirst) -1 else 1}
+          |       WHEN d.$key $op v.$key THEN 1 ELSE -1 END""".stripMargin
+      }
+      .mkString(" ")
+    s"""|SELECT DISTINCT * FROM (
+        |  SELECT d.*, CASE WHEN v.$flag IS NULL THEN 0 $compare
+        |    WHEN $same THEN -1 ELSE 2 END AS $flag
+        |  FROM ${quote(delta)} d
+        |  LEFT JOIN (SELECT *, true AS $flag FROM $target) v ON $keys
+        |) changes WHERE $flag >= 0""".stripMargin
   }
 
   def appendMergeSql(target: String, cols: Seq[String], shape: Shape, incoming: String): String = {

@@ -18,11 +18,11 @@ class RefreshTypeGoldenSpec extends AnyFunSpec with Matchers with BeforeAndAfter
   private var sharedCompiler: OpenIvmCompiler = _
 
   private val goldenHashes: Map[String, String] = Map(
-    "aggregate-group"   -> "6441269a9d0ae5f9a67882e69b4aa454f7e4aa358067ec7f3fa2458444b29c0b",
-    "simple-aggregate"  -> "ea266f0312086ec1487d8bb5ef15ab912820dab8e30c89256a7bc42743a2104b",
-    "simple-projection" -> "21e85b135bb91afd17bdb6e61eead9ea74e3014478fbd3eb6d414dbb191774ab",
-    "window-partition"  -> "b32f3c23c4630ce5610c4e97eaef2f4324effe8a780ef6b23942cd1ef8b252f1",
-    "group-recompute"   -> "1c90a8d114ff457cda1f9d94d91f950fe8c07c358dcc24aa34c11fbd79c4ac4b"
+    "aggregate-group"   -> "65d2b60e7bf0f51514631faaab28dd5449ba1fa11cedf73e122ae5c3979d2c3c",
+    "simple-aggregate"  -> "d05f1e98fcd94e427fdf0948ce2665f75df9fa1be54976dde02633ddef34bc9c",
+    "simple-projection" -> "abf18cdb7653cd187f25e0e891226de144d9ecfec067c1b132adabf2f9eb7de0",
+    "window-partition"  -> "539369e0a0b12c91ffef64cb773b1248d2de67619ad8714cd52379f59dcc8cd6",
+    "group-recompute"   -> "27bdbf0a870c57cf17e65d5aafb7a9a5482d442150b3b3b12b72a050012c7010"
   )
 
   private val cases: Seq[GoldenCase] = Seq(

@@ -36,6 +36,15 @@ class CompilerRuntimeProbeSpec extends AnyFunSuite with Matchers {
     }
   }
 
+  test("an extension that rejects schema-only CREATE fails the probe even if it emits a projection") {
+    withCli(
+      """echo 'Catalog Error: unrecognized configuration parameter "openivm_spark_schema_only"' >&2
+        |echo '{"refresh_type":2,"refresh_type_name":"SIMPLE_PROJECTION","sql":"SELECT id FROM delta_source"}'""".stripMargin
+    ) { compiler =>
+      intercept[IllegalStateException](compiler.verifyRuntime()).getMessage should include("schema-only CREATE support")
+    }
+  }
+
   test("the CLI permits loading the bundled unsigned extension") {
     withCli(
       """case " $* " in

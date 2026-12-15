@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
@@ -134,10 +135,10 @@ private[commands] object RefreshPolicyTransition {
       meta: MvMetadata,
       schemas: Map[String, StructType],
       pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
-      sql: String
+      plan: LogicalPlan,
+      resolved: Map[String, DataFrame] = Map.empty
   ): Baseline = {
     val propagation = ChangePropagationFactory.forSession(spark)
-    val plan        = spark.sql(sql).queryExecution.analyzed
     val capture     = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, pins, plan)
     val watermarks = if (propagation.requiresDmlInterception) {
       val pinned          = SparkTimeTravelSql.resolvedVersionPins(pins)
@@ -154,7 +155,7 @@ private[commands] object RefreshPolicyTransition {
       }
     } else capture.versions.map { case (src, version) => src -> ChangeWatermark.DeltaVersion(version) }
     Baseline(
-      capture.initialRows(spark, plan),
+      capture.initialRows(spark, plan, resolved),
       capture,
       MvMetadata.changeWatermarkProperties(watermarks) ++
         (if (propagation.mode == ChangeFeedMode.Cdf) capture.properties else Map.empty[String, String])

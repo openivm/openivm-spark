@@ -3,6 +3,7 @@ package org.openivm.spark.compiler
 import java.util.Locale
 
 import org.apache.spark.sql.types._
+import org.openivm.spark.common.SparkRefreshRewriter
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -245,7 +246,8 @@ class OpenIvmCompilerShimSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     )
     r.refreshTypeName should not equal "FULL_REFRESH"
 
-    val translated = LptsSparkDialect.translate(r.sql)
+    val delta      = SparkRefreshRewriter.splitStatements(r.sql).find(_.contains("INSERT INTO openivm_delta_")).get
+    val translated = LptsSparkDialect.translate(delta)
     translated should include("to_date(")
     translated should not include "CASE WHEN"
     translated should not include "IS NOT NULL"
@@ -287,7 +289,8 @@ class OpenIvmCompilerShimSpec extends AnyFlatSpec with Matchers with BeforeAndAf
     )
     r.refreshTypeName should not equal "FULL_REFRESH"
 
-    val translated = LptsSparkDialect.translate(r.sql)
+    val delta      = SparkRefreshRewriter.splitStatements(r.sql).find(_.contains("INSERT INTO openivm_delta_")).get
+    val translated = LptsSparkDialect.translate(delta)
     translated should include("to_timestamp(")
     translated should not include "CASE WHEN"
     translated should not include "IS NOT NULL"

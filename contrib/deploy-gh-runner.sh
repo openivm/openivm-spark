@@ -100,6 +100,50 @@ fi
 az account set --subscription "$TF_SUBSCRIPTION_ID" >/dev/null
 echo "Active subscription: $(az account show --query name -o tsv) ($TF_SUBSCRIPTION_ID)"
 
+if [[ "$ACTION" == "apply" ]]; then
+  if ! group_exists="$(az group exists --name "$TF_RESOURCE_GROUP" --subscription "$TF_SUBSCRIPTION_ID" -o json)"; then
+    echo "ERROR: unable to check the existing runner resource group; refusing apply." >&2
+    exit 1
+  fi
+  group_exists="$(python3 -c '
+import json
+import sys
+
+value = json.load(sys.stdin)
+if type(value) is not bool:
+    sys.exit("ERROR: resource-group existence result must be a JSON boolean.")
+print("true" if value else "false")
+' <<<"$group_exists")"
+  case "$group_exists" in
+    false) ;;
+    true)
+      if ! existing_pool="$(az vmss list --resource-group "$TF_RESOURCE_GROUP" --subscription "$TF_SUBSCRIPTION_ID" \
+        --query "[].{name:name,mode:upgradePolicy.mode}" -o json)"; then
+        echo "ERROR: unable to check the existing VMSS upgrade mode; refusing apply." >&2
+        exit 1
+      fi
+      python3 -c '
+import json
+import sys
+
+pools = json.load(sys.stdin)
+if not isinstance(pools, list) or any(
+    not isinstance(pool, dict) or not isinstance(pool.get("name"), str) or not pool["name"]
+    for pool in pools
+):
+    sys.exit("ERROR: unable to identify existing runner pools; refusing apply.")
+pools = [pool for pool in pools if pool["name"].casefold() == "openivm-spark-vmss-runner"]
+if len(pools) > 1 or (pools and pools[0].get("mode") != "Manual"):
+    sys.exit("ERROR: existing runner pool must already use Manual upgrades. Perform and verify the authorized mode-only ARM migration before applying bootstrap changes.")
+' <<<"$existing_pool"
+      ;;
+    *)
+      echo "ERROR: unrecognized resource-group existence result; refusing apply." >&2
+      exit 1
+      ;;
+  esac
+fi
+
 mint_runner_token() {
   local repo_path="${GH_REPO#http://}"
   repo_path="${repo_path#https://}"
@@ -132,12 +176,14 @@ terraform -chdir="$TF_DIR" init -reconfigure \
   -backend-config="key=${STATE_KEY}" \
   -backend-config="access_key=${TF_STATE_STORAGE_ACCOUNT_KEY}"
 
+bash "$TF_DIR/install-module-overrides.sh"
+
 # Mint a fresh token only for `apply` (destroy/plan don't need to talk to GitHub,
 # but Terraform still requires the variable to be set — pass a placeholder).
 RUNNER_TOKEN="unused"
 if [[ "$ACTION" == "apply" ]]; then
   echo "WARNING: apply mints a new registration token, changing VMSS custom_data." >&2
-  echo "The pinned module uses Automatic model upgrades, which may disrupt all instances at once." >&2
+  echo "Manual model upgrades and disabled provider instance operations do not replace plan review." >&2
   echo "Review the maintenance/drain and image boot-verification procedure before approving." >&2
   RUNNER_TOKEN="$(mint_runner_token)"
 fi

@@ -326,7 +326,8 @@ class OpenIvmCompiler private (
       val initLoad = parseInitialLoadSql(resultDir, req, nativeViewName, restore)
       if (initLoad.nonEmpty && partial.refreshTypeName != "FULL_REFRESH") markers.foreach(_.requireAllSeen())
       markers.foreach(_.clearSeen())
-      val resultSql = restore(OpenIvmCompiler.normalizeNativeViewObjects(partial.sql, nativeViewName, planningViewName))
+      val decodedSql = SparkFunctionShimSql.decodeNativeSparkLiterals(partial.sql)
+      val resultSql  = restore(OpenIvmCompiler.normalizeNativeViewObjects(decodedSql, nativeViewName, planningViewName))
       if (partial.refreshTypeName != "FULL_REFRESH") markers.foreach(_.requireAllSeen())
       partial.copy(
         sql = resultSql,
@@ -381,6 +382,7 @@ class OpenIvmCompiler private (
     if (disabledOptimizers.nonEmpty)
       sb ++= s"SET disabled_optimizers='${disabledOptimizers.mkString(",")}';\n"
     sb ++= "SET GLOBAL openivm_spark_expression_markers=true;\n"
+    sb ++= "SET SESSION openivm_spark_schema_only=true;\n"
     // Nested CTEs expand during binding; keep a finite limit while allowing deeper Spark definitions.
     sb ++= "SET max_expression_depth=2048;\n"
     // Bind omitted NULL ordering with Spark's defaults before serializing refresh SQL.
@@ -898,6 +900,9 @@ class OpenIvmCompiler private (
   }
 
   private def parseCompileResult(stdout: String, viewName: String, stderr: String): CompiledRefresh = {
+    if (stderr.contains("unrecognized configuration parameter \"openivm_spark_schema_only\""))
+      throw new OpenIvmCompileException(s"Native compiler lacks schema-only CREATE support:\n$stderr", null)
+
     // openivm_compile_with_facts is a table function that returns ONE ROW
     // PER TOP-LEVEL STATEMENT in the refresh program. Each row has the
     // same `refresh_type` / `refresh_type_name`; the `sql` payload is one
@@ -963,8 +968,10 @@ class OpenIvmCompiler private (
       } else None
     }
     if (!terminated) return ""
+    // The compiler's CTAS binds the schema without loading synthetic rows. Spark runs the SELECT itself.
+    val query = "(?i)\\s+WITH\\s+NO\\s+DATA\\z".r.replaceFirstIn(statement.trim, "")
     // The marker restorer strips system.main; retain its built-in identity long enough to rewrite qualified add.
-    val extracted = restore(SparkFunctionShimSql.rewriteQualifiedSystemIntervals(statement.trim))
+    val extracted = restore(SparkFunctionShimSql.rewriteQualifiedSystemIntervals(query))
 
     // openivm uses `rowid` (a DuckDB-internal hidden column) in the initial-load
     // plan for COUNT(*) aggregates. That column does not exist in Spark/Delta

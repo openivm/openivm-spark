@@ -1,6 +1,6 @@
 package org.openivm.spark.common
 
-import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.View
 import org.apache.spark.sql.types.StructType
 import org.slf4j.LoggerFactory
@@ -59,10 +59,18 @@ final class CdfChangePropagation extends ChangePropagation {
       viewName: String,
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark]
+  ): Seq[ChangeBatch] = collectChangesAt(spark, viewName, sources, persisted, Map.empty)
+
+  private[spark] def collectChangesAt(
+      spark: SparkSession,
+      viewName: String,
+      sources: Seq[String],
+      persisted: Map[String, ChangeWatermark],
+      resolved: Map[String, CdfChangePropagation.ResolvedSource]
   ): Seq[ChangeBatch] = {
     val effective = effectivePersistedVersions(spark, viewName, sources, persisted)
     sources.distinct.flatMap { src =>
-      val currentOpt = CdfChangePropagation.tableLatestVersion(spark, src)
+      val currentOpt = resolved.get(src).map(_.version).orElse(CdfChangePropagation.tableLatestVersion(spark, src))
       currentOpt.flatMap { cur =>
         val from = effective.getOrElse(src, CdfChangeBatch.NoBaseline)
         if (cur > from) Some(CdfChangeBatch(src, startVersionExclusive = from, endVersionInclusive = cur))
@@ -123,7 +131,8 @@ final class CdfChangePropagation extends ChangePropagation {
       spark: SparkSession,
       sourceTable: String,
       sourceSchema: StructType,
-      batches: Seq[ChangeBatch]
+      batches: Seq[ChangeBatch],
+      resolved: Option[DataFrame] = None
   ): (String, Option[CdfChangePropagation.RegisteredDeltaView]) = {
     import CdfChangePropagation.RegisteredDeltaView
 
@@ -139,7 +148,8 @@ final class CdfChangePropagation extends ChangePropagation {
         val raw = MvProjectionSource.read(
           spark,
           sourceTable,
-          Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString)
+          Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString),
+          resolved.getOrElse(spark.table(sourceTable))
         )
 
         val userCols         = sourceSchema.fieldNames.map(n => s"`${n.replace("`", "``")}`").mkString(", ")
@@ -213,6 +223,12 @@ final class CdfChangePropagation extends ChangePropagation {
 
 object CdfChangePropagation {
 
+  private[spark] final case class ResolvedSource(
+      rows: DataFrame,
+      log: org.apache.spark.sql.delta.DeltaLog,
+      version: Long
+  )
+
   /** The per-source versions [[CdfChangePropagation.markConsumed]] records. */
   private[spark] def consumedVersions(batches: Seq[ChangeBatch]): Map[String, Long] =
     batches.collect {
@@ -240,10 +256,11 @@ object CdfChangePropagation {
     // VIEW. Other views may filter/join rows and cannot expose the backing feed.
     if (plan.exists(_.isInstanceOf[View]) && MvProjectionSource.projection(plan).isEmpty)
       return false
-    DeltaTableVersion.deltaLogFromPlan(plan).exists { log =>
-      log.update().metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
-    }
+    DeltaTableVersion.deltaLogFromPlan(plan).exists(logHasCdf)
   }
+
+  private[spark] def logHasCdf(log: org.apache.spark.sql.delta.DeltaLog): Boolean =
+    log.update().metadata.configuration.get("delta.enableChangeDataFeed").exists(_.trim.equalsIgnoreCase("true"))
 
   /** Current Delta `version` of `name`, or `None` if the table cannot be loaded as Delta. */
   def tableLatestVersion(spark: SparkSession, name: String): Option[Long] =

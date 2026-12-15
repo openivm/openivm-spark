@@ -657,8 +657,8 @@ class OpenIvmCompilerSpec extends AnyFlatSpec with Matchers with BeforeAndAfterA
     import org.openivm.spark.common.SparkRefreshRewriter
     result.refreshType shouldBe 6
     result.refreshTypeName shouldBe "GROUP_RECOMPUTE"
-    result.sql should include("CREATE OR REPLACE TEMP TABLE openivm_old_mv_gr_cascade")
-    result.sql should include("CREATE OR REPLACE TEMP TABLE openivm_new_mv_gr_cascade")
+    result.sql should include("CREATE TABLE openivm_old_mv_gr_cascade")
+    result.sql should include("CREATE TABLE openivm_new_mv_gr_cascade")
     result.sql.toUpperCase should include("INSERT INTO OPENIVM_DELTA_MV_GR_CASCADE")
     SparkRefreshRewriter.hasRealDelta(result.sql, "mv_gr_cascade") shouldBe true
   }

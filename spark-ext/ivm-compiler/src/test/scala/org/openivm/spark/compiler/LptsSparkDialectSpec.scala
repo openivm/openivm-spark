@@ -219,13 +219,14 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       LptsSparkDialect.translate(translated) shouldBe translated
     }
 
-    it("leaves quoted identifiers, strings, and comments alone") {
+    it("leaves function-like text inside identifiers, strings, and comments intact") {
       val sql = """SELECT 'system.main.add(1, 2)', "system.main.add", x
         |-- system.main.add(1, 2)
         |/* system.main.to_days(1) */ FROM t""".stripMargin
-      LptsSparkDialect.translate(sql) should include("'system.main.add(1, 2)'")
-      LptsSparkDialect.translate(sql) should include("/* system.main.to_days(1) */")
-      LptsSparkDialect.translate(sql) should include("\"system.main.add\"")
+      val translated = LptsSparkDialect.translate(sql)
+      translated should include("'system.main.add(1, 2)'")
+      translated should include("/* system.main.to_days(1) */")
+      translated should include("`system.main.add`")
     }
 
     it("dequalifies other built-in calls before translating nested struct fields") {
@@ -281,6 +282,26 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
   }
 
   describe("DuckDB system builtin qualification") {
+    it("unqualifies native Spark-dialect builtins while preserving other quoted identifiers") {
+      val query = """SELECT `system`.`main`.`max`(x) OVER (), `system`.`main`.`count_star`(),
+        |`system`.main.`__openivm_spark_expression`('id', NULL, x),
+        |other.`system`.`main`.`max`(x), `contains system.main.sum(x)`,
+        |other./* catalog comment */`system`.`main`.`max`(x),
+        |'`system`.`main`.`max`(x)' FROM t""".stripMargin
+      val translated = LptsSparkDialect.translate(query)
+      translated should include("SELECT max(x) OVER (), COUNT(*)")
+      translated should include("__openivm_spark_expression('id', NULL, x)")
+      translated should include("other.`system`.`main`.`max`(x), `contains system.main.sum(x)`")
+      translated should include("other./* catalog comment */`system`.`main`.`max`(x)")
+      translated should include("'`system`.`main`.`max`(x)'")
+      LptsSparkDialect.translate(translated) shouldBe translated
+
+      val marker     = new SparkExpressionMarker(opaque = true)
+      val expression = marker.encode(Seq("x"), SparkExpressionMarker.Text)(args => s"upper(${args.head})")
+      val qualified  = expression.replace("__openivm_spark_expression", "`system`.`main`.`__openivm_spark_expression`")
+      marker.restore(LptsSparkDialect.translate(qualified)) shouldBe "upper(x)"
+    }
+
     it("unqualifies function calls without changing literals, comments, columns, or other catalogs") {
       val sql = """SELECT "system".main.sum(x), system."main".count_star(),
         |"system".main.__openivm_spark_expression('id', NULL, x),
@@ -358,6 +379,26 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       .replace("ROWS BETWEEN CAST(6 AS BIGINT)", "ROWS BETWEEN 6")
       .replace("ROWS BETWEEN CAST(1 AS BIGINT)", "ROWS BETWEEN 1")
       .replace("ROWS CAST(27 AS BIGINT)", "ROWS 27")
+  }
+
+  describe("arg extrema native translation") {
+    it("restores the original Spark scalar and window function names") {
+      val sql = """SELECT `system`.`main`.`arg_max`(payload, score) OVER (PARTITION BY k),
+                  |arg_min(payload, other_score), arg_max(payload, score, 3),
+                  |'arg_max(payload, score)', custom.arg_max(payload, score),
+                  |custom./* comment /* nested */ */arg_max(payload, score),
+                  |custom.-- preserve the qualification across a newline
+                  |arg_min(payload, score), /* not a qualifier */ arg_min(payload, score) FROM t""".stripMargin
+      val restored = LptsSparkDialect.translate(sql)
+      restored should include("max_by(payload, score) OVER (PARTITION BY k)")
+      restored should include("min_by(payload, other_score)")
+      restored should include("arg_max(payload, score, 3)")
+      restored should include("'arg_max(payload, score)'")
+      restored should include("custom.arg_max(payload, score)")
+      restored should include("custom./* comment /* nested */ */arg_max(payload, score)")
+      restored should include("custom.-- preserve the qualification across a newline\narg_min(payload, score)")
+      restored should include("/* not a qualifier */ min_by(payload, score)")
+    }
   }
 
   describe("struct max_by native translation") {
@@ -451,7 +492,7 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
     it("preserves date truncation, decimal truncation and protected text") {
       val input = "SELECT trunc(d, 'month'), trunc(x), CAST(trunc(x, 2) AS INT), " +
         """CAST(trunc(x) AS DOUBLE), 'CAST(trunc(x) AS INT)', `CAST(trunc(x) AS INT)`, "CAST(trunc(x) AS INT)" /* CAST(trunc(x) AS INT) */"""
-      LptsSparkDialect.translate(input) shouldBe input
+      LptsSparkDialect.translate(input) shouldBe input.replace(""""CAST(trunc(x) AS INT)"""", "`CAST(trunc(x) AS INT)`")
     }
 
     it("keeps nested arguments and truncates signed fractions before narrowing") {
@@ -1280,7 +1321,7 @@ class LptsSparkDialectSpec extends AnyFunSpec with Matchers {
       val expected = """SELECT struct_pack("O'Brien\Name" := txt), `it's\name`, concat(chr(92)) -- 'comment\text'
                        |/* 'comment\text' */ FROM src""".stripMargin
       LptsSparkDialect.rewriteBareBackslashLiterals(sql) shouldBe expected
-      LptsSparkDialect.translate(sql) shouldBe expected
+      LptsSparkDialect.translate(sql) shouldBe expected.replace(""""O'Brien\Name"""", """`O'Brien\Name`""")
     }
 
     it("rewrites a bare backslash literal to a concat(chr(92)) expression") {

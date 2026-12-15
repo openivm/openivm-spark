@@ -87,6 +87,18 @@ class StreamingQueryParserSpec extends AnyFunSpec with Matchers with BeforeAndAf
       )
     }
 
+    it("accepts unquoted digit-leading source schemas just like Spark") {
+      val plan = parseQuery(
+        "SELECT * FROM STREAM(1000_events.observations) a " +
+          "JOIN STREAM catalog.100_events.observations b ON a.id = b.id"
+      )
+
+      relations(plan).filter(_.isStreaming).map(_.multipartIdentifier) should contain theSameElementsAs Seq(
+        Seq("1000_events", "observations"),
+        Seq("catalog", "100_events", "observations")
+      )
+    }
+
     it("keeps a repeated ordinary relation static") {
       val plan = parseQuery(
         "SELECT s.id FROM STREAM db.events s JOIN db.events b ON s.id = b.id"

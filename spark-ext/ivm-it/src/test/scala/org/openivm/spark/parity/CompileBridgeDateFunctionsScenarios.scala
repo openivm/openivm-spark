@@ -461,6 +461,21 @@ abstract class CompileBridgeDateFunctionsScenarios extends IvmParitySpecBase("co
   }
 
   describe("compile-bridge shim: Spark backslash-escaped string literals (normalize_os_name)") {
+    it("preserves escaped filter values after mixed DML in a strict incremental refresh") {
+      sql("CREATE TABLE cbdf_escaped_filter_src (id INT, txt STRING) USING DELTA")
+      sql("""INSERT INTO cbdf_escaped_filter_src VALUES (1, 'it\'s now()'), (2, 'other')""")
+      val query = """SELECT id FROM cbdf_escaped_filter_src WHERE txt IN ('it\'s now()', 'a\\b')"""
+      val view  = "cbdf_escaped_filter"
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(view, query)
+
+      sql("DELETE FROM cbdf_escaped_filter_src WHERE id = 1")
+      sql("""UPDATE cbdf_escaped_filter_src SET txt = 'a\\b' WHERE id = 2""")
+      sql("""INSERT INTO cbdf_escaped_filter_src VALUES (3, 'it\'s now()'), (4, 'ab'), (5, 'its now()')""")
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+
     it("keeps the MV incremental and correct after INSERT + REFRESH") {
       sql("CREATE TABLE cbdf_os_name_src (id INT, os_name STRING) USING DELTA")
       sql(
