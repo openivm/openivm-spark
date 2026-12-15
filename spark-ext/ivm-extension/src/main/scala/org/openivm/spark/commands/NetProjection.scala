@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
 import org.apache.spark.sql.functions.{col, coalesce, count, first, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{DataType, LongType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
 import scala.util.control.NonFatal
@@ -22,14 +22,12 @@ private[commands] object NetProjection {
       input: LogicalPlan,
       sources: Seq[String],
       read: String => DataFrame,
-      exactFloats: Boolean = false
+      supported: DataType => Boolean = CdfNetChangeGrouping.lossless
   ): Option[DataFrame] = {
     val names = input.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
     if (
       names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
-      !input.output.forall(a =>
-        if (exactFloats) CdfNetChangeGrouping.supports(a.dataType) else CdfNetChangeGrouping.lossless(a.dataType)
-      ) ||
+      !input.output.forall(a => supported(a.dataType)) ||
       input.exists(_.isInstanceOf[Generate]) ||
       MvDeterminism.varyingExpressions(input).nonEmpty ||
       input.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
@@ -76,7 +74,7 @@ private[commands] object NetProjection {
     val target = spark.read.format("delta").load(path)
     if (target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType))
       None
-    else signed(spark, plan, Seq(source), _ => read, exactFloats = true).map(consolidated)
+    else signed(spark, plan, Seq(source), _ => read, CdfNetChangeGrouping.supports).map(consolidated)
   } catch { case NonFatal(_) => None }
 
   // Spark's EXCEPT ALL generator. Avoid materializing an array of row indices.

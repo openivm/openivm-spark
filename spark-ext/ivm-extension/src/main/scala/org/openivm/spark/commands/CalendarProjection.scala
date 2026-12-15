@@ -5,7 +5,7 @@ import org.apache.spark.sql.catalyst.expressions.{And, Coalesce, CurrentDate, Ex
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan, Project, SubqueryAlias, Union}
 import org.apache.spark.sql.functions.lit
-import org.apache.spark.sql.types.{DateType, StringType}
+import org.apache.spark.sql.types.{ArrayType, DataType, DateType, MapType, StringType, StructType}
 import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.{Instant, ZoneId}
@@ -19,6 +19,11 @@ private[commands] object CalendarProjection {
   import DistinctPresence.SignColumn
 
   private def dated(e: Expression): Boolean = e.exists(_.isInstanceOf[CurrentDate])
+
+  private def canProject(t: DataType): Boolean = t match {
+    case _: ArrayType | _: MapType | _: StructType => true
+    case _                                         => CdfNetChangeGrouping.supports(t)
+  }
 
   private def onDay(condition: Expression, day: Int): Expression =
     condition.transform { case _: CurrentDate => Literal(day, DateType) }
@@ -41,14 +46,25 @@ private[commands] object CalendarProjection {
       case leaf => filtered && sourceOf(leaf).nonEmpty && !leaf.output.exists(_.name.equalsIgnoreCase(SignColumn))
     }
     val names = inlined.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
+    // Nested payloads can be projected and appended verbatim, but cannot be
+    // consolidated by SQL equality. Repair an exposed calendar key instead.
+    val slice =
+      if (inlined.output.forall(a => CdfNetChangeGrouping.supports(a.dataType))) None
+      else {
+        val dates = inlined.collect { case f: Filter if dated(f.condition) => f.condition.references }.flatten
+        val key =
+          inlined.output.find(a => CdfNetChangeGrouping.lossless(a.dataType) && dates.exists(_.semanticEquals(a)))
+        if (key.isEmpty) return None
+        key.map(_.name)
+      }
     if (
       names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
-      !inlined.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)) || !valid(inlined, false)
+      !inlined.output.forall(a => canProject(a.dataType)) || !valid(inlined, false)
     ) None
-    else Some(Projection(inlined, ZoneId.of(zone, ZoneId.SHORT_IDS), now))
+    else Some(Projection(inlined, ZoneId.of(zone, ZoneId.SHORT_IDS), now, slice))
   }
 
-  final case class Projection(query: LogicalPlan, zone: ZoneId, now: Instant) extends Plan {
+  final case class Projection(query: LogicalPlan, zone: ZoneId, now: Instant, slice: Option[String]) extends Plan {
     val reason          = "calendar_projection_cdf"
     val refreshType     = RefreshTypeCode.SimpleProjection
     val refreshTypeName = "SIMPLE_PROJECTION"
@@ -78,7 +94,7 @@ private[commands] object CalendarProjection {
         }
       )
       val prior = if (old == today) frozen else at(old)
-      NetProjection.signed(input.spark, prior, input.meta.sourceTables, feed, exactFloats = true).map { signed =>
+      NetProjection.signed(input.spark, prior, input.meta.sourceTables, feed, canProject).map { signed =>
         def boundary(added: Int, removed: Int, weight: Int): DataFrame =
           input.pinned.initialRows(input.spark, at(added, Some(removed))).withColumn(SignColumn, lit(weight))
         if (old == today) signed
@@ -91,6 +107,16 @@ private[commands] object CalendarProjection {
         Update(
           "calendar_projection_append",
           () => signed.drop(SignColumn).write.format("delta").mode("append").save(input.meta.location)
+        )
+      else if (slice.isDefined)
+        Update(
+          "calendar_projection_slice",
+          () => {
+            val key          = slice.get
+            val affected     = signed.select(signed.col(DistinctPresence.quote(key)).as(key)).distinct()
+            lazy val current = input.pinned.initialRows(input.spark, frozen)
+            input.replaceKeys(affected, _ => current)(UnionRepairKeys.restrict(current, affected))
+          }
         )
       else
         Update(

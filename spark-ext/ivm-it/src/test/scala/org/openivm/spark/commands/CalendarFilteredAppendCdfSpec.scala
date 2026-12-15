@@ -130,6 +130,48 @@ class CalendarFilteredAppendCdfSpec extends IvmParitySpecBase("calendar-filtered
     profile should not contain "execute_full_refresh_writer"
   }
 
+  it("appends nested payloads, then repairs their exposed dates on edits and expiry") {
+    val source = "calendar_members"
+    val view   = "calendar_member_projection"
+    val query  = s"SELECT * FROM $source WHERE d BETWEEN date_sub(current_date(),1) AND current_date()"
+    sql(s"CREATE TABLE $source (id INT, d DATE, members ARRAY<STRUCT<k:STRING, v:DOUBLE>>) USING DELTA")
+    sql(s"""INSERT INTO $source VALUES
+           |(1,current_date(),array(named_struct('k','A','v',-0.0D))),
+           |(2,current_date(),NULL),(3,date_sub(current_date(),1),NULL),
+           |(4,date_add(current_date(),1),array(named_struct('k','B','v',1D)))""".stripMargin)
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"INSERT INTO $source SELECT * FROM $source WHERE id=2")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    sql(s"UPDATE $source SET members=array(named_struct('k','A','v',0.0D)) WHERE id=1")
+    sql(s"DELETE FROM $source WHERE id=2")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    java.lang.Double.doubleToRawLongBits(
+      spark.table(view).where("id=1").selectExpr("members[0].v").head().getDouble(0)
+    ) shouldBe 0L
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .filter(_.getAs[String]("view_name").endsWith(view))
+      .map(_.getAs[String]("step_name"))
+    steps should contain("calendar_projection_append")
+    steps should contain("calendar_projection_slice")
+    steps should not contain "execute_full_refresh_writer"
+
+    val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    val name     = meta.sourceTables.head
+    val zone     = ZoneId.of(spark.sessionState.conf.sessionLocalTimeZone, ZoneId.SHORT_IDS)
+    val tomorrow = LocalDate.now(zone).plusDays(1).atStartOfDay(zone).toInstant
+    val program =
+      ClockedCdf.prepare(spark, query, spark.sql(query).queryExecution.analyzed, meta.sourceTables, tomorrow).get
+    val update = program
+      .refresh(spark, meta, Map(name -> spark.table(source).schema), Nil, Map.empty, insertOnly = false)
+      .collect { case u: ClockedCdf.Update => u }
+      .get
+    CommandLocalState.withDmlBypass(update.write())
+    assertMvCorrect(view, s"SELECT * FROM $source WHERE d BETWEEN current_date() AND date_add(current_date(),1)")
+  }
+
   it("applies the date boundary with and without simultaneous source changes") {
     val source = "calendar_boundary_rows"
     sql(s"CREATE TABLE $source (id INT, d DATE, value STRING) USING DELTA")
