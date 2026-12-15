@@ -7753,7 +7753,12 @@ case class RefreshMaterializedViewCommand(
               profile.appendStep("clocked_slice_empty", "", 0L)
               true
             case Some(filter) =>
-              profile.timeStep("clocked_slice_replace") { overwriteKeySlice(rows(filter), filter) }
+              profile.timeStep("clocked_slice_replace") {
+                if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, meta, filter))) {
+                  profile.appendStep("clocked_tag_all_matched", "", 0L)
+                  overwriteKeySlice(rows(filter).where(filter), "true")
+                } else overwriteKeySlice(rows(filter), filter)
+              }
               true
             case None =>
               profile.appendStep("clocked_slice_relational", "", 0L)

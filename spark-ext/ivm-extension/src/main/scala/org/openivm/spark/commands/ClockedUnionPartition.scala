@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{StringType, TimestampType}
-import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.common.{MvMetadata, RefreshTypeCode}
 import org.openivm.spark.optimizer.FixedDurationAdd
 
 import java.time.Instant
@@ -18,6 +18,15 @@ import scala.util.Try
   */
 private[commands] object ClockedUnionPartition {
   private final case class Arm(source: String, key: Expression, timed: Boolean)
+
+  // Timed tags and changes to other arms can cover the entire old bag.
+  // Read only the key from the pinned target to prove no row would be lost
+  // by skipping Delta's row-level delete. Keep the slice on incoming rows.
+  def coversTarget(plan: ClockedCdf.Plan, spark: SparkSession, meta: MvMetadata, predicate: String): Boolean =
+    plan.isInstanceOf[Partitioned] && LockedDeltaScan
+      .pinned(StatementClockProjection.previousRows(spark, meta), meta.lastVersion)
+      .where(s"NOT coalesce(($predicate), false)")
+      .isEmpty
 
   def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[ClockedCdf.Plan] = Try {
     val root = InlineCTE(alwaysInline = true)(query)
