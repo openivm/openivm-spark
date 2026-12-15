@@ -1,9 +1,14 @@
 package org.openivm.spark.parity
 
+import org.apache.hadoop.fs.{FileUtil, Path}
+import org.apache.spark.sql.delta.actions.AddFile
 import org.openivm.spark.common.{
   CdfChangeAvailability,
   CdfChangeBatch,
+  BatchVerdict,
   DeltaCommitClassifier,
+  DeltaCommitSummaries,
+  DeltaTableVersion,
   FeatureGate,
   MvCatalog,
   RefreshProfileCatalog,
@@ -14,6 +19,31 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") with CdfMode {
 
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
+
+  it("does not use an append verdict from a copied Delta log with the same table ID and version") {
+    sql("CREATE TABLE cpsp_original (k INT) USING DELTA")
+    sql("INSERT INTO cpsp_original VALUES (1), (2)")
+    val log      = DeltaTableVersion.deltaLogOption(spark, "cpsp_original").get
+    val snapshot = log.update()
+    val copy     = new Path(log.dataPath.getParent, "cpsp_log_copy")
+    val conf     = log.newDeltaHadoopConf()
+    val fs       = copy.getFileSystem(conf)
+    FileUtil.copy(fs, log.dataPath, fs, copy, false, conf) shouldBe true
+
+    sql("INSERT INTO cpsp_original VALUES (3)")
+    sql(s"DELETE FROM delta.`$copy` WHERE k = 1")
+    val copied = DeltaTableVersion.deltaLogOption(spark, copy.toString).get.update()
+    copied.metadata.id shouldBe snapshot.metadata.id
+    copied.version shouldBe log.update().version
+
+    val append   = CdfChangeBatch("cpsp_original", snapshot.version, copied.version)
+    val deletion = append.copy(baseTable = copy.toString)
+    CdfChangeAvailability.check(spark, Seq(append), proveAppend = true).appends.keySet shouldBe Set("cpsp_original")
+    val checked = CdfChangeAvailability.check(spark, Seq(deletion), proveAppend = true)
+    checked.reasons shouldBe empty
+    checked.appends shouldBe empty
+    DeltaCommitClassifier.classify(spark, copy.toString, snapshot.version) shouldBe BatchVerdict.Mutating
+  }
 
   it("preserves source availability results and propagates invalid source failures") {
     sql("CREATE TABLE cpsp_a (k INT, v INT) USING DELTA")
@@ -27,10 +57,33 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
       CdfChangeBatch("cpsp_b", b0, DeltaCommitClassifier.latestVersion(spark, "cpsp_b")),
       CdfChangeBatch("missing_baseline", CdfChangeBatch.NoBaseline, 1)
     )
-    CdfChangeAvailability.unavailableReasons(spark, checks) shouldBe Map("missing_baseline" -> "cdf_watermark_missing")
+    val reads   = DeltaCommitSummaries.logReads
+    val checked = CdfChangeAvailability.check(spark, checks, proveAppend = true)
+    checked.reasons shouldBe Map("missing_baseline" -> "cdf_watermark_missing")
+    checked.appends.keySet shouldBe Set("cpsp_a", "cpsp_b")
+    checked
+      .appends("cpsp_a")
+      .tableId shouldBe DeltaTableVersion.deltaLogOption(spark, "cpsp_a").get.update().metadata.id
+    DeltaCommitClassifier.classify(spark, "cpsp_a", a0) shouldBe BatchVerdict.InsertOnly
+    DeltaCommitClassifier.classify(spark, "cpsp_b", b0) shouldBe BatchVerdict.InsertOnly
+    DeltaCommitSummaries.logReads shouldBe reads
     intercept[Exception] {
       CdfChangeAvailability.unavailableReasons(spark, checks :+ CdfChangeBatch("cpsp_!invalid", 0, 1))
     }
+
+    val log  = DeltaTableVersion.deltaLogOption(spark, "cpsp_b").get
+    val add  = log.getChanges(b0 + 1).next()._2.collectFirst { case a: AddFile => a }.get
+    val file = new Path(log.dataPath, add.path)
+    file.getFileSystem(log.newDeltaHadoopConf()).delete(file, false) shouldBe true
+    val missing = CdfChangeAvailability.check(spark, checks, proveAppend = true)
+    missing.reasons.keySet shouldBe Set("cpsp_b", "missing_baseline")
+    missing.reasons("cpsp_b") should include("1 of 1 change data files no longer exist")
+    missing.appends.keySet shouldBe Set("cpsp_a")
+
+    sql("INSERT INTO cpsp_a VALUES (2, 30)")
+    val bounded = CdfChangeAvailability.check(spark, checks.take(1), proveAppend = true)
+    bounded.reasons shouldBe empty
+    bounded.appends shouldBe empty
   }
 
   it("keeps multi-source refresh incremental and bag-equivalent after the availability preflight") {

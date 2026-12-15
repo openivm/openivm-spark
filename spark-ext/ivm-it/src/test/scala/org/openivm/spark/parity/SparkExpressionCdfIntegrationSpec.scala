@@ -22,6 +22,28 @@ abstract class SparkExpressionIntegrationScenarios extends IvmParitySpecBase("ex
   }
 
   describe("Spark expression bridge") {
+    it("preserves a DOUBLE CASE with RAISE_ERROR in a UNION arm and only fails on offending rows") {
+      sql("CREATE TABLE case_good (id INT, v DOUBLE) USING DELTA")
+      sql("CREATE TABLE case_guard (k INT, amount DOUBLE, cutoff TIMESTAMP) USING DELTA")
+      sql("INSERT INTO case_good VALUES (1, 2.5)")
+      sql("INSERT INTO case_guard VALUES (2, NULL, NULL), (3, 5.0, TIMESTAMP '2026-01-01')")
+      val query =
+        """SELECT id, v FROM case_good UNION ALL
+          |SELECT k, CASE WHEN k IN (3, 4) AND cutoff IS DISTINCT FROM CAST('2026-01-01' AS TIMESTAMP)
+          |  THEN RAISE_ERROR('unexpected cutoff') ELSE amount END AS value FROM case_guard""".stripMargin
+      val name = "guarded_amounts"
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
+      assertMvCorrect(name, query)
+      sql("INSERT INTO case_guard VALUES (3, 5.0, TIMESTAMP '2026-01-01'), (5, -4.25, NULL)")
+      refreshMv(name)
+      assertMvCorrect(name, query)
+      sql("INSERT INTO case_guard VALUES (4, 8.0, NULL)")
+      val ex = intercept[Exception](refreshMv(name))
+      Iterator.iterate[Throwable](ex)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString(" ") should include(
+        "unexpected cutoff"
+      )
+    }
+
     it("preserves Spark timestamp and string CASE coercion") {
       Seq(false, true).foreach { ansi =>
         spark.conf.set("spark.sql.ansi.enabled", ansi.toString)

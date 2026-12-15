@@ -90,6 +90,7 @@ export interface RecordState {
   runnerVersion?: string;
   startedAt?: string;
   missed?: { number: number; sha: string; ref: string; runId?: number; state: string }[];
+  unbenchmarked?: { number: number; sha: string; ref: string }[];
   reruns?: { id: number; before: number; after?: number; state: string }[];
   previousImage?: Image;
   modelFingerprint?: string;
@@ -125,6 +126,7 @@ export interface Providers {
 export const workflowPaths = [
   '.github/workflows/gci.yaml',
   '.github/workflows/devcontainer-image.yaml',
+  '.github/workflows/ivm-bench.yaml',
 ];
 export const platformWorkflowPaths = [
   'dynamic/agents/copilot-pull-request-reviewer',

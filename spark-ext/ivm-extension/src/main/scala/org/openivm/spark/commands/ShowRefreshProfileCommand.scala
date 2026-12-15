@@ -6,17 +6,12 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.{RefreshProfileCatalog, RefreshProfileRow}
 
-case class ShowRefreshProfileCommand() extends LeafRunnableCommand {
-
-  override val output: Seq[Attribute] = Seq(
-    AttributeReference("refresh_id", StringType, nullable = false)(),
-    AttributeReference("view_name", StringType, nullable = false)(),
-    AttributeReference("profile_timestamp", TimestampType, nullable = false)(),
-    AttributeReference("step_order", IntegerType, nullable = false)(),
-    AttributeReference("step_name", StringType, nullable = false)(),
-    AttributeReference("duration_ms", LongType, nullable = false)(),
-    AttributeReference("detail", StringType, nullable = false)()
-  )
+// The output is a constructor argument because TreeNode.makeCopy skips no-arg
+// constructors: once the session caches any plan, CacheManager canonicalizes
+// this command and a no-arg case class fails with "Couldn't find a valid constructor".
+case class ShowRefreshProfileCommand(
+    override val output: Seq[Attribute] = ShowRefreshProfileCommand.schema
+) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
     RefreshProfileCatalog.scanAll(spark).map { row: RefreshProfileRow =>
@@ -30,4 +25,16 @@ case class ShowRefreshProfileCommand() extends LeafRunnableCommand {
         Option(row.detail).getOrElse("")
       )
     }
+}
+
+object ShowRefreshProfileCommand {
+  def schema: Seq[Attribute] = Seq(
+    AttributeReference("refresh_id", StringType, nullable = false)(),
+    AttributeReference("view_name", StringType, nullable = false)(),
+    AttributeReference("profile_timestamp", TimestampType, nullable = false)(),
+    AttributeReference("step_order", IntegerType, nullable = false)(),
+    AttributeReference("step_name", StringType, nullable = false)(),
+    AttributeReference("duration_ms", LongType, nullable = false)(),
+    AttributeReference("detail", StringType, nullable = false)()
+  )
 }

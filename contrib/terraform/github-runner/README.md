@@ -53,7 +53,7 @@ patch cycle; failed servicing or recovery must be investigated.
 
 After servicing, verify the running kernel still meets the approved package
 floor, no reboot is pending, Docker and the original runner registration/labels
-are healthy, and real GitHub Actions build/test jobs succeed on both instances.
+are healthy, and real GitHub Actions build/test jobs succeed on all instances.
 Installing the script, a successful Run Command, or an online runner alone does
 not establish that updates and reboot recovery completed. Guest servicing does
 not change the VMSS platform patch mode or guarantee immediate scanner closure.
@@ -289,11 +289,14 @@ an explicit version, selection is pinned. Neither operation alone proves
 the expected image or a fixed running kernel; verify both after replacement.
 
 For an authorized repository-wide maintenance window, record the prior state
-of `gci.yaml` and `devcontainer-image.yaml`, temporarily disable both, then
+of `gci.yaml`, `devcontainer-image.yaml`, and `ivm-bench.yaml`, temporarily disable all three, then
 cancel or drain their outstanding runs. Preserve cancelled run IDs and any PR
 heads updated during the pause. Restore the prior workflow states in a
 `finally`/`trap` path even if servicing fails, rerun cancelled runs, and cover
-checks missed during the pause. After successful boot checks, dispatch `gci.yaml`
+checks missed during the pause. For a same-repo PR head that missed ivm-bench entirely,
+the recovery record's `unbenchmarked` list names it; reopen that PR after restoring
+ivm-bench to trigger its PR event (a manual ivm-bench dispatch only performs storage
+retention). After successful boot checks, dispatch `gci.yaml`
 on `main` and record its green run URL and per-job runner names; an older green
 run or an online runner is not new-image proof.
 
@@ -314,7 +317,7 @@ A durable controller should gate registration/start on current boot compliance,
 acquire short-lived credentials at replacement time without persisting them
 in `custom_data`, and retire/rebuild noncompliant runners after draining.
 Ephemeral runners require a controller to provision and remove them per job;
-adding `--ephemeral` alone would exhaust this fixed two-instance pool.
+adding `--ephemeral` alone would exhaust this fixed three-instance pool.
 
 See [Azure upgrade policy modes](https://learn.microsoft.com/en-us/azure/virtual-machine-scale-sets/virtual-machine-scale-sets-upgrade-policy),
 [automatic OS image upgrades](https://learn.microsoft.com/en-us/azure/virtual-machine-scale-sets/virtual-machine-scale-sets-automatic-upgrade),
@@ -351,13 +354,26 @@ line endings before any token mint or apply.
 
 ## Override VMSS sizing
 
-Set in `.env`:
+The default pool has three `Standard_E48as_v5` instances (144 vCPUs total).
+The deployed pool uses `australiacentral`; its EASv5-family quota must allow at
+least 144 vCPUs, and the regional total quota must also cover other workloads.
+The two-target Spark CI matrix is unchanged: the third runner adds capacity for
+overlapping PRs and other jobs with the same `openivm-spark-azure` label.
+
+Set in `.env` (update any existing `TF_VAR_instance_count=2` override):
 
 ```bash
 TF_VAR_location=australiacentral
 TF_VAR_instance_sku=Standard_E48as_v5
-TF_VAR_instance_count=2
+TF_VAR_instance_count=3
 ```
+
+Before scale-out, refresh the model's short-lived registration token using the
+reviewed safe bootstrap; scaling the capacity alone can replay an expired token.
+Keep the approved image and `Manual` upgrade policy, preserve unrelated model
+settings, and do not reimage existing runners. Verify the new instance finishes
+bootstrap, registers online with `openivm-spark-azure`, and completes a real CI
+job. Reconcile the live count with Terraform before the next apply.
 
 ## SSH
 
