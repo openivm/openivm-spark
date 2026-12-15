@@ -198,10 +198,34 @@ private[commands] object InventorySnapshot extends PredicateHelper {
       val spark                           = input.spark
       def rows(p: LogicalPlan): DataFrame = StreamingDatasetAccess.ofRows(spark, p)
       def path(p: LogicalPlan)            = Iterator.iterate(p)(_.children.head).take(keys.size).toVector
-      val current                         = path(input.pinned.initialRows(spark, frozen).queryExecution.analyzed)
-      lazy val previous = path(
-        input.before.initialRows(spark, query.transformAllExpressions(atTime(input.previous))).queryExecution.analyzed
-      )
+      // The scalar cross join, the calendar lookup and the final recompute
+      // can all reference the same aggregate. Evaluate it once per pinned
+      // snapshot. Never reuse a result across the two source versions.
+      def resolved(snapshot: CdfCreateSnapshots.Captured, plan: LogicalPlan) = {
+        val bound = snapshot.initialRows(spark, plan).queryExecution.analyzed
+        val nodes = path(bound)
+        val computed = scalars.map { scalar =>
+          val agg    = nodes(scalar.index).asInstanceOf[Join].right
+          val result = rows(agg).collect()
+          require(result.length == 1)
+          val values = agg.output.zipWithIndex.map { case (a, k) => Literal.create(result.head.get(k), a.dataType) }
+          agg -> values
+        }
+        val ready = bound.transformDown {
+          case other: Aggregate if other.groupingExpressions.isEmpty =>
+            computed.find { case (agg, _) => agg.sameResult(other) } match {
+              case None => other
+              case Some((_, values)) =>
+                val aliases = other.output.zip(values).map { case (a, v) =>
+                  Alias(v, a.name)(exprId = a.exprId, qualifier = a.qualifier, explicitMetadata = Some(a.metadata))
+                }
+                Project(aliases, OneRowRelation())
+            }
+        }
+        path(ready)
+      }
+      val current       = resolved(input.pinned, frozen)
+      lazy val previous = resolved(input.before, query.transformAllExpressions(atTime(input.previous)))
       def projected(plan: LogicalPlan, expr: Expression): DataFrame = rows(Project(Seq(Alias(expr, name)()), plan))
       def condition(time: Instant)                                  = predicate.transformDown(atTime(time))
       // A stable row moves into or out of the window only when it crosses
@@ -219,11 +243,8 @@ private[commands] object InventorySnapshot extends PredicateHelper {
       val bounds = scalars.map { scalar =>
         val i = scalar.index
         def values(node: LogicalPlan): Seq[Expression] = {
-          val p      = node.asInstanceOf[Join].right
-          val result = rows(p).collect()
-          require(result.length == 1)
-          val literals = p.output.zipWithIndex.map { case (a, k) => Literal.create(result.head.get(k), a.dataType) }
-          scalar.fields.map(substitute(_, p.output, literals))
+          val p = node.asInstanceOf[Join].right.asInstanceOf[Project]
+          scalar.fields.map(substitute(_, p.output, p.projectList.map(strip)))
         }
         val test =
           values(current(i)).zip(values(previous(i))).map { case (a, b) => Not(EqualNullSafe(a, b)): Expression }
@@ -234,10 +255,16 @@ private[commands] object InventorySnapshot extends PredicateHelper {
         val i      = lookup.index
         val before = rows(previous(i).asInstanceOf[Join].right)
         val after  = rows(current(i).asInstanceOf[Join].right)
-        val delta  = WindowActiveKeys.changedKeys(after, before, Seq(lookup.right.name))
+        // A date grid can be identical even when the timestamps differ.
+        // Compare only plans reduced entirely to constants.
+        def constant(frame: DataFrame) =
+          frame.queryExecution.analyzed.collectLeaves().forall(_.isInstanceOf[OneRowRelation])
+        val same = constant(after) && constant(before) && after.queryExecution.optimizedPlan
+          .sameResult(before.queryExecution.optimizedPlan)
+        lazy val delta = WindowActiveKeys.changedKeys(after, before, Seq(lookup.right.name))
         // An unchanged left row can only gain or lose matches for a changed
         // right equality key. Earlier changes already cover removed left rows.
-        if (delta.isEmpty) None
+        if (same || delta.isEmpty) None
         else {
           val changedKeys = delta.queryExecution.analyzed
           val condition   = EqualNullSafe(lookup.left, changedKeys.output.head)
