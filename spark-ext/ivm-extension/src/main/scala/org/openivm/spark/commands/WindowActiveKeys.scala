@@ -899,7 +899,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
   }
 
-  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame): Unit = {
+  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame, clock: Option[(String, Long)] = None): Unit = {
     val spark    = rows.sparkSession
     val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
     val affected = s"openivm_keys_$suffix"
@@ -907,6 +907,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     try {
       keys.createOrReplaceTempView(affected)
       rows.createOrReplaceTempView(current)
+      val retained = clock.fold("") { case (column, micros) =>
+        s"\nWHEN NOT MATCHED BY SOURCE THEN UPDATE SET ${quote(column)} = timestamp_micros($micros)"
+      }
       val merge = keyedReplaceMerge(
         target,
         rows.schema,
@@ -914,7 +917,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         s"SELECT * FROM ${quote(current)}",
         affected,
         keys.columns.toSeq
-      )
+      ) + retained
       // With deletion vectors Delta re-tests the null-safe ON condition
       // on null-padded outer rows. An unmatched all-NULL delete marker
       // can then appear matched and fail its insert-clause check.

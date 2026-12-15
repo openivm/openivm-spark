@@ -11,6 +11,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Coalesce,
   EqualNullSafe,
   EqualTo,
+  Explode,
   Expression,
   GetStructField,
   Literal,
@@ -89,7 +90,13 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         nullSafe: Boolean = true,
         previous: Option[Lookup] = None
     )
-    final case class Arm(source: String, key: Expression, attributes: Seq[Attribute], lookup: Option[Lookup] = None)
+    final case class Arm(
+        source: String,
+        key: Expression,
+        attributes: Seq[Attribute],
+        lookup: Option[Lookup] = None,
+        expanded: Option[Generate] = None
+    )
 
     def equalities(join: Join, side: LogicalPlan): Seq[(Expression, Expression, Boolean)] = {
       val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
@@ -225,9 +232,18 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         case leaf if sourceOf(leaf).nonEmpty =>
           val name = sourceOf(leaf).get
           if (changed(name)) Seq(Arm(name, key, leaf.output)) else Nil
-        case a: SubqueryAlias => trace(a.child, key)
-        case p: Project       => trace(p.child, through(key, p.output, p.projectList))
-        case f: Filter        => trace(f.child, key)
+        case a: SubqueryAlias                              => trace(a.child, key)
+        case p: Project                                    => trace(p.child, through(key, p.output, p.projectList))
+        case f: Filter                                     => trace(f.child, key)
+        case s: Sort if bindCalendar.nonEmpty && !s.global => trace(s.child, key)
+        case g: Generate if bindCalendar.nonEmpty && g.generator.isInstanceOf[Explode] =>
+          // Both images must expand before deriving a partition key which
+          // includes an array element. Only row-local inputs are admissible.
+          require(g.output.map(_.name).distinct.size == g.output.size)
+          val names = g.collect { case n if sourceOf(n).nonEmpty => sourceOf(n).get }.distinct
+          require(names.size == 1)
+          val source = names.head
+          if (changed(source)) Seq(Arm(source, key, g.output, expanded = Some(g))) else Nil
         case g: Generate if grid && g.generator.isInstanceOf[org.apache.spark.sql.catalyst.expressions.Explode] =>
           // Only inherited key columns survive the child output check.
           trace(g.child, key)
@@ -360,6 +376,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       case _            => false
     }
     val (input, candidates) = root match {
+      case s: Sort if bindCalendar.nonEmpty && !s.global => s.child -> s.output
       case p: Project if (windowSlice && windows.nonEmpty) || bindCalendar.nonEmpty =>
         p.child -> p.projectList.filter(_.references.nonEmpty)
       case u: Union if bindCalendar.nonEmpty && !u.byName && !u.allowMissingCol => u -> u.output
@@ -415,11 +432,22 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       source -> direct.get(source).flatMap(_.changes).getOrElse(cdf(source)).queryExecution.analyzed
     }.toMap
     val scans = proofs.head._2.indices.map { index =>
-      val Arm(source, _, attrs, lookup) = proofs.head._2(index)
-      val delta                         = feeds(source)
+      val Arm(source, _, attrs, lookup, expansion) = proofs.head._2(index)
+      val delta = expansion.fold(feeds(source)) { g =>
+        AppendOnlyProjection
+          .rewriteInputs(g, allowUnion = false, allowExplode = true) { leaf =>
+            if (!sourceOf(leaf).contains(source)) None
+            else {
+              val feed = feeds(source)
+              val cols = leaf.output.map(a => feed.output.find(b => a.name == b.name && a.dataType == b.dataType).get)
+              Some(Project(cols, feed))
+            }
+          }
+          .get
+      }
       val columns = attrs.map(a => delta.output.find(d => d.name == a.name && d.dataType == a.dataType).get)
       val keys = proofs.map { case (output, arms) =>
-        val Arm(other, key, inputs, _) = arms(index)
+        val Arm(other, key, inputs, _, _) = arms(index)
         require(source == other && inputs == attrs)
         Alias(through(key, attrs, columns), output.name)()
       }
@@ -445,7 +473,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     val changes = StreamingDatasetAccess.ofRows(spark, keys)
     val rows    = StreamingDatasetAccess.ofRows(spark, current)
     Right(changes -> rows)
-  } catch { case NonFatal(e) => Left("proof_failed:" + e.getClass.getSimpleName) }
+  } catch { case NonFatal(e) => Left("proof_failed_" + e.getClass.getSimpleName) }
 
   def matches(keys: DataFrame, current: DataFrame, target: StructType): Boolean = {
     val resolve                    = current.sparkSession.sessionState.conf.resolver

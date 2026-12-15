@@ -72,6 +72,44 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     checkNextDay("history_intervals", q)
   }
 
+  it("advances only an output timestamp and repairs signed array elements with a clock in one write") {
+    sql("CREATE TABLE timed_items(k STRING, ids ARRAY<INT>, n INT) USING DELTA")
+    sql("INSERT INTO timed_items VALUES ('a', array(7,7), 1), ('b', array(3), 2), (NULL, array(5), 3)")
+    val q = """WITH entries AS (
+      | SELECT k, v, n FROM timed_items LATERAL VIEW explode(ids) t AS v
+      |), picked AS (
+      | SELECT *,row_number() OVER (PARTITION BY k,v ORDER BY n DESC) AS r FROM entries
+      |)
+      | SELECT k,v,n,current_timestamp() AS refreshed FROM picked WHERE r=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW timed_view REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val id = spark.sessionState.sqlParser.parseTableIdentifier("timed_view")
+    def check(clockOnly: Boolean): Unit = {
+      val start = mvDataVersion("timed_view")
+      refreshMv("timed_view")
+      val meta    = MvCatalog.lookup(spark, id).get
+      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+      val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
+      mvDataVersion("timed_view") shouldBe start + 1
+      meta.properties.contains(ForwardedClock.Property) shouldBe clockOnly
+      assertMvCorrect("timed_view", q.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    }
+    check(clockOnly = true)
+    sql("INSERT INTO timed_items VALUES ('a',array(7,8),4), (NULL,array(5),5)")
+    check(clockOnly = false)
+    sql("DELETE FROM timed_items WHERE n=4")
+    check(clockOnly = false)
+    check(clockOnly = true)
+    for (
+      unsafe <- Seq(
+        q.replace("n DESC", "current_timestamp(), n DESC"),
+        q.replace("FROM timed_items", "FROM (SELECT * FROM timed_items WHERE n < day(current_date())) items")
+      )
+    ) {
+      val plan = sql(unsafe).queryExecution.analyzed
+      CalendarKeyed.plan(spark, plan, Seq("default.timed_items"), java.time.Instant.now()) shouldBe None
+    }
+  }
+
   it("finds changed owners through normalized lookup keys, including unmatched and duplicate rows") {
     sql("CREATE TABLE sales(id INT, sku STRING, d DATE) USING DELTA")
     sql("CREATE TABLE prices(code STRING, p INT) USING DELTA")

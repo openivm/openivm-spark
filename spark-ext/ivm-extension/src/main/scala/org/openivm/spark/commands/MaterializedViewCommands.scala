@@ -7747,6 +7747,7 @@ case class RefreshMaterializedViewCommand(
             emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
             return Seq.empty
           case Some(update: ClockedCdf.Update) =>
+            rewrittenClock = update.uniformClock
             return applyBoundedCdf(cdfChangeBatches, update.step, clockedProgram.get.state)(update.write())
           case None => return executeFull("clocked_cdf_plan_unavailable")
         }

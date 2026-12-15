@@ -572,7 +572,7 @@ private[commands] object AppendOnlyProjection {
     }
   }
 
-  private def rewriteInputs(
+  private[commands] def rewriteInputs(
       plan: LogicalPlan,
       allowUnion: Boolean,
       allowExplode: Boolean = false,

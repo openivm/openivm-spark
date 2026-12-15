@@ -64,7 +64,7 @@ private[commands] object StatementClockProjection {
     }.toOption
   }
 
-  private def clock(p: LogicalPlan): Option[Attribute] = p match {
+  private[commands] def clock(p: LogicalPlan): Option[Attribute] = p match {
     case alias: SubqueryAlias       => clock(alias.child)
     case sort: Sort if !sort.global => clock(sort.child).filterNot(c => sort.references.contains(c))
     // A final SELECT with a window can lift the timestamp into its child Project.

@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.DateType
+import org.apache.spark.sql.types.{DateType, TimestampType}
 import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.{Instant, ZoneId}
@@ -54,12 +54,34 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           boundary(f.child, e)
         }
     }.flatten
-    require(boundaries.nonEmpty)
+    // A final projected statement clock is uniform and never determines
+    // membership, ranking, or key identity. Advance it on retained rows in
+    // the same Delta commit that replaces the affected groups.
+    val projected = StatementClockProjection.clock(root).map { a =>
+      require(root.collect { case n =>
+        n.expressions.flatMap(_.collect { case t: CurrentTimestamp => t }).size
+      }.sum == 1)
+      require(root.output.count(_.name.equalsIgnoreCase(a.name)) == 1)
+      a.name -> org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(now)
+    }
+    require(boundaries.nonEmpty || projected.nonEmpty)
+    // Delta-key expansion replays the generator and its input on both
+    // images. A changing filter below it would hide yesterday's elements.
+    require(!root.exists {
+      case g: Generate => g.child.exists(_.expressions.exists(dated))
+      case _           => false
+    })
     val timeZone = ZoneId.of(zone, ZoneId.SHORT_IDS)
     val today    = now.atZone(timeZone).toLocalDate.toEpochDay.toInt
-    val frozen = root.transformDown {
+    val bounded = root.transformDown {
       case f: Filter if dated(f.condition) => f.copy(condition = at(f.condition, today))
     }
+    val frozen =
+      if (projected.isEmpty) bounded
+      else
+        bounded.transformAllExpressions { case _: CurrentTimestamp =>
+          Literal(projected.get._2, TimestampType)
+        }
     // Reject unsupported key paths at CREATE even if the first batch would
     // change only a subset of the inputs. No data are read for this proof.
     val empty = root.collect {
@@ -82,17 +104,23 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       .toOption
       .get
     require(UnionRepairKeys.matches(keys, rows, root.schema))
-    Keyed(frozen, timeZone, today, boundaries)
+    require(projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1))))
+    Keyed(frozen, timeZone, today, boundaries, projected)
   }.toOption
 
-  private final case class Keyed(frozen: LogicalPlan, zone: ZoneId, today: Int, boundaries: Seq[Boundary])
-      extends Plan {
-    val reason                       = "calendar_keyed_repair"
+  private final case class Keyed(
+      frozen: LogicalPlan,
+      zone: ZoneId,
+      today: Int,
+      boundaries: Seq[Boundary],
+      projected: Option[(String, Long)]
+  ) extends Plan {
+    val reason                       = if (projected.isDefined) "keyed_clock_repair" else "calendar_keyed_repair"
     private val ranked               = frozen.exists(_.isInstanceOf[Window])
     val refreshType                  = if (ranked) RefreshTypeCode.WindowPartition else RefreshTypeCode.GroupRecompute
     val refreshTypeName              = if (ranked) "WINDOW_PARTITION" else "GROUP_RECOMPUTE"
     private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt
-    override def unchanged(previous: Instant): Boolean = day(previous) == today
+    override def unchanged(previous: Instant): Boolean = projected.isEmpty && day(previous) == today
 
     def changes(input: Inputs): Option[Update] = {
       val spark     = input.spark
@@ -122,6 +150,17 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             b.source -> StreamingDatasetAccess.ofRows(spark, crossing)
           }
       val feeds = (cdf ++ clock).groupBy(_._1).map { case (n, parts) => n -> parts.map(_._2).reduce(_ unionByName _) }
+      if (feeds.isEmpty) return projected.map { case (column, micros) =>
+        Update(
+          "clock_column_advance",
+          () => {
+            val quoted = "`" + column.replace("`", "``") + "`"
+            spark.sql(s"UPDATE ${input.target} SET $quoted = timestamp_micros($micros)").collect()
+            ()
+          },
+          uniformClock = Some(column)
+        )
+      }
       for {
         pair <- UnionRepairKeys
           .repair(
@@ -138,7 +177,18 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           .toOption
         (keys, rows) = pair
         if UnionRepairKeys.matches(keys, rows, frozen.schema)
-      } yield Update(reason, () => input.replaceKeys(keys, _ => rows)(UnionRepairKeys.restrict(rows, keys)))
+        if projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1)))
+      } yield Update(
+        reason,
+        () =>
+          projected match {
+            case None => input.replaceKeys(keys, _ => rows)(UnionRepairKeys.restrict(rows, keys))
+            case Some(stamp) =>
+              keys.persist()
+              try WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys), Some(stamp))
+              finally keys.unpersist()
+          }
+      )
     }
   }
 }

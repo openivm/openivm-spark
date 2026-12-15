@@ -57,8 +57,8 @@ private[commands] object ClockedCdf {
   type SliceWriter = (DataFrame, String => DataFrame) => Boolean
 
   sealed trait Result
-  case object Unchanged                                    extends Result
-  final case class Update(step: String, write: () => Unit) extends Result
+  case object Unchanged                                                                         extends Result
+  final case class Update(step: String, write: () => Unit, uniformClock: Option[String] = None) extends Result
 
   final case class Program(plan: Plan, now: Instant, signature: String) {
     def classification: MvCommandHelper.EffectiveClassification =
