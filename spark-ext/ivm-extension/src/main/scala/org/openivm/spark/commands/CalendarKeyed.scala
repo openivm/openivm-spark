@@ -309,15 +309,21 @@ private[commands] object CalendarKeyed extends PredicateHelper {
               )
             )
           }
-      if (feeds.isEmpty) return projected.map { case (column, micros) =>
+      // A certificate covers only the source clocks. A day boundary or
+      // any data change must still take the partition repair path below.
+      val forwarded =
+        if (flag.nonEmpty && previous == today && projected.nonEmpty && input.batches.nonEmpty)
+          ForwardedClock.onPinned(input, frozen)
+        else None
+      if (feeds.isEmpty || forwarded.nonEmpty) return projected.map { case (column, micros) =>
         Update(
-          "clock_column_advance",
+          if (forwarded.isDefined) "clock_column_forward" else "clock_column_advance",
           () => {
             // Every row gets the same new timestamp. Reuse the pinned values
             // and let Delta report removed and added files through CDF instead
             // of producing separate UPDATE images for every row.
-            StatementClockProjection
-              .previousRows(spark, input.meta)
+            forwarded
+              .getOrElse(StatementClockProjection.previousRows(spark, input.meta))
               .withColumn(column, org.apache.spark.sql.functions.expr(s"timestamp_micros($micros)"))
               .write
               .format("delta")
@@ -326,7 +332,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
               .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
               .save(input.meta.location)
           },
-          uniformClock = Some(column)
+          // A propagated input stamp can change another output column.
+          uniformClock = if (forwarded.isDefined) None else Some(column)
         )
       }
       for {

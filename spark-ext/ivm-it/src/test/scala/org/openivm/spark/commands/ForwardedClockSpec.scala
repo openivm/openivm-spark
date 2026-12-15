@@ -9,6 +9,43 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
   private def metadata(name: String) =
     MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)).get
 
+  it("forwards a certified parent timestamp through a strict date-sensitive rank") {
+    sql("CREATE TABLE clk_series(region STRING,item INT,observed DATE) USING DELTA")
+    sql("""INSERT INTO clk_series VALUES ('a',1,current_date()-3),('a',2,current_date()-8),(NULL,3,NULL)""")
+    val parent = """SELECT region,item,observed,current_timestamp() AS placed
+       |FROM (SELECT *,row_number() OVER (PARTITION BY region,item ORDER BY observed DESC) rn FROM clk_series) t
+       |WHERE rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW clk_daily REFRESH POLICY INCREMENTAL STRICT AS $parent")
+    val query = """WITH scored AS (
+      | SELECT *, datediff(current_date(),observed)>7 AS expired FROM clk_daily)
+      | SELECT *, row_number() OVER (PARTITION BY region ORDER BY expired ASC NULLS LAST,placed DESC,item) AS pos,
+      | current_timestamp() AS published FROM scored""".stripMargin
+    val id = "clk_ranked"
+    sql(s"CREATE MATERIALIZED VIEW $id REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def check(expectForward: Boolean): Unit = {
+      def hits   = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "clock_column_forward")
+      val before = hits
+      refreshMv(id)
+      val m      = metadata(id)
+      val time   = java.time.Instant.parse(m.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+      val micros = time.getEpochSecond * 1000000L + time.getNano / 1000
+      assertMvCorrect(id, query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      // The parent clock and this view's own timestamp both moved.
+      m.properties.contains(ForwardedClock.Property) shouldBe false
+      (hits - before) shouldBe (if (expectForward) 1 else 0)
+    }
+    refreshMv("clk_daily")
+    check(expectForward = true)
+    sql("INSERT INTO clk_series VALUES ('a',4,current_date())")
+    refreshMv("clk_daily")
+    check(expectForward = false)
+    refreshMv("clk_daily")
+    refreshMv("clk_daily")
+    check(expectForward = false)
+    refreshMv("clk_daily")
+    check(expectForward = true)
+  }
+
   it("uses only the covered versions, carries source clocks and preserves outer padding and rank") {
     sql("CREATE TABLE clk_base(id INT, n INT) USING DELTA")
     sql("INSERT INTO clk_base VALUES (1,5),(1,8),(2,9)")
