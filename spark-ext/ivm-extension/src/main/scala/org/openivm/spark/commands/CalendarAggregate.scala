@@ -60,9 +60,9 @@ private[commands] object CalendarAggregate {
 
     def changes(input: Inputs): Option[Update] = keys.signedChanges(input).map { signed =>
       val affected = signed.drop(DistinctPresence.SignColumn).distinct()
-      val rows = {
-        val current = input.pinned.bind(input.spark, frozen.child, (_, _) => ())
-        val right   = affected.queryExecution.analyzed
+      val current  = input.pinned.bind(input.spark, frozen.child, (_, _) => ())
+      def rows = {
+        val right = affected.queryExecution.analyzed
         // A projected key may also be a bare attribute of the current input.
         val changed = Project(right.output.map(a => Alias(a, a.name)()), right)
         val matches = frozen.groupingExpressions
@@ -74,12 +74,9 @@ private[commands] object CalendarAggregate {
       }
       Update(
         "calendar_aggregate_groups",
-        () => {
-          affected.persist()
-          try {
-            if (!affected.isEmpty) WindowActiveKeys.replaceKeys(input.target, affected, rows)
-          } finally affected.unpersist()
-        }
+        () =>
+          input
+            .replaceKeys(affected, _ => StreamingDatasetAccess.ofRows(input.spark, frozen.copy(child = current)))(rows)
       )
     }
   }

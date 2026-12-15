@@ -87,13 +87,10 @@ private[commands] object CalendarRanking extends PredicateHelper {
       WindowActiveKeys.scopedPlan(current, affected.queryExecution.analyzed, names).map { scoped =>
         Update(
           reason,
-          () => {
-            affected.persist()
-            try {
-              if (!affected.isEmpty)
-                WindowActiveKeys.replaceKeys(input.target, affected, StreamingDatasetAccess.ofRows(input.spark, scoped))
-            } finally affected.unpersist()
-          }
+          () =>
+            input.replaceKeys(affected, _ => StreamingDatasetAccess.ofRows(input.spark, current)) {
+              StreamingDatasetAccess.ofRows(input.spark, scoped)
+            }
         )
       }
     }

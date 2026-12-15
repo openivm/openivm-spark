@@ -37,6 +37,17 @@ private[commands] object ClockedCdf {
       writeSlice: SliceWriter
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
+
+    // For small deltas, the same predicate on group or partition keys
+    // restricts both the input and the replacement. Keep large keys in Spark.
+    def replaceKeys(keys: DataFrame, selected: String => DataFrame)(joined: => DataFrame): Unit =
+      if (!writeSlice(keys, selected)) {
+        keys.persist()
+        try {
+          if (!keys.isEmpty) WindowActiveKeys.replaceKeys(target, keys, joined)
+        } finally keys.unpersist()
+      }
+
     def target: String = {
       import MvCommandHelper._
       sqlIdent(if (meta.usesBackingDataTable) dataTableId(meta.name) else meta.name)

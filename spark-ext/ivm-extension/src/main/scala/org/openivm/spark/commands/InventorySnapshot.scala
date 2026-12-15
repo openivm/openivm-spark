@@ -279,21 +279,17 @@ private[commands] object InventorySnapshot extends PredicateHelper {
       // Rebind the target predicate to the proven driving key below the
       // window. Both sides include the same hash collisions. Calendar bounds
       // and the independent lookup inputs retain their full pinned scope.
-      val written = input.writeSlice(
+      input.replaceKeys(
         affected,
         filter => {
           val probe = projected(w.child, keys(window)).where(filter).queryExecution.analyzed.asInstanceOf[Filter]
           restricted(Filter(substitute(probe.condition, probe.child.output, Seq(keys(window))), w.child))
         }
-      )
-      if (!written) {
-        affected.persist()
-        try {
-          val selection = affected.queryExecution.analyzed
-          val selected =
-            Join(w.child, selection, LeftSemi, Some(EqualNullSafe(keys(window), selection.output.head)), JoinHint.NONE)
-          WindowActiveKeys.replaceKeys(input.target, affected, restricted(selected))
-        } finally affected.unpersist()
+      ) {
+        val selection = affected.queryExecution.analyzed
+        val selected =
+          Join(w.child, selection, LeftSemi, Some(EqualNullSafe(keys(window), selection.output.head)), JoinHint.NONE)
+        restricted(selected)
       }
     }
   }
