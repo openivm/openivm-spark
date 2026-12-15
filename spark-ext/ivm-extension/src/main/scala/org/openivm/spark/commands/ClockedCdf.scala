@@ -113,10 +113,11 @@ private[commands] object ClockedCdf {
         batches: Seq[CdfChangeBatch],
         appends: Map[String, CdfChangeAvailability.ProvenAppend],
         insertOnly: => Boolean,
-        writeSlice: SliceWriter = _ => false
+        writeSlice: SliceWriter = _ => false,
+        locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
     ): Option[Result] = Try {
       val last    = previous(meta.properties)
-      val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen)
+      val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked)
       val inputs  = pinned.sources.map(s => s.name -> s).toMap
       val changed = batches.map(b => b.baseTable -> b).toMap
       require(changed.size == batches.size && changed.keySet.subsetOf(inputs.keySet))
@@ -127,7 +128,7 @@ private[commands] object ClockedCdf {
           require(batch.hasBaseline && batch.endVersionInclusive == s.version)
           if (appends.nonEmpty) require(appends(name) == CdfChangeAvailability.ProvenAppend(s.dataPath, s.tableId))
           else {
-            val log = DeltaTableVersion.deltaLogOption(spark, name).get
+            val log = locked.get(name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).get
             CdfCreateSnapshots.verifyChanges(log, s.tableId, batch.startVersionExclusive, s.version)
           }
           batch.startVersionExclusive
@@ -160,7 +161,11 @@ private[commands] object ClockedCdf {
           raw,
           source.schema,
           Seq("_change_type"),
-          MvProjectionSource.outputNames(spark, source.name)
+          locked
+            .get(source.name)
+            .fold(MvProjectionSource.outputNames(spark, source.name))(s =>
+              MvProjectionSource.outputNames(s.rows.queryExecution.analyzed)
+            )
         )
       }
       if (batches.isEmpty && plan.unchanged(last)) Some(Unchanged)

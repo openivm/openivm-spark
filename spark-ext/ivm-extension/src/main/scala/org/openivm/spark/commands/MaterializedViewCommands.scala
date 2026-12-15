@@ -7801,7 +7801,16 @@ case class RefreshMaterializedViewCommand(
           )
             profile.timeStep("clocked_inputs") {
               clockedProgram.flatMap(
-                _.refresh(spark, meta, freshSchemas, cdfChangeBatches, checkedUnionAppends, batchInsertOnly, writeSlice)
+                _.refresh(
+                  spark,
+                  meta,
+                  freshSchemas,
+                  cdfChangeBatches,
+                  checkedUnionAppends,
+                  batchInsertOnly,
+                  writeSlice,
+                  resolvedCdf
+                )
               )
             }
           else None

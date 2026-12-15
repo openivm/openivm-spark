@@ -9,6 +9,7 @@ import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRela
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common.{
   CdfChangeBatch,
+  CdfChangePropagation,
   ChangeWatermark,
   DeltaTableVersion,
   FeatureGate,
@@ -35,13 +36,14 @@ private[spark] object CdfCreateSnapshots {
   )
 
   final class Captured private[CdfCreateSnapshots] (
-      val sources: Seq[Source]
+      val sources: Seq[Source],
+      locked: Map[String, CdfChangePropagation.ResolvedSource]
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
 
     def before(batches: Seq[CdfChangeBatch]): Captured = {
       val starts = batches.map(b => b.baseTable -> b.startVersionExclusive).toMap
-      new Captured(sources.map(s => s.copy(version = starts.getOrElse(s.name, s.version))))
+      new Captured(sources.map(s => s.copy(version = starts.getOrElse(s.name, s.version))), locked)
     }
 
     def properties: Map[String, String] = {
@@ -96,7 +98,7 @@ private[spark] object CdfCreateSnapshots {
           val matches = raw.schema.fields.filter(_.name.equalsIgnoreCase(field.name))
           matches.length != 1 || matches.head.dataType != field.dataType
         }
-        val projection = resolved.get(source.name) match {
+        val projection = resolved.get(source.name).orElse(locked.get(source.name).map(_.rows)) match {
           case Some(relation) => MvProjectionSource.projection(relation.queryExecution.analyzed)
           case None           => MvProjectionSource.projectionView(spark, source.name)
         }
@@ -278,7 +280,8 @@ private[spark] object CdfCreateSnapshots {
       sourceNames: Seq[String],
       schemas: Map[String, StructType],
       pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
-      analyzedInitial: LogicalPlan
+      analyzedInitial: LogicalPlan,
+      locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
   ): Captured = {
     def scans(plan: LogicalPlan): Seq[(LogicalRelation, TahoeFileIndex)] = {
       val local = plan match {
@@ -305,11 +308,15 @@ private[spark] object CdfCreateSnapshots {
       }
     }
     val trackedSources = sourceNames.distinct.map { name =>
-      val log = DeltaTableVersion.deltaLogOption(spark, name).getOrElse {
+      // A refresh may already hold the upstream MV lock and the exact
+      // physical log. Check its current version before binding the read.
+      val held = locked.get(name)
+      val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
         throw new IllegalStateException(s"CREATE source '$name' has no readable Delta log")
       }
       val snapshot = log.update()
       require(snapshot.version >= 0L, s"CREATE source '$name' has no committed Delta snapshot")
+      require(held.forall(_.version == snapshot.version), s"Locked source '$name' advanced during capture")
       val sourcePins = pins.filter(_.emitsResolved == name)
       sourcePins.foreach { pin =>
         require(
@@ -349,6 +356,6 @@ private[spark] object CdfCreateSnapshots {
         val dataPath = index.deltaLog.dataPath.toString
         Source(dataPath, dataPath, snapshot.metadata.id, versions.head, logical.schema, tracked = false)
       }
-    new Captured(trackedSources ++ untracked)
+    new Captured(trackedSources ++ untracked, locked)
   }
 }
