@@ -17,7 +17,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Max, MaxBy, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BooleanType, StringType, StructType}
@@ -37,7 +37,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       facts: => Seq[BoundedLeftJoinFact],
       upstream: Map[String, DataFrame],
       cdf: String => DataFrame,
-      windowSlice: Boolean = false
+      windowSlice: Boolean = false,
+      grid: Boolean = false
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
     val root =
@@ -165,6 +166,9 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         case a: SubqueryAlias => trace(a.child, key)
         case p: Project       => trace(p.child, through(key, p.output, p.projectList))
         case f: Filter        => trace(f.child, key)
+        case g: Generate if grid && g.generator.isInstanceOf[org.apache.spark.sql.catalyst.expressions.Explode] =>
+          // Only inherited key columns survive the child output check.
+          trace(g.child, key)
         case d: Distinct      => trace(d.child, key)
         case u: Union if !u.byName && !u.allowMissingCol =>
           u.children.flatMap(c => trace(c, through(key, u.output, c.output)))
@@ -220,7 +224,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
             require(arm.lookup.isEmpty)
             arm.copy(lookup = Some(Lookup(j.left, id, key)))
           }
-        case j: Join if j.joinType == Inner || j.joinType == LeftOuter =>
+        case j: Join if j.joinType == Inner || j.joinType == LeftOuter || (grid && j.joinType == Cross) =>
           val reverse = j.joinType == Inner && key.references.nonEmpty && key.references.subsetOf(j.right.outputSet)
           val (owner, other) = if (reverse) (j.right, j.left) else (j.left, j.right)
           val own            = trace(owner, key)
@@ -254,7 +258,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       val union  = root.exists(_.isInstanceOf[Union])
       if (upstream.isEmpty) joined && windows.isEmpty
       else if (!joined) union && windows.nonEmpty
-      else if (union) windows.nonEmpty && joins.forall(_.joinType == LeftAnti)
+      else if (union) windows.nonEmpty && (grid || joins.forall(_.joinType == LeftAnti))
       else {
         // A single ranked owner can drive a lookup. Keep independent
         // rankings joined after filtering on their existing plan.

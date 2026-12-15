@@ -8123,8 +8123,18 @@ case class RefreshMaterializedViewCommand(
         singleDirectInput && changedInputs.keys.count(resolvedCdf.contains) <= 1 &&
         changedInputs.keys.exists(s => !resolvedCdf.contains(s)) &&
         originalAnalyzed.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate])
+      // A dense cumulative grid has a compact representation independent of
+      // optional grouped-projection repairs. Require a fully locked CDF cut.
+      lazy val grid = if (
+        partitionedWindow && !meta.usesBackingDataTable && meta.queryHasJoin && hasUnion &&
+        !staticSettingsChanged && wrapperResets.isEmpty && cdfAppendAllowed && changedInputs.nonEmpty &&
+        resolvedCdf.keySet == meta.sourceTables.toSet && signedPlan.exists(_.isInstanceOf[Generate])
+      ) CumulativeGridJoin.rewrite(
+        org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, signedPlan),
+        DeltaTableVersion.deltaLogOption(spark, meta.location).exists(_.update().metadata.partitionColumns.isEmpty)
+      ) else None
       val keyedFeed =
-        directRankedGroup || groupedLookup || groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
+        grid.isDefined || directRankedGroup || groupedLookup || groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
           meta.queryHasJoin && !hasUnion && feedRepairAllowed &&
           (if (meta.usesBackingDataTable) meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty)
            else
@@ -8140,13 +8150,14 @@ case class RefreshMaterializedViewCommand(
         lockedUpstreams.isEmpty && compiledUnion
       if (
         ((meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.usesBackingDataTable) || keyedFeed || groupedWindow || unionLookup || dateUnion) &&
-        groupRepairEnabled && meta.lastVersion >= 0L && !filteredBackingCascade && cdfAppendAllowed &&
+        (groupRepairEnabled || grid.isDefined) && meta.lastVersion >= 0L && !filteredBackingCascade && cdfAppendAllowed &&
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
       ) {
         val groupTarget = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
         val strategy =
-          if (groupedWinner) "group_winner_keys"
+          if (grid.isDefined) "window_cumulative_grid"
+          else if (groupedWinner) "group_winner_keys"
           else if (groupedLookup || (keyedFeed && meta.refreshType == RefreshTypeCode.AggregateGroup))
             "joined_aggregate_keys"
           else if (unionGroup) "union_group_keys"
@@ -8169,7 +8180,8 @@ case class RefreshMaterializedViewCommand(
                 if ((keyedFeed && feedRepairAllowed) || dateUnion) Nil else direct(),
                 if (keyedFeed || dateUnion) resolvedCdf.map { case (s, r) => s -> r.rows }
                 else Map.empty,
-                changedRows
+                changedRows,
+                grid = grid.isDefined
               )
             else
               WindowActiveKeys.projectionGroup(
@@ -8195,13 +8207,14 @@ case class RefreshMaterializedViewCommand(
                 profile.appendStep("union_lookup_single_arm", "", 0L)
                 org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan)
               }
-              .getOrElse(candidate)
+              .getOrElse(grid.map(_.rows).getOrElse(candidate))
             if (!keyedFeed) profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
             val predicate = profile.timeStep(strategy + "_predicate") {
               val fields = keys.schema.fields
               // The lineage proof admits only lossless key types. The same hash on
               // both sides also bounds a mixed tuple. Prefer an existing date slice.
-              if (keyedFeed && !unionRank && !fields.exists(_.dataType == DateType))
+              if (grid.isDefined) hashedKeyPredicate(keys, keepDistinct = true)
+              else if (keyedFeed && !unionRank && !fields.exists(_.dataType == DateType))
                 hashedKeyPredicate(keys).orElse {
                   // If the row keys exceed the local budget, a projection onto
                   // all physical partition columns can still be small. Replace
@@ -12275,13 +12288,13 @@ case class RefreshMaterializedViewCommand(
 
   // Apply the same predicate to both sides of a replacement. A collision
   // only widens the slice. Grouping still uses the original columns.
-  private def hashedKeyPredicate(keys: DataFrame): Option[String] = {
+  private def hashedKeyPredicate(keys: DataFrame, keepDistinct: Boolean = false): Option[String] = {
     val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
     val limit  = MaxHashedRepairKeys
     // A duplicate cannot add a bucket. Avoid shuffling wide keys just to
     // eliminate duplicates before the bounded driver collection.
     val input = keys.queryExecution.analyzed match {
-      case org.apache.spark.sql.catalyst.plans.logical.Distinct(child) =>
+      case org.apache.spark.sql.catalyst.plans.logical.Distinct(child) if !keepDistinct =>
         org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(keys.sparkSession, child)
       case _ => keys
     }
