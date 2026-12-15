@@ -7939,7 +7939,19 @@ case class RefreshMaterializedViewCommand(
         }
         if (net.nonEmpty)
           return applyBoundedCdf(cdfChangeBatches, "projection_cdf_net") {
-            NetProjection.write(net.get, sqlIdent(name), meta.location, meta.lastVersion) { (keys, size) =>
+            def snapshot = for {
+              input <- resolvedCdf.get(batch.baseTable)
+              if input.version == batch.endVersionInclusive
+              rows = LockedDeltaScan.bind(input)
+              if rows ne input.rows
+              current <- Try(
+                AppendOnlyProjection.projectCdfAppends(spark, signedPlan, batch.baseTable, rows)
+              ).toOption.flatten
+            } yield {
+              profile.appendStep("signed_projection_snapshot", "", 0L)
+              current
+            }
+            NetProjection.write(net.get, sqlIdent(name), meta.location, meta.lastVersion, snapshot) { (keys, size) =>
               if (size > MaxHashedRepairKeys) None
               else
                 hashedKeyPredicate(keys).map { filter =>

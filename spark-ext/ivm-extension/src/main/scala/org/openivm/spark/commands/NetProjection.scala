@@ -88,7 +88,13 @@ private[commands] object NetProjection {
     StreamingDatasetAccess.ofRows(rows.sparkSession, output)
   }
 
-  def write(rows: DataFrame, target: String, path: String, version: Long)(
+  def write(
+      rows: DataFrame,
+      target: String,
+      path: String,
+      version: Long,
+      projectedSnapshot: => Option[DataFrame] = None
+  )(
       bounded: (DataFrame, Long) => Option[String]
   ): Unit = {
     val spark  = rows.sparkSession
@@ -102,7 +108,7 @@ private[commands] object NetProjection {
       if (stats.getDecimal(0).longValueExact() >= 0)
         inserts.write.format("delta").mode("append").save(path)
       else {
-        val old = spark.read.format("delta").option("versionAsOf", version).load(path)
+        lazy val old = spark.read.format("delta").option("versionAsOf", version).load(path)
         def affected(keys: DataFrame): DataFrame = {
           val matches =
             old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
@@ -119,7 +125,12 @@ private[commands] object NetProjection {
         }
         bounded(net.drop(SignColumn), stats.getLong(2)) match {
           case Some(filter) =>
-            replacement(old.where(filter)).write
+            // A locked parent already stores the new bag. Restrict its
+            // projection to the very same buckets as the overwrite, including
+            // collisions. This avoids regrouping the old target plus the net.
+            projectedSnapshot
+              .fold(replacement(old.where(filter)))(_.where(filter))
+              .write
               .format("delta")
               .mode("overwrite")
               .option("replaceWhere", filter)

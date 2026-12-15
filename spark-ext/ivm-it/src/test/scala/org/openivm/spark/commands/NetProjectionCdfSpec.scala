@@ -3,6 +3,50 @@ package org.openivm.spark.commands
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
+class NetProjectionSnapshotCdfSpec extends IvmParitySpecBase("projection-snapshot-cdf") with CdfMode {
+  // The direct file scan only applies to parents without deletion vectors.
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.databricks.delta.properties.defaults.enableDeletionVectors" -> "false",
+    "spark.databricks.delta.delete.deletionVectors.persistent"         -> "false",
+    FeatureGate.ProfileRefreshKey                                      -> "true",
+    AppendOnlyProjection.EnabledKey                                    -> "true"
+  )
+
+  it("reprojects a pinned parent without dropping colliding rows or duplicate deliveries") {
+    sql("CREATE TABLE source_bag(id INT, a STRING, b STRING) USING DELTA")
+    sql("INSERT INTO source_bag VALUES (1,NULL,'X'), (2,'x',NULL), (3,'x',NULL), (4,NULL,NULL)")
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW parent_bag $policy AS SELECT * FROM source_bag")
+    val q = "SELECT lower(a) a, lower(b) b FROM parent_bag WHERE id > 0"
+    sql(s"CREATE MATERIALIZED VIEW projected_bag $policy AS $q")
+    val counts = "SELECT a, count(*) n FROM projected_bag GROUP BY a"
+    sql(s"CREATE MATERIALIZED VIEW bag_counts $policy AS $counts")
+    def check(): Unit = {
+      refreshMv("parent_bag")
+      refreshMv("projected_bag")
+      refreshMv("bag_counts")
+      assertMvCorrect("projected_bag", q)
+      assertMvCorrect("bag_counts", counts)
+    }
+    // Both (NULL, 'x') and ('x', NULL) hash to the same bucket.
+    sql("UPDATE source_bag SET b='y' WHERE id=1")
+    check()
+    sql("DELETE FROM source_bag WHERE id=2")
+    check()
+    sql("INSERT INTO source_bag VALUES (5,'z',NULL)")
+    check()
+    // Delta 3.2 omits the checksum file list. Preserve the signed repair
+    // when the parent snapshot cannot be proved from the transaction log.
+    val plan     = spark.table("parent_bag").queryExecution.analyzed
+    val log      = org.openivm.spark.common.DeltaTableVersion.deltaLogFromPlan(plan).get
+    val hasFiles = log.update().checksumOpt.flatMap(_.allFiles).isDefined
+    if (spark.version.startsWith("4.")) assert(hasFiles)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("projected_bag"))
+    steps.count(_.stepName == "signed_projection_replace") shouldBe 2
+    steps.count(_.stepName == "signed_projection_snapshot") shouldBe (if (hasFiles) 2 else 0)
+  }
+}
+
 class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey   -> "true",
