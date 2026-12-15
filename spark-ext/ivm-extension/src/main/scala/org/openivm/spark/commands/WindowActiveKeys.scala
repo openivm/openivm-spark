@@ -915,7 +915,16 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         affected,
         keys.columns.toSeq
       )
-      spark.sql(merge).collect()
+      // With deletion vectors Delta re-tests the null-safe ON condition
+      // on null-padded outer rows. An unmatched all-NULL delete marker
+      // can then appear matched and fail its insert-clause check.
+      val overrides =
+        if (keys.schema.forall(_.nullable))
+          Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+        else Map.empty[String, String]
+      MvCommandHelper.withSessionConf(spark, overrides) {
+        spark.sql(merge).collect()
+      }
     } finally {
       spark.catalog.dropTempView(current)
       spark.catalog.dropTempView(affected)

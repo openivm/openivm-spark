@@ -1107,6 +1107,18 @@ private[commands] object MvCommandHelper {
       case NonFatal(_) => ()
     }
 
+  def withSessionConf[A](spark: SparkSession, overrides: Map[String, String])(body: => A): A = {
+    val prev = overrides.keys.map(k => k -> spark.conf.getOption(k)).toList
+    try {
+      overrides.foreach { case (k, v) => spark.conf.set(k, v) }
+      body
+    } finally
+      prev.foreach {
+        case (k, Some(v)) => spark.conf.set(k, v)
+        case (k, None)    => spark.conf.unset(k)
+      }
+  }
+
   /** Fully-qualified dot-separated name used in MvMetadata and SQL strings. */
   def metaName(id: TableIdentifier): String =
     id.database.fold(id.table)(db => s"$db.${id.table}")
@@ -8218,16 +8230,7 @@ case class RefreshMaterializedViewCommand(
                 // Keep wide sets relational. The same changed keys restrict the
                 // current input and drive one atomic delete/insert.
                 return applyBoundedCdf(cdfChangeBatches, if (keyedFeed) strategy + "_merge" else strategy) {
-                  // With deletion vectors Delta re-tests the null-safe ON condition
-                  // on null-padded outer rows. An unmatched all-NULL delete marker
-                  // can then appear matched and fail its insert-clause check.
-                  val overrides =
-                    if (keys.schema.forall(_.nullable))
-                      Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
-                    else Map.empty[String, String]
-                  withSessionConf(spark, overrides) {
-                    WindowActiveKeys.replaceKeys(groupTarget, keys, UnionRepairKeys.restrict(current, keys))
-                  }
+                  WindowActiveKeys.replaceKeys(groupTarget, keys, UnionRepairKeys.restrict(current, keys))
                 }
             }
         }
@@ -12695,17 +12698,6 @@ case class RefreshMaterializedViewCommand(
       } catch { case NonFatal(_) => false }
     if (smallTarget) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
     else Map.empty
-  }
-
-  private def withSessionConf[A](spark: SparkSession, overrides: Map[String, String])(body: => A): A = {
-    val prev = overrides.keys.map(k => k -> spark.conf.getOption(k)).toList
-    overrides.foreach { case (k, v) => spark.conf.set(k, v) }
-    try body
-    finally
-      prev.foreach {
-        case (k, Some(v)) => spark.conf.set(k, v)
-        case (k, None)    => spark.conf.unset(k)
-      }
   }
 
   private def pruneInsertOnlyAggregateTarget(

@@ -7,8 +7,9 @@ import java.time.{LocalDate, ZoneId}
 
 class CalendarAggregateCdfSpec extends IvmParitySpecBase("calendar-aggregate") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    "spark.openivm.profile.refresh" -> "true",
-    "spark.sql.session.timeZone"    -> "Pacific/Kiritimati"
+    "spark.openivm.profile.refresh"                           -> "true",
+    "spark.sql.session.timeZone"                              -> "Pacific/Kiritimati",
+    "spark.databricks.delta.merge.deletionVectors.persistent" -> "true"
   )
 
   it("revisits only the changed groups of a date-filtered MAX and SUM, including null keys") {
@@ -90,6 +91,7 @@ class CalendarAggregateCdfSpec extends IvmParitySpecBase("calendar-aggregate") w
     )
     val update = action.collect { case u: ClockedCdf.Update => u }.get
     CommandLocalState.withDmlBypass(update.write())
+    spark.conf.get("spark.databricks.delta.merge.deletionVectors.persistent") shouldBe "true"
     assertMvCorrect(view, query.replace("current_date()", "date_add(current_date(),1)"))
 
     def accepts(sqlText: String): Boolean =
@@ -101,5 +103,15 @@ class CalendarAggregateCdfSpec extends IvmParitySpecBase("calendar-aggregate") w
     accepts(
       s"SELECT id, max(current_timestamp()) AS latest FROM $source WHERE d = current_date() GROUP BY id"
     ) shouldBe false
+  }
+
+  it("restores the user's deletion vector setting after a failed nullable-key merge") {
+    val rows = spark.sql("SELECT cast(NULL AS INT) AS id, 1 AS total")
+    intercept[org.apache.spark.sql.AnalysisException] {
+      CommandLocalState.withDmlBypass {
+        WindowActiveKeys.replaceKeys("missing_calendar_merge_target", rows.select("id"), rows)
+      }
+    }
+    spark.conf.get("spark.databricks.delta.merge.deletionVectors.persistent") shouldBe "true"
   }
 }
