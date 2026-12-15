@@ -1,0 +1,127 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{MvCatalog, RefreshPolicy, RefreshTypeCode}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.openivm.profile.refresh"                             -> "true",
+    "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
+  )
+
+  private def checkProfile(view: String, step: String, rounds: Int): Unit = {
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .filter(_.getAs[String]("view_name").endsWith(view))
+      .map(_.getAs[String]("step_name"))
+    steps.count(_ == step) shouldBe rounds
+    steps should not contain "execute_full_refresh_writer"
+  }
+
+  it("scopes ranked lookup changes to their keys and propagates a NOT IN null blocker") {
+    val view = "membership_mv"
+    sql("CREATE TABLE owners (id STRING, label STRING, revision INT) USING DELTA")
+    sql("CREATE TABLE items (id STRING, other INT) USING DELTA")
+    sql("INSERT INTO owners VALUES ('x','first',1),('x','second',2),('stable','ok',1)")
+    sql("INSERT INTO items VALUES ('a',1),('a',2),('b',3),('x',4),(NULL,5)")
+    val query = """WITH ranked AS (
+      | SELECT id, label, row_number() OVER (PARTITION BY id ORDER BY revision DESC NULLS LAST, label ASC NULLS LAST) AS rn
+      | FROM default.owners
+      |), latest AS (SELECT id, label FROM ranked WHERE rn = 1),
+      | hints AS (SELECT DISTINCT id, NULL AS label FROM default.items
+      | WHERE id IS NOT NULL AND id NOT IN (SELECT id FROM latest)),
+      | known AS (SELECT * FROM latest UNION DISTINCT SELECT * FROM hints),
+      | missing AS (SELECT 'default' AS id, NULL AS label
+      | WHERE NOT EXISTS (SELECT 1 FROM known WHERE id = 'default')),
+      | merged AS (SELECT * FROM known UNION DISTINCT SELECT * FROM missing)
+      | SELECT id, coalesce(label, '?') AS value FROM merged SORT BY id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    meta.refreshType shouldBe RefreshTypeCode.WindowPartition
+    val plan = spark.sql(query).queryExecution.analyzed
+    ClockedCdf.admit(spark, RefreshPolicy.Auto, query, plan, meta.sourceTables) shouldBe None
+    def check(): Unit = {
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    val version = mvDataVersion(view)
+    sql("UPDATE items SET other = 42 WHERE id = 'a'")
+    check()
+    mvDataVersion(view) shouldBe version
+    sql("UPDATE items SET id = 'new' WHERE other = 3")
+    sql("UPDATE owners SET label = 'changed' WHERE revision = 2")
+    check()
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+    changes.where("id IN ('stable','a','default')").count() shouldBe 0L
+    sql("INSERT INTO owners VALUES (NULL,'blocker',1)")
+    check()
+    sql("INSERT INTO items VALUES ('hidden',9)")
+    check()
+    sql("DELETE FROM owners WHERE id IS NULL")
+    sql("INSERT INTO owners VALUES ('default','known',1)")
+    check()
+    sql("DELETE FROM owners WHERE id = 'default' OR revision = 2")
+    check()
+    checkProfile(view, "keyed_membership_partitions", 6)
+
+    def supports(q: String): Boolean =
+      KeyedMembership.plan(spark, spark.sql(q).queryExecution.analyzed, meta.sourceTables).nonEmpty
+    supports(query.replace("id IS NOT NULL AND ", "")) shouldBe false
+    val syntheticFallback = """(SELECT id FROM default.items UNION ALL
+      | SELECT 'extra' AS id WHERE NOT EXISTS (SELECT 1 FROM default.items WHERE id = 'extra')) candidates""".stripMargin
+    supports(query.replace("FROM default.items", "FROM " + syntheticFallback)) shouldBe false
+    supports(query.replace(", label ASC NULLS LAST", "")) shouldBe false
+    supports(query.replace("WHERE id = 'default'", "WHERE id = 'other'")) shouldBe false
+  }
+
+  it("keeps all latest ties through duplicate removal, invalid winners and partition rollback") {
+    val view = "latest_units"
+    sql("CREATE TABLE snapshots (id INT, part INT, stamp INT, uid INT, label STRING) USING DELTA")
+    sql("""INSERT INTO snapshots VALUES (1,1,1,1,'x'),(2,2,1,2,'a'),
+          |(3,2,1,2,' a '),(4,2,1,3,'b')""".stripMargin)
+    val query = """WITH p AS (SELECT max(part) AS part FROM default.snapshots),
+      | s AS (SELECT a.part, max(a.stamp) AS stamp FROM default.snapshots a
+      | JOIN p ON a.part = p.part GROUP BY a.part)
+      | SELECT DISTINCT t.uid, trim(t.label) AS label, t.part, t.stamp
+      | FROM default.snapshots t JOIN s ON t.part = s.part AND t.stamp = s.stamp
+      | WHERE t.uid > 0""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    meta.refreshType shouldBe RefreshTypeCode.GroupRecompute
+    def check(dml: String, unchanged: Boolean = false): Unit = {
+      val before = mvDataVersion(view)
+      sql(dml)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+      if (unchanged) mvDataVersion(view) shouldBe before
+    }
+    val version = mvDataVersion(view)
+    refreshMv(view)
+    mvDataVersion(view) shouldBe version
+    check("INSERT INTO snapshots VALUES (5,1,9,7,'old'),(6,NULL,9,7,'hidden')", unchanged = true)
+    check("DELETE FROM snapshots WHERE id = 3", unchanged = true)
+    check("UPDATE snapshots SET label = NULL WHERE id = 2")
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+    changes.where("uid = 3").count() shouldBe 0L
+    check("INSERT INTO snapshots VALUES (7,2,2,5,'winner')")
+    check("INSERT INTO snapshots VALUES (8,3,1,-1,'bad')")
+    check("INSERT INTO snapshots VALUES (9,4,NULL,9,'no match')", unchanged = true)
+    check("DELETE FROM snapshots WHERE id >= 7")
+    check("DELETE FROM snapshots")
+    checkProfile(view, "latest_distinct_snapshot", 8)
+
+    def supports(q: String): Boolean =
+      LatestDistinctSnapshot.plan(spark, spark.sql(q).queryExecution.analyzed, meta.sourceTables).nonEmpty
+    supports(query.replace("max(a.stamp)", "min(a.stamp)")) shouldBe false
+    supports(query.replace("a.part = p.part", "a.stamp = p.part")) shouldBe false
+    supports(query.replace("WHERE t.uid > 0", "WHERE s.stamp > 0")) shouldBe false
+  }
+}

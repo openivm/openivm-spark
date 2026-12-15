@@ -140,7 +140,7 @@ private[commands] object ClockedCdf {
       (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict) &&
       ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
     )
-      prepare(spark, sql, analyzed, sources)
+      prepare(spark, sql, analyzed, sources, staticKeys = policy == RefreshPolicy.IncrementalStrict)
     else None
 
   def prepare(
@@ -148,19 +148,25 @@ private[commands] object ClockedCdf {
       sql: String,
       analyzed: LogicalPlan,
       sources: Seq[String],
-      instant: Instant = Instant.now()
+      instant: Instant = Instant.now(),
+      staticKeys: Boolean = true
   ): Option[Program] = {
-    if (
-      sources.isEmpty || !analyzed.exists(_.expressions.exists(_.exists {
-        case _: CurrentTimestamp | _: CurrentDate => true
-        case _                                    => false
-      })) || SparkTimeTravelSql.hasSnapshotPin(sql)
-    ) return None
-    val now = instant.truncatedTo(ChronoUnit.MICROS)
-    val candidate = CalendarProjection
-      .plan(spark, analyzed, sources, now)
+    if (sources.isEmpty) return None
+    val timed = analyzed.exists(_.expressions.exists(_.exists {
+      case _: CurrentTimestamp | _: CurrentDate => true
+      case _                                    => false
+    }))
+    // A strict keyed plan can reuse the same pinned source and target checks.
+    // These plans need no work on a clock tick without a source commit.
+    val keyed =
+      if (!timed && staticKeys)
+        KeyedMembership.plan(spark, analyzed, sources).orElse(LatestDistinctSnapshot.plan(spark, analyzed, sources))
+      else None
+    if ((!timed && keyed.isEmpty) || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
+    val now       = instant.truncatedTo(ChronoUnit.MICROS)
+    keyed
+      .orElse(CalendarProjection.plan(spark, analyzed, sources, now))
       .orElse(InventorySnapshot.plan(spark, analyzed, sources, now))
-    candidate
       .orElse(CalendarAggregate.plan(spark, analyzed, sources, now))
       .orElse(CalendarRanking.plan(spark, analyzed, sources, now))
       .filter { p =>
