@@ -36,7 +36,9 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     |WHERE NOT x.deleted""".stripMargin
 
   it("replaces only affected event partitions across inserts, retractions, lookup duplicates and clock boundaries") {
-    sql("CREATE TABLE inventory_events(id STRING, n INT, occurred TIMESTAMP, deleted BOOLEAN, owner STRING) USING DELTA")
+    sql(
+      "CREATE TABLE inventory_events(id STRING, n INT, occurred TIMESTAMP, deleted BOOLEAN, owner STRING) USING DELTA"
+    )
     sql("CREATE TABLE inventory_owners(id STRING, tag STRING) USING DELTA")
     val future = LocalDate.now(ZoneOffset.UTC).plusDays(3)
     sql(s"""INSERT INTO inventory_events VALUES
@@ -48,17 +50,19 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
            | ('later',6,TIMESTAMP '$future 12:00:00',false,'gamma')""".stripMargin)
     sql("INSERT INTO inventory_owners VALUES ('alpha','a'),('gamma','unchanged')")
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
-    for (unsupported <- Seq(
-      query.replace("sha2(lower(trim(x.id)),256)","sha2(x.id,256)"),
-      query.replace("LEFT JOIN inventory_owners","FULL JOIN inventory_owners"),
-      query.replace("AS k, days.day","AS k, current_timestamp() AS rendered, days.day")
-    )) {
+    for (
+      unsupported <- Seq(
+        query.replace("sha2(lower(trim(x.id)),256)", "sha2(x.id,256)"),
+        query.replace("LEFT JOIN inventory_owners", "FULL JOIN inventory_owners"),
+        query.replace("AS k, days.day", "AS k, current_timestamp() AS rendered, days.day")
+      )
+    ) {
       sql(unsupported).schema.nonEmpty shouldBe true
       intercept[Exception](sql(s"CREATE MATERIALIZED VIEW unsupported_inventory $policy AS $unsupported"))
       spark.catalog.tableExists("unsupported_inventory") shouldBe false
     }
     sql(s"CREATE MATERIALIZED VIEW inventory_days $policy AS $query")
-    val table = spark.sessionState.sqlParser.parseTableIdentifier("inventory_days")
+    val table    = spark.sessionState.sqlParser.parseTableIdentifier("inventory_days")
     def metadata = MvCatalog.lookup(spark, table).get
     metadata.refreshType shouldBe RefreshTypeCode.WindowPartition
     val counts = "SELECT n, count(*) cnt FROM inventory_days GROUP BY n"
@@ -68,11 +72,14 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
       refreshMv("inventory_days")
       assertMvCorrect("inventory_days", query)
       mvDataVersion("inventory_days") shouldBe start + 1
-      val feed = spark.read.format("delta").option("readChangeFeed","true")
-        .option("startingVersion",start+1).load(mvDataLocation("inventory_days"))
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", start + 1)
+        .load(mvDataLocation("inventory_days"))
       feed.where("n = 5").count() shouldBe 0L
       refreshMv("inventory_counts")
-      assertMvCorrect("inventory_counts",counts)
+      assertMvCorrect("inventory_counts", counts)
     }
     sql("INSERT INTO inventory_events VALUES ('a',7,TIMESTAMP '2024-01-02 00:00:00',true,'alpha')")
     check()
@@ -88,21 +95,23 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
 
     // Drive the same typed update across explicit instants without sleeping or
     // changing the session clock. No source commits occur during this sequence.
-    var meta = metadata
+    var meta     = metadata
     val analyzed = sql(meta.querySql).queryExecution.analyzed
-    val schemas = meta.sourceTables.map(t => t -> spark.table(t).schema).toMap
+    val schemas  = meta.sourceTables.map(t => t -> spark.table(t).schema).toMap
     def move(to: Instant): Unit = {
-      val program = ClockedCdf.prepare(spark,meta.querySql,analyzed,meta.sourceTables,to).get
-      val update = program.refresh(spark,meta,schemas,Nil,Map.empty,insertOnly=false)
-        .collect { case u: ClockedCdf.Update => u }.get
+      val program = ClockedCdf.prepare(spark, meta.querySql, analyzed, meta.sourceTables, to).get
+      val update = program
+        .refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false)
+        .collect { case u: ClockedCdf.Update => u }
+        .get
       CommandLocalState.withDmlBypass(update.write())
       val reference = query.replace("current_timestamp()", s"timestamp_seconds(${to.getEpochSecond})")
-      assertMvCorrect("inventory_days",reference)
-      meta = meta.copy(lastVersion=mvDataVersion("inventory_days"),properties=meta.properties ++ program.state)
+      assertMvCorrect("inventory_days", reference)
+      meta = meta.copy(lastVersion = mvDataVersion("inventory_days"), properties = meta.properties ++ program.state)
     }
-    move(future.atTime(11,0).toInstant(ZoneOffset.UTC))
-    move(future.atTime(12,0).toInstant(ZoneOffset.UTC))
+    move(future.atTime(11, 0).toInstant(ZoneOffset.UTC))
+    move(future.atTime(12, 0).toInstant(ZoneOffset.UTC))
     move(future.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC))
-    move(future.atTime(11,59).toInstant(ZoneOffset.UTC))
+    move(future.atTime(11, 59).toInstant(ZoneOffset.UTC))
   }
 }
