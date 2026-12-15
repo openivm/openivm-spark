@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   And,
   Attribute,
   AttributeMap,
+  CaseWhen,
   Cast,
   Coalesce,
   EqualNullSafe,
@@ -15,7 +16,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Literal,
   PredicateHelper
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Max, MaxBy, Min}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, MaxBy, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -29,6 +30,24 @@ import scala.util.control.NonFatal
   * can only affect matching preserved keys. Include both images of key moves.
   */
 private[commands] object UnionRepairKeys extends PredicateHelper {
+  final case class Slice(keys: DataFrame, rows: DataFrame, restrict: String => DataFrame)
+
+  def windowSlices(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      changed: Set[String],
+      facts: => Seq[BoundedLeftJoinFact],
+      locked: Map[String, DataFrame],
+      cdf: String => DataFrame
+  ): Either[String, Slice] =
+    repair(spark, query, sources, changed, facts, locked, cdf, windowSlice = true) match {
+      case Left("no_common_key") if sources.size == 1 && locked.contains(sources.head) && changed == sources.toSet =>
+        val source = sources.head
+        SelfJoinWindowKeys.plan(spark, query, source, locked(source), cdf(source)).toRight("no_common_key")
+      case result => result.map { case (keys, current) => Slice(keys, current, _ => current) }
+    }
+
   def repair(
       spark: SparkSession,
       analyzed: => LogicalPlan,
@@ -82,7 +101,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         .collect {
           case (a: Attribute, b, nullSafe)
               if a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) &&
-                b.references.subsetOf(side.outputSet) =>
+                b.references.nonEmpty && b.references.subsetOf(side.outputSet) =>
             (a, b, nullSafe)
         }
     }
@@ -92,13 +111,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     // window. The SELECT can independently apply the same expression (e.g.
     // lower(trim(id))). Prove that the output is a function of the partition,
     // never that the unnormalized source column is itself a key.
-    def partitionLocal(w: Window, key: Expression): Boolean = {
-      val (term, parts) = w.child match {
-        case p: Project if windowSlice =>
-          def expand(e: Expression) = through(e, p.output, p.projectList)
-          expand(key) -> w.partitionSpec.map(expand)
-        case _ => key -> w.partitionSpec
-      }
+    def functionOf(term: Expression, parts: Seq[Expression]): Boolean = {
+      if (term.exists(_.isInstanceOf[AggregateExpression])) return false
       val known = parts.filter(e => CdfNetChangeGrouping.lossless(e.dataType))
       term
         .transformDown {
@@ -107,9 +121,18 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         .references
         .isEmpty
     }
+    def partitionLocal(w: Window, key: Expression): Boolean = {
+      val (term, parts) = w.child match {
+        case p: Project if windowSlice =>
+          def expand(e: Expression) = through(e, p.output, p.projectList)
+          expand(key) -> w.partitionSpec.map(expand)
+        case _ => key -> w.partitionSpec
+      }
+      functionOf(term, parts)
+    }
     // A changed direct fact can be bounded by its groups only if the
     // other inputs cannot change an owner outside those groups.
-    val rankedFact = upstream.nonEmpty && (sources.toSet -- upstream.keySet).size == 1 &&
+    val rankedFact = !windowSlice && upstream.nonEmpty && (sources.toSet -- upstream.keySet).size == 1 &&
       windows.nonEmpty && joins.nonEmpty && !root.exists(_.isInstanceOf[Union]) &&
       root.exists(_.isInstanceOf[Aggregate]) && (changedSources -- upstream.keySet).nonEmpty
     val changed = if (rankedFact) {
@@ -136,22 +159,58 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     // A changed lookup row can refer to an owner other than the one a fresh
     // ranking picks (ties). Include every potential owner in the current input,
     // without calculating the window. Left-side changes cover removed owners.
+    // A non-null equality lookup can only match the THEN arm when the
+    // alternative is NULL. A group MIN/MAX is one of its input values.
+    // Following the input enumerates a superset, including losing rows.
+    def candidate(e: Expression, nonNull: Boolean): Expression = e match {
+      case CaseWhen(Seq((_, value)), otherwise) if nonNull && otherwise.forall {
+            case Literal(null, _) => true
+            case _                => false
+          } =>
+        value
+      case _ => e
+    }
+
     @scala.annotation.tailrec
-    def beforeRank(node: LogicalPlan, id: Expression, key: Expression, includeImages: Boolean = false): Lookup = {
+    def beforeRank(
+        node: LogicalPlan,
+        id: Expression,
+        key: Expression,
+        includeImages: Boolean = false,
+        nonNull: Boolean = false
+    ): Lookup = {
       require(windowSlice || (id.isInstanceOf[Attribute] && key.isInstanceOf[Attribute]))
       require(id.references.nonEmpty && id.references.subsetOf(node.outputSet))
       require(key.references.nonEmpty && key.references.subsetOf(node.outputSet))
       node match {
         case n if sourceOf(n).exists(s => windowSlice || upstream.contains(s)) => Lookup(n, id, key, includeImages)
-        case a: SubqueryAlias            => beforeRank(a.child, id, key, includeImages)
-        case f: Filter                   => beforeRank(f.child, id, key, includeImages)
-        case w: Window if !includeImages => beforeRank(w.child, id, key, includeImages)
+        case a: SubqueryAlias            => beforeRank(a.child, id, key, includeImages, nonNull)
+        case f: Filter                   => beforeRank(f.child, id, key, includeImages, nonNull)
+        case w: Window if !includeImages => beforeRank(w.child, id, key, includeImages, nonNull)
+        case j: Join
+            if windowSlice && !includeImages &&
+              (j.joinType == Inner || j.joinType == LeftOuter) &&
+              id.references.subsetOf(j.left.outputSet) && key.references.subsetOf(j.left.outputSet) =>
+          beforeRank(j.left, id, key, nonNull = nonNull)
+        case a: Aggregate if windowSlice && !includeImages && a.groupingExpressions.nonEmpty =>
+          val term  = through(id, a.output, a.aggregateExpressions)
+          val value = through(key, a.output, a.aggregateExpressions)
+          require(functionOf(value, a.groupingExpressions))
+          val lookup = term match {
+            case AggregateExpression(Min(arg), Complete, false, None, _) if nonNull => arg
+            case AggregateExpression(Max(arg), Complete, false, None, _) if nonNull => arg
+            case _ =>
+              require(functionOf(term, a.groupingExpressions))
+              term
+          }
+          beforeRank(a.child, lookup, value, nonNull = nonNull)
         case p: Project =>
           beforeRank(
             p.child,
-            through(id, p.output, p.projectList),
+            candidate(through(id, p.output, p.projectList), nonNull),
             through(key, p.output, p.projectList),
-            includeImages
+            includeImages,
+            nonNull
           )
         case _ => throw new IllegalArgumentException(node.nodeName)
       }
@@ -187,17 +246,21 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               Seq(Arm(source, id, a.child.output, Some(Lookup(a.child, id, owner, includeImages = true))))
             case _ =>
               require(!childKey.exists(_.isInstanceOf[AggregateExpression]))
-              require(
-                (CdfNetChangeGrouping.lossless(childKey.dataType) && a.groupingExpressions
-                  .exists(_.semanticEquals(childKey))) ||
-                  childKey.references.forall(ref =>
-                    a.groupingExpressions.exists(_.semanticEquals(ref)) && CdfNetChangeGrouping.lossless(ref.dataType)
-                  )
-              )
+              require(functionOf(childKey, a.groupingExpressions))
               trace(a.child, childKey)
           }
         case w: Window if partitionLocal(w, key) =>
           trace(w.child, key)
+        case w: Window if windowSlice && w.child.exists(_.isInstanceOf[Aggregate]) =>
+          // Both images identify disappearing groups. A count or rank
+          // change can also affect surviving peers of the same partition.
+          // Trace its partition key as well, then find those peers before
+          // the grouping and joins. No hash-injectivity assumption.
+          val id  = w.partitionSpec.find(e => e.references.nonEmpty && CdfNetChangeGrouping.lossless(e.dataType)).get
+          val all = beforeRank(w.child, id, key)
+          trace(w.child, key) ++ trace(w.child, id).map { arm =>
+            arm.copy(lookup = Some(all.copy(previous = arm.lookup)))
+          }
         case w: Window if windowSlice =>
           // A winner can move to a different parent group. Include all
           // current candidates plus both images of changes to the partition.
@@ -241,7 +304,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               require(windowSlice || (pairs.size == 1 && ((joinedGroup && j.joinType == Inner) || rankedLookup)))
               val (id, foreign, nullSafe) = pairs.head
               val lookup =
-                if (rankedLookup || (windowSlice && owner.exists(_.isInstanceOf[Window]))) beforeRank(owner, id, key)
+                if (rankedLookup || (windowSlice && owner.exists(_.isInstanceOf[Window])))
+                  beforeRank(owner, id, key, nonNull = windowSlice && !nullSafe)
                 else Lookup(owner, id, key)
               trace(other, foreign).map { arm =>
                 require(windowSlice || arm.lookup.isEmpty)

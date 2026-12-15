@@ -10690,28 +10690,29 @@ case class RefreshMaterializedViewCommand(
                   meta.lastVersion < 0L || changedInputs.isEmpty || changedInputs.size != changeBatches.size ||
                   !cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable))
                 ) return false
+                lazy val query =
+                  if (meta.usesBackingDataTable)
+                    meta.properties
+                      .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+                      .map(analyzeForRepair)
+                      .getOrElse(signedPlan)
+                  else signedPlan
                 val repair = profile.timeStep("window_slice_analysis") {
-                  UnionRepairKeys.repair(
+                  UnionRepairKeys.windowSlices(
                     spark,
-                    if (meta.usesBackingDataTable)
-                      meta.properties
-                        .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
-                        .map(analyzeForRepair)
-                        .getOrElse(signedPlan)
-                    else signedPlan,
+                    query,
                     meta.sourceTables,
                     changedInputs.keySet,
                     unlockedInputs.map { case (s, id) => bindInput(s, id) },
                     lockedInputs,
-                    changedRows,
-                    windowSlice = true
+                    changedRows
                   )
                 }
                 repair match {
                   case Left(reason) =>
                     profile.appendStep("window_slice", s"rejected=$reason", 0L)
                     false
-                  case Right((keys, current)) =>
+                  case Right(UnionRepairKeys.Slice(keys, current, restrict)) =>
                     val target = sqlIdent(mergeTargetId)
                     if (!UnionRepairKeys.matches(keys, current, spark.table(target).schema)) {
                       profile.appendStep("window_slice", "rejected=target_schema", 0L)
@@ -10721,7 +10722,9 @@ case class RefreshMaterializedViewCommand(
                     withPlanTimeBroadcastDisabled {
                       predicate match {
                         case Some(filter) =>
-                          profile.timeStep("window_slice_replace") { overwriteKeySlice(current, filter) }
+                          profile.timeStep("window_slice_replace") {
+                            if (filter != "false") overwriteKeySlice(restrict(filter), filter)
+                          }
                         case None =>
                           profile.timeStep("window_slice_merge") {
                             WindowActiveKeys.replaceKeys(target, keys, UnionRepairKeys.restrict(current, keys))
