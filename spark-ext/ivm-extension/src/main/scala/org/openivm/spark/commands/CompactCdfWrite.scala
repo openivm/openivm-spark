@@ -8,6 +8,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   PredicateHelper,
   SubqueryExpression
 }
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.LeftSemi
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -109,7 +110,22 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
       .save(path)
 
-  def apply(rows: DataFrame)(observe: Int => Unit): DataFrame = try {
+  // A grouped UNION can implement DISTINCT over the physical columns before
+  // a lossy public projection. Keep every comparison on those same columns.
+  // Never reorder an aggregate function, a window or a join here.
+  private def compactDistinct(plan: LogicalPlan): Option[LogicalPlan] = {
+    if (plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join])) return None
+    plan.collect { case a: Aggregate => a } match {
+      case Seq(group)
+          if group.groupingExpressions.nonEmpty && group.child.exists(_.isInstanceOf[Union]) &&
+            group.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
+            !group.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression])) =>
+        Some(plan.transformUp { case a: Aggregate => a.copy(child = Repartition(1, shuffle = false, a.child)) })
+      case _ => None
+    }
+  }
+
+  def apply(rows: DataFrame, compactUnion: Option[Long => Unit] = None)(observe: Int => Unit): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     val cost  = conf.filesOpenCostInBytes
@@ -130,8 +146,15 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val writers = ((bytes + cost - 1) / cost).max(1)
     if (writers >= conf.numShufflePartitions || bytes > conf.filesMaxPartitionBytes) rows
     else {
+      val grouped = compactUnion.filter(_ => writers == 1).flatMap { record =>
+        compactDistinct(root).map { local =>
+          val result = StreamingDatasetAccess.ofRows(spark, local)
+          record(bytes.toLong)
+          result
+        }
+      }
       observe(writers.toInt)
-      rows.coalesce(writers.toInt)
+      grouped.getOrElse(rows).coalesce(writers.toInt)
     }
   } catch { case NonFatal(_) => rows }
 

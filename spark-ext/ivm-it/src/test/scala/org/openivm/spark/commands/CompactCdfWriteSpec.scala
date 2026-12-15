@@ -10,6 +10,48 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     FeatureGate.ProfileRefreshKey                       -> "true",
     "spark.openivm.refresh.windowSnapshotCache.enabled" -> "true"
   )
+  it("coalesces a bounded UNION before exact duplicate elimination on key repairs only") {
+    sql("CREATE TABLE dup_a(k INT, tag STRING) USING DELTA")
+    sql("CREATE TABLE dup_b(k INT, tag STRING) USING DELTA")
+    sql("INSERT INTO dup_a VALUES (1,'a'),(2,'b'),(NULL,'c'),(2,'b')")
+    sql("INSERT INTO dup_b VALUES (1,'a'),(3,NULL),(NULL,'c')")
+    val union = "(SELECT * FROM dup_a UNION ALL SELECT * FROM dup_b) u"
+    val q     = s"SELECT k,tag FROM $union GROUP BY k,tag"
+    var bytes = Option.empty[Long]
+    def hinted(query: String) = {
+      bytes = None
+      CompactCdfWrite(sql(query), Some(n => bytes = Some(n)))(_ => ())
+    }
+    val actual = hinted(q)
+    val measured = Seq("dup_a", "dup_b").forall(name =>
+      DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined
+    )
+    bytes.isDefined shouldBe measured
+    val hasLocalGroup = actual.queryExecution.analyzed.exists {
+      case a: org.apache.spark.sql.catalyst.plans.logical.Aggregate =>
+        a.child.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Repartition]
+      case _ => false
+    }
+    hasLocalGroup shouldBe measured
+    actual.collect().toSeq should contain theSameElementsAs sql(q).collect().toSeq
+    Seq(
+      s"SELECT k, sum(k) FROM $union GROUP BY k",
+      s"SELECT CAST(k AS DOUBLE) v FROM $union GROUP BY CAST(k AS DOUBLE)",
+      "SELECT k FROM dup_a GROUP BY k"
+    ).foreach { negative =>
+      hinted(negative)
+      bytes shouldBe None
+    }
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      spark.conf.set(option, "1")
+      hinted(q)
+      bytes shouldBe None
+    } finally spark.conf.set(option, saved)
+    spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
+
   it("budgets small grouped and ranked writes without changing shuffle or partition columns") {
     sql("CREATE TABLE recent(k INT, t INT, region STRING) USING DELTA")
     sql("CREATE TABLE terminal(k INT, t INT, region STRING) USING DELTA")
