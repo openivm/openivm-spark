@@ -163,7 +163,7 @@ private[commands] object ClockedCdf {
         KeyedMembership.plan(spark, analyzed, sources).orElse(LatestDistinctSnapshot.plan(spark, analyzed, sources))
       else None
     if ((!timed && keyed.isEmpty) || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
-    val now       = instant.truncatedTo(ChronoUnit.MICROS)
+    val now = instant.truncatedTo(ChronoUnit.MICROS)
     keyed
       .orElse(CalendarProjection.plan(spark, analyzed, sources, now))
       .orElse(InventorySnapshot.plan(spark, analyzed, sources, now))

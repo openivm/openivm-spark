@@ -65,7 +65,7 @@ private[commands] object CalendarProjection {
         })
     }
 
-    val frozen: LogicalPlan = at(today)
+    val frozen: LogicalPlan               = at(today)
     def freeze(e: Expression): Expression = onDay(e, today)
 
     def signedChanges(input: Inputs): Option[DataFrame] = {
