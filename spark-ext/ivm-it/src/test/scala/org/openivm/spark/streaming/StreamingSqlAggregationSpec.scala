@@ -9,7 +9,7 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
     it("reuses deterministic normalization across stream projections without changing nulls or aliases") {
       val source = "strsql_agg_normalized"
       createDeltaSource(source, "id INT, part STRING")
-      val norm = "regexp_replace(lower(part), '/+', '/')"
+      val norm = "regexp_replace(regexp_replace(lower(part), '/+', '/'), '/$', '')"
       val rule = new org.openivm.spark.optimizer.ReuseStreamProjection(spark)
       def query(frame: org.apache.spark.sql.DataFrame) = frame
         .selectExpr("*", s"$norm AS normalized")
@@ -25,13 +25,17 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
       assert(rule(optimized) == optimized)
       def replacements(plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan) =
         plan.expressions.flatMap(_.collect { case e: org.apache.spark.sql.catalyst.expressions.RegExpReplace => e })
-      assert(replacements(stream).size == 2)
+      assert(replacements(stream).size == 3)
       assert(replacements(optimized).size == 1)
+      assert(replacements(optimized.children.head).size == 1)
       val batch = query(spark.table(source)).queryExecution.analyzed
       assert(rule(batch) == batch)
 
       val target = "strsql_agg_normalized_out"
-      insertRows(source, "(1, 'A///B'), (2, NULL), (3, ''), (4, 'Å///C')")
+      insertRows(
+        source,
+        "(1, 'A///B'), (2, NULL), (3, ''), (4, 'Å///C//'), (5, '///'), (6, 'z//\\r\\n'), (7, '/a/🙂/c/')"
+      )
       createStreamingSqlToCompletion(s"""CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow') AS
            |SELECT normalized, CASE WHEN normalized = '' THEN NULL ELSE $norm END AS label,
            |       regexp_replace(lower(part), '/+', '-') AS other
