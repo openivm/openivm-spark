@@ -35,6 +35,17 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             build(spark, exposed, sources, now, staticKeys = true)
           else None
         }
+      // In a dimension chain a projected digest can identify an affected
+      // group without identifying a unique row. The key proof below covers
+      // every join input and repair replaces the whole group, including ties.
+      case p: Project if p.projectList.exists {
+            case Alias(_: Md5, _) => true
+            case _                => false
+          } =>
+        val joins = p.collect { case j: Join => j }
+        if (joins.size > 1 && joins.forall(_.joinType == LeftOuter))
+          build(spark, p, sources, now, staticKeys = true)
+        else None
       case plan if plan.exists(_.isInstanceOf[Window]) && plan.exists(_.isInstanceOf[Union]) =>
         // A grouped window over joined UNION ALL arms can reuse the same
         // per-partition repair when each branch exposes a common output key.
@@ -158,6 +169,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
       else if (frozen.isInstanceOf[Union]) "union_partition_repair"
+      else if (
+        frozen.exists {
+          case j: Join => j.joinType == LeftOuter
+          case _       => false
+        }
+      ) "digest_key_repair"
       else "membership_key_repair"
     private val ranked               = frozen.exists(_.isInstanceOf[Window])
     val refreshType                  = if (ranked) RefreshTypeCode.WindowPartition else RefreshTypeCode.GroupRecompute

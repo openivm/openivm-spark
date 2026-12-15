@@ -18,6 +18,47 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     steps should not contain "execute_full_refresh_writer"
   }
 
+  it("repairs every matching row in a digest group when chained left lookups change") {
+    val view = "digest_lookup_mv"
+    sql("CREATE TABLE fact (id STRING, sub STRING, code INT) USING DELTA")
+    sql("CREATE TABLE owner (sub STRING, id INT) USING DELTA")
+    sql("CREATE TABLE mapping (id INT, label STRING) USING DELTA")
+    sql("INSERT INTO fact VALUES ('a','S',9),('A','s',8),('a','S',9),(NULL,NULL,3),('held','z',7)")
+    sql("INSERT INTO owner VALUES ('s',1),('z',4),(NULL,3)")
+    sql("INSERT INTO mapping VALUES (1,'one'),(3,'three'),(4,'four'),(9,'nine')")
+    val query = """SELECT md5(lower(f.id)) AS digest, f.code, b.label AS mapped, c.label AS direct
+       | FROM fact f
+       | LEFT JOIN owner d ON lower(f.sub) <=> d.sub
+       | LEFT JOIN mapping b ON d.id = b.id
+       | LEFT JOIN mapping c ON f.code = c.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    meta.properties.contains(ClockedCdf.Property) shouldBe true
+    val plan = sql(query).queryExecution.analyzed
+    ClockedCdf.admit(spark, RefreshPolicy.Auto, query, plan, meta.sourceTables) shouldBe None
+    val version = mvDataVersion(view)
+    def check(): Unit = {
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    sql("INSERT INTO mapping VALUES (1,'another'),(3,'three'),(8,'eight')")
+    check()
+    sql("UPDATE owner SET id = 2 WHERE sub = 's'")
+    sql("DELETE FROM mapping WHERE id = 1")
+    sql("INSERT INTO mapping VALUES (2,'two')")
+    check()
+    sql("DELETE FROM owner WHERE sub IS NULL")
+    sql("UPDATE fact SET id = 'moved' WHERE code = 8")
+    check()
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+    changes.where("digest = md5('held')").count() shouldBe 0L
+    checkProfile(view, "digest_key_repair", 3)
+  }
+
   it("uses both change images for projected existence checks without multiplying facts") {
     val view = "projected_membership_mv"
     sql("CREATE TABLE events (id STRING, a INT, b INT) USING DELTA")

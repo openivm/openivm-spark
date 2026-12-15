@@ -354,12 +354,13 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
                 if (rankedLookup || (windowSlice && owner.exists(_.isInstanceOf[Window])))
                   beforeRank(owner, id, key, nonNull = windowSlice && !nullSafe)
                 else {
-                  // A membership test only adds a boolean. Probing a later
-                  // foreign key need not evaluate unrelated earlier tests.
+                  // Prior LEFT JOINs can repeat preserved rows, but never
+                  // remove them. DISTINCT on the final keys discards those
+                  // copies. Keep a bridge if either expression reads it.
                   @scala.annotation.tailrec
                   def required(node: LogicalPlan): LogicalPlan = node match {
                     case prev: Join
-                        if prev.joinType.isInstanceOf[ExistenceJoin] &&
+                        if (prev.joinType.isInstanceOf[ExistenceJoin] || prev.joinType == LeftOuter) &&
                           (id.references ++ key.references).subsetOf(prev.left.outputSet) =>
                       required(prev.left)
                     case other => other
