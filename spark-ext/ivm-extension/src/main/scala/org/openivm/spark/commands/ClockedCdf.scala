@@ -33,7 +33,8 @@ private[commands] object ClockedCdf {
       pinned: CdfCreateSnapshots.Captured,
       batches: Seq[CdfChangeBatch],
       read: CdfChangeBatch => DataFrame,
-      insertOnly: Boolean
+      insertOnly: Boolean,
+      writeSlice: SliceWriter
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
     def target: String = {
@@ -41,6 +42,8 @@ private[commands] object ClockedCdf {
       sqlIdent(if (meta.usesBackingDataTable) dataTableId(meta.name) else meta.name)
     }
   }
+
+  type SliceWriter = (DataFrame, String => DataFrame) => Boolean
 
   sealed trait Result
   case object Unchanged                                    extends Result
@@ -74,7 +77,8 @@ private[commands] object ClockedCdf {
         schemas: Map[String, StructType],
         batches: Seq[CdfChangeBatch],
         appends: Map[String, CdfChangeAvailability.ProvenAppend],
-        insertOnly: => Boolean
+        insertOnly: => Boolean,
+        writeSlice: SliceWriter = (_, _) => false
     ): Option[Result] = Try {
       val last    = previous(meta.properties)
       val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen)
@@ -125,7 +129,7 @@ private[commands] object ClockedCdf {
         )
       }
       if (batches.isEmpty && plan.unchanged(last)) Some(Unchanged)
-      else plan.changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly))
+      else plan.changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly, writeSlice))
     }.toOption.flatten
   }
 

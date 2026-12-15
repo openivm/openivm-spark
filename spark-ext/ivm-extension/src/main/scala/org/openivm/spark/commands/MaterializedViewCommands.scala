@@ -7716,13 +7716,19 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
       if (clocked && !initializingPolicy) {
+        def writeSlice(keys: DataFrame, rows: String => DataFrame): Boolean =
+          hashedKeyPredicate(keys).exists { filter =>
+            if (filter != "false")
+              profile.timeStep("clocked_slice_replace") { overwriteKeySlice(rows(filter), filter) }
+            true
+          }
         val result =
           if (
             cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.size == changeBatches.size &&
             (checkedUnionAppends.nonEmpty || !replaceBatch)
           )
             clockedProgram.flatMap(
-              _.refresh(spark, meta, freshSchemas, cdfChangeBatches, checkedUnionAppends, batchInsertOnly)
+              _.refresh(spark, meta, freshSchemas, cdfChangeBatches, checkedUnionAppends, batchInsertOnly, writeSlice)
             )
           else None
         result match {
