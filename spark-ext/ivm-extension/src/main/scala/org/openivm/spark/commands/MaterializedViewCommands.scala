@@ -7939,8 +7939,8 @@ case class RefreshMaterializedViewCommand(
         !batchInsertOnly && cdfAppendAllowed && wrapperResets.isEmpty && meta.lastVersion >= 0L
       ) {
         val batch = cdfChangeBatches.head
-        val net = profile.timeStep("projection_cdf_analysis") {
-          NetProjection.changes(
+        val signed = profile.timeStep("projection_cdf_analysis") {
+          NetProjection.signedChanges(
             spark,
             signedPlan,
             batch.baseTable,
@@ -7948,7 +7948,7 @@ case class RefreshMaterializedViewCommand(
             changedRows(batch.baseTable)
           )
         }
-        if (net.nonEmpty)
+        if (signed.nonEmpty)
           return applyBoundedCdf(cdfChangeBatches, "projection_cdf_net") {
             def snapshot = for {
               input <- resolvedCdf.get(batch.baseTable)
@@ -7962,12 +7962,25 @@ case class RefreshMaterializedViewCommand(
               profile.appendStep("signed_projection_snapshot", "", 0L)
               current
             }
-            NetProjection.write(net.get, sqlIdent(name), meta.location, meta.lastVersion, snapshot) { (keys, size) =>
-              if (size > MaxHashedRepairKeys) None
-              else
-                hashedKeyPredicate(keys).map { filter =>
-                  profile.appendStep("signed_projection_replace", "", 0L)
-                  filter
+            CompactCdfWrite.priorState(signed.get, meta, provenTerminal) match {
+              case Some(old) =>
+                profile.timeStep("terminal_projection_fold") {
+                  CompactCdfWrite.publish(NetProjection.replacement(old, signed.get), meta.location)
+                }
+              case None =>
+                NetProjection.write(
+                  NetProjection.consolidated(signed.get),
+                  sqlIdent(name),
+                  meta.location,
+                  meta.lastVersion,
+                  snapshot
+                ) { (keys, size) =>
+                  if (size > MaxHashedRepairKeys) None
+                  else
+                    hashedKeyPredicate(keys).map { filter =>
+                      profile.appendStep("signed_projection_replace", "", 0L)
+                      filter
+                    }
                 }
             }
           }

@@ -13,6 +13,8 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 
+import org.openivm.spark.common.{ChangeFeedStatistics, DeltaCommitClassifier, DeltaTableVersion, MvMetadata}
+
 import scala.util.control.NonFatal
 
 /** Keep small, shuffled MV writes from creating a file per reducer. Budget
@@ -20,6 +22,43 @@ import scala.util.control.NonFatal
   * Leave the exchanges, state partitions and Delta partition columns alone.
   */
 private[commands] object CompactCdfWrite extends PredicateHelper {
+  // A row-local signed projection cannot multiply the input rows. When
+  // both the old result and its change feed fit in the cost of opening one
+  // file, read that result once instead of deleting and reinserting buckets.
+  // Never do this in the middle of a cascade: its CDF would include every row.
+  def priorState(delta: DataFrame, meta: MvMetadata, terminal: => Boolean): Option[DataFrame] = try {
+    val spark = delta.sparkSession
+    val conf  = spark.sessionState.conf
+    if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1) return None
+    val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+    for {
+      bytes <- delta.queryExecution.analyzed.collectLeaves() match {
+        case Seq(r: LogicalRelation) if r.relation.isInstanceOf[ChangeFeedStatistics.SizedChangeFeed] =>
+          Some(r.relation.sizeInBytes)
+        case _ => None
+      }
+      if bytes > 0L && bytes <= budget
+      log <- DeltaTableVersion.deltaLogOption(spark, meta.location)
+      head = log.update()
+      if head.version == meta.lastVersion && meta.properties
+        .get(MvMetadata.TargetDeltaTableIdKey)
+        .contains(head.metadata.id)
+      crc <- head.checksumOpt
+      if crc.tableSizeBytes >= 0L && crc.tableSizeBytes <= budget - bytes && terminal
+      old = StatementClockProjection.previousRows(spark, meta)
+    } yield LockedDeltaScan.pinned(old, meta.lastVersion)
+  } catch { case NonFatal(_) => None }
+
+  def publish(rows: DataFrame, path: String): Unit =
+    rows
+      .coalesce(1)
+      .write
+      .format("delta")
+      .mode("overwrite")
+      .option("replaceWhere", "true")
+      .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+      .save(path)
+
   def apply(rows: DataFrame)(observe: Int => Unit): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf

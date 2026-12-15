@@ -145,3 +145,48 @@ class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with 
       .count(r => r.viewName.endsWith("labels") && r.stepName == "projection_cdf_net") shouldBe 4
   }
 }
+
+class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projection") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey   -> "true",
+    AppendOnlyProjection.EnabledKey -> "true",
+    "spark.sql.shuffle.partitions"  -> "4"
+  )
+
+  it("folds signed changes into a small terminal bag until a downstream consumer is created") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE deliveries(id INT, k STRING, d DOUBLE) USING DELTA")
+    sql("""INSERT INTO deliveries VALUES (1,NULL,1D),(2,NULL,1D),(3,'x',CAST('-0.0' AS DOUBLE)),
+      | (4,'x',CAST('0.0' AS DOUBLE)),(5,'a',NULL),(6,'A',NULL)""".stripMargin)
+    val query = "SELECT lower(k) label, d FROM deliveries"
+    sql(s"CREATE MATERIALIZED VIEW labels $policy AS $query")
+    val path = mvDataLocation("labels")
+    val log  = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, path).get
+    def folds = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("labels") && r.stepName == "terminal_projection_fold")
+    def check(dml: String): Unit = {
+      sql(dml)
+      refreshMv("labels")
+      assertMvCorrect("labels", query)
+    }
+    val checksum = log.update().checksumOpt.isDefined
+    check("DELETE FROM deliveries WHERE id=2")
+    if (spark.version.startsWith("4.")) assert(checksum)
+    if (checksum) folds shouldBe 1
+    val zeros = spark
+      .sql("SELECT d FROM labels WHERE label='x'")
+      .collect()
+      .map(row => java.lang.Double.doubleToRawLongBits(row.getDouble(0)))
+    zeros.toSeq should contain theSameElementsAs Seq(Long.MinValue, 0L)
+    check("UPDATE deliveries SET k=upper(k) WHERE id=5")
+    check("UPDATE deliveries SET k='X', d=NULL WHERE id IN (1,6)")
+    val before = folds
+    val child  = "SELECT label, COUNT(*) n FROM labels GROUP BY label"
+    sql(s"CREATE MATERIALIZED VIEW counts $policy AS $child")
+    check("DELETE FROM deliveries WHERE id=3")
+    refreshMv("counts")
+    folds shouldBe before
+    assertMvCorrect("counts", child)
+  }
+}

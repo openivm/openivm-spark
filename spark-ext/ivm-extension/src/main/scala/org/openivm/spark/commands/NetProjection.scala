@@ -63,7 +63,7 @@ private[commands] object NetProjection {
     else net.select((fields.map(f => col(quote(f.name))) :+ col(SignColumn)): _*)
   }
 
-  def changes(
+  def signedChanges(
       spark: SparkSession,
       query: => LogicalPlan,
       source: String,
@@ -77,7 +77,7 @@ private[commands] object NetProjection {
       target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType)
     )
       None
-    else signed(spark, plan, Seq(source), _ => read, CdfNetChangeGrouping.supports).map(consolidated)
+    else signed(spark, plan, Seq(source), _ => read, CdfNetChangeGrouping.supports)
   } catch { case NonFatal(_) => None }
 
   // Spark's EXCEPT ALL generator. Avoid materializing an array of row indices.
@@ -87,6 +87,17 @@ private[commands] object NetProjection {
     val generator = ReplicateRows(Cast(input.output.last, LongType) +: fields)
     val output    = Generate(generator, input.output.indices, outer = false, None, fields.map(_.newInstance()), input)
     StreamingDatasetAccess.ofRows(rows.sparkSession, output)
+  }
+
+  def replacement(current: DataFrame, changes: DataFrame): DataFrame = {
+    val weight = col(SignColumn)
+    val next   = consolidated(current.withColumn(SignColumn, lit(1L)).unionByName(changes))
+    expand(
+      next.where(
+        when(weight > 0 && weight <= Long.MaxValue, lit(true))
+          .otherwise(raise_error(lit("Invalid signed projection multiplicity")))
+      )
+    )
   }
 
   def write(
@@ -115,22 +126,13 @@ private[commands] object NetProjection {
             old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
           old.as("t").join(keys.as("d"), matches, "left_semi")
         }
-        def replacement(current: DataFrame): DataFrame = {
-          val next = consolidated(current.withColumn(SignColumn, lit(1L)).unionByName(net))
-          expand(
-            next.where(
-              when(weight > 0 && weight <= Long.MaxValue, lit(true))
-                .otherwise(raise_error(lit("Invalid signed projection multiplicity")))
-            )
-          )
-        }
         bounded(net.drop(SignColumn), stats.getLong(2)) match {
           case Some(filter) =>
             // A locked parent already stores the new bag. Restrict its
             // projection to the very same buckets as the overwrite, including
             // collisions. This avoids regrouping the old target plus the net.
             projectedSnapshot
-              .fold(replacement(old.where(filter)))(_.where(filter))
+              .fold(replacement(old.where(filter), net))(_.where(filter))
               .write
               .format("delta")
               .mode("overwrite")
@@ -142,7 +144,7 @@ private[commands] object NetProjection {
             // the affected SQL groups, with multiplicities computed by bits.
             val keys    = net.drop(SignColumn).distinct()
             val current = affected(keys)
-            WindowActiveKeys.replaceKeys(target, keys, replacement(current))
+            WindowActiveKeys.replaceKeys(target, keys, replacement(current, net))
           case None =>
             // Wide change sets stay relational.
             val neg       = net.filter(weight < 0).withColumn(SignColumn, -weight)
