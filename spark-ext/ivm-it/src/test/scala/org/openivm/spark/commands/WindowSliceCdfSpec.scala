@@ -6,6 +6,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                               -> "true",
+    FeatureGate.WindowSnapshotCacheEnabledKey                   -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
   it("uses the empty feed of an offset-only commit while repairing the other input") {
