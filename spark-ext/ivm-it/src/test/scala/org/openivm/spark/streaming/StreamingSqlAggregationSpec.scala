@@ -132,9 +132,12 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
         "(1, TIMESTAMP '2024-01-01 00:01:00', 'a', 'old'), " +
           "(2, TIMESTAMP '2024-01-01 00:01:00', 'a', NULL), " +
           "(3, TIMESTAMP '2024-01-01 00:02:00', NULL, 'b'), " +
-          "(4, TIMESTAMP '2024-01-01 01:00:00', 'a', 'next')"
+          "(4, TIMESTAMP '2024-01-01 01:00:00', 'a', 'next'), " +
+          "(9, TIMESTAMP '2024-01-01 01:00:00', 'b', 'held')"
       )
-      val direct = new java.util.concurrent.CountDownLatch(1)
+      val direct            = new java.util.concurrent.CountDownLatch(1)
+      val emptyRestore      = new java.util.concurrent.CountDownLatch(1)
+      val mergeAfterRestore = new java.util.concurrent.CountDownLatch(1)
       val listener = new org.apache.spark.scheduler.SparkListener {
         override def onOtherEvent(event: org.apache.spark.scheduler.SparkListenerEvent): Unit = event match {
           case start: org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart =>
@@ -142,6 +145,10 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
               def state(child: org.apache.spark.sql.execution.SparkPlanInfo): Boolean =
                 child.nodeName == "StateStoreSave" || (child.nodeName == "InputAdapter" && child.children.exists(state))
               if (node.nodeName == "Project" && node.children.exists(state)) direct.countDown()
+              if (node.nodeName == "StateStoreSave") {
+                if (node.children.exists(_.nodeName == "StateStoreRestore")) emptyRestore.countDown()
+                if (node.children.exists(_.nodeName == "SortAggregate")) mergeAfterRestore.countDown()
+              }
               node.children.foreach(visit)
             }
             visit(start.sparkPlanInfo)
@@ -159,16 +166,23 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
       try {
         createStreamingSqlToCompletion(statement)
         assert(direct.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        assert(emptyRestore.await(10, java.util.concurrent.TimeUnit.SECONDS))
         val first = "SELECT * FROM VALUES ('a',2,CAST(NULL AS STRING)), (NULL,3,'b') AS t(part,id,payload)"
         assertFramesBagEqual(spark.table(target), spark.sql(first))
         // Reopen the checkpoint. A late observation cannot replace a closed winner.
         insertRows(
           source,
           "(5,TIMESTAMP '2024-01-01 00:04:00','a','late'), " +
-            "(6,TIMESTAMP '2024-01-01 02:00:00','z','advance')"
+            "(6,TIMESTAMP '2024-01-01 02:00:00','z','advance'), " +
+            "(7,TIMESTAMP '2024-01-01 01:02:00','a','update'), " +
+            "(8,TIMESTAMP '2024-01-01 01:00:00','b','loses')"
         )
         createStreamingSqlToCompletion(statement)
-        assertFramesBagEqual(spark.table(target), spark.sql(first + " UNION ALL SELECT 'a',4,'next'"))
+        assert(mergeAfterRestore.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        assertFramesBagEqual(
+          spark.table(target),
+          spark.sql(first + " UNION ALL SELECT 'a',7,'update' UNION ALL SELECT 'b',9,'held'")
+        )
       } finally spark.sparkContext.removeSparkListener(listener)
     }
 

@@ -2,7 +2,7 @@ package org.openivm.spark.streaming
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
-import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, MaxBy}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, MaxBy, PartialMerge}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.{ColumnarRule, ProjectExec, SortExec, SparkPlan}
 import org.apache.spark.sql.execution.aggregate.SortAggregateExec
@@ -27,6 +27,33 @@ private[spark] final class StreamWinnerOutput(session: SparkSession) extends Col
   private def exact(dataType: DataType): Boolean = dataType match {
     case t: StructType => t.fields.forall(f => exact(f.dataType))
     case _             => CdfNetChangeGrouping.lossless(dataType)
+  }
+
+  // At version zero the restore has no previous buffer to join to
+  // the single partial winner per key. Keep the restore and state writer,
+  // but do not sort and merge that same buffer a second time.
+  private def initialWinner(store: SparkPlan, keys: Seq[Attribute]): SparkPlan = {
+    def sameMerge(a: SortAggregateExec): Boolean =
+      a.isStreaming && a.groupingExpressions == keys && a.initialInputBufferOffset == keys.size &&
+        a.output == store.output && a.resultExpressions == a.output && a.aggregateExpressions.size == 1 &&
+        a.aggregateExpressions.forall { e =>
+          e.mode == PartialMerge && !e.isDistinct && e.filter.isEmpty && (e.aggregateFunction match {
+            case m: MaxBy => !m.right.nullable
+            case _        => false
+          })
+        }
+    store.mapChildren {
+      case merge: SortAggregateExec if sameMerge(merge) =>
+        val prior = for {
+          s <- Option(merge.child).collect { case sort: SortExec if !sort.global => sort }
+          restore = s.child
+          input <- StreamingPlanCompatibility.initialRestore(restore, keys)
+          first <- Option(input).collect { case a: SortAggregateExec if sameMerge(a) => a }
+          if restore.output == merge.output && first.output == restore.output
+        } yield restore
+        prior.getOrElse(merge)
+      case other => other
+    }
   }
 
   private def finalizeWinner(a: SortAggregateExec): Option[ProjectExec] = for {
@@ -56,7 +83,7 @@ private[spark] final class StreamWinnerOutput(session: SparkSession) extends Col
         )
       case _ => None
     }
-    result = ProjectExec(Seq(output), store)
+    result = ProjectExec(Seq(output), initialWinner(store, keys))
     if result.schema == a.schema
   } yield result
 }
