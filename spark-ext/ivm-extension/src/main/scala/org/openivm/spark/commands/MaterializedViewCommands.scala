@@ -5273,7 +5273,9 @@ case class RefreshMaterializedViewCommand(
         RefreshProfile.timeActiveStep("state_backup") {
           OpenIvmStateSync.backupForCommand(spark)
         }
-        OpenIvmGarbageCollector.collect(spark, garbage)
+        RefreshProfile.timeObservedActiveStep("gc_collect") {
+          OpenIvmGarbageCollector.collect(spark, garbage)
+        }
       }
       commandCompleted = true
       expectedQueryHash match {
@@ -12174,6 +12176,7 @@ case class RefreshMaterializedViewCommand(
           )
         } finally {
           // A later reader of a kept view delta (a downstream cascade) reopens its log from disk.
+          val cleanupStart = System.nanoTime()
           forgetDeltaLog(viewDeltaPath)
           sourceSnapshotTempViews.foreach { tempName =>
             try spark.catalog.dropTempView(tempName)
@@ -12229,6 +12232,7 @@ case class RefreshMaterializedViewCommand(
           // try-body returns). A second flush is required so those rows land
           // in RocksDB before SHOW OPENIVM QUERY LOG observes the lifecycle.
           sqlLog.flush()
+          profile.appendStep("release_refresh_inputs", "", (System.nanoTime() - cleanupStart) / 1000000L)
         }
       }
 
@@ -12256,7 +12260,7 @@ case class RefreshMaterializedViewCommand(
     } finally {
       try {
         if (!endEmitted) profile.persist()
-      } finally sqlLog.prepareFinish(queryLogOutcome)
+      } finally profile.timeStep("prepare_query_log") { sqlLog.prepareFinish(queryLogOutcome) }
     }
   }
 
