@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DateType, TimestampType}
@@ -22,6 +22,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
 
   private def at(e: Expression, day: Int): Expression =
     e.transform { case _: CurrentDate => Literal(day, DateType) }
+
+  private def joinedGroups(plan: LogicalPlan): Boolean =
+    plan.exists {
+      case j: Join => j.joinType == FullOuter || j.joinType == Cross
+      case _       => false
+    } && plan.exists(_.isInstanceOf[Aggregate]) && !plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union])
 
   // Strict plans can share the same source pinning and partition repair
   // without a clock when their keys cover all input occurrences.
@@ -46,6 +52,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         if (joins.size > 1 && joins.forall(_.joinType == LeftOuter))
           build(spark, p, sources, now, staticKeys = true)
         else None
+      // A grouped join can expose the same key on both sides of a
+      // full outer join or attach a constant parameter row. The key
+      // tracer must prove every branch after inlining CTEs.
+      case plan if sources.size >= 2 && joinedGroups(plan) =>
+        build(spark, plan, sources, now, staticKeys = true)
       case plan if plan.exists(_.isInstanceOf[Window]) && plan.exists(_.isInstanceOf[Union]) =>
         // A grouped window over joined UNION ALL arms can reuse the same
         // per-partition repair when each branch exposes a common output key.
@@ -179,6 +190,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       if (grid.nonEmpty) "calendar_grid_repair"
       else if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
+      else if (joinedGroups(frozen)) "scoped_group_repair"
       else if (frozen.isInstanceOf[Union]) "union_partition_repair"
       else if (
         frozen.exists {

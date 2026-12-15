@@ -21,6 +21,46 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     assertMvCorrect(name, query.replace("current_date()", "date_add(current_date(),1)"))
   }
 
+  it("propagates signed group changes through a full outer join and a constant parameter row") {
+    sql("CREATE TABLE expected_keys(k STRING, id INT) USING DELTA")
+    sql("CREATE TABLE observed_keys(k STRING, id INT) USING DELTA")
+    sql("INSERT INTO expected_keys VALUES ('a',1),('a',1),('b',2),(NULL,4),('z',3)")
+    sql("INSERT INTO observed_keys VALUES ('a',1),('c',1),(NULL,4),('z',3)")
+    val coverage = """WITH l AS (SELECT k, id, count(*) n FROM expected_keys GROUP BY k, id),
+      | r AS (SELECT k, id, count(*) m FROM observed_keys GROUP BY k, id)
+      | SELECT coalesce(l.k,r.k) k, coalesce(l.id,r.id) id, l.n, r.m
+      | FROM l FULL OUTER JOIN r ON l.k=r.k AND l.id=r.id""".stripMargin
+    val summary = """WITH counts AS (SELECT k, sum(m) m FROM coverage GROUP BY k),
+      | totals AS (SELECT k, count(*) n FROM expected_keys GROUP BY k),
+      | params AS (SELECT 10 factor)
+      | SELECT t.k, n * p.factor AS expected, c.m FROM totals t
+      | LEFT JOIN counts c ON t.k=c.k CROSS JOIN params p""".stripMargin
+    val models = Seq("coverage" -> coverage, "coverage_rollup" -> summary)
+    models.foreach { case (name, query) =>
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val id = spark.sessionState.sqlParser.parseTableIdentifier(name)
+      MvCatalog.lookup(spark, id).get.properties.contains(ClockedCdf.Property) shouldBe true
+    }
+    val version = mvDataVersion("coverage")
+    def check(): Unit = models.foreach { case (name, query) =>
+      refreshMv(name)
+      assertMvCorrect(name, query)
+    }
+    sql("DELETE FROM observed_keys WHERE k='a'")
+    sql("UPDATE expected_keys SET k='c', id=1 WHERE k='b'")
+    check()
+    sql("UPDATE observed_keys SET k='a' WHERE k IS NULL")
+    sql("INSERT INTO observed_keys VALUES ('a',1),('a',1)")
+    check()
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation("coverage"))
+      .where("k = 'z'")
+      .count() shouldBe 0L
+  }
+
   it("widens a running grid to every literal group when the global calendar changes") {
     sql("CREATE TABLE red_events(d INT, v INT) USING DELTA")
     sql("CREATE TABLE blue_events(d INT, v INT) USING DELTA")
