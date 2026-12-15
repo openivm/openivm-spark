@@ -23,29 +23,40 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   private def at(e: Expression, day: Int): Expression =
     e.transform { case _: CurrentDate => Literal(day, DateType) }
 
-  // A projected EXISTS contributes one boolean, even for duplicate lookup rows.
-  // Expose these inputs to the pinned key repair without multiplying the fact.
-  def membership(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
+  // Strict plans can share the same source pinning and partition repair
+  // without a clock when their keys cover all input occurrences.
+  def static(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
     query match {
       case p: Project if sources.size >= 2 && p.projectList.exists(_.exists(_.isInstanceOf[Exists])) =>
+        // A projected EXISTS contributes one boolean even for duplicate matches.
         Try(RewritePredicateSubquery(PullupCorrelatedPredicates(p))).toOption.flatMap { exposed =>
           val joins = exposed.collect { case j: Join => j }
           if (joins.nonEmpty && joins.forall(_.joinType.isInstanceOf[ExistenceJoin]))
-            build(spark, exposed, sources, now, membership = true)
+            build(spark, exposed, sources, now, staticKeys = true)
           else None
+        }
+      case plan if plan.exists(_.isInstanceOf[Window]) && plan.exists(_.isInstanceOf[Union]) =>
+        // A grouped window over joined UNION ALL arms can reuse the same
+        // per-partition repair when each branch exposes a common output key.
+        def groupedWindow(a: LogicalPlan): Boolean =
+          a.exists(_.isInstanceOf[Join]) && a.exists(_.isInstanceOf[Window]) && a.exists(_.isInstanceOf[Aggregate])
+        Try(InlineCTE(alwaysInline = true)(plan)).toOption.flatMap {
+          case u: Union if u.children.forall(groupedWindow) =>
+            build(spark, u, sources, now, staticKeys = true)
+          case _ => None
         }
       case _ => None
     }
 
   def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
-    build(spark, query, sources, now, membership = false)
+    build(spark, query, sources, now, staticKeys = false)
 
   private def build(
       spark: SparkSession,
       query: LogicalPlan,
       sources: Seq[String],
       now: Instant,
-      membership: Boolean
+      staticKeys: Boolean
   ): Option[Plan] = Try {
     val inlined = InlineCTE(alwaysInline = true)(query)
     // Expose an anti-join's inputs to both the source snapshot and the key
@@ -92,7 +103,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       require(root.output.count(_.name.equalsIgnoreCase(a.name)) == 1)
       a.name -> org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(now)
     }
-    require(boundaries.nonEmpty || projected.nonEmpty || membership)
+    require(boundaries.nonEmpty || projected.nonEmpty || staticKeys)
     // Delta-key expansion replays the generator and its input on both
     // images. A changing filter below it would hide yesterday's elements.
     require(!root.exists {
@@ -146,6 +157,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     val reason =
       if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
+      else if (frozen.isInstanceOf[Union]) "union_partition_repair"
       else "membership_key_repair"
     private val ranked               = frozen.exists(_.isInstanceOf[Window])
     val refreshType                  = if (ranked) RefreshTypeCode.WindowPartition else RefreshTypeCode.GroupRecompute

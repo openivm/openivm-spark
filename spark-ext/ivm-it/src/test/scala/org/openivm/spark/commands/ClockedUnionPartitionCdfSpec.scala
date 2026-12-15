@@ -4,6 +4,46 @@ import org.openivm.spark.common.MvCatalog
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with CdfMode {
+  it("finds changed window partitions across UNION ALL arms through both sides of each lookup") {
+    sql("CREATE TABLE counts_a (d INT, k INT) USING DELTA")
+    sql("CREATE TABLE counts_b (d INT, k INT) USING DELTA")
+    sql("CREATE TABLE label_a (k INT, v STRING) USING DELTA")
+    sql("CREATE TABLE label_b (k INT, v STRING) USING DELTA")
+    sql("INSERT INTO counts_a VALUES (1,1),(1,1),(2,2),(NULL,1),(9,9)")
+    sql("INSERT INTO counts_b VALUES (1,3),(3,4),(9,9)")
+    sql("INSERT INTO label_a VALUES (1,'x'),(1,'x'),(2,'z')")
+    sql("INSERT INTO label_b VALUES (3,'y')")
+    def arm(tag: String) = s"""SELECT '$tag' tag, f.d, MAX(f.total) total, COUNT(DISTINCT l.v) matched
+        |FROM (SELECT d, k, SUM(n) OVER (PARTITION BY d) AS total
+        |      FROM (SELECT d, k, COUNT(*) n FROM counts_$tag GROUP BY d,k)) f
+        |LEFT JOIN (SELECT DISTINCT k,v FROM label_$tag) l ON l.k = f.k
+        |GROUP BY f.d""".stripMargin
+    val query = arm("a") + " UNION ALL " + arm("b")
+    val view  = "union_daily_counts"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val meta = MvCatalog.lookup(spark, name).get
+    meta.properties.contains(ClockedCdf.Property) shouldBe true
+    val version = mvDataVersion(view)
+    def check(): Unit = {
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    sql("UPDATE label_a SET k=2 WHERE k=1")
+    check()
+    sql("DELETE FROM counts_b WHERE d=3")
+    sql("UPDATE counts_a SET d=4 WHERE k=2")
+    sql("INSERT INTO label_b VALUES (3,'z')")
+    check()
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+      .where("d = 9")
+      .count() shouldBe 0L
+  }
+
   it("replaces a clocked branch and preserves overlapping tags, NULLs, duplicates and key moves") {
     sql("CREATE TABLE timed_arm (id INT) USING DELTA")
     sql("CREATE TABLE fixed_arm (tag STRING, id INT, ts TIMESTAMP) USING DELTA")
