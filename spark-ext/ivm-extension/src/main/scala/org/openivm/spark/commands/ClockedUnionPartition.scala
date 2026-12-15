@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{StringType, TimestampType}
 import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.optimizer.FixedDurationAdd
 
 import java.time.Instant
 import scala.util.Try
@@ -60,8 +61,10 @@ private[commands] object ClockedUnionPartition {
         }.toOption
       }
       .next()
-    val fixed = Literal.create(java.sql.Timestamp.from(now), TimestampType)
-    Partitioned(root.transformAllExpressions { case _: CurrentTimestamp => fixed }, column, arms)
+    val fixed  = Literal.create(java.sql.Timestamp.from(now), TimestampType)
+    val frozen = root.transformAllExpressions { case _: CurrentTimestamp => fixed }
+    val rows   = FixedDurationAdd(StreamingDatasetAccess.ofRows(spark, frozen))
+    Partitioned(rows.queryExecution.analyzed, column, arms)
   }.toOption
 
   private final case class Partitioned(frozen: LogicalPlan, column: String, arms: Seq[Arm]) extends ClockedCdf.Plan {
@@ -82,7 +85,9 @@ private[commands] object ClockedUnionPartition {
         }
         Project(Seq(Alias(key, column)()), rows)
       }
-      val affected     = StreamingDatasetAccess.ofRows(input.spark, Distinct(Union(keys)))
+      // One tag can represent millions of changed rows. Group by tag
+      // before applying the driver's limit on collected keys.
+      val affected     = StreamingDatasetAccess.ofRows(input.spark, Union(keys)).dropDuplicates(Seq(column))
       lazy val current = input.pinned.initialRows(input.spark, frozen)
       Some(
         ClockedCdf.Update(

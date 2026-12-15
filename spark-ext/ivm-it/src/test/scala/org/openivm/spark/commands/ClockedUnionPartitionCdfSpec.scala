@@ -1,9 +1,11 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
+
   it("finds changed window partitions across UNION ALL arms through both sides of each lookup") {
     sql("CREATE TABLE counts_a (d INT, k INT) USING DELTA")
     sql("CREATE TABLE counts_b (d INT, k INT) USING DELTA")
@@ -82,6 +84,13 @@ class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with
     sql("DELETE FROM fixed_arm WHERE tag='a'")
     sql("INSERT INTO timed_arm VALUES (3)")
     check()
+    // More rows than the driver can collect as keys, but just one new tag.
+    // All copies must survive and the write should stay a bounded overwrite.
+    sql("INSERT INTO fixed_arm SELECT 'repeated', CAST(id AS INT), NULL FROM range(140000)")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("timed_union"))
+    steps.count(_.stepName == "clocked_slice_replace") shouldBe 4
+    steps.exists(_.stepName == "clocked_slice_relational") shouldBe false
     val unstamped = sqlText.replace("cast('a' AS STRING)", "cast(id AS STRING)")
     ClockedUnionPartition.plan(
       spark,
