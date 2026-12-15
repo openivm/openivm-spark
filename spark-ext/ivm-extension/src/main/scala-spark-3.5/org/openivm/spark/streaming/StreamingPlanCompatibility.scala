@@ -11,15 +11,16 @@ import org.apache.spark.sql.execution.streaming.StreamingRelation
 
 private[streaming] object StreamingPlanCompatibility {
   def initialRestore(plan: SparkPlan, keys: Seq[Attribute]): Option[SparkPlan] = plan match {
-    case r: StateStoreRestoreExec if r.stateInfo.exists(_.storeVersion == 0L) && r.keyExpressions == keys => Some(r.child)
+    case r: StateStoreRestoreExec if r.stateInfo.exists(_.storeVersion == 0L) && r.keyExpressions == keys =>
+      Some(r.child)
     case _ => None
   }
 
   def appendStateKeys(plan: SparkPlan): Option[Seq[Attribute]] = plan match {
-    case s: StateStoreSaveExec if s.outputMode.contains(OutputMode.Append()) && s.stateInfo.nonEmpty => Some(s.keyExpressions)
+    case s: StateStoreSaveExec if s.outputMode.contains(OutputMode.Append()) && s.stateInfo.nonEmpty =>
+      Some(s.keyExpressions)
     case _ => None
   }
-
 
   def extract(plan: LogicalPlan): Option[CompatibleStreamingPlan] = plan match {
     case relation: StreamingRelation =>
