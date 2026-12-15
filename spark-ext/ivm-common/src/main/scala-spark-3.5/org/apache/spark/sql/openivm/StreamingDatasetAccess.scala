@@ -15,6 +15,12 @@ import scala.jdk.CollectionConverters._
   * replace that session.
   */
 object StreamingDatasetAccess {
+  def fromInternalRows(
+      spark: SparkSession,
+      rows: org.apache.spark.rdd.RDD[org.apache.spark.sql.catalyst.InternalRow],
+      schema: org.apache.spark.sql.types.StructType
+  ): DataFrame =
+    spark.internalCreateDataFrame(rows, schema)
 
   private val TablesRoot = """(?i)(abfss://[^\s,;"']+?/Tables)(?:[/\s,;"']|$)""".r
   private val LakehouseRoot =

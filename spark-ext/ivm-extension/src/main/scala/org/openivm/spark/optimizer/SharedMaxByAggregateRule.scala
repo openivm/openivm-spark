@@ -50,6 +50,29 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       None
   }
 
+  /** Share the initial scan only when all optional winner branches read
+    * the same candidate set as the driving aggregate, or a subset of it.
+    */
+  def initial(rows: DataFrame): DataFrame = {
+    val spark = rows.sparkSession
+    val plan  = rows.queryExecution.analyzed
+    if (
+      !spark.sparkContext.getConf.getBoolean(KeyedRecomputeEnabledKey, false) ||
+      !plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[MaxBy]))) || !stableQuery(plan)
+    ) rows
+    else
+      try {
+        new SharedMaxByAggregateRule(spark)
+          .initial(rows.queryExecution.optimizedPlan)
+          .map(StreamingDatasetAccess.ofRows(spark, _))
+          .getOrElse(rows)
+      } catch {
+        case NonFatal(e) =>
+          logDebug("Retaining independent aggregates on the initial load", e)
+          rows
+      }
+  }
+
   private def stableQuery(plan: LogicalPlan): Boolean = {
     val clockFunctions = Set("current_date", "current_timestamp", "localtimestamp", "now")
     !plan.exists(
@@ -171,6 +194,35 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       val rightKey     = rebindKey(right.input.expand(right.group), replacements)
       Either.cond(baseKey.semanticEquals(rightKey), replacements, "winner_key")
     }
+  }
+
+  private def initial(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+    case project: Project =>
+      val (base, others) = chain(project.child).getOrElse(return None)
+      if (others.isEmpty || !preservesScanFilters(base.input)) return None
+      val scan   = base.input.scan
+      val key    = base.input.expand(base.group)
+      val source = base.input.filters.reduceLeftOption(And).map(Filter(_, scan)).getOrElse(scan)
+      val group  = Alias(key, base.group.name)()
+      val values = (base +: others).map { branch =>
+        if (!preservesScanFilters(branch.input)) return None
+        val columns = partitionRebinding(base, branch, allowPrunedScans = true).toOption.getOrElse(return None)
+        def bound(e: Expression): Expression = rebindKey(branch.input.expand(e), columns)
+        val filters                          = branch.input.filters.map(rebindKey(_, columns))
+        if (!base.input.filters.forall(f => filters.exists(_.semanticEquals(f)))) return None
+        val predicates = filters.filterNot(f => base.input.filters.exists(_.semanticEquals(f))) ++
+          branch.value.filter.map(bound) ++
+          (if (branch eq base) Nil else Seq(IsNotNull(group.toAttribute)))
+        val agg = branch.value.copy(
+          aggregateFunction = bound(branch.value.aggregateFunction).asInstanceOf[MaxBy],
+          filter = predicates.reduceLeftOption(And)
+        )
+        branch.result.withNewChildren(Seq(agg)).asInstanceOf[Alias]
+      }
+      val left    = Alias(group.toAttribute, base.key.name)(exprId = base.key.exprId, qualifier = base.key.qualifier)
+      val grouped = Aggregate(Seq(group.toAttribute), left +: values, Project(scan.output :+ group, source))
+      Option(project.copy(child = grouped)).filter(p => p.references.subsetOf(grouped.outputSet) && p.resolved)
+    case _ => None
   }
 
   private def keyedRecompute(
@@ -325,6 +377,11 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
     val key      = Alias(group, base.key.name)(exprId = base.key.exprId, qualifier = base.key.qualifier)
     val grouped  = Aggregate(Seq(group), key +: definitions.map(_._1), delta)
     val incoming = project.copy(projectList = project.projectList ++ definitions.map(_._2), child = grouped)
+    // If optional rows can predate their first base row, absence from the
+    // stored result does not imply absence from every aggregate's history.
+    val mandatory = definitions.head._3
+    val verifyMissing = mandatory.incomingRank.nullable || base.value.filter.nonEmpty ||
+      !definitions.tail.forall(d => mandatory.covers(d._3))
     StoredMaxByAppend.repair(
       spark,
       StreamingDatasetAccess.ofRows(spark, incoming),
@@ -334,6 +391,7 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       affected,
       delta,
       definitions.map(_._3),
+      verifyMissing,
       restrict
     )
   }

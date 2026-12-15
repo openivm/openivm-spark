@@ -6,6 +6,43 @@ import org.scalatest.funspec.AnyFunSpec
 class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSupport {
 
   describe("stateful streaming SQL") {
+    it("reuses deterministic normalization across stream projections without changing nulls or aliases") {
+      val source = "strsql_agg_normalized"
+      createDeltaSource(source, "id INT, part STRING")
+      val norm = "regexp_replace(regexp_replace(lower(part), '/+', '/'), '/$', '')"
+      val rule = new org.openivm.spark.optimizer.ReuseStreamProjection(spark)
+      def query(frame: org.apache.spark.sql.DataFrame) = frame
+        .selectExpr("*", s"$norm AS normalized")
+        .selectExpr(
+          "normalized",
+          s"CASE WHEN normalized = '' THEN NULL ELSE $norm END AS label",
+          "regexp_replace(lower(part), '/+', '-') AS other"
+        )
+
+      val stream    = query(spark.readStream.table(source)).queryExecution.analyzed
+      val optimized = rule(stream)
+      assert(optimized.output == stream.output)
+      assert(rule(optimized) == optimized)
+      def replacements(plan: org.apache.spark.sql.catalyst.plans.logical.LogicalPlan) =
+        plan.expressions.flatMap(_.collect { case e: org.apache.spark.sql.catalyst.expressions.RegExpReplace => e })
+      assert(replacements(stream).size == 3)
+      assert(replacements(optimized).size == 1)
+      assert(replacements(optimized.children.head).size == 1)
+      val batch = query(spark.table(source)).queryExecution.analyzed
+      assert(rule(batch) == batch)
+
+      val target = "strsql_agg_normalized_out"
+      insertRows(
+        source,
+        "(1, 'A///B'), (2, NULL), (3, ''), (4, 'Å///C//'), (5, '///'), (6, 'z//\\r\\n'), (7, '/a/🙂/c/')"
+      )
+      createStreamingSqlToCompletion(s"""CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow') AS
+           |SELECT normalized, CASE WHEN normalized = '' THEN NULL ELSE $norm END AS label,
+           |       regexp_replace(lower(part), '/+', '-') AS other
+           |FROM (SELECT *, $norm AS normalized FROM STREAM $source) src""".stripMargin)
+      assertFramesBagEqual(spark.table(target), query(spark.table(source)))
+    }
+
     it("emits a closed event-time window after deterministic watermark advancement") {
       val source = "strsql_agg_window_source"
       val target = "strsql_agg_window_target"
@@ -84,6 +121,69 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
             |  CAST(2 AS BIGINT) AS event_count""".stripMargin
         )
       )
+    }
+
+    it("reads closed MAX_BY winners after the state store without sorting them again") {
+      val source = "strsql_final_winners"
+      val target = "strsql_final_out"
+      createDeltaSource(source, "id INT, ts TIMESTAMP, part STRING, payload STRING")
+      insertRows(
+        source,
+        "(1, TIMESTAMP '2024-01-01 00:01:00', 'a', 'old'), " +
+          "(2, TIMESTAMP '2024-01-01 00:01:00', 'a', NULL), " +
+          "(3, TIMESTAMP '2024-01-01 00:02:00', NULL, 'b'), " +
+          "(4, TIMESTAMP '2024-01-01 01:00:00', 'a', 'next'), " +
+          "(9, TIMESTAMP '2024-01-01 01:00:00', 'b', 'held')"
+      )
+      val direct            = new java.util.concurrent.CountDownLatch(1)
+      val emptyRestore      = new java.util.concurrent.CountDownLatch(1)
+      val mergeAfterRestore = new java.util.concurrent.CountDownLatch(1)
+      val listener = new org.apache.spark.scheduler.SparkListener {
+        override def onOtherEvent(event: org.apache.spark.scheduler.SparkListenerEvent): Unit = event match {
+          case start: org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart =>
+            def visit(node: org.apache.spark.sql.execution.SparkPlanInfo): Unit = {
+              def state(child: org.apache.spark.sql.execution.SparkPlanInfo): Boolean =
+                child.nodeName == "StateStoreSave" || (child.nodeName == "InputAdapter" && child.children.exists(state))
+              if (node.nodeName == "Project" && node.children.exists(state)) direct.countDown()
+              if (node.nodeName == "StateStoreSave") {
+                if (node.children.exists(_.nodeName == "StateStoreRestore")) emptyRestore.countDown()
+                if (node.children.exists(_.nodeName == "SortAggregate")) mergeAfterRestore.countDown()
+              }
+              node.children.foreach(visit)
+            }
+            visit(start.sparkPlanInfo)
+          case _ =>
+        }
+      }
+      spark.sparkContext.addSparkListener(listener)
+      val statement = s"""CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow') AS
+        |SELECT winner.part, winner.id, winner.payload FROM (
+        |  SELECT MAX_BY(named_struct('part',e.part,'id',e.id,'payload',e.payload),
+        |                named_struct('ts',e.ts,'id',e.id)) AS winner
+        |  FROM STREAM $source WATERMARK e.ts DELAY OF INTERVAL 1 MINUTE AS e
+        |  GROUP BY e.part, window(e.ts, '10 minutes')
+        |)""".stripMargin
+      try {
+        createStreamingSqlToCompletion(statement)
+        assert(direct.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        assert(emptyRestore.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        val first = "SELECT * FROM VALUES ('a',2,CAST(NULL AS STRING)), (NULL,3,'b') AS t(part,id,payload)"
+        assertFramesBagEqual(spark.table(target), spark.sql(first))
+        // Reopen the checkpoint. A late observation cannot replace a closed winner.
+        insertRows(
+          source,
+          "(5,TIMESTAMP '2024-01-01 00:04:00','a','late'), " +
+            "(6,TIMESTAMP '2024-01-01 02:00:00','z','advance'), " +
+            "(7,TIMESTAMP '2024-01-01 01:02:00','a','update'), " +
+            "(8,TIMESTAMP '2024-01-01 01:00:00','b','loses')"
+        )
+        createStreamingSqlToCompletion(statement)
+        assert(mergeAfterRestore.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        assertFramesBagEqual(
+          spark.table(target),
+          spark.sql(first + " UNION ALL SELECT 'a',7,'update' UNION ALL SELECT 'b',9,'held'")
+        )
+      } finally spark.sparkContext.removeSparkListener(listener)
     }
 
     it("keeps one deterministic latest payload per key in a closed event-time window") {

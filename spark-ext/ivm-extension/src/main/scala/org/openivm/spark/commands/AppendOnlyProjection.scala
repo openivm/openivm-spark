@@ -144,7 +144,8 @@ private[commands] object AppendOnlyProjection {
       spark: SparkSession,
       input: LogicalPlan,
       sources: Seq[String],
-      requireLosslessInput: Boolean
+      requireLosslessInput: Boolean,
+      feeds: Option[String => DataFrame] = None
   ): Option[DataFrame] = try {
     val resolver = spark.sessionState.conf.resolver
     val parser   = spark.sessionState.sqlParser
@@ -162,7 +163,7 @@ private[commands] object AppendOnlyProjection {
             }
           }
           .flatMap { source =>
-            val delta = changeRows(spark, source)
+            val delta = feeds.fold(changeRows(spark, source))(_(source))
             val columns = leaf.output.map(a => delta.col(quoteIdent(a.name))) :+
               delta.col(quoteIdent(weight)).cast(DecimalType(38, 0)).as(weight)
             val plan = delta.select(columns: _*).queryExecution.analyzed
@@ -193,6 +194,42 @@ private[commands] object AppendOnlyProjection {
     case NonFatal(_) => false
   }
 
+  def distinctInput(analyzed: LogicalPlan): Option[LogicalPlan] = {
+    def forwardsColumns(project: Project): Boolean =
+      project.projectList.size == project.child.output.size &&
+        project.projectList.zip(project.child.output).forall {
+          case (alias: Alias, column) => alias.name == column.name && alias.child == column
+          case (expression, column)   => expression == column
+        }
+
+    @scala.annotation.tailrec
+    def unwrap(node: LogicalPlan): LogicalPlan = node match {
+      case p: Project if forwardsColumns(p) => unwrap(p.child)
+      case alias: SubqueryAlias             => unwrap(alias.child)
+      case _                                => node
+    }
+
+    unwrap(analyzed) match {
+      case Distinct(child) => Some(child)
+      case _               => None
+    }
+  }
+
+  private def rowLocalUnion(node: LogicalPlan): Boolean = node match {
+    case p: Project if p.projectList.forall(rowLocal) => rowLocalUnion(p.child)
+    case f: Filter if rowLocal(f.condition)           => rowLocalUnion(f.child)
+    case alias: SubqueryAlias                         => rowLocalUnion(alias.child)
+    case union: Union                                 => union.children.forall(rowLocalUnion)
+    case leaf                                         => WindowRefreshSources.identifier(leaf).isDefined
+  }
+
+  def appendAggregate(query: LogicalPlan): Boolean =
+    InlineCTE(alwaysInline = true)(query) match {
+      case group: Aggregate if group.groupingExpressions.nonEmpty =>
+        group.child.exists(_.isInstanceOf[Union]) && rowLocalUnion(group.child)
+      case _ => false
+    }
+
   /** DISTINCT over row-local UNION ALL can read only append rows. Reuse the
     * compiler's physical projection so the hidden group keys stay consistent.
     */
@@ -211,33 +248,8 @@ private[commands] object AppendOnlyProjection {
       parser.parseMultipartIdentifier(source) -> StagingDeltaView.deltaViewName(source)
     }.toMap
 
-    def forwardsColumns(project: Project): Boolean =
-      project.projectList.size == project.child.output.size &&
-        project.projectList.zip(project.child.output).forall {
-          case (alias: Alias, column) => alias.name == column.name && alias.child == column
-          case (expression, column)   => expression == column
-        }
-
-    @scala.annotation.tailrec
-    def unwrap(node: LogicalPlan): LogicalPlan = node match {
-      case p: Project if forwardsColumns(p) => unwrap(p.child)
-      case alias: SubqueryAlias             => unwrap(alias.child)
-      case _                                => node
-    }
-
-    def rowLocalUnion(node: LogicalPlan): Boolean = node match {
-      case p: Project if p.projectList.forall(rowLocal) => rowLocalUnion(p.child)
-      case f: Filter if rowLocal(f.condition)           => rowLocalUnion(f.child)
-      case alias: SubqueryAlias                         => rowLocalUnion(alias.child)
-      case union: Union                                 => union.children.forall(rowLocalUnion)
-      case leaf                                         => WindowRefreshSources.identifier(leaf).isDefined
-    }
-
-    val supported = unwrap(analyzed) match {
-      case Distinct(child) => child.exists(_.isInstanceOf[Union]) && rowLocalUnion(child)
-      case _               => false
-    }
-    val reserved = Set("openivm_multiplicity", "openivm_timestamp")
+    val supported = distinctInput(analyzed).exists(child => child.exists(_.isInstanceOf[Union]) && rowLocalUnion(child))
+    val reserved  = Set("openivm_multiplicity", "openivm_timestamp")
     if (
       !supported || visible.isEmpty || visible.distinct != visible ||
       visible.exists(name => reserved.contains(name.toLowerCase(java.util.Locale.ROOT))) ||
