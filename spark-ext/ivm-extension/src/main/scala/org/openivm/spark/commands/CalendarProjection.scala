@@ -23,7 +23,7 @@ private[commands] object CalendarProjection {
   private def onDay(condition: Expression, day: Int): Expression =
     condition.transform { case _: CurrentDate => Literal(day, DateType) }
 
-  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] = {
+  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Projection] = {
     val zone     = spark.sessionState.conf.sessionLocalTimeZone
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
     val inlined  = InlineCTE(alwaysInline = true)(query)
@@ -48,7 +48,7 @@ private[commands] object CalendarProjection {
     else Some(Projection(inlined, ZoneId.of(zone, ZoneId.SHORT_IDS), now))
   }
 
-  private final case class Projection(query: LogicalPlan, zone: ZoneId, now: Instant) extends Plan {
+  final case class Projection(query: LogicalPlan, zone: ZoneId, now: Instant) extends Plan {
     val reason          = "calendar_projection_cdf"
     val refreshType     = RefreshTypeCode.SimpleProjection
     val refreshTypeName = "SIMPLE_PROJECTION"
@@ -67,7 +67,7 @@ private[commands] object CalendarProjection {
 
     val frozen: LogicalPlan = at(today)
 
-    def changes(input: Inputs): Option[Update] = {
+    def signedChanges(input: Inputs): Option[DataFrame] = {
       val old     = day(input.previous)
       val changes = input.batches.map(b => b.baseTable -> input.read(b)).toMap
       def feed(source: String): DataFrame = changes.getOrElse(
@@ -78,29 +78,30 @@ private[commands] object CalendarProjection {
       )
       val prior = if (old == today) frozen else at(old)
       NetProjection.signed(input.spark, prior, input.meta.sourceTables, feed, exactFloats = true).map { signed =>
-        if (input.insertOnly && old == today)
-          Update(
-            "calendar_projection_append",
-            () => signed.drop(SignColumn).write.format("delta").mode("append").save(input.meta.location)
-          )
-        else {
-          def boundary(added: Int, removed: Int, weight: Int): DataFrame =
-            input.pinned.initialRows(input.spark, at(added, Some(removed))).withColumn(SignColumn, lit(weight))
-          val all =
-            if (old == today) signed
-            else signed.union(boundary(today, old, 1)).union(boundary(old, today, -1))
-          Update(
-            "calendar_projection_net",
-            () =>
-              NetProjection.write(
-                NetProjection.consolidated(all),
-                input.target,
-                input.meta.location,
-                input.meta.lastVersion
-              )((_, _) => None)
-          )
-        }
+        def boundary(added: Int, removed: Int, weight: Int): DataFrame =
+          input.pinned.initialRows(input.spark, at(added, Some(removed))).withColumn(SignColumn, lit(weight))
+        if (old == today) signed
+        else signed.union(boundary(today, old, 1)).union(boundary(old, today, -1))
       }
+    }
+
+    def changes(input: Inputs): Option[Update] = signedChanges(input).map { signed =>
+      if (input.insertOnly && unchanged(input.previous))
+        Update(
+          "calendar_projection_append",
+          () => signed.drop(SignColumn).write.format("delta").mode("append").save(input.meta.location)
+        )
+      else
+        Update(
+          "calendar_projection_net",
+          () =>
+            NetProjection.write(
+              NetProjection.consolidated(signed),
+              input.target,
+              input.meta.location,
+              input.meta.lastVersion
+            )((_, _) => None)
+        )
     }
   }
 }

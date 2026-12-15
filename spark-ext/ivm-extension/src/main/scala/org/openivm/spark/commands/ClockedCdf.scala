@@ -161,6 +161,7 @@ private[commands] object ClockedCdf {
       .plan(spark, analyzed, sources, now)
       .orElse(InventorySnapshot.plan(spark, analyzed, sources, now))
     candidate
+      .orElse(CalendarAggregate.plan(spark, analyzed, sources, now))
       .filter { p =>
         p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&
         MvDeterminism.varyingExpressions(p.frozen).isEmpty &&
