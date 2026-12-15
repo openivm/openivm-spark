@@ -28,7 +28,6 @@ private[commands] object NetProjection {
     if (
       names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
       !input.output.forall(a => supported(a.dataType)) ||
-      input.exists(_.isInstanceOf[Generate]) ||
       MvDeterminism.varyingExpressions(input).nonEmpty ||
       input.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
     ) return None
@@ -72,7 +71,10 @@ private[commands] object NetProjection {
   ): Option[DataFrame] = try {
     val plan   = InlineCTE(alwaysInline = true)(query)
     val target = spark.read.format("delta").load(path)
-    if (target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType))
+    if (
+      plan.exists(_.isInstanceOf[Generate]) ||
+      target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType)
+    )
       None
     else signed(spark, plan, Seq(source), _ => read, CdfNetChangeGrouping.supports).map(consolidated)
   } catch { case NonFatal(_) => None }

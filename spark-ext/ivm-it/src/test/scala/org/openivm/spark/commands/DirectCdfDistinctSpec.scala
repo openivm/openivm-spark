@@ -42,4 +42,37 @@ class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") wit
     sql("DELETE FROM events WHERE id IN (1,5)")
     check()
   }
+
+  it("counts every exploded CDF element including repeated and nullable values") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE documents (id INT, k STRING, items STRING) USING DELTA")
+    sql("""INSERT INTO documents VALUES
+          |(1, 'a', '["x","x",null]'), (2, 'a', '["x"]'), (3,'a','[]'), (4,'b',NULL)""".stripMargin)
+    sql(s"CREATE MATERIALIZED VIEW published $policy AS SELECT k,items FROM documents")
+    val distinct = """WITH entries AS (
+                     | SELECT p.k,item FROM published AS p
+                     | LATERAL VIEW EXPLODE(from_json(p.items,'array<string>')) AS item
+                     | WHERE p.items IS NOT NULL
+                     |) SELECT DISTINCT k,item FROM entries""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW topics $policy AS $distinct")
+    val consumer = "SELECT k, count(*) n FROM topics GROUP BY k"
+    sql(s"CREATE MATERIALIZED VIEW topic_count $policy AS $consumer")
+    def check(): Unit = {
+      refreshMv("published")
+      refreshMv("topics")
+      refreshMv("topic_count")
+      assertMvCorrect("topics", distinct)
+      assertMvCorrect("topic_count", consumer)
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("topics"))
+      steps.groupBy(_.refreshId).values.maxBy(_.head.profileTimestamp.getTime).map(_.stepName) should contain(
+        "cdf_distinct_count_merge"
+      )
+    }
+    sql("""UPDATE documents SET items='["y",null,"y"]' WHERE id=1""")
+    check()
+    sql("DELETE FROM documents WHERE id=2")
+    check()
+    sql("UPDATE documents SET items=NULL WHERE id=1")
+    check()
+  }
 }
