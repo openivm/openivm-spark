@@ -62,7 +62,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       grid: Boolean = false,
       bindCalendar: Option[LogicalPlan => LogicalPlan] = None,
       calendarDomain: Option[CalendarDomain] = None,
-      orderKey: Option[String] = None
+      eligibleKeys: Option[Set[String]] = None
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
     val root =
@@ -449,7 +449,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute] || (rankedFact && directField(e)))
       case _ => return Left("query_shape")
     }
-    val allowed = orderKey.fold(candidates)(key => candidates.filter(_.name == key))
+    val allowed = eligibleKeys.fold(candidates)(keys => candidates.filter(e => keys(e.name)))
     val attempts = allowed.filter(e => CdfNetChangeGrouping.lossless(e.dataType)).flatMap { output =>
       scala.util.Try {
         val arms = trace(input, strip(output))

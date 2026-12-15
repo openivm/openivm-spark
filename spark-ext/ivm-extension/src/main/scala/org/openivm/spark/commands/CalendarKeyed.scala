@@ -23,11 +23,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   private def at(e: Expression, day: Int): Expression =
     e.transform { case _: CurrentDate => Literal(day, DateType) }
 
-  // A date-dependent age or flag can change without a source commit. Follow direct
-  // aliases through row-preserving operators so that both its prior value and
-  // its inputs are available on every stored row. A filter above this point
+  // A time-dependent age or flag can change without a source commit. Follow direct
+  // aliases through row-preserving operators so its inputs or the branch
+  // condition are available on every stored row. A filter above this point
   // could hide rows that become eligible tomorrow.
-  private final case class DayFlag(changed: Expression, stable: Set[String]) {
+  private final case class DayFlag(changed: Expression, stable: Set[String], perRefresh: Boolean) {
     def affected(input: Inputs, frozen: LogicalPlan, keys: DataFrame): DataFrame = {
       val old      = StatementClockProjection.previousRows(input.spark, input.meta).queryExecution.analyzed
       val outputs  = AttributeMap(frozen.output.zip(old.output))
@@ -39,7 +39,13 @@ private[commands] object CalendarKeyed extends PredicateHelper {
 
   private def dated(e: Expression): Boolean = e.exists(_.isInstanceOf[CurrentDate])
 
-  private def dayFlag(root: LogicalPlan, today: Int, zone: String): Option[DayFlag] = {
+  private def instant(e: Expression): Boolean = e.exists(_.isInstanceOf[CurrentTimestamp])
+  private def dayFlag(
+      root: LogicalPlan,
+      today: Int,
+      zone: String,
+      clockLabel: Expression => Boolean
+  ): Option[DayFlag] = {
     @scala.annotation.tailrec
     def trace(node: LogicalPlan, visible: AttributeMap[Attribute]): Option[DayFlag] = node match {
       case a: SubqueryAlias     => trace(a.child, visible)
@@ -51,11 +57,19 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           case a @ Alias(in: Attribute, _) => visible.get(a.toAttribute).map(in -> _)
           case _                           => None
         })
-        p.projectList.filter(dated) match {
+        p.projectList.filter(clockLabel) match {
           case Nil => trace(p.child, inputs)
           case labels =>
             val changes = labels.collect {
-              case a: Alias if a.dataType == BooleanType || a.dataType == IntegerType =>
+              // A live age in a conditional branch changes only for the open
+              // rows. A transition in either direction is also in the feed.
+              case Alias(CaseWhen(Seq((guard, value)), None), _)
+                  if guard.references.nonEmpty && !dated(guard) && !instant(guard) &&
+                    (instant(value) || dated(value)) && value
+                      .collect { case c: CurrentDate => c }
+                      .forall(_.timeZoneId.forall(_ == zone)) =>
+                guard.transformUp { case col: Attribute => inputs(col) }
+              case a: Alias if !instant(a) && (a.dataType == BooleanType || a.dataType == IntegerType) =>
                 require(
                   a.references.nonEmpty && a.collect { case c: CurrentDate => c }.forall(_.timeZoneId.forall(_ == zone))
                 )
@@ -63,7 +77,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                 Not(EqualNullSafe(visible(a.toAttribute), now)): Expression
             }
             require(changes.size == labels.size)
-            Some(DayFlag(changes.reduceLeft(Or), inputs.values.map(_.name).toSet))
+            Some(DayFlag(changes.reduceLeft(Or), inputs.values.map(_.name).toSet, labels.exists(instant)))
         }
       case _ => None
     }
@@ -209,10 +223,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         clockIndex(u.children.head).filter(i => u.children.tail.forall(arm => clockIndex(arm).contains(i)))
       case _ => clockIndex(root)
     }
+    val micros = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(now)
     val projected = columnIndex.map { i =>
       val a = root.output(i)
       require(root.output.count(_.name.equalsIgnoreCase(a.name)) == 1)
-      a.name -> org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(now)
+      a.name -> micros
     }
     // Delta-key expansion replays the generator and its input on both
     // images. A changing filter below it would hide yesterday's elements.
@@ -220,30 +235,38 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       case g: Generate => g.child.exists(_.expressions.exists(dated))
       case _           => false
     })
-    val timeZone = ZoneId.of(zone, ZoneId.SHORT_IDS)
-    val today    = now.atZone(timeZone).toLocalDate.toEpochDay.toInt
-    val flags    = root.collect { case p: Project if p.projectList.exists(dated) => p }
+    val timeZone                           = ZoneId.of(zone, ZoneId.SHORT_IDS)
+    val today                              = now.atZone(timeZone).toLocalDate.toEpochDay.toInt
+    def clockLabel(e: Expression): Boolean = dated(e) || (projected.isEmpty && instant(e))
+    val flags                              = root.collect { case p: Project if p.projectList.exists(clockLabel) => p }
     val flag =
       if (flags.isEmpty) None
       else {
-        val proof = dayFlag(root, today, zone)
+        val proof = dayFlag(root, today, zone, clockLabel)
         require(flags.size == 1 && proof.isDefined)
         proof
       }
     require(boundaries.nonEmpty || projected.nonEmpty || flag.nonEmpty || staticKeys)
     val bounded = root.transformDown {
-      case p: Project if flag.nonEmpty && p.projectList.exists(dated) =>
+      case p: Project if flag.nonEmpty && p.projectList.exists(clockLabel) =>
         p.copy(projectList = p.projectList.map {
-          case a: Alias if dated(a) => at(a, today).asInstanceOf[NamedExpression]
-          case other                => other
+          case a: Alias if clockLabel(a) =>
+            at(a, today)
+              .transform { case _: CurrentTimestamp =>
+                Literal(micros, TimestampType)
+              }
+              .asInstanceOf[NamedExpression]
+          case other => other
         })
       case f: Filter if dated(f.condition) => f.copy(condition = at(f.condition, today))
     }
     val frozen =
-      if (projected.isEmpty) bounded
-      else
+      if (projected.isEmpty) {
+        require(!bounded.exists(_.expressions.exists(instant)))
+        bounded
+      } else
         bounded.transformAllExpressions { case _: CurrentTimestamp =>
-          Literal(projected.get._2, TimestampType)
+          Literal(micros, TimestampType)
         }
     val grid = CalendarDomain.find(frozen)
     grid.foreach { d =>
@@ -271,7 +294,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         windowSlice = true,
         bindCalendar = Some(identity),
         calendarDomain = grid,
-        orderKey = ordinal.map(_.key)
+        eligibleKeys = ordinal.map(o => Set(o.key)).orElse(flag.map(_.stable))
       )
       .toOption
       .get
@@ -313,7 +336,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     val refreshTypeName              = if (ranked) "WINDOW_PARTITION" else "GROUP_RECOMPUTE"
     private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt
     override def unchanged(previous: Instant): Boolean =
-      projected.isEmpty && ((boundaries.isEmpty && flag.isEmpty) || day(previous) == today)
+      projected.isEmpty && !flag.exists(_.perRefresh) &&
+        ((boundaries.isEmpty && flag.isEmpty) || day(previous) == today)
 
     def changes(input: Inputs): Option[Update] = {
       val spark     = input.spark
@@ -342,7 +366,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             val crossing         = Filter(Not(EqualTo(included(previous), included(today))), rows)
             b.source -> StreamingDatasetAccess.ofRows(spark, crossing)
           }
-      val dayChange = flag.filter(_ => previous != today)
+      val dayChange = flag.filter(f => f.perRefresh || previous != today)
       val updates = (cdf ++ clock).groupBy(_._1).map { case (n, parts) => n -> parts.map(_._2).reduce(_ unionByName _) }
       // On a date transition use the same all-source key proof as CREATE.
       // Empty relations provide the schema without reading unchanged sources.
@@ -398,7 +422,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             windowSlice = true,
             bindCalendar = Some(bind),
             calendarDomain = grid,
-            orderKey = ordinal.map(_.key)
+            eligibleKeys = ordinal.map(o => Set(o.key)).orElse(flag.map(_.stable))
           )
           .toOption
         (changes, rows) = pair

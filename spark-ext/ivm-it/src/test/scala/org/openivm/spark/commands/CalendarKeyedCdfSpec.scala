@@ -264,6 +264,36 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     ) shouldBe None
   }
 
+  it("repairs conditional ages on the same day, across midnight, and when rows open or close") {
+    sql("CREATE TABLE work_items(id INT, active BOOLEAN, started TIMESTAMP) USING DELTA")
+    sql("""INSERT INTO work_items VALUES (1,true,timestamp'2020-01-02 01:00:00'),
+          |(2,false,timestamp'2020-01-01 02:00:00'),(3,NULL,timestamp'2020-01-01 03:00:00')""".stripMargin)
+    val query = """SELECT id, active,
+                  | CASE WHEN active THEN datediff(current_date(), cast(started as date)) END AS days,
+                  | CASE WHEN active THEN unix_micros(current_timestamp())-unix_micros(started) END AS elapsed
+                  | FROM work_items""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW live_age REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val id = spark.sessionState.sqlParser.parseTableIdentifier("live_age")
+    def check(): Unit = {
+      refreshMv("live_age")
+      val meta    = MvCatalog.lookup(spark, id).get
+      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+      val micros  = instant.getEpochSecond * 1000000L + instant.getNano / 1000
+      assertMvCorrect("live_age", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    }
+    check()
+    sql("UPDATE work_items SET active = (id != 1)")
+    check()
+    checkNextDay("live_age", query, "calendar_flag_repair")
+    val sources = MvCatalog.lookup(spark, id).get.sourceTables
+    def reject(s: String): Unit =
+      CalendarKeyed.plan(spark, sql(s).queryExecution.analyzed, sources, java.time.Instant.now()) shouldBe None
+    reject(query.replace("id, active,", "id,"))
+    reject(query + " WHERE started < current_timestamp()")
+    reject(query.replace("WHEN active", "WHEN started < current_timestamp()"))
+    reject(query.replace("WHEN active", "WHEN active AND current_date() >= cast(started as date)"))
+  }
+
   it("ignores binary display changes for text hashes and encoded window ordering only") {
     sql("CREATE TABLE hashed_history(k STRING, rev INT, observed DATE) USING DELTA")
     sql("INSERT INTO hashed_history VALUES ('a',1,current_date()),('b',2,current_date())")
