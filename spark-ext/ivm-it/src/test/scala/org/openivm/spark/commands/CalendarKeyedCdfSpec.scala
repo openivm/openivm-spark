@@ -61,6 +61,41 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .count() shouldBe 0L
   }
 
+  it("repairs neighboring grouped intervals and rejects keys that split a window partition") {
+    sql("CREATE TABLE ticks(k STRING, t INT) USING DELTA")
+    sql("CREATE TABLE frontiers(k STRING, t INT) USING DELTA")
+    sql("INSERT INTO ticks VALUES ('a',1),('a',5),('b',1),('b',3),(NULL,1),(NULL,9)")
+    sql("INSERT INTO frontiers VALUES ('a',8),('b',5),(NULL,10)")
+    val query = """WITH counts AS (SELECT k, t, count(*) n FROM ticks GROUP BY k, t),
+      | spans AS (SELECT *, lead(t) OVER (PARTITION BY k ORDER BY t) AS next_t FROM counts),
+      | params AS (SELECT 20 end_t)
+      | SELECT s.k, s.t, s.n, coalesce(s.next_t, h.t, p.end_t) AS until_t
+      | FROM spans s CROSS JOIN params p LEFT JOIN frontiers h ON s.k <=> h.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW spans_mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("spans_mv")).get
+    meta.properties.contains(ClockedCdf.Property) shouldBe true
+    val global = sql(query.replace("PARTITION BY k ORDER BY t", "ORDER BY t, k"))
+    CalendarKeyed.static(
+      spark,
+      global.queryExecution.analyzed,
+      meta.sourceTables,
+      java.time.Instant.now()
+    ) shouldBe None
+
+    def check(): Unit = {
+      refreshMv("spans_mv")
+      assertMvCorrect("spans_mv", query)
+    }
+    sql("INSERT INTO ticks VALUES ('a',3),('a',3),(NULL,4)")
+    sql("INSERT INTO frontiers VALUES ('b',6)")
+    check()
+    sql("UPDATE ticks SET k='b' WHERE k='a' AND t=3")
+    sql("UPDATE frontiers SET t=12 WHERE k IS NULL")
+    check()
+    sql("DELETE FROM ticks WHERE k='b' OR t=4")
+    check()
+  }
+
   it("widens a running grid to every literal group when the global calendar changes") {
     sql("CREATE TABLE red_events(d INT, v INT) USING DELTA")
     sql("CREATE TABLE blue_events(d INT, v INT) USING DELTA")

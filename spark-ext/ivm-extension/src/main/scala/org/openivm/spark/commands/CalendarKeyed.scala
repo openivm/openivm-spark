@@ -27,7 +27,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     plan.exists {
       case j: Join => j.joinType == FullOuter || j.joinType == Cross
       case _       => false
-    } && plan.exists(_.isInstanceOf[Aggregate]) && !plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union])
+    } && plan.exists(_.isInstanceOf[Aggregate]) && !plan.exists(_.isInstanceOf[Union])
 
   // Strict plans can share the same source pinning and partition repair
   // without a clock when their keys cover all input occurrences.
@@ -54,7 +54,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         else None
       // A grouped join can expose the same key on both sides of a
       // full outer join or attach a constant parameter row. The key
-      // tracer must prove every branch after inlining CTEs.
+      // tracer must prove every branch after inlining CTEs. For a window
+      // it requires a key constant over each partition, so inserting or
+      // removing a row also repairs neighbors that read it with LEAD.
       case plan if sources.size >= 2 && joinedGroups(plan) =>
         build(spark, plan, sources, now, staticKeys = true)
       case plan if plan.exists(_.isInstanceOf[Window]) && plan.exists(_.isInstanceOf[Union]) =>
