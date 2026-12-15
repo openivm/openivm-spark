@@ -8132,17 +8132,16 @@ case class RefreshMaterializedViewCommand(
             spark,
             signedPlan,
             meta.sourceTables,
-            meta.location,
-            meta.usesBackingDataTable,
+            meta,
             batchInsertOnly,
             changedRows,
-            recordSmallGroup
+            recordSmallGroup,
+            keys => hashedKeyPredicate(keys)
           )
         }
         if (direct.nonEmpty) {
           if (meta.usesBackingDataTable) profile.appendStep("counted_distinct_projection", "direct_cdf", 0L)
-          val step = if (meta.usesBackingDataTable) "cdf_distinct_count_merge" else "cdf_distinct_union_append"
-          return applyBoundedCdf(cdfChangeBatches, step)(direct.get())
+          return applyBoundedCdf(cdfChangeBatches, direct.get.step)(direct.get.run())
         }
       }
       lazy val unlockedInputs = {

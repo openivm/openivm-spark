@@ -80,39 +80,32 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   } catch { case NonFatal(_) => None }
 
-  // A row-local signed projection cannot multiply the input rows. When
-  // both the old result and its change feed fit in the cost of opening one
-  // file, read that result once instead of deleting and reinserting buckets.
-  // Never do this in the middle of a cascade: its CDF would include every row.
-  def priorState(delta: DataFrame, meta: MvMetadata, terminal: => Boolean): Option[DataFrame] = try {
-    val spark = delta.sparkSession
-    val conf  = spark.sessionState.conf
-    if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1) return None
+  // Bound the old snapshot and all change scans together. Whole-result folds
+  // require a terminal view. Bucket repairs can also publish to consumers.
+  def priorState(delta: DataFrame, meta: MvMetadata, eligible: => Boolean): Option[DataFrame] = try {
+    val spark  = delta.sparkSession
+    val conf   = spark.sessionState.conf
     val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
     for {
-      bytes <- delta.queryExecution.analyzed.collectLeaves() match {
-        case Seq(leaf) => feedBytes(leaf)
-        case _         => None
-      }
-      if bytes <= budget
-      log <- DeltaTableVersion.deltaLogOption(spark, meta.location)
+      bytes <- compactBytes(delta, keyProbe = false)
+      log   <- DeltaTableVersion.deltaLogOption(spark, meta.location)
       head = log.update()
       if head.version == meta.lastVersion && meta.properties
         .get(MvMetadata.TargetDeltaTableIdKey)
         .contains(head.metadata.id)
       crc <- head.checksumOpt
-      if crc.tableSizeBytes >= 0L && crc.tableSizeBytes <= budget - bytes && terminal
+      if crc.tableSizeBytes >= 0L && crc.tableSizeBytes <= budget - bytes && eligible
       old = StatementClockProjection.previousRows(spark, meta)
     } yield LockedDeltaScan.pinned(old, meta.lastVersion)
   } catch { case NonFatal(_) => None }
 
-  def publish(rows: DataFrame, path: String): Unit =
+  def publish(rows: DataFrame, path: String, filter: String = "true"): Unit =
     rows
       .coalesce(1)
       .write
       .format("delta")
       .mode("overwrite")
-      .option("replaceWhere", "true")
+      .option("replaceWhere", filter)
       .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
       .save(path)
 

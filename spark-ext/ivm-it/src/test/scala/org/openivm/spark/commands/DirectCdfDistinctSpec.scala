@@ -43,6 +43,50 @@ class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") wit
     check()
   }
 
+  it("keeps duplicate counts and colliding DISTINCT tuples across bounded CDF repairs") {
+    val policy  = "REFRESH POLICY INCREMENTAL STRICT"
+    val parts   = "spark.sql.shuffle.partitions"
+    val cost    = "spark.sql.files.openCostInBytes"
+    val initial = Seq(parts, cost).map(k => k -> spark.conf.get(k))
+    try {
+      spark.conf.set(parts, "4")
+      sql("CREATE TABLE deliveries(id INT, l INT, r INT) USING DELTA")
+      // xxhash64 skips NULLs. (1,NULL) and (NULL,1) share a bucket but have different counts.
+      sql("INSERT INTO deliveries VALUES (1,1,NULL), (2,1,NULL), (3,NULL,1), (4,3,4)")
+      val query = "SELECT DISTINCT l,r FROM deliveries"
+      sql(s"CREATE MATERIALIZED VIEW pairs $policy AS $query")
+      sql(s"CREATE MATERIALIZED VIEW pair_count $policy AS SELECT COUNT(*) AS n FROM pairs")
+      val path     = mvDataLocation("pairs")
+      val log      = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, path).get
+      val measured = log.update().checksumOpt.isDefined
+      if (spark.version.startsWith("4.")) measured shouldBe true
+      def check(dml: String, compact: Boolean = measured): Unit = {
+        sql(dml)
+        refreshMv("pairs")
+        refreshMv("pair_count")
+        assertMvCorrect("pairs", query)
+        assertMvCorrect("pair_count", s"SELECT COUNT(*) AS n FROM ($query)")
+        val expected = sql("SELECT l,r,COUNT(*) AS n FROM deliveries GROUP BY l,r")
+        val stored   = spark.read.format("delta").load(path).selectExpr("l", "r", DistinctPresence.CountColumn)
+        assert(expected.exceptAll(stored).isEmpty && stored.exceptAll(expected).isEmpty)
+        val steps = RefreshProfileCatalog
+          .scanAll(spark)
+          .filter(_.viewName.endsWith("pairs"))
+          .groupBy(_.refreshId)
+          .values
+          .maxBy(_.head.profileTimestamp.getTime)
+          .map(_.stepName)
+        steps should contain(if (compact) "cdf_distinct_count_repair" else "cdf_distinct_count_merge")
+      }
+      check("INSERT INTO deliveries VALUES (5,8,7), (6,8,7)")
+      check("DELETE FROM deliveries WHERE id=2")
+      check("UPDATE deliveries SET l=7, r=8 WHERE id=1")
+      check("DELETE FROM deliveries WHERE id=3")
+      spark.conf.set(cost, "1")
+      check("INSERT INTO deliveries VALUES (7,3,4)", compact = false)
+    } finally initial.foreach { case (k, v) => spark.conf.set(k, v) }
+  }
+
   it("counts every exploded CDF element including repeated and nullable values") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE documents (id INT, k STRING, items STRING) USING DELTA")

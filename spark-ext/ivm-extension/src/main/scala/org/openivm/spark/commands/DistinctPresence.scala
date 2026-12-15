@@ -7,6 +7,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Union}
 import org.apache.spark.sql.functions.{coalesce, col, count, lit, raise_error, sum, when}
 import org.apache.spark.sql.types.{LongType, StructType}
 
+import org.openivm.spark.common.MvMetadata
+
 import scala.util.control.NonFatal
 
 private[commands] object DistinctPresence {
@@ -16,6 +18,8 @@ private[commands] object DistinctPresence {
   val CountColumn                = "openivm_distinct_count"
   val SignColumn                 = "openivm_multiplicity"
 
+  final case class Write(step: String, run: () => Unit)
+
   /** A row-local DISTINCT can count signed CDF rows directly. If the target
     * stores membership only, negative weights need the regular recomputation.
     */
@@ -23,14 +27,17 @@ private[commands] object DistinctPresence {
       spark: SparkSession,
       query: LogicalPlan,
       sources: Seq[String],
-      path: String,
-      counted: Boolean,
+      meta: MvMetadata,
       insertOnly: Boolean,
       read: String => DataFrame,
-      observe: Long => Unit
-  ): Option[() => Unit] = try {
-    val plan  = InlineCTE(alwaysInline = true)(query)
-    val input = AppendOnlyProjection.distinctInput(plan).getOrElse(return None)
+      observe: Long => Unit,
+      buckets: DataFrame => Option[String]
+  ): Option[Write] = try {
+    def write(step: String)(run: => Unit) = Some(Write(step, () => run))
+    val counted                           = meta.usesBackingDataTable
+    val path                              = meta.location
+    val plan                              = InlineCTE(alwaysInline = true)(query)
+    val input                             = AppendOnlyProjection.distinctInput(plan).getOrElse(return None)
     if (!counted && !input.exists(_.isInstanceOf[Union])) return None
     val target = spark.read.format("delta").load(path)
     if (counted) {
@@ -41,35 +48,78 @@ private[commands] object DistinctPresence {
     val signed   = NetProjection.signed(spark, input, sources, read).getOrElse(return None)
     val keys     = input.output.map(a => quote(a.name))
     lazy val net = NetProjection.consolidateChanges(signed, observe)
-    if (counted) Some(() => {
-      val matchKeys = keys.map(k => col(s"v.$k").eqNullSafe(col(s"d.$k"))).reduce(_ && _)
-      val count     = col(s"v.$CountColumn")
-      val change    = col(s"d.$SignColumn")
-      val invalid   = raise_error(lit("Invalid count in CDF DISTINCT refresh"))
-      val next = when(count > 0 && change > -count && change <= lit(Long.MaxValue) - count, count + change)
-        .otherwise(invalid)
-        .cast(LongType)
-      val initial = when(change > 0 && change <= Long.MaxValue, change).otherwise(invalid).cast(LongType)
-      val columns = input.output.map(a => a.name -> col(s"d.${quote(a.name)}")).toMap
-      DeltaTable
-        .forPath(spark, path)
-        .as("v")
-        .merge(net.as("d"), matchKeys)
-        .whenMatched(count > 0 && change === -count)
-        .delete()
-        .whenMatched()
-        .update(Map(CountColumn -> next))
-        .whenNotMatched()
-        .insert(columns + (CountColumn -> initial))
-        .execute()
-    })
-    else if (!insertOnly && !net.filter(col(SignColumn).isNull || col(SignColumn) < 0L).isEmpty) None
+    if (counted) {
+      def merge(): Unit = {
+        val matchKeys = keys.map(k => col(s"v.$k").eqNullSafe(col(s"d.$k"))).reduce(_ && _)
+        val count     = col(s"v.$CountColumn")
+        val change    = col(s"d.$SignColumn")
+        val invalid   = raise_error(lit("Invalid count in CDF DISTINCT refresh"))
+        val next = when(count > 0 && change > -count && change <= lit(Long.MaxValue) - count, count + change)
+          .otherwise(invalid)
+          .cast(LongType)
+        val initial = when(change > 0 && change <= Long.MaxValue, change).otherwise(invalid).cast(LongType)
+        val columns = input.output.map(a => a.name -> col(s"d.${quote(a.name)}")).toMap
+        DeltaTable
+          .forPath(spark, path)
+          .as("v")
+          .merge(net.as("d"), matchKeys)
+          .whenMatched(count > 0 && change === -count)
+          .delete()
+          .whenMatched()
+          .update(Map(CountColumn -> next))
+          .whenNotMatched()
+          .insert(columns + (CountColumn -> initial))
+          .execute()
+      }
+      CompactCdfWrite.priorState(signed, meta, eligible = true) match {
+        case None => write("cdf_distinct_count_merge")(merge())
+        case Some(old) =>
+          write("cdf_distinct_count_repair") {
+            val changes = net.persist()
+            try
+              buckets(changes.drop(SignColumn)) match {
+                case None          => merge()
+                case Some("false") => ()
+                case Some(filter)  => repairCounts(old.where(filter), changes, insertOnly, path, filter)
+              }
+            finally changes.unpersist()
+          }
+      }
+    } else if (!insertOnly && !net.filter(col(SignColumn).isNull || col(SignColumn) < 0L).isEmpty) None
     else
-      Some(() => {
+      write("cdf_distinct_union_append") {
         val rows = if (insertOnly) signed.drop(SignColumn).distinct() else net.drop(SignColumn)
         scope(rows, target, "left_anti").write.format("delta").mode("append").save(path)
-      })
+      }
   } catch { case NonFatal(_) => None }
+
+  // Group by the original DISTINCT tuple, never its hash. A collision only
+  // includes more existing tuples, which must survive the bucket replacement.
+  private def repairCounts(
+      old: DataFrame,
+      changes: DataFrame,
+      insertOnly: Boolean,
+      path: String,
+      filter: String
+  ): Unit = {
+    val invalid = raise_error(lit("Invalid count in CDF DISTINCT refresh"))
+    val append  = insertOnly && old.isEmpty
+    val totals =
+      if (append) changes
+      else {
+        val prior =
+          old.withColumn(SignColumn, when(col(CountColumn) > 0L, col(CountColumn)).otherwise(invalid)).drop(CountColumn)
+        NetProjection.consolidated(prior.unionByName(changes).coalesce(1))
+      }
+    val count = col(SignColumn)
+    val rows = totals
+      .withColumn(CountColumn, when(count.between(1L, Long.MaxValue), count.cast(LongType)).otherwise(invalid))
+      .drop(SignColumn)
+    // Keep an insert-only commit when no old keys matched. Downstream
+    // projections can then continue to read only the added files.
+    if (append) rows.write.format("delta").mode("append").save(path)
+    else CompactCdfWrite.publish(rows, path, filter)
+  }
 
   def matchesBackingSchema(visible: StructType, backing: StructType): Boolean = {
     val columns = visible.fields.map(field => field.name -> field.dataType).toSeq
