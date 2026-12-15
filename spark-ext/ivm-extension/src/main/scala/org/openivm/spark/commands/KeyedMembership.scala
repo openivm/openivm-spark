@@ -39,6 +39,26 @@ private[commands] object KeyedMembership {
     case _ => None
   }
 
+  // NOT IN can also be expressed as a correlated anti lookup plus a
+  // separate NULL blocker. Trace both occurrences: either one can be
+  // affected by a change, and the blocker must see even out-of-scope NULLs.
+  private def exclusions(test: Expression, key: Attribute): Seq[(LogicalPlan, Attribute)] = test match {
+    case And(IsNotNull(id: Attribute), Not(InSubquery(Seq(a: Attribute), sub)))
+        if id.semanticEquals(key) && a.semanticEquals(key) && sub.children.isEmpty && sub.plan.output.size == 1 =>
+      Seq(sub.plan -> sub.plan.output.head)
+    case And(And(IsNotNull(id: Attribute), Not(hit: Exists)), Not(block: Exists))
+        if id.semanticEquals(key) && hit.joinCond.isEmpty && block.children.isEmpty =>
+      (hit.plan, block.plan) match {
+        case (
+              Project(left, Filter(EqualTo(a: Attribute, OuterReference(outer)), matches)),
+              Project(right, Filter(IsNull(b: Attribute), blockers))
+            ) if outer.semanticEquals(key) && left.forall(local) && right.forall(local) =>
+          Seq(matches -> a, blockers -> b)
+        case _ => Nil
+      }
+    case _ => Nil
+  }
+
   def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String]): Option[Plan] = {
     if (sources.size != 2 || !query.exists(_.isInstanceOf[Window]) || !query.exists(_.isInstanceOf[Distinct]))
       return None
@@ -77,15 +97,14 @@ private[commands] object KeyedMembership {
             }
           case f: Filter if local(f.condition) =>
             trace(f.child, key, onlyKey && f.references.forall(_.semanticEquals(key)))
-          case Filter(And(IsNotNull(id: Attribute), Not(InSubquery(Seq(a: Attribute), sub))), child) =>
+          case Filter(condition, child) =>
             // A NULL blocker can affect every fallback candidate. Require all
             // such keys to be present in the fallback source itself.
             require(sourceOf(child).isDefined)
-            require(
-              id.semanticEquals(key) && a.semanticEquals(key) && sub.children.isEmpty && sub.plan.output.size == 1
-            )
+            val subqueries = exclusions(condition, key)
+            require(subqueries.nonEmpty)
             val left  = trace(child, key, onlyKey)
-            val right = trace(sub.plan, sub.plan.output.head)
+            val right = subqueries.flatMap { case (plan, id) => trace(plan, id) }.toSet
             fallback ++= left
             lookup ++= right
             left ++ right

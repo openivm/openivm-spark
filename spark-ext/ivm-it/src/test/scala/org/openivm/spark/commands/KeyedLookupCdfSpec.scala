@@ -104,17 +104,26 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
   }
 
   it("scopes ranked lookup changes to their keys and propagates a NOT IN null blocker") {
+    checkExclusion("id NOT IN (SELECT id FROM latest)")
+  }
+
+  it("preserves correlated exclusion and an independent NULL blocker") {
+    checkExclusion("""NOT EXISTS (SELECT 1 FROM latest c WHERE c.id = i.id)
+                     | AND NOT EXISTS (SELECT 1 FROM latest c WHERE c.id IS NULL)""".stripMargin)
+  }
+
+  private def checkExclusion(exclusion: String): Unit = {
     val view = "membership_mv"
     sql("CREATE TABLE owners (id STRING, label STRING, revision INT) USING DELTA")
     sql("CREATE TABLE items (id STRING, other INT) USING DELTA")
     sql("INSERT INTO owners VALUES ('x','first',1),('x','second',2),('stable','ok',1)")
     sql("INSERT INTO items VALUES ('a',1),('a',2),('b',3),('x',4),(NULL,5)")
-    val query = """WITH ranked AS (
+    val query = s"""WITH ranked AS (
       | SELECT id, label, row_number() OVER (PARTITION BY id ORDER BY revision DESC NULLS LAST, label ASC NULLS LAST) AS rn
       | FROM default.owners
       |), latest AS (SELECT id, label FROM ranked WHERE rn = 1),
-      | hints AS (SELECT DISTINCT id, NULL AS label FROM default.items
-      | WHERE id IS NOT NULL AND id NOT IN (SELECT id FROM latest)),
+      | hints AS (SELECT DISTINCT id, NULL AS label FROM default.items i
+      | WHERE id IS NOT NULL AND $exclusion),
       | known AS (SELECT * FROM latest UNION DISTINCT SELECT * FROM hints),
       | missing AS (SELECT 'default' AS id, NULL AS label
       | WHERE NOT EXISTS (SELECT 1 FROM known WHERE id = 'default')),
@@ -157,8 +166,12 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
       KeyedMembership.plan(spark, spark.sql(q).queryExecution.analyzed, meta.sourceTables).nonEmpty
     supports(query.replace("id IS NOT NULL AND ", "")) shouldBe false
     val syntheticFallback = """(SELECT id FROM default.items UNION ALL
-      | SELECT 'extra' AS id WHERE NOT EXISTS (SELECT 1 FROM default.items WHERE id = 'extra')) candidates""".stripMargin
-    supports(query.replace("FROM default.items", "FROM " + syntheticFallback)) shouldBe false
+      | SELECT 'extra' AS id WHERE NOT EXISTS (SELECT 1 FROM default.items WHERE id = 'extra')) i""".stripMargin
+    supports(query.replace("FROM default.items i", "FROM " + syntheticFallback)) shouldBe false
+    if (exclusion.contains("NOT EXISTS")) {
+      supports(query.replace("c.id = i.id", "c.id = 'other'")) shouldBe false
+      supports(query.replace("c.id IS NULL", "c.label IS NULL")) shouldBe false
+    }
     supports(query.replace(", label ASC NULLS LAST", "")) shouldBe false
     supports(query.replace("WHERE id = 'default'", "WHERE id = 'other'")) shouldBe false
   }
