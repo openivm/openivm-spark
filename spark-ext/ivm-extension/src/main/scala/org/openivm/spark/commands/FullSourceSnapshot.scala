@@ -9,6 +9,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   CurrentDatabase,
   CurrentUser,
   Expression,
+  Md5,
   Sha2,
   UserDefinedExpression,
   WindowFrame,
@@ -74,14 +75,15 @@ private[commands] object FullSourceSnapshot {
       case udt: UserDefinedType[_] => containsBinary(udt.sqlType)
       case _                       => false
     }
+    // Hashes consume the UTF-8 bytes of a string. Only strip that input
+    // conversion and keep checking the expression that produced the string.
+    def hashInput(input: Expression): Expression = input match {
+      case cast: Cast if cast.dataType == BinaryType && cast.child.dataType == StringType => cast.child
+      case other                                                                          => other
+    }
     def binaryExpression(expr: Expression): Boolean = expr match {
-      // SHA2 hashes the UTF-8 bytes of a string; the inserted cast does not use binary output formatting.
-      case hash: Sha2 =>
-        val input = hash.left match {
-          case cast: Cast if cast.dataType == BinaryType && cast.child.dataType == StringType => cast.child
-          case other                                                                          => other
-        }
-        binaryExpression(input) || binaryExpression(hash.right)
+      case hash: Md5  => binaryExpression(hashInput(hash.child))
+      case hash: Sha2 => binaryExpression(hashInput(hash.left)) || binaryExpression(hash.right)
       case _: WindowSpecDefinition | _: WindowFrame =>
         expr.children.exists(binaryExpression)
       case other =>

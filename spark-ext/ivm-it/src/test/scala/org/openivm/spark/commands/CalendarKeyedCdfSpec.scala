@@ -21,6 +21,28 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     assertMvCorrect(name, query.replace("current_date()", "date_add(current_date(),1)"))
   }
 
+  it("keeps hashed text keys valid across binary display settings without ignoring real binary values") {
+    sql("CREATE TABLE hashed_history(k STRING, rev INT, observed DATE) USING DELTA")
+    sql("INSERT INTO hashed_history VALUES ('a',1,current_date()),('b',2,current_date())")
+    val query = """WITH ranked AS (
+      | SELECT k, rev, row_number() OVER (PARTITION BY k ORDER BY rev DESC, md5(k)) AS r
+      | FROM hashed_history WHERE observed <= current_date()
+      |)
+      | SELECT md5(k) AS id, rev FROM ranked WHERE r=1""".stripMargin
+    val key     = "spark.sql.binaryOutputStyle"
+    val initial = spark.conf.getOption(key)
+    try {
+      spark.conf.set(key, "HEX")
+      sql(s"CREATE MATERIALIZED VIEW hashed_result REFRESH POLICY INCREMENTAL STRICT AS $query")
+      sql("INSERT INTO hashed_history VALUES ('a',3,current_date())")
+      spark.conf.set(key, "UTF-8")
+      refreshMv("hashed_result")
+      assertMvCorrect("hashed_result", query)
+      FullSourceSnapshot.usesBinary(sql("SELECT md5(cast(X'FF' AS STRING))").queryExecution.analyzed) shouldBe true
+      FullSourceSnapshot.usesBinary(sql("SELECT md5(X'FF')").queryExecution.analyzed) shouldBe true
+    } finally initial.fold(spark.conf.unset(key))(spark.conf.set(key, _))
+  }
+
   it("preserves constant rows and repairs nested windows on both images and a date change") {
     sql("CREATE TABLE history(k STRING, rev INT, stamp INT, observed DATE) USING DELTA")
     sql("""INSERT INTO history VALUES
