@@ -234,6 +234,26 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     "__openivm_expr_".r.findAllIn(prepared.sql).length shouldBe 1
   }
 
+  it should "share equivalent zoned timestamp markers while keeping HAVING markers in their own scope" in {
+    val cutoff    = "TIMESTAMP '2026-01-08T00:03:00Z'"
+    val commented = "TIMESTAMP /* UTC /* nested */ */ -- cutoff\n '2026-01-08T01:03:00+01:00'"
+    val grouped = SparkExpressionPrepass.prepare(
+      s"SELECT ts < $cutoff AS early, COUNT(*) FROM events GROUP BY ts < $commented",
+      caseSensitive = false
+    )
+    val ids = markerId.findAllMatchIn(grouped.sql).map(_.group(1)).toVector
+    ids.size shouldBe 2
+    ids.distinct.size shouldBe 1
+
+    val publication = SparkExpressionPrepass.prepare(
+      s"SELECT k, MAX(ts) FROM events GROUP BY k HAVING MAX(ts) < $cutoff",
+      caseSensitive = false
+    )
+    markerId.findAllIn(publication.sql).size shouldBe 1
+    intercept[IllegalStateException](publication.markers.requireAllSeen())
+    publication.markers.requireAllSeen(excludePublicationHaving = true)
+  }
+
   "Spark expression prepass" should "reject nondeterministic and unsupported marker expressions" in {
     intercept[IllegalArgumentException] {
       SparkExpressionPrepass.prepare("SELECT sha2(rand(), 256) FROM src", caseSensitive = false)
