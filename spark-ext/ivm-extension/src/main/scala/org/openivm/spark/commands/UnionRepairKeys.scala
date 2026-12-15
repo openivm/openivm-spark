@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Attribute,
   AttributeMap,
   Cast,
+  CaseWhen,
   EqualNullSafe,
   EqualTo,
   Expression,
@@ -40,8 +41,15 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     val root =
       if (upstream.nonEmpty && inlined.exists(_.isInstanceOf[Union])) WindowActiveKeys.decorrelateLookup(inlined)
       else inlined
+    val paired = upstream.isEmpty && sources.distinct.size == 2 && !root.exists(_.isInstanceOf[Union]) &&
+      (root.collect { case j: Join => j } match {
+        case Seq(j) =>
+          j.joinType == LeftOuter && j.left.exists(_.isInstanceOf[Aggregate]) &&
+          j.left.exists(_.isInstanceOf[Window]) && j.right.exists(_.isInstanceOf[Window])
+        case _ => false
+      })
     if (
-      (upstream.isEmpty && sources.size != 1 && !root.exists(_.isInstanceOf[Union])) ||
+      (!paired && upstream.isEmpty && sources.size != 1 && !root.exists(_.isInstanceOf[Union])) ||
       root.exists(
         _.expressions
           .exists(e => !AppendOnlyProjection.rowLocal(e) || e.exists(FullSourceSnapshot.changesWithoutCommit))
@@ -126,6 +134,37 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         case _ => throw new IllegalArgumentException(node.nodeName)
       }
     }
+    // A non-null MIN or MAX value has a witness in the ungrouped rows.
+    // Probe these narrow columns instead of evaluating the joined windows
+    // just to discover which owner groups may have changed.
+    @scala.annotation.tailrec
+    def beforeExtrema(node: LogicalPlan, id: Expression, key: Expression): Lookup = {
+      require(id.references.subsetOf(node.outputSet) && key.references.subsetOf(node.outputSet))
+      node match {
+        case n if sourceOf(n).nonEmpty =>
+          require(id.isInstanceOf[Attribute] && key.isInstanceOf[Attribute])
+          Lookup(n, id, key)
+        case a: SubqueryAlias => beforeExtrema(a.child, id, key)
+        case f: Filter        => beforeExtrema(f.child, id, key)
+        case w: Window        => beforeExtrema(w.child, id, key)
+        case p: Project =>
+          val observed = through(id, p.output, p.projectList) match {
+            case CaseWhen(Seq((_, field)), None) => field
+            case other                           => other
+          }
+          beforeExtrema(p.child, observed, through(key, p.output, p.projectList))
+        case a: Aggregate =>
+          val argument = through(id, a.output, a.aggregateExpressions) match {
+            case AggregateExpression(Min(attr: Attribute), _, _, _, _) => attr
+            case AggregateExpression(Max(attr: Attribute), _, _, _, _) => attr
+            case _ => throw new IllegalArgumentException("Expected extremum")
+          }
+          val output = through(key, a.output, a.aggregateExpressions)
+          require(a.groupingExpressions.exists(_.semanticEquals(output)))
+          beforeExtrema(a.child, argument, output)
+        case _ => throw new IllegalArgumentException(node.nodeName)
+      }
+    }
     def trace(node: LogicalPlan, key: Expression): Seq[Arm] = {
       require(key.references.subsetOf(node.outputSet))
       node match {
@@ -165,8 +204,13 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         case w: Window =>
           require(
             key.references.forall(ref =>
-              w.partitionSpec.exists(_.semanticEquals(ref)) &&
-                CdfNetChangeGrouping.lossless(ref.dataType)
+              w.partitionSpec.exists { part =>
+                part.semanticEquals(ref) || (paired && (w.child match {
+                  case p: Project =>
+                    through(part, p.output, p.projectList).semanticEquals(through(ref, p.output, p.projectList))
+                  case _ => false
+                }))
+              } && CdfNetChangeGrouping.lossless(ref.dataType)
             )
           )
           trace(w.child, key)
@@ -184,7 +228,9 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           val own            = trace(owner, key)
           if (!other.exists(n => sourceOf(n).exists(changed))) own
           else {
-            val pairs    = equiKeys(j, other).filter(pair => owner.outputSet.contains(pair._1))
+            val pairs = equiKeys(j, other).filter(pair =>
+              owner.outputSet.contains(pair._1) && (!paired || pair._2.references.nonEmpty)
+            )
             val bindings = AttributeMap(pairs.map { case (a, b, _) => a -> b })
             val opposite = if (key.references.forall(bindings.contains)) {
               trace(other, key.transformUp { case a: Attribute => bindings(a) })
@@ -192,9 +238,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               // A change on the opposite side may identify a join key, but not the
               // output group. Look it up on the current owner. Any old owner missing
               // there (including a changed output key) is already covered by its CDF.
-              require(pairs.size == 1 && ((joinedGroup && j.joinType == Inner) || rankedLookup))
+              require(
+                pairs.size == 1 && ((joinedGroup && j.joinType == Inner) || rankedLookup || (paired && !pairs.head._3))
+              )
               val (id, foreign, nullSafe) = pairs.head
-              val lookup                  = if (rankedLookup) beforeRank(owner, id, key) else Lookup(owner, id, key)
+              val lookup =
+                if (paired) beforeExtrema(owner, id, key)
+                else if (rankedLookup) beforeRank(owner, id, key)
+                else Lookup(owner, id, key)
               trace(other, foreign).map { arm =>
                 require(arm.lookup.isEmpty)
                 arm.copy(lookup = Some(lookup.copy(nullSafe = nullSafe)))
@@ -208,7 +259,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     def projectedRankOrJoin: Boolean = {
       val joined = joins.nonEmpty
       val union  = root.exists(_.isInstanceOf[Union])
-      if (upstream.isEmpty) joined && windows.isEmpty
+      if (upstream.isEmpty) paired || (joined && windows.isEmpty)
       else if (!joined) union && windows.nonEmpty
       else if (union) windows.nonEmpty && joins.forall(_.joinType == LeftAnti)
       else {
@@ -291,9 +342,11 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       lookup match {
         case None => projected
         case Some(Lookup(owner, id, key, includeImages, nullSafe)) =>
-          val changed     = projected.output.head
-          val condition   = if (nullSafe) EqualNullSafe(id, changed) else EqualTo(id, changed)
-          val matched     = Join(owner, projected, LeftSemi, Some(condition), JoinHint.NONE)
+          val changed   = projected.output.head
+          val condition = if (nullSafe) EqualNullSafe(id, changed) else EqualTo(id, changed)
+          val pinned    = if (paired) direct(sourceOf(owner).get).bind(owner, sourceOf) else owner
+          if (paired) require(!pinned.exists(n => sourceOf(n).nonEmpty))
+          val matched     = Join(pinned, projected, LeftSemi, Some(condition), JoinHint.NONE)
           val name        = proofs.head._1.name
           val currentKeys = Project(Seq(Alias(key, name)()), matched)
           if (includeImages) {

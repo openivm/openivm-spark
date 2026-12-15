@@ -8,6 +8,42 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+  it("finds changed window owners through an extremum and keeps the join time bounds") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE samples(id STRING, ts INT, tag STRING) USING DELTA")
+    sql("CREATE TABLE periods(tag STRING, ts INT, note STRING) USING DELTA")
+    sql("INSERT INTO samples VALUES ('a',2,'x'),('a',2,'z'),('a',5,'y'),('b',3,'y'),('c',1,NULL),(NULL,4,'x')")
+    sql("INSERT INTO periods VALUES ('X',1,'old'),('Y',2,'other'),('Z',3,'last')")
+    val q = """WITH moments AS (SELECT id, ts, min(tag) AS selected, COUNT(tag) AS n FROM samples GROUP BY id,ts),
+      | owners AS (SELECT id,ts,CASE WHEN n>0 THEN selected END AS tag, n,
+      |            LEAD(ts) OVER(PARTITION BY id ORDER BY ts) AS finish FROM moments),
+      | history AS (SELECT lower(tag) AS key_tag,ts,note,
+      |             LEAD(ts) OVER(PARTITION BY lower(tag) ORDER BY ts) AS finish FROM periods)
+      | SELECT o.id,o.ts,o.finish,h.note FROM owners o LEFT JOIN history h
+      | ON o.tag=h.key_tag AND o.n=1 AND o.ts>=h.ts AND (o.ts<h.finish OR h.finish IS NULL)""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW interval_result $policy AS $q")
+    val counts = "SELECT note, COUNT(*) n FROM interval_result GROUP BY note"
+    sql(s"CREATE MATERIALIZED VIEW period_counts $policy AS $counts")
+    def check(): Unit = {
+      refreshMv("interval_result")
+      refreshMv("period_counts")
+      assertMvCorrect("interval_result", q)
+      assertMvCorrect("period_counts", counts)
+    }
+    sql("INSERT INTO periods VALUES ('y', 3, 'new')")
+    check()
+    sql("UPDATE periods SET tag='X' WHERE note='new'")
+    sql("UPDATE samples SET id='moved' WHERE ts=5")
+    check()
+    sql("DELETE FROM samples WHERE tag='z'")
+    check()
+    sql("DELETE FROM periods WHERE tag='X'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("interval_result") && r.stepName == "joined_window_keys") shouldBe 4
+  }
+
   it("limits a grouped fact to its keys only when a ranked lookup preserves every winning payload") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE deliveries(id STRING, meter STRING, units INT) USING DELTA")
