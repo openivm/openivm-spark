@@ -26,7 +26,8 @@ private[commands] object DistinctPresence {
       path: String,
       counted: Boolean,
       insertOnly: Boolean,
-      read: String => DataFrame
+      read: String => DataFrame,
+      observe: Long => Unit
   ): Option[() => Unit] = try {
     val plan  = InlineCTE(alwaysInline = true)(query)
     val input = AppendOnlyProjection.distinctInput(plan).getOrElse(return None)
@@ -39,7 +40,7 @@ private[commands] object DistinctPresence {
 
     val signed   = NetProjection.signed(spark, input, sources, read).getOrElse(return None)
     val keys     = input.output.map(a => quote(a.name))
-    lazy val net = NetProjection.consolidated(signed)
+    lazy val net = NetProjection.consolidateChanges(signed, observe)
     if (counted) Some(() => {
       val matchKeys = keys.map(k => col(s"v.$k").eqNullSafe(col(s"d.$k"))).reduce(_ && _)
       val count     = col(s"v.$CountColumn")

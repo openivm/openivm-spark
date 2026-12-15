@@ -19,9 +19,43 @@ import scala.util.control.NonFatal
 
 /** Keep small, shuffled MV writes from creating a file per reducer. Budget
   * the final writers using the cost Spark assigns to opening one file.
-  * Leave the exchanges, state partitions and Delta partition columns alone.
+  * Only shrink the input to a grouping when its change files fit that same budget.
   */
 private[commands] object CompactCdfWrite extends PredicateHelper {
+  private def feedBytes(leaf: LogicalPlan): Option[Long] = leaf match {
+    case r: LogicalRelation if r.relation.isInstanceOf[ChangeFeedStatistics.SizedChangeFeed] =>
+      Some(r.relation.sizeInBytes).filter(_ > 0L)
+    case _ => None
+  }
+
+  // Put the equivalent of COALESCE(1) below the grouped change calculation.
+  // A hint after the aggregate would still shuffle all the tiny input files.
+  // Count every occurrence in a UNION ALL, including repeated feeds.
+  def forGrouping(rows: DataFrame, observe: Long => Unit): DataFrame = try {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return rows
+    val input = rows.queryExecution.analyzed
+    if (
+      input.exists {
+        case v: View if v.isTempView                                                         => false
+        case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
+        case _                                                                               => true
+      }
+    ) return rows
+    val leaves = input.collectLeaves()
+    if (!leaves.exists(feedBytes(_).isDefined)) return rows
+    val bytes = leaves.foldLeft(BigInt(0)) { (sum, leaf) =>
+      sum + feedBytes(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return rows)
+    }
+    if (bytes > math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)) rows
+    else {
+      val hinted = rows.coalesce(1)
+      observe(bytes.toLong)
+      hinted
+    }
+  } catch { case NonFatal(_) => rows }
+
   // A row-local signed projection cannot multiply the input rows. When
   // both the old result and its change feed fit in the cost of opening one
   // file, read that result once instead of deleting and reinserting buckets.
@@ -33,11 +67,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
     for {
       bytes <- delta.queryExecution.analyzed.collectLeaves() match {
-        case Seq(r: LogicalRelation) if r.relation.isInstanceOf[ChangeFeedStatistics.SizedChangeFeed] =>
-          Some(r.relation.sizeInBytes)
-        case _ => None
+        case Seq(leaf) => feedBytes(leaf)
+        case _         => None
       }
-      if bytes > 0L && bytes <= budget
+      if bytes <= budget
       log <- DeltaTableVersion.deltaLogOption(spark, meta.location)
       head = log.update()
       if head.version == meta.lastVersion && meta.properties

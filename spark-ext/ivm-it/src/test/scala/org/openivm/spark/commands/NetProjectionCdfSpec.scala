@@ -153,6 +153,43 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
     "spark.sql.shuffle.partitions"  -> "4"
   )
 
+  it("avoids a shuffle only for bounded changes and counts every occurrence of a feed") {
+    sql("CREATE TABLE parcels(id INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO parcels VALUES (1),(1),(2),(NULL)")
+    val frame = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", 1)
+      .option("endingVersion", 1)
+      .table("parcels")
+    val feed    = org.openivm.spark.common.ChangeFeedStatistics.sized(spark, frame).select("id")
+    var bytes   = 0L
+    val reduced = CompactCdfWrite.forGrouping(feed, b => bytes = b)
+    bytes should be > 0L
+    val cost      = "spark.sql.files.openCostInBytes"
+    val adaptive  = "spark.sql.adaptive.enabled"
+    val originals = Seq(cost, adaptive).map(k => k -> spark.conf.get(k))
+    try {
+      spark.conf.set(adaptive, "false")
+      val groups = reduced.groupBy("id").count()
+      groups.queryExecution.executedPlan.exists(_.nodeName == "Coalesce") shouldBe true
+      groups.queryExecution.executedPlan.exists(_.nodeName == "Exchange") shouldBe false
+      groups.collect().toSeq should contain theSameElementsAs feed.groupBy("id").count().collect().toSeq
+
+      def unchanged(rows: org.apache.spark.sql.DataFrame): Unit =
+        (CompactCdfWrite.forGrouping(rows, _ => ()) eq rows) shouldBe true
+
+      unchanged(frame)
+      unchanged(feed.union(spark.range(1).selectExpr("cast(id as int) AS id")))
+      unchanged(feed.crossJoin(feed))
+      spark.conf.set(cost, bytes)
+      unchanged(feed.union(feed))
+      spark.conf.set(cost, bytes - 1L)
+      unchanged(feed)
+      spark.conf.get("spark.sql.shuffle.partitions") shouldBe "4"
+    } finally originals.foreach { case (k, v) => spark.conf.set(k, v) }
+  }
+
   it("folds signed changes into a small terminal bag until a downstream consumer is created") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE deliveries(id INT, k STRING, d DOUBLE) USING DELTA")

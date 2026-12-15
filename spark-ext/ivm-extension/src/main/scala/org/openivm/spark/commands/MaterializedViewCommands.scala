@@ -7934,6 +7934,8 @@ case class RefreshMaterializedViewCommand(
       lazy val signedPlan =
         if (canBindCdf && projectionInputs.size > lockedInputs.size) analyzeForRepair(meta.querySql)
         else originalAnalyzed
+      def recordSmallGroup(bytes: Long): Unit =
+        profile.appendStep("coalesced_cdf_group", s"estimated_bytes=$bytes", 0L)
       def changedRows(source: String): DataFrame =
         cdfRows(spark, source, Seq(changedInputs(source)), if (canBindCdf) projectionInputs.get(source) else None)
       if (
@@ -7970,11 +7972,11 @@ case class RefreshMaterializedViewCommand(
             CompactCdfWrite.priorState(signed.get, meta, provenTerminal) match {
               case Some(old) =>
                 profile.timeStep("terminal_projection_fold") {
-                  CompactCdfWrite.publish(NetProjection.replacement(old, signed.get), meta.location)
+                  CompactCdfWrite.publish(NetProjection.replacement(old, signed.get, recordSmallGroup), meta.location)
                 }
               case None =>
                 NetProjection.write(
-                  NetProjection.consolidated(signed.get),
+                  NetProjection.consolidateChanges(signed.get, recordSmallGroup),
                   sqlIdent(name),
                   meta.location,
                   meta.lastVersion,
@@ -8107,7 +8109,8 @@ case class RefreshMaterializedViewCommand(
             meta.location,
             meta.usesBackingDataTable,
             batchInsertOnly,
-            changedRows
+            changedRows,
+            recordSmallGroup
           )
         }
         if (direct.nonEmpty) {
@@ -10494,12 +10497,17 @@ case class RefreshMaterializedViewCommand(
                                   .load(meta.location)
                               )
                             else None
+                          val delta = spark.table(s"openivm_delta_${source.split("\\.").last}")
+                          val grouped =
+                            if (allowStoredMaxBy && batchInsertOnly && cdfSingleSourceBatch)
+                              CompactCdfWrite.forGrouping(delta, recordSmallGroup)
+                            else delta
                           SharedMaxByAggregateRule
                             .keyedRecompute(
                               spark,
                               snapshot.body,
                               spark.table(source),
-                              spark.table(s"openivm_delta_${source.split("\\.").last}"),
+                              grouped,
                               report,
                               saved,
                               repaired =>

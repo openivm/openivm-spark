@@ -124,6 +124,7 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
 
 class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = super.extraSparkConf ++ Map(
+    "spark.sql.shuffle.partitions"                           -> "4",
     FeatureGate.ProfileRefreshKey                            -> "true",
     SharedMaxByAggregateRule.StoredWinnersEnabledKey         -> "true",
     SharedMaxByAggregateRule.KeyedRecomputeEnabledKey        -> "true",
@@ -172,6 +173,7 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     refreshMv("max_by_current")
     assertMvCorrect("max_by_current", query)
     val steps = RefreshProfileCatalog.scanAll(spark).map(_.stepName).toSet
+    steps should contain("coalesced_cdf_group")
     steps should contain("max_by_stored_winners")
     steps should contain("max_by_winner_merge")
     sql("DELETE FROM max_by_feed WHERE id=1 AND kind=1")

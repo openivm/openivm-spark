@@ -47,6 +47,9 @@ private[commands] object NetProjection {
     AppendOnlyProjection.signedProjection(spark, input, sources, requireLosslessInput = false, Some(changes))
   }
 
+  def consolidateChanges(rows: DataFrame, observe: Long => Unit): DataFrame =
+    consolidated(CompactCdfWrite.forGrouping(rows, observe))
+
   def consolidated(rows: DataFrame): DataFrame = {
     val fields = rows.schema.fields.toSeq.filterNot(_.name == SignColumn)
     val weight = coalesce(sum(col(SignColumn)), raise_error(lit("Invalid net row count")))
@@ -89,9 +92,9 @@ private[commands] object NetProjection {
     StreamingDatasetAccess.ofRows(rows.sparkSession, output)
   }
 
-  def replacement(current: DataFrame, changes: DataFrame): DataFrame = {
+  def replacement(current: DataFrame, changes: DataFrame, observe: Long => Unit = _ => ()): DataFrame = {
     val weight = col(SignColumn)
-    val next   = consolidated(current.withColumn(SignColumn, lit(1L)).unionByName(changes))
+    val next   = consolidateChanges(current.withColumn(SignColumn, lit(1L)).unionByName(changes), observe)
     expand(
       next.where(
         when(weight > 0 && weight <= Long.MaxValue, lit(true))
