@@ -5,6 +5,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Min, Sum}
 import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{IntegerType, LongType}
@@ -19,11 +20,20 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
   private def product(j: Join): Boolean = (j.joinType == Cross || j.joinType == Inner) &&
     j.condition.isEmpty && j.hint == JoinHint.NONE
 
+  // The compiler aliases grouping columns in the initial load. Only
+  // follow bare attributes, never casts or other lossy key expressions.
+  private def direct(fields: Seq[NamedExpression]): AttributeMap[Attribute] =
+    AttributeMap(fields.collect {
+      case a: Attribute               => a             -> a
+      case a @ Alias(b: Attribute, _) => a.toAttribute -> b
+    })
+
   // Before the SUM the grid must contain exactly one copy of each cell.
   private def unique(plan: LogicalPlan): Boolean = plan match {
     case a: Aggregate =>
+      val keys = AttributeSet(direct(a.aggregateExpressions).values.toSeq)
       a.groupingExpressions.nonEmpty && a.groupingExpressions.forall {
-        case k: Attribute => a.outputSet.contains(k) && CdfNetChangeGrouping.lossless(k.dataType)
+        case k: Attribute => keys.contains(k) && CdfNetChangeGrouping.lossless(k.dataType)
         case _            => false
       }
     case j: Join if product(j) => unique(j.left) && unique(j.right)
@@ -31,8 +41,12 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
     case _                     => IntervalGridJoin.domain(plan).isDefined
   }
 
-  private def sumOfBins(group: Aggregate, histogram: LogicalPlan): Option[(Attribute, AggregateExpression)] =
-    group.aggregateExpressions.filterNot(_.isInstanceOf[Attribute]) match {
+  private def sumOfBins(
+      group: Aggregate,
+      histogram: LogicalPlan,
+      dimensions: AttributeMap[Attribute]
+  ): Option[(Attribute, AggregateExpression)] =
+    group.aggregateExpressions.filterNot(n => dimensions.contains(n.toAttribute)) match {
       // Compare against ordinary SUM under the same non-ANSI session. TRY_SUM
       // and checked arithmetic can observe intermediate prefix overflows.
       case Seq(total @ Alias(sum @ AggregateExpression(f: Sum, Complete, false, None, _), _))
@@ -83,6 +97,53 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
     case _ => selected
   }
 
+  /** The grid sometimes starts with DISTINCT keys from the same fact scan
+    * that consumes the curve. Every matching fact supplies exactly one
+    * such tuple. Join the axis to those rows directly and retain the whole
+    * fact bag, including identical facts and holes in the time axis.
+    */
+  private def factDomain(base: LogicalPlan, fact: Join): Option[LogicalPlan] = {
+    def source(plan: LogicalPlan, columns: Seq[Attribute], domain: Boolean): Option[(LogicalRelation, Seq[Int])] =
+      plan match {
+        case Project(fields, child) =>
+          val mapping = direct(fields)
+          if (columns.forall(mapping.contains)) source(child, columns.map(mapping(_)), domain) else None
+        // Only a null check on a join key can be dropped on the domain
+        // side. The original inner equalities already reject NULL keys.
+        case Filter(test, child) if !domain || splitConjunctivePredicates(test).forall {
+              case IsNotNull(a: Attribute) => columns.exists(_.semanticEquals(a))
+              case _                       => false
+            } =>
+          source(child, columns, domain)
+        case r: LogicalRelation if !r.isStreaming && columns.forall(r.outputSet.contains) =>
+          Some(r -> columns.map(a => r.output.indexWhere(_.semanticEquals(a))))
+        case _ => None
+      }
+    for {
+      cross <- Some(base).collect { case j: Join if product(j) => j }
+      if IntervalGridJoin.domain(cross.right).isDefined
+      groups <- Some(cross.left).collect { case a: Aggregate => a }
+      keys     = groups.output
+      original = direct(groups.aggregateExpressions)
+      if keys.nonEmpty && keys.forall(original.contains) && groups.groupingExpressions.toSet == original.values.toSet
+      matching = directKeys(fact, groups)
+      bindings = AttributeMap(matching)
+      if matching.size == keys.size && keys.forall(bindings.contains)
+      (distinct, lhs) <- source(groups.child, keys.map(original(_)), domain = true)
+      (right, rhs)    <- source(fact.right, keys.map(bindings(_)), domain = false)
+      if lhs == rhs && distinct.sameResult(right) && distinct.relation == right.relation
+      predicate <- fact.condition
+      test = predicate.transformUp {
+        case a: Attribute if bindings.contains(a) => bindings(a)
+      }
+      if test.references.subsetOf(cross.right.outputSet ++ fact.right.outputSet)
+    } yield {
+      val valid = Join(cross.right, fact.right, Inner, Some(test), JoinHint.NONE)
+      val copy  = keys.map(k => Alias(bindings(k), k.name)(exprId = k.exprId, qualifier = k.qualifier))
+      Project(copy ++ valid.output, valid)
+    }
+  }
+
   def rewrite(rows: DataFrame, unpartitioned: => Boolean): Option[IntervalGridJoin.Plan] = {
     val result = rows.queryExecution.optimizedPlan
     if (!result.deterministic) return None
@@ -105,9 +166,13 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
       (threshold, end) <- IntervalGridJoin.domain(grid.right)
       if group.groupingExpressions.size == grid.output.size &&
         grid.output.forall(a => group.groupingExpressions.exists(_.semanticEquals(a)))
-      (total, sum) <- sumOfBins(group, join.right)
-      if group.outputSet == grid.outputSet + total
-      if fact.condition.exists(e => !e.references.contains(total) && !e.references.contains(threshold))
+      dimensions = direct(group.aggregateExpressions)
+      (total, sum) <- sumOfBins(group, join.right, dimensions)
+      if AttributeSet(dimensions.values.toSeq) == grid.outputSet
+      scoped = fact.copy(condition = fact.condition.map(_.transformUp {
+        case a: Attribute if dimensions.contains(a) => dimensions(a)
+      }))
+      if scoped.condition.exists(e => !e.references.contains(total) && !e.references.contains(threshold))
       terms <- join.condition.map(splitConjunctivePredicates)
       equalities = directKeys(join, base)
       if equalities.nonEmpty && equalities.size + 1 == terms.size
@@ -138,9 +203,12 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
         keys ++ Seq(lo, first.toAttribute, next.toAttribute, count.toAttribute),
         Filter(GreaterThan(next.toAttribute, lo), swept)
       )
-      val on      = equalities.map { case (a, b) => EqualTo(a, b): Expression }.reduceLeft(And)
-      val matched = Join(base, spans, LeftOuter, Some(on), JoinHint.NONE)
-      val compact = fact.copy(left = constants.map(_.copy(left = matched)).getOrElse(matched))
+      val on       = equalities.map { case (a, b) => EqualTo(a, b): Expression }.reduceLeft(And)
+      val absorbed = if (constants.isEmpty) factDomain(base, scoped) else None
+      val matched  = Join(absorbed.getOrElse(base), spans, LeftOuter, Some(on), JoinHint.NONE)
+      val compact =
+        if (absorbed.isDefined) matched
+        else scoped.copy(left = constants.map(_.copy(left = matched)).getOrElse(matched))
       val writers = IntervalGridJoin.writers(rows.sparkSession, None, unpartitioned)
       val shuffled =
         if (writers > 1)
@@ -152,7 +220,12 @@ private[commands] object CumulativeGridJoin extends PredicateHelper {
       val generated = Generate(Explode(Sequence(start, stop, None)), Nil, false, None, Seq(threshold), shuffled)
       val hits = If(Or(IsNull(lower), LessThan(threshold, lower)), Literal(0L), count.toAttribute.withNullability(true))
       val updated = Alias(hits, total.name)(exprId = total.exprId, qualifier = total.qualifier)
-      val visible = fact.output.map(a => if (a.semanticEquals(total)) updated else a)
+      val visible = fact.output.map {
+        case a if a.semanticEquals(total) => updated
+        case a if dimensions.contains(a) && !dimensions(a).semanticEquals(a) =>
+          Alias(dimensions(a), a.name)(exprId = a.exprId, qualifier = a.qualifier)
+        case a => a
+      }
       result.transformDown { case n if n eq fact => Project(visible, generated) } -> writers
     }
     candidate.flatMap { case (plan, writers) =>

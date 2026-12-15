@@ -4509,10 +4509,25 @@ case class CreateMaterializedViewCommand(
                     )
                       // Initial clustering can compact the grid immediately, even below
                       // the normal file threshold. Split spans only on refresh.
-                      IntervalGridJoin.rewrite(grouped)
+                      IntervalGridJoin
+                        .rewrite(grouped)
+                        .map { grid =>
+                          profile.appendStep("create_interval_grid", s"tasks=${grid.writers}", 0L)
+                          grid
+                        }
+                        .orElse {
+                          if (
+                            initialCountPlan
+                              .exists(_.isInstanceOf[Generate]) && initialCountPlan.exists(_.isInstanceOf[Aggregate])
+                          )
+                            CumulativeGridJoin.rewrite(grouped, unpartitioned = false).map { grid =>
+                              profile.appendStep("create_cumulative_grid", "", 0L)
+                              grid
+                            }
+                          else None
+                        }
                     else None
                   if (grouped ne initial) profile.appendStep("create_grouped_integer_count", "", 0L)
-                  interval.foreach(grid => profile.appendStep("create_interval_grid", s"tasks=${grid.writers}", 0L))
                   val prepared = interval.map(_.rows).getOrElse(grouped)
                   val input =
                     if (effectiveRefreshType == RefreshTypeCode.FullRefresh) FixedDurationAdd(prepared)

@@ -52,6 +52,34 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     val rewritten = CumulativeGridJoin.rewrite(rows, true).getOrElse(fail(rows.queryExecution.optimizedPlan.toString))
     rewritten.rows.schema shouldBe rows.schema
     rewritten.writers shouldBe 2
+    // The pair domain is redundant only when it contains every matching
+    // fact. A restriction on tag can exclude other facts in the same group.
+    def groupCount(frame: org.apache.spark.sql.DataFrame): Int =
+      frame.queryExecution.optimizedPlan.collect { case a: org.apache.spark.sql.catalyst.plans.logical.Aggregate =>
+        a
+      }.size
+    groupCount(rewritten.rows) shouldBe 0
+    // The native initial load adds independent aliases on both key projections.
+    val aliased = sql(
+      query
+        .replace("SELECT k, z FROM grid_hours", "SELECT k AS kk, z FROM grid_hours")
+        .replace("SELECT k,z,i,t FROM keys", "SELECT kk,z,i,t FROM keys")
+        .replace("SELECT g.k,g.z,g.i,g.t,", "SELECT g.k AS category,g.z,g.i AS slot,g.t,")
+        .replace("g.k", "g.kk")
+        .replace("c.k", "c.category")
+        .replace("c.i+", "c.slot+")
+        .replace("JOIN grid_hours f", "JOIN (SELECT k AS id,z,hr,tag FROM grid_hours) f")
+        .replace("=f.k", "=f.id")
+    )
+    val initial = CumulativeGridJoin.rewrite(aliased, false).get.rows
+    groupCount(initial) shouldBe 0
+    initial.exceptAll(aliased).take(1) shouldBe empty
+    aliased.exceptAll(initial).take(1) shouldBe empty
+    val restricted = sql(query.replace("FROM grid_hours GROUP", "FROM grid_hours WHERE tag='x' GROUP"))
+    val guarded    = CumulativeGridJoin.rewrite(restricted, false).get.rows
+    groupCount(guarded) shouldBe 1
+    guarded.exceptAll(restricted).take(1) shouldBe empty
+    restricted.exceptAll(guarded).take(1) shouldBe empty
     rewritten.rows.exceptAll(rows).take(1) shouldBe empty
     rows.exceptAll(rewritten.rows).take(1) shouldBe empty
     val scope    = "xxhash64(k,z) = xxhash64('a','u')"
