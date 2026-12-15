@@ -1,0 +1,323 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  And,
+  Attribute,
+  AttributeMap,
+  Cast,
+  EqualNullSafe,
+  EqualTo,
+  Expression,
+  GetStructField,
+  PredicateHelper
+}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Max, MaxBy, Min}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.{BooleanType, StringType}
+import scala.util.control.NonFatal
+
+/** Derive repair keys for UNION ALL queries and joined window partitions.
+  * A key must reach every changing occurrence through projections, window
+  * partitions, grouping keys or join equalities. Changes on the nullable side
+  * can only affect matching preserved keys. Include both images of key moves.
+  */
+private[commands] object UnionRepairKeys extends PredicateHelper {
+  def repair(
+      spark: SparkSession,
+      analyzed: => LogicalPlan,
+      sources: Seq[String],
+      changedSources: Set[String],
+      facts: => Seq[BoundedLeftJoinFact],
+      upstream: Map[String, DataFrame],
+      cdf: String => DataFrame
+  ): Either[String, (DataFrame, DataFrame)] = try {
+    val inlined = InlineCTE(alwaysInline = true)(analyzed)
+    val root =
+      if (upstream.nonEmpty && inlined.exists(_.isInstanceOf[Union])) WindowActiveKeys.decorrelateLookup(inlined)
+      else inlined
+    if (
+      (upstream.isEmpty && sources.size != 1 && !root.exists(_.isInstanceOf[Union])) ||
+      root.exists(
+        _.expressions
+          .exists(e => !AppendOnlyProjection.rowLocal(e) || e.exists(FullSourceSnapshot.changesWithoutCommit))
+      )
+    )
+      return Left("query_shape")
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).get
+    def strip(e: Expression): Expression = e match {
+      case a: Alias => a.child
+      case _        => e
+    }
+    def through(key: Expression, from: Seq[Attribute], to: Seq[Expression]): Expression = {
+      val mapping = AttributeMap(from.zip(to.map(strip)))
+      key.transformUp { case a: Attribute => mapping(a) }
+    }
+    final case class Lookup(
+        owner: LogicalPlan,
+        joinKey: Expression,
+        output: Expression,
+        includeImages: Boolean = false,
+        nullSafe: Boolean = true
+    )
+    final case class Arm(source: String, key: Expression, attributes: Seq[Attribute], lookup: Option[Lookup] = None)
+
+    def equiKeys(join: Join, side: LogicalPlan): Seq[(Attribute, Expression, Boolean)] = {
+      val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
+      terms
+        .flatMap {
+          case EqualTo(a, b)       => Seq((a, b, false), (b, a, false))
+          case EqualNullSafe(a, b) => Seq((a, b, true), (b, a, true))
+          case _                   => Nil
+        }
+        .collect {
+          case (a: Attribute, b, nullSafe)
+              if a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) &&
+                b.references.subsetOf(side.outputSet) =>
+            (a, b, nullSafe)
+        }
+    }
+    val joins   = root.collect { case j: Join => j }
+    val windows = root.collect { case w: Window => w }
+    // A changed direct fact can be bounded by its groups only if the
+    // other inputs cannot change an owner outside those groups.
+    val rankedFact = upstream.nonEmpty && (sources.toSet -- upstream.keySet).size == 1 &&
+      windows.nonEmpty && joins.nonEmpty && !root.exists(_.isInstanceOf[Union]) &&
+      root.exists(_.isInstanceOf[Aggregate]) && (changedSources -- upstream.keySet).nonEmpty
+    val changed = if (rankedFact) {
+      def occurrences(plan: LogicalPlan): Seq[String] = sourceOf(plan) match {
+        case Some(s) => Seq(s)
+        case None    => plan.children.flatMap(occurrences)
+      }
+      val refs    = occurrences(root)
+      val lookups = changedSources.intersect(upstream.keySet)
+      if (
+        !lookups.forall { source =>
+          refs.count(_ == source) == 1 && joins.exists { j =>
+            j.joinType == LeftOuter && occurrences(j.right) == Seq(source) &&
+            WindowRankOne.unchangedLookup(j.right, upstream(source), cdf(source))
+          }
+        }
+      ) return Left("ranked_lookup_changed")
+      changedSources -- lookups
+    } else changedSources
+    val singleJoin  = upstream.nonEmpty && joins.size == 1
+    val joinedGroup = singleJoin && root.exists(_.isInstanceOf[Aggregate]) && windows.isEmpty
+    val rankedLookup = singleJoin && windows.size == 1 && joins.head.joinType == LeftOuter &&
+      joins.head.left.exists(_.isInstanceOf[Window]) && !root.exists(_.isInstanceOf[Union])
+    // A changed lookup row can refer to an owner other than the one a fresh
+    // ranking picks (ties). Include every potential owner in the current input,
+    // without calculating the window. Left-side changes cover removed owners.
+    @scala.annotation.tailrec
+    def beforeRank(node: LogicalPlan, id: Expression, key: Expression): Lookup = {
+      require(id.isInstanceOf[Attribute] && key.isInstanceOf[Attribute])
+      require(id.references.subsetOf(node.outputSet) && key.references.subsetOf(node.outputSet))
+      node match {
+        case n if sourceOf(n).exists(upstream.contains) => Lookup(n, id, key)
+        case a: SubqueryAlias                           => beforeRank(a.child, id, key)
+        case f: Filter                                  => beforeRank(f.child, id, key)
+        case w: Window                                  => beforeRank(w.child, id, key)
+        case p: Project =>
+          beforeRank(p.child, through(id, p.output, p.projectList), through(key, p.output, p.projectList))
+        case _ => throw new IllegalArgumentException(node.nodeName)
+      }
+    }
+    def trace(node: LogicalPlan, key: Expression): Seq[Arm] = {
+      require(key.references.subsetOf(node.outputSet))
+      node match {
+        case leaf if sourceOf(leaf).nonEmpty =>
+          val name = sourceOf(leaf).get
+          if (changed(name)) Seq(Arm(name, key, leaf.output)) else Nil
+        case a: SubqueryAlias => trace(a.child, key)
+        case p: Project       => trace(p.child, through(key, p.output, p.projectList))
+        case f: Filter        => trace(f.child, key)
+        case d: Distinct      => trace(d.child, key)
+        case u: Union if !u.byName && !u.allowMissingCol =>
+          u.children.flatMap(c => trace(c, through(key, u.output, c.output)))
+        case a: Aggregate if a.groupingExpressions.nonEmpty =>
+          val childKey = through(key, a.output, a.aggregateExpressions)
+          childKey match {
+            case field @ GetStructField(AggregateExpression(MaxBy(value, order), _, false, None, _), _, _)
+                if !order.nullable =>
+              // A new winner can move a group to a different owner. The old
+              // winner must still be in the current group or in a signed image.
+              val source = sourceOf(a.child).get
+              require(upstream.contains(source) && changed(source) && a.groupingExpressions.size == 1)
+              val id = a.groupingExpressions.head
+              require(CdfNetChangeGrouping.lossless(id.dataType))
+              val owner = field.copy(child = value)
+              Seq(Arm(source, id, a.child.output, Some(Lookup(a.child, id, owner, includeImages = true))))
+            case _ =>
+              require(!childKey.exists(_.isInstanceOf[AggregateExpression]))
+              require(
+                (CdfNetChangeGrouping.lossless(childKey.dataType) && a.groupingExpressions
+                  .exists(_.semanticEquals(childKey))) ||
+                  childKey.references.forall(ref =>
+                    a.groupingExpressions.exists(_.semanticEquals(ref)) && CdfNetChangeGrouping.lossless(ref.dataType)
+                  )
+              )
+              trace(a.child, childKey)
+          }
+        case w: Window =>
+          require(
+            key.references.forall(ref =>
+              w.partitionSpec.exists(_.semanticEquals(ref)) &&
+                CdfNetChangeGrouping.lossless(ref.dataType)
+            )
+          )
+          trace(w.child, key)
+        case j: Join if j.joinType == LeftAnti && upstream.keySet == sources.toSet =>
+          val own           = trace(j.left, key)
+          val (id, foreign) = WindowActiveKeys.antiJoinEquality(j).get
+          val others        = trace(j.right, foreign)
+          own ++ others.map { arm =>
+            require(arm.lookup.isEmpty)
+            arm.copy(lookup = Some(Lookup(j.left, id, key)))
+          }
+        case j: Join if j.joinType == Inner || j.joinType == LeftOuter =>
+          val reverse = j.joinType == Inner && key.references.nonEmpty && key.references.subsetOf(j.right.outputSet)
+          val (owner, other) = if (reverse) (j.right, j.left) else (j.left, j.right)
+          val own            = trace(owner, key)
+          if (!other.exists(n => sourceOf(n).exists(changed))) own
+          else {
+            val pairs    = equiKeys(j, other).filter(pair => owner.outputSet.contains(pair._1))
+            val bindings = AttributeMap(pairs.map { case (a, b, _) => a -> b })
+            val opposite = if (key.references.forall(bindings.contains)) {
+              trace(other, key.transformUp { case a: Attribute => bindings(a) })
+            } else {
+              // A change on the opposite side may identify a join key, but not the
+              // output group. Look it up on the current owner. Any old owner missing
+              // there (including a changed output key) is already covered by its CDF.
+              require(pairs.size == 1 && ((joinedGroup && j.joinType == Inner) || rankedLookup))
+              val (id, foreign, nullSafe) = pairs.head
+              val lookup                  = if (rankedLookup) beforeRank(owner, id, key) else Lookup(owner, id, key)
+              trace(other, foreign).map { arm =>
+                require(arm.lookup.isEmpty)
+                arm.copy(lookup = Some(lookup.copy(nullSafe = nullSafe)))
+              }
+            }
+            if (reverse) opposite ++ own else own ++ opposite
+          }
+        case _ => throw new IllegalArgumentException(node.nodeName)
+      }
+    }
+    def projectedRankOrJoin: Boolean = {
+      val joined = joins.nonEmpty
+      val union  = root.exists(_.isInstanceOf[Union])
+      if (upstream.isEmpty) joined && windows.isEmpty
+      else if (!joined) union && windows.nonEmpty
+      else if (union) windows.nonEmpty && joins.forall(_.joinType == LeftAnti)
+      else {
+        // A single ranked owner can drive a lookup. Keep independent
+        // rankings joined after filtering on their existing plan.
+        val grouped    = root.exists(_.isInstanceOf[Aggregate])
+        val rankedJoin = windows.exists(_.child.exists(_.isInstanceOf[Join]))
+        rankedLookup || (windows.size > 1 && rankedJoin) || grouped
+      }
+    }
+    val plainUnion = upstream.nonEmpty && root.exists(_.isInstanceOf[Union]) &&
+      !root.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join])
+    val projectedExtrema = sources.size == 1 && joins.isEmpty && windows.isEmpty &&
+      !root.exists(_.isInstanceOf[Union]) && root.exists {
+        case a: Aggregate =>
+          a.aggregateExpressions.exists(_.exists {
+            case _: MaxBy | _: Min | _: Max => true
+            case _                          => false
+          })
+        case _ => false
+      }
+    def directField(e: Expression): Boolean = strip(e) match {
+      case _: Attribute => true
+      case c: Cast      => c.child.dataType == c.dataType && c.child.isInstanceOf[Attribute]
+      case _            => false
+    }
+    val (input, candidates) = root match {
+      case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
+        if (u.exists(_.isInstanceOf[Window])) u -> u.output.filter(_.dataType == org.apache.spark.sql.types.StringType)
+        else u                                  -> u.output.filter(_.dataType == org.apache.spark.sql.types.DateType)
+      case a: Aggregate
+          if a.groupingExpressions.nonEmpty &&
+            ((upstream.isEmpty && root.exists(_.isInstanceOf[Window])) ||
+              (joinedGroup && !root.exists(_.isInstanceOf[Union])) || plainUnion || projectedExtrema) =>
+        a.child -> a.aggregateExpressions.filter(e => a.groupingExpressions.exists(_.semanticEquals(strip(e))))
+      case p: Project
+          if projectedExtrema || (plainUnion && p.exists(n => n.isInstanceOf[Aggregate] || n.isInstanceOf[Distinct])) =>
+        // Prefer the physical keys before any lossy public projection. If none
+        // are stored, a visible group column bounds a superset of changed rows.
+        val hidden  = p.projectList.filter(_.name.matches("openivm_group_key_[0-9]+"))
+        val visible = p.projectList.filter(e => e.dataType == StringType && directField(e))
+        // A lossy projection can leave only boolean flags as hidden keys.
+        // Prefer visible string keys to repairing every row with the same flags.
+        val flagsOnly = hidden.forall(_.dataType == BooleanType)
+        p.child -> (if (flagsOnly && visible.nonEmpty) visible else hidden)
+      case p: Project if projectedRankOrJoin =>
+        p.child -> p.projectList.filter(e => strip(e).isInstanceOf[Attribute] || (rankedFact && directField(e)))
+      case _ => return Left("query_shape")
+    }
+    val attempts = candidates.filter(e => CdfNetChangeGrouping.lossless(e.dataType)).flatMap { output =>
+      scala.util.Try {
+        val arms = trace(input, strip(output))
+        require(arms.map(_.source).toSet == changed)
+        output.toAttribute -> arms
+      }.toOption
+    }
+    val simple = attempts.filterNot(_._2.exists(_.lookup.isDefined))
+    val proofs = if (simple.nonEmpty) simple else attempts.take(1)
+    if (!proofs.exists(_._2.exists(_.key.references.nonEmpty))) return Left("no_common_key")
+    val direct = facts.map(f => f.name -> f).toMap
+    if (direct.keySet ++ upstream.keySet != sources.toSet) return Left("indirect_source")
+    val current = direct.values.foldLeft(root)((query, fact) => fact.bind(query, sourceOf))
+    if (current.exists(n => sourceOf(n).exists(direct.contains))) return Left("unbound_source")
+
+    // Each trace visits the changed leaves in the same order. Keep all the
+    // columns proved on every branch, then deduplicate equivalent CDF scans.
+    val feeds = changed.iterator.map { source =>
+      source -> direct.get(source).flatMap(_.changes).getOrElse(cdf(source)).queryExecution.analyzed
+    }.toMap
+    val scans = proofs.head._2.indices.map { index =>
+      val Arm(source, _, attrs, lookup) = proofs.head._2(index)
+      val delta                         = feeds(source)
+      val columns = attrs.map(a => delta.output.find(d => d.name == a.name && d.dataType == a.dataType).get)
+      val keys = proofs.map { case (output, arms) =>
+        val Arm(other, key, inputs, _) = arms(index)
+        require(source == other && inputs == attrs)
+        Alias(through(key, attrs, columns), output.name)()
+      }
+      val projected = Project(keys, delta)
+      lookup match {
+        case None => projected
+        case Some(Lookup(owner, id, key, includeImages, nullSafe)) =>
+          val changed     = projected.output.head
+          val condition   = if (nullSafe) EqualNullSafe(id, changed) else EqualTo(id, changed)
+          val matched     = Join(owner, projected, LeftSemi, Some(condition), JoinHint.NONE)
+          val name        = proofs.head._1.name
+          val currentKeys = Project(Seq(Alias(key, name)()), matched)
+          if (includeImages) {
+            val changedKeys = Project(Seq(Alias(through(key, attrs, columns), name)()), delta)
+            Union(Seq(currentKeys, changedKeys))
+          } else currentKeys
+      }
+    }
+    val unique  = scans.groupBy(_.canonicalized).values.map(_.head).toSeq
+    val keys    = Distinct(Union(unique))
+    val changes = StreamingDatasetAccess.ofRows(spark, keys)
+    val rows    = StreamingDatasetAccess.ofRows(spark, current)
+    Right(changes -> rows)
+  } catch { case NonFatal(e) => Left("proof_failed:" + e.getClass.getSimpleName) }
+
+  def restrict(current: DataFrame, keys: DataFrame): DataFrame = {
+    val plan       = current.queryExecution.analyzed
+    val changePlan = keys.queryExecution.analyzed
+    val resolve    = current.sparkSession.sessionState.conf.resolver
+    val conditions = changePlan.output.map { key =>
+      val output = plan.output.find(a => resolve(a.name, key.name)).get
+      EqualNullSafe(output, key): Expression
+    }
+    val replacement = Join(plan, changePlan, LeftSemi, Some(conditions.reduce(And(_, _))), JoinHint.NONE)
+    StreamingDatasetAccess.ofRows(current.sparkSession, replacement)
+  }
+}

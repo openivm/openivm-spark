@@ -34,7 +34,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       probeStep: Option[String],
       appendedFacts: Boolean,
       scopedRows: Option[DataFrame],
-      membershipJoins: Int
+      membershipJoins: Int,
+      snapshot: Option[(DataFrame, DataFrame)]
   )
 
   /** A LEFT JOIN against a single DISTINCT equality key returns exactly one
@@ -308,16 +309,20 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           case _                                               => None
         }
 
-    def selectsGroupingKey(a: Aggregate): Boolean = (a.groupingExpressions, a.aggregateExpressions) match {
-      case (Seq(key: Attribute), Seq(out: Attribute))           => key.exprId == out.exprId
-      case (Seq(key: Attribute), Seq(Alias(out: Attribute, _))) => key.exprId == out.exprId
-      case _                                                    => false
+    def selectsGroupingKeys(a: Aggregate): Boolean = {
+      val keys = a.groupingExpressions.collect { case k: Attribute => k.exprId }
+      val outputs = a.aggregateExpressions.collect {
+        case k: Attribute           => k.exprId
+        case Alias(k: Attribute, _) => k.exprId
+      }
+      keys.nonEmpty && keys.size == a.groupingExpressions.size && outputs.size == a.aggregateExpressions.size &&
+      keys.toSet == outputs.toSet
     }
     val plan =
       if (typedReplacement) ColumnPruning(analyzed).transformUp {
         // After unused bookkeeping counts have been pruned, the grouped
-        // lookup has exactly the same membership as DISTINCT on its key.
-        case a: Aggregate if selectsGroupingKey(a) => Distinct(Project(a.aggregateExpressions, a.child))
+        // lookup is DISTINCT only if all grouping columns are still present.
+        case a: Aggregate if selectsGroupingKeys(a) => Distinct(Project(a.aggregateExpressions, a.child))
       }
       else analyzed
     val observed = inputs(plan).getOrElse(return None)
@@ -523,6 +528,34 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       } else Project(Seq(key), replaceLookup(node, source))
     }
 
+    // An equality to the preserved repair key provides that key directly on
+    // both images of a changed lookup. Further conjuncts can only rule out
+    // matches, and the repair replaces the whole key group in either case.
+    var directLookup   = false
+    var indirectLookup = false
+    def lookupProbe(join: Join, leftKey: Attribute, source: String): LogicalPlan = {
+      val right     = replaceLookup(join.right, source)
+      val predicate = join.condition.get
+      def direct(a: Expression, b: Attribute): Boolean =
+        a.semanticEquals(leftKey) && right.outputSet.contains(b) && b.dataType == leftKey.dataType
+      val key =
+        if (!typedReplacement || !isCdf) None
+        else
+          splitConjunctivePredicates(predicate).collectFirst {
+            case EqualTo(a, b: Attribute) if direct(a, b) => b
+            case EqualTo(b: Attribute, a) if direct(a, b) => b
+          }
+      key match {
+        case Some(value) =>
+          directLookup = true
+          Project(Seq(Alias(value, leftKey.name)()), Filter(IsNotNull(value), right))
+        case None =>
+          indirectLookup = true
+          val left = prune(join.left, (predicate.references + leftKey).intersect(join.left.outputSet))
+          Project(Seq(leftKey), join.copy(left = left, right = right, joinType = LeftSemi))
+      }
+    }
+
     // If an earlier source changed a key, its own probe already covers that key.
     // For every other key, the current preserved input equals the previous one.
     // Matching either signed image against the current prefix therefore covers
@@ -535,15 +568,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           case join: Join =>
             val source  = lookup(join.right).get
             val leftKey = join.left.output.find(_.exprId == key.exprId).get
-            val current = if (active(source)) {
-              val left = prune(join.left, (join.condition.get.references + leftKey).intersect(join.left.outputSet))
-              Seq(
-                Project(
-                  Seq(leftKey),
-                  join.copy(left = left, right = replaceLookup(join.right, source), joinType = LeftSemi)
-                )
-              )
-            } else Seq.empty
+            val current = if (active(source)) Seq(lookupProbe(join, leftKey, source)) else Seq.empty
             probes(join.left, leftKey) ++ current
           case Project(columns, child) =>
             val origin = columns.find(_.exprId == key.exprId).get match {
@@ -598,16 +623,30 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           }
       }
       val scopedRows = if (typedReplacement) Some(StreamingDatasetAccess.ofRows(spark, scoped(plan))) else None
+      // A replacement must also cover appended facts. An inserted row can
+      // share its key with any number of preexisting facts, so recompute
+      // the entire current group even if none of its lookups changed.
+      // When a changed lookup also needs a semi join, keep the keys in
+      // Spark instead of evaluating that join to build a literal predicate.
+      val snapshot =
+        if (
+          appendFact && directLookup && !indirectLookup && useHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty
+        ) {
+          val added = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
+          val all   = StreamingDatasetAccess.ofRows(spark, rows).union(added).toDF(targetKey.name)
+          Some(all -> StreamingDatasetAccess.ofRows(spark, plan))
+        } else None
       Some(
         Repair(
           baseKey.name,
           targetKey.name,
           StreamingDatasetAccess.ofRows(spark, keys),
           compactedLookups.nonEmpty,
-          combined.map(_._2),
+          combined.map(_._2).orElse(if (directLookup) Some("left_join_direct_lookup_keys") else None),
           appendFact,
           scopedRows,
-          membershipJoins
+          membershipJoins,
+          snapshot
         )
       )
     }

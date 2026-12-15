@@ -112,11 +112,12 @@ object DeltaTableVersion {
     * Unexpected metadata read failures propagate instead of implying absence.
     */
   def registeredDeltaLogOption(spark: SparkSession, tableRef: String): Option[DeltaLog] =
-    try {
-      val plan = spark.table(tableRef).queryExecution.analyzed
-      if (plan.exists(_.isInstanceOf[View])) None
-      else deltaLogFromPlan(plan).filter(_.tableExists)
-    } catch { case _: AnalysisException => None }
+    try registeredDeltaLogOption(spark.table(tableRef).queryExecution.analyzed)
+    catch { case _: AnalysisException => None }
+
+  private[spark] def registeredDeltaLogOption(plan: LogicalPlan): Option[DeltaLog] =
+    if (plan.exists(_.isInstanceOf[View])) None
+    else deltaLogFromPlan(plan).filter(_.tableExists)
 
   private def sessionCatalogDeltaLog(spark: SparkSession, tableRef: String): Option[DeltaLog] =
     try {

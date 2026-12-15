@@ -58,8 +58,16 @@ object MvProjectionSource {
     * This reads catalog/Delta metadata only; it never opens OpenIVM state.
     * A change-feed read carries a size estimate (see [[ChangeFeedStatistics]]).
     */
-  def read(spark: SparkSession, source: String, options: Map[String, String]): DataFrame = {
-    val frame = readProjection(spark, spark.table(source), options)
+  def read(spark: SparkSession, source: String, options: Map[String, String]): DataFrame =
+    read(spark, source, options, spark.table(source))
+
+  private[spark] def read(
+      spark: SparkSession,
+      source: String,
+      options: Map[String, String],
+      resolved: DataFrame
+  ): DataFrame = {
+    val frame = readProjection(spark, resolved, options)
       .getOrElse(spark.read.format("delta").options(options).table(source))
     if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedStatistics.sized(spark, frame)
     else frame

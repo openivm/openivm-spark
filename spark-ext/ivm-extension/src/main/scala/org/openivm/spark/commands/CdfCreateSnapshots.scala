@@ -3,11 +3,18 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View, Window}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
-import org.openivm.spark.common.{ChangeWatermark, DeltaTableVersion, MvMetadata, MvProjectionSource}
+import org.openivm.spark.common.{
+  ChangeWatermark,
+  DeltaTableVersion,
+  FeatureGate,
+  MvMetadata,
+  MvProjectionSource,
+  PublicOutputNames
+}
 import org.openivm.spark.compiler.SparkTimeTravelSql
 
 private[spark] object CdfCreateSnapshots {
@@ -61,29 +68,40 @@ private[spark] object CdfCreateSnapshots {
         throw new IllegalStateException(s"CREATE source '${source.name}' changed physical Delta identity")
     }
 
-    def initialRows(spark: SparkSession, plan: LogicalPlan): DataFrame =
-      org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, bind(spark, plan, (_, _) => ()))
+    def initialRows(spark: SparkSession, plan: LogicalPlan, resolved: Map[String, DataFrame] = Map.empty): DataFrame =
+      org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, bind(spark, plan, (_, _) => (), resolved))
 
     private[commands] def bind(
         spark: SparkSession,
         plan: LogicalPlan,
-        onSource: (LogicalPlan, Source) => Unit
+        onSource: (LogicalPlan, Source) => Unit,
+        resolved: Map[String, DataFrame] = Map.empty
     ): LogicalPlan = {
+      val bindFiles = resolved.nonEmpty && FeatureGate.windowSnapshotCacheEnabled(spark) &&
+        plan.exists(_.isInstanceOf[Window])
       val frames = sources.map { source =>
-        val raw = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
-        verifyRead(raw, source.name, source.dataPath, source.tableId, source.version)
+        val reader = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
+        verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
+        val raw =
+          if (bindFiles && resolved.contains(source.name))
+            LockedDeltaScan.pinned(reader, source.version)
+          else reader
         val schemaChanged = source.schema.fields.exists { field =>
           val matches = raw.schema.fields.filter(_.name.equalsIgnoreCase(field.name))
           matches.length != 1 || matches.head.dataType != field.dataType
         }
+        val projection = resolved.get(source.name) match {
+          case Some(relation) => MvProjectionSource.projection(relation.queryExecution.analyzed)
+          case None           => MvProjectionSource.projectionView(spark, source.name)
+        }
         require(
-          !schemaChanged || MvProjectionSource.isProjection(spark, source.name),
+          !schemaChanged || projection.isDefined,
           s"CREATE source '${source.name}' schema changed while capturing its snapshot"
         )
         source.name -> MvProjectionSource.project(
           raw,
           source.schema,
-          names = MvProjectionSource.outputNames(spark, source.name)
+          names = projection.fold(PublicOutputNames.Empty)(view => PublicOutputNames.of(view.desc.properties))
         )
       }.toMap
       val used = scala.collection.mutable.Set.empty[String]

@@ -1,6 +1,10 @@
 package org.openivm.spark.streaming
 
+import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.execution.SparkPlan
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StateStoreRestoreExec, StateStoreSaveExec}
+import org.apache.spark.sql.streaming.OutputMode
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2Relation
 import org.apache.spark.sql.execution.streaming.runtime.StreamingRelation
@@ -8,6 +12,17 @@ import org.apache.spark.sql.execution.streaming.runtime.StreamingRelation
 import scala.jdk.CollectionConverters._
 
 private[streaming] object StreamingPlanCompatibility {
+  def initialRestore(plan: SparkPlan, keys: Seq[Attribute]): Option[SparkPlan] = plan match {
+    case r: StateStoreRestoreExec if r.stateInfo.exists(_.storeVersion == 0L) && r.keyExpressions == keys =>
+      Some(r.child)
+    case _ => None
+  }
+
+  def appendStateKeys(plan: SparkPlan): Option[Seq[Attribute]] = plan match {
+    case s: StateStoreSaveExec if s.outputMode.contains(OutputMode.Append()) && s.stateInfo.nonEmpty =>
+      Some(s.keyExpressions)
+    case _ => None
+  }
 
   def extract(plan: LogicalPlan): Option[CompatibleStreamingPlan] = plan match {
     case relation: StreamingRelation =>

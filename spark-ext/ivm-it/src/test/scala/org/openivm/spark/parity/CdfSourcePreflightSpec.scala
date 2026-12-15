@@ -106,6 +106,55 @@ class CdfSourcePreflightSpec extends IvmParitySpecBase("cdf-source-preflight") w
       profile.filter(row => row.stepName == "metadata_pre_sql" && row.detail.contains("cdf_change_availability"))
     preflight.size shouldBe 1
     preflight.head.detail should include("source_count=2")
+    profile.map(_.stepName) should not contain "cdf_resolved_inputs"
     assertMvCorrect(mv, query)
+  }
+
+  it("binds a full policy query to the current public projection and its changing base input") {
+    sql("CREATE TABLE cpsp_dim(k INT,v STRING) USING DELTA")
+    sql("CREATE TABLE cpsp_events(k INT) USING DELTA")
+    sql("INSERT INTO cpsp_dim VALUES (1,'x'),(1,'x'),(2,'z')")
+    sql("INSERT INTO cpsp_events VALUES (1),(2),(3),(NULL)")
+    val parent = "SELECT DISTINCT k,v FROM default.cpsp_dim"
+    sql(s"CREATE MATERIALIZED VIEW default.cpsp_labels REFRESH POLICY INCREMENTAL STRICT AS $parent")
+    val child = """WITH labels AS (SELECT * FROM default.cpsp_labels)
+      |SELECT e.k,l.v FROM default.cpsp_events e LEFT JOIN labels l ON e.k=l.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW default.cpsp_policy REFRESH POLICY FULL AS $child")
+    def check(): Unit = {
+      refreshMv("default.cpsp_labels")
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv("default.cpsp_policy")
+      val steps = RefreshProfileCatalog.scanAll(spark)
+      steps.filter(_.stepName == "cdf_resolved_inputs").map(_.detail).toSeq shouldBe Seq("count=1")
+      steps.map(_.detail).mkString("\n") should include("reason_code=policy_full")
+      assertMvCorrect("cpsp_policy", child.replace("default.cpsp_labels", s"($parent) p"))
+    }
+    sql("UPDATE cpsp_dim SET k=3 WHERE k=1")
+    sql("INSERT INTO cpsp_events VALUES (3)")
+    check()
+    sql("DELETE FROM cpsp_dim WHERE k=2")
+    sql("DELETE FROM cpsp_events WHERE k IS NULL")
+    check()
+  }
+
+  it("resolves locked upstream projections once per refresh and sees later key moves and deletes") {
+    sql("CREATE TABLE cpsp_source (k INT, v INT) USING DELTA")
+    sql("INSERT INTO cpsp_source VALUES (1, 10), (1, 20), (2, 30)")
+    val parent = "SELECT k, COUNT(*) AS n FROM cpsp_source GROUP BY k"
+    val child  = "SELECT k, n FROM cpsp_parent"
+    sql(s"CREATE MATERIALIZED VIEW cpsp_parent REFRESH POLICY INCREMENTAL STRICT AS $parent")
+    sql(s"CREATE MATERIALIZED VIEW cpsp_child REFRESH POLICY INCREMENTAL STRICT AS $child")
+
+    Seq("UPDATE cpsp_source SET k = 3 WHERE v = 10", "DELETE FROM cpsp_source WHERE k = 2").foreach { sqlText =>
+      sql(sqlText)
+      refreshMv("cpsp_parent")
+      assertMvCorrect("cpsp_parent", parent)
+      RefreshProfileCatalog.removeAll(spark)
+      refreshMv("cpsp_child")
+      val steps = RefreshProfileCatalog.scanAll(spark)
+      steps.filter(_.stepName == "cdf_resolved_inputs").map(_.detail).toSeq shouldBe Seq("count=1")
+      steps.map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+      assertMvCorrect("cpsp_child", parent)
+    }
   }
 }

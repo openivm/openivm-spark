@@ -1,0 +1,107 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey   -> "true",
+    AppendOnlyProjection.EnabledKey -> "true"
+  )
+  it("keeps float identities when replacing a bucket shared by the two signs of zero") {
+    sql("CREATE TABLE readings(id INT, d DOUBLE, f FLOAT) USING DELTA")
+    sql("""INSERT INTO readings VALUES
+          |(1,CAST('-0.0' AS DOUBLE),CAST('0.0' AS FLOAT)),
+          |(2,CAST('0.0' AS DOUBLE),CAST('-0.0' AS FLOAT)),
+          |(3,CAST('NaN' AS DOUBLE),NULL),(4,NULL,CAST('NaN' AS FLOAT))""".stripMargin)
+    val query = "SELECT d,f FROM readings"
+    sql(s"CREATE MATERIALIZED VIEW projected_readings REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def bits(q: String) = spark.sql(q).collect().toSeq.map { row =>
+      (
+        Option(row.getAs[java.lang.Double]("d")).map(v => java.lang.Double.doubleToRawLongBits(v)),
+        Option(row.getAs[java.lang.Float]("f")).map(v => java.lang.Float.floatToRawIntBits(v))
+      )
+    }
+    bits(query) should contain((Some(Long.MinValue), Some(0)))
+    def check(): Unit = {
+      refreshMv("projected_readings")
+      bits("SELECT d,f FROM projected_readings") should contain theSameElementsAs bits(query)
+    }
+    sql("UPDATE readings SET d=CAST('0.0' AS DOUBLE), f=CAST('-0.0' AS FLOAT) WHERE id=1")
+    check()
+    sql("DELETE FROM readings WHERE id IN (2,3)")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("projected_readings") && r.stepName == "projection_cdf_net") shouldBe 2
+  }
+
+  it("reconciles the entire SQL equality class in an unbounded floating-point replacement") {
+    val name = "float_groups"
+    sql(
+      s"CREATE TABLE $name USING DELTA AS SELECT CAST(txt AS DOUBLE) d FROM VALUES ('-0.0'),('-0.0'),('0.0'),('NaN'),(NULL) AS v(txt)"
+    )
+    val table   = io.delta.tables.DeltaTable.forName(spark, name)
+    val version = table.history(1).select("version").head().getLong(0)
+    val path    = table.detail().select("location").head().getString(0)
+    val signed = spark.sql("""SELECT CAST(txt AS DOUBLE) d, CAST(w AS DECIMAL(38,0)) AS openivm_multiplicity
+                              |FROM VALUES ('-0.0',-1),('0.0',1),('NaN',-1) AS v(txt,w)""".stripMargin)
+    NetProjection.write(NetProjection.consolidated(signed), name, path, version)((_, _) => None)
+    val rows = spark.table(name).collect().toSeq
+    rows.count(_.isNullAt(0)) shouldBe 1
+    rows.filterNot(_.isNullAt(0)).map(r => java.lang.Double.doubleToRawLongBits(r.getDouble(0))) should
+      contain theSameElementsAs Seq(Long.MinValue, 0L, 0L)
+  }
+
+  it("reconciles all exact rows in a changed hash bucket and keeps large change sets relational") {
+    sql("CREATE TABLE names(id BIGINT, a STRING, b STRING) USING DELTA")
+    // xxhash64 skips NULL inputs. Only the first tuple changes.
+    sql("INSERT INTO names VALUES (1,NULL,'x'), (2,'x',NULL), (3,'x',NULL), (4,NULL,NULL)")
+    sql("INSERT INTO names SELECT id+10,cast(id AS STRING),'big' FROM range(150001)")
+    val q = "SELECT a,b FROM names"
+    sql(s"CREATE MATERIALIZED VIEW pairs REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("pairs")
+      assertMvCorrect("pairs", q)
+    }
+    sql("UPDATE names SET b='y' WHERE id=1")
+    check()
+    sql("DELETE FROM names WHERE id BETWEEN 10 AND 10010")
+    check()
+    sql("DELETE FROM names WHERE id>=10")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("pairs"))
+    steps.count(_.stepName == "signed_projection_replace") shouldBe 2
+    steps.count(_.stepName == "projection_cdf_net") shouldBe 3
+  }
+
+  it("preserves duplicate delivery counts when updates cancel after projection or remove only some copies") {
+    sql("CREATE TABLE feed(id INT, k STRING, v INT) USING DELTA")
+    sql("INSERT INTO feed VALUES(1, NULL, 1), (2, NULL, 1), (3, 'a', 1), (4, 'A', 1), (5, 'b', 0)")
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    val q      = "SELECT lower(k) AS label FROM feed WHERE v>0"
+    sql(s"CREATE MATERIALIZED VIEW labels $policy AS $q")
+    val counts = "SELECT label, COUNT(*) AS n FROM labels GROUP BY label"
+    sql(s"CREATE MATERIALIZED VIEW totals $policy AS $counts")
+    def check(): Unit = {
+      refreshMv("labels")
+      refreshMv("totals")
+      assertMvCorrect("labels", q)
+      assertMvCorrect("totals", counts)
+    }
+    sql("UPDATE feed SET k=upper(k), v=v+1 WHERE id<>5")
+    check()
+    sql("UPDATE feed SET k='B' WHERE id IN (1, 3)")
+    sql("UPDATE feed SET v=1 WHERE id=5")
+    check()
+    sql("UPDATE feed SET v=0 WHERE id IN (1, 3)")
+    sql("DELETE FROM feed WHERE id=2")
+    check()
+    sql("UPDATE feed SET k='b' WHERE id=5")
+    sql("INSERT INTO feed VALUES (6, 'b', 1), (7, 'B', 1), (8, NULL, 2)")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("labels") && r.stepName == "projection_cdf_net") shouldBe 4
+  }
+}
