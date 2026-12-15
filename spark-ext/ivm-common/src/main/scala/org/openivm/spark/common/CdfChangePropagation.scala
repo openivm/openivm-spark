@@ -2,6 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.View
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.types.StructType
 import org.slf4j.LoggerFactory
 
@@ -66,11 +67,17 @@ final class CdfChangePropagation extends ChangePropagation {
       viewName: String,
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark],
-      resolved: Map[String, CdfChangePropagation.ResolvedSource]
+      resolved: Map[String, CdfChangePropagation.ResolvedSource],
+      onRead: (String, DeltaLog) => Unit = (_, _) => ()
   ): Seq[ChangeBatch] = {
     val effective = effectivePersistedVersions(spark, viewName, sources, persisted)
     sources.distinct.flatMap { src =>
-      val currentOpt = resolved.get(src).map(_.version).orElse(CdfChangePropagation.tableLatestVersion(spark, src))
+      val currentOpt = resolved.get(src).map(_.version).orElse {
+        DeltaTableVersion.currentOption(spark, src).map { case (log, version) =>
+          onRead(src, log)
+          version
+        }
+      }
       currentOpt.flatMap { cur =>
         val from = effective.getOrElse(src, CdfChangeBatch.NoBaseline)
         if (cur > from) Some(CdfChangeBatch(src, startVersionExclusive = from, endVersionInclusive = cur))

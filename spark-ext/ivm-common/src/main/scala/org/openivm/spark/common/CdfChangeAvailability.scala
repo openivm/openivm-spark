@@ -105,7 +105,7 @@ object CdfChangeAvailability {
       spark: SparkSession,
       batches: Seq[CdfChangeBatch],
       proveAppend: Boolean,
-      resolved: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
+      resolved: Map[String, DeltaLog] = Map.empty
   ): Checked = {
     val reasons = Map.newBuilder[String, String]
     val appends = Map.newBuilder[String, ProvenAppend]
@@ -121,7 +121,7 @@ object CdfChangeAvailability {
               sourceBatches.map(_.endVersionInclusive).max,
               overlap = group.size > 1,
               proveAppend = proveAppend && sourceBatches.size == 1,
-              resolved = resolved.get(source).map(_.log)
+              resolved = resolved.get(source)
             )
             () => check().left.map(detail => s"cdf_change_data_unavailable ($detail)")
           }

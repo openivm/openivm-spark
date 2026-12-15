@@ -6253,6 +6253,15 @@ case class RefreshMaterializedViewCommand(
           }
         }.toMap
       } else Map.empty[String, CdfChangePropagation.ResolvedSource]
+      // Only a bounded UNION preflight can reuse an unlocked log. Keep
+      // these handles local to this refresh and separate from resolvedCdf.
+      // The schema check resolves the name again. A proven append still
+      // requires both the original path and the table identity to match.
+      lazy val appendUnion = meta.refreshType == RefreshTypeCode.SimpleProjection &&
+        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
+        AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
+      lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
+      val unionLogs         = Map.newBuilder[String, DeltaLog]
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
           if (distinctPresence && !forcedFull && propagation.requiresDmlInterception) {
@@ -6286,9 +6295,17 @@ case class RefreshMaterializedViewCommand(
                 advance.changeBatches
               case None =>
                 propagation match {
-                  case cdf: CdfChangePropagation if resolvedCdf.nonEmpty =>
-                    profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
-                    cdf.collectChangesAt(spark, viewNameStr, changeFeedSources, sourceWatermarks, resolvedCdf)
+                  case cdf: CdfChangePropagation if resolvedCdf.nonEmpty || collectUnion =>
+                    if (resolvedCdf.nonEmpty)
+                      profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
+                    cdf.collectChangesAt(
+                      spark,
+                      viewNameStr,
+                      changeFeedSources,
+                      sourceWatermarks,
+                      resolvedCdf,
+                      (source, log) => if (collectUnion) { unionLogs += source -> log; () }
+                    )
                   case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
                 }
             }
@@ -6538,12 +6555,12 @@ case class RefreshMaterializedViewCommand(
       // Checked before anything is applied, so an unreadable change feed is never partially applied.
       // A refresh that already recomputes reads no change rows and needs no check.
       val tryCheckedUnionAppend =
-        meta.refreshType == RefreshTypeCode.SimpleProjection && cdfChangeBatches.size > 1 &&
+        cdfChangeBatches.size > 1 &&
           cdfChangeBatches.size == changeBatches.size && !initializingPolicy && !forcedFull &&
           policyChange.isEmpty && preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
           propagation.requiresMvCdf && !propagation.requiresDmlInterception && !staticSettingsChanged &&
-          spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
-          AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
+          appendUnion
+      val appendLogs = if (tryCheckedUnionAppend) unionLogs.result() else Map.empty[String, DeltaLog]
       val checkedCdf =
         if (cdfChangeBatches.isEmpty || meta.refreshType == RefreshTypeCode.FullRefresh || stateLag.nonEmpty)
           CdfChangeAvailability.Checked(Map.empty, Map.empty)
@@ -6557,7 +6574,7 @@ case class RefreshMaterializedViewCommand(
                 spark,
                 ordinaryCdf,
                 proveAppend = tryCheckedUnionAppend,
-                resolved = resolvedCdf
+                resolved = resolvedCdf.map { case (s, r) => s -> r.log } ++ appendLogs
               )
             }
           }
@@ -7117,7 +7134,10 @@ case class RefreshMaterializedViewCommand(
             MvProjectionSource.project(
               raw,
               freshSchemas(source),
-              names = MvProjectionSource.outputNames(spark, source)
+              names = currentSourceRelations
+                .get(source)
+                .map(rows => MvProjectionSource.outputNames(rows.queryExecution.analyzed))
+                .getOrElse(MvProjectionSource.outputNames(spark, source))
             )
           )
         }
@@ -8077,8 +8097,14 @@ case class RefreshMaterializedViewCommand(
             }.getOrElse(refused("analysis"))
         } else None
       if (unionCdfAppend.isDefined) {
-        if (checkedUnionAppends.nonEmpty)
-          profile.appendStep("direct_cdf_union_checked_appends", s"source_count=${checkedUnionAppends.size}", 0L)
+        if (checkedUnionAppends.nonEmpty) {
+          val reused = checkedUnionAppends.keysIterator.count(appendLogs.contains)
+          profile.appendStep(
+            "direct_cdf_union_checked_appends",
+            s"source_count=${checkedUnionAppends.size};reused_logs=$reused",
+            0L
+          )
+        }
         return applyBoundedCdf(cdfChangeBatches, "direct_cdf_union_append") {
           unionCdfAppend.get.write.format("delta").mode("append").save(meta.location)
         }

@@ -41,8 +41,12 @@ object DeltaTableVersion {
    * target has no Delta transaction log.
    */
   def latest(spark: SparkSession, tableNameOrPath: String): Long =
+    current(spark, tableNameOrPath)._2
+
+  private def current(spark: SparkSession, name: String): (DeltaLog, Long) =
     OpenIvmMetrics.time(LookupMetric) {
-      deltaLogFor(spark, tableNameOrPath).update().version
+      val log = deltaLogFor(spark, name)
+      log -> log.update().version
     }
 
   /**
@@ -50,9 +54,12 @@ object DeltaTableVersion {
    * Delta table (unknown identifier, no transaction log, unreadable path).
    */
   def latestOption(spark: SparkSession, tableNameOrPath: String): Option[Long] =
+    currentOption(spark, tableNameOrPath).map(_._2)
+
+  private[common] def currentOption(spark: SparkSession, name: String): Option[(DeltaLog, Long)] =
     try {
-      val version = latest(spark, tableNameOrPath)
-      if (version < 0L) None else Some(version)
+      val result = current(spark, name)
+      if (result._2 < 0L) None else Some(result)
     } catch {
       case NonFatal(_) => None
     }

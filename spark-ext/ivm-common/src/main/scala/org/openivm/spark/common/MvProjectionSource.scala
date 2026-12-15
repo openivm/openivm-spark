@@ -29,6 +29,9 @@ object MvProjectionSource {
   def outputNames(spark: SparkSession, source: String): PublicOutputNames =
     projectionView(spark, source).fold(PublicOutputNames.Empty)(view => PublicOutputNames.of(view.desc.properties))
 
+  private[spark] def outputNames(plan: LogicalPlan): PublicOutputNames =
+    projection(plan).fold(PublicOutputNames.Empty)(view => PublicOutputNames.of(view.desc.properties))
+
   /** Backing columns carry the view's [[PublicOutputNames]] physical names; rows staged through the public
     * schema keep public names, so a missing physical name falls back to the public one.
     */
