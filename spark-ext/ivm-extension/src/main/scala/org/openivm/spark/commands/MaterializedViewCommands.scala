@@ -4518,7 +4518,13 @@ case class CreateMaterializedViewCommand(
                     if (effectiveRefreshType == RefreshTypeCode.FullRefresh) FixedDurationAdd(prepared)
                     else prepared
                   if (input ne prepared) profile.appendStep("create_fixed_duration", "", 0L)
-                  input.createOrReplaceTempView(temp)
+                  val output =
+                    if (interval.isDefined) input
+                    else
+                      CompactCdfWrite(input) { writers =>
+                        profile.appendStep("create_compact_writers", s"writers=$writers", 0L)
+                      }
+                  output.createOrReplaceTempView(temp)
                   cdfInitialView = Some(temp)
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
@@ -7141,7 +7147,12 @@ case class RefreshMaterializedViewCommand(
       def overwriteKeySlice(current: DataFrame, filter: String, grid: Boolean = false): Unit =
         if (filter != "false") {
           val selected = current.where(filter)
-          val rows     = if (grid) CumulativeGridJoin.restrictInputs(selected) else selected
+          val rows =
+            if (grid) CumulativeGridJoin.restrictInputs(selected)
+            else
+              CompactCdfWrite(selected) { writers =>
+                profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
+              }
           rows.write
             .format("delta")
             .mode("overwrite")
