@@ -18,6 +18,50 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     steps should not contain "execute_full_refresh_writer"
   }
 
+  it("uses both change images for projected existence checks without multiplying facts") {
+    val view = "projected_membership_mv"
+    sql("CREATE TABLE events (id STRING, a INT, b INT) USING DELTA")
+    sql("CREATE TABLE lookup_a (k INT, v INT) USING DELTA")
+    sql("CREATE TABLE lookup_b (k INT) USING DELTA")
+    sql("INSERT INTO events VALUES ('x',1,NULL),('x',1,NULL),('y',2,3),('stable',9,9),(NULL,NULL,3)")
+    sql("INSERT INTO lookup_a VALUES (1,1),(1,2),(9,2),(NULL,1)")
+    sql("INSERT INTO lookup_b VALUES (3),(9)")
+    val query = """SELECT f.id,
+       | CASE WHEN EXISTS (SELECT 1 FROM lookup_a d WHERE d.k = f.a) THEN f.a ELSE -1 END AS resolved,
+       | EXISTS (SELECT 1 FROM lookup_b d WHERE f.b <=> d.k) AS found
+       | FROM events f""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    meta.properties.contains(ClockedCdf.Property) shouldBe true
+    val version = mvDataVersion(view)
+    def check(): Unit = {
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    sql("DELETE FROM lookup_a WHERE v = 1")
+    sql("INSERT INTO lookup_b VALUES (NULL)")
+    check()
+    sql("UPDATE lookup_a SET k = 2 WHERE k = 1")
+    check()
+    sql("UPDATE events SET id = 'moved', b = 9 WHERE id = 'y'")
+    sql("DELETE FROM lookup_b WHERE k = 3")
+    check()
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+    changes.where("id = 'stable'").count() shouldBe 0L
+    checkProfile(view, "membership_key_repair", 3)
+    val noKey = "SELECT EXISTS (SELECT 1 FROM lookup_a d WHERE d.k = f.a) AS found FROM events f"
+    ClockedCdf.prepare(
+      spark,
+      noKey,
+      sql(noKey).queryExecution.analyzed,
+      meta.sourceTables.filterNot(_.endsWith("lookup_b"))
+    ) shouldBe None
+  }
+
   it("scopes ranked lookup changes to their keys and propagates a NOT IN null blocker") {
     val view = "membership_mv"
     sql("CREATE TABLE owners (id STRING, label STRING, revision INT) USING DELTA")

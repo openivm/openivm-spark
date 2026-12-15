@@ -175,7 +175,10 @@ private[commands] object ClockedCdf {
     // These plans need no work on a clock tick without a source commit.
     val keyed =
       if (!timed && staticKeys)
-        KeyedMembership.plan(spark, analyzed, sources).orElse(LatestDistinctSnapshot.plan(spark, analyzed, sources))
+        KeyedMembership
+          .plan(spark, analyzed, sources)
+          .orElse(LatestDistinctSnapshot.plan(spark, analyzed, sources))
+          .orElse(CalendarKeyed.membership(spark, analyzed, sources, instant))
       else None
     if ((!timed && keyed.isEmpty) || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
     val now = instant.truncatedTo(ChronoUnit.MICROS)

@@ -2,8 +2,8 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
+import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{DateType, TimestampType}
@@ -23,7 +23,30 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   private def at(e: Expression, day: Int): Expression =
     e.transform { case _: CurrentDate => Literal(day, DateType) }
 
-  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] = Try {
+  // A projected EXISTS contributes one boolean, even for duplicate lookup rows.
+  // Expose these inputs to the pinned key repair without multiplying the fact.
+  def membership(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
+    query match {
+      case p: Project if sources.size >= 2 && p.projectList.exists(_.exists(_.isInstanceOf[Exists])) =>
+        Try(RewritePredicateSubquery(PullupCorrelatedPredicates(p))).toOption.flatMap { exposed =>
+          val joins = exposed.collect { case j: Join => j }
+          if (joins.nonEmpty && joins.forall(_.joinType.isInstanceOf[ExistenceJoin]))
+            build(spark, exposed, sources, now, membership = true)
+          else None
+        }
+      case _ => None
+    }
+
+  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
+    build(spark, query, sources, now, membership = false)
+
+  private def build(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      now: Instant,
+      membership: Boolean
+  ): Option[Plan] = Try {
     val inlined = InlineCTE(alwaysInline = true)(query)
     // Expose an anti-join's inputs to both the source snapshot and the key
     // tracer. Leaving a correlated source inside an expression would miss it.
@@ -69,7 +92,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       require(root.output.count(_.name.equalsIgnoreCase(a.name)) == 1)
       a.name -> org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(now)
     }
-    require(boundaries.nonEmpty || projected.nonEmpty)
+    require(boundaries.nonEmpty || projected.nonEmpty || membership)
     // Delta-key expansion replays the generator and its input on both
     // images. A changing filter below it would hide yesterday's elements.
     require(!root.exists {
@@ -120,12 +143,16 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       boundaries: Seq[Boundary],
       projected: Option[(String, Long)]
   ) extends Plan {
-    val reason                       = if (projected.isDefined) "keyed_clock_repair" else "calendar_keyed_repair"
+    val reason =
+      if (projected.isDefined) "keyed_clock_repair"
+      else if (boundaries.nonEmpty) "calendar_keyed_repair"
+      else "membership_key_repair"
     private val ranked               = frozen.exists(_.isInstanceOf[Window])
     val refreshType                  = if (ranked) RefreshTypeCode.WindowPartition else RefreshTypeCode.GroupRecompute
     val refreshTypeName              = if (ranked) "WINDOW_PARTITION" else "GROUP_RECOMPUTE"
     private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt
-    override def unchanged(previous: Instant): Boolean = projected.isEmpty && day(previous) == today
+    override def unchanged(previous: Instant): Boolean =
+      projected.isEmpty && (boundaries.isEmpty || day(previous) == today)
 
     def changes(input: Inputs): Option[Update] = {
       val spark     = input.spark

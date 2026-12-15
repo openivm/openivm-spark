@@ -20,7 +20,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, MaxBy, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BooleanType, StringType, StructType}
@@ -327,7 +327,9 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               j.right.collectLeaves().forall(_.isInstanceOf[OneRowRelation]) =>
           // A constant parameter row contributes no independent changes.
           trace(j.left, key)
-        case j: Join if j.joinType == Inner || j.joinType == LeftOuter || (grid && j.joinType == Cross) =>
+        case j: Join
+            if j.joinType == Inner || j.joinType == LeftOuter || (grid && j.joinType == Cross) ||
+              (bindCalendar.nonEmpty && j.joinType.isInstanceOf[ExistenceJoin]) =>
           val reverse = j.joinType == Inner && key.references.nonEmpty && key.references.subsetOf(j.right.outputSet)
           val (owner, other) = if (reverse) (j.right, j.left) else (j.left, j.right)
           val own            = trace(owner, key)
@@ -351,7 +353,19 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               val lookup =
                 if (rankedLookup || (windowSlice && owner.exists(_.isInstanceOf[Window])))
                   beforeRank(owner, id, key, nonNull = windowSlice && !nullSafe)
-                else Lookup(owner, id, key)
+                else {
+                  // A membership test only adds a boolean. Probing a later
+                  // foreign key need not evaluate unrelated earlier tests.
+                  @scala.annotation.tailrec
+                  def required(node: LogicalPlan): LogicalPlan = node match {
+                    case prev: Join
+                        if prev.joinType.isInstanceOf[ExistenceJoin] &&
+                          (id.references ++ key.references).subsetOf(prev.left.outputSet) =>
+                      required(prev.left)
+                    case other => other
+                  }
+                  Lookup(required(owner), id, key)
+                }
               trace(other, foreign).map { arm =>
                 require(windowSlice || arm.lookup.isEmpty)
                 arm.copy(lookup = Some(lookup.copy(nullSafe = nullSafe, previous = arm.lookup)))
