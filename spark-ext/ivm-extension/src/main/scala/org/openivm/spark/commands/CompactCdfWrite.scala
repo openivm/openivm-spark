@@ -9,7 +9,9 @@ import org.apache.spark.sql.catalyst.expressions.{
   SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.LeftSemi
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 
@@ -28,33 +30,55 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     case _ => None
   }
 
-  // Put the equivalent of COALESCE(1) below the grouped change calculation.
-  // A hint after the aggregate would still shuffle all the tiny input files.
   // Count every occurrence in a UNION ALL, including repeated feeds.
-  def forGrouping(rows: DataFrame, observe: Long => Unit): DataFrame = try {
+  private def compactBytes(rows: DataFrame, keyProbe: Boolean): Option[Long] = {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
-    if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return rows
+    if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return None
     val input = rows.queryExecution.analyzed
     if (
       input.exists {
-        case v: View if v.isTempView                                                         => false
+        case v: View if v.isTempView || keyProbe => false
+        case _: Distinct if keyProbe             => false
+        case j: Join if keyProbe && j.joinType == LeftSemi =>
+          j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
         case _                                                                               => true
       }
-    ) return rows
+    ) return None
     val leaves = input.collectLeaves()
-    if (!leaves.exists(feedBytes(_).isDefined)) return rows
+    if (!leaves.exists(feedBytes(_).isDefined)) return None
     val bytes = leaves.foldLeft(BigInt(0)) { (sum, leaf) =>
-      sum + feedBytes(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return rows)
+      sum + feedBytes(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return None)
     }
-    if (bytes > math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)) rows
-    else {
-      val hinted = rows.coalesce(1)
-      observe(bytes.toLong)
-      hinted
-    }
+    if (bytes > math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)) None
+    else Some(bytes.toLong)
+  }
+
+  // Put COALESCE below the grouping. After the aggregate it would leave the
+  // original shuffle in place.
+  def forGrouping(rows: DataFrame, observe: Long => Unit): DataFrame = try {
+    compactBytes(rows, keyProbe = false)
+      .map { bytes =>
+        val hinted = rows.coalesce(1)
+        observe(bytes)
+        hinted
+      }
+      .getOrElse(rows)
   } catch { case NonFatal(_) => rows }
+
+  // A semi join can only discard keys. Bound all of its scans, including
+  // repeated inputs. Leave the actual payload joins distributed.
+  def forLookupKeys(rows: DataFrame): Option[DataFrame] = try {
+    compactBytes(rows, keyProbe = true).map { _ =>
+      def single(child: LogicalPlan) = Repartition(1, shuffle = false, child)
+      val probes = rows.queryExecution.analyzed.transformUp {
+        case d: Distinct => d.copy(child = single(d.child))
+        case j: Join     => j.copy(left = single(j.left), right = single(j.right))
+      }
+      StreamingDatasetAccess.ofRows(rows.sparkSession, probes)
+    }
+  } catch { case NonFatal(_) => None }
 
   // A row-local signed projection cannot multiply the input rows. When
   // both the old result and its change feed fit in the cost of opening one

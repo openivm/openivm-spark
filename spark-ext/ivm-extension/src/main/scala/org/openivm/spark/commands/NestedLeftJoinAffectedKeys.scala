@@ -583,8 +583,9 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val arms = probes(plan, targetKey)
     if (arms.isEmpty) None
     else {
+      val boundedLookups = isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true")
       val combined =
-        if (isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true"))
+        if (boundedLookups)
           try combineLookupProbes(spark, arms, node => sourceOf(node).contains(observed.head))
           catch {
             case NonFatal(error) =>
@@ -626,15 +627,16 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       // A replacement must also cover appended facts. An inserted row can
       // share its key with any number of preexisting facts, so recompute
       // the entire current group even if none of its lookups changed.
-      // When a changed lookup also needs a semi join, keep the keys in
-      // Spark instead of evaluating that join to build a literal predicate.
+      // Keep indirect lookups distributed unless their semi joins and all
+      // changed inputs fit in Spark's budget for one small scan.
       val snapshot =
         if (
-          appendFact && directLookup && !indirectLookup && useHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty
+          appendFact && directLookup && (!indirectLookup || boundedLookups) && useHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty
         ) {
-          val added = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
-          val all   = StreamingDatasetAccess.ofRows(spark, rows).union(added).toDF(targetKey.name)
-          Some(all -> StreamingDatasetAccess.ofRows(spark, plan))
+          val added   = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
+          val all     = StreamingDatasetAccess.ofRows(spark, rows).union(added).toDF(targetKey.name)
+          val compact = if (indirectLookup) CompactCdfWrite.forLookupKeys(all) else Some(all)
+          compact.map(_ -> StreamingDatasetAccess.ofRows(spark, plan))
         } else None
       Some(
         Repair(

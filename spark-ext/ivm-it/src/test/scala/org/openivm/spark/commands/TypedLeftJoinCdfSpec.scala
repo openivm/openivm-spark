@@ -111,7 +111,7 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     check()
   }
 
-  it("keeps mixed direct and indirect lookup keys in Spark when facts are appended") {
+  it("uses group replacement for mixed lookups only when every key scan fits") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE mixed_entries_src(k STRING, v INT) USING DELTA")
     sql("CREATE TABLE mixed_prices_src(k STRING, p INT) USING DELTA")
@@ -128,14 +128,47 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     sql("INSERT INTO mixed_entries_src VALUES ('a',1), ('c',4), (NULL,3)")
     sql("INSERT INTO mixed_prices_src VALUES ('b',6), ('b',6), ('c',7)")
     sql("INSERT INTO mixed_units_src VALUES (1,'one'),(2,'two')")
-    Seq("mixed_entries", "mixed_prices", "mixed_units", "mixed_rates").foreach(refreshMv)
-    assertMvCorrect("mixed_rates", query)
-    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("mixed_rates")).map(_.stepName)
+    def check(): Seq[String] = {
+      Seq("mixed_entries", "mixed_prices", "mixed_units", "mixed_rates").foreach(refreshMv)
+      assertMvCorrect("mixed_rates", query)
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .filter(_.viewName.endsWith("mixed_rates"))
+        .groupBy(_.refreshId)
+        .values
+        .maxBy(_.head.profileTimestamp.getTime)
+        .map(_.stepName)
+    }
+    val steps = check()
     withClue(steps.mkString(", ")) {
       steps should contain("left_join_direct_lookup_keys")
       steps should contain("left_join_typed_keyed_replace")
       steps should not contain "left_join_group_replace"
     }
+    val bounded = NestedLeftJoinAffectedKeys.BoundedLookupKeysEnabled
+    val parts   = "spark.sql.shuffle.partitions"
+    val cost    = "spark.sql.files.openCostInBytes"
+    val saved   = Seq(bounded, parts, cost).map(k => k -> spark.conf.getOption(k))
+    try {
+      spark.conf.set(bounded, "true")
+      spark.conf.set(parts, "4")
+      // Reusing an existing fact key must preserve all its siblings. A moved
+      // lookup also repairs rows at the old key, including null fact keys.
+      sql("INSERT INTO mixed_entries_src VALUES ('a',2), ('d',4), (NULL,3)")
+      sql("INSERT INTO mixed_prices_src VALUES ('a',7), ('d',8)")
+      sql("UPDATE mixed_units_src SET v=3 WHERE v=1")
+      check() should contain("left_join_group_replace")
+
+      spark.conf.set(cost, "1")
+      sql("INSERT INTO mixed_entries_src VALUES ('d',3), ('e',5)")
+      sql("INSERT INTO mixed_prices_src VALUES ('c',0)")
+      sql("DELETE FROM mixed_units_src WHERE v=2")
+      check() should contain("left_join_typed_keyed_replace")
+    } finally
+      saved.foreach {
+        case (key, Some(value)) => spark.conf.set(key, value)
+        case (key, None)        => spark.conf.unset(key)
+      }
   }
 
   it("repairs every sibling on both sides of a moved lookup key with extra join conditions") {
