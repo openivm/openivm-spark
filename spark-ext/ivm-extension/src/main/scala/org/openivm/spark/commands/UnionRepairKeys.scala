@@ -15,6 +15,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   GetStructField,
   Literal,
+  Stack,
   PredicateHelper
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, MaxBy, Min}
@@ -236,6 +237,10 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         case p: Project                                    => trace(p.child, through(key, p.output, p.projectList))
         case f: Filter                                     => trace(f.child, key)
         case s: Sort if bindCalendar.nonEmpty && !s.global => trace(s.child, key)
+        case g: Generate if bindCalendar.nonEmpty && g.generator.isInstanceOf[Stack] =>
+          // STACK expands a single row. An inherited owner still covers every
+          // output, including a change to the number of unpivoted rows.
+          trace(g.child, key)
         case g: Generate if bindCalendar.nonEmpty && g.generator.isInstanceOf[Explode] =>
           // Both images must expand before deriving a partition key which
           // includes an array element. Only row-local inputs are admissible.
@@ -302,6 +307,13 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           require(j.left.outputSet.contains(l) && j.right.outputSet.contains(r))
           require(equiKeys(j, j.right).exists { case (x, y, _) => x.semanticEquals(l) && y.semanticEquals(r) })
           trace(j.left, l) ++ trace(j.right, r)
+        case j: Join if j.joinType == LeftAnti && bindCalendar.nonEmpty =>
+          // Every candidate match of a conjunctive anti join shares the
+          // preserved equality key, even when other predicates reject it.
+          val pairs    = equiKeys(j, j.right).filter(pair => j.left.outputSet.contains(pair._1))
+          val bindings = AttributeMap(pairs.map { case (a, b, _) => a -> b })
+          require(key.references.nonEmpty && key.references.forall(bindings.contains))
+          trace(j.left, key) ++ trace(j.right, key.transformUp { case a: Attribute => bindings(a) })
         case j: Join if j.joinType == LeftAnti && upstream.keySet == sources.toSet =>
           val own           = trace(j.left, key)
           val (id, foreign) = WindowActiveKeys.antiJoinEquality(j).get
@@ -310,6 +322,11 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
             require(arm.lookup.isEmpty)
             arm.copy(lookup = Some(Lookup(j.left, id, key)))
           }
+        case j: Join
+            if bindCalendar.nonEmpty && j.joinType == Cross &&
+              j.right.collectLeaves().forall(_.isInstanceOf[OneRowRelation]) =>
+          // A constant parameter row contributes no independent changes.
+          trace(j.left, key)
         case j: Join if j.joinType == Inner || j.joinType == LeftOuter || (grid && j.joinType == Cross) =>
           val reverse = j.joinType == Inner && key.references.nonEmpty && key.references.subsetOf(j.right.outputSet)
           val (owner, other) = if (reverse) (j.right, j.left) else (j.left, j.right)

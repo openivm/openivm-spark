@@ -24,7 +24,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     e.transform { case _: CurrentDate => Literal(day, DateType) }
 
   def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] = Try {
-    val root                 = InlineCTE(alwaysInline = true)(query)
+    val inlined = InlineCTE(alwaysInline = true)(query)
+    // Expose an anti-join's inputs to both the source snapshot and the key
+    // tracer. Leaving a correlated source inside an expression would miss it.
+    val root = WindowActiveKeys.decorrelateLookup(inlined).transformAllExpressions {
+      case c: Cast if c.dataType == TimestampType && c.child.isInstanceOf[CurrentTimestamp] => c.child
+    }
     val sourceOf             = WindowRefreshSources.resolve(spark, sources).get
     val zone                 = spark.sessionState.conf.sessionLocalTimeZone
     def dated(e: Expression) = e.exists(_.isInstanceOf[CurrentDate])

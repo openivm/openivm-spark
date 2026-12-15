@@ -110,6 +110,38 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     }
   }
 
+  it("traces grouping owners through anti joins, parameter rows and STACK without using clock values as keys") {
+    sql("CREATE TABLE rollup_input(k STRING,id INT) USING DELTA")
+    sql("CREATE TABLE rollup_excluded(k STRING,id INT) USING DELTA")
+    sql("INSERT INTO rollup_input VALUES ('A',1),('A',1),('B',2),(NULL,3)")
+    sql("INSERT INTO rollup_excluded VALUES ('B',2)")
+    val q = """WITH kept AS (
+               | SELECT f.k, count(*) AS n, sum(f.id) AS s
+               | FROM rollup_input AS f CROSS JOIN (SELECT 0 AS floor) p
+               | WHERE f.id > p.floor AND NOT EXISTS (
+               |  SELECT 1 FROM rollup_excluded AS d WHERE d.k=f.k AND d.id=f.id)
+               | GROUP BY f.k
+               |), metrics AS (
+               | SELECT k, STACK(2,'count',n,'sum',s) AS (label,metric) FROM kept
+               |)
+               |SELECT k,label,metric,CAST(current_timestamp() AS TIMESTAMP) AS stamp FROM metrics""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW live_rollups REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val name = spark.sessionState.sqlParser.parseTableIdentifier("live_rollups")
+    def check(): Unit = {
+      refreshMv("live_rollups")
+      val meta    = MvCatalog.lookup(spark, name).get
+      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+      val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
+      assertMvCorrect("live_rollups", q.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    }
+    sql("UPDATE rollup_excluded SET k='A',id=1 WHERE id=2")
+    check()
+    sql("INSERT INTO rollup_input VALUES ('B',2),('C',5)")
+    sql("DELETE FROM rollup_excluded")
+    check()
+    check()
+  }
+
   it("finds changed owners through normalized lookup keys, including unmatched and duplicate rows") {
     sql("CREATE TABLE sales(id INT, sku STRING, d DATE) USING DELTA")
     sql("CREATE TABLE prices(code STRING, p INT) USING DELTA")
