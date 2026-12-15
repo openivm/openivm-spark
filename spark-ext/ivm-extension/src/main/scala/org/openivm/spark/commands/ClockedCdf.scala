@@ -157,7 +157,7 @@ private[commands] object ClockedCdf {
       })) || SparkTimeTravelSql.hasSnapshotPin(sql)
     ) return None
     val now       = instant.truncatedTo(ChronoUnit.MICROS)
-    val candidate = CalendarProjection.plan(spark, analyzed, sources, now)
+    val candidate = CalendarProjection.plan(spark, analyzed, sources, now).orElse(InventorySnapshot.plan(spark, analyzed, sources, now))
     candidate
       .filter { p =>
         p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&

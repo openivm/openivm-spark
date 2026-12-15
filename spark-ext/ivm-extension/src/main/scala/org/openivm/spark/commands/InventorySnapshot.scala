@@ -1,0 +1,226 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
+import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, InlineCTE}
+import org.apache.spark.sql.catalyst.plans.{Cross, Inner, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.{StringType, TimestampType}
+import org.openivm.spark.common.RefreshTypeCode
+
+import java.time.Instant
+import scala.util.Try
+
+/** A time-filtered event stream, partition-local state and calendar/lookup joins.
+  * Restrict only the driving window. Global bounds and lookup rankings must still
+  * see every row at their respective source versions. A key outside the repair
+  * set has identical input partitions. Above the window, a changed scalar
+  * projection or changed right match would itself have added the key, so all
+  * remaining rows, including their multiplicities, survive unchanged.
+  */
+private[commands] object InventorySnapshot extends PredicateHelper {
+  private def strip(e: Expression): Expression = e match {
+    case a: Alias => a.child
+    case _ => e
+  }
+
+  private def substitute(e: Expression, attributes: Seq[Attribute], terms: Seq[Expression]): Expression = {
+    val mapping = AttributeMap(attributes.zip(terms))
+    e.transformDown { case a: Attribute if mapping.contains(a) => mapping(a) }
+  }
+
+  private def atTime(time: Instant): PartialFunction[Expression,Expression] = {
+    case _: CurrentTimestamp => Literal.create(java.sql.Timestamp.from(time), TimestampType)
+  }
+
+  // Follow an expression down the preserved side only. A generated date or
+  // a nullable lookup payload cannot serve as the window replacement key.
+  private def lineage(path: Seq[LogicalPlan], e: Expression): Seq[Expression] = {
+    val terms = path.scanLeft(e) {
+      case (expr, p: Project) => substitute(expr, p.output, p.projectList.map(strip))
+      case (expr, _) => expr
+    }
+    require(path.zip(terms).forall { case (node, term) =>
+      term.references.nonEmpty && term.references.subsetOf(node.outputSet)
+    })
+    terms.take(path.size)
+  }
+
+  private final case class Lookup(index: Int, owner: Int, left: Expression, right: Attribute, dependencies: Set[String], clock: Boolean)
+  private final case class Scalar(index: Int, fields: Seq[Expression])
+
+  def plan(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      now: Instant
+  ): Option[ClockedCdf.Plan] = Try {
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).get
+    val root = CollapseProject(EliminateSubqueryAliases(InlineCTE(alwaysInline = true)(query)))
+    def clock(node: LogicalPlan): Boolean = node.expressions.exists(_.exists(_.isInstanceOf[CurrentTimestamp]))
+    require(root.exists(clock) && MvDeterminism.varyingExpressions(root).forall(_.isInstanceOf[CurrentTimestamp]))
+    require(!root.exists(_.expressions.exists(e =>
+      SubqueryExpression.hasSubquery(e) || e.exists(FullSourceSnapshot.changesWithoutCommit)
+    )))
+    // Every right-hand input must have a known dependency vector. Opaque
+    // scans, samples and arbitrary limits could change without a CDF commit.
+    def dependencies(node: LogicalPlan): Set[String] = sourceOf(node) match {
+      case Some(source) => Set(source)
+      case None => node match {
+        case _: OneRowRelation => Set.empty
+        case _: Project | _: Filter | _: Window | _: Aggregate | _: Join | _: Generate | _: ResolvedHint =>
+          node.children.flatMap(dependencies).toSet
+        case _ => throw new IllegalArgumentException(node.nodeName)
+      }
+    }
+    val path = Iterator.iterate(Option(root))(_.flatMap(_.children.headOption)).takeWhile(_.nonEmpty).flatten.toVector
+    val source = sourceOf(path.last).get
+    val windows = path.indices.filter(i => path(i).isInstanceOf[Window])
+    require(windows.size == 1)
+    val index = windows.head
+    val window = path(index).asInstanceOf[Window]
+    require(window.partitionSpec.size == 1 && CdfNetChangeGrouping.lossless(window.partitionSpec.head.dataType))
+    val partition = lineage(path.drop(index), window.partitionSpec.head).last
+    val (name, keys) = root.output.iterator.filter(a => a.dataType == StringType && !a.nullable).flatMap { out =>
+      Try {
+        val trace = lineage(path, out)
+        val remaining = trace.last.transformDown {
+          case e if e.semanticEquals(partition) => Literal.create(null, e.dataType)
+        }
+        // Every input in a partition maps to the same output key. Several
+        // partitions can map to one key, in which case repair all of them.
+        require(remaining.references.isEmpty)
+        out.name -> trace
+      }.toOption
+    }.take(1).toList.head
+    val gate = path.size - 2
+    require(gate > index + 2 && !path.exists(clock))
+    val cross = path(gate).asInstanceOf[Join]
+    require(cross.joinType == Cross && cross.condition.isEmpty)
+    val cutoff = cross.right.asInstanceOf[Project]
+    require(cutoff.child.isInstanceOf[OneRowRelation] && clock(cutoff))
+    val guard = path(gate-1).asInstanceOf[Filter]
+    require(path(gate-2).asInstanceOf[Project].references.subsetOf(cross.left.outputSet))
+    val predicate = substitute(guard.condition, cutoff.output, cutoff.projectList.map(strip))
+    require(predicate.references.subsetOf(cross.left.outputSet))
+    require(path.slice(index+1,gate-1).forall(_.isInstanceOf[Project]))
+    val joins = path.take(index).zipWithIndex.flatMap {
+      case (j: Join, i) => Some(j -> i)
+      case (_: Project | _: Filter, _) => None
+      case (g: Generate, _) if g.generator.isInstanceOf[Explode] => None
+      case _ => throw new IllegalArgumentException("non-local operator above window")
+    }
+    val scalars = joins.collect { case (j, i) if j.joinType == Cross =>
+      require(j.condition.isEmpty && j.right.isInstanceOf[Aggregate] &&
+        j.right.asInstanceOf[Aggregate].groupingExpressions.isEmpty &&
+        j.right.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType)))
+      dependencies(j.right)
+      val parent = path(i-1) match {
+        case f: Filter if f.references.subsetOf(j.left.outputSet) => path(i-2)
+        case p => p
+      }
+      val fields = parent.asInstanceOf[Project].projectList.map(strip).filter(_.references.intersect(j.right.outputSet).nonEmpty)
+      require(fields.nonEmpty && fields.forall(e => CdfNetChangeGrouping.lossless(e.dataType)))
+      Scalar(i, fields)
+    }
+    val lookups = joins.collect { case (j,i) if j.joinType != Cross =>
+      require(j.joinType == LeftOuter || j.joinType == Inner)
+      val pairs = splitConjunctivePredicates(j.condition.get).flatMap {
+        case EqualTo(a,b) => Seq(a -> b, b -> a)
+        case EqualNullSafe(a,b) => Seq(a -> b, b -> a)
+        case _ => Nil
+      }.collect { case (l, r: Attribute) if l.references.nonEmpty && l.references.subsetOf(j.left.outputSet) &&
+        j.right.outputSet.contains(r) && l.dataType == r.dataType => l -> r }
+      // Prefer a key available before the window, to avoid running it
+      // merely to discover which partitions a changed lookup can reach.
+      val direct = pairs.flatMap { case (l,r) =>
+        Try(lineage(path.slice(i+1,index+2),l).last -> r).toOption
+      }.headOption
+      val (l,r) = direct.getOrElse(pairs.head)
+      require(j.right.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType)))
+      require(j.right.output.map(_.name.toLowerCase(java.util.Locale.ROOT)).distinct.size == j.right.output.size)
+      Lookup(i,if (direct.nonEmpty) index+1 else i+1,l,r,dependencies(j.right),j.right.exists(clock))
+    }
+    Snapshot(root, now, source, index, predicate, name, keys, scalars, lookups)
+  }.toOption
+
+  private final case class Snapshot(
+      query: LogicalPlan,
+      at: Instant,
+      source: String,
+      window: Int,
+      predicate: Expression,
+      name: String,
+      keys: Seq[Expression],
+      scalars: Seq[Scalar],
+      lookups: Seq[Lookup]
+  ) extends ClockedCdf.Plan {
+    val frozen: LogicalPlan = query.transformAllExpressions(atTime(at))
+    val reason = "clocked_window_partition"
+    val refreshType = RefreshTypeCode.WindowPartition
+    val refreshTypeName = "WINDOW_PARTITION"
+
+    def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = Some(ClockedCdf.Update(reason, () => replace(input)))
+
+    private def replace(input: ClockedCdf.Inputs): Unit = {
+      val spark = input.spark
+      def rows(p: LogicalPlan): DataFrame = StreamingDatasetAccess.ofRows(spark, p)
+      def path(p: LogicalPlan) = Iterator.iterate(p)(_.children.head).take(keys.size).toVector
+      val current = path(input.pinned.initialRows(spark, frozen).queryExecution.analyzed)
+      lazy val previous = path(input.before.initialRows(spark, query.transformAllExpressions(atTime(input.previous))).queryExecution.analyzed)
+      def projected(plan: LogicalPlan, expr: Expression): DataFrame = rows(Project(Seq(Alias(expr, name)()), plan))
+      def condition(time: Instant) = predicate.transformDown(atTime(time))
+      // A stable row moves into or out of the window only when it crosses
+      // the live cutoff. Both CDF images cover all other membership changes.
+      val moved = Not(EqualNullSafe(condition(at), condition(input.previous)))
+      val boundary = projected(Filter(moved,current.last), keys.last)
+      val direct = input.batches.filter(_.baseTable == source).map { batch =>
+        val changes = input.read(batch).queryExecution.analyzed
+        val cols = current.last.output.map(a => changes.output.find(b => b.name == a.name && b.dataType == a.dataType).get)
+        projected(changes, substitute(keys.last,current.last.output,cols))
+      }
+      // A scalar bound can change a retained interval, e.g. on day rollover.
+      // Compare only the expressions that consume the bound for each left row.
+      val bounds = scalars.map { scalar =>
+        val i = scalar.index
+        def values(node: LogicalPlan): Seq[Expression] = {
+          val p = node.asInstanceOf[Join].right
+          val result = rows(p).collect()
+          require(result.length == 1)
+          val literals = p.output.zipWithIndex.map { case (a,k) => Literal.create(result.head.get(k),a.dataType) }
+          scalar.fields.map(substitute(_,p.output,literals))
+        }
+        val test = values(current(i)).zip(values(previous(i))).map { case (a,b) => Not(EqualNullSafe(a,b)):Expression }
+        projected(Filter(test.reduceLeft(Or),current(i+1)),keys(i))
+      }
+      val changed = input.batches.map(_.baseTable).toSet
+      val affectedLookups = lookups.filter(l => l.clock || l.dependencies.exists(changed)).flatMap { lookup =>
+        val i = lookup.index
+        val before = rows(previous(i).asInstanceOf[Join].right)
+        val after = rows(current(i).asInstanceOf[Join].right)
+        val delta = WindowActiveKeys.changedKeys(after,before,Seq(lookup.right.name))
+        // An unchanged left row can only gain or lose matches for a changed
+        // right equality key. Earlier changes already cover removed left rows.
+        if (delta.isEmpty) None
+        else {
+          val changedKeys = delta.queryExecution.analyzed
+          val condition = EqualNullSafe(lookup.left,changedKeys.output.head)
+          val matched = Join(current(lookup.owner),changedKeys,LeftSemi,Some(condition),JoinHint.NONE)
+          Some(projected(matched,keys(lookup.owner)))
+        }
+      }
+      val affected = (direct ++ bounds ++ affectedLookups).foldLeft(boundary)(_ union _).distinct().persist()
+      try {
+        if (!affected.isEmpty) {
+          val selection = affected.queryExecution.analyzed
+          val w = current(window).asInstanceOf[Window]
+          val selected = Join(w.child,selection,LeftSemi,Some(EqualNullSafe(keys(window),selection.output.head)),JoinHint.NONE)
+          val replacement = current.head.transformDown { case n if n eq w => w.copy(child = selected) }
+          WindowActiveKeys.replaceKeys(input.target,affected,rows(replacement))
+        }
+      } finally affected.unpersist()
+    }
+  }
+}
