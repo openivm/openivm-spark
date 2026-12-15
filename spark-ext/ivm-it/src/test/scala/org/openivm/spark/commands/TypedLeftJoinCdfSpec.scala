@@ -157,7 +157,13 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       sql("INSERT INTO mixed_entries_src VALUES ('a',2), ('d',4), (NULL,3)")
       sql("INSERT INTO mixed_prices_src VALUES ('a',7), ('d',8)")
       sql("UPDATE mixed_units_src SET v=3 WHERE v=1")
-      check() should contain("left_join_group_replace")
+      val repair   = check()
+      val facts    = spark.table("mixed_entries").queryExecution.analyzed
+      val log      = org.openivm.spark.common.DeltaTableVersion.deltaLogFromPlan(facts).get
+      val measured = log.update().checksumOpt.isDefined
+      if (spark.version.startsWith("4.")) measured shouldBe true
+      // Older Delta builds can omit the checksum. Never infer a small scan from missing statistics.
+      repair should contain(if (measured) "left_join_group_replace" else "left_join_typed_keyed_replace")
 
       spark.conf.set(cost, "1")
       sql("INSERT INTO mixed_entries_src VALUES ('d',3), ('e',5)")
