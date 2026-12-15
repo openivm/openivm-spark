@@ -46,6 +46,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     val q = """WITH u AS (
       | SELECT id, n + 1 AS value, 'start' AS stage FROM metrics WHERE n>0
       | UNION ALL SELECT id, n - 1 AS value, 'end' AS stage FROM metrics WHERE n>1
+      | UNION ALL SELECT id, n + 1 AS value, 'start' AS stage FROM metrics WHERE n>1 OR id IS NULL
       |)
       | SELECT id,value,stage FROM u WHERE value >= 1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW slices_mv $policy AS $q")
@@ -58,9 +59,9 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     check()
     sql("DELETE FROM metric_inputs WHERE id IS NULL AND n=2")
     check()
-    RefreshProfileCatalog
-      .scanAll(spark)
-      .count(r => r.viewName.endsWith("slices_mv") && r.stepName == "union_projection_keys") shouldBe 2
+    val profile = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("slices_mv"))
+    profile.count(_.stepName == "union_projection_keys") shouldBe 2
+    profile.count(_.stepName == "union_projection_single_scan") shouldBe 2
   }
 
   it("limits a grouped fact to its keys only when a ranked lookup preserves every winning payload") {

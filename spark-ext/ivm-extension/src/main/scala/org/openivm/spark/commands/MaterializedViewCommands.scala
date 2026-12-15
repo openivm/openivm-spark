@@ -8338,11 +8338,16 @@ case class RefreshMaterializedViewCommand(
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
           case Right((keys, candidate)) =>
             val oneArm = if (unionLookup) UnionKeyLookups.singleArm(candidate.queryExecution.analyzed) else None
+            val shared =
+              if (projectedUnion && !dateUnion && meta.sourceTables.size == 1) SharedProjectionUnion.shareReads(candidate)
+              else None
+            if (shared.nonEmpty) profile.appendStep("union_projection_single_scan", "", 0L)
             val current = oneArm
               .map { plan =>
                 profile.appendStep("union_lookup_single_arm", "", 0L)
                 org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan)
               }
+              .orElse(shared)
               .getOrElse(grid.map(_.rows).getOrElse(candidate))
             if (!keyedFeed) profile.appendStep("group_projection_key_count", s"columns=${keys.columns.length}", 0L)
             val predicate = profile.timeStep(strategy + "_predicate") {
