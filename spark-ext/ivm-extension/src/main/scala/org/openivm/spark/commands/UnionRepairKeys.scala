@@ -473,7 +473,15 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     val changes = StreamingDatasetAccess.ofRows(spark, keys)
     val rows    = StreamingDatasetAccess.ofRows(spark, current)
     Right(changes -> rows)
-  } catch { case NonFatal(e) => Left("proof_failed_" + e.getClass.getSimpleName) }
+  } catch {
+    case NonFatal(e) =>
+      // Avoid exception messages, which can contain query text and input data.
+      val site = e.getStackTrace.iterator
+        .find(_.getClassName.startsWith("org.openivm.spark."))
+        .map(f => s"_${f.getClassName.split('.').last.takeWhile(_ != '$')}_${f.getLineNumber}")
+        .getOrElse("")
+      Left("proof_failed_" + e.getClass.getSimpleName + site)
+  }
 
   def matches(keys: DataFrame, current: DataFrame, target: StructType): Boolean = {
     val resolve                    = current.sparkSession.sessionState.conf.resolver
