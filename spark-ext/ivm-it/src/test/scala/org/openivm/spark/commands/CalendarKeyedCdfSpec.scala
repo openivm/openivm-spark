@@ -1,11 +1,12 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import java.time.{LocalDate, ZoneOffset}
 
 class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map("spark.sql.session.timeZone" -> "UTC")
+  override protected def extraSparkConf: Map[String, String] =
+    Map("spark.sql.session.timeZone" -> "UTC", "spark.openivm.profile.refresh" -> "true")
 
   private def checkNextDay(name: String, query: String, reason: String = "calendar_keyed_repair"): Unit = {
     val table   = spark.sessionState.sqlParser.parseTableIdentifier(name)
@@ -260,10 +261,13 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql(s"CREATE MATERIALIZED VIEW timed_view REFRESH POLICY INCREMENTAL STRICT AS $q")
     val child = "SELECT k, v, refreshed FROM timed_view WHERE v > 3"
     sql(s"CREATE MATERIALIZED VIEW timed_child REFRESH POLICY INCREMENTAL STRICT AS $child")
-    val id = spark.sessionState.sqlParser.parseTableIdentifier("timed_view")
+    val id      = spark.sessionState.sqlParser.parseTableIdentifier("timed_view")
+    def carried = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "clocked_slice_carry")
     def check(clockOnly: Boolean): Unit = {
-      val start = mvDataVersion("timed_view")
+      val start  = mvDataVersion("timed_view")
+      val before = carried
       refreshMv("timed_view")
+      (carried - before) shouldBe (if (clockOnly) 0 else 1)
       val meta    = MvCatalog.lookup(spark, id).get
       val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
       val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
@@ -275,6 +279,10 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     }
     check(clockOnly = true)
     sql("INSERT INTO timed_items VALUES ('a',array(7,8),4), (NULL,array(5),5)")
+    check(clockOnly = false)
+    // A changed source can yield no keys after EXPLODE. The timestamp
+    // must still advance on every previous row, in the same Delta commit.
+    sql("INSERT INTO timed_items VALUES ('unseen', array(), 6)")
     check(clockOnly = false)
     sql("DELETE FROM timed_items WHERE n=4")
     check(clockOnly = false)

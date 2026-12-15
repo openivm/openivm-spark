@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
-import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BooleanType, DateType, TimestampType}
@@ -362,14 +362,18 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         if projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1)))
       } yield Update(
         reason,
-        () =>
-          projected match {
-            case None => input.replaceKeys(keys, _ => rows)(UnionRepairKeys.restrict(rows, keys))
-            case Some(stamp) =>
-              keys.persist()
-              try WindowActiveKeys.replaceKeys(input.target, keys, UnionRepairKeys.restrict(rows, keys), Some(stamp))
-              finally keys.unpersist()
+        () => {
+          // A lookup change can match many rows in each UNION arm. Collapse
+          // repeated keys before applying the driver's row budget. Direct
+          // images still take the cheaper bounded scan.
+          val expanded = frozen.isInstanceOf[Union] && keys.queryExecution.analyzed.exists {
+            case j: Join => j.joinType == LeftSemi
+            case _       => false
           }
+          input.replaceKeys(keys, _ => rows, projected, keepDistinct = grid.isDefined || expanded) {
+            UnionRepairKeys.restrict(rows, keys)
+          }
+        }
       )
     }
   }

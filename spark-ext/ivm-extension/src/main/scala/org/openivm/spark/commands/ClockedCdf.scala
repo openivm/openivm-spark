@@ -40,11 +40,16 @@ private[commands] object ClockedCdf {
 
     // For small deltas, the same predicate on group or partition keys
     // restricts both the input and the replacement. Keep large keys in Spark.
-    def replaceKeys(keys: DataFrame, selected: String => DataFrame)(joined: => DataFrame): Unit =
-      if (!writeSlice(keys, selected)) {
+    def replaceKeys(
+        keys: DataFrame,
+        selected: String => DataFrame,
+        clock: Option[(String, Long)] = None,
+        keepDistinct: Boolean = false
+    )(joined: => DataFrame): Unit =
+      if (!writeSlice(KeySlice(keys, selected, clock, keepDistinct))) {
         keys.persist()
         try {
-          if (!keys.isEmpty) WindowActiveKeys.replaceKeys(target, keys, joined)
+          if (clock.nonEmpty || !keys.isEmpty) WindowActiveKeys.replaceKeys(target, keys, joined, clock)
         } finally keys.unpersist()
       }
 
@@ -54,7 +59,26 @@ private[commands] object ClockedCdf {
     }
   }
 
-  type SliceWriter = (DataFrame, String => DataFrame) => Boolean
+  final case class KeySlice(
+      keys: DataFrame,
+      selected: String => DataFrame,
+      clock: Option[(String, Long)],
+      keepDistinct: Boolean
+  ) {
+    // All rows need the new statement timestamp. Preserve the old bag outside
+    // the changed groups without feeding those rows through the query again.
+    def withClock(spark: SparkSession, meta: MvMetadata, predicate: String): DataFrame = {
+      val (column, micros) = clock.get
+      val old              = StatementClockProjection.previousRows(spark, meta)
+      val retained = LockedDeltaScan
+        .pinned(old, meta.lastVersion)
+        .where(s"NOT coalesce(($predicate), false)")
+        .withColumn(column, org.apache.spark.sql.functions.expr(s"timestamp_micros($micros)"))
+      retained.unionByName(selected(predicate).where(predicate))
+    }
+  }
+
+  type SliceWriter = KeySlice => Boolean
 
   sealed trait Result
   case object Unchanged                                                                         extends Result
@@ -89,7 +113,7 @@ private[commands] object ClockedCdf {
         batches: Seq[CdfChangeBatch],
         appends: Map[String, CdfChangeAvailability.ProvenAppend],
         insertOnly: => Boolean,
-        writeSlice: SliceWriter = (_, _) => false
+        writeSlice: SliceWriter = _ => false
     ): Option[Result] = Try {
       val last    = previous(meta.properties)
       val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen)

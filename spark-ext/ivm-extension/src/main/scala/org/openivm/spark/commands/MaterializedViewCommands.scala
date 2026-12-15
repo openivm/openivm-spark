@@ -7193,7 +7193,9 @@ case class RefreshMaterializedViewCommand(
       }
 
       lazy val clockedProgram =
-        if (clocked) ClockedCdf.prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables)
+        if (clocked) profile.timeStep("clocked_plan") {
+          ClockedCdf.prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables)
+        }
         else None
 
       def executeFull(reason: String): Seq[Row] = {
@@ -7770,8 +7772,13 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
       if (clocked && !initializingPolicy) {
-        def writeSlice(keys: DataFrame, rows: String => DataFrame): Boolean =
-          profile.timeStep("clocked_slice_keys") { hashedKeyPredicate(keys) } match {
+        def writeSlice(slice: ClockedCdf.KeySlice): Boolean =
+          profile.timeStep("clocked_slice_keys") { hashedKeyPredicate(slice.keys, slice.keepDistinct) } match {
+            case Some(filter) if slice.clock.nonEmpty =>
+              profile.timeStep("clocked_slice_carry") {
+                overwriteKeySlice(slice.withClock(spark, meta, filter), "true")
+              }
+              true
             case Some("false") =>
               profile.appendStep("clocked_slice_empty", "", 0L)
               true
@@ -7779,8 +7786,8 @@ case class RefreshMaterializedViewCommand(
               profile.timeStep("clocked_slice_replace") {
                 if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, meta, filter))) {
                   profile.appendStep("clocked_tag_all_matched", "", 0L)
-                  overwriteKeySlice(rows(filter).where(filter), "true")
-                } else overwriteKeySlice(rows(filter), filter)
+                  overwriteKeySlice(slice.selected(filter).where(filter), "true")
+                } else overwriteKeySlice(slice.selected(filter), filter)
               }
               true
             case None =>
@@ -7792,9 +7799,11 @@ case class RefreshMaterializedViewCommand(
             cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.size == changeBatches.size &&
             (checkedUnionAppends.nonEmpty || !replaceBatch)
           )
-            clockedProgram.flatMap(
-              _.refresh(spark, meta, freshSchemas, cdfChangeBatches, checkedUnionAppends, batchInsertOnly, writeSlice)
-            )
+            profile.timeStep("clocked_inputs") {
+              clockedProgram.flatMap(
+                _.refresh(spark, meta, freshSchemas, cdfChangeBatches, checkedUnionAppends, batchInsertOnly, writeSlice)
+              )
+            }
           else None
         result match {
           case Some(ClockedCdf.Unchanged) =>
