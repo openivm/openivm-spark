@@ -8125,14 +8125,17 @@ case class RefreshMaterializedViewCommand(
         originalAnalyzed.exists(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Aggregate])
       // A dense cumulative grid has a compact representation independent of
       // optional grouped-projection repairs. Require a fully locked CDF cut.
-      lazy val grid = if (
-        partitionedWindow && !meta.usesBackingDataTable && meta.queryHasJoin && hasUnion &&
-        !staticSettingsChanged && wrapperResets.isEmpty && cdfAppendAllowed && changedInputs.nonEmpty &&
-        resolvedCdf.keySet == meta.sourceTables.toSet && signedPlan.exists(_.isInstanceOf[Generate])
-      ) CumulativeGridJoin.rewrite(
-        org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, signedPlan),
-        DeltaTableVersion.deltaLogOption(spark, meta.location).exists(_.update().metadata.partitionColumns.isEmpty)
-      ) else None
+      lazy val grid =
+        if (
+          partitionedWindow && !meta.usesBackingDataTable && meta.queryHasJoin && hasUnion &&
+          !staticSettingsChanged && wrapperResets.isEmpty && cdfAppendAllowed && changedInputs.nonEmpty &&
+          resolvedCdf.keySet == meta.sourceTables.toSet && signedPlan.exists(_.isInstanceOf[Generate])
+        )
+          CumulativeGridJoin.rewrite(
+            org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, signedPlan),
+            DeltaTableVersion.deltaLogOption(spark, meta.location).exists(_.update().metadata.partitionColumns.isEmpty)
+          )
+        else None
       val keyedFeed =
         grid.isDefined || directRankedGroup || groupedLookup || groupedWinner || unionGroup || unionRank || ((partitionedWindow || meta.refreshType == RefreshTypeCode.AggregateGroup) &&
           meta.queryHasJoin && !hasUnion && feedRepairAllowed &&

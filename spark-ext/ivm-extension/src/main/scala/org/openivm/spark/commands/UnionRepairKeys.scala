@@ -169,7 +169,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         case g: Generate if grid && g.generator.isInstanceOf[org.apache.spark.sql.catalyst.expressions.Explode] =>
           // Only inherited key columns survive the child output check.
           trace(g.child, key)
-        case d: Distinct      => trace(d.child, key)
+        case d: Distinct => trace(d.child, key)
         case u: Union if !u.byName && !u.allowMissingCol =>
           u.children.flatMap(c => trace(c, through(key, u.output, c.output)))
         case a: Aggregate if a.groupingExpressions.nonEmpty =>

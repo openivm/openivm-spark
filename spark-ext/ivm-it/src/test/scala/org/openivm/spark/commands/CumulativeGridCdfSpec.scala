@@ -7,7 +7,7 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
   override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(
     "spark.openivm.profile.refresh" -> "true",
-    "spark.sql.ansi.enabled" -> "false"
+    "spark.sql.ansi.enabled"        -> "false"
   )
 
   private val query = """
@@ -46,31 +46,36 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     val strict = "REFRESH POLICY INCREMENTAL STRICT"
     sql(s"CREATE MATERIALIZED VIEW grid_hours $strict AS SELECT * FROM grid_f")
     sql(s"CREATE MATERIALIZED VIEW grid_edges $strict AS SELECT * FROM grid_h")
-    val rows = sql(query)
+    val rows      = sql(query)
     val rewritten = CumulativeGridJoin.rewrite(rows, true).getOrElse(fail(rows.queryExecution.optimizedPlan.toString))
     rewritten.rows.schema shouldBe rows.schema
     rewritten.writers shouldBe 2
     rewritten.rows.exceptAll(rows).take(1) shouldBe empty
     rows.exceptAll(rewritten.rows).take(1) shouldBe empty
-    for (other <- Seq(
-      query.replace("GROUP BY k, z", ""),
-      query.replace("sequence(0,4)", "array(0,1,1,4)"),
-      query.replace("g.t>=h.bin", "g.t>h.bin"),
-      query.replace("c.i+1=f.hr", "c.i+c.t=f.hr"),
-      query.replace("SUM(COALESCE", "try_sum(COALESCE"),
-      query.replace("COALESCE(h.n,0)", "COALESCE(h.n,1)")
-    )) CumulativeGridJoin.rewrite(sql(other), false) shouldBe empty
+    for (
+      other <- Seq(
+        query.replace("GROUP BY k, z", ""),
+        query.replace("sequence(0,4)", "array(0,1,1,4)"),
+        query.replace("g.t>=h.bin", "g.t>h.bin"),
+        query.replace("c.i+1=f.hr", "c.i+c.t=f.hr"),
+        query.replace("SUM(COALESCE", "try_sum(COALESCE"),
+        query.replace("COALESCE(h.n,0)", "COALESCE(h.n,1)")
+      )
+    ) CumulativeGridJoin.rewrite(sql(other), false) shouldBe empty
 
     sql(s"CREATE MATERIALIZED VIEW curve $strict AS $query")
     def check(): Unit = {
-      val start = mvDataVersion("curve")
+      val start  = mvDataVersion("curve")
       val before = profiles
       refreshMv("curve")
       profiles shouldBe before + 1
       mvDataVersion("curve") shouldBe start + 1
-      assertMvCorrect("curve",query)
-      val cdf = spark.read.format("delta").option("readChangeFeed","true")
-        .option("startingVersion",start+1).load(mvDataLocation("curve"))
+      assertMvCorrect("curve", query)
+      val cdf = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", start + 1)
+        .load(mvDataLocation("curve"))
       cdf.where("tag='stable'").count() shouldBe 0L
     }
     sql("UPDATE grid_h SET k='b',ord=8 WHERE k='a' AND ord=2")
