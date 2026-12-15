@@ -56,12 +56,27 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql("SELECT item FROM offer_rank WHERE area='a' AND pos=1").head().getInt(0) shouldBe 2
   }
 
+  it("updates projected ages even if the corresponding stale flag does not change") {
+    sql("CREATE TABLE inventory(tenant STRING, seen DATE) USING DELTA")
+    sql("INSERT INTO inventory VALUES ('a',current_date()-1),('b',current_date()-30),(NULL,NULL)")
+    val q = """WITH latest AS (
+      | SELECT *,row_number() OVER (PARTITION BY tenant ORDER BY seen DESC) AS rn FROM inventory)
+      | SELECT tenant,seen,datediff(current_date(),seen) AS age,datediff(current_date(),seen)>30 AS expired,
+      | current_timestamp() AS checked FROM latest WHERE rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW tenant_ages REFRESH POLICY INCREMENTAL STRICT AS $q")
+    sql("INSERT INTO inventory VALUES ('a',current_date()),('c',current_date()-60)")
+    refreshMv("tenant_ages")
+    checkNextDay("tenant_ages", q, "calendar_flag_repair")
+    sql("SELECT age FROM tenant_ages WHERE tenant='a'").head().getInt(0) shouldBe 1
+  }
+
   it("rejects a projected day flag with lost inputs, lost rows, or date-dependent partition identity") {
     sql("CREATE TABLE dated(k STRING, d DATE) USING DELTA")
     val flag = "SELECT k,d,d<current_date() AS old FROM dated"
     for (
       q <- Seq(
         s"SELECT k,old FROM ($flag)",
+        "SELECT k,d,datediff(current_date(),d) age,cast(current_date() AS STRING) tag FROM dated",
         s"SELECT * FROM ($flag) WHERE NOT old",
         s"SELECT *, row_number() OVER(PARTITION BY old ORDER BY k) AS rn FROM ($flag)",
         s"SELECT k,d,old FROM ($flag) UNION ALL SELECT * FROM ($flag)"
@@ -74,6 +89,54 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
         java.time.Instant.now()
       ) shouldBe None
     }
+  }
+
+  it("advances a clock shared by the ranked input and the constant member of a union") {
+    sql("CREATE TABLE histories(k STRING, revision BIGINT) USING DELTA")
+    sql("INSERT INTO histories VALUES ('a',1),('a',2),('b',4)")
+    val q = """WITH ranked AS (
+        | SELECT k,revision,row_number() OVER(PARTITION BY k ORDER BY revision DESC) pos FROM histories)
+        | SELECT k,revision,current_timestamp() AS stamp FROM ranked WHERE pos=1
+        | UNION ALL SELECT 'unknown',cast(NULL AS INT),current_timestamp()""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW history_dim REFRESH POLICY INCREMENTAL STRICT AS $q")
+    sql("DELETE FROM histories WHERE revision=2")
+    refreshMv("history_dim")
+    checkNextDay("history_dim", q, "keyed_clock_repair")
+    val missing = q.replace("INT),current_timestamp()", "INT),cast(NULL AS TIMESTAMP)")
+    CalendarKeyed.plan(
+      spark,
+      sql(missing).queryExecution.analyzed,
+      Seq("default.histories"),
+      java.time.Instant.now()
+    ) shouldBe None
+  }
+
+  it("repairs all metric branches when a key enters or leaves the driving set") {
+    sql("CREATE TABLE duration(k DATE, seconds INT) USING DELTA")
+    sql("CREATE TABLE requests(k DATE, id INT) USING DELTA")
+    sql("INSERT INTO duration VALUES (current_date(),1),(current_date(),3),(current_date()-2,7),(NULL,13)")
+    sql("INSERT INTO requests VALUES (current_date(),1),(current_date()-1,2),(NULL,8)")
+    val query = """WITH d AS (SELECT k, percentile(seconds,0.5) med FROM duration GROUP BY k),
+      | r AS (SELECT k, count(*) n FROM requests GROUP BY k),
+      | days AS (SELECT k FROM d UNION SELECT k FROM r)
+      | SELECT days.k, d.med, r.n FROM days LEFT JOIN d ON days.k=d.k LEFT JOIN r ON days.k=r.k""".stripMargin
+    val plan = sql(query).queryExecution.analyzed
+    ClockedCdf
+      .prepare(spark, query, plan, Seq("default.duration", "default.requests"))
+      .get
+      .plan
+      .reason shouldBe "scoped_group_repair"
+    sql(s"CREATE MATERIALIZED VIEW metric_days REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def check(): Unit = {
+      refreshMv("metric_days")
+      assertMvCorrect("metric_days", query)
+    }
+    sql("UPDATE duration SET k = current_date()-1 WHERE seconds=1")
+    sql("INSERT INTO requests VALUES (current_date()-3,5),(current_date()-3,5)")
+    check()
+    sql("DELETE FROM requests WHERE id IN (2,5,8)")
+    sql("DELETE FROM duration WHERE seconds IN (3,7,13)")
+    check()
   }
 
   it("propagates signed group changes through a full outer join and a constant parameter row") {

@@ -3,10 +3,10 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredicates, RewritePredicateSubquery}
-import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, JoinType, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{BooleanType, DateType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, TimestampType}
 import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
 
 import java.time.{Instant, ZoneId}
@@ -23,7 +23,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   private def at(e: Expression, day: Int): Expression =
     e.transform { case _: CurrentDate => Literal(day, DateType) }
 
-  // A date-dependent flag can change without a source commit. Follow direct
+  // A date-dependent age or flag can change without a source commit. Follow direct
   // aliases through row-preserving operators so that both its prior value and
   // its inputs are available on every stored row. A filter above this point
   // could hide rows that become eligible tomorrow.
@@ -53,23 +53,39 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         })
         p.projectList.filter(dated) match {
           case Nil => trace(p.child, inputs)
-          case Seq(a: Alias) if a.dataType == BooleanType && a.references.nonEmpty =>
-            require(a.collect { case c: CurrentDate => c }.forall(_.timeZoneId.forall(_ == zone)))
-            val now     = at(a.child, today).transformUp { case col: Attribute => inputs(col) }
-            val changed = Not(EqualNullSafe(visible(a.toAttribute), now))
-            Some(DayFlag(changed, inputs.values.map(_.name).toSet))
-          case _ => None
+          case labels =>
+            val changes = labels.collect {
+              case a: Alias if a.dataType == BooleanType || a.dataType == IntegerType =>
+                require(
+                  a.references.nonEmpty && a.collect { case c: CurrentDate => c }.forall(_.timeZoneId.forall(_ == zone))
+                )
+                val now = at(a.child, today).transformUp { case col: Attribute => inputs(col) }
+                Not(EqualNullSafe(visible(a.toAttribute), now)): Expression
+            }
+            require(changes.size == labels.size)
+            Some(DayFlag(changes.reduceLeft(Or), inputs.values.map(_.name).toSet))
         }
       case _ => None
     }
     trace(root, AttributeMap(root.output.map(a => a -> a)))
   }
 
-  private def joinedGroups(plan: LogicalPlan): Boolean =
-    plan.exists {
-      case j: Join => j.joinType == FullOuter || j.joinType == Cross
+  private def joinedGroups(plan: LogicalPlan): Boolean = {
+    def joinsOfType(kinds: JoinType*): Boolean = plan.exists {
+      case j: Join => kinds.contains(j.joinType)
       case _       => false
-    } && plan.exists(_.isInstanceOf[Aggregate]) && !plan.exists(_.isInstanceOf[Union])
+    }
+    // A UNION of observed keys can also drive outer joins back to each
+    // metric. The key proof must cover both the union and the aggregates.
+    plan.exists(_.isInstanceOf[Aggregate]) && (
+      if (!plan.exists(_.isInstanceOf[Union])) joinsOfType(FullOuter, Cross)
+      else
+        !plan.exists(_.isInstanceOf[Window]) && joinsOfType(LeftOuter) && plan.exists {
+          case Distinct(_: Union) => true
+          case _                  => false
+        }
+    )
+  }
 
   // Strict plans can share the same source pinning and partition repair
   // without a clock when their keys cover all input occurrences.
@@ -162,10 +178,36 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     // A final projected statement clock is uniform and never determines
     // membership, ranking, or key identity. Advance it on retained rows in
     // the same Delta commit that replaces the affected groups.
-    val projected = StatementClockProjection.clock(root).map { a =>
-      require(root.collect { case n =>
-        n.expressions.flatMap(_.collect { case t: CurrentTimestamp => t }).size
-      }.sum == 1)
+    // UNION may insert a Project to align other columns' types. The clock
+    // itself must be a direct output in the same position of every arm.
+    def clockIndex(arm: LogicalPlan): Option[Int] = {
+      val clock = StatementClockProjection
+        .clock(arm)
+        .orElse(arm match {
+          case p: Project if root.isInstanceOf[Union] =>
+            StatementClockProjection.clock(p.child).filter { c =>
+              p.output.exists(_.exprId == c.exprId) && p.projectList.forall {
+                case a: Attribute if a.exprId == c.exprId => true
+                case other                                => !other.references.contains(c)
+              }
+            }
+          case _ => None
+        })
+      clock.map { c =>
+        require(arm.collect { case n =>
+          n.expressions.flatMap(_.collect { case t: CurrentTimestamp => t }).size
+        }.sum == 1)
+        require(arm.output.count(_.exprId == c.exprId) == 1)
+        arm.output.indexWhere(_.exprId == c.exprId)
+      }
+    }
+    val columnIndex = root match {
+      case u: Union if !u.byName && !u.allowMissingCol =>
+        clockIndex(u.children.head).filter(i => u.children.tail.forall(arm => clockIndex(arm).contains(i)))
+      case _ => clockIndex(root)
+    }
+    val projected = columnIndex.map { i =>
+      val a = root.output(i)
       require(root.output.count(_.name.equalsIgnoreCase(a.name)) == 1)
       a.name -> org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(now)
     }
