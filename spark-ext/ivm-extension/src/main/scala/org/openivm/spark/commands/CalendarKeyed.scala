@@ -101,6 +101,46 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     )
   }
 
+  // A range join can move every window for a changed owner, including the
+  // unmatched row of a left join. Only admit it when the group proof below
+  // can trace a stable output key through every occurrence of both inputs.
+  private def groupedInterval(plan: LogicalPlan): Boolean = plan.exists(_.isInstanceOf[Aggregate]) && plan.exists {
+    case Join(left, right, Inner | LeftOuter, Some(condition), _) =>
+      val terms = splitConjunctivePredicates(condition)
+      terms.exists(_.isInstanceOf[EqualTo]) && terms.exists {
+        case GreaterThanOrEqual(hi: Attribute, at: Attribute)
+            if (at.dataType == TimestampType || at.dataType == DateType) &&
+              left.outputSet.contains(hi) && right.outputSet.contains(at) =>
+          terms.exists {
+            case LessThanOrEqual(lo: Attribute, t: Attribute) =>
+              left.outputSet.contains(lo) && at.semanticEquals(t)
+            case _ => false
+          }
+        case _ => false
+      }
+    case _ => false
+  }
+
+  def groupProjectionEnabled(spark: SparkSession): Boolean =
+    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
+
+  // Lookups after a grouped fact may multiply rows. Trace every lookup back
+  // to the preserved group, then replace the entire group including duplicates.
+  private def enrichedGroups(plan: LogicalPlan): Boolean = {
+    @scala.annotation.tailrec
+    def fact(node: LogicalPlan): Boolean = node match {
+      case p: Project                                                                    => fact(p.child)
+      case a: SubqueryAlias                                                              => fact(a.child)
+      case Join(l, r, LeftOuter, Some(_: EqualTo), _) if !r.exists(_.isInstanceOf[Join]) => fact(l)
+      case a: Aggregate => a.groupingExpressions.nonEmpty && !a.child.exists(_.isInstanceOf[Join])
+      case _            => false
+    }
+    plan.exists(_.isInstanceOf[Join]) && !plan.exists {
+      case _: Window | _: Union => true
+      case _                    => false
+    } && fact(plan)
+  }
+
   // Strict plans can share the same source pinning and partition repair
   // without a clock when their keys cover all input occurrences.
   def static(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
@@ -131,7 +171,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       // tracer must prove every branch after inlining CTEs. For a window
       // it requires a key constant over each partition, so inserting or
       // removing a row also repairs neighbors that read it with LEAD.
-      case plan if sources.size >= 2 && joinedGroups(plan) =>
+      case plan if (sources.size >= 2 && joinedGroups(plan)) || groupedInterval(plan) =>
         build(spark, plan, sources, now, staticKeys = true)
       case plan if plan.exists(_.isInstanceOf[Window]) && plan.exists(_.isInstanceOf[Union]) =>
         // A grouped window over joined UNION ALL arms can reuse the same
@@ -148,6 +188,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             build(spark, u, sources, now, staticKeys = true)
           case _ => None
         }
+      case plan
+          if sources.size > 1 && groupProjectionEnabled(spark) && plan.exists(_.isInstanceOf[Aggregate]) &&
+            plan.exists(_.isInstanceOf[Join]) =>
+        Try(InlineCTE(alwaysInline = true)(plan)).toOption
+          .filter(enrichedGroups)
+          .flatMap(p => build(spark, p, sources, now, staticKeys = true))
       case _ => None
     }
 
@@ -343,6 +389,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       extrema: Option[ClockComparison.Proof]
   ) extends Plan {
+    private val groupedLookup = groupedInterval(frozen) || enrichedGroups(frozen)
     val reason =
       if (extrema.nonEmpty) "timestamp_boundary_repair"
       else if (ordinal.nonEmpty) "ordinal_suffix_repair"
@@ -350,7 +397,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       else if (flag.nonEmpty) "calendar_flag_repair"
       else if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
-      else if (joinedGroups(frozen)) "scoped_group_repair"
+      else if (joinedGroups(frozen) || groupedLookup) "scoped_group_repair"
       else if (frozen.isInstanceOf[Union]) "union_partition_repair"
       else if (
         frozen.exists {
@@ -375,9 +422,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       val snapshots = scala.collection.mutable.Map.empty[(String, Seq[ExprId]), LogicalPlan]
       // Owner discovery and payload repair read the same lookup snapshots.
       // Bound the key probe separately so payload joins keep their parallelism.
-      val clockedLookup = spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.exists(_.clock.isDefined))
+      val localLookup =
+        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.exists(_.clock.isDefined) || groupedLookup)
       val reuseLookups = frozen.exists {
-        case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || clockedLookup
+        case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
         case _       => false
       }
       input.pinned.bind(

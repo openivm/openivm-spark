@@ -312,6 +312,37 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .count() shouldBe 0L
   }
 
+  it("repairs grouped time intervals when a match moves or disappears") {
+    sql("CREATE TABLE anchors(k STRING, d DATE) USING DELTA")
+    sql("CREATE TABLE hits(k STRING, d DATE) USING DELTA")
+    sql("INSERT INTO anchors VALUES ('a',DATE'2026-01-03'),('a',DATE'2026-01-05'),('b',DATE'2026-01-04'),(NULL,NULL)")
+    sql("INSERT INTO hits VALUES ('a',DATE'2026-01-03'),('a',DATE'2026-01-03')")
+    val q = """WITH spans AS (SELECT k, d AS hi, date_sub(d,2) AS lo FROM anchors),
+      | counts AS (SELECT s.k, s.hi, count(h.d) AS n FROM spans s
+      | LEFT JOIN hits h ON s.k=h.k AND s.hi>=h.d AND s.lo<=h.d GROUP BY s.k,s.hi)
+      | SELECT k, hi, n FROM counts""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW interval_counts REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier("interval_counts")
+    val meta = MvCatalog.lookup(spark, id).get
+    meta.properties.contains(ClockedCdf.Property) shouldBe true
+    def check(): Unit = {
+      refreshMv("interval_counts")
+      assertMvCorrect("interval_counts", q)
+    }
+    sql("UPDATE hits SET k='b' WHERE k='a'")
+    check()
+    sql("DELETE FROM anchors WHERE k='a'")
+    sql("DELETE FROM hits")
+    check()
+    val unkeyed = q.replace("s.k=h.k AND ", "")
+    CalendarKeyed.static(
+      spark,
+      sql(unkeyed).queryExecution.analyzed,
+      meta.sourceTables,
+      java.time.Instant.now()
+    ) shouldBe None
+  }
+
   it("repairs neighboring grouped intervals and rejects keys that split a window partition") {
     sql("CREATE TABLE ticks(k STRING, t INT) USING DELTA")
     sql("CREATE TABLE frontiers(k STRING, t INT) USING DELTA")

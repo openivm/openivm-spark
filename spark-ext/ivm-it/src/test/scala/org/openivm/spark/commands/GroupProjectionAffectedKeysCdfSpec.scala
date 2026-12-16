@@ -9,6 +9,28 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
 
+  it("repairs all matches when a grouped fact gains and loses lookup rows") {
+    sql("CREATE TABLE activity(k STRING, d INT, v INT) USING DELTA")
+    sql("CREATE TABLE labels(k STRING, label STRING) USING DELTA")
+    sql("INSERT INTO activity VALUES ('a',1,5),('a',1,4),('b',2,2),(NULL,1,1)")
+    sql("INSERT INTO labels VALUES ('a','red'), ('a','red'), (NULL,'unused')")
+    val q = """WITH totals AS (SELECT k,d,sum(v) AS total FROM activity GROUP BY k,d)
+              |SELECT t.k,t.d,t.total,l.label FROM totals t LEFT JOIN labels l ON t.k=l.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW labeled REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("labeled")
+      assertMvCorrect("labeled", q)
+    }
+    sql("INSERT INTO labels VALUES ('b','new'),('a','blue')")
+    check()
+    sql("UPDATE activity SET k='b' WHERE v=4")
+    sql("DELETE FROM labels WHERE k='a'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.viewName.endsWith("labeled") && r.stepName == "scoped_group_repair") shouldBe true
+  }
+
   it("joins just one UNION ALL arm when every other arm has a disqualifying literal") {
     sql("CREATE TABLE inputs(id INT, v STRING) USING DELTA")
     sql("CREATE TABLE matches(id INT, w STRING) USING DELTA")

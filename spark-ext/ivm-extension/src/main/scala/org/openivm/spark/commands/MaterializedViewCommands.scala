@@ -6913,8 +6913,7 @@ case class RefreshMaterializedViewCommand(
             source -> verdict
           }
 
-      lazy val groupRepairEnabled =
-        spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
+      lazy val groupRepairEnabled = CalendarKeyed.groupProjectionEnabled(spark)
       lazy val bindSnapshotFiles =
         (meta.refreshType == RefreshTypeCode.WindowPartition && FeatureGate.windowSnapshotCacheEnabled(spark)) ||
           (groupRepairEnabled && (meta.refreshType == RefreshTypeCode.GroupRecompute ||
