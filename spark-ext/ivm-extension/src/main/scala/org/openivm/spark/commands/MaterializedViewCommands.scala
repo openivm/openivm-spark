@@ -7477,7 +7477,9 @@ case class RefreshMaterializedViewCommand(
                 singleWriter = writers == 1
                 profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
               }
-          val written = !clocked && !grid && filter != "true" && batchInsertOnly &&
+          // A clocked slice includes expired keys too. Only use the small
+          // write after bounding the result and probing that exact slice.
+          val written = (!clocked || singleWriter) && !grid && filter != "true" && batchInsertOnly &&
             CompactCdfWrite.trySlice(rows, meta, filter, singleWriter, profile)
           if (!written) {
             // Dense cumulative grids can contain millions of repeated cells
