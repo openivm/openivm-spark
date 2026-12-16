@@ -674,10 +674,10 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
   it("writes only new or expired days and skips changes inside the same calendar") {
     val source = "span_events"
     val mv     = "span_dates"
-    sql(s"CREATE TABLE $source (k INT) USING DELTA")
-    sql(s"INSERT INTO $source VALUES (NULL),(-1),(0)")
-    val q = s"""WITH days AS (SELECT k FROM $source UNION SELECT k FROM $source),
-      | bounds AS (SELECT min(k) lo, max(k) hi FROM days),
+    sql(s"CREATE TABLE $source (k INT, alternate INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (NULL,NULL),(-1,NULL),(NULL,0)")
+    val q = s"""WITH days AS (SELECT k FROM $source UNION SELECT alternate FROM $source),
+      | bounds AS (SELECT min(k) lo, max(k) hi FROM days WHERE k IS NOT NULL),
       | calendar AS (SELECT explode(sequence(
       |   date_add(current_date(),least(-2,lo)),
       |   date_add(current_date(),greatest(0,hi)), INTERVAL 1 DAY)) d FROM bounds)
@@ -688,10 +688,10 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       refreshMv(mv)
       assertMvCorrect(mv, q)
     }
-    sql(s"INSERT INTO $source VALUES (0),(-2)")
+    sql(s"INSERT INTO $source VALUES (0,NULL),(-2,-2)")
     refresh()
     mvDataVersion(mv) shouldBe first
-    sql(s"INSERT INTO $source VALUES (-4),(2)")
+    sql(s"INSERT INTO $source VALUES (-4,NULL),(NULL,2)")
     refresh()
     def changes(version: Long, change: String): Unit = {
       val feed = spark.read
@@ -706,7 +706,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     }
     changes(first, "insert")
     val grown = mvDataVersion(mv)
-    sql(s"DELETE FROM $source WHERE k < -2 OR k > 0")
+    sql(s"DELETE FROM $source WHERE k < -2 OR alternate > 0")
     refresh()
     changes(grown, "delete")
     checkNextDay(mv, q, "calendar_span_repair")
