@@ -355,6 +355,84 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     Some(label -> plan.transformUp { case a: Aggregate => a.copy(child = Repartition(1, shuffle = false, a.child)) })
   }
 
+  // Inside each matched partition, consecutive [d, LEAD(d)) ranges
+  // are disjoint. The first lower bound may be replaced by a sentinel.
+  // Reserve two matches, since two leading NULLs can give the first row
+  // an open upper bound that overlaps a later range.
+  private def historyLookup(join: Join, keys: Seq[Attribute]): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.{
+      Ascending,
+      CaseWhen,
+      Coalesce,
+      Expression,
+      GreaterThanOrEqual,
+      Lead,
+      LessThan,
+      NullsFirst,
+      SortOrder
+    }
+    val w = join.right.collect { case w: Window => w } match {
+      case Seq(w) if w.partitionSpec.nonEmpty && w.partitionSpec.forall(p => keys.exists(_.semanticEquals(p))) => w
+      case _ => return false
+    }
+    val day = w.orderSpec match {
+      case Seq(SortOrder(a: Attribute, Ascending, NullsFirst, _)) => a
+      case _                                                      => return false
+    }
+    val aliases = join.right
+      .collect { case p: Project => p.projectList.collect { case a: Alias => a.exprId -> a.child } }
+      .flatten
+      .toMap
+    def resolve(e: Expression): Expression = e match {
+      case a: Attribute => aliases.getOrElse(a.exprId, a)
+      case _            => e
+    }
+    def lower(e: Expression) = resolve(e) match {
+      case CaseWhen(Seq((c, _)), Some(d)) if d.semanticEquals(day) =>
+        WindowRankOne.oneRankAttribute(c).exists { a =>
+          w.windowExpressions.exists {
+            case r @ Alias(WindowExpression(_: RowNumber, _), _) => a.exprId == r.exprId
+            case _                                               => false
+          }
+        }
+      case d => d.semanticEquals(day)
+    }
+    def upper(e: Expression) = resolve(e) match {
+      case Coalesce(Seq(a: Attribute, _)) =>
+        w.windowExpressions.exists {
+          case n @ Alias(WindowExpression(Lead(d, Literal(1, _), _, _), _), _) =>
+            a.exprId == n.exprId && day.semanticEquals(d)
+          case _ => false
+        }
+      case _ => false
+    }
+    val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
+    terms.exists {
+      case GreaterThanOrEqual(t: Attribute, lo) if join.left.outputSet.contains(t) && lower(lo) =>
+        terms.exists {
+          case LessThan(time, hi) => time.semanticEquals(t) && upper(hi)
+          case _                  => false
+        }
+      case _ => false
+    }
+  }
+
+  private def historyExpansion(root: LogicalPlan): Option[BigInt] = {
+    if (!CalendarKeyed.historyJoin(root)) return None
+    if (
+      root.exists {
+        case j: Join =>
+          j.joinType != LeftOuter || j.right.exists(_.isInstanceOf[Join]) ||
+          j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
+        case _: Aggregate | _: Union => true
+        case n                       => !bounded(n)
+      }
+    ) return None
+    val ranges = root.collect { case j: Join => j }.filterNot(j => WindowRankOne.uniqueOn(j.right, joinKeys(j)))
+    if (ranges.nonEmpty && ranges.forall(j => historyLookup(j, joinKeys(j)))) Some(BigInt(1) << ranges.size)
+    else None
+  }
+
   // ROW_NUMBER predicates in LEFT JOIN ... ON restrict only the lookup.
   // Prove it contributes at most one row per key before grouping the inputs
   // locally. Do not actually push the predicate through the outer join.
@@ -484,13 +562,20 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         case _            => false
       }
     ) return rows
-    val root   = InlineCTE(alwaysInline = true)(plan)
-    val ranked = compact.nonEmpty && root.exists(_.isInstanceOf[Window]) && rankedLookups(root)
-    if (!ranked && root.exists(n => !bounded(n)) && !oneMatchPerKey(root)) return rows
+    val root    = InlineCTE(alwaysInline = true)(plan)
+    val ranked  = compact.nonEmpty && root.exists(_.isInstanceOf[Window]) && rankedLookups(root)
+    val history = if (compact.nonEmpty && !ranked) historyExpansion(root) else None
+    if (!ranked && history.isEmpty && root.exists(n => !bounded(n)) && !oneMatchPerKey(root)) return rows
     val bytes = root.collectLeaves().foldLeft(BigInt(0)) { (sum, leaf) =>
       sum + sourceBytes(leaf).filter(_ >= 0L).getOrElse(return rows)
     }
     val writers = ((bytes + cost - 1) / cost).max(1)
+    if (
+      history.exists(f =>
+        writers != 1 || bytes * f > math
+          .min(conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES), conf.filesMaxPartitionBytes)
+      )
+    ) return rows
     if (writers >= conf.numShufflePartitions || bytes > conf.filesMaxPartitionBytes || (ranked && writers > 1)) rows
     else {
       val grouped = compact.filter(_ => writers == 1).flatMap { record =>
@@ -499,6 +584,8 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
             Some("coalesced_window_rank" -> root.transformUp { case w: Window =>
               w.copy(child = Repartition(1, shuffle = false, w.child))
             })
+          else if (history.nonEmpty)
+            Some("coalesced_window_history" -> root.transformUp { case l: LogicalRelation => single(l) })
           else compactGroups(root)
         local.map { case (label, input) =>
           val result = StreamingDatasetAccess.ofRows(spark, input)

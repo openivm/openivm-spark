@@ -457,4 +457,65 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .scanAll(spark)
       .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
   }
+
+  it("repairs both neighbors of a changed history boundary without rewriting other owners") {
+    sql("CREATE TABLE snapshots(k INT,d INT,v STRING) USING DELTA")
+    sql("CREATE TABLE events_to_price(k INT,d INT) USING DELTA")
+    sql("INSERT INTO snapshots VALUES (1,1,'A'),(1,10,'C'),(2,1,'Z'),(3,3,'other')")
+    sql("INSERT INTO events_to_price VALUES (1,0),(1,5),(1,10),(2,2),(3,2),(NULL,4)")
+    val q = """WITH ranges AS (
+              | SELECT k,v, CASE WHEN ROW_NUMBER() OVER (PARTITION BY k ORDER BY d) = 1 THEN 0 ELSE d END AS lo,
+              |        COALESCE(LEAD(d) OVER (PARTITION BY k ORDER BY d),100) AS hi
+              | FROM snapshots
+              |)
+              |SELECT e.k,e.d,r.v FROM events_to_price e LEFT JOIN ranges r
+              |ON e.k=r.k AND e.d>=r.lo AND e.d<r.hi""".stripMargin
+    val mv = "priced_events"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val version = mvDataVersion(mv)
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("INSERT INTO snapshots VALUES (1,4,'B')")
+    check()
+    sql("UPDATE snapshots SET k=2, d=2 WHERE v='B'")
+    sql("DELETE FROM snapshots WHERE v='C'")
+    check()
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(mv))
+      .where("k=3")
+      .count() shouldBe 0L
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordered_partition_repair") shouldBe 2
+  }
+
+  it("reranks projected and distinct keys and replaces a removed partition winner") {
+    sql("CREATE TABLE rank_runs(k INT,seq INT,v STRING) USING DELTA")
+    sql("INSERT INTO rank_runs VALUES(NULL,0,'zero'),(1,1,'first'),(1,3,'second'),(2,2,'other')")
+    val rank = "ROW_NUMBER() OVER (ORDER BY k) AS id"
+    val queries = Seq(
+      "rank_builds"     -> "SELECT ROW_NUMBER() OVER(ORDER BY seq) AS id,seq,k,v FROM rank_runs",
+      "rank_categories" -> s"SELECT $rank,k AS code FROM (SELECT DISTINCT k FROM rank_runs) t",
+      "rank_latest" -> s"""SELECT $rank,k,v FROM (
+                          |  SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY seq DESC) AS rn FROM rank_runs
+                          |) t WHERE rn=1""".stripMargin
+    )
+    queries.foreach { case (name, q) => sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $q") }
+    def check(): Unit = queries.foreach { case (name, q) =>
+      refreshMv(name)
+      assertMvCorrect(name, q)
+    }
+    sql("INSERT INTO rank_runs VALUES(1,4,'third'),(3,5,'fourth')")
+    check()
+    sql("UPDATE rank_runs SET k=2,seq=6 WHERE seq=4")
+    sql("DELETE FROM rank_runs WHERE k IS NULL OR k=3")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "ordinal_suffix_repair")
+    queries.foreach { case (name, _) => steps.count(_.viewName.endsWith(name)) shouldBe 2 }
+  }
 }

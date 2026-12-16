@@ -22,6 +22,10 @@ private[commands] final case class OrdinalSuffix(
 
   def joinedSuffix: Boolean = clock.isEmpty && unnumbered.exists(_.isInstanceOf[Join])
 
+  def directSuffix: Boolean = clock.isEmpty && !unnumbered.exists {
+    case _: Aggregate | _: Join => true; case _ => false
+  }
+
   private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit =
     rows.write
       .format("delta")
@@ -72,7 +76,9 @@ private[commands] final case class OrdinalSuffix(
     }
     // A changed dimension may feed many owners. Only compact the key
     // lookup when all its inputs fit. Keep payload joins distributed.
-    val probe = if (joinedSuffix && repairGroups.isEmpty) CompactCdfWrite.forLookupKeys(keys).getOrElse(keys) else keys
+    val probe =
+      if ((joinedSuffix || directSuffix) && repairGroups.isEmpty) CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
+      else keys
     probe.persist()
     try {
       // The earliest changed leading key bounds the untouched prefix,
@@ -83,7 +89,7 @@ private[commands] final case class OrdinalSuffix(
       } else Some(None)
       prefix.foreach { first =>
         val prior  = StatementClockProjection.previousRows(input.spark, input.meta)
-        val local  = input.spark.sparkContext.isLocal && (joinedSuffix || repairGroups.nonEmpty)
+        val local  = input.spark.sparkContext.isLocal && (joinedSuffix || directSuffix || repairGroups.nonEmpty)
         val old    = if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
         val before = first.fold(lit(false))(v => key.isNull || key < lit(v))
         val offset = if (first.isEmpty) 0L else old.where(before).count()
@@ -125,7 +131,7 @@ private[commands] object OrdinalSuffix {
       case Seq(w) => w
       case _      => return None
     }
-    require(win.child.exists(_.isInstanceOf[Aggregate]) || (composite && win.child.exists(_.isInstanceOf[Join])))
+    require(win.child.exists(_.isInstanceOf[Aggregate]) || composite)
     val keys = win.orderSpec.collect { case SortOrder(a: Attribute, Ascending, NullsFirst, _) =>
       a
     }
@@ -173,7 +179,9 @@ private[commands] object OrdinalSuffix {
     val unnumbered = root.transformDown {
       case w if w eq win => Project(win.child.output :+ Alias(Literal(0), rank.name)(exprId = rank.exprId), win.child)
     }
-    require(clock.nonEmpty || !unnumbered.exists(_.isInstanceOf[Window]))
+    require(clock.nonEmpty || (composite && !unnumbered.exists {
+      case _: Join | _: Aggregate => true; case _ => false
+    }) || !unnumbered.exists(_.isInstanceOf[Window]))
     OrdinalSuffix(
       visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
       visibleRank.head.name,

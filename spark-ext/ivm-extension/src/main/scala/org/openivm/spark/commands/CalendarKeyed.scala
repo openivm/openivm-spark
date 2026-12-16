@@ -121,6 +121,16 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     case _ => false
   }
 
+  // A changed boundary also changes its predecessor's range. The key
+  // proof checks all input occurrences, including the partition of LEAD.
+  def historyJoin(plan: LogicalPlan): Boolean = plan.exists {
+    case w: Window if w.partitionSpec.nonEmpty => w.windowExpressions.exists(_.exists(_.isInstanceOf[Lead]))
+    case _                                     => false
+  } && plan.exists {
+    case Join(_, _, LeftOuter, Some(_), _) => true
+    case _                                 => false
+  }
+
   // Numbering a history can change every later position in a partition.
   // Leave filtered winners to the dedicated rank-one path. The key proof
   // below must cover the old and new partitions of every changed input.
@@ -260,7 +270,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             build(spark, u, sources, now, staticKeys = true)
           case _ => None
         }
-      case plan if sources.size == 1 && groupProjectionEnabled(spark) && orderedRows(plan) =>
+      case plan if groupProjectionEnabled(spark) && ((sources.size == 1 && orderedRows(plan)) || historyJoin(plan)) =>
         build(spark, plan, sources, now, staticKeys = true)
       case plan if sources.size == 1 && groupProjectionEnabled(spark) && plan.exists(UnionRepairKeys.distinctCounts) =>
         Try(InlineCTE(alwaysInline = true)(plan)).toOption
@@ -434,13 +444,14 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     require(empty.keySet == sources.toSet)
     val ordinal =
       if (globalRank || clockRank.nonEmpty) {
-        val joined = globalRank && groupProjectionEnabled(spark) && frozen.exists(_.isInstanceOf[Join]) &&
-          !frozen.exists {
-            case j: Join      => j.joinType != LeftOuter
-            case _: Aggregate => true
-            case _            => false
-          }
-        Some(OrdinalSuffix.analyze(frozen, clockRank, composite = joined).get)
+        val projectedRank =
+          globalRank && groupProjectionEnabled(spark) && (sources.size == 1 || frozen.exists(_.isInstanceOf[Join])) &&
+            !frozen.exists {
+              case j: Join      => j.joinType != LeftOuter
+              case _: Aggregate => true
+              case _            => false
+            }
+        Some(OrdinalSuffix.analyze(frozen, clockRank, composite = projectedRank).get)
       } else None
     val (keys, rows) = UnionRepairKeys
       .repair(
@@ -479,7 +490,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       extrema: Option[ClockComparison.Proof]
   ) extends Plan {
-    private val numberedHistory = orderedRows(frozen)
+    private val numberedHistory = orderedRows(frozen) || historyJoin(frozen)
     private val groupedLookup   = groupedInterval(frozen) || projectedGroups(frozen)
     val reason =
       if (extrema.nonEmpty) "timestamp_boundary_repair"
@@ -518,10 +529,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.exists(o =>
           o.clock.isDefined || o.joinedSuffix
         ) || groupedLookup)
-      val reuseLookups = (spark.sparkContext.isLocal && numberedHistory) || frozen.exists {
-        case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
-        case _       => false
-      }
+      val reuseLookups =
+        (spark.sparkContext.isLocal && (numberedHistory || ordinal.exists(_.directSuffix))) || frozen.exists {
+          case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
+          case _       => false
+        }
       input.pinned.bind(
         spark,
         frozen,
