@@ -432,15 +432,22 @@ private[spark] object CdfCreateSnapshots {
       locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
   ): Map[String, Long] = {
     val recorded = recordedIdentities(properties)
+    val direct   = sources.filter(s => !locked.contains(s) && recorded.contains(s.toLowerCase(java.util.Locale.ROOT)))
+    val logs     = DeltaTableVersion.catalogLogs(spark, direct)
     sources.flatMap { source =>
       recorded.get(source.toLowerCase(java.util.Locale.ROOT)).flatMap { case (dataPath, tableId) =>
         // The upstream read lock covers both change collection and this check.
         // Refresh the log and compare both identities even on a locked source.
-        locked.get(source).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source)).flatMap { log =>
-          val snapshot = log.update()
-          val replaced = path(log.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
-          if (replaced && snapshot.version >= 0L) Some(source -> snapshot.version) else None
-        }
+        locked
+          .get(source)
+          .map(_.log)
+          .orElse(logs.get(source))
+          .orElse(DeltaTableVersion.deltaLogOption(spark, source))
+          .flatMap { log =>
+            val snapshot = log.update()
+            val replaced = path(log.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
+            if (replaced && snapshot.version >= 0L) Some(source -> snapshot.version) else None
+          }
       }
     }.toMap
   }
