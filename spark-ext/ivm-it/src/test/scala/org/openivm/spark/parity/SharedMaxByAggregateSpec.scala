@@ -152,6 +152,43 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     assertMvCorrect("combined_max_by", query)
   }
 
+  it("reuses the checked winner rows and releases both decisive and ambiguous comparisons") {
+    sql("CREATE TABLE max_by_rows (id INT, t INT, v INT) USING DELTA")
+    sql("INSERT INTO max_by_rows VALUES (1,9,20),(1,5,3),(2,6,8),(3,4,50),(NULL,4,32)")
+    val query =
+      """WITH mandatory AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_rows GROUP BY id
+        |), optional AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_rows WHERE v < 10 GROUP BY id
+        |)
+        |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
+        |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW bounded_winners REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def count(name: String): Int =
+      RefreshProfileCatalog.scanAll(spark).count(r => r.viewName.endsWith("bounded_winners") && r.stepName == name)
+    val log = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, mvDataLocation("bounded_winners")).get
+    val measured = log.update().checksumOpt.isDefined
+    if (spark.version.startsWith("4.")) assert(measured)
+    def caches = spark.sparkContext.getPersistentRDDs.iterator.collect {
+      case (id, rdd) if rdd.name == "openivm_checked_winners" => id
+    }.toSet
+    val folds          = if (measured) 1 else 0
+    val existingCaches = caches
+    // An older base row can still supply an improved optional winner.
+    sql("INSERT INTO max_by_rows VALUES (1,7,5),(3,9,12),(NULL,5,21)")
+    refreshMv("bounded_winners")
+    assertMvCorrect("bounded_winners", query)
+    count("max_by_checked_winners") shouldBe folds
+    (caches -- existingCaches) shouldBe empty
+    // A duplicated incoming rank must still take the tie repair.
+    sql("INSERT INTO max_by_rows VALUES (1,10,7),(1,10,7),(4,1,1)")
+    refreshMv("bounded_winners")
+    assertMvCorrect("bounded_winners", query)
+    count("max_by_checked_winners") shouldBe folds
+    (caches -- existingCaches) shouldBe empty
+    count("max_by_winner_merge") shouldBe (2 - folds)
+  }
+
   it("recovers earlier optional winners when a group first enters the result") {
     sql("CREATE TABLE max_by_feed (id INT, t INT, kind INT, v INT) USING DELTA")
     sql("INSERT INTO max_by_feed VALUES (1,9,2,70),(3,4,1,50)")

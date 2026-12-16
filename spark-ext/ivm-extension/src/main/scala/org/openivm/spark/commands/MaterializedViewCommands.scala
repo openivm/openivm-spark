@@ -8911,6 +8911,8 @@ case class RefreshMaterializedViewCommand(
       val tempViewShortNames = scala.collection.mutable.ArrayBuffer[String]()
       val registeredCdfDeltaViews =
         scala.collection.mutable.Map.empty[CdfChangeBatch, CdfChangePropagation.RegisteredDeltaView]
+      var checkedWinners = Option.empty[SharedMaxByAggregateRule.CheckedWinners]
+
       val sourceSnapshotTempViews                        = scala.collection.mutable.ArrayBuffer[String]()
       var fusedScratchView: Option[String]               = None
       var fusedScratchRecordedForCascade: Boolean        = false
@@ -10757,16 +10759,22 @@ case class RefreshMaterializedViewCommand(
                           report("current_diff_stages")
                           None
                         case Some((currentIndex, snapshot, affectedName)) =>
+                          val delta = spark.table(s"openivm_delta_${source.split("\\.").last}")
+                          lazy val smallState =
+                            if (allowStoredMaxBy && batchInsertOnly && cdfSingleSourceBatch && cdfCurrentDiffMerge)
+                              CompactCdfWrite.priorState(delta, meta, provenTerminal, winners = true)
+                            else None
                           def saved =
                             if (allowStoredMaxBy && batchInsertOnly)
                               Some(
-                                spark.read
-                                  .format("delta")
-                                  .option("versionAsOf", meta.lastVersion.toString)
-                                  .load(meta.location)
+                                smallState.getOrElse(
+                                  spark.read
+                                    .format("delta")
+                                    .option("versionAsOf", meta.lastVersion.toString)
+                                    .load(meta.location)
+                                )
                               )
                             else None
-                          val delta = spark.table(s"openivm_delta_${source.split("\\.").last}")
                           val grouped =
                             if (allowStoredMaxBy && batchInsertOnly && cdfSingleSourceBatch)
                               CompactCdfWrite.forGrouping(delta, recordSmallGroup)
@@ -10785,7 +10793,8 @@ case class RefreshMaterializedViewCommand(
                                   if (repaired) "stored_winners_with_repair" else "stored_winners",
                                   0L
                                 ),
-                              allowKeyedMaxBy
+                              allowKeyedMaxBy,
+                              smallState.map(_ => result => checkedWinners = Some(result))
                             )
                             .map { case (keys, current) =>
                               KeyedMaxByRefresh(
@@ -11616,7 +11625,12 @@ case class RefreshMaterializedViewCommand(
                   }
               }
               val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else winnerMerge
-              if (terminalMerge.isDefined) {
+              if (winnerMerge.isDefined && checkedWinners.isDefined) {
+                profile.timeStep("max_by_checked_winners") {
+                  CompactCdfWrite.publish(checkedWinners.get.rows, meta.location)
+                }
+                cascadeProducedChanges = false
+              } else if (terminalMerge.isDefined) {
                 val (merge, stages, reduced) = terminalMerge.get
                 withPlanTimeBroadcastDisabled {
                   stages.zipWithIndex.foreach { case (stage, index) =>
@@ -12525,6 +12539,10 @@ case class RefreshMaterializedViewCommand(
         } finally {
           // A later reader of a kept view delta (a downstream cascade) reopens its log from disk.
           val cleanupStart = System.nanoTime()
+          checkedWinners.foreach { saved =>
+            try saved.release()
+            catch { case NonFatal(_) => () }
+          }
           forgetDeltaLog(viewDeltaPath)
           sourceSnapshotTempViews.foreach { tempName =>
             try spark.catalog.dropTempView(tempName)

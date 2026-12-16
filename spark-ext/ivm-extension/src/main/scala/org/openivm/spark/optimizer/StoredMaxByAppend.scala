@@ -3,7 +3,7 @@ package org.openivm.spark.optimizer
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
-import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.commands.CdfNetChangeGrouping
@@ -39,7 +39,8 @@ private[optimizer] object StoredMaxByAppend {
       delta: LogicalPlan,
       winners: Seq[Winner],
       verifyMissing: Boolean,
-      recompute: LogicalPlan => LogicalPlan
+      recompute: LogicalPlan => LogicalPlan,
+      keepSnapshot: Option[SharedMaxByAggregateRule.CheckedWinners => Unit]
   ): Option[(DataFrame, DataFrame, Boolean)] = {
     if (!originalOutput.forall(a => CdfNetChangeGrouping.lossless(a.dataType))) return None
     val additions = incoming.queryExecution.analyzed
@@ -99,7 +100,52 @@ private[optimizer] object StoredMaxByAppend {
         case None => a
       }
     }
-    val needsRepair = !uncertain.isEmpty
+    // On a bounded terminal target, one comparison can also carry the
+    // untouched keys. Materialize the exact rows checked for ambiguity so
+    // the write cannot re-evaluate the join or pick a different winner.
+    def checkedSnapshot(keep: SharedMaxByAggregateRule.CheckedWinners => Unit): Boolean = {
+      val marker = Alias(Literal.TrueLiteral, "__openivm_incoming_row")()
+      val outer = joined.copy(
+        left = Repartition(1, shuffle = false, Project(additions.output :+ marker, additions)),
+        right = Repartition(1, shuffle = false, joined.right),
+        joinType = FullOuter
+      )
+      val nullable = AttributeMap(outer.output.map(a => a -> a))
+      val row = originalOutput.zip(replacement).map { case (a, change) =>
+        val value = change match {
+          case alias: Alias => alias.child
+          case other        => other
+        }
+        Alias(bind(If(IsNull(marker.toAttribute), previous(a), value), nullable), a.name)()
+      }
+      val include = Alias(bind(Or(savedExists, winners.head.present), nullable), "__openivm_keep")()
+      val tie     = Alias(bind(And(IsNotNull(marker.toAttribute), ambiguous), nullable), "__openivm_tie")()
+      val checked = StreamingDatasetAccess.ofRows(spark, Project(row ++ Seq(include, tie), outer))
+      val cache = checked.queryExecution.toRdd
+        .map(_.copy())
+        .setName("openivm_checked_winners")
+        .persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+      var retained = false
+      try {
+        val staged = StreamingDatasetAccess.fromInternalRows(spark, cache, checked.schema).queryExecution.analyzed
+        // Check even the rows with no visible base, before the final filter.
+        val conflicts = Filter(staged.output.last, staged) +: duplicateIncomingRanks
+        val flags     = Union(conflicts.map(p => Project(Seq(Alias(Literal(1), "conflict")()), p)))
+        if (StreamingDatasetAccess.ofRows(spark, flags).count() == 0L) {
+          val result = Project(staged.output.take(row.size), Filter(staged.output(row.size), staged))
+          keep(
+            SharedMaxByAggregateRule.CheckedWinners(
+              StreamingDatasetAccess.ofRows(spark, result),
+              () => cache.unpersist()
+            )
+          )
+          retained = true
+        }
+        retained
+      } finally if (!retained) cache.unpersist()
+    }
+
+    val needsRepair = !keepSnapshot.fold(uncertain.isEmpty)(checkedSnapshot)
     val updated =
       if (!needsRepair) StreamingDatasetAccess.ofRows(spark, Project(replacement, rows))
       else {
