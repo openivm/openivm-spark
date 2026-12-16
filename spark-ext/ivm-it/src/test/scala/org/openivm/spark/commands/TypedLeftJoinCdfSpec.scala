@@ -293,4 +293,91 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
     }
   }
+
+  it("replaces the groups of a key owned by the lookup of an INNER JOIN base") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE visit_src(reg BIGINT, seen STRING) USING DELTA")
+    sql("CREATE TABLE registry_src(reg BIGINT, account BIGINT, path STRING, rn INT) USING DELTA")
+    sql("CREATE TABLE owner_src(path STRING, owner STRING) USING DELTA")
+    sql("CREATE TABLE plan_src(account BIGINT, tier STRING) USING DELTA")
+    sql("CREATE TABLE tier_src(tier STRING, tier_key INT) USING DELTA")
+    sql("INSERT INTO visit_src VALUES (1,'a'),(1,'a'),(2,'b'),(3,'c'),(4,'unregistered'),(NULL,'none'),(5,'e')")
+    sql(
+      "INSERT INTO registry_src VALUES (1,10,'p1',1),(1,11,'old',2),(2,10,'p2',1),(3,20,'p3',1),(5,NULL,'p5',1),(6,30,'p6',1)"
+    )
+    sql("INSERT INTO owner_src VALUES ('p1','ann'),('p1','ann'),('p3','cy'),(NULL,'nobody')")
+    sql("INSERT INTO plan_src VALUES (10,'gold'),(20,NULL),(NULL,'lost')")
+    sql("INSERT INTO tier_src VALUES ('gold',2),('none',3)")
+    val sources = Seq("visit", "registry", "owner", "plan", "tier")
+    for (name <- sources) sql(s"CREATE MATERIALIZED VIEW ${name}_rows $policy AS SELECT * FROM ${name}_src")
+    val query = """SELECT v.seen, r.path, o.owner, COALESCE(t.tier_key, 1) AS tier_key
+                  |FROM visit_rows v
+                  |INNER JOIN (SELECT reg, account, path FROM registry_rows WHERE rn = 1) r ON v.reg = r.reg
+                  |LEFT JOIN owner_rows o ON r.path = o.path
+                  |LEFT JOIN plan_rows p ON r.account = p.account
+                  |LEFT JOIN tier_rows t ON COALESCE(p.tier, 'none') = t.tier""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW registered_visits $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW registered_visits_copy $policy AS SELECT * FROM registered_visits")
+    def check(): Unit = {
+      (sources.map(_ + "_rows") ++ Seq("registered_visits", "registered_visits_copy")).foreach(refreshMv)
+      assertMvCorrect("registered_visits", query)
+      assertMvCorrect("registered_visits_copy", query)
+    }
+
+    // Lookups after the base change, directly and through a computed key.
+    sql("UPDATE owner_src SET owner = 'bea' WHERE path = 'p3'")
+    sql("INSERT INTO owner_src VALUES ('p2','bo'),('p5','eve')")
+    sql("DELETE FROM tier_src WHERE tier = 'none'")
+    check()
+
+    // The base lookup moves a key, swaps its current version and registers a
+    // fact that had no match, while facts are appended to old and new keys.
+    sql("UPDATE registry_src SET rn = 2 WHERE reg = 1 AND rn = 1")
+    sql("UPDATE registry_src SET rn = 1 WHERE reg = 1 AND path = 'old'")
+    sql("UPDATE registry_src SET account = 20 WHERE reg = 2")
+    sql("INSERT INTO registry_src VALUES (4,40,'p4',1),(7,10,'p7',1)")
+    sql("INSERT INTO visit_src VALUES (1,'a'),(3,'c2'),(6,'f'),(7,'g'),(NULL,'none')")
+    sql("INSERT INTO plan_src VALUES (40,'gold'),(11,'silver')")
+    check()
+
+    // Facts and the base lookup retract rows, including the NULL key.
+    sql("DELETE FROM visit_src WHERE seen IN ('b','e')")
+    sql("UPDATE visit_src SET reg = 3 WHERE seen = 'g'")
+    sql("DELETE FROM registry_src WHERE reg IN (5,6)")
+    sql("UPDATE registry_src SET account = NULL WHERE reg = 3")
+    sql("DELETE FROM plan_src WHERE account = 10")
+    sql("INSERT INTO tier_src VALUES ('silver',4),('lost',5)")
+    check()
+
+    // Bounded lookup keys can replace whole groups of the same lookup-owned key.
+    val bounded = NestedLeftJoinAffectedKeys.BoundedLookupKeysEnabled
+    val parts   = "spark.sql.shuffle.partitions"
+    val saved   = Seq(bounded, parts).map(k => k -> spark.conf.getOption(k))
+    try {
+      spark.conf.set(bounded, "true")
+      spark.conf.set(parts, "4")
+      sql("INSERT INTO visit_src VALUES (2,'b2'),(3,'c3'),(9,'late')")
+      sql("UPDATE visit_src SET reg = 2 WHERE seen = 'f'")
+      sql("INSERT INTO registry_src VALUES (9,20,'p9',1)")
+      sql("UPDATE registry_src SET account = 40 WHERE reg = 7")
+      sql("UPDATE owner_src SET owner = 'zed' WHERE path = 'p2'")
+      sql("DELETE FROM tier_src WHERE tier = 'gold'")
+      check()
+    } finally
+      saved.foreach {
+        case (key, Some(value)) => spark.conf.set(key, value)
+        case (key, None)        => spark.conf.unset(key)
+      }
+
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%registered_visits'")
+      .select("step_name")
+      .collect()
+      .map(_.getString(0))
+    withClue(steps.distinct.mkString(" ")) {
+      steps.count(_ == "left_join_typed_keyed_replace") should be >= 3
+      steps.count(step => step == "left_join_typed_keyed_replace" || step == "left_join_group_replace") shouldBe 4
+      steps should not contain "generate_refresh_sql.compile"
+    }
+  }
 }
