@@ -189,6 +189,41 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     count("max_by_winner_merge") shouldBe (2 - folds)
   }
 
+  it("skips losing appends and distinguishes new groups from updates to filtered winners") {
+    sql("CREATE TABLE offers(id INT, t INT, v INT) USING DELTA")
+    sql("INSERT INTO offers VALUES (1,9,20),(1,5,3),(2,6,8),(NULL,4,32)")
+    val query =
+      """WITH mandatory AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t)) AS w FROM offers GROUP BY id
+        |), optional AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t)) AS w FROM offers WHERE v < 10 GROUP BY id
+        |)
+        |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
+        |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW offer_winners REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val log = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, mvDataLocation("offer_winners")).get
+    def check(values: String, step: String): Unit = {
+      sql("INSERT INTO offers VALUES " + values)
+      refreshMv("offer_winners")
+      assertMvCorrect("offer_winners", query)
+      RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("offer_winners")).map(_.stepName) should contain(
+        step
+      )
+    }
+    val initial = log.update().version
+    check("(1,2,7),(NULL,3,10)", "max_by_unchanged")
+    log.update().version shouldBe initial
+    check("(1,3,13),(4,6,3)", "max_by_append")
+    log.update().version shouldBe (initial + 1)
+    // Force the distributed join. A new optional winner must not drop any
+    // untouched group, even when the primary winner does not change.
+    val limit    = "spark.sql.adaptive.advisoryPartitionSizeInBytes"
+    val previous = spark.conf.getOption(limit)
+    spark.conf.set(limit, "1b")
+    try check("(1,7,5),(NULL,8,7)", "max_by_winner_merge")
+    finally previous.fold(spark.conf.unset(limit))(spark.conf.set(limit, _))
+  }
+
   it("recovers earlier optional winners when a group first enters the result") {
     sql("CREATE TABLE max_by_feed (id INT, t INT, kind INT, v INT) USING DELTA")
     sql("INSERT INTO max_by_feed VALUES (1,9,2,70),(3,4,1,50)")

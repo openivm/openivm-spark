@@ -10773,8 +10773,10 @@ case class RefreshMaterializedViewCommand(
                           None
                         case Some((currentIndex, snapshot, affectedName)) =>
                           val delta = spark.table(s"openivm_delta_${source.split("\\.").last}")
+                          val checkWrites = allowStoredMaxBy && batchInsertOnly && cdfSingleSourceBatch &&
+                            cdfCurrentDiffMerge && spark.sparkContext.isLocal
                           lazy val smallState =
-                            if (allowStoredMaxBy && batchInsertOnly && cdfSingleSourceBatch && cdfCurrentDiffMerge)
+                            if (checkWrites)
                               CompactCdfWrite.priorState(delta, meta, provenTerminal, winners = true)
                             else None
                           def saved =
@@ -10807,7 +10809,12 @@ case class RefreshMaterializedViewCommand(
                                   0L
                                 ),
                               allowKeyedMaxBy,
-                              smallState.map(_ => result => checkedWinners = Some(result))
+                              if (checkWrites)
+                                Some(
+                                  SharedMaxByAggregateRule
+                                    .WinnerCheck(smallState.isDefined, result => checkedWinners = Some(result))
+                                )
+                              else None
                             )
                             .map { case (keys, current) =>
                               KeyedMaxByRefresh(
@@ -11647,10 +11654,28 @@ case class RefreshMaterializedViewCommand(
                   }
               }
               val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else winnerMerge
-              if (winnerMerge.isDefined && checkedWinners.isDefined) {
-                profile.timeStep("max_by_checked_winners") {
-                  CompactCdfWrite.publish(checkedWinners.get.rows, meta.location)
+              val checkedWrite  = winnerMerge.flatMap(_ => checkedWinners)
+              val written = checkedWrite.exists { checked =>
+                checked.write match {
+                  case SharedMaxByAggregateRule.Unchanged =>
+                    profile.appendStep("max_by_unchanged", "", 0L)
+                    true
+                  case SharedMaxByAggregateRule.Append =>
+                    profile.timeStep("max_by_append") {
+                      checked.rows.write.format("delta").mode("append").save(meta.location)
+                    }
+                    true
+                  case SharedMaxByAggregateRule.Replace =>
+                    profile.timeStep("max_by_checked_winners") {
+                      CompactCdfWrite.publish(checked.rows, meta.location)
+                    }
+                    true
+                  case SharedMaxByAggregateRule.Merge =>
+                    profile.appendStep("max_by_checked_changes", "", 0L)
+                    false
                 }
+              }
+              if (written) {
                 cascadeProducedChanges = false
               } else if (terminalMerge.isDefined) {
                 val (merge, stages, reduced) = terminalMerge.get
@@ -11661,7 +11686,8 @@ case class RefreshMaterializedViewCommand(
                       profile.timeStep(
                         if (winnerMerge.isDefined) "max_by_keyed_recompute" else "group_recompute_anti_join"
                       ) {
-                        reduced.get.createOrReplaceTempView(stage)
+                        val rows = checkedWrite.map(_.rows).getOrElse(reduced.get)
+                        rows.createOrReplaceTempView(stage)
                       }
                     } else executeSqlAt(SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(index)), index)
                   }

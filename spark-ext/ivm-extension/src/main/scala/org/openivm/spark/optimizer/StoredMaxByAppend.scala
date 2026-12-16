@@ -40,7 +40,7 @@ private[optimizer] object StoredMaxByAppend {
       winners: Seq[Winner],
       verifyMissing: Boolean,
       recompute: LogicalPlan => LogicalPlan,
-      keepSnapshot: Option[SharedMaxByAggregateRule.CheckedWinners => Unit]
+      checkWinners: Option[SharedMaxByAggregateRule.WinnerCheck]
   ): Option[(DataFrame, DataFrame, Boolean)] = {
     if (!originalOutput.forall(a => CdfNetChangeGrouping.lossless(a.dataType))) return None
     val additions = incoming.queryExecution.analyzed
@@ -100,16 +100,19 @@ private[optimizer] object StoredMaxByAppend {
         case None => a
       }
     }
-    // On a bounded terminal target, one comparison can also carry the
-    // untouched keys. Materialize the exact rows checked for ambiguity so
-    // the write cannot re-evaluate the join or pick a different winner.
-    def checkedSnapshot(keep: SharedMaxByAggregateRule.CheckedWinners => Unit): Boolean = {
-      val marker = Alias(Literal.TrueLiteral, "__openivm_incoming_row")()
-      val outer = joined.copy(
-        left = Repartition(1, shuffle = false, Project(additions.output :+ marker, additions)),
-        right = Repartition(1, shuffle = false, joined.right),
-        joinType = FullOuter
-      )
+    // Compare the changed keys once. Only a bounded snapshot can carry
+    // untouched keys too. Never publish a partial comparison as a snapshot.
+    def checkedWrite(check: SharedMaxByAggregateRule.WinnerCheck): Boolean = {
+      val marker       = Alias(Literal.TrueLiteral, "__openivm_incoming_row")()
+      val incomingRows = Project(additions.output :+ marker, additions)
+      val outer =
+        if (check.includeUntouched)
+          joined.copy(
+            left = Repartition(1, shuffle = false, incomingRows),
+            right = Repartition(1, shuffle = false, joined.right),
+            joinType = FullOuter
+          )
+        else joined.copy(left = incomingRows)
       val nullable = AttributeMap(outer.output.map(a => a -> a))
       val row = originalOutput.zip(replacement).map { case (a, change) =>
         val value = change match {
@@ -119,8 +122,27 @@ private[optimizer] object StoredMaxByAppend {
         Alias(bind(If(IsNull(marker.toAttribute), previous(a), value), nullable), a.name)()
       }
       val include = Alias(bind(Or(savedExists, winners.head.present), nullable), "__openivm_keep")()
-      val tie     = Alias(bind(And(IsNotNull(marker.toAttribute), ambiguous), nullable), "__openivm_tie")()
-      val checked = StreamingDatasetAccess.ofRows(spark, Project(row ++ Seq(include, tie), outer))
+      // A filtered aggregate can win even if the primary winner does not.
+      // Keep every matching row if any other projected value is unaccounted for.
+      val covered = originalOutput.forall(a => a == groupKey || winners.exists(_.outputs.contains(a)))
+      val changed = if (covered) decision.map(_._2).reduceLeft(Or) else Literal.TrueLiteral
+      // Reduce one priority per row. An ambiguous key always wins over a
+      // write, and any replacement rules out an insert-only commit.
+      val Unchanged = 0
+      val Inserted  = 1
+      val Replaced  = 2
+      val Repair    = 3
+      val action = CaseWhen(
+        Seq(
+          IsNull(marker.toAttribute) -> Literal(Unchanged),
+          ambiguous                  -> Literal(Repair),
+          savedExists                -> If(changed, Literal(Replaced), Literal(Unchanged)),
+          winners.head.present       -> Literal(Inserted)
+        ),
+        Some(Literal(Unchanged))
+      )
+      val tag     = Alias(bind(action, nullable), "__openivm_action")()
+      val checked = StreamingDatasetAccess.ofRows(spark, Project(row ++ Seq(include, tag), outer))
       val cache = checked.queryExecution.toRdd
         .map(_.copy())
         .setName("openivm_checked_winners")
@@ -128,14 +150,28 @@ private[optimizer] object StoredMaxByAppend {
       var retained = false
       try {
         val staged = StreamingDatasetAccess.fromInternalRows(spark, cache, checked.schema).queryExecution.analyzed
-        // Check even the rows with no visible base, before the final filter.
-        val conflicts = Filter(staged.output.last, staged) +: duplicateIncomingRanks
-        val flags     = Union(conflicts.map(p => Project(Seq(Alias(Literal(1), "conflict")()), p)))
-        if (StreamingDatasetAccess.ofRows(spark, flags).count() == 0L) {
-          val result = Project(staged.output.take(row.size), Filter(staged.output(row.size), staged))
-          keep(
+        // Include groups without a visible base in the ambiguity check.
+        val flags = Union(
+          Project(Seq(staged.output.last), staged) +:
+            duplicateIncomingRanks.map(p => Project(Seq(Alias(Literal(Repair), "conflict")()), p))
+        )
+        val max =
+          StreamingDatasetAccess.ofRows(spark, flags).queryExecution.toRdd.map(_.getInt(0)).fold(Unchanged)(math.max)
+        if (max < Repair) {
+          val mode = max match {
+            case Unchanged                   => SharedMaxByAggregateRule.Unchanged
+            case Inserted                    => SharedMaxByAggregateRule.Append
+            case _ if check.includeUntouched => SharedMaxByAggregateRule.Replace
+            case _                           => SharedMaxByAggregateRule.Merge
+          }
+          val keep =
+            if (mode == SharedMaxByAggregateRule.Replace) staged.output(row.size)
+            else GreaterThan(staged.output.last, Literal(Unchanged))
+          val result = Project(staged.output.take(row.size), Filter(keep, staged))
+          check.keep(
             SharedMaxByAggregateRule.CheckedWinners(
               StreamingDatasetAccess.ofRows(spark, result),
+              mode,
               () => cache.unpersist()
             )
           )
@@ -145,7 +181,7 @@ private[optimizer] object StoredMaxByAppend {
       } finally if (!retained) cache.unpersist()
     }
 
-    val needsRepair = !keepSnapshot.fold(uncertain.isEmpty)(checkedSnapshot)
+    val needsRepair = !checkWinners.fold(uncertain.isEmpty)(checkedWrite)
     val updated =
       if (!needsRepair) StreamingDatasetAccess.ofRows(spark, Project(replacement, rows))
       else {
