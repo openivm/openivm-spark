@@ -156,6 +156,26 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     CompactCdfWrite.forLookupKeys(
       sql(query.replace("LEFT SEMI JOIN", "INNER JOIN").replace("DISTINCT k", "DISTINCT owners.k"))
     ) shouldBe None
+    val lookup = """SELECT owners.k FROM probe_owners owners
+      | LEFT SEMI JOIN table_changes('probe_changes', 1, 2) d ON owners.k <=> d.k""".stripMargin
+    val owners = sql(lookup + " UNION ALL " + lookup.replace("<=>", "="))
+    val union  = CompactCdfWrite.forUnionLookupKeys(owners)
+    if (spark.version.startsWith("4.")) assert(union.isDefined)
+    union.foreach { frame =>
+      frame.collect().toSeq should contain theSameElementsAs owners.collect().toSeq
+      assert(frame.queryExecution.analyzed.collect {
+        case j: org.apache.spark.sql.catalyst.plans.logical.Join
+            if j.joinType == org.apache.spark.sql.catalyst.plans.Inner =>
+          j
+      }.size == 2)
+    }
+    CompactCdfWrite.forUnionLookupKeys(sql(lookup.replace("<=>", ">="))) shouldBe None
+    val advisory = "spark.sql.adaptive.advisoryPartitionSizeInBytes"
+    val previous = spark.conf.getOption(advisory)
+    try {
+      spark.conf.set(advisory, "1")
+      CompactCdfWrite.forUnionLookupKeys(owners) shouldBe None
+    } finally previous.fold(spark.conf.unset(advisory))(spark.conf.set(advisory, _))
     val option = "spark.sql.files.openCostInBytes"
     val saved  = spark.conf.get(option)
     try {

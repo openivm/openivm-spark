@@ -15,7 +15,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
@@ -64,7 +64,15 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return None
-    val input = rows.queryExecution.analyzed
+    planBytes(
+      rows.queryExecution.analyzed,
+      keyProbe,
+      membership,
+      math.min(budget.getOrElse(conf.filesOpenCostInBytes), conf.filesMaxPartitionBytes)
+    )
+  }
+
+  private def planBytes(input: LogicalPlan, keyProbe: Boolean, membership: Boolean, budget: Long): Option[Long] = {
     if (
       input.exists {
         case v: View if v.isTempView || keyProbe || membership => false
@@ -83,7 +91,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val bytes = leaves.foldLeft(BigInt(0)) { (sum, leaf) =>
       sum + feedBytes(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return None)
     }
-    if (bytes > math.min(budget.getOrElse(conf.filesOpenCostInBytes), conf.filesMaxPartitionBytes)) None
+    if (bytes > budget) None
     else Some(bytes.toLong)
   }
 
@@ -106,6 +114,31 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   }
 
   private def single(child: LogicalPlan): LogicalPlan = Repartition(1, shuffle = false, child)
+
+  private def distinctKeys(right: LogicalPlan, key: Attribute): LogicalPlan =
+    Distinct(Project(Seq(key), single(right)))
+
+  // Each lookup in a UNION can run independently. Spark pushes a semi
+  // join through COALESCE, so make the right key unique and project only
+  // the left columns. This preserves duplicates on the left and the exact
+  // null semantics of the original comparison.
+  def forUnionLookupKeys(rows: DataFrame): Option[DataFrame] = try {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return None
+    val budget = math.min(conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES), conf.filesMaxPartitionBytes)
+    val input  = ChangeFeedStatistics.sized(spark, rows).queryExecution.analyzed
+    val probes = input.transformUp { case j @ Join(left, right, LeftSemi, _, JoinHint.NONE) =>
+      membershipKey(j)
+        .filter(_ => planBytes(j, keyProbe = true, membership = false, budget = budget).nonEmpty)
+        .map { key =>
+          val matched = j.copy(left = single(left), right = distinctKeys(right, key), joinType = Inner)
+          Project(left.output, matched)
+        }
+        .getOrElse(j)
+    }
+    if (probes eq input) None else Some(StreamingDatasetAccess.ofRows(spark, probes))
+  } catch { case NonFatal(_) => None }
 
   // A semi join can only discard keys. Bound all of its scans, including
   // repeated inputs. Leave the actual payload joins distributed.
@@ -319,7 +352,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
             // Test a separate marker so NULL <=> NULL is still a match.
             case j @ Join(left, right, ExistenceJoin(found), _, _) =>
               val key    = membershipKey(j).get
-              val keys   = Distinct(Project(Seq(key), single(right)))
+              val keys   = distinctKeys(right, key)
               val marker = Alias(Literal(true), "__openivm_match")()
               val joined = j.copy(left = single(left), right = Project(Seq(key, marker), keys), joinType = LeftOuter)
               val exists =

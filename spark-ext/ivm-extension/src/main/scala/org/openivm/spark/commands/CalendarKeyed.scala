@@ -492,21 +492,23 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         }
         if UnionRepairKeys.matches(keys, rows, frozen.schema)
         if projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1)))
+        // A lookup change can match many rows in each UNION arm. Collapse
+        // repeated keys before applying the driver's row budget. Direct
+        // images still take the cheaper bounded scan.
+        expanded = frozen.isInstanceOf[Union] && keys.queryExecution.analyzed.exists {
+          case j: Join => j.joinType == LeftSemi
+          case _       => false
+        }
+        packed = if (expanded && ranked && ordinal.isEmpty) CompactCdfWrite.forUnionLookupKeys(keys) else None
       } yield Update(
-        reason,
+        if (packed.isDefined) "union_compact_lookups" else reason,
         () =>
           ordinal.fold {
-            // A lookup change can match many rows in each UNION arm. Collapse
-            // repeated keys before applying the driver's row budget. Direct
-            // images still take the cheaper bounded scan.
-            val expanded = frozen.isInstanceOf[Union] && keys.queryExecution.analyzed.exists {
-              case j: Join => j.joinType == LeftSemi
-              case _       => false
-            }
-            val probe =
+            val probe = packed.getOrElse {
               if (membership && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
                 CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
               else keys
+            }
             input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) {
               UnionRepairKeys.restrict(rows, keys)
             }
