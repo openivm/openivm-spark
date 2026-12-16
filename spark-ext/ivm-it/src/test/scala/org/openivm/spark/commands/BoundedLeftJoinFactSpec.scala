@@ -36,18 +36,22 @@ class BoundedLeftJoinFactSpec extends IvmParitySpecBase("bounded-fact") with Cdf
     val start    = meta.changeWatermarks(source).encode.stripPrefix("v:").toLong
     sql("INSERT INTO sales VALUES (3,'a'),(2,'missing'),(2,'missing')")
     val batch = CdfChangeBatch(source, start, start + 1L)
-    val pin = BoundedLeftJoinFact.capture(
+    def capture(bindFiles: Boolean) = BoundedLeftJoinFact.capture(
       spark,
       meta,
-      "default.joined",
+      MvCommandHelper.metaName(meta.name),
       source,
       identity,
       Some(batch),
-      Some(BatchVerdict.InsertOnly)
+      Some(BatchVerdict.InsertOnly),
+      bindSnapshotFiles = bindFiles
     )
+    assert(!capture(bindFiles = false).filesBound)
+    val pin      = capture(bindFiles = true)
     val original = spark.table(source).queryExecution.analyzed
     val plan     = pin.bind(original, _ => Some(source))
     val rows     = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan)
+    if (spark.version.startsWith("4.")) assert(pin.filesBound)
     sql("INSERT INTO sales VALUES (4,'c')")
     assert(rows.count() == 7L)
     assert(pin.changes.get.count() == 3L)
@@ -55,11 +59,12 @@ class BoundedLeftJoinFactSpec extends IvmParitySpecBase("bounded-fact") with Cdf
       BoundedLeftJoinFact.capture(
         spark,
         meta,
-        "default.joined",
+        MvCommandHelper.metaName(meta.name),
         source,
         (identity._1, "other"),
         Some(batch),
-        Some(BatchVerdict.InsertOnly)
+        Some(BatchVerdict.InsertOnly),
+        bindSnapshotFiles = true
       )
     }
 
@@ -75,6 +80,7 @@ class BoundedLeftJoinFactSpec extends IvmParitySpecBase("bounded-fact") with Cdf
       .select("step_name")
       .collect()
       .map(_.getString(0))
+    steps.count(_ == RefreshEvidence.StepName) should be >= 3
     steps.count(_ == "left_join_pinned_fact") shouldBe 3
     steps.count(_ == "left_join_typed_keyed_replace") shouldBe 3
     steps.count(_ == "left_join_typed_append_facts") shouldBe 1

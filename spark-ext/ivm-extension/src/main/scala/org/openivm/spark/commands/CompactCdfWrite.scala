@@ -10,7 +10,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   WindowExpression,
   SubqueryExpression
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -44,6 +44,19 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       input.exists {
         case v: View if v.isTempView || keyProbe => false
         case _: Distinct if keyProbe             => false
+        case a: Aggregate if keyProbe            =>
+          // A grouped owner lookup cannot expand its input. Only regroup
+          // order-independent values with an exact Spark representation.
+          a.groupingExpressions.isEmpty || !bounded(a) ||
+          !a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) ||
+          a.aggregateExpressions.exists(_.exists {
+            case e: AggregateExpression =>
+              e.aggregateFunction match {
+                case _: Count | _: Min | _: Max => !CdfNetChangeGrouping.lossless(e.dataType)
+                case _                          => true
+              }
+            case _ => false
+          })
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
@@ -74,11 +87,13 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   // A semi join can only discard keys. Bound all of its scans, including
   // repeated inputs. Leave the actual payload joins distributed.
   def forLookupKeys(rows: DataFrame): Option[DataFrame] = try {
-    compactBytes(rows, keyProbe = true).map { _ =>
+    val measured = ChangeFeedStatistics.sized(rows.sparkSession, rows)
+    compactBytes(measured, keyProbe = true).map { _ =>
       def single(child: LogicalPlan) = Repartition(1, shuffle = false, child)
-      val probes = rows.queryExecution.analyzed.transformUp {
-        case d: Distinct => d.copy(child = single(d.child))
-        case j: Join     => j.copy(left = single(j.left), right = single(j.right))
+      val probes = measured.queryExecution.analyzed.transformUp {
+        case d: Distinct  => d.copy(child = single(d.child))
+        case a: Aggregate => a.copy(child = single(a.child))
+        case j: Join      => j.copy(left = single(j.left), right = single(j.right))
       }
       StreamingDatasetAccess.ofRows(rows.sparkSession, probes)
     }

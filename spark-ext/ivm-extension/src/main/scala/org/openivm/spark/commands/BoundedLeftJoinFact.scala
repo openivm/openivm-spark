@@ -10,9 +10,7 @@ import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
   DeltaTableVersion,
-  FeatureGate,
-  MvMetadata,
-  RefreshTypeCode
+  MvMetadata
 }
 
 /** A direct Delta fact has no upstream MV lock. Use the same version
@@ -24,7 +22,8 @@ private[commands] final class BoundedLeftJoinFact private (
     path: String,
     id: String,
     current: DataFrame,
-    val changes: Option[DataFrame]
+    val changes: Option[DataFrame],
+    val filesBound: Boolean
 ) {
   def bind(input: LogicalPlan, sourceOf: LogicalPlan => Option[String]): LogicalPlan = input.transformUp {
     case leaf: LogicalRelation if sourceOf(leaf).contains(name) =>
@@ -52,6 +51,7 @@ private[commands] object BoundedLeftJoinFact {
       identity: (String, String),
       batch: Option[CdfChangeBatch],
       verdict: Option[BatchVerdict],
+      bindSnapshotFiles: Boolean,
       resolved: Option[DataFrame] = None
   ): BoundedLeftJoinFact = {
     val log = resolved
@@ -91,10 +91,7 @@ private[commands] object BoundedLeftJoinFact {
     }
     // Both the reverse lookup and the replacement scan the same end version.
     // Keep the normal Delta reader when the transaction log cannot prove the file set.
-    val snapshot =
-      if (meta.refreshType == RefreshTypeCode.WindowPartition && FeatureGate.windowSnapshotCacheEnabled(spark))
-        LockedDeltaScan.pinned(rows, end)
-      else rows
-    new BoundedLeftJoinFact(source, path, id, snapshot, changes)
+    val snapshot = if (bindSnapshotFiles) LockedDeltaScan.pinned(rows, end) else rows
+    new BoundedLeftJoinFact(source, path, id, snapshot, changes, snapshot ne rows)
   }
 }

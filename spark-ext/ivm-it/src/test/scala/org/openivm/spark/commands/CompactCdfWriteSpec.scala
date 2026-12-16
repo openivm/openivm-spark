@@ -52,6 +52,39 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
   }
 
+  it("coalesces small owner probes while preserving NULL keys and both change images") {
+    sql("CREATE TABLE probe_owners(k INT, v INT) USING DELTA")
+    sql("INSERT INTO probe_owners VALUES (1,9),(1,3),(2,5),(NULL,4),(3,7)")
+    sql("CREATE TABLE probe_changes(k INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO probe_changes VALUES (1),(NULL),(NULL)")
+    sql("UPDATE probe_changes SET k=2 WHERE k=1")
+    val query = """SELECT DISTINCT k,v FROM (
+      | SELECT k,MIN(v) AS v FROM probe_owners GROUP BY k
+      |) owners LEFT SEMI JOIN table_changes('probe_changes', 1, 2) d ON owners.k <=> d.k""".stripMargin
+    val keys   = sql(query)
+    val packed = CompactCdfWrite.forLookupKeys(keys)
+    if (spark.version.startsWith("4.")) assert(packed.isDefined)
+    packed.foreach { frame =>
+      frame.collect().toSeq should contain theSameElementsAs keys.collect().toSeq
+      assert(frame.queryExecution.analyzed.exists {
+        case a: org.apache.spark.sql.catalyst.plans.logical.Aggregate =>
+          a.child.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Repartition]
+        case _ => false
+      })
+    }
+    CompactCdfWrite.forLookupKeys(sql(query.replace("MIN(v)", "SUM(CAST(v AS DOUBLE))"))) shouldBe None
+    CompactCdfWrite.forLookupKeys(
+      sql(query.replace("LEFT SEMI JOIN", "INNER JOIN").replace("DISTINCT k", "DISTINCT owners.k"))
+    ) shouldBe None
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      spark.conf.set(option, "1")
+      CompactCdfWrite.forLookupKeys(keys) shouldBe None
+    } finally spark.conf.set(option, saved)
+    spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
+
   it("shrinks joined ranks only when every right side has at most one match") {
     sql("CREATE TABLE deliveries(k INT, t INT, v STRING) USING DELTA")
     sql("INSERT INTO deliveries VALUES (1,1,'a'),(1,2,'b'),(2,2,'b'),(NULL,2,'c')")
