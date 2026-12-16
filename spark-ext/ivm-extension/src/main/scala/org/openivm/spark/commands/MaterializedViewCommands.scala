@@ -6860,7 +6860,9 @@ case class RefreshMaterializedViewCommand(
         spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
       lazy val bindSnapshotFiles =
         (meta.refreshType == RefreshTypeCode.WindowPartition && FeatureGate.windowSnapshotCacheEnabled(spark)) ||
-          (meta.refreshType == RefreshTypeCode.GroupRecompute && groupRepairEnabled)
+          (groupRepairEnabled && (meta.refreshType == RefreshTypeCode.GroupRecompute ||
+            meta.refreshType == RefreshTypeCode.AggregateGroup)) ||
+          (meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin)
       lazy val lockedInputs =
         if (layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && wrapperResets.isEmpty && !forcedFull)
           resolvedCdf.iterator.map { case (source, input) =>
@@ -8694,7 +8696,9 @@ case class RefreshMaterializedViewCommand(
                   meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
                 else meta.querySql
               val query = profile.timeStep("left_join_typed_query_analysis") {
-                val bound = AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, currentSourceRelations)
+                // Both key discovery and the replacement scan the locked lookups.
+                val inputs = currentSourceRelations ++ lockedInputs
+                val bound  = AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, inputs)
                 bound.foreach(_ => profile.appendStep("left_join_typed_reuse_analysis", "", 0L))
                 InlineCTE(alwaysInline = true)(bound.getOrElse(spark.sql(physical).queryExecution.analyzed))
               }
