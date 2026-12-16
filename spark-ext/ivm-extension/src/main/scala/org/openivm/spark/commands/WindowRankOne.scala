@@ -396,7 +396,7 @@ private[commands] object WindowRankOne {
       case _                    => None
     }
 
-  private def atWindow(attribute: Attribute, path: List[LogicalPlan]): Option[Attribute] =
+  private[commands] def atWindow(attribute: Attribute, path: List[LogicalPlan]): Option[Attribute] =
     path.foldLeft(Option(attribute)) {
       case (current, project: Project) =>
         current.flatMap { attr =>

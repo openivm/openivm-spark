@@ -85,6 +85,35 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
   }
 
+  it("limits final writers only for a complete window with one non-null matching lookup") {
+    sql("CREATE TABLE owners_by_day(day INT, k INT) USING DELTA")
+    sql("CREATE TABLE lookup_values(k INT, id INT) USING DELTA")
+    sql("INSERT INTO owners_by_day VALUES (1,1),(2,2),(3,3),(4,NULL)")
+    sql("INSERT INTO lookup_values VALUES (1,8),(1,NULL),(2,9),(2,10),(NULL,11)")
+    val q = """WITH hits AS (
+      |  SELECT o.day, l.id AS entity, COUNT(l.id) OVER (PARTITION BY o.day) AS n
+      |  FROM owners_by_day o LEFT JOIN lookup_values l ON o.k <=> l.k
+      |) SELECT day,entity,COUNT(*) AS rows FROM hits
+      |WHERE entity IS NOT NULL AND n = 1 GROUP BY day,entity""".stripMargin
+    def compact(query: String) = {
+      val input  = sql(query)
+      var count  = Option.empty[Int]
+      val output = CompactCdfWrite(input)(n => count = Some(n))
+      if (query == q) output.collect().toSeq should contain theSameElementsAs input.collect().toSeq
+      count
+    }
+    val measured = Seq("owners_by_day", "lookup_values").forall { name =>
+      DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined
+    }
+    compact(q) shouldBe (if (measured) Some(1) else None)
+    compact(q.replace("entity IS NOT NULL AND ", "")) shouldBe None
+    compact(q.replace("entity IS NOT NULL", "day IS NOT NULL")) shouldBe None
+    compact(q.replace("n = 1", "n >= 1")) shouldBe None
+    compact(q.replace("o.day)", "o.day ORDER BY l.id)")) shouldBe None
+    compact(q.replace("BY o.day)", "BY o.day, l.id)")) shouldBe None
+    compact(q.replace("COUNT(l.id)", "COUNT(l.k)")) shouldBe None
+  }
+
   it("shrinks joined ranks only when every right side has at most one match") {
     sql("CREATE TABLE deliveries(k INT, t INT, v STRING) USING DELTA")
     sql("INSERT INTO deliveries VALUES (1,1,'a'),(1,2,'b'),(2,2,'b'),(NULL,2,'c')")
