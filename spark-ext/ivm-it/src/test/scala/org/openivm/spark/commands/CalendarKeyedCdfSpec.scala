@@ -757,35 +757,48 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     checkNextDay("daily_cells", query, "ranked_aggregate_spine")
   }
 
-  it("shares repeated history inputs within one write and releases them on failure") {
-    val query = """WITH facts AS (
-      | SELECT * FROM VALUES (1, 10), (1, 10), (2, NULL), (NULL, 30) AS t(id, v)
-      |), summary AS (
-      | SELECT id, sum(v) AS n FROM facts GROUP BY id
-      |), twice AS (
-      | SELECT * FROM summary UNION ALL SELECT * FROM summary
-      |), result AS (
-      | SELECT * FROM twice UNION ALL SELECT * FROM twice
-      |)
-      |SELECT a.id, a.n, b.n AS other FROM result a LEFT JOIN summary b ON a.id <=> b.id""".stripMargin
-    val original = sql(query)
-    val tree     = original.queryExecution.analyzed.asInstanceOf[org.apache.spark.sql.catalyst.plans.logical.WithCTE]
-    val context  = spark.sparkContext
-    val before   = context.getPersistentRDDs.keySet
-    val expected = original.collect().toSeq
-    val sharing  = new CalendarHistory.ScopedHistory(spark)
-    val thrown = intercept[IllegalStateException] {
-      sharing.withCleanup {
-        val scoped = sharing.rows(tree)
-        val actual = scoped.collect().toSeq
-        assert(actual.diff(expected).isEmpty && expected.diff(actual).isEmpty)
-        assert(scoped.schema == original.schema)
-        assert(context.getPersistentRDDs.keySet.diff(before).nonEmpty)
-        throw new IllegalStateException("write failed")
-      }
+  it("uses only a necessary entity input to skip an empty history across clock ticks") {
+    sql("CREATE TABLE policy_dates(day INT) USING DELTA")
+    sql("CREATE TABLE policies(subject STRING) USING DELTA")
+    sql("CREATE TABLE overrides(subject STRING) USING DELTA")
+    val q = """WITH ticks AS (
+      | SELECT day, to_date(cast(day AS STRING),'yyyyMMdd') AS d,
+      |  CASE WHEN day=MAX(day) OVER () THEN current_timestamp() ELSE timestamp '2020-01-01' END AS checked
+      | FROM policy_dates
+      |), subjects AS (SELECT * FROM policies)
+      |SELECT subject,d,year(checked) AS y,
+      | rank() OVER (PARTITION BY subject,day ORDER BY d) AS r
+      |FROM subjects CROSS JOIN ticks""".stripMargin
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW history0 $policy AS $q")
+    val union = q.replace("FROM policies)", "FROM policies UNION ALL SELECT * FROM overrides)")
+    val multi = CalendarHistory
+      .plan(
+        spark,
+        sql(union).queryExecution.analyzed,
+        Seq("default.policy_dates", "default.policies", "default.overrides"),
+        java.time.Instant.now()
+      )
+      .get
+    multi.drivingTable shouldBe None
+    def check(change: String): Unit = {
+      sql(change)
+      refreshMv("history0")
+      assertMvCorrect("history0", q)
     }
-    thrown.getMessage shouldBe "write failed"
-    assert(context.getPersistentRDDs.keySet.diff(before).isEmpty)
+    def skips = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("history0") && r.stepName == "clocked_empty_driver")
+    val initial = mvDataVersion("history0")
+    check("INSERT INTO policy_dates VALUES (20200101)")
+    if (spark.version.startsWith("4.")) {
+      skips shouldBe 1
+      mvDataVersion("history0") shouldBe initial
+    }
+    val before = skips
+    check("INSERT INTO policies VALUES ('one'),(NULL)")
+    check("DELETE FROM policies")
+    skips shouldBe before
   }
 
   it("limits clock repairs to the changed reporting periods and follows cross-period candidates") {

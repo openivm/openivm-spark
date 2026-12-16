@@ -162,13 +162,20 @@ private[commands] object ClockedCdf {
       instant
     }
 
-    def changes(input: Inputs, head: Snapshot): Option[Result] =
+    def changes(input: Inputs, head: Snapshot): Option[Result] = {
+      // A zero-row CTAS may publish an empty Parquet file. Check the
+      // stored version rather than treating small file sizes as empty.
+      def emptyTarget: Boolean = head.checksumOpt.exists { checksum =>
+        checksum.numFiles == 0L || (checksum.tableSizeBytes <= input.spark.sessionState.conf.filesOpenCostInBytes &&
+          LockedDeltaScan
+            .pinned(StatementClockProjection.previousRows(input.spark, input.meta), input.meta.lastVersion)
+            .isEmpty)
+      }
       if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
-      else if (
-        plan.drivingTable.exists(input.pinned.emptySources.contains) && head.checksumOpt.exists(_.numFiles == 0L)
-      )
+      else if (plan.drivingTable.exists(input.pinned.emptySources.contains) && emptyTarget)
         Some(Update("clocked_empty_driver", () => ()))
       else plan.changes(input)
+    }
 
     def refresh(
         spark: SparkSession,
