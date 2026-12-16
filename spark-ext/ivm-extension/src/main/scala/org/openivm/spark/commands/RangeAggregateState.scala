@@ -269,9 +269,12 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       previous: Option[Generation],
       location: String
   ) {
-    def stamp: String     = next.encode
-    def committed(): Unit = previous.foreach(retire(rows.sparkSession, location, _))
-    def discard(): Unit   = retire(rows.sparkSession, location, next)
+    def stamp: String = next.encode
+    // A clock-only refresh borrows the published generation. Neither a
+    // successful commit nor an abandoned write may retire it.
+    private def borrowed  = previous.exists(_.id == next.id)
+    def committed(): Unit = if (!borrowed) previous.foreach(retire(rows.sparkSession, location, _))
+    def discard(): Unit   = if (!borrowed) retire(rows.sparkSession, location, next)
 
     def discardIfUnpublished(meta: MvMetadata): Unit = {
       // Publication may have succeeded before a later cleanup or telemetry failure.
@@ -346,6 +349,15 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     val prior = old.map(_.read(spark, location))
     def extract(data: DataFrame, i: Int): DataFrame =
       data.where(col(s"g$i").isNotNull).select(s"g$i.*")
+    def finish(data: DataFrame, next: Generation): Prepared = {
+      val states = plan.inputs.indices.map(i => extract(data, i)).toVector
+      new Prepared(plan.finish(spark, states), next, old, location)
+    }
+    // The verified groups remain valid if only a lookup changed or the
+    // statement clock advanced. Evaluate the final projection at this tick.
+    if (old.nonEmpty && !plan.inputs.exists(input => bySource.contains(input.source.name)))
+      return Some(finish(prior.get, old.get.copy(signature = digest(false))))
+
     val grouped = plan.inputs.zipWithIndex.map { case (input, position) =>
       val s = input.source
       val totals = prior match {
@@ -373,9 +385,7 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     require(snapshot.version == 0L)
     val next = Generation(id, snapshot.metadata.id, digest(false))
     try {
-      val stored = next.read(spark, location)
-      val states = plan.inputs.indices.map(i => extract(stored, i)).toVector
-      Some(new Prepared(plan.finish(spark, states), next, old, location))
+      Some(finish(next.read(spark, location), next))
     } catch {
       case NonFatal(e) => retire(spark, location, next); throw e
     }

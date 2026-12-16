@@ -43,6 +43,12 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     }
     val (first, original) = prepare(None, Map.empty)
     check(first.get)
+    val borrowed = prepare(Some(first.get.stamp), original)._1.get
+    assert(borrowed.stamp == first.get.stamp)
+    borrowed.discard()
+    val reused = prepare(Some(first.get.stamp), original)._1.get
+    check(reused)
+    reused.committed()
     sql("UPDATE segments SET a=0, b=2 WHERE a=1")
     sql("DELETE FROM entries WHERE k='a'")
     sql("INSERT INTO entries VALUES ('x'), ('z')")
@@ -87,17 +93,27 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     val applied = steps("range_input_groups_apply")
     assert(applied == 1)
 
+    // The projected statement timestamp still advances when none of the
+    // input tables commits. That must not rebaseline the range state.
+    refreshMv("running_ranges")
+    refreshMv("live_ranges")
+    val next = spark.table("running_ranges").select("as_of").distinct().collect()
+    assert(next.length == 1 && next.head.getTimestamp(0).after(clocks.head.getTimestamp(0)))
+    assertMvCorrect("live_ranges", input)
+    assert(steps("range_input_groups_rebaseline") == 0)
+    assert(steps("range_input_groups_apply") == applied + 1)
+
     sql("INSERT OVERWRITE TABLE segments_live VALUES ('a',4,7), ('b',3,5)")
     refreshMv("running_ranges")
     refreshMv("live_ranges")
     assertMvCorrect("live_ranges", input)
     assert(steps("range_input_groups_rebaseline") == 1)
-    assert(steps("range_input_groups_apply") == applied)
+    assert(steps("range_input_groups_apply") == applied + 1)
 
     sql("INSERT INTO segments_live VALUES ('b',6,8)")
     refreshMv("running_ranges")
     refreshMv("live_ranges")
     assertMvCorrect("live_ranges", input)
-    assert(steps("range_input_groups_apply") == applied + 1)
+    assert(steps("range_input_groups_apply") == applied + 2)
   }
 }

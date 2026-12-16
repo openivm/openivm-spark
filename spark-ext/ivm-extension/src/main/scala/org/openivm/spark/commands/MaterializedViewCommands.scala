@@ -7879,7 +7879,7 @@ case class RefreshMaterializedViewCommand(
       if (
         meta.properties.contains(RangeAggregateState.Property) &&
         meta.refreshType == RefreshTypeCode.FullRefresh && cdfAppendAllowed &&
-        !staticSettingsChanged && wrapperResets.isEmpty && cdfChangeBatches.nonEmpty &&
+        !staticSettingsChanged && wrapperResets.isEmpty &&
         cdfChangeBatches.size == changeBatches.size && !replaceBatch &&
         CdfChangeAvailability.unavailableReasons(spark, cdfChangeBatches).isEmpty
       ) {
