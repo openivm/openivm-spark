@@ -320,4 +320,36 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
       steps.exists(_.stepName == "create_compact_writers") shouldBe true
     }
   }
+
+  it("packs a small left-join suffix before its global rank and preserves every copy") {
+    sql("CREATE TABLE rank_changes(k INT, v BIGINT) USING DELTA")
+    sql("INSERT INTO rank_changes VALUES (1,1),(2,2),(NULL,4)")
+    sql("CREATE TABLE rank_details(k INT, x STRING) USING DELTA")
+    sql("INSERT INTO rank_details VALUES (1,'a'),(1,'b'),(NULL,'c')")
+    val query = """SELECT k, v, CAST('old' AS STRING) AS x FROM rank_changes WHERE v=2
+                  |UNION ALL
+                  |SELECT c.k, c.v, d.x FROM rank_changes c LEFT JOIN rank_details d
+                  | ON c.k <=> d.k WHERE c.v<>2""".stripMargin
+    val plan   = sql(query)
+    val packed = CompactCdfWrite.forRankedSuffix(plan)
+    val measured = Seq("rank_changes", "rank_details").forall { name =>
+      DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined
+    }
+    (packed eq plan) shouldBe !measured
+    val keys   = Seq("k", "v", "x").map(org.apache.spark.sql.functions.col)
+    val sorted = packed.orderBy(keys: _*).collect().toSeq
+    sorted should have size 4
+    sorted shouldBe plan.orderBy(keys: _*).collect().toSeq
+    for (q <- Seq(query.replace("LEFT JOIN", "INNER JOIN"), query.replace("c.k <=> d.k", "c.k > d.k"))) {
+      val other = sql(q)
+      (CompactCdfWrite.forRankedSuffix(other) eq other) shouldBe true
+    }
+    val key = "spark.sql.files.openCostInBytes"
+    val old = spark.conf.get(key)
+    try {
+      spark.conf.set(key, "1")
+      (CompactCdfWrite.forRankedSuffix(plan) eq plan) shouldBe true
+    } finally spark.conf.set(key, old)
+    spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
 }

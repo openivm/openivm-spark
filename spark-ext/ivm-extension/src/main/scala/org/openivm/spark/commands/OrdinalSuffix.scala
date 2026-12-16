@@ -3,10 +3,19 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Sum}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, Project, SubqueryAlias, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Join,
+  LogicalPlan,
+  Project,
+  SubqueryAlias,
+  OneRowRelation,
+  Union,
+  Window
+}
 import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, row_number}
-import org.apache.spark.sql.types.{DateType, IntegerType, LongType, StringType}
+import org.apache.spark.sql.types.{DateType, IntegerType, LongType, NullType, StringType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
 /** A projected global ROW_NUMBER can shift following rows, even when the
@@ -17,7 +26,8 @@ private[commands] final case class OrdinalSuffix(
     order: Seq[String],
     rank: String,
     unnumbered: LogicalPlan,
-    clock: Option[RetainedClock]
+    clock: Option[RetainedClock],
+    hasConstant: Boolean
 ) {
   import DistinctPresence.quote
 
@@ -51,15 +61,15 @@ private[commands] final case class OrdinalSuffix(
     val sort = order.map(k => col(quote(k)).asc_nulls_first)
     val key  = col(quote(order.head))
     require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
-    def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame =
-      clock
-        .fold(saved)(_.update(saved))
-        .unionByName(changed)
-        .withColumn(
-          rank,
-          (row_number()
-            .over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType).cast(rows.schema(rank).dataType)
-        )
+    def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
+      val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
+      val suffix   = if (joinedSuffix) CompactCdfWrite.forRankedSuffix(combined) else combined
+      suffix.withColumn(
+        rank,
+        (row_number()
+          .over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType).cast(rows.schema(rank).dataType)
+      )
+    }
 
     // Clock labels can change even in the prefix. Use the same filter to
     // remove and recompute whole groups, so hash collisions only add work.
@@ -91,7 +101,8 @@ private[commands] final case class OrdinalSuffix(
       prefix.foreach { first =>
         val prior  = StatementClockProjection.previousRows(input.spark, input.meta)
         val local  = input.spark.sparkContext.isLocal && (joinedSuffix || directSuffix || repairGroups.nonEmpty)
-        val old    = if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
+        val target = if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
+        val old    = if (hasConstant) target.where(col(quote(rank)) > 0) else target
         val before = first.fold(lit(false))(v => key.isNull || key < lit(v))
         val offset = if (first.isEmpty) 0L else old.where(before).count()
         // A hash collision can widen the suffix repair, but cannot pull a row
@@ -128,7 +139,25 @@ private[commands] object OrdinalSuffix {
       clock: Option[RetainedClock] = None,
       composite: Boolean = false
   ): Option[OrdinalSuffix] = scala.util.Try {
-    val win = root.collect { case w: Window if w.partitionSpec.isEmpty => w } match {
+    // A UNION ALL may append a fixed dimension member. Its rank must be
+    // disjoint from ROW_NUMBER, even if its order key also occurs in the data.
+    @scala.annotation.tailrec
+    def fixed(e: Expression): Boolean = e match {
+      case a: Alias => fixed(a.child)
+      case c: Cast
+          if c.child.dataType == NullType || c.child.dataType == c.dataType ||
+            (c.child.dataType == IntegerType && c.dataType == LongType) =>
+        fixed(c.child)
+      case _: Literal => true
+      case _          => false
+    }
+    val (branch, extra) = root match {
+      case Union(Seq(q, Project(cols, _: OneRowRelation)), false, false)
+          if clock.isEmpty && composite && cols.forall(fixed) =>
+        q -> Some(cols)
+      case _ => root -> None
+    }
+    val win = branch.collect { case w: Window if w.partitionSpec.isEmpty => w } match {
       case Seq(w) => w
       case _      => return None
     }
@@ -182,12 +211,20 @@ private[commands] object OrdinalSuffix {
         ) -> AttributeSet(outputs.map(_.toAttribute))
       case _ => throw new IllegalArgumentException("rank is consumed")
     }
-    val (visibleKey, visibleRank) = exposed(root)
+    val (visibleKey, visibleRank) = exposed(branch)
+    extra.foreach { cols =>
+      val index = branch.output.indexWhere(visibleRank.contains)
+      require(index >= 0 && (cols(index).eval() match {
+        case n: Int  => n <= 0
+        case n: Long => n <= 0L
+        case _       => false
+      }))
+    }
     require(visibleKey.forall(_.nonEmpty) && root.output.count(visibleRank.contains) == 1)
     require(root.output.map(_.name.toLowerCase(java.util.Locale.ROOT)).distinct.size == root.output.size)
     // Retain the output schema and Catalyst attribute identities for key tracing.
     // The placeholder is replaced by the suffix rank before anything is written.
-    val unnumbered = root.transformDown {
+    val unnumbered = branch.transformDown {
       case w if w eq win => Project(win.child.output :+ Alias(Literal(0), rank.name)(exprId = rank.exprId), win.child)
     }
     val plainProjection = composite && !unnumbered.exists {
@@ -209,7 +246,8 @@ private[commands] object OrdinalSuffix {
       visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
       visibleRank.head.name,
       unnumbered,
-      clock
+      clock,
+      extra.isDefined
     )
   }.toOption
 }

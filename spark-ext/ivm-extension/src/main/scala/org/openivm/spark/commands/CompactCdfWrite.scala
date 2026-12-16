@@ -15,6 +15,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -566,9 +567,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val ranked  = compact.nonEmpty && root.exists(_.isInstanceOf[Window]) && rankedLookups(root)
     val history = if (compact.nonEmpty && !ranked) historyExpansion(root) else None
     if (!ranked && history.isEmpty && root.exists(n => !bounded(n)) && !oneMatchPerKey(root)) return rows
-    val bytes = root.collectLeaves().foldLeft(BigInt(0)) { (sum, leaf) =>
-      sum + sourceBytes(leaf).filter(_ >= 0L).getOrElse(return rows)
-    }
+    val bytes   = scanBytes(root).getOrElse(return rows)
     val writers = ((bytes + cost - 1) / cost).max(1)
     if (
       history.exists(f =>
@@ -625,6 +624,45 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     observe(writers)
     result
   } catch { case NonFatal(_) => rows }
+
+  // A global ROW_NUMBER will sort the complete suffix on a single worker.
+  // For a small local repair, group the scans at each lookup too. Count the
+  // retained rows and each lookup separately, even for repeated relations.
+  def forRankedSuffix(rows: DataFrame): DataFrame = try {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return rows
+    val plan = rows.queryExecution.analyzed
+    plan match {
+      case union: Union
+          if union.children.size == 2 && !union.children.head.exists(_.isInstanceOf[Join]) &&
+            union.children.last.exists(_.isInstanceOf[Join]) =>
+        ()
+      case _ => return rows
+    }
+    if (
+      plan.exists {
+        case n if n eq plan => false
+        case j: Join =>
+          j.joinType != LeftOuter || j.hint != JoinHint.NONE || j.right.exists(_.isInstanceOf[Join]) ||
+          ExtractEquiJoinKeys.unapply(j).isEmpty ||
+          j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
+        case n @ (_: Project | _: Filter | _: SubqueryAlias | _: LogicalRelation | _: View) => !bounded(n)
+        case _                                                                              => true
+      }
+    ) return rows
+    val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+    if (scanBytes(plan).forall(_ > budget)) return rows
+    RefreshProfile.timeActiveStep("ordinal_compact_joins") {
+      val packed = plan.transformUp { case j: Join => j.copy(left = single(j.left), right = single(j.right)) }
+      StreamingDatasetAccess.ofRows(spark, single(packed))
+    }
+  } catch { case NonFatal(_) => rows }
+
+  private def scanBytes(root: LogicalPlan): Option[BigInt] =
+    Some(root.collectLeaves().foldLeft(BigInt(0)) { (sum, leaf) =>
+      sum + sourceBytes(leaf).filter(_ >= 0L).getOrElse(return None)
+    })
 
   private def sourceBytes(leaf: LogicalPlan): Option[Long] = scanSize(leaf).map(_._1)
 

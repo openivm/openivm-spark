@@ -596,4 +596,62 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .scanAll(spark)
       .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
   }
+
+  it("reranks grouped facts when only one visible sort column identifies the affected group") {
+    sql("CREATE TABLE task_rollups(day INT, team STRING, step INT, attempt INT) USING DELTA")
+    sql("CREATE TABLE task_owners(team STRING, label STRING) USING DELTA")
+    sql("INSERT INTO task_rollups VALUES (1,'a',1,1),(1,'a',1,1),(2,'b',2,3),(3,'a',1,4),(4,NULL,3,7)")
+    sql("INSERT INTO task_owners VALUES ('a','first')")
+    val q = """WITH g AS (
+              | SELECT day,team,step,COUNT(*) AS n,COUNT(DISTINCT attempt) AS attempts
+              | FROM task_rollups GROUP BY day,team,step)
+              |SELECT ROW_NUMBER() OVER (ORDER BY g.day,g.team,g.step) AS pos,
+              |       g.day,g.team,g.step,g.n,g.attempts,o.label
+              |FROM g LEFT JOIN task_owners o ON g.team=o.team""".stripMargin
+    val mv = "ranked_task_rollups"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("INSERT INTO task_owners VALUES ('b','second')")
+    check()
+    sql("UPDATE task_rollups SET day=NULL WHERE step=2")
+    sql("INSERT INTO task_rollups VALUES (1,'a',1,9),(2,'c',2,1)")
+    check()
+    sql("DELETE FROM task_rollups WHERE attempt=4")
+    sql("DELETE FROM task_owners WHERE team='a'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+  }
+
+  it("keeps a fixed dimension row out of the suffix even when it shares a key with a winner") {
+    sql("CREATE TABLE rank_members(k STRING, revision INT) USING DELTA")
+    sql("INSERT INTO rank_members VALUES ('Bob',1),('Bob',2)")
+    val q = """SELECT ROW_NUMBER() OVER (ORDER BY k) AS pos, k, revision
+              |FROM (SELECT k, revision, ROW_NUMBER() OVER (PARTITION BY k ORDER BY revision DESC) AS rn
+              |      FROM rank_members) r WHERE rn=1
+              |UNION ALL SELECT -1 AS pos, 'Unknown' AS k, 0 AS revision""".stripMargin
+    val mv = "ranked_members"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("INSERT INTO rank_members VALUES ('Zoe',1)")
+    check()
+    sql("INSERT INTO rank_members VALUES ('Unknown',2),('Amy',1)")
+    check()
+    sql("DELETE FROM rank_members WHERE revision=2")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+    val unsafe = spark.sql(q.replace("-1 AS pos", "1 AS pos"))
+    OrdinalSuffix.analyze(unsafe.queryExecution.analyzed, composite = true) shouldBe None
+    val moving = spark.sql(q.replace("'Unknown' AS k", "CAST(current_date() AS STRING) AS k"))
+    OrdinalSuffix.analyze(moving.queryExecution.analyzed, composite = true) shouldBe None
+  }
 }
