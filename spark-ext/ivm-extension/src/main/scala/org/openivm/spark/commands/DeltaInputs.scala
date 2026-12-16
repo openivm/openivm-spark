@@ -5,6 +5,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
+import org.apache.spark.sql.delta.DeltaTable
+import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.lit
@@ -48,12 +51,26 @@ private[commands] object DeltaInputs {
     visit(query)
   }
 
+  // The outer SQL does not expose pins in stored views. Binding those scans to a live cursor would change their rows.
+  private def requireLiveInputs(query: LogicalPlan): Unit = {
+    val pinned = query.collectWithSubqueries {
+      case DeltaTable(index: TahoeLogFileIndex) => index.versionToUse.nonEmpty
+      case relation: DataSourceV2Relation =>
+        relation.table match {
+          case delta: DeltaTableV2 => delta.timeTravelOpt.nonEmpty
+          case _                   => false
+        }
+    }
+    require(!pinned.contains(true), "Delta input subscriptions do not support time-travel scans, including in views")
+  }
+
   def resolve(
       spark: SparkSession,
       query: LogicalPlan,
       declarations: Seq[Declaration],
       sources: Seq[String]
   ): Map[String, Rule] = {
+    requireLiveInputs(query)
     val leaves = occurrences(query).groupBy(_._1)
     require(leaves.keySet == sources.toSet, "Every Delta subscription must have a resolved physical input")
     val declared = declarations
@@ -290,6 +307,7 @@ private[commands] object DeltaInputs {
     json.readTree(properties(Property)).get("definition").asText()
 
   def currentScope(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): DeltaInputPlan.Scope = {
+    requireLiveInputs(query)
     val state = json.readTree(meta.properties(Property))
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector)
     val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules)
