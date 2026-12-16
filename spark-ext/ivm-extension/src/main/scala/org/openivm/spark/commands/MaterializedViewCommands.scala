@@ -7346,7 +7346,12 @@ case class RefreshMaterializedViewCommand(
           val append = !clocked && !grid && filter != "true" && batchInsertOnly &&
             profile.timeStep("slice_target_probe") { CompactCdfWrite.emptySlice(rows, meta, filter) }
           if (append) profile.timeStep("slice_append") { writer.mode("append").save(meta.location) }
-          else writer.mode("overwrite").option("replaceWhere", filter).save(meta.location)
+          else {
+            val overrides = smallTargetWriteConf(rows.sparkSession, meta.location, "delete")
+            withSessionConf(rows.sparkSession, overrides) {
+              writer.mode("overwrite").option("replaceWhere", filter).save(meta.location)
+            }
+          }
         }
 
       lazy val scratchColumnMapping = DeltaTableVersion.committedColumnMappingMode(spark, meta.location)
@@ -10061,7 +10066,7 @@ case class RefreshMaterializedViewCommand(
                 )
               }
               withPlanTimeBroadcastDisabled {
-                withSessionConf(spark, smallTargetMergeConf(spark, meta.location)) {
+                withSessionConf(spark, smallTargetWriteConf(spark, meta.location, "merge")) {
                   executeSqlAt(prunedMerge, 1, fusedAggregateSources = Seq(0, 1))
                 }
               }
@@ -11592,7 +11597,7 @@ case class RefreshMaterializedViewCommand(
                       s"INSERT INTO $target SELECT $cols FROM $changed"
                     } else WindowRankOne.appendMergeSql(target, input.columns, input.shape, input.changedName)
                     val overrides =
-                      if (append) Map.empty[String, String] else smallTargetMergeConf(spark, meta.location)
+                      if (append) Map.empty[String, String] else smallTargetWriteConf(spark, meta.location, "merge")
                     withPlanTimeBroadcastDisabled {
                       withSessionConf(spark, overrides) { executeSqlAt(write, idx) }
                     }
@@ -13156,16 +13161,20 @@ case class RefreshMaterializedViewCommand(
 
   private val CopyOnWriteMaxBytes = 16L * 1024 * 1024
 
-  /** For small aggregate and rank-one targets, copy-on-write saves Delta's
-    * separate deletion-vector join job.
+  /** For small targets, copy-on-write avoids Delta's separate deletion-vector
+    * job on keyed merges and on the delete inside a replaceWhere.
     */
-  private def smallTargetMergeConf(spark: SparkSession, targetLocation: String): Map[String, String] = {
+  private def smallTargetWriteConf(
+      spark: SparkSession,
+      targetLocation: String,
+      operation: String
+  ): Map[String, String] = {
     val smallTarget =
       try {
         val snapshot = DeltaLog.forTable(spark, new Path(targetLocation)).unsafeVolatileSnapshot
         snapshot.version >= 0 && snapshot.sizeInBytes <= CopyOnWriteMaxBytes
       } catch { case NonFatal(_) => false }
-    if (smallTarget) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+    if (smallTarget) Map(s"spark.databricks.delta.$operation.deletionVectors.persistent" -> "false")
     else Map.empty
   }
 
