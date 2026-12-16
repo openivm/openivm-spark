@@ -230,11 +230,11 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       meta: MvMetadata,
       filter: String,
       singleWriter: Boolean,
-      profile: RefreshProfile
+      onReplacement: Int => Unit = _ => ()
   ): Boolean =
-    profile.timeStep("slice_target_probe") { inspectSlice(rows, meta, filter) }.exists {
+    RefreshProfile.timeActiveStep("slice_target_probe") { inspectSlice(rows, meta, filter) }.exists {
       case (_, true) =>
-        profile.timeStep("slice_append") {
+        RefreshProfile.timeActiveStep("slice_append") {
           rows.write
             .format("delta")
             .mode("append")
@@ -244,7 +244,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         true
       case (prior, false) =>
         singleWriter && replaceFromFileList(rows, meta, Some(1), Some(prior -> filter)).exists { files =>
-          profile.appendStep("slice_file_replacement", s"files=$files", 0L)
+          onReplacement(files)
           true
         }
     }

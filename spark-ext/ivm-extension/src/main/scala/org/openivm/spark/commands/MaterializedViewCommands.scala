@@ -7480,7 +7480,13 @@ case class RefreshMaterializedViewCommand(
           // A clocked slice includes expired keys too. Only use the small
           // write after bounding the result and probing that exact slice.
           val written = (!clocked || singleWriter) && !grid && filter != "true" && batchInsertOnly &&
-            CompactCdfWrite.trySlice(rows, meta, filter, singleWriter, profile)
+            CompactCdfWrite.trySlice(
+              rows,
+              meta,
+              filter,
+              singleWriter,
+              files => profile.appendStep("slice_file_replacement", s"files=$files", 0L)
+            )
           if (!written) {
             // Dense cumulative grids can contain millions of repeated cells
             // even when the compressed target fits the copy-on-write budget.

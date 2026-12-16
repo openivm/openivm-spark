@@ -24,6 +24,17 @@ class OrdinalSuffixCdfSpec extends IvmParitySpecBase("ordinal-suffix") with CdfM
       .load(baseline.location)
     change.where("id <= 2").count() shouldBe 0L
     change.where("id > 2").count() should be > 0L
+    val beforeAppend = mvDataVersion(mv)
+    sql("INSERT INTO elapsed VALUES (9,5)")
+    refreshMv(mv)
+    assertMvCorrect(mv, q)
+    val appended = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", beforeAppend + 1L)
+      .load(baseline.location)
+    appended.select("day", "_change_type").collect().map(row => row.getInt(0) -> row.getString(1)).toSeq shouldBe
+      Seq(9 -> "insert")
     sql("UPDATE elapsed SET day=2 WHERE day=8")
     refreshMv(mv)
     assertMvCorrect(mv, q)

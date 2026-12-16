@@ -121,6 +121,20 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     case _ => false
   }
 
+  // Numbering a history can change every later position in a partition.
+  // Leave filtered winners to the dedicated rank-one path. The key proof
+  // below must cover the old and new partitions of every changed input.
+  private def orderedRows(plan: LogicalPlan): Boolean = plan match {
+    case p: Project => orderedRows(p.child)
+    case w: Window =>
+      w.partitionSpec.nonEmpty && w.windowExpressions.forall(_.exists(_.isInstanceOf[RowNumber])) &&
+      !w.child.exists {
+        case _: Aggregate | _: Join | _: Window | _: Filter | _: Union => true
+        case _                                                         => false
+      }
+    case _ => false
+  }
+
   def groupProjectionEnabled(spark: SparkSession): Boolean =
     spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
 
@@ -246,6 +260,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             build(spark, u, sources, now, staticKeys = true)
           case _ => None
         }
+      case plan if sources.size == 1 && groupProjectionEnabled(spark) && orderedRows(plan) =>
+        build(spark, plan, sources, now, staticKeys = true)
       case plan if sources.size == 1 && groupProjectionEnabled(spark) && plan.exists(UnionRepairKeys.distinctCounts) =>
         Try(InlineCTE(alwaysInline = true)(plan)).toOption
           .filter(UnionRepairKeys.distinctCounts)
@@ -454,7 +470,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       extrema: Option[ClockComparison.Proof]
   ) extends Plan {
-    private val groupedLookup = groupedInterval(frozen) || projectedGroups(frozen)
+    private val numberedHistory = orderedRows(frozen)
+    private val groupedLookup   = groupedInterval(frozen) || projectedGroups(frozen)
     val reason =
       if (extrema.nonEmpty) "timestamp_boundary_repair"
       else if (ordinal.nonEmpty) "ordinal_suffix_repair"
@@ -462,6 +479,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       else if (flag.nonEmpty) "calendar_flag_repair"
       else if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
+      else if (numberedHistory) "ordered_partition_repair"
       else if (joinedGroups(frozen) || groupedLookup) "scoped_group_repair"
       else if (frozen.isInstanceOf[Union]) "union_partition_repair"
       else if (
@@ -491,7 +509,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.exists(o =>
           o.clock.isDefined || o.joinedSuffix
         ) || groupedLookup)
-      val reuseLookups = frozen.exists {
+      val reuseLookups = (spark.sparkContext.isLocal && numberedHistory) || frozen.exists {
         case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
         case _       => false
       }

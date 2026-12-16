@@ -92,7 +92,11 @@ private[commands] final case class OrdinalSuffix(
             val saved = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
             numbered(saved, UnionRepairKeys.restrict(rows, keys), offset)
         }
-        publish(updated, input, s"${quote(rank)} > $offset")
+        // A global ROW_NUMBER already has a single writer. For a small
+        // pinned target, carry the prefix without publishing it as changes.
+        val suffix = s"${quote(rank)} > $offset"
+        if (!CompactCdfWrite.trySlice(updated, input.meta, suffix, singleWriter = true))
+          publish(updated, input, suffix)
       }
     } finally keys.unpersist()
   }

@@ -387,4 +387,31 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     refreshMv("repair_counts")
     assertMvCorrect("repair_counts", downstream)
   }
+
+  it("reranks every row in the old and new partitions of a moved sequence entry") {
+    sql("CREATE TABLE history(k INT, seq INT, id INT) USING DELTA")
+    sql("INSERT INTO history VALUES (1,1,1),(1,3,2),(2,2,3),(NULL,4,4),(3,1,5)")
+    val q = """SELECT k,seq,id,ROW_NUMBER() OVER (PARTITION BY k ORDER BY seq,id) AS position
+              |FROM history""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW positions REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val version = mvDataVersion("positions")
+    def check(): Unit = {
+      refreshMv("positions")
+      assertMvCorrect("positions", q)
+    }
+    sql("INSERT INTO history VALUES (1,2,6),(NULL,4,7)")
+    check()
+    sql("UPDATE history SET k=2,seq=0 WHERE id=2")
+    sql("DELETE FROM history WHERE id=4")
+    check()
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation("positions"))
+    changes.where("k=3").count() shouldBe 0L
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("positions") && r.stepName == "ordered_partition_repair") shouldBe 2
+  }
 }
