@@ -1,7 +1,7 @@
 # Delta target-file pruning baseline
 
-**GAIN: NO.** N/A — not demonstrated; no Darwin finalist or paired SF100 result.
-This note records the baseline and synthetic candidate evidence, not a change to the refresh engine.
+**GAIN: NO.** SF100 N/A; no paired SF100 runs.
+The historical candidate and diagnostic below are separate from the guarded follow-up.
 
 ## Question
 
@@ -96,3 +96,43 @@ scenario. The output bag assertion passed, but the generated SQL changed
 from `v.k IN (1)` to an equality predicate, failing the SQL-shape assertion.
 The two cases passed on the pinned baseline on both runtimes. The candidate
 was not promoted.
+
+## Guarded follow-up
+
+This manual follow-up to the earlier Darwin proposal adds a bounded DATE
+predicate only for a directly analyzed, unpartitioned Delta target. It
+uses old dates from net retractions, including NULL, without changing
+legacy predicates, the null-safe bag match, or the insert arm. Short
+DATE lists use typed equalities so Delta can skip files using date bounds.
+Partitioned or unrecognized targets keep the existing predicate. The guard
+reads the already resolved partition schema; it needs no discovery scan.
+An unguarded comparison found that fewer files did not reliably translate
+into faster partitioned refreshes, so the change leaves that path alone.
+
+In synthetic comparisons against `e1aa5dcda9b87dd8b8528063511cdad0c0acc534`,
+each of three Spark 4.1 pairs and one Spark 3.5 pair opened 3 instead of 6
+target Parquet files on each selective unpartitioned layout. These are JVM
+file opens and JFR-observed JVM read bytes, not admitted file sizes or
+remote storage I/O.
+
+| Selective layout | Spark 3.5 read bytes, stock → guarded | Spark 4.1 read bytes, stock → guarded |
+|---|---:|---:|
+| Clustered with date bounds | 6,553,268 → 4,164,912 | 1,496,424 → 1,061,520 |
+| Copy-on-write with date bounds | 5,052,820 → 2,664,464 | 869,960 → 435,056 |
+
+Partitioned (8 files) and scattered (8 files) controls had unchanged file
+opens and read bytes. The no-statistics control still opened all 6 files.
+Rewrite counts and bytes, signed row effects, schema, output bags, and
+downstream bag parity were unchanged across all layouts.
+
+Elapsed time includes predicate construction and the full upstream refresh.
+Positive numbers mean the guarded arm was slower; these small samples do
+not establish a reliable elapsed-time gain.
+
+| Layout | Spark 3.5 single pair | Spark 4.1 median of three paired changes |
+|---|---:|---:|
+| Clustered with date bounds | −3.5% | +1.0% |
+| Copy-on-write with date bounds | −10.0% | +0.2% |
+| Partitioned | −14.2% | −6.2% |
+| Scattered | +5.2% | +0.1% |
+| No date statistics | +1.3% | −0.4% |
