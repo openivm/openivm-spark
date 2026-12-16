@@ -113,16 +113,19 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
   }
 
   private def checkExclusion(exclusion: String): Unit = {
-    val view = "membership_mv"
-    sql("CREATE TABLE owners (id STRING, label STRING, revision INT) USING DELTA")
-    sql("CREATE TABLE items (id STRING, other INT) USING DELTA")
-    sql("INSERT INTO owners VALUES ('x','first',1),('x','second',2),('stable','ok',1)")
-    sql("INSERT INTO items VALUES ('a',1),('a',2),('b',3),('x',4),(NULL,5)")
+    val scope  = if (exclusion.contains("NOT EXISTS")) "exists" else "not_in"
+    val view   = s"membership_$scope"
+    val owners = s"owners_$scope"
+    val items  = s"items_$scope"
+    sql(s"CREATE TABLE $owners (id STRING, label STRING, revision INT) USING DELTA")
+    sql(s"CREATE TABLE $items (id STRING, other INT) USING DELTA")
+    sql(s"INSERT INTO $owners VALUES ('x','first',1),('x','second',2),('stable','ok',1)")
+    sql(s"INSERT INTO $items VALUES ('a',1),('a',2),('b',3),('x',4),(NULL,5)")
     val query = s"""WITH ranked AS (
       | SELECT id, label, row_number() OVER (PARTITION BY id ORDER BY revision DESC NULLS LAST, label ASC NULLS LAST) AS rn
-      | FROM default.owners
+      | FROM default.$owners
       |), latest AS (SELECT id, label FROM ranked WHERE rn = 1),
-      | hints AS (SELECT DISTINCT id, NULL AS label FROM default.items i
+      | hints AS (SELECT DISTINCT id, NULL AS label FROM default.$items i
       | WHERE id IS NOT NULL AND $exclusion),
       | known AS (SELECT * FROM latest UNION DISTINCT SELECT * FROM hints),
       | missing AS (SELECT 'default' AS id, NULL AS label
@@ -139,11 +142,11 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
       assertMvCorrect(view, query)
     }
     val version = mvDataVersion(view)
-    sql("UPDATE items SET other = 42 WHERE id = 'a'")
+    sql(s"UPDATE $items SET other = 42 WHERE id = 'a'")
     check()
     mvDataVersion(view) shouldBe version
-    sql("UPDATE items SET id = 'new' WHERE other = 3")
-    sql("UPDATE owners SET label = 'changed' WHERE revision = 2")
+    sql(s"UPDATE $items SET id = 'new' WHERE other = 3")
+    sql(s"UPDATE $owners SET label = 'changed' WHERE revision = 2")
     check()
     val changes = spark.read
       .format("delta")
@@ -151,23 +154,23 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
       .option("startingVersion", version + 1)
       .load(mvDataLocation(view))
     changes.where("id IN ('stable','a','default')").count() shouldBe 0L
-    sql("INSERT INTO owners VALUES (NULL,'blocker',1)")
+    sql(s"INSERT INTO $owners VALUES (NULL,'blocker',1)")
     check()
-    sql("INSERT INTO items VALUES ('hidden',9)")
+    sql(s"INSERT INTO $items VALUES ('hidden',9)")
     check()
-    sql("DELETE FROM owners WHERE id IS NULL")
-    sql("INSERT INTO owners VALUES ('default','known',1)")
+    sql(s"DELETE FROM $owners WHERE id IS NULL")
+    sql(s"INSERT INTO $owners VALUES ('default','known',1)")
     check()
-    sql("DELETE FROM owners WHERE id = 'default' OR revision = 2")
+    sql(s"DELETE FROM $owners WHERE id = 'default' OR revision = 2")
     check()
     checkProfile(view, "keyed_membership_partitions", 6)
 
     def supports(q: String): Boolean =
       KeyedMembership.plan(spark, spark.sql(q).queryExecution.analyzed, meta.sourceTables).nonEmpty
     supports(query.replace("id IS NOT NULL AND ", "")) shouldBe false
-    val syntheticFallback = """(SELECT id FROM default.items UNION ALL
-      | SELECT 'extra' AS id WHERE NOT EXISTS (SELECT 1 FROM default.items WHERE id = 'extra')) i""".stripMargin
-    supports(query.replace("FROM default.items i", "FROM " + syntheticFallback)) shouldBe false
+    val syntheticFallback = s"""(SELECT id FROM default.$items UNION ALL
+      | SELECT 'extra' AS id WHERE NOT EXISTS (SELECT 1 FROM default.$items WHERE id = 'extra')) i""".stripMargin
+    supports(query.replace(s"FROM default.$items i", "FROM " + syntheticFallback)) shouldBe false
     if (exclusion.contains("NOT EXISTS")) {
       supports(query.replace("c.id = i.id", "c.id = 'other'")) shouldBe false
       supports(query.replace("c.id IS NULL", "c.label IS NULL")) shouldBe false
