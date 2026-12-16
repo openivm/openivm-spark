@@ -52,14 +52,14 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .plan(spark, plan, sources, java.time.Instant.now())
       .get
       .reason shouldBe "clocked_lookup_windows"
-    sql(s"CREATE MATERIALIZED VIEW timed_items REFRESH POLICY INCREMENTAL STRICT AS $query")
-    val table = spark.sessionState.sqlParser.parseTableIdentifier("timed_items")
+    sql(s"CREATE MATERIALIZED VIEW timed_hops REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val table = spark.sessionState.sqlParser.parseTableIdentifier("timed_hops")
     def check(): Unit = {
-      refreshMv("timed_items")
+      refreshMv("timed_hops")
       val meta    = MvCatalog.lookup(spark, table).get
       val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
       val micros  = instant.getEpochSecond * 1000000L + instant.getNano / 1000
-      assertMvCorrect("timed_items", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      assertMvCorrect("timed_hops", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
     }
     sql("UPDATE titles SET manager=7 WHERE manager=8")
     check()
@@ -70,7 +70,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql("DELETE FROM items WHERE item=4")
     sql("UPDATE titles SET label='new' WHERE manager=9")
     check()
-    checkNextDay("timed_items", query, "clocked_lookup_windows")
+    checkNextDay("timed_hops", query, "clocked_lookup_windows")
     for (
       invalid <- Seq(
         query.replace("PARTITION BY area ", ""),
