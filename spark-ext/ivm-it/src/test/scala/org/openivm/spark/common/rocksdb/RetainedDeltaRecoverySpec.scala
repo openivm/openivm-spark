@@ -5,7 +5,12 @@ import java.io.File
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.LogicalRDD
-import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle, RefreshEvidence}
+import org.openivm.spark.commands.{
+  CommandConcurrencyInjection,
+  DeltaInputPlan,
+  MaterializedViewLifecycle,
+  RefreshEvidence
+}
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -29,6 +34,37 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
   }
   private def guarded(name: String) =
     sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  it("republishes an approved refresh after sync fails without applying newly arrived rows in its retry") {
+    val src = "rdr_observer_source"
+    val mv  = "rdr_observer"
+    spark.sql(s"CREATE TABLE $src (k INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1)")
+    create(mv, s"SELECT k FROM $src $options")
+    sql(s"INSERT INTO $src VALUES (2)")
+    val statement = s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS"
+    val plan      = json.readTree(DeltaInputPlan.explain(spark, statement))
+    val ticket    = DeltaInputPlan.approve(spark, statement, plan.get("approval_sha256").asText())
+    try {
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() =>
+        throw new java.io.IOException("injected before sync")
+      )
+      try {
+        val failure = intercept[Exception](spark.sql(statement).collect())
+        Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).map(_.getMessage).toList should contain(
+          "injected before sync"
+        )
+      } finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+      val written = mvDataVersion(mv)
+      sql(s"INSERT INTO $src VALUES (3)")
+      spark.sql(statement).head().getString(5) shouldBe "incremental_executed"
+      mvDataVersion(mv) shouldBe written
+      intercept[IllegalArgumentException](spark.sql(statement))
+      assertMvCorrect(mv, "SELECT * FROM VALUES (1),(2) AS t(k)")
+    } finally DeltaInputPlan.release(spark, ticket)
+    guarded(mv).getString(5) shouldBe "incremental_executed"
+    assertMvCorrect(mv, s"SELECT * FROM $src")
+  }
 
   it("replays the projected accepted bag, not the raw table or MV, after vacuum and state restore") {
     val src = "rdr_history"

@@ -45,10 +45,20 @@ private[spark] object RetainedProjection extends PredicateHelper {
   // Bind both so the displayed, hashed predicate describes the executed leaf predicate.
   private def rewrite(e: Expression)(attribute: Attribute => Expression): Expression = e match {
     case a: Attribute if a.resolved => attribute(a)
-    case n: NullIf =>
+    case n: NullIf                  =>
+      // Inlining a reused CTE rekeys the analyzed replacement, not the hidden arguments.
+      def parameter(a: Attribute): Expression = {
+        val refs = n.replacement.references
+        val resolved = refs.find(_.exprId == a.exprId).getOrElse {
+          val matches = refs.filter(x => x.name == a.name && x.dataType == a.dataType)
+          require(matches.size == 1, s"Cannot bind NULLIF parameter '${a.name}' to one physical input")
+          matches.head
+        }
+        attribute(resolved)
+      }
       n.copy(
-        left = rewrite(n.left)(attribute),
-        right = rewrite(n.right)(attribute),
+        left = rewrite(n.left)(parameter),
+        right = rewrite(n.right)(parameter),
         replacement = rewrite(n.replacement)(attribute)
       )
     case other => other.mapChildren(child => rewrite(child)(attribute))

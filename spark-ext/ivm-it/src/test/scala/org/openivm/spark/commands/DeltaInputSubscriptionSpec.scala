@@ -29,6 +29,37 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
   private def guarded(view: String) =
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
 
+  it("keeps a strict CDF consumer incremental across AvailableNow snapshot and empty replacements") {
+    val source = "dsu_snapshot"
+    val stream = "dsu_available"
+    val child  = "dsu_stream_child"
+    spark.sql(s"CREATE TABLE $source (id INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1),(1),(2)")
+    def run(): String = {
+      val status = spark
+        .sql(
+          s"CREATE STREAMING TABLE $stream TBLPROPERTIES ('delta.enableChangeDataFeed'='true') " +
+            s"OPTIONS ('trigger'='availableNow') AS SELECT id FROM STREAM($source) $log"
+        )
+        .head()
+      val queryId = status.getAs[String]("query_id")
+      Option(spark.streams.get(queryId)).foreach(q => q.awaitTermination(120000L) shouldBe true)
+      queryId
+    }
+    val queryId = run()
+    create(child, s"SELECT id, COUNT(*) AS n FROM $stream GROUP BY id")
+    assertMvCorrect(child, "SELECT * FROM VALUES (1,2L),(2,1L) AS t(id,n)")
+    sql(s"INSERT OVERWRITE TABLE $source VALUES (3),(3)")
+    sql(s"INSERT INTO $source VALUES (4)")
+    run() shouldBe queryId
+    guarded(child).getString(5) shouldBe "incremental_executed"
+    assertMvCorrect(child, "SELECT * FROM VALUES (3,2L),(4,1L) AS t(id,n)")
+    sql(s"INSERT OVERWRITE TABLE $source SELECT 0 WHERE false")
+    run() shouldBe queryId
+    guarded(child).getString(5) shouldBe "incremental_executed"
+    assertMvCorrect(child, "SELECT 0 AS id, 1L AS n WHERE false")
+  }
+
   it("keeps independent exact and append subscriptions on the same DV-enabled non-CDF table") {
     val raw       = "dsu_events"
     val kept      = "dsu_kept"

@@ -105,3 +105,52 @@ or `resolution=catalog`. Eligibility does not write profile rows.
 
 See [materialized views](MATERIALIZED_VIEWS.md) for ordinary DDL and
 [state synchronization](STATE_SYNCHRONIZATION.md) for publication and restore semantics.
+
+## Pre-write approval of Delta input state
+
+Set `spark.openivm.retention.requireScope=true` to require approval of a
+relation-local MV CREATE (including `IF NOT EXISTS`), REFRESH, or streaming
+table declaration. Use the **same SparkSession and exact SQL**, including
+comments, that the SQL client will dispatch. For example, in a Python client:
+
+```python
+import json
+
+api = spark._jvm.org.openivm.spark.commands.DeltaInputPlan
+session = spark._jsparkSession
+plan = json.loads(api.explain(session, sql))
+ticket = None
+if plan["requires_scope"]:
+    authorize_against_independent_policy(plan)  # client check; raise on mismatch
+    ticket = api.approve(session, sql, plan["approval_sha256"])
+try:
+    result = spark.sql(sql).collect()
+finally:
+    if ticket is not None:
+        api.release(session, ticket)
+```
+
+In an observer, approve before dispatch and release in the completion or
+failure callback, **not** by issuing SQL a second time. Keep the same ticket
+across the client's internal retries. Parallel dispatches to a reserved target,
+different statement bytes, stale plans, and reuse after success are rejected.
+A proposal or inactive ticket expires after 15 minutes. An unannotated
+statement reports only `v` and `requires_scope=false`.
+
+Check the target, physical table IDs, paths, schema, modes, `retained_columns`,
+`static_filter_sql`, checkpoint and state roots before approving. Column
+selection includes filter and join dependencies. Source-local predicates are
+derived before clock folding; repeated occurrences share their union. A null
+predicate on a retained input means **unfiltered**. A stream driving the native
+checkpoint does not retain rows in input state. Only a skipping MV input or
+static lookup has a non-null per-input RocksDB `state_path`. The local
+`state_root` is the canonical `_openivm` tree; the active sync destination is
+`state_sync_uri` or `guarded_state_sync_uri` when configured. Checkpoint archive
+storage is not the live stream `checkpoint_root`.
+
+The binding includes the exact owner, input identities, schema and projected
+scope. At execution a fresh version is allowed only after proving every commit
+since inspection was an append or maintenance. The digest persisted at CREATE
+is checked on refresh, checkpoint reuse and evidence replay. The plan's
+predicate text may contain SQL literals; do not publish it or treat a plan as
+its own authorization.

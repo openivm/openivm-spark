@@ -36,6 +36,8 @@ object DeltaSourceChanges {
   private val TimestampColumn = "_commit_timestamp"
   private val Version         = "_commit_version"
   private val FeedColumns     = Vector(ChangeType, TimestampColumn, Version)
+  private val json =
+    new ObjectMapper().enable(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
 
   private final case class Change(
       version: Long,
@@ -286,7 +288,13 @@ object DeltaSourceChanges {
   private def parameters(info: CommitInfo): Map[String, String] = {
     val parameters = Option(info.operationParameters).getOrElse(Map.empty[String, String])
     val values = parameters.map { case (key, value) =>
-      key.toLowerCase(Locale.ROOT) -> value.trim.stripPrefix("\"").stripSuffix("\"").toLowerCase(Locale.ROOT)
+      val trimmed = value.trim
+      val decoded = if (trimmed.startsWith("\"") || trimmed.endsWith("\"")) {
+        val scalar = json.readTree(trimmed)
+        require(scalar != null && scalar.isTextual, "Invalid quoted Delta operation parameter")
+        scalar.asText()
+      } else trimmed
+      key.toLowerCase(Locale.ROOT) -> decoded.toLowerCase(Locale.ROOT)
     }
     require(values.size == parameters.size, "Conflicting Delta operation parameters")
     values
@@ -304,6 +312,11 @@ object DeltaSourceChanges {
       added: Vector[AddFile]
   ): Boolean = {
     val params = parameters(info)
+    require(
+      params.get("isdynamicpartitionoverwrite").forall(Set("true", "false")) &&
+        params.get("partitionoverwritemode").forall(Set("static", "dynamic")),
+      "Unknown Delta overwrite scope"
+    )
     val scoped =
       Seq("predicate", "partitionpredicate", "replacewhere", "replaceon", "replaceusing").exists(params.contains)
     val dynamic = params.get("isdynamicpartitionoverwrite").contains("true") ||
@@ -356,9 +369,8 @@ object DeltaSourceChanges {
     val params = parameters(info)
     params.get("matchedpredicates").contains("[]") && params.get("notmatchedbysourcepredicates").contains("[]") &&
     info.operationParameters.get("notMatchedPredicates").exists { value =>
-      val mapper  = new ObjectMapper()
-      val parsed  = mapper.readTree(value)
-      val clauses = if (parsed.isTextual) mapper.readTree(parsed.asText()) else parsed
+      val parsed  = json.readTree(value)
+      val clauses = if (parsed.isTextual) json.readTree(parsed.asText()) else parsed
       clauses.isArray && clauses.size() > 0 && (0 until clauses.size()).forall { i =>
         clauses.get(i).path("actionType").asText().equalsIgnoreCase("insert")
       }
