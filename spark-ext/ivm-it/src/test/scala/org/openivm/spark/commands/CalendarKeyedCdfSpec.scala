@@ -26,6 +26,62 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     )
   }
 
+  it("repairs window partitions through derived lookups and a second matching hop") {
+    sql("CREATE TABLE items(item INT, area STRING, member INT) USING DELTA")
+    sql("CREATE TABLE people(member INT, manager INT, rev INT) USING DELTA")
+    sql("CREATE TABLE titles(manager INT, label STRING) USING DELTA")
+    sql("INSERT INTO items VALUES (1,'a',1),(2,'a',2),(3,NULL,3),(4,'z',1),(5,'b',NULL)")
+    sql("INSERT INTO people VALUES (1,9,1),(1,8,2),(2,NULL,1)")
+    sql("INSERT INTO titles VALUES (8,'A'),(8,'A'),(9,'B'),(7,'C')")
+    val query = """WITH ranked AS (
+        | SELECT *, row_number() OVER (PARTITION BY area ORDER BY item) as pos FROM items
+        |), names AS (
+        | SELECT *, row_number() OVER (PARTITION BY member ORDER BY rev DESC) as newest FROM people
+        |)
+        |SELECT i.area AS location, i.pos, i.item, t.label, current_timestamp() AS checked
+        |FROM ranked i LEFT JOIN names p ON i.member = p.member AND p.newest=1
+        |LEFT JOIN titles t ON t.manager = p.manager""".stripMargin
+    val plan    = sql(query).queryExecution.analyzed
+    val sources = Seq("default.items", "default.people", "default.titles")
+    ClockedLookupWindows
+      .plan(spark, plan, sources, java.time.Instant.now())
+      .get
+      .reason shouldBe "clocked_lookup_windows"
+    sql(s"CREATE MATERIALIZED VIEW timed_items REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val table = spark.sessionState.sqlParser.parseTableIdentifier("timed_items")
+    def check(): Unit = {
+      refreshMv("timed_items")
+      val meta    = MvCatalog.lookup(spark, table).get
+      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+      val micros  = instant.getEpochSecond * 1000000L + instant.getNano / 1000
+      assertMvCorrect("timed_items", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    }
+    sql("UPDATE titles SET manager=7 WHERE manager=8")
+    check()
+    sql("INSERT INTO people VALUES (3,7,1),(2,9,2)")
+    sql("UPDATE items SET area=NULL WHERE item=2")
+    check()
+    sql("DELETE FROM people WHERE member=1 AND rev=2")
+    sql("DELETE FROM items WHERE item=4")
+    sql("UPDATE titles SET label='new' WHERE manager=9")
+    check()
+    checkNextDay("timed_items", query, "clocked_lookup_windows")
+    for (
+      invalid <- Seq(
+        query.replace("PARTITION BY area ", ""),
+        query.replace("i.area AS location", "p.member AS location"),
+        query.replace("LEFT JOIN titles", "FULL OUTER JOIN titles")
+      )
+    ) {
+      ClockedLookupWindows.plan(
+        spark,
+        sql(invalid).queryExecution.analyzed,
+        sources,
+        java.time.Instant.now()
+      ) shouldBe None
+    }
+  }
+
   it("reranks the full partition of a projected freshness flag across date boundaries") {
     sql("CREATE TABLE offers(region STRING, item INT, observed DATE, score INT) USING DELTA")
     sql("""INSERT INTO offers VALUES

@@ -219,6 +219,7 @@ private[commands] object ClockedCdf {
       .orElse(CalendarKeyed.plan(spark, analyzed, sources, now))
       .orElse(ClockedUnionPartition.plan(spark, analyzed, sources, now))
       .orElse(RankedAggregateSpine.plan(spark, analyzed, sources, now))
+      .orElse(ClockedLookupWindows.plan(spark, analyzed, sources, now))
       .orElse(CalendarSpan.plan(spark, analyzed, now))
       .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now))
       .filter { p =>
