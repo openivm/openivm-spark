@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inn
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, TimestampType}
-import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
+import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.{Instant, ZoneId}
 import scala.util.Try
@@ -457,15 +457,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             // and let Delta report removed and added files through CDF instead
             // of producing separate UPDATE images for every row.
             val old = forwarded.getOrElse(StatementClockProjection.previousRows(spark, input.meta))
-            LockedDeltaScan
-              .pinned(old, input.meta.lastVersion)
+            val rows = LockedDeltaScan
+              .wholeTarget(old, input.meta.lastVersion)
               .withColumn(column, org.apache.spark.sql.functions.expr(s"timestamp_micros($micros)"))
-              .write
-              .format("delta")
-              .mode("overwrite")
-              .option("replaceWhere", "true")
-              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-              .save(input.meta.location)
+            CompactCdfWrite.publishClock(rows, input.meta)
           },
           // A propagated input stamp can change another output column.
           uniformClock = if (forwarded.isDefined) None else Some(column)

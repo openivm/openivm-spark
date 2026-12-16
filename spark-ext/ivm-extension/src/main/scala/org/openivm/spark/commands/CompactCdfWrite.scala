@@ -243,7 +243,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         }
         true
       case (prior, false) =>
-        singleWriter && replaceBounded(rows, meta, profile, 1, Some(prior -> filter))
+        singleWriter && replaceFromFileList(rows, meta, Some(1), Some(prior -> filter)).exists { files =>
+          profile.appendStep("slice_file_replacement", s"files=$files", 0L)
+          true
+        }
     }
 
   // A bounded terminal fold already has all rows for the next version. Stage
@@ -251,22 +254,30 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   // *same* transaction. There is no separate append commit. This avoids
   // planning a DELETE and shuffling the complete Delta log for a TRUE filter.
   def publishTerminal(rows: DataFrame, meta: MvMetadata, profile: RefreshProfile, writers: Int = 1): Unit =
-    if (!replaceBounded(rows, meta, profile, writers, None)) publish(rows, meta.location, writers = writers)
+    replaceFromFileList(rows, meta, Some(writers)) match {
+      case Some(files) => profile.appendStep("terminal_file_replacement", s"files=$files", 0L)
+      case None        => publish(rows, meta.location, writers = writers)
+    }
 
-  private def replaceBounded(
+  // Every row gets a new clock value. Bound the file metadata, but leave the
+  // scan and write parallel even when the target spans many scan partitions.
+  def publishClock(rows: DataFrame, meta: MvMetadata): Unit =
+    if (replaceFromFileList(rows, meta, None).isEmpty) overwrite(rows, meta.location, "true")
+
+  private def replaceFromFileList(
       rows: DataFrame,
       meta: MvMetadata,
-      profile: RefreshProfile,
-      writers: Int,
-      slice: Option[(DataFrame, String)]
-  ): Boolean = {
+      writers: Option[Int],
+      slice: Option[(DataFrame, String)] = None
+  ): Option[Int] = {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     val id    = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
     val canStage = spark.sparkContext.isLocal && id.nonEmpty &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_APP_ID).isEmpty &&
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty
-    canStage && DeltaTableVersion.deltaLogOption(spark, meta.location).exists { log =>
+    if (!canStage) return None
+    DeltaTableVersion.deltaLogOption(spark, meta.location).flatMap { log =>
       log.withNewTransaction(None) { txn =>
         val head = txn.snapshot
         require(
@@ -278,46 +289,51 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           head.metadata.schema.fields
             .map(f => f.name -> f.dataType)
             .sameElements(rows.schema.fields.map(f => f.name -> f.dataType))
-        simple && (slice.isEmpty || CDCReader.isCDCEnabledOnTable(head.metadata, spark)) && LockedDeltaScan
-          .committedFiles(head, conf.filesMaxPartitionBytes, conf.filesOpenCostInBytes)
-          .filter(_.forall(_.deletionVector == null))
-          .exists { old =>
-            DeltaLog.assertRemovable(head)
-            txn.readWholeTable()
-            txn.trackFilesRead(old)
-            val opts      = new DeltaOptions(Map("userMetadata" -> DeltaCommitClassifier.WindowCdfCommit), conf)
-            val predicate = slice.fold("true")(_._2)
-            val operation = DeltaOperations.Write(SaveMode.Overwrite, Some(Nil), Some(predicate), opts.userMetadata)
-            val removed   = old.map(_.remove)
-            slice match {
-              case None =>
-                val writer = WriteIntoDelta(log, SaveMode.Append, opts, Nil, Map.empty, rows.coalesce(writers))
+        val active =
+          if (!simple || (slice.nonEmpty && !CDCReader.isCDCEnabledOnTable(head.metadata, spark))) None
+          else LockedDeltaScan.committedFiles(head, conf, whole = writers.isEmpty)
+        active.filter(_.forall(_.deletionVector == null)).map { old =>
+          DeltaLog.assertRemovable(head)
+          txn.readWholeTable()
+          txn.trackFilesRead(old)
+          val opts      = new DeltaOptions(Map("userMetadata" -> DeltaCommitClassifier.WindowCdfCommit), conf)
+          val predicate = slice.fold("true")(_._2)
+          val operation = DeltaOperations.Write(SaveMode.Overwrite, Some(Nil), Some(predicate), opts.userMetadata)
+          val removed   = old.map(_.remove)
+          slice match {
+            case None =>
+              def replace(data: DataFrame): Unit = {
+                val writer = WriteIntoDelta(log, SaveMode.Append, opts, Nil, Map.empty, data)
                 val added  = writer.writeAndReturnCommitData(txn, spark)
                 txn.commitIfNeeded(added.actions ++ removed, operation, tags = added.stringTags)
-                profile.appendStep("terminal_file_replacement", s"files=${old.size}", 0L)
-              case Some((prior, filter)) =>
-                // Delta routes tagged rows to change files and untagged rows to the
-                // new snapshot. Carry unmatched rows, including UNKNOWN, exactly once.
-                // The probe found at least one removal, so a change file must exist.
-                val kind     = CDCReader.CDC_TYPE_COLUMN_NAME
-                val previous = prior.withColumn(kind, when(expr(filter), CDCReader.CDC_TYPE_DELETE_STRING))
-                val next =
-                  rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
-                val files = txn.writeFiles(previous.unionByName(next).coalesce(1))
-                require(files.exists(_.isInstanceOf[AddCDCFile]), "Missing changes for a nonempty key slice")
-                txn.commitIfNeeded(files ++ removed, operation)
-                profile.appendStep("slice_file_replacement", s"files=${old.size}", 0L)
-            }
-            true
+              }
+              writers match {
+                case Some(n) => replace(rows.coalesce(n))
+                case None    => RefreshProfile.timeActiveStep("clock_file_replacement")(replace(rows))
+              }
+            case Some((prior, filter)) =>
+              // Delta routes tagged rows to change files and untagged rows to the
+              // new snapshot. Carry unmatched rows, including UNKNOWN, exactly once.
+              // The probe found at least one removal, so a change file must exist.
+              val kind     = CDCReader.CDC_TYPE_COLUMN_NAME
+              val previous = prior.withColumn(kind, when(expr(filter), CDCReader.CDC_TYPE_DELETE_STRING))
+              val next =
+                rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
+              val files = txn.writeFiles(previous.unionByName(next).coalesce(1))
+              require(files.exists(_.isInstanceOf[AddCDCFile]), "Missing changes for a nonempty key slice")
+              txn.commitIfNeeded(files ++ removed, operation)
           }
+          old.size
+        }
       }
     }
   }
 
   def publish(rows: DataFrame, path: String, filter: String = "true", writers: Int = 1): Unit =
-    rows
-      .coalesce(writers)
-      .write
+    overwrite(rows.coalesce(writers), path, filter)
+
+  private def overwrite(rows: DataFrame, path: String, filter: String): Unit =
+    rows.write
       .format("delta")
       .mode("overwrite")
       .option("replaceWhere", filter)

@@ -38,10 +38,32 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
       m.properties.contains(ForwardedClock.Property) shouldBe false
       (hits - before) shouldBe (if (expectForward) 1 else 0)
     }
-    refreshMv("clk_daily")
-    check(expectForward = true)
-    refreshMv("clk_daily")
-    check(expectForward = true)
+    def advance(): Unit = {
+      val start  = mvDataVersion("clk_daily")
+      val before = spark.table("clk_daily").collect().toSeq
+      refreshMv("clk_daily")
+      mvDataVersion("clk_daily") shouldBe start + 1
+      val after = spark.table("clk_daily").collect().toSeq
+      val changes = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", start + 1)
+        .load(mvDataLocation("clk_daily"))
+        .drop("_commit_timestamp", "_commit_version")
+      val rows = changes.select("region", "item", "observed", "placed", "_change_type").collect().toSeq
+      def tagged(row: org.apache.spark.sql.Row, op: String) = org.apache.spark.sql.Row.fromSeq(row.toSeq :+ op)
+      rows should contain theSameElementsAs (before.map(tagged(_, "delete")) ++ after.map(tagged(_, "insert")))
+      check(expectForward = true)
+    }
+    advance()
+    advance()
+    def replacements = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(s => s.viewName.endsWith("clk_daily") && s.stepName == "clock_file_replacement")
+    if (spark.version.startsWith("4.")) replacements shouldBe 2
+    val beforeCheckpointFallback = replacements
+    advance()
+    replacements shouldBe beforeCheckpointFallback
     sql("INSERT INTO clk_series VALUES ('a',4,current_date())")
     refreshMv("clk_daily")
     check(expectForward = false)
