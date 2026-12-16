@@ -2085,7 +2085,7 @@ object StreamingTableManager {
     val queryName = target.queryName(runtime.displayName)
     StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))
     val output =
-      if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths) else frame
+      StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths, spec.partitionColumns)
     val resumed = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
     var writer = resumed.writeStream
       .format("delta")

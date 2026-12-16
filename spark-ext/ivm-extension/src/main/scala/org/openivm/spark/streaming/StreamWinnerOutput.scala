@@ -12,6 +12,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union
 }
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.functions.{lit, pmod, spark_partition_id}
 import org.apache.spark.sql.execution.exchange.{REPARTITION_BY_NUM, ShuffleExchangeExec}
 import scala.util.control.NonFatal
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
@@ -110,14 +111,18 @@ private[spark] final class StreamWinnerOutput(session: SparkSession) extends Col
 // serializes their work. Repartitioning after the aggregate lets all the
 // existing state partitions run independently, including on a restart.
 private[streaming] object StreamWinnerOutput {
-  def forSink(frame: DataFrame, runtime: StreamingRuntimeOptions, sources: Seq[String]): DataFrame = try {
+  def forSink(
+      frame: DataFrame,
+      runtime: StreamingRuntimeOptions,
+      sources: Seq[String],
+      partitionColumns: Seq[String]
+  ): DataFrame = try {
     val spark = frame.sparkSession
     val conf  = spark.sessionState.conf
     if (
       !spark.sparkContext.isLocal || runtime.outputMode != "append" || runtime.trigger != "availablenow" ||
-      sources.isEmpty || conf.numShufflePartitions <= 1 || conf.filesOpenCostInBytes <= 0L || !FeatureGate.enabled(
-        spark
-      )
+      partitionColumns.isEmpty || sources.isEmpty || conf.numShufflePartitions <= 1 ||
+      conf.filesOpenCostInBytes <= 0L || !FeatureGate.enabled(spark)
     )
       return frame
 
@@ -141,9 +146,20 @@ private[streaming] object StreamWinnerOutput {
         if (sizes.size != sources.size) return frame
         val bytes   = sizes.iterator.map(s => BigInt(s)).sum
         val cost    = conf.filesOpenCostInBytes
-        val writers = ((bytes + cost - 1) / cost).max(1)
-        if (writers >= conf.numShufflePartitions || bytes > conf.filesMaxPartitionBytes) frame
-        else frame.repartition(writers.toInt)
+        val split   = conf.filesMaxPartitionBytes
+        val writers = ((bytes + cost - 1) / cost).max(1).min(conf.numShufflePartitions).toInt
+        if (split <= 0L) return frame
+        val shards = ((bytes + split - 1) / split).max(1)
+        if (writers == 1 && shards == 1) frame.repartition(1)
+        else if (shards >= writers) frame
+        else {
+          // A round-robin exchange can create a file per writer per directory.
+          // Keep each directory together for small inputs. For larger sources,
+          // let several writers share one hot directory without changing the state layout.
+          val keys         = partitionColumns.map(c => frame.col("`" + c.replace("`", "``") + "`"))
+          val distribution = if (shards == 1) keys else keys :+ pmod(spark_partition_id(), lit(shards.toInt))
+          frame.repartition(writers, distribution: _*)
+        }
       case _ => frame
     }
   } catch { case NonFatal(_) => frame }
