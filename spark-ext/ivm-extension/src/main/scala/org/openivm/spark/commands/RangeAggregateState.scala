@@ -276,6 +276,18 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
     def committed(): Unit = if (!borrowed) previous.foreach(retire(rows.sparkSession, location, _))
     def discard(): Unit   = if (!borrowed) retire(rows.sparkSession, location, next)
 
+    def discardAfterFailedCreate(meta: MvMetadata): Unit = {
+      // A sealed CTAS can survive a failed publication. If the log cannot
+      // be read, leave the generation intact for recovery.
+      val retained = scala.util.Try {
+        val snapshot = DeltaLog.forTable(rows.sparkSession, new Path(location)).update()
+        val props    = snapshot.metadata.configuration
+        snapshot.version >= 0L && props.get(Property).contains(stamp) &&
+        props.get(MvCommandHelper.CreateRecoveryWatermarksMarker).contains("true")
+      }
+      if (retained.toOption.contains(false)) discardIfUnpublished(meta)
+    }
+
     def discardIfUnpublished(meta: MvMetadata): Unit = {
       // Publication may have succeeded before a later cleanup or telemetry failure.
       val published = scala.util.Try {
@@ -283,6 +295,20 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       }
       if (published.toOption.contains(false)) discard()
     }
+  }
+
+  def verifyRecovered(
+      spark: SparkSession,
+      location: String,
+      query: LogicalPlan,
+      snapshots: Captured,
+      stamp: String
+  ): Unit = {
+    // With no input changes, prepare only reads the previous generation.
+    require(
+      prepare(spark, location, query, snapshots, Some(stamp), Nil).exists(_.stamp == stamp),
+      "Cannot recover a range aggregate with unverified group state"
+    )
   }
 
   def candidate(query: LogicalPlan): Boolean =
@@ -303,7 +329,9 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         None
     }
 
-  private def prepare(
+  // A committed clocked program must surface read failures. Only speculative
+  // rewrites may use attempt to decline the optimization on an exception.
+  def prepare(
       spark: SparkSession,
       location: String,
       query: LogicalPlan,

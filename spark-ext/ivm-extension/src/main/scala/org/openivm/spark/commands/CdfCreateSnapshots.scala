@@ -42,10 +42,11 @@ private[spark] object CdfCreateSnapshots {
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
 
-    def before(batches: Seq[CdfChangeBatch]): Captured = {
-      val starts = batches.map(b => b.baseTable -> b.startVersionExclusive).toMap
-      new Captured(sources.map(s => s.copy(version = starts.getOrElse(s.name, s.version))), locked)
-    }
+    def before(batches: Seq[CdfChangeBatch]): Captured =
+      atVersions(batches.map(b => b.baseTable -> b.startVersionExclusive).toMap)
+
+    def atVersions(versions: Map[String, Long]): Captured =
+      new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked)
 
     def properties: Map[String, String] = {
       val array = json.createArrayNode()

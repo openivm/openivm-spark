@@ -68,6 +68,32 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     last.get.discard()
   }
 
+  it("recovers committed range groups at the CREATE watermarks before processing later changes") {
+    sql("CREATE TABLE retry_segments (k STRING, a INT, b INT) USING DELTA")
+    sql("CREATE TABLE retry_entries (k STRING) USING DELTA")
+    sql("INSERT INTO retry_segments VALUES ('a',1,3)")
+    sql("INSERT INTO retry_entries VALUES ('a')")
+    val ranges = query.replace("segments", "retry_segments").replace("entries", "retry_entries")
+    val input =
+      s"SELECT pos, SUM(n) AS listed, SUM(active) AS live, CURRENT_TIMESTAMP() AS as_of FROM ($ranges) r GROUP BY pos"
+    val mv     = "retry_ranges"
+    val id     = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    val create = s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $input"
+    def meta   = MvCatalog.lookup(spark, id).get
+    sql(create)
+    val initial = meta
+    // Reproduce a committed backing table without the metadata publication.
+    MvCatalog.remove(spark, id)
+    sql("INSERT INTO retry_segments VALUES ('a',5,7)")
+    sql(create)
+    assert(meta.properties(RangeAggregateState.Property) == initial.properties(RangeAggregateState.Property))
+    assert(meta.changeWatermarks == initial.changeWatermarks)
+    assert(meta.lastVersion == initial.lastVersion)
+    refreshMv(mv)
+    val micros = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(ClockedCdf.recordedInstant(meta).get)
+    assertMvCorrect(mv, input.replace("CURRENT_TIMESTAMP()", s"timestamp_micros($micros)"))
+  }
+
   it("advances strict range groups and refuses to refresh without a verified generation") {
     sql("CREATE TABLE strict_segments (k STRING, a INT, b INT) USING DELTA")
     sql("CREATE TABLE strict_entries (k STRING) USING DELTA")

@@ -2324,11 +2324,8 @@ private[commands] object MvCommandHelper {
       val properties = Option(detail.getAs[Map[String, String]]("properties")).getOrElse(Map.empty)
       properties.get(CreateRecoveryWatermarksMarker) match {
         case Some(value) if value.equalsIgnoreCase("true") =>
-          Some(properties.filter { case (key, _) =>
-            key.startsWith(
-              MvMetadata.WatermarkKeyPrefix
-            ) || key == CdfCreateSnapshots.Property || key == ClockedCdf.Property
-          })
+          val stateKeys = Set(CdfCreateSnapshots.Property, ClockedCdf.Property, RangeAggregateState.Property)
+          Some(properties.filter { case (key, _) => key.startsWith(MvMetadata.WatermarkKeyPrefix) || stateKeys(key) })
         case Some("pending") =>
           val (name, dataIdent) = reclaimPendingFor.getOrElse {
             throw new IllegalStateException(s"Existing Delta path $location has a pending CREATE; refusing to reuse it")
@@ -4297,6 +4294,14 @@ case class CreateMaterializedViewCommand(
         .decodeDeltaVersion(value)
         .map(version => key.stripPrefix(MvMetadata.WatermarkKeyPrefix) -> version.version)
     }.toMap
+    // A retry can see newer source heads. Verify the saved groups against
+    // the versions that produced the committed rows, without reseeding.
+    watermarkProps.get(RangeAggregateState.Property).foreach { stamp =>
+      val current =
+        CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, pinBinding.resolvedPins, physicalInitialPlan)
+      val baseline = current.atVersions(watermarksBySource)
+      RangeAggregateState.verifyRecovered(spark, dataLocation, initialCountPlan, baseline, stamp)
+    }
     if (OpenIvmExecutionSpan.hasActiveExport) {
       val sourceVersions = telemetrySourceVersions(spark, qualNames, watermarksBySource)
       OpenIvmExecutionSpan.recordActiveSourceVersions(sourceVersions)
@@ -4318,8 +4323,13 @@ case class CreateMaterializedViewCommand(
         telemetrySourceVersions(spark, qualNames, watermarksBySource)
       )
     }
-    val userProps =
-      properties - MvMetadata.BackingViewSuffixKey - MvMetadata.RefreshPolicyKey - DistinctPresence.Property - ClockedCdf.Property
+    val userProps = properties -- Seq(
+      MvMetadata.BackingViewSuffixKey,
+      MvMetadata.RefreshPolicyKey,
+      DistinctPresence.Property,
+      ClockedCdf.Property,
+      RangeAggregateState.Property
+    )
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
     // persist a strict, versioned map so REFRESH/ADVANCE can take the upstream
@@ -4407,20 +4417,24 @@ case class CreateMaterializedViewCommand(
         watermarkProps +
         (CreateRecoveryWatermarksMarker -> "true") ++
         staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
+    var rangeBaseline = Option.empty[RangeAggregateState.Prepared]
     val requiredDataTablePropKeys =
-      requiredDataTableProps.keySet.map(_.toLowerCase(java.util.Locale.ROOT))
-    val dataTableProps =
+      (requiredDataTableProps.keySet + RangeAggregateState.Property).map(_.toLowerCase(java.util.Locale.ROOT))
+    val baseTableProps =
       userProps.filterNot { case (key, _) =>
         requiredDataTablePropKeys.contains(key.toLowerCase(java.util.Locale.ROOT))
       } ++ requiredDataTableProps
-    val tblProps = renderTableProperties(dataTableProps)
-    val tblPropsClause =
+    // The generation is prepared just before the load, after the SQL preview.
+    def dataTableProps = baseTableProps ++ rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp)
+    def tblPropsClause: String = {
+      val tblProps = renderTableProperties(dataTableProps)
       if (tblProps.nonEmpty) s"TBLPROPERTIES (${tblProps.mkString(", ")}) " else ""
+    }
     val managedDataTarget =
       spark.conf.getOption("spark.openivm.managedTablesRoot").map(_.trim).filter(_.nonEmpty).map(_ => dataIdent)
     var initialQuery = viewBodySql
     val target       = physicalDataTarget(dataLocation, managedDataTarget)
-    val declareSchema =
+    def declareSchema: Option[String] =
       if (requiredColumns.isEmpty) None
       else
         Some {
@@ -4466,7 +4480,6 @@ case class CreateMaterializedViewCommand(
     var catalogPublicationMs            = 0L
     var reusedDeltaPath                 = false
     var committedStaticSettings         = staticSettings
-    var rangeBaseline                   = Option.empty[RangeAggregateState.Prepared]
     // Delta identity of the backing table this operation actually wrote, used
     // to prove the catalog registration resolved to that exact table.
     var writtenDataTableId: Option[String]      = None
@@ -4916,7 +4929,7 @@ case class CreateMaterializedViewCommand(
         throw t
     } finally {
       groupedInitialView.foreach(spark.catalog.dropTempView)
-      if (!publicationCommitted) rangeBaseline.foreach(_.discard())
+      if (!publicationCommitted) rangeBaseline.foreach(_.discardAfterFailedCreate(meta))
       cdfInitialView.foreach(spark.catalog.dropTempView)
       groupedInitial.foreach(_.close())
     }
