@@ -6883,9 +6883,14 @@ case class RefreshMaterializedViewCommand(
         profile.timeObservedStep("finalize_consume_frozen_sources") {
           consumeFrozenSourceDeltas()
         }
-        val dataVersion = profile.timeObservedStep("finalize_data_version") {
-          DeltaTableVersion.requireLatest(spark, cleanupMeta.location)
-        }
+        // The commit lookup already has the checksum. Never scan a table to report file counts.
+        val dataVersion = profile
+          .timeObservedStepWith("finalize_data_version", "") {
+            DeltaTableVersion.requireSnapshot(spark, cleanupMeta.location)
+          } { snapshot =>
+            snapshot.checksumOpt.fold("")(crc => s"target_files=${crc.numFiles};target_bytes=${crc.tableSizeBytes}")
+          }
+          .version
         if (policyChange.contains(RefreshPolicy.Full) && previous.refreshType == RefreshTypeCode.WindowPartition)
           WindowStateCatalog.retireDerivedState(spark, viewNameStr)
         runningWindowStateUpdate.foreach { update =>
