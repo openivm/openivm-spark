@@ -444,6 +444,13 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       spark.conf.set(key, "UTF-8")
       refreshMv("hashed_result")
       assertMvCorrect("hashed_result", query)
+      // A separate aggregate window can sit between the ordered row
+      // number and the input Project that computes the encoded sort key.
+      val stacked = query.replace("rev, row_number()", "rev, max(rev) OVER (PARTITION BY k) AS hi, row_number()")
+      FullSourceSnapshot.usesBinary(sql(stacked).queryExecution.analyzed) shouldBe false
+      FullSourceSnapshot.usesBinary(
+        sql(stacked.replace("md5(k) AS id", "cast(encode(k, 'UTF-8') AS STRING) AS id")).queryExecution.analyzed
+      ) shouldBe true
       FullSourceSnapshot.usesBinary(sql("SELECT md5(cast(X'FF' AS STRING))").queryExecution.analyzed) shouldBe true
       FullSourceSnapshot.usesBinary(sql("SELECT md5(X'FF')").queryExecution.analyzed) shouldBe true
       FullSourceSnapshot.usesBinary(

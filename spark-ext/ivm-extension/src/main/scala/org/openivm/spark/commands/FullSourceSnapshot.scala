@@ -89,10 +89,20 @@ private[commands] object FullSourceSnapshot {
     // Spark projects ENCODE(text, charset) into temporary columns below a
     // window. Comparing those bytes never formats them for display. Only
     // exempt their pass-through attributes and direct ORDER BY references.
+    // Spark can stack several window specs on a shared input Project.
+    // Follow only intervening windows. Their expressions (including any
+    // use of the encoded value as a payload) are still checked below.
+    @scala.annotation.tailrec
+    def windowInput(node: LogicalPlan): LogicalPlan = node match {
+      case w: Window => windowInput(w.child)
+      case _         => node
+    }
     lazy val encodedOrder = plan
       .collectWithSubqueries { case w: Window =>
         val keys = w.orderSpec.collect { case SortOrder(a: Attribute, _, _, _) => a.exprId }.toSet
-        w.child.expressions.collect { case a: Alias if a.child.isInstanceOf[Encode] && keys(a.exprId) => a.exprId }
+        windowInput(w.child).expressions.collect {
+          case a: Alias if a.child.isInstanceOf[Encode] && keys(a.exprId) => a.exprId
+        }
       }
       .flatten
       .toSet
