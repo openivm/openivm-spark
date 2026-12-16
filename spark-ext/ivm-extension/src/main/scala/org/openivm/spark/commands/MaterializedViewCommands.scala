@@ -8339,7 +8339,8 @@ case class RefreshMaterializedViewCommand(
           case Right((keys, candidate)) =>
             val oneArm = if (unionLookup) UnionKeyLookups.singleArm(candidate.queryExecution.analyzed) else None
             val shared =
-              if (projectedUnion && !dateUnion && meta.sourceTables.size == 1) SharedProjectionUnion.shareReads(candidate)
+              if (projectedUnion && !dateUnion && meta.sourceTables.size == 1)
+                SharedProjectionUnion.shareReads(candidate)
               else None
             if (shared.nonEmpty) profile.appendStep("union_projection_single_scan", "", 0L)
             val current = oneArm
