@@ -66,7 +66,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       bindCalendar: Option[LogicalPlan => LogicalPlan] = None,
       calendarDomain: Option[CalendarDomain] = None,
       eligibleKeys: Option[Set[String]] = None,
-      useCurrentOwner: Boolean = false
+      useCurrentOwner: Boolean = false,
+      allowTaggedOwners: Boolean = false
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
     val root =
@@ -500,14 +501,24 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         require(!signedUnion || digest(output) || arms.forall(_.key.isInstanceOf[Attribute]))
         // A projected constant is not a direct partition key. Prefer a
         // reverse lookup to letting it hide a usable group identifier.
-        // Each UNION arm can supply a literal group from the constant grid.
-        require(!windowSlice || calendarDomain.nonEmpty || arms.exists(_.key.references.nonEmpty))
+        // A constant grid or a tagged clock boundary can also supply
+        // literal groups. In the latter case each feed directly supplies
+        // its own tag, without a reverse lookup.
+        require(
+          !windowSlice || calendarDomain.nonEmpty || arms.exists(
+            _.key.references.nonEmpty
+          ) || (allowTaggedOwners && arms.forall(a => a.key.foldable && a.lookup.isEmpty))
+        )
         output.toAttribute -> arms
       }.toOption
     }
     val simple = attempts.filterNot(_._2.exists(_.lookup.isDefined))
     val proofs = if (simple.nonEmpty) simple else attempts.take(1)
-    if (proofs.isEmpty || (calendarDomain.isEmpty && !proofs.exists(_._2.exists(_.key.references.nonEmpty))))
+    if (
+      proofs.isEmpty || (!allowTaggedOwners && calendarDomain.isEmpty && !proofs.exists(
+        _._2.exists(_.key.references.nonEmpty)
+      ))
+    )
       return Left("no_common_key")
     val direct = facts.map(f => f.name -> f).toMap
     if (direct.keySet ++ upstream.keySet != sources.toSet) return Left("indirect_source")

@@ -8,10 +8,15 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
   override protected def extraSparkConf: Map[String, String] =
     Map("spark.sql.session.timeZone" -> "UTC", "spark.openivm.profile.refresh" -> "true")
 
-  private def checkNextDay(name: String, query: String, reason: String = "calendar_keyed_repair"): Unit = {
+  private def checkNextDay(
+      name: String,
+      query: String,
+      reason: String = "calendar_keyed_repair",
+      days: Int = 1
+  ): Unit = {
     val table   = spark.sessionState.sqlParser.parseTableIdentifier(name)
     val meta    = MvCatalog.lookup(spark, table).get
-    val instant = LocalDate.now(ZoneOffset.UTC).plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant
+    val instant = LocalDate.now(ZoneOffset.UTC).plusDays(days).atStartOfDay(ZoneOffset.UTC).toInstant
     val program = ClockedCdf
       .prepare(spark, meta.querySql, sql(meta.querySql).queryExecution.analyzed, meta.sourceTables, instant)
       .get
@@ -19,7 +24,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     val schemas = meta.sourceTables.map(n => n -> spark.table(n).schema).toMap
     val update  = program.refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false)
     CommandLocalState.withDmlBypass(update.collect { case u: ClockedCdf.Update => u }.get.write())
-    val next = query.replace("current_date()", "date_add(current_date(),1)")
+    val next = query.replace("current_date()", s"date_add(current_date(),$days)")
     assertMvCorrect(
       name,
       next.replace("current_timestamp()", s"timestamp_micros(${instant.getEpochSecond * 1000000L})")
@@ -113,6 +118,45 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql("INSERT INTO patterns VALUES ('^a',0)")
     sql("UPDATE paths SET uri='x' WHERE uri='c'")
     check()
+  }
+
+  it("finds clock crossings of hidden timestamp extrema and repairs only the associated owners") {
+    sql("CREATE TABLE a_times(t TIMESTAMP) USING DELTA")
+    sql("CREATE TABLE b_times(t TIMESTAMP) USING DELTA")
+    sql("INSERT INTO a_times VALUES (current_timestamp()-interval 1 hour),(current_timestamp()-interval 3 days)")
+    sql("INSERT INTO b_times VALUES (NULL)")
+    val query = """WITH tagged AS (
+        | SELECT 'a' AS owner, t FROM a_times UNION ALL SELECT 'b' AS owner, t FROM b_times
+        |), summaries AS (
+        | SELECT owner, max(t) AS last_seen, min(t) AS first_seen FROM tagged GROUP BY owner
+        |), flags AS (
+        | SELECT owner, CASE WHEN greatest(first_seen,last_seen)
+        | BETWEEN current_timestamp()-interval 12 hours AND current_timestamp()
+        | THEN 'active' ELSE 'inactive' END AS status FROM summaries
+        |)
+        |SELECT owner, status, status='active' AS ready FROM flags""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW live_status REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val name = spark.sessionState.sqlParser.parseTableIdentifier("live_status")
+    def check(): Unit = {
+      refreshMv("live_status")
+      val meta    = MvCatalog.lookup(spark, name).get
+      val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
+      val micros  = instant.getEpochSecond * 1000000L + instant.getNano / 1000
+      assertMvCorrect("live_status", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+    }
+    check()
+    sql("INSERT INTO b_times VALUES (current_timestamp()-interval 1 hour)")
+    check()
+    sql("DELETE FROM a_times WHERE t > current_timestamp()-interval 2 days")
+    check()
+    val unsupported = query.replace("max(t)", "max(t + interval 1 hour)")
+    CalendarKeyed.plan(
+      spark,
+      sql(unsupported).queryExecution.analyzed,
+      Seq("default.a_times", "default.b_times"),
+      java.time.Instant.now()
+    ) shouldBe None
+    checkNextDay("live_status", query, "timestamp_boundary_repair", days = 2)
   }
 
   it("reranks the full partition of a projected freshness flag across date boundaries") {
