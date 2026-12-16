@@ -111,36 +111,40 @@ object DeltaSourceChanges {
       case _     => throw new IllegalArgumentException(s"Unknown Delta replay mode '$mode'")
     }
     val live = checkIdentity(log, tableId, end)
-    val base = if (start == live.version) live else log.getSnapshotAt(math.max(start, 0L))
-    require(base.version == math.max(0L, start) && base.metadata.id == tableId, s"Delta table identity changed at $start")
+    val commits = log.getChanges(start + 1L, failOnDataLoss = true).take((end - start).toInt).zipWithIndex.map {
+      case ((version, actions), index) =>
+        require(version == start + index + 1L, s"Non-contiguous Delta log in ($start,$end] at $version")
+        version -> actions.toVector
+    }.toVector
+    require(commits.size.toLong == end - start, s"Incomplete Delta log in ($start,$end]")
+    val actions = commits.flatMap(_._2)
+    val changesMetadata = actions.exists { case _: Metadata | _: Protocol => true; case _ => false }
+    val needsOldFiles = actions.exists {
+      case _: RemoveFile => true
+      case f: AddFile => changesMetadata || f.deletionVector != null
+      case _ => false
+    }
+    val needCoverage = !managed && actions.exists { case info: CommitInfo => isOverwrite(info); case _ => false }
+    // An append with no intervening metadata change has exactly the end snapshot's schema and protocol.
+    // The predecessor JSON may already have expired while the entire unconsumed interval is still present.
+    val anchor = if (changesMetadata || needsOldFiles || needCoverage) math.max(start, 0L) else end
+    val base = if (anchor == live.version) live else log.getSnapshotAt(anchor)
+    require(base.version == anchor && base.metadata.id == tableId, s"Delta table identity changed at $anchor")
     require(!base.schema.fieldNames.exists(n => FeedColumns.contains(n.toLowerCase(Locale.ROOT))),
       "Source schema conflicts with Delta change columns")
     require(!cdf || base.metadata.configuration.exists { case (key, value) =>
       key.equalsIgnoreCase("delta.enableChangeDataFeed") && value.equalsIgnoreCase("true")
     }, s"Delta change data feed is disabled at ${base.version}")
 
-    val commits = log.getChanges(start + 1L, failOnDataLoss = true).take((end - start).toInt).zipWithIndex.map {
-      case ((version, actions), index) =>
-        require(version == start + index + 1L, s"Non-contiguous Delta log in ($start,$end] at $version")
-        validateActions(base, version, actions)
-        version -> actions.toVector
-    }.toVector
-    require(commits.size.toLong == end - start, s"Incomplete Delta log in ($start,$end]")
+    commits.foreach { case (version, entries) => validateActions(base, version, entries) }
 
     // Keep the old AddFile (including its exact DV and partition values), not the often sparse tombstone.
     // A pure append needs no snapshot file-listing job. For corrections only touched metadata comes to the driver.
-    val actions = commits.flatMap(_._2)
     val active = mutable.HashMap.empty[String, AddFile]
-    val changesMetadata = actions.exists { case _: Metadata | _: Protocol => true; case _ => false }
     if (changesMetadata) {
       val target = if (end == live.version) live else log.getSnapshotAt(end)
       require(target.version == end && compatible(base.metadata, target.metadata) && target.protocol == base.protocol,
         s"Incompatible Delta snapshot at $end")
-    }
-    val needsOldFiles = actions.exists {
-      case _: RemoveFile => true
-      case f: AddFile => changesMetadata || f.deletionVector != null
-      case _ => false
     }
     if (start >= 0 && needsOldFiles) {
       val paths = actions.collect { case f: RemoveFile => f.path; case f: AddFile => f.path }.distinct
@@ -148,7 +152,6 @@ object DeltaSourceChanges {
         require(active.put(file.path, file).isEmpty, s"Ambiguous active Delta file ${file.path}")
       }
     }
-    val needCoverage = !managed && actions.exists { case info: CommitInfo => isOverwrite(info); case _ => false }
     var fileCount = if (needCoverage && start >= 0) base.numOfFiles else 0L
     val accepted = Vector.newBuilder[Long]
     val skipped = Vector.newBuilder[Long]
@@ -192,8 +195,8 @@ object DeltaSourceChanges {
           val append = version == 0L || insertOnly(commit, operation, added, removed, cdc)
           if (skip && !internal && !append) skipped += version
           else {
-            val timestamp = commit.inCommitTimestamp.map(t => new Timestamp(t)).getOrElse(commit.timestamp)
-            require(timestamp != null, s"Missing Delta commit timestamp at $version")
+            val timestamp = commit.inCommitTimestamp.map(t => new Timestamp(t)).orElse(Option(commit.timestamp))
+              .getOrElse(new Timestamp(log.getSnapshotAt(version).timestamp))
             if (cdf && cdc.nonEmpty) cdc.foreach(checks.change)
             else {
               added.foreach(checks.data)
@@ -239,10 +242,11 @@ object DeltaSourceChanges {
   }
 
   private def parameters(info: CommitInfo): Map[String, String] = {
-    val values = info.operationParameters.map { case (key, value) =>
+    val parameters = Option(info.operationParameters).getOrElse(Map.empty[String, String])
+    val values = parameters.map { case (key, value) =>
       key.toLowerCase(Locale.ROOT) -> value.trim.stripPrefix("\"").stripSuffix("\"").toLowerCase(Locale.ROOT)
     }
-    require(values.size == info.operationParameters.size, "Conflicting Delta operation parameters")
+    require(values.size == parameters.size, "Conflicting Delta operation parameters")
     values
   }
 
@@ -292,7 +296,7 @@ object DeltaSourceChanges {
       case "SET TBLPROPERTIES" if plainAdds => true
       case "DELETE" | "UPDATE" | "RESTORE" | "TRUNCATE" => false
       case "WRITE" if isOverwrite(info) => false
-      case "WRITE" if parameters(info).get("mode").contains("append") => plainAdds
+      case "WRITE" if plainAdds && parameters(info).get("mode").forall(_ == "append") => true
       case "STREAMING UPDATE" => plainAdds && parameters(info).get("outputmode").contains("append")
       case _ if info.isBlindAppend.contains(true) && plainAdds => true
       case _ => throw new IllegalStateException(s"Cannot classify Delta operation '$operation'")

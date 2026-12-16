@@ -31,6 +31,26 @@ and fails before writing otherwise. When a state-sync URI is configured, a
 refreshes do not imply remote publication has completed. Older JARs do not advertise
 the capability and clients must retain their normal fallback.
 
+For a [relation-local Delta input](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
+the seven columns stay unchanged. A whole-source reset has exactly
+`outcome=correctness_repair_executed` and `reason=whole_source_overwrite`,
+not a `strict_repair:*` reason. A skip-only cut reports `noop_fast_exit`
+and `skip_change_commits`; an unchanged cut reports `no_pending_deltas`.
+Signed changes can cancel (`cdf_net_zero_skip`) without a target write.
+
+With `spark.openivm.profile.refresh=true`, `RefreshEvidence.evidence` records
+the previous clock in `previous_clock_micros` when applicable, the evaluated
+clock, and a `snapshot_bound` source vector. For each source the inclusive
+`accepted_ranges`, `skipped_ranges`, `maintenance_ranges` and individual
+`overwrites[].version` values cover `(start_version, version]`. Each reset
+records its operation, scope, previous active files, removals and additions.
+`baseline_version` identifies the initial or most recent reset snapshot.
+Use `RefreshEvidence.expected` for comparison: a `logical` input reads the
+recorded retained history, **not** the raw snapshot at the end version.
+`RefreshEvidence.verifyRetainedInput(spark, view, refreshId, source, rdd)`
+checks a replay scan against its evidence. A plan that only names an RDD
+like the recorded `retained_scan` does not pass this check.
+
 The loaded engine also advertises `ensure_refresh_eligibility_v1`. Before a
 strict guard, clients may run:
 

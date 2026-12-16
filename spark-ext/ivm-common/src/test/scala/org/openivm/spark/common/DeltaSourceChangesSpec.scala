@@ -239,5 +239,32 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val error = intercept[Exception](plan(table, 0, 1, skip = true))
       error.getMessage.toLowerCase(java.util.Locale.ROOT) should (include("contiguous") or include("incomplete delta log"))
     }
+
+    it("classifies no-mode writes and untimed deletes by file effects, not writer spelling or partition age") {
+      val table = create("external")
+      val source = log(table)
+      def publish(version: Int, operation: String, actions: String*): Unit = {
+        val info = s"""{"commitInfo":{"operation":"$operation"}}"""
+        val path = new Path(source.logPath, f"$version%020d.json")
+        source.store.write(path, Iterator(info) ++ actions.iterator, false, source.newDeltaHadoopConf())
+        source.update().version shouldBe version.toLong
+      }
+      def file(id: Int) = source.startTransaction(None, None)
+        .writeFiles(spark.sql(s"SELECT $id AS id, 'external' AS v")).collectFirst { case a: AddFile => a }.get
+      val first = file(1)
+      publish(1, "Write", first.json)
+      publish(2, "Delete", first.remove.json)
+      publish(3, "VacuumStart")
+      publish(4, "VacuumEnd")
+      val second = file(2)
+      publish(5, "wRiTe", second.json)
+      val changes = plan(table, 0, 5, skip = true)
+      changes.skipped shouldBe Vector(2L -> 2L)
+      changes.maintenance shouldBe Vector(3L -> 4L)
+      assertChanges(changes, "(1,'external','insert',1L),(2,'external','insert',5L)")
+      assertChanges(plan(table, 1, 2), "(1,'external','delete',2L)")
+      publish(6, "Write", second.remove.json, file(3).json)
+      intercept[IllegalStateException](plan(table, 5, 6, skip = true)).getMessage should include("Cannot classify")
+    }
   }
 }
