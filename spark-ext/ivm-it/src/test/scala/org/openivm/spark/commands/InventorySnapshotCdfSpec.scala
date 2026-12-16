@@ -78,6 +78,7 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     val mv   = "invcuts_days"
     compactAndVacuum("invcuts_owners")
     sql("INSERT INTO invcuts_owners VALUES ('one','second')")
+    sql("ALTER TABLE invcuts_owners SET TBLPROPERTIES ('owner.note'='checked')")
     refreshMv(mv)
     assertMvCorrect(mv, body)
     val id       = spark.sessionState.sqlParser.parseTableIdentifier(mv)
