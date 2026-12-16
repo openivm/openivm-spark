@@ -67,7 +67,8 @@ object OpenIvmTelemetryContract {
     "full_refresh_executed",
     "runtime_empty_delta_skip",
     "incremental_executed",
-    "committed_with_cleanup_warning"
+    "committed_with_cleanup_warning",
+    "correctness_repair_executed"
   )
 
   val ReusableSuccessOutcomes: Set[String] = CreateSuccessOutcomes ++ RefreshSuccessOutcomes

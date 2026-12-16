@@ -1,8 +1,19 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.{Column, DataFrame}
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.expressions.AttributeSet
-import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Filter, Join, LogicalPlan, Project, SubqueryAlias, Union}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Distinct,
+  Filter,
+  Join,
+  LogicalPlan,
+  Project,
+  Sort,
+  SubqueryAlias,
+  Union,
+  Window
+}
 import org.apache.spark.sql.functions.{col, lit, sum, udf}
 import org.apache.spark.sql.types._
 import org.openivm.spark.common.CdfChangePropagation
@@ -37,7 +48,29 @@ private[spark] object CdfNetChangeGrouping {
     }
   }
 
-  /** Physical columns read by a row-local plan, including predicates and DISTINCT keys. */
+  /** If the bag of inputs to a ranking over DISTINCT is unchanged, so is the
+    * ranking. Never drop a column used by a filter, sort or partition key.
+    */
+  def windowColumns(spark: SparkSession, input: LogicalPlan, source: String): Map[String, Set[String]] = {
+    val plan     = InlineCTE(alwaysInline = true)(input)
+    val sourceOf = WindowRefreshSources.resolve(spark, Seq(source)).get
+    def eligible(node: LogicalPlan): Boolean =
+      if (sourceOf(node).contains(source)) true
+      else
+        node match {
+          case _: Sort | _: Window | _: Project | _: Filter | _: SubqueryAlias | _: Distinct =>
+            node.expressions.forall(e =>
+              AppendOnlyProjection.rowLocal(e) && !e.exists(FullSourceSnapshot.changesWithoutCommit)
+            ) &&
+            eligible(node.children.head)
+          case _ => false
+        }
+    if (plan.exists(_.isInstanceOf[Distinct]) && eligible(plan))
+      readColumns(plan, sourceOf, Set(source))
+    else Map.empty
+  }
+
+  /** Physical columns read by a plan, including predicates and DISTINCT keys. */
   def readColumns(
       plan: LogicalPlan,
       sourceOf: LogicalPlan => Option[String],
@@ -57,6 +90,8 @@ private[spark] object CdfNetChangeGrouping {
             read(j.left, refs.intersect(j.left.outputSet)) ++ read(j.right, refs.intersect(j.right.outputSet))
           case a: SubqueryAlias => read(a.child, required)
           case d: Distinct      => read(d.child, d.child.outputSet)
+          case w: Window        => read(w.child, (required ++ w.references).intersect(w.child.outputSet))
+          case s: Sort          => read(s.child, required ++ s.references)
           case u: Union if !u.byName && !u.allowMissingCol =>
             u.children.flatMap(child =>
               read(

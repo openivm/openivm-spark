@@ -80,6 +80,21 @@ class CreateLoadShapeSpec extends AnyFunSpec with Matchers with BeforeAndAfterAl
       }
 
   describe("CREATE MATERIALIZED VIEW") {
+    it("reports the live file count after a layout-only Delta compaction") {
+      val path    = new File(warehouse, "compact-layout").getAbsolutePath
+      val session = spark.newSession()
+      session.conf.set("spark.databricks.delta.stats.collect", "true")
+      session.range(0L, 40L, 1L, 4).write.format("delta").save(path)
+      val before = session.read.format("delta").load(path).inputFiles.length
+      session.sql(s"OPTIMIZE delta.`$path`").collect()
+      val after = session.read.format("delta").load(path).inputFiles
+      after.length should be < before
+      val metrics = CreateLoadShape.outputLayout(session, path).split(";").toSet
+      metrics should contain(s"output_files=${after.length}")
+      metrics should contain(s"output_bytes=${after.map(f => new File(new java.net.URI(f)).length()).sum}")
+      metrics should contain("output_rows=40")
+    }
+
     it("loads with the session's shuffle partitions and records the load shape") {
       spark.sql("CREATE TABLE cls_left (k INT, v INT) USING DELTA")
       spark.sql("CREATE TABLE cls_right (k INT, w INT) USING DELTA")

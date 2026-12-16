@@ -109,6 +109,8 @@ and [headless devcontainer operations](docs/devcontainer/headless-operations.md)
 
 ## Ecosystem and benchmarks
 
+Pull Requests run [ivm-bench](docs/benchmark/ivm-bench.md).
+
 - [OpenIVM](https://github.com/openivm/openivm) — the incremental view maintenance engine.
 - [LPTS](https://github.com/cwida/lpts) — logical-plan-to-SQL serialization.
 - [IVM Bench](https://github.com/openivm/ivm-bench) — benchmark incremental view maintenance across engines.
