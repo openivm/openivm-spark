@@ -129,9 +129,9 @@ private[commands] object RankedAggregateSpine extends PredicateHelper {
         () => {
           val spark                               = input.spark
           def frame(plan: LogicalPlan): DataFrame = StreamingDatasetAccess.ofRows(spark, plan)
-          val bound                               = input.pinned.bind(spark, rank.unnumbered, (_, _) => ())
-          val group                               = scope.group
-          def matches(g: Aggregate)               = g.outputSet == group.outputSet
+          val bound                 = input.pinned.bind(spark, rank.unnumbered, (_, _) => (), pinSmallInputs = true)
+          val group                 = scope.group
+          def matches(g: Aggregate) = g.outputSet == group.outputSet
           require(bound.collect { case g: Aggregate if matches(g) => g }.size == 1)
           // With the full grouping key equated, LEFT JOIN emits exactly one
           // row per spine row. Replacing the fact by an empty relation preserves
@@ -143,10 +143,10 @@ private[commands] object RankedAggregateSpine extends PredicateHelper {
           val selected                            = rank.order.map(n => col(quote(n)))
           val changed =
             NetProjection.consolidated(signed(frame(spine), 1L).union(signed(saved, -1L))).select(selected: _*)
+          val fields = scope.fields.zip(rank.order).map { case (e, name) => Alias(e, name)() }
           val dirty = input.batches.find(_.baseTable == source).fold(changed) { batch =>
             val data = input.read(batch).queryExecution.analyzed
             // Read both before and after images. A change of group dirties both keys.
-            val fields = scope.fields.zip(rank.order).map { case (e, name) => Alias(e, name)() }
             val projected = AppendOnlyProjection
               .rewriteInputs(Project(fields, group.child), allowUnion = false) { node =>
                 val attrs =
@@ -167,7 +167,20 @@ private[commands] object RankedAggregateSpine extends PredicateHelper {
             case g: Aggregate if matches(g) =>
               g.copy(child = Join(g.child, ids, LeftSemi, Some(cond), JoinHint.NONE))
           }
-          rank.write(input, keys, frame(repaired))
+          // Use the same hash predicate on the fact groups and the visible
+          // cells. A collision must restore the other cell's measures as well.
+          // Bind through the projected keys to preserve aliases and casts.
+          def repairGroups(filter: String): DataFrame = frame(bound.transformDown {
+            case g: Aggregate if matches(g) =>
+              val predicate = frame(Project(fields, g.child)).where(filter).queryExecution.analyzed match {
+                case Filter(expr, out: Project) =>
+                  val attrs = AttributeMap(out.output.zip(scope.fields))
+                  expr.transformUp { case a: Attribute => attrs(a) }
+                case _ => throw new IllegalStateException("Expected a grouped filter")
+              }
+              g.copy(child = Filter(predicate, g.child))
+          })
+          rank.write(input, keys, frame(repaired), Some(repairGroups))
         }
       )
     )

@@ -12,7 +12,8 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       name: String,
       query: String,
       reason: String = "calendar_keyed_repair",
-      days: Int = 1
+      days: Int = 1,
+      keyPredicate: org.apache.spark.sql.DataFrame => Option[String] = _ => None
   ): Unit = {
     val table   = spark.sessionState.sqlParser.parseTableIdentifier(name)
     val meta    = MvCatalog.lookup(spark, table).get
@@ -22,7 +23,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .get
     program.plan.reason shouldBe reason
     val schemas = meta.sourceTables.map(n => n -> spark.table(n).schema).toMap
-    val update  = program.refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false)
+    val update  = program.refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false, keyPredicate = keyPredicate)
     CommandLocalState.withDmlBypass(update.collect { case u: ClockedCdf.Update => u }.get.write())
     val next = query.replace("current_date()", s"date_add(current_date(),$days)")
     assertMvCorrect(
@@ -809,7 +810,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     check()
     sql("DELETE FROM codes WHERE state=1")
     check()
-    checkNextDay("daily_cells", query, "ranked_aggregate_spine")
+    // Force a collision with every cell. An unchanged day's measures must
+    // survive widening the repair beyond the expired day.
+    checkNextDay("daily_cells", query, "ranked_aggregate_spine", keyPredicate = _ => Some("true"))
   }
 
   it("uses only a necessary entity input to skip an empty history across clock ticks") {

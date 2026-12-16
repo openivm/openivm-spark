@@ -37,7 +37,12 @@ private[commands] final case class OrdinalSuffix(
     )
   }
 
-  def write(input: ClockedCdf.Inputs, keys: DataFrame, rows: DataFrame): Unit = {
+  def write(
+      input: ClockedCdf.Inputs,
+      keys: DataFrame,
+      rows: DataFrame,
+      repairGroups: Option[String => DataFrame] = None
+  ): Unit = {
     val sort = order.map(k => col(quote(k)).asc_nulls_first)
     val key  = col(quote(order.head))
     require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
@@ -71,18 +76,18 @@ private[commands] final case class OrdinalSuffix(
       } else Some(None)
       prefix.foreach { first =>
         val prior  = StatementClockProjection.previousRows(input.spark, input.meta)
-        val local  = input.spark.sparkContext.isLocal && joinedSuffix
+        val local  = input.spark.sparkContext.isLocal && (joinedSuffix || repairGroups.nonEmpty)
         val old    = if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
         val before = first.fold(lit(false))(v => key.isNull || key < lit(v))
         val offset = if (first.isEmpty) 0L else old.where(before).count()
-        // For one exposed key the current query still contains every group.
-        // Bound both sides by the untouched prefix before testing the hash,
-        // so a collision with an earlier key cannot duplicate a retained row.
-        val scope = if (local) input.keyPredicate(keys.select(key)) else None
+        // A hash collision can widen the suffix repair, but cannot pull a row
+        // out of the untouched prefix. A scoped aggregate must be widened too.
+        val scope = if (local) input.keyPredicate(keys.select(order.map(k => col(quote(k))): _*)) else None
         val updated = scope match {
           case Some(filter) =>
-            val saved = old.where(!before).where(s"NOT coalesce(($filter), false)")
-            numbered(saved, rows.where(!before).where(filter), offset)
+            val saved   = old.where(!before).where(s"NOT coalesce(($filter), false)")
+            val current = repairGroups.fold(rows)(_(filter))
+            numbered(saved, current.where(!before).where(filter), offset)
           case None =>
             val saved = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
             numbered(saved, UnionRepairKeys.restrict(rows, keys), offset)
