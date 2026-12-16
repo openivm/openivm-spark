@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{CdfChangeBatch, RefreshProfileCatalog}
+import org.openivm.spark.common.{CdfChangeBatch, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups") with CdfMode {
@@ -66,6 +66,50 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
     check(last.get)
     last.get.committed()
     last.get.discard()
+  }
+
+  it("advances strict range groups and refuses to refresh without a verified generation") {
+    sql("CREATE TABLE strict_segments (k STRING, a INT, b INT) USING DELTA")
+    sql("CREATE TABLE strict_entries (k STRING) USING DELTA")
+    sql("INSERT INTO strict_segments VALUES ('a',1,3),('a',2,1),('b',2,4)")
+    sql("INSERT INTO strict_entries VALUES ('a'),('a'),('b')")
+    // The final aggregate does not expose the window partition key.
+    val ranges = query.replace("segments", "strict_segments").replace("entries", "strict_entries")
+    val input =
+      s"SELECT pos, SUM(n) AS listed, SUM(active) AS live, CURRENT_TIMESTAMP() AS as_of FROM ($ranges) r GROUP BY pos"
+    val view = "strict_ranges"
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    def meta = MvCatalog.lookup(spark, id).get
+    def check(): Unit = {
+      val instant = ClockedCdf.recordedInstant(meta).get
+      val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
+      assertMvCorrect(view, input.replace("CURRENT_TIMESTAMP()", s"timestamp_micros($micros)"))
+    }
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $input")
+    val created = meta.properties(RangeAggregateState.Property)
+    check()
+    sql("UPDATE strict_segments SET a=0 WHERE k='a'")
+    sql("DELETE FROM strict_entries WHERE k='b'")
+    refreshMv(view)
+    check()
+    val updated = meta
+    assert(updated.properties(RangeAggregateState.Property) != created)
+    refreshMv(view)
+    check()
+    assert(ClockedCdf.recordedInstant(meta).get.isAfter(ClockedCdf.recordedInstant(updated).get))
+    assert(meta.properties(RangeAggregateState.Property) == updated.properties(RangeAggregateState.Property))
+    val current = meta
+    sql("INSERT INTO strict_segments VALUES ('a',7,8)")
+    for (state <- Seq(None, Some(created))) {
+      val props = (current.properties - RangeAggregateState.Property) ++ state.map(RangeAggregateState.Property -> _)
+      MvCatalog.upsert(spark, current.copy(properties = props))
+      val ex = intercept[IllegalStateException](refreshMv(view))
+      assert(ex.getMessage.contains("clocked_cdf_plan_unavailable"))
+      assert(meta.lastVersion == current.lastVersion && meta.changeWatermarks == current.changeWatermarks)
+    }
+    MvCatalog.upsert(spark, current)
+    refreshMv(view)
+    check()
   }
 
   it("updates the range inputs from CDF without freezing a statement clock or losing downstream changes") {
