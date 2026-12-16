@@ -8387,8 +8387,8 @@ case class RefreshMaterializedViewCommand(
           .filterNot { case (_, id) => locked.contains(id) }
       }
 
-      def bindInput(source: String, id: (String, String)): BoundedLeftJoinFact =
-        BoundedLeftJoinFact.capture(
+      def bindInput(source: String, id: (String, String)): BoundedLeftJoinFact = {
+        val fact = BoundedLeftJoinFact.capture(
           spark,
           meta,
           viewNameStr,
@@ -8396,8 +8396,12 @@ case class RefreshMaterializedViewCommand(
           id,
           changedInputs.get(source),
           cdfBatchVerdicts.get(source),
+          bindSnapshotFiles,
           projectionInputs.get(source)
         )
+        if (fact.filesBound) profile.appendStep("pinned_snapshot_files", "", 0L)
+        fact
+      }
 
       if (
         meta.refreshType == RefreshTypeCode.WindowPartition && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) &&
