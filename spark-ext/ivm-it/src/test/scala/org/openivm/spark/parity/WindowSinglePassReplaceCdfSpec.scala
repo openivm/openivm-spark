@@ -94,6 +94,8 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
       val refreshStatements = sql("SHOW OPENIVM QUERY LOG").collect().map(_.getString(9)).toSeq
       val replacement = refreshStatements.find(_.contains("REPLACE WHERE")).getOrElse(fail("missing REPLACE WHERE"))
 
+      val affectedKeyCaches = refreshStatements.filter(s => s.startsWith("CACHE ") && s.contains("openivm_affected_"))
+      affectedKeyCaches shouldBe Seq("CACHE LAZY TABLE `openivm_affected_wspr_mv`")
       replacement should include("openivm_new_wspr_mv")
       replacement should not include "/_ivm/view_deltas/"
       refreshStatements.mkString("\n") should not include "/_ivm/view_deltas/"
