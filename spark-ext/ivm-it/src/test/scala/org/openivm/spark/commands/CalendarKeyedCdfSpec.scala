@@ -785,6 +785,15 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       refreshMv(mv)
       assertMvCorrect(mv, q)
     }
+    val labels = ClockedCdf.KeySlice(
+      Seq(sql("SELECT DATE '2020-01-03' AS d"), sql("SELECT 'a' AS subject")),
+      _ => fail("unexpected write"),
+      None,
+      keepDistinct = true
+    )
+    labels.predicate((keys, _) => Some(keys.columns.head)) shouldBe Some("d OR subject")
+    labels.predicate((keys, _) => Option(keys.columns.head).filter(_ == "d")) shouldBe None
+    labels.predicate((_, _) => Some("false")) shouldBe Some("false")
     // A new period changes the number of candidates even for unchanged subjects.
     check("INSERT INTO moments VALUES ('a',20200104,TIMESTAMP '2020-01-04',50,1)")
     check("DELETE FROM moments WHERE day=20200104")

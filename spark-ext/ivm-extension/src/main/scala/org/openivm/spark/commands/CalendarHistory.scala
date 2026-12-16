@@ -367,9 +367,7 @@ private[commands] object CalendarHistory extends PredicateHelper {
         }
       }
 
-      val dates    = changed(old.calendar, fresh.calendar).select(spec.date).distinct()
-      val subjects = combine(proof.output.drivers.toSeq.map(name => fresh.source(name).select(spec.name)))
-      val allDates = combine(Seq(old.calendar, fresh.calendar).map(_.select(spec.date)))
+      val dates = changed(old.calendar, fresh.calendar).select(spec.date).distinct()
       val spill = proof.collapsed.toSeq.flatMap { id =>
         val period = proof.shape(id).period
         val fields = calendarColumns(id).map(org.apache.spark.sql.functions.col)
@@ -392,12 +390,21 @@ private[commands] object CalendarHistory extends PredicateHelper {
           Seq(affected.select(spec.name))
         }
       }
-      val entities  = sources ++ lookups ++ spill
-      val clockKeys = subjects.crossJoin(dates)
-      val affected =
-        if (entities.isEmpty) clockKeys
-        else
-          clockKeys.unionByName(combine(entities).crossJoin(allDates)).distinct()
+      val entities = (sources ++ lookups ++ spill) match {
+        case Nil     => None
+        case changed => Some(combine(changed))
+      }
+      // Dated inputs are already proven separable by both axes. Prefer
+      // (day in changes OR entity in changes) to enumerating the product.
+      // Keep the exact key relation for unbounded change sets.
+      lazy val affected = {
+        val subjects  = combine(proof.output.drivers.toSeq.map(name => fresh.source(name).select(spec.name)))
+        val clockKeys = subjects.crossJoin(dates)
+        entities.fold(clockKeys) { changed =>
+          val allDates = combine(Seq(old.calendar, fresh.calendar).map(_.select(spec.date)))
+          clockKeys.unionByName(changed.crossJoin(allDates)).distinct()
+        }
+      }
 
       val exempt = closure(root, proof.collapsed)
       def selected(test: (Expression, Expression, LogicalPlan) => LogicalPlan): DataFrame = {
@@ -433,7 +440,7 @@ private[commands] object CalendarHistory extends PredicateHelper {
           )
         )
       }
-      input.replaceKeys(affected, literals, keepDistinct = true) {
+      input.replaceKeys(affected, literals, keepDistinct = true, alternatives = dates +: entities.toSeq) {
         selected { (key, day, p) =>
           val rel    = affected.select(spec.name, spec.date).queryExecution.analyzed
           val fields = rel.output.map(a => Alias(a, a.name)())

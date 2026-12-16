@@ -46,17 +46,21 @@ private[commands] object ClockedCdf {
     // For small deltas, the same predicate on group or partition keys
     // restricts both the input and the replacement. Keep large keys in Spark.
     def replaceKeys(
-        keys: DataFrame,
+        keys: => DataFrame,
         selected: String => DataFrame,
         clock: Option[(String, Long)] = None,
-        keepDistinct: Boolean = false
-    )(joined: => DataFrame): Unit =
-      if (!writeSlice(KeySlice(keys, selected, clock, keepDistinct))) {
-        keys.persist()
+        keepDistinct: Boolean = false,
+        alternatives: Seq[DataFrame] = Nil
+    )(joined: => DataFrame): Unit = {
+      lazy val exact = keys
+      val slices     = if (alternatives.nonEmpty) alternatives else Seq(exact)
+      if (!writeSlice(KeySlice(slices, selected, clock, keepDistinct))) {
+        exact.persist()
         try {
-          if (clock.nonEmpty || !keys.isEmpty) WindowActiveKeys.replaceKeys(target, keys, joined, clock)
-        } finally keys.unpersist()
+          if (clock.nonEmpty || !exact.isEmpty) WindowActiveKeys.replaceKeys(target, exact, joined, clock)
+        } finally exact.unpersist()
       }
+    }
 
     def target: String = {
       import MvCommandHelper._
@@ -65,11 +69,20 @@ private[commands] object ClockedCdf {
   }
 
   final case class KeySlice(
-      keys: DataFrame,
+      alternatives: Seq[DataFrame],
       selected: String => DataFrame,
       clock: Option[(String, Long)],
       keepDistinct: Boolean
   ) {
+    def predicate(select: (DataFrame, Boolean) => Option[String]): Option[String] = {
+      val tests = alternatives.map(select(_, keepDistinct))
+      if (tests.exists(_.isEmpty)) None
+      else {
+        val active = tests.flatten.filterNot(_ == "false")
+        Some(if (active.isEmpty) "false" else active.mkString(" OR "))
+      }
+    }
+
     // All rows need the new statement timestamp. Preserve the old bag outside
     // the changed groups without feeding those rows through the query again.
     def withClock(spark: SparkSession, meta: MvMetadata, predicate: String): DataFrame = {
@@ -216,7 +229,10 @@ private[commands] object ClockedCdf {
       else None
     if ((!timed && keyed.isEmpty) || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
     val now = instant.truncatedTo(ChronoUnit.MICROS)
+    // Test the history proof on the shared CTE graph before other recognizers
+    // inline it once per consumer. A time axis may feed every step in the query.
     keyed
+      .orElse(CalendarHistory.plan(spark, analyzed, sources, now))
       .orElse(CalendarProjection.plan(spark, analyzed, sources, now))
       .orElse(InventorySnapshot.plan(spark, analyzed, sources, now))
       .orElse(CalendarAggregate.plan(spark, analyzed, sources, now))
@@ -225,7 +241,6 @@ private[commands] object ClockedCdf {
       .orElse(ClockedUnionPartition.plan(spark, analyzed, sources, now))
       .orElse(RankedAggregateSpine.plan(spark, analyzed, sources, now))
       .orElse(ClockedLookupWindows.plan(spark, analyzed, sources, now))
-      .orElse(CalendarHistory.plan(spark, analyzed, sources, now))
       .orElse(CalendarSpan.plan(spark, analyzed, now))
       .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now))
       .filter { p =>

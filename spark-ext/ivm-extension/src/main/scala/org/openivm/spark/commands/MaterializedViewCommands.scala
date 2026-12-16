@@ -7958,7 +7958,9 @@ case class RefreshMaterializedViewCommand(
       }
       if (clocked && !initializingPolicy) {
         def writeSlice(slice: ClockedCdf.KeySlice): Boolean =
-          profile.timeStep("clocked_slice_keys") { hashedKeyPredicate(slice.keys, slice.keepDistinct) } match {
+          profile.timeStep("clocked_slice_keys") {
+            slice.predicate(hashedKeyPredicate).filter(_.length <= WindowReplaceMaxPredicateBytes)
+          } match {
             case Some(filter) if slice.clock.nonEmpty =>
               profile.timeStep("clocked_slice_carry") {
                 overwriteKeySlice(slice.withClock(spark, meta, filter), "true")
