@@ -130,6 +130,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     @scala.annotation.tailrec
     def fact(node: LogicalPlan): Boolean = node match {
       case p: Project                                                                    => fact(p.child)
+      case f: Filter                                                                     => fact(f.child)
       case a: SubqueryAlias                                                              => fact(a.child)
       case Join(l, r, LeftOuter, Some(_: EqualTo), _) if !r.exists(_.isInstanceOf[Join]) => fact(l)
       case a: Aggregate => a.groupingExpressions.nonEmpty && !a.child.exists(_.isInstanceOf[Join])
@@ -143,10 +144,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           a.exists(_.isInstanceOf[Aggregate]) && a.exists(_.isInstanceOf[Join])
         } && u.children.exists(a => !a.exists(n => n.isInstanceOf[Aggregate] || n.isInstanceOf[Join]))
       case _ =>
-        plan.exists(_.isInstanceOf[Join]) && !plan.exists {
-          case _: Window | _: Union => true
-          case _                    => false
-        } && fact(plan)
+        // A UNION below the aggregate can supply the same group through
+        // several columns. The key proof must still cover every occurrence.
+        plan.exists(_.isInstanceOf[Join]) && !plan.exists(_.isInstanceOf[Window]) && fact(plan)
     }
   }
 

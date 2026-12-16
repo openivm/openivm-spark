@@ -31,6 +31,32 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .exists(r => r.viewName.endsWith("labeled") && r.stepName == "scoped_group_repair") shouldBe true
   }
 
+  it("tracks normalized groups across repeated sources and a filtered join") {
+    sql("CREATE TABLE tasks(a STRING, b STRING) USING DELTA")
+    sql("CREATE TABLE owners(k STRING, name STRING) USING DELTA")
+    sql("INSERT INTO tasks VALUES (' A ','B'),('a',' A '),(NULL,'')")
+    sql("INSERT INTO owners VALUES ('A','old'),('b','retained')")
+    val q = """WITH roles AS (
+              |  SELECT lower(trim(a)) k FROM tasks UNION ALL SELECT lower(trim(b)) k FROM tasks),
+              |t AS (SELECT k, count(*) n FROM roles GROUP BY k),
+              |u AS (SELECT lower(k) k, max(name) name FROM owners GROUP BY lower(k))
+              |SELECT t.k AS id, t.n, u.name FROM t LEFT JOIN u ON t.k=u.k WHERE t.k<>''""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW totals REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("totals")
+      assertMvCorrect("totals", q)
+    }
+    sql("INSERT INTO tasks VALUES (' c', ' B ')")
+    sql("INSERT INTO owners VALUES ('a','updated')")
+    check()
+    sql("UPDATE tasks SET b='c' WHERE b='B'")
+    sql("DELETE FROM owners WHERE k='b'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("totals") && r.stepName == "scoped_group_repair") shouldBe 2
+  }
+
   it("repairs a grouped join and its UNION ALL projection when an owner switches arms") {
     sql("CREATE TABLE runs(k INT, ok BOOLEAN) USING DELTA")
     sql("CREATE TABLE results(k INT, score INT) USING DELTA")
