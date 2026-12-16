@@ -150,6 +150,9 @@ In an observer, approve before dispatch and release in the completion or
 failure callback, **not** by issuing SQL a second time. Keep the same ticket
 across the client's internal retries. Parallel dispatches to a reserved target,
 different statement bytes, stale plans, and reuse after success are rejected.
+Concurrent approvals for distinct targets need no session warm-up. Each
+inspection and execution reads the session's current SQL settings, including
+defaults. Changing a setting covered by the scope invalidates the approval.
 A proposal or inactive ticket expires after 15 minutes. An unannotated
 statement reports only `v` and `requires_scope=false`.
 

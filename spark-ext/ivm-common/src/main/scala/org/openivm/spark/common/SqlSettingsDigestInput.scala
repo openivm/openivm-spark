@@ -1,9 +1,14 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.internal.SQLConf
 
 /** Every SQL setting of a session, defaulted or set, as persisted-state digests hash it. */
 private[spark] object SqlSettingsDigestInput {
+
+  // Spark marks a SQLConf loaded before it finishes registering optional Hive defaults.
+  // Complete registration on a private instance during object initialization, without caching values.
+  new SQLConf().getAllDefinedConfs
 
   private val Unset     = "unset"
   private val SetPrefix = "set:"
