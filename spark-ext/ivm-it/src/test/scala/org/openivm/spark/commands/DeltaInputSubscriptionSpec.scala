@@ -9,30 +9,34 @@ import scala.jdk.CollectionConverters._
 
 class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscription") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.ProfileRefreshKey -> "true",
-    FeatureGate.StrictRepairEnabledKey -> "true",
+    FeatureGate.ProfileRefreshKey        -> "true",
+    FeatureGate.StrictRepairEnabledKey   -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false"
   )
 
-  private val hash = "13f140c62070c1fc33dc64e67446f346"
-  private val log = "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
+  private val hash  = "13f140c62070c1fc33dc64e67446f346"
+  private val log   = "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
   private val exact = "WITH ('changeFeedMode'='log', 'skipChangeCommits'='false')"
-  private val cdf = "WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')"
+  private val cdf   = "WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')"
 
   private def create(view: String, query: String): Unit = {
-    sql(s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-      s"REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+    sql(
+      s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+    ).collect()
   }
 
   private def guarded(view: String) =
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
 
   it("keeps independent exact and append subscriptions on the same DV-enabled non-CDF table") {
-    val raw = "dsu_events"
-    val kept = "dsu_kept"
+    val raw       = "dsu_events"
+    val kept      = "dsu_kept"
     val corrected = "dsu_corrected"
-    spark.sql(s"CREATE TABLE $raw (k INT, payload STRING, tombstone BOOLEAN) USING DELTA " +
-      "TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+    spark.sql(
+      s"CREATE TABLE $raw (k INT, payload STRING, tombstone BOOLEAN) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableDeletionVectors'='true')"
+    )
     sql(s"INSERT INTO $raw VALUES (1,'a',false),(1,'a',false),(2,NULL,false)")
     create(kept, s"SELECT * FROM $raw $log")
     create(corrected, s"SELECT * FROM $raw $exact")
@@ -44,7 +48,7 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     skip.getString(6) shouldBe "skip_change_commits"
     mvDataVersion(kept) shouldBe before
     val evidence = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, kept, skip.getString(4)))
-    val src = evidence.get("sources").get(0)
+    val src      = evidence.get("sources").get(0)
     src.get("skipped_ranges").toString shouldBe "[[2,3]]"
     src.get("accepted_ranges").size() shouldBe 0
     guarded(kept).getString(5) shouldBe "no_pending_deltas"
@@ -52,20 +56,26 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     guarded(kept).getString(5) shouldBe "incremental_executed"
     guarded(corrected).getString(5) shouldBe "incremental_executed"
     spark.table(kept).schema shouldBe spark.table(raw).schema
-    assertMvCorrect(kept, "SELECT * FROM VALUES (1,'a',false),(1,'a',false),(2,NULL,false),(1,'a',true) AS t(k,payload,tombstone)")
+    assertMvCorrect(
+      kept,
+      "SELECT * FROM VALUES (1,'a',false),(1,'a',false),(2,NULL,false),(1,'a',true) AS t(k,payload,tombstone)"
+    )
     assertMvCorrect(corrected, s"SELECT * FROM $raw")
   }
 
   it("binds a native view through its stored projection and pins appends on either side of a skipped CDF update") {
-    val raw = "dsu_clock_src"
+    val raw   = "dsu_clock_src"
     val alias = "dsu_clock_alias"
-    val mv = "dsu_clock"
+    val mv    = "dsu_clock"
     sql(s"CREATE TABLE $raw (id INT, d DATE, deleted BOOLEAN) USING DELTA")
     sql(s"INSERT INTO $raw VALUES (1,current_date(),false),(9,current_date(),true)")
     sql(s"CREATE VIEW $alias AS SELECT id AS k, d FROM $raw WHERE NOT deleted")
     val source = s"`default`.`$alias` WITH ('CHANGEFEEDMODE'='CDF', 'SkipChangeCommits'='True')"
-    create(mv, s"WITH incoming AS (SELECT x.k, x.d FROM $source AS x) " +
-      "SELECT k FROM incoming WHERE d >= date_sub(current_date(), 1) UNION ALL SELECT k FROM incoming WHERE d = current_date()")
+    create(
+      mv,
+      s"WITH incoming AS (SELECT x.k, x.d FROM $source AS x) " +
+        "SELECT k FROM incoming WHERE d >= date_sub(current_date(), 1) UNION ALL SELECT k FROM incoming WHERE d = current_date()"
+    )
     sql(s"INSERT INTO $raw VALUES (2,current_date(),false)")
     sql(s"UPDATE $raw SET deleted=true WHERE id=1")
     sql(s"INSERT INTO $raw VALUES (3,current_date(),false)")
@@ -83,14 +93,17 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
 
   it("refreshes only affected groups when a log fact skips a delete and its exact CDF lookup changes") {
     val fact = "dsu_fact"
-    val dim = "dsu_dim"
-    val mv = "dsu_groups"
+    val dim  = "dsu_dim"
+    val mv   = "dsu_groups"
     spark.sql(s"CREATE TABLE $fact (k INT, amount BIGINT) USING DELTA")
     sql(s"CREATE TABLE $dim (k INT, label STRING) USING DELTA")
     sql(s"INSERT INTO $fact VALUES (1,4),(1,2),(2,5),(3,1)")
     sql(s"INSERT INTO $dim VALUES (1,'A'),(2,'B')")
-    create(mv, s"SELECT f.k, d.label, SUM(f.amount) AS total FROM $fact $log f " +
-      s"LEFT JOIN $dim $cdf AS d ON f.k=d.k GROUP BY f.k, d.label")
+    create(
+      mv,
+      s"SELECT f.k, d.label, SUM(f.amount) AS total FROM $fact $log f " +
+        s"LEFT JOIN $dim $cdf AS d ON f.k=d.k GROUP BY f.k, d.label"
+    )
     sql(s"DELETE FROM $fact WHERE k=1")
     sql(s"UPDATE $dim SET label='C' WHERE k=1")
     sql(s"INSERT INTO $fact VALUES (2,7)")
@@ -102,8 +115,8 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
   }
 
   it("rebaselines at the proven overwrite, not the latest snapshot, and gives downstream MVs signed changes") {
-    val raw = "dsu_reset_source"
-    val mv = "dsu_reset"
+    val raw   = "dsu_reset_source"
+    val mv    = "dsu_reset"
     val child = "dsu_reset_child"
     spark.sql(s"CREATE TABLE $raw (k INT) USING DELTA")
     sql(s"INSERT INTO $raw VALUES (1),(2)")
@@ -117,7 +130,7 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     row.size shouldBe 7
     row.getString(5) shouldBe "correctness_repair_executed"
     row.getString(6) shouldBe "whole_source_overwrite"
-    val ev = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, mv, row.getString(4)))
+    val ev  = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, mv, row.getString(4)))
     val src = ev.get("sources").get(0)
     src.get("baseline_version").asLong() shouldBe 3L
     src.get("overwrites").get(0).get("version").asLong() shouldBe 3L
@@ -136,20 +149,23 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
 
   it("refuses contradictory source policies, unavailable feeds and managed aliases before publication") {
     val table = "dsu_guard_src"
-    val mv = "dsu_guard_mv"
+    val mv    = "dsu_guard_mv"
     spark.sql(s"CREATE TABLE $table (k INT) USING DELTA")
-    Seq("'changeFeedMode'='snapshot'", "'skipChangeCommits'='true'",
-      "'changeFeedMode'='log','skipChangeCommits'='yes'", "'changeFeedMode'='log','ignoreDeletes'='true'",
-      "'changeFeedMode'='log','CHANGEFEEDMODE'='cdf'").foreach { option =>
+    Seq(
+      "'changeFeedMode'='snapshot'",
+      "'skipChangeCommits'='true'",
+      "'changeFeedMode'='log','skipChangeCommits'='yes'",
+      "'changeFeedMode'='log','ignoreDeletes'='true'",
+      "'changeFeedMode'='log','CHANGEFEEDMODE'='cdf'"
+    ).foreach { option =>
       intercept[ParseException](create(mv, s"SELECT * FROM $table WITH ($option)"))
     }
     intercept[IllegalArgumentException](create(mv, s"SELECT * FROM $table $cdf"))
-    intercept[IllegalArgumentException](create(mv,
-      s"SELECT a.k FROM $table $log a JOIN $table $exact b ON a.k=b.k"))
+    intercept[IllegalArgumentException](create(mv, s"SELECT a.k FROM $table $log a JOIN $table $exact b ON a.k=b.k"))
     create(mv, s"SELECT k FROM $table $log")
     sql(s"CREATE VIEW dsu_guard_alias AS SELECT k FROM $mv")
     intercept[IllegalArgumentException](create("dsu_invalid", s"SELECT * FROM dsu_guard_alias $log"))
-    val id = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    val id     = spark.sessionState.sqlParser.parseTableIdentifier(mv)
     val before = MvCatalog.lookup(spark, id).get
     sql(s"DROP TABLE $table")
     spark.sql(s"CREATE TABLE $table (k INT) USING DELTA")
@@ -158,10 +174,10 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
   }
 
   it("records exact managed cuts only for the mixed subscription and preserves legacy managed-only evidence") {
-    val raw = "dsu_wire_events"
+    val raw    = "dsu_wire_events"
     val parent = "dsu_wire_parent"
-    val plain = "dsu_wire_plain"
-    val mixed = "dsu_wire_mix"
+    val plain  = "dsu_wire_plain"
+    val mixed  = "dsu_wire_mix"
     val mapper = new ObjectMapper()
     spark.sql(s"CREATE TABLE $raw (id INT) USING DELTA")
     sql(s"INSERT INTO $raw VALUES (1)")
@@ -169,17 +185,26 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     create(plain, s"SELECT id FROM $parent")
     create(mixed, s"SELECT id FROM $raw $log UNION ALL SELECT id FROM $parent")
     def check(view: String, refresh: Option[String]): Unit = {
-      val id = refresh.getOrElse(RefreshEvidence.createRefreshId(spark, view))
-      val node = mapper.readTree(RefreshEvidence.evidence(spark, view, id))
+      val id     = refresh.getOrElse(RefreshEvidence.createRefreshId(spark, view))
+      val node   = mapper.readTree(RefreshEvidence.evidence(spark, view, id))
       val source = node.get("sources").elements().asScala.find(_.get("name").asText().endsWith(parent)).get
       val fields = Set("name", "path", "table_id", "version", "tracked", "binding")
       if (view == plain) {
         source.fieldNames().asScala.toSet shouldBe fields
         source.get("binding").asText() shouldBe (if (refresh.isEmpty) "exact" else "consumed")
       } else {
-        source.fieldNames().asScala.toSet shouldBe fields ++ Set("managed", "change_feed_mode", "skip_change_commits",
-          "start_version", "baseline_version", "source_signature", "accepted_ranges", "skipped_ranges",
-          "maintenance_ranges", "overwrites")
+        source.fieldNames().asScala.toSet shouldBe fields ++ Set(
+          "managed",
+          "change_feed_mode",
+          "skip_change_commits",
+          "start_version",
+          "baseline_version",
+          "source_signature",
+          "accepted_ranges",
+          "skipped_ranges",
+          "maintenance_ranges",
+          "overwrites"
+        )
         source.get("managed").asBoolean() shouldBe true
         source.get("binding").asText() shouldBe "exact"
         source.get("change_feed_mode").asText() shouldBe "cdf"
@@ -198,7 +223,7 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
 
   it("consumes a signed net-zero interval once without advancing the output or claiming a repair") {
     val src = "dsu_net_source"
-    val mv = "dsu_net_zero"
+    val mv  = "dsu_net_zero"
     sql(s"CREATE TABLE $src (id INT) USING DELTA")
     sql(s"INSERT INTO $src VALUES (1)")
     create(mv, s"SELECT * FROM $src $cdf")

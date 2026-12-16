@@ -28,7 +28,13 @@ private[commands] object CalendarProjection {
   private def onDay(condition: Expression, day: Int): Expression =
     condition.transform { case _: CurrentDate => Literal(day, DateType) }
 
-  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant, static: Boolean = false): Option[Projection] = {
+  def plan(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      now: Instant,
+      static: Boolean = false
+  ): Option[Projection] = {
     val zone     = spark.sessionState.conf.sessionLocalTimeZone
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
     val inlined  = InlineCTE(alwaysInline = true)(query)
@@ -64,7 +70,13 @@ private[commands] object CalendarProjection {
     else Some(Projection(inlined, ZoneId.of(zone, ZoneId.SHORT_IDS), now, slice, static))
   }
 
-  final case class Projection(query: LogicalPlan, zone: ZoneId, now: Instant, slice: Option[String], static: Boolean = false) extends Plan {
+  final case class Projection(
+      query: LogicalPlan,
+      zone: ZoneId,
+      now: Instant,
+      slice: Option[String],
+      static: Boolean = false
+  ) extends Plan {
     val reason          = if (static) "signed_source_projection" else "calendar_projection_cdf"
     val refreshType     = RefreshTypeCode.SimpleProjection
     val refreshTypeName = "SIMPLE_PROJECTION"

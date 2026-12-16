@@ -18,7 +18,8 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
   private val warehouse = new File(s"target/test-warehouse-source-changes-${UUID.randomUUID().toString.take(8)}")
 
   override def beforeAll(): Unit = {
-    spark = SparkSession.builder()
+    spark = SparkSession
+      .builder()
       .master("local[1]")
       .appName("DeltaSourceChangesSpec")
       .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
@@ -43,10 +44,12 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
   }
 
   private def create(name: String, cdf: Boolean = false, dv: Boolean = false, partitioned: Boolean = false): String = {
-    val table = s"dsc_$name"
+    val table     = s"dsc_$name"
     val partition = if (partitioned) "PARTITIONED BY (id)" else ""
-    spark.sql(s"""CREATE TABLE $table (id INT, v STRING) USING DELTA $partition
-                 |TBLPROPERTIES ('delta.enableChangeDataFeed'='$cdf', 'delta.enableDeletionVectors'='$dv')""".stripMargin)
+    spark.sql(
+      s"""CREATE TABLE $table (id INT, v STRING) USING DELTA $partition
+                 |TBLPROPERTIES ('delta.enableChangeDataFeed'='$cdf', 'delta.enableDeletionVectors'='$dv')""".stripMargin
+    )
     table
   }
 
@@ -65,7 +68,8 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
   }
 
   private def assertChanges(plan: DeltaSourceChanges.Plan, values: String): Unit = {
-    val actual = plan.read(spark).selectExpr("id", "v", "_change_type", "_commit_version", "_commit_timestamp IS NOT NULL")
+    val actual =
+      plan.read(spark).selectExpr("id", "v", "_change_type", "_commit_version", "_commit_timestamp IS NOT NULL")
     val expected = spark.sql(s"SELECT *, true FROM VALUES $values AS changes(id,v,kind,ver)")
     actual.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual).count() shouldBe 0L
@@ -73,7 +77,7 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
 
   private def remove(table: String, path: String): Unit = {
     val source = log(table)
-    val file = new Path(source.dataPath, new Path(new URI(path)))
+    val file   = new Path(source.dataPath, new Path(new URI(path)))
     file.getFileSystem(source.newDeltaHadoopConf()).delete(file, false) shouldBe true
   }
 
@@ -90,11 +94,16 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
         skipped.accepted shouldBe Vector(1L -> 1L, 3L -> 3L)
         skipped.skipped shouldBe Vector(2L -> 2L)
         skipped.insertOnly shouldBe true
-        assertChanges(skipped, "(1,'old','insert',1L),(2,'copy','insert',1L),(2,'copy','insert',1L),(4,'DELETE','insert',3L)")
+        assertChanges(
+          skipped,
+          "(1,'old','insert',1L),(2,'copy','insert',1L),(2,'copy','insert',1L),(4,'DELETE','insert',3L)"
+        )
       }
       assertChanges(plan(table, 1, 2), "(1,'old','delete',2L),(1,'new','insert',2L),(3,'mixed','insert',2L)")
-      assertChanges(plan(table, 1, 2, "cdf"),
-        "(1,'old','update_preimage',2L),(1,'new','update_postimage',2L),(3,'mixed','insert',2L)")
+      assertChanges(
+        plan(table, 1, 2, "cdf"),
+        "(1,'old','update_preimage',2L),(1,'new','update_postimage',2L),(3,'mixed','insert',2L)"
+      )
     }
 
     it("nets copied target rows out of an insert-only MERGE that rewrites files without history metrics") {
@@ -132,8 +141,8 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val table = create("props", cdf = true, dv = true)
       spark.sql(s"ALTER TABLE $table SET TBLPROPERTIES ('dsc.marker' = 'idle')")
       val source = log(table)
-      val txn = source.startTransaction(None, None)
-      val props = Map("dsc.marker" -> "appended")
+      val txn    = source.startTransaction(None, None)
+      val props  = Map("dsc.marker" -> "appended")
       txn.updateMetadata(txn.metadata.copy(configuration = txn.metadata.configuration ++ props))
       val files = txn.writeFiles(spark.sql("SELECT 1 AS id, 'visible' AS v"))
       txn.commit(txn.protocol +: files, DeltaOperations.SetTableProperties(props))
@@ -173,10 +182,22 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val table = create("scoped", partitioned = true)
       spark.sql(s"INSERT INTO $table VALUES (1,'first'),(2,'second')")
       val path = log(table).dataPath.toString
-      spark.sql("SELECT 1 AS id, 'dynamic' AS v").write.format("delta").mode("overwrite")
-        .option("partitionOverwriteMode", "dynamic").partitionBy("id").save(path)
-      spark.sql("SELECT 1 AS id, 'selective' AS v").write.format("delta").mode("overwrite")
-        .option("replaceWhere", "id IN (1,2)").partitionBy("id").save(path)
+      spark
+        .sql("SELECT 1 AS id, 'dynamic' AS v")
+        .write
+        .format("delta")
+        .mode("overwrite")
+        .option("partitionOverwriteMode", "dynamic")
+        .partitionBy("id")
+        .save(path)
+      spark
+        .sql("SELECT 1 AS id, 'selective' AS v")
+        .write
+        .format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "id IN (1,2)")
+        .partitionBy("id")
+        .save(path)
       spark.sql(s"UPDATE $table SET v = 'changed' WHERE id = 1")
       spark.sql(s"DELETE FROM $table WHERE id = 1")
       val changes = plan(table, 1, 5, skip = true)
@@ -192,8 +213,13 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
     it("keeps exact signed managed overwrites despite the skip option and a recompute tag") {
       val table = create("managed", cdf = true)
       spark.sql(s"INSERT INTO $table VALUES (1,'old')")
-      spark.sql("SELECT 2 AS id, 'new' AS v").write.format("delta").mode("overwrite")
-        .option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit).save(log(table).dataPath.toString)
+      spark
+        .sql("SELECT 2 AS id, 'new' AS v")
+        .write
+        .format("delta")
+        .mode("overwrite")
+        .option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+        .save(log(table).dataPath.toString)
       Seq("log", "cdf").foreach { mode =>
         val changes = plan(table, 1, 2, mode, skip = true, managed = true)
         changes.overwrites shouldBe empty
@@ -207,9 +233,14 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val table = create("bounded", partitioned = true)
       spark.sql(s"INSERT INTO $table VALUES (1,'old'),(2,'untouched')")
       spark.sql(s"UPDATE $table SET v = 'new' WHERE id = 1")
-      val untouched = log(table).getChanges(1L, failOnDataLoss = true).next()._2.collectFirst {
-        case f: AddFile if f.partitionValues.get("id").contains("2") => f.path
-      }.get
+      val untouched = log(table)
+        .getChanges(1L, failOnDataLoss = true)
+        .next()
+        ._2
+        .collectFirst {
+          case f: AddFile if f.partitionValues.get("id").contains("2") => f.path
+        }
+        .get
       remove(table, untouched)
       assertChanges(plan(table, 1, 2), "(1,'old','delete',2L),(1,'new','insert',2L)")
     }
@@ -232,17 +263,21 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val table = create("loss")
       spark.sql(s"INSERT INTO $table VALUES (1,'old')")
       val source = log(table)
-      intercept[IllegalArgumentException](DeltaSourceChanges.plan(source, "wrong", 0L, 1L, "log", skip = true, managed = false))
+      intercept[IllegalArgumentException](
+        DeltaSourceChanges.plan(source, "wrong", 0L, 1L, "log", skip = true, managed = false)
+      )
       intercept[IllegalArgumentException](plan(table, 0, 1, "cdf", skip = true))
       spark.sql(s"ALTER TABLE $table ADD COLUMNS (extra INT)")
       intercept[IllegalArgumentException](plan(table, 0, 2, skip = true)).getMessage should include("metadata")
       remove(table, "_delta_log/00000000000000000001.json")
       val error = intercept[Exception](plan(table, 0, 1, skip = true))
-      error.getMessage.toLowerCase(java.util.Locale.ROOT) should (include("contiguous") or include("incomplete delta log"))
+      error.getMessage.toLowerCase(java.util.Locale.ROOT) should (include("contiguous") or include(
+        "incomplete delta log"
+      ))
     }
 
     it("classifies no-mode writes and untimed deletes by file effects, not writer spelling or partition age") {
-      val table = create("external")
+      val table  = create("external")
       val source = log(table)
       def publish(version: Int, operation: String, actions: String*): Unit = {
         val info = s"""{"commitInfo":{"operation":"$operation"}}"""
@@ -250,8 +285,11 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
         source.store.write(path, Iterator(info) ++ actions.iterator, false, source.newDeltaHadoopConf())
         source.update().version shouldBe version.toLong
       }
-      def file(id: Int) = source.startTransaction(None, None)
-        .writeFiles(spark.sql(s"SELECT $id AS id, 'external' AS v")).collectFirst { case a: AddFile => a }.get
+      def file(id: Int) = source
+        .startTransaction(None, None)
+        .writeFiles(spark.sql(s"SELECT $id AS id, 'external' AS v"))
+        .collectFirst { case a: AddFile => a }
+        .get
       val first = file(1)
       publish(1, "Write", first.json)
       publish(2, "Delete", first.remove.json)

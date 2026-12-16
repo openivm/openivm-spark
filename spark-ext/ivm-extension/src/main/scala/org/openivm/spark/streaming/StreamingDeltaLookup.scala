@@ -20,7 +20,8 @@ private[streaming] final class StreamingDeltaRewrite(
     override val sqlContext: SQLContext,
     override val schema: StructType,
     plan: DeltaSourceChanges.Plan
-) extends BaseRelation with TableScan {
+) extends BaseRelation
+    with TableScan {
   override def buildScan(): RDD[Row] =
     StreamingRawDelta.inserts(plan.read(sqlContext.sparkSession)).rdd
 }
@@ -33,7 +34,8 @@ private[streaming] final class StreamingDeltaLookup(
     val tableId: String,
     val policy: DeltaSourcePolicy,
     val initialVersion: Long
-) extends BaseRelation with TableScan {
+) extends BaseRelation
+    with TableScan {
   val identity: String = s"delta-path:$path|delta:$path#$tableId"
   val subscription: String = StreamingTableDefinition.sha256(
     s"$identity\n${policy.mode}\n${policy.skip}\n${StreamingTableDefinition.schemaSignature(schema)}"
@@ -49,7 +51,11 @@ private[streaming] final class StreamingDeltaLookup(
     val snapshot = log.update()
     StreamingRawDelta.validate(snapshot, tableId, policy)
     if (!policy.skip) snapshotAt(snapshot.version).rdd
-    else retained.getOrElse(StreamingTableErrors.invalid(s"Missing retained lookup for $path")).rows(log, snapshot.version).rdd
+    else
+      retained
+        .getOrElse(StreamingTableErrors.invalid(s"Missing retained lookup for $path"))
+        .rows(log, snapshot.version)
+        .rdd
   }
 }
 
@@ -63,11 +69,14 @@ private[streaming] object StreamingDeltaLookup {
       approved: StreamingInputScope
   ): Unit = {
     val inputs = StreamingTableDefinition.lookups(plan).filter(_.policy.skip).groupBy(_.subscription)
-    if (inputs.keySet != manifest.lookupVersions.keySet || inputs.keySet != approved.projections.keySet ||
-        !manifest.inputScopeDigest.contains(approved.scope.digest))
+    if (
+      inputs.keySet != manifest.lookupVersions.keySet || inputs.keySet != approved.projections.keySet ||
+      !manifest.inputScopeDigest.contains(approved.scope.digest)
+    )
       StreamingTableErrors.invalid(s"Static Delta lookup subscriptions changed for ${target.sqlIdentifier}")
     inputs.foreach { case (key, occurrences) =>
-      val state = new Retained(occurrences.head, target, manifest.lookupVersions(key), approved, approved.projections(key))
+      val state =
+        new Retained(occurrences.head, target, manifest.lookupVersions(key), approved, approved.projections(key))
       occurrences.foreach(_.retained = Some(state))
     }
   }
@@ -85,13 +94,19 @@ private[streaming] object StreamingDeltaLookup {
       projection: RetainedProjection
   ) {
     private val spark = lookup.sqlContext.sparkSession
-    private val generation = sha256(s"${target.identity}\n${target.tableId}\n${target.deltaTableId}\n${target.dataPath}")
-    private val view = RetainedDeltaRows.streamOwner(target.identity)
+    private val generation = sha256(
+      s"${target.identity}\n${target.tableId}\n${target.deltaTableId}\n${target.dataPath}"
+    )
+    private val view         = RetainedDeltaRows.streamOwner(target.identity)
     private val storedSchema = projection.schema(lookup.schema)
-    private val shape = sha256(StreamingTableDefinition.schemaSignature(storedSchema) + "\n" + projection.filterSql.getOrElse(""))
-    private val identity = sha256(s"$view\n$generation\n${lookup.subscription}\n$base\n${approved.scope.digest}\n$shape")
+    private val shape = sha256(
+      StreamingTableDefinition.schemaSignature(storedSchema) + "\n" + projection.filterSql.getOrElse("")
+    )
+    private val identity = sha256(
+      s"$view\n$generation\n${lookup.subscription}\n$base\n${approved.scope.digest}\n$shape"
+    )
     private val file = new Path(StreamingTableMetadata.definitionPath(target).getParent, s"lookup-$identity")
-    private val fs = file.getFileSystem(spark.sessionState.newHadoopConf())
+    private val fs   = file.getFileSystem(spark.sessionState.newHadoopConf())
     private var current = {
       approved.verifyRetention(spark, target)
       OpenIvmStateSync.maybeRestore(spark)
@@ -112,7 +127,10 @@ private[streaming] object StreamingDeltaLookup {
 
     private def append(rows: DataFrame, version: Long, parent: Option[Head]): Head = {
       val clipped = projection.select(rows)
-      if (clipped.schema.fields.toSeq.map(f => f.name -> f.dataType) != storedSchema.fields.toSeq.map(f => f.name -> f.dataType))
+      if (
+        clipped.schema.fields.toSeq.map(f => f.name -> f.dataType) != storedSchema.fields.toSeq
+          .map(f => f.name -> f.dataType)
+      )
         StreamingTableErrors.invalid("Retained Delta projection differs from its approved schema")
       approved.verifyRetention(spark, target)
       val head = RetainedDeltaRows.append(clipped, view, identity, version, parent)
@@ -139,29 +157,39 @@ private[streaming] object StreamingDeltaLookup {
       val context = spark.sparkContext
       val query = Option(context.getLocalProperty("sql.streaming.queryId"))
         .getOrElse(StreamingTableErrors.invalid("Missing native lookup query ID"))
-      val batch = Option(context.getLocalProperty("streaming.sql.batchId")).map(_.toLong)
+      val batch = Option(context.getLocalProperty("streaming.sql.batchId"))
+        .map(_.toLong)
         .getOrElse(StreamingTableErrors.invalid("Missing native lookup batch ID"))
       if ((current.query.nonEmpty && query != current.query) || batch < current.batch || end < current.head.version)
         StreamingTableErrors.invalid(s"Cannot rewind a retained Delta lookup for ${lookup.path}")
       if (batch > current.batch) {
         var retired = Option.empty[Head]
-        val head = if (end == current.head.version) current.head else {
-          val changes = StreamingRawDelta.changes(log, lookup.tableId, current.head.version, end, lookup.policy, allowReset = true)
-          val accepted = StreamingRawDelta.inserts(changes.read(spark)).select(lookup.fields: _*)
-          changes.overwrites.lastOption match {
-            case None => append(accepted, end, Some(current.head))
-            case Some(reset) =>
-              val baseline = lookup.snapshotAt(reset.version)
-              retired = Some(current.head)
-              append(baseline.unionByName(accepted), end, None)
+        val head =
+          if (end == current.head.version) current.head
+          else {
+            val changes = StreamingRawDelta.changes(
+              log,
+              lookup.tableId,
+              current.head.version,
+              end,
+              lookup.policy,
+              allowReset = true
+            )
+            val accepted = StreamingRawDelta.inserts(changes.read(spark)).select(lookup.fields: _*)
+            changes.overwrites.lastOption match {
+              case None => append(accepted, end, Some(current.head))
+              case Some(reset) =>
+                val baseline = lookup.snapshotAt(reset.version)
+                retired = Some(current.head)
+                append(baseline.unionByName(accepted), end, None)
+            }
           }
-        }
         val next = Cut(query, batch, head)
         StreamingTableMetadata.writeReplacingAtomically(spark, file, encode(next))
         current = next
         retired.foreach(old => RetainedDeltaRows.retireChain(spark, view, identity, old))
       }
-      val proof = "openivm_stream_lookup_v1:" + sha256(s"$identity:$query:$batch:${current.head.digest}")
+      val proof   = "openivm_stream_lookup_v1:" + sha256(s"$identity:$query:$batch:${current.head.digest}")
       val clipped = RetainedDeltaRows.read(spark, view, current.head, identity, proof, storedSchema)
       projection.restore(clipped, lookup.schema)
     }

@@ -160,8 +160,8 @@ object RefreshEvidence extends Logging {
     val row  = json.readTree(evidence(spark, view, refreshId))
     requireReplayable(spark, meta, row)
     val sources        = row.get("sources").elements().asScala.toSeq
-    val local = meta.properties.contains(DeltaSourcePolicy.Property)
-    val bindings = if (local) Set("exact", "logical") else Set("exact", "consumed")
+    val local          = meta.properties.contains(DeltaSourcePolicy.Property)
+    val bindings       = if (local) Set("exact", "logical") else Set("exact", "consumed")
     val unboundSources = sources.filterNot(source => text(source, "binding").exists(bindings))
     require(
       unboundSources.isEmpty,
@@ -193,9 +193,9 @@ object RefreshEvidence extends Logging {
         source.get("tracked").asBoolean()
       )
     }
-    val cut = CdfCreateSnapshots.recorded(spark, recorded, meta.sourceTables, schemas, plan)
+    val cut    = CdfCreateSnapshots.recorded(spark, recorded, meta.sourceTables, schemas, plan)
     val inputs = if (!local) cut else DeltaInputs.replay(spark, meta, plan, cut, sources)
-    val rows = inputs.initialRows(spark, plan)
+    val rows   = inputs.initialRows(spark, plan)
     val replayed =
       if (clock == null || clock.isNull) rows
       else {
@@ -216,7 +216,7 @@ object RefreshEvidence extends Logging {
       rdd: org.apache.spark.rdd.RDD[_]
   ): Boolean = {
     val meta = lookup(spark, view)
-    val row = json.readTree(evidence(spark, view, refreshId))
+    val row  = json.readTree(evidence(spark, view, refreshId))
     requireReplayable(spark, meta, row)
     val entries = row.get("sources").elements().asScala.filter(n => text(n, "name").contains(source)).toVector
     rdd match {
@@ -256,8 +256,10 @@ object RefreshEvidence extends Logging {
     require(row.get("v").asInt() == Format, s"Unsupported refresh evidence format ${row.get("v")}")
     require(text(row, "query_sha256").contains(sha256(meta.querySql)), "The defining query changed since that refresh")
     if (meta.properties.contains(DeltaSourcePolicy.Property) || row.has("source_policy_sha256"))
-      require(text(row, "source_policy_sha256").exists(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains),
-        "The Delta source policy changed since that refresh")
+      require(
+        text(row, "source_policy_sha256").exists(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains),
+        "The Delta source policy changed since that refresh"
+      )
     require(
       text(row, "settings_digest").contains(sha256(FullSourceSnapshot.settings(spark))),
       "The Spark version or SQL settings differ from that refresh"

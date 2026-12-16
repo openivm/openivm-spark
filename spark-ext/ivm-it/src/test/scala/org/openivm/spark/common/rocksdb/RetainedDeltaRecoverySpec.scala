@@ -11,26 +11,28 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recovery") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.StateSyncUriKey -> new File(warehouseDir, "state-sync-remote").toURI.toString,
+    FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "state-sync-remote").toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    FeatureGate.ProfileRefreshKey -> "true",
-    FeatureGate.StrictRepairEnabledKey -> "true"
+    FeatureGate.ProfileRefreshKey        -> "true",
+    FeatureGate.StrictRepairEnabledKey   -> "true"
   )
 
-  private val hash = "20e295026e2a1f39c3916b6fa67fa374"
+  private val hash    = "20e295026e2a1f39c3916b6fa67fa374"
   private val options = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
-  private val json = new ObjectMapper()
+  private val json    = new ObjectMapper()
 
   private def create(name: String, body: String): Unit = {
-    sql(s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
-      s"REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    sql(
+      s"CREATE MATERIALIZED VIEW $name TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY INCREMENTAL STRICT AS $body"
+    ).collect()
   }
   private def guarded(name: String) =
     sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
 
   it("replays the projected accepted bag, not the raw table or MV, after vacuum and state restore") {
     val src = "rdr_history"
-    val mv = "rdr_rollup"
+    val mv  = "rdr_rollup"
     spark.sql(s"CREATE TABLE $src (k INT, v BIGINT, ignored STRING) USING DELTA")
     sql(s"INSERT INTO $src VALUES (1,3,'x'),(1,3,'x'),(2,NULL,'y')")
     create(mv, s"SELECT k, SUM(v) AS total, COUNT(*) AS n FROM $src $options GROUP BY k")
@@ -51,10 +53,16 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
       val source = json.readTree(RefreshEvidence.evidence(spark, mv, id)).get("sources").get(0)
       source.get("retained_columns").toString shouldBe """["k","v"]"""
       val replay = RefreshEvidence.expected(spark, mv, id)
-      val leaf = replay.queryExecution.analyzed.collect { case r: LogicalRDD => r }.head
+      val leaf   = replay.queryExecution.analyzed.collect { case r: LogicalRDD => r }.head
       leaf.rdd.name shouldBe source.get("retained_scan").asText()
       RefreshEvidence.verifyRetainedInput(spark, mv, id, source.get("name").asText(), leaf.rdd) shouldBe true
-      RefreshEvidence.verifyRetainedInput(spark, mv, id, source.get("name").asText(), spark.sparkContext.emptyRDD[Int]) shouldBe false
+      RefreshEvidence.verifyRetainedInput(
+        spark,
+        mv,
+        id,
+        source.get("name").asText(),
+        spark.sparkContext.emptyRDD[Int]
+      ) shouldBe false
       val actual = RefreshEvidence.actual(spark, mv, id)
       actual.exceptAll(replay).count() shouldBe 0L
       replay.exceptAll(actual).count() shouldBe 0L
@@ -66,15 +74,17 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
 
   it("recovers exactly the interrupted transaction without replaying its rows or consuming later commits") {
     val src = "rdr_publish"
-    val mv = "rdr_resume"
+    val mv  = "rdr_resume"
     spark.sql(s"CREATE TABLE $src (k INT) USING DELTA")
     sql(s"INSERT INTO $src VALUES (1)")
     create(mv, s"SELECT k FROM $src $options")
     val initial = MvCatalog.lookup(spark, TableIdentifier(mv)).get
-    val source = initial.sourceTables.head
+    val source  = initial.sourceTables.head
     sql(s"INSERT INTO $src VALUES (2),(2)")
     val failed = intercept[IllegalStateException] {
-      CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("injected publication failure")) {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(
+        throw new IllegalStateException("injected publication failure")
+      ) {
         guarded(mv)
       }
     }
@@ -97,7 +107,7 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
 
   it("pins an accepted end before the next append and refuses settings drift even on an overwrite") {
     val src = "rdr_cut_src"
-    val mv = "rdr_cut_mv"
+    val mv  = "rdr_cut_mv"
     spark.sql(s"CREATE TABLE $src (id INT) USING DELTA")
     sql(s"INSERT INTO $src VALUES (1)")
     create(mv, s"SELECT id FROM $src $options")
@@ -109,7 +119,7 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
     guarded(mv)
     assertMvCorrect(mv, s"SELECT id FROM $src")
     sql(s"INSERT OVERWRITE TABLE $src VALUES (4)")
-    val key = "spark.sql.session.timeZone"
+    val key  = "spark.sql.session.timeZone"
     val zone = spark.conf.get(key)
     spark.conf.set(key, if (zone == "America/New_York") "UTC" else "America/New_York")
     try intercept[IllegalArgumentException](guarded(mv)).getMessage should include("settings changed")

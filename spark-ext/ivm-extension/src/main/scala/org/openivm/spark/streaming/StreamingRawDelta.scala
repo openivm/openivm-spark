@@ -18,11 +18,11 @@ import org.openivm.spark.common.{DeltaSourceChanges, DeltaSourcePolicy}
 import java.util.Locale
 
 private[streaming] object StreamingRawDelta {
-  val Mode    = "changefeedmode"
-  val Skip    = "skipchangecommits"
-  val TableId = "openivm.rawdeltatableid"
+  val Mode             = "changefeedmode"
+  val Skip             = "skipchangecommits"
+  val TableId          = "openivm.rawdeltatableid"
   val Provider: String = classOf[StreamingRawDeltaProvider].getName
-  val FeedColumns = Set("_change_type", "_commit_timestamp", "_commit_version")
+  val FeedColumns      = Set("_change_type", "_commit_timestamp", "_commit_version")
 
   private val EngineKeys = Set(Mode, Skip)
   private val ReaderKeys = Set("startingversion", "startingtimestamp", "maxfilespertrigger", "maxbytespertrigger")
@@ -40,7 +40,9 @@ private[streaming] object StreamingRawDelta {
     else {
       val extra = keys -- EngineKeys -- (if (streaming) ReaderKeys else Set.empty[String])
       if (extra.nonEmpty)
-        StreamingTableErrors.invalid(s"Unsupported reader options with changeFeedMode: ${extra.toSeq.sorted.mkString(", ")}")
+        StreamingTableErrors.invalid(
+          s"Unsupported reader options with changeFeedMode: ${extra.toSeq.sorted.mkString(", ")}"
+        )
       Some(policy(options))
     }
   }
@@ -56,9 +58,13 @@ private[streaming] object StreamingRawDelta {
       StreamingTableErrors.invalid("Raw Delta source identity changed; cannot reuse a streaming checkpoint")
     if (snapshot.schema.fieldNames.exists(name => FeedColumns.contains(name.toLowerCase(Locale.ROOT))))
       StreamingTableErrors.invalid("Raw Delta source schema conflicts with change metadata")
-    if (policy.mode == "cdf" &&
-        !snapshot.metadata.configuration.get("delta.enableChangeDataFeed").exists(_.equalsIgnoreCase("true")))
-      StreamingTableErrors.invalid("changeFeedMode='cdf' requires delta.enableChangeDataFeed=true on the raw Delta source")
+    if (
+      policy.mode == "cdf" &&
+      !snapshot.metadata.configuration.get("delta.enableChangeDataFeed").exists(_.equalsIgnoreCase("true"))
+    )
+      StreamingTableErrors.invalid(
+        "changeFeedMode='cdf' requires delta.enableChangeDataFeed=true on the raw Delta source"
+      )
   }
 
   def requireRaw(spark: SparkSession, path: String, id: String): Unit = {
@@ -66,7 +72,9 @@ private[streaming] object StreamingRawDelta {
     if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles)
       StreamingTableErrors.invalid("Raw Delta subscriptions require strict file reads")
     if (DeltaSourcePolicy.isManaged(spark, path, id))
-      StreamingTableErrors.invalid("changeFeedMode applies only to raw Delta sources, not managed MV or streaming tables")
+      StreamingTableErrors.invalid(
+        "changeFeedMode applies only to raw Delta sources, not managed MV or streaming tables"
+      )
   }
 
   def inserts(rows: DataFrame): DataFrame = {
@@ -76,7 +84,8 @@ private[streaming] object StreamingRawDelta {
   }
 
   def snapshotAt(spark: SparkSession, path: String, id: String, version: Long): DataFrame = {
-    val pinned = spark.read.format("delta")
+    val pinned = spark.read
+      .format("delta")
       .option("ignoreMissingFiles", "false")
       .option("ignoreCorruptFiles", "false")
       .option("versionAsOf", version)
@@ -158,13 +167,15 @@ private final class StreamingRawDeltaSource(
     policy: DeltaSourcePolicy,
     id: String,
     resetOwner: Option[String]
-) extends Source with SupportsTriggerAvailableNow {
+) extends Source
+    with SupportsTriggerAvailableNow {
   override def schema: StructType =
-    if (policy.mode == "cdf") StructType(reader.schema.fields.filterNot(field => StreamingRawDelta.FeedColumns(field.name)))
+    if (policy.mode == "cdf")
+      StructType(reader.schema.fields.filterNot(field => StreamingRawDelta.FeedColumns(field.name)))
     else reader.schema
 
-  override def getOffset: Option[Offset] = reader.getOffset
-  override def getDefaultReadLimit(): ReadLimit = reader.getDefaultReadLimit
+  override def getOffset: Option[Offset]             = reader.getOffset
+  override def getDefaultReadLimit(): ReadLimit      = reader.getDefaultReadLimit
   override def prepareForTriggerAvailableNow(): Unit = reader.prepareForTriggerAvailableNow()
   override def latestOffset(start: ReadOffset, limit: ReadLimit): ReadOffset = {
     val proposed = reader.latestOffset(start, limit)
@@ -176,12 +187,13 @@ private final class StreamingRawDeltaSource(
       proposed
     else {
       val version = offset.reservoirVersion
-      val cut = DeltaSourceChanges.plan(reader.deltaLog, id, version - 1L, version, policy.mode, policy.skip, managed = false)
+      val cut =
+        DeltaSourceChanges.plan(reader.deltaLog, id, version - 1L, version, policy.mode, policy.skip, managed = false)
       if (cut.overwrites.nonEmpty) before(version + 1L) else proposed
     }
   }
   override def commit(end: Offset): Unit = reader.commit(end)
-  override def stop(): Unit = reader.stop()
+  override def stop(): Unit              = reader.stop()
 
   private def before(v: Long): DeltaSourceOffset = DeltaSourceOffset(id, v, DeltaSourceOffset.BASE_INDEX, false)
 
@@ -202,14 +214,20 @@ private final class StreamingRawDeltaSource(
     first.filter(_ <= last).filterNot(_ => from.contains(to) || to.isInitialSnapshot) match {
       case None => nativeBatch(start, end)
       case Some(version) =>
-        val plan = StreamingRawDelta.changes(reader.deltaLog, id, version - 1L, last, policy, allowReset = resetOwner.nonEmpty)
+        val plan =
+          StreamingRawDelta.changes(reader.deltaLog, id, version - 1L, last, policy, allowReset = resetOwner.nonEmpty)
         if (plan.overwrites.nonEmpty) {
-          val reset = plan.overwrites.last
+          val reset  = plan.overwrites.last
           val resume = before(reset.version + 1L)
           if (to.compareTo(resume) < 0)
             StreamingTableErrors.invalid("Cannot replay a partial whole-source overwrite as a complete snapshot")
           val scan = new StreamingDeltaReset.SnapshotInput(
-            reader.spark.sqlContext, schema, resetOwner.get, reader.deltaLog.dataPath.toString, id, reset.version
+            reader.spark.sqlContext,
+            schema,
+            resetOwner.get,
+            reader.deltaLog.dataPath.toString,
+            id,
+            reset.version
           )
           val baseline = StreamingDatasetAccess.ofRows(reader.spark, LogicalRelation(scan, isStreaming = true))
           return if (to == resume) baseline else baseline.unionByName(getBatch(Some(resume), end))
@@ -229,13 +247,13 @@ private final class StreamingRawDeltaSource(
           val remainder = from.filter(_.isInitialSnapshot).map(_ => nativeBatch(start, before(version)))
           val batches = plan.accepted.flatMap { case (lo, hi) =>
             val parts = Vector.newBuilder[DataFrame]
-            var next = lo
+            var next  = lo
             rewritten.filter(v => v >= lo && v <= hi).foreach { v =>
               if (next < v) parts += range(next, v - 1L)
               // A rewrite is indivisible. Only the first admitted file of that commit emits its bag delta.
               if (!from.exists(o => o.reservoirVersion == v && o.index >= 0L)) {
                 val change = StreamingRawDelta.changes(reader.deltaLog, id, v - 1L, v, policy)
-                val scan = new StreamingDeltaRewrite(reader.spark.sqlContext, schema, change)
+                val scan   = new StreamingDeltaRewrite(reader.spark.sqlContext, schema, change)
                 parts += StreamingDatasetAccess.ofRows(reader.spark, LogicalRelation(scan, isStreaming = true))
               }
               next = v + 1L

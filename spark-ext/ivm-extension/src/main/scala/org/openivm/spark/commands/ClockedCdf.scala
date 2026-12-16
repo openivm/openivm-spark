@@ -233,9 +233,11 @@ private[commands] object ClockedCdf {
           .orElse(CalendarKeyed.static(spark, analyzed, sources, instant))
           .orElse {
             if (!sourceLocal) None
-            else CalendarProjection.plan(spark, analyzed, sources, now, static = true)
-              .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now, direct = true))
-              .orElse(CalendarKeyed.sourceKeys(spark, analyzed, sources, now))
+            else
+              CalendarProjection
+                .plan(spark, analyzed, sources, now, static = true)
+                .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now, direct = true))
+                .orElse(CalendarKeyed.sourceKeys(spark, analyzed, sources, now))
           }
       else None
     if ((!timed && keyed.isEmpty) || SparkTimeTravelSql.hasSnapshotPin(sql)) return None

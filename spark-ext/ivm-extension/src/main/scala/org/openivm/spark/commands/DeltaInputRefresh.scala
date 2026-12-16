@@ -17,11 +17,11 @@ private[commands] object DeltaInputRefresh {
   import DeltaSourcePolicy.Property
   import MvCommandHelper.metaName
 
-  private val json = new ObjectMapper()
-  private val TxnId = "spark.databricks.delta.write.txnAppId"
+  private val json       = new ObjectMapper()
+  private val TxnId      = "spark.databricks.delta.write.txnAppId"
   private val TxnVersion = "spark.databricks.delta.write.txnVersion"
-  private val Reset = "whole_source_overwrite"
-  private val Repair = "correctness_repair_executed"
+  private val Reset      = "whole_source_overwrite"
+  private val Repair     = "correctness_repair_executed"
 
   final case class Result(
       meta: MvMetadata,
@@ -38,7 +38,7 @@ private[commands] object DeltaInputRefresh {
     log.getChanges(version, failOnDataLoss = true).take(1).exists { case (v, actions) =>
       v == version && actions.exists {
         case txn: SetTransaction => txn.appId == transaction(intent) && txn.version == 0L
-        case _ => false
+        case _                   => false
       }
     }
 
@@ -48,18 +48,37 @@ private[commands] object DeltaInputRefresh {
   def publishInterceptCascade(spark: SparkSession, previous: MvMetadata, next: MvMetadata): Unit = {
     import MvCommandHelper.qualifiedSourceKey
     val target = qualifiedSourceKey(spark, metaName(next.name))
-    val consumers = MvCatalog.list(spark)
+    val consumers = MvCatalog
+      .list(spark)
       .filterNot(m => m.refreshPolicy == RefreshPolicy.Full || m.properties.contains(Property))
-      .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target)).distinct
+      .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
+      .distinct
     val tableId = next.properties(MvMetadata.TargetDeltaTableIdKey)
-    lazy val changes = DeltaSourceChanges.plan(DeltaLog.forTable(spark, new Path(next.location)), tableId,
-      previous.lastVersion, next.lastVersion, "cdf", skip = false, managed = true).read(spark)
+    lazy val changes = DeltaSourceChanges
+      .plan(
+        DeltaLog.forTable(spark, new Path(next.location)),
+        tableId,
+        previous.lastVersion,
+        next.lastVersion,
+        "cdf",
+        skip = false,
+        managed = true
+      )
+      .read(spark)
     consumers.foreach { source =>
-      SourceChangeLedger.publishCascade(spark, source, SourceLedgerEntry(tableId, next.lastVersion), {
-        val rows = MvProjectionSource.project(changes, spark.table(source).schema, Seq("_change_type"),
-          MvProjectionSource.outputNames(spark, source))
-        rows.withColumn(CdfChangePropagation.SignColumn, NetProjection.changeWeight).drop("_change_type")
-      })
+      SourceChangeLedger.publishCascade(
+        spark,
+        source,
+        SourceLedgerEntry(tableId, next.lastVersion), {
+          val rows = MvProjectionSource.project(
+            changes,
+            spark.table(source).schema,
+            Seq("_change_type"),
+            MvProjectionSource.outputNames(spark, source)
+          )
+          rows.withColumn(CdfChangePropagation.SignColumn, NetProjection.changeWeight).drop("_change_type")
+        }
+      )
     }
   }
 
@@ -75,7 +94,7 @@ private[commands] object DeltaInputRefresh {
     val intervals = cut.sources.flatMap { s =>
       val start = meta.changeWatermarks(s.name) match {
         case ChangeWatermark.DeltaVersion(v) => v
-        case _ => throw new IllegalStateException(s"Missing Delta version for ${s.name}")
+        case _                               => throw new IllegalStateException(s"Missing Delta version for ${s.name}")
       }
       require(start <= s.version, "Delta input moved backwards")
       if (s.version == start) None else Some(CdfChangeBatch(s.name, start, s.version))
@@ -95,29 +114,36 @@ private[commands] object DeltaInputRefresh {
       profile: RefreshProfile,
       expectedScope: Option[String]
   ): Result = {
-    val view = metaName(meta.name)
+    val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     require(sources == meta.sourceTables, "Delta input lineage changed")
-    val upstream = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, MvCatalog.list(spark))
+    val upstream    = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, MvCatalog.list(spark))
     val fingerprint = MvCatalog.schemaFingerprint(schemas, upstream.map { case (s, m) => s -> MvCatalog.mvIdentity(m) })
     require(meta.sourceSchemaFingerprint == fingerprint, "Delta input schema or upstream definition changed")
-    val program = DeltaInputs.program(spark, meta.querySql, query, sources)
+    val program  = DeltaInputs.program(spark, meta.querySql, query, sources)
     val previous = program.previous(meta.properties)
-    val target = DeltaLog.forTable(spark, new Path(meta.location))
+    val target   = DeltaLog.forTable(spark, new Path(meta.location))
     val snapshot = target.update()
-    val tableId = snapshot.metadata.id
-    require(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId) &&
-      snapshot.metadata.configuration.get(Property).exists(saved =>
-        DeltaInputs.definition(Map(Property -> saved)) == DeltaInputs.definition(meta.properties)) &&
-      CdfChangePropagation.logHasCdf(target) && meta.refreshType == program.plan.refreshType &&
-      snapshot.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq == program.plan.frozen.output.map(a => a.name -> a.dataType),
-      "Delta subscription target or maintenance plan changed")
+    val tableId  = snapshot.metadata.id
+    require(
+      meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(tableId) &&
+        snapshot.metadata.configuration
+          .get(Property)
+          .exists(saved => DeltaInputs.definition(Map(Property -> saved)) == DeltaInputs.definition(meta.properties)) &&
+        CdfChangePropagation.logHasCdf(target) && meta.refreshType == program.plan.refreshType &&
+        snapshot.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq == program.plan.frozen.output.map(a =>
+          a.name -> a.dataType
+        ),
+      "Delta subscription target or maintenance plan changed"
+    )
     val positions = meta.changeWatermarks
-    val consumed = CdfWatermarkCatalog.getAll(spark, view, sources)
-    require(consumed.forall { case (s, v) => positions.get(s).contains(ChangeWatermark.DeltaVersion(v)) },
-      "Delta input watermark and MV state disagree")
+    val consumed  = CdfWatermarkCatalog.getAll(spark, view, sources)
+    require(
+      consumed.forall { case (s, v) => positions.get(s).contains(ChangeWatermark.DeltaVersion(v)) },
+      "Delta input watermark and MV state disagree"
+    )
     val pinned = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen)
-    val scope = DeltaInputs.currentScope(spark, meta, query, pinned)
+    val scope  = DeltaInputs.currentScope(spark, meta, query, pinned)
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))
     val base = snapshot.version
     DeltaInputPlan.publication(expectedScope, meta).foreach { case (outcome, reason) =>
@@ -128,39 +154,67 @@ private[commands] object DeltaInputRefresh {
     if (lag.nonEmpty) {
       // A late state-sync restore or an external write is not a reason to rebuild.
       // Complete only our own single Delta transaction with its exact staged cut.
-      val intent = RetainedDeltaRows.pending(spark, view).getOrElse(
-        throw new IllegalStateException(s"Unproven Delta input state lag for $view"))
+      val intent = RetainedDeltaRows
+        .pending(spark, view)
+        .getOrElse(throw new IllegalStateException(s"Unproven Delta input state lag for $view"))
       val pending = json.readTree(intent)
-      require(pending.path("table").asText() == tableId && pending.path("before").asText() == before(meta) &&
-        pending.path("base").asLong(-1L) == base - 1L && lag.exists(_.liveVersion == base) &&
-        committed(target, base, intent), s"Unproven Delta input publication for $view")
-      val encoded = pending.get("cut").asText()
+      require(
+        pending.path("table").asText() == tableId && pending.path("before").asText() == before(meta) &&
+          pending.path("base").asLong(-1L) == base - 1L && lag.exists(_.liveVersion == base) &&
+          committed(target, base, intent),
+        s"Unproven Delta input publication for $view"
+      )
+      val encoded  = pending.get("cut").asText()
       val restored = DeltaInputs.recorded(spark, view, query, pinned, encoded, scope.digest)
-      val clock = pending.get("clock").asText()
+      val clock    = pending.get("clock").asText()
       program.previous(Map(ClockedCdf.Property -> clock))
       val reason = pending.get("reason").asText()
-      return result(meta, restored, base, encoded, clock,
-        if (reason == Reset) Repair else "incremental_executed", Some(reason))
+      return result(
+        meta,
+        restored,
+        base,
+        encoded,
+        clock,
+        if (reason == Reset) Repair else "incremental_executed",
+        Some(reason)
+      )
     }
-    require(base == meta.lastVersion || DeltaCommitClassifier.rowsUnchangedSince(spark, meta.location, meta.lastVersion),
-      "Delta subscription target advanced during refresh")
+    require(
+      base == meta.lastVersion || DeltaCommitClassifier.rowsUnchangedSince(spark, meta.location, meta.lastVersion),
+      "Delta subscription target advanced during refresh"
+    )
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     val cut = profile.timeStep("delta_input_cut") {
       DeltaInputs.collect(spark, meta, query, pinned, previousMicros)
     }
     val current = meta.copy(lastVersion = base)
-    val clock = program.state(ClockedCdf.Property)
+    val clock   = program.state(ClockedCdf.Property)
     val instruction =
       if (cut.overwrite) {
         val rows = cut.pinned.initialRows(spark, program.plan.frozen)
-        ClockedCdf.Update(Reset, () =>
-          rows.write.format("delta").mode("overwrite").option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
-            .save(meta.location))
+        ClockedCdf.Update(
+          Reset,
+          () =>
+            rows.write
+              .format("delta")
+              .mode("overwrite")
+              .option("userMetadata", DeltaCommitClassifier.FullRecomputeCdfCommit)
+              .save(meta.location)
+        )
       } else {
-        val inputs = ClockedCdf.Inputs(spark, current, previous, cut.pinned, cut.active,
-          b => cut.feeds(b.baseTable), cut.insertOnly, _ => false)
-        program.changes(inputs).getOrElse(
-          throw new IllegalStateException(s"No proven incremental plan for Delta subscription $view"))
+        val inputs = ClockedCdf.Inputs(
+          spark,
+          current,
+          previous,
+          cut.pinned,
+          cut.active,
+          b => cut.feeds(b.baseTable),
+          cut.insertOnly,
+          _ => false
+        )
+        program
+          .changes(inputs)
+          .getOrElse(throw new IllegalStateException(s"No proven incremental plan for Delta subscription $view"))
       }
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)
@@ -171,9 +225,16 @@ private[commands] object DeltaInputRefresh {
           else "noop_fast_exit" -> Some(if (cut.skipped) "skip_change_commits" else "maintenance_only")
         result(meta, cut.pinned, base, cut.encoded, clock, outcome, reason)
       case update: ClockedCdf.Update =>
-        val intent = json.writeValueAsString(json.createObjectNode()
-          .put("table", tableId).put("before", before(meta)).put("base", base)
-          .put("cut", cut.encoded).put("clock", clock).put("reason", update.step))
+        val intent = json.writeValueAsString(
+          json
+            .createObjectNode()
+            .put("table", tableId)
+            .put("before", before(meta))
+            .put("base", base)
+            .put("cut", cut.encoded)
+            .put("clock", clock)
+            .put("reason", update.step)
+        )
         RetainedDeltaRows.prepare(spark, view, intent)
         require(target.update().version == base, "Delta subscription target changed before write")
         profile.timeStep(update.step) {
@@ -185,13 +246,16 @@ private[commands] object DeltaInputRefresh {
         }
         CommandConcurrencyInjection.maybePauseBeforeRefreshFinalize()
         val after = target.update()
-        require(after.metadata.id == tableId && (after.version == base ||
-          (after.version == base + 1 && committed(target, after.version, intent))),
-          "Delta subscription write has no unique transaction proof")
+        require(
+          after.metadata.id == tableId && (after.version == base ||
+            (after.version == base + 1 && committed(target, after.version, intent))),
+          "Delta subscription write has no unique transaction proof"
+        )
         cut.pinned.verify(spark)
         val (outcome, reason) =
           if (cut.overwrite) Repair -> Some(Reset)
-          else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous)) "cdf_net_zero_skip" -> None
+          else if (after.version == base && cut.active.nonEmpty && program.plan.unchanged(previous))
+            "cdf_net_zero_skip"       -> None
           else "incremental_executed" -> Some(update.step)
         result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason)
     }

@@ -21,7 +21,13 @@ import scala.util.Try
 private[commands] object ScalarCountProduct {
   private final case class Field(source: String, ordinal: Int)
 
-  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant, direct: Boolean = false): Option[ClockedCdf.Plan] = Try {
+  def plan(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      now: Instant,
+      direct: Boolean = false
+  ): Option[ClockedCdf.Plan] = Try {
     require(sources.size > 1 || direct)
     val root = InlineCTE(alwaysInline = true)(query)
     require(direct || root.exists { case j: Join => j.joinType == Cross; case _ => false })
@@ -62,9 +68,9 @@ private[commands] object ScalarCountProduct {
   }.toOption
 
   private final case class ProductPlan(frozen: LogicalPlan, fields: Map[ExprId, Field]) extends ClockedCdf.Plan {
-    val reason          = "scalar_count_product"
-    val refreshType     = RefreshTypeCode.GroupRecompute
-    val refreshTypeName = "GROUP_RECOMPUTE"
+    val reason                                         = "scalar_count_product"
+    val refreshType                                    = RefreshTypeCode.GroupRecompute
+    val refreshTypeName                                = "GROUP_RECOMPUTE"
     override def unchanged(previous: Instant): Boolean = frozen.isInstanceOf[Aggregate]
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = {

@@ -74,10 +74,12 @@ private[streaming] object StreamingViewResolver {
             if policy.isEmpty && Option(error.getMessage).exists(_.contains("[TABLE_OR_VIEW_NOT_FOUND]")) =>
           return relation
       }
-    if (policy.isEmpty && !batch.exists(_.isInstanceOf[View]) && !spark.catalog
-          .getTable(StreamingTableMetadata.quoteMultipart(relation.multipartIdentifier))
-          .tableType
-          .equalsIgnoreCase("VIEW")) return relation
+    if (
+      policy.isEmpty && !batch.exists(_.isInstanceOf[View]) && !spark.catalog
+        .getTable(StreamingTableMetadata.quoteMultipart(relation.multipartIdentifier))
+        .tableType
+        .equalsIgnoreCase("VIEW")
+    ) return relation
 
     val name = relation.multipartIdentifier.mkString(".")
     if (batch.exists(_.expressions.exists(SubqueryExpression.hasSubquery)))
@@ -193,10 +195,13 @@ private[streaming] object StreamingViewResolver {
             .format(StreamingRawDelta.Provider)
             .options(settings.updated(StreamingRawDelta.TableId, id))
             .load(path)
-            .queryExecution.analyzed
+            .queryExecution
+            .analyzed
         } else {
           val qualified = StreamingTableMetadata.normalizePath(spark, log.dataPath)
-          LogicalRelation(new StreamingDeltaLookup(spark.sqlContext, batch.schema, qualified, id, raw, snapshot.version))
+          LogicalRelation(
+            new StreamingDeltaLookup(spark.sqlContext, batch.schema, qualified, id, raw, snapshot.version)
+          )
         }
     }
     if (

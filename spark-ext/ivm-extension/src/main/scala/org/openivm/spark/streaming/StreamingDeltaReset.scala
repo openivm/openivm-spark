@@ -22,7 +22,9 @@ private[streaming] object StreamingDeltaReset {
   val Owner = "openivm.rawresetowner"
 
   def generation(target: StreamingTableTarget): String =
-    StreamingTableDefinition.sha256(s"${target.identity}\n${target.tableId}\n${target.deltaTableId}\n${target.dataPath}")
+    StreamingTableDefinition.sha256(
+      s"${target.identity}\n${target.tableId}\n${target.deltaTableId}\n${target.dataPath}"
+    )
 
   /** Only one driver may own the entire result. In particular no aggregate, watermark, union,
     * or stream-stream join state can be reconstructed from a single replacement snapshot.
@@ -32,11 +34,11 @@ private[streaming] object StreamingDeltaReset {
       case _: Project | _: Filter | _: SubqueryAlias | _: View => eligible(plan.children.head)
       case join: Join if !join.right.isStreaming =>
         (join.joinType == Inner || join.joinType == LeftOuter || join.joinType == LeftSemi || join.joinType == LeftAnti) &&
-          eligible(join.left)
+        eligible(join.left)
       case leaf =>
         StreamingPlanCompatibility.extract(leaf).exists {
           case input: CompatibleV1StreamingRelation => input.dataSource.className == StreamingRawDelta.Provider
-          case _ => false
+          case _                                    => false
         }
     })
 
@@ -44,7 +46,13 @@ private[streaming] object StreamingDeltaReset {
     if (runtime.trigger != "availablenow" || runtime.outputMode != "append") return None
     val plan = InlineCTE(alwaysInline = true)(frame.queryExecution.analyzed)
     if (!eligible(plan)) None
-    else Some(StreamingDatasetAccess.ofRows(frame.sparkSession, StreamingPlanCompatibility.enableReset(plan, generation(target))))
+    else
+      Some(
+        StreamingDatasetAccess.ofRows(
+          frame.sparkSession,
+          StreamingPlanCompatibility.enableReset(plan, generation(target))
+        )
+      )
   }
 
   /** A reset stays visible as a physical leaf in the analyzed batch even for a zero-row result.
@@ -57,7 +65,8 @@ private[streaming] object StreamingDeltaReset {
       path: String,
       id: String,
       version: Long
-  ) extends BaseRelation with TableScan {
+  ) extends BaseRelation
+      with TableScan {
     override def buildScan(): RDD[Row] = {
       val columns = schema.fieldNames.toSeq.map(name => col(s"`${name.replace("`", "``")}`"))
       StreamingRawDelta.snapshotAt(sqlContext.sparkSession, path, id, version).select(columns: _*).rdd
@@ -65,17 +74,19 @@ private[streaming] object StreamingDeltaReset {
   }
 
   def verifyOutput(spark: SparkSession, path: String, expected: String, batch: Long): Unit = {
-    val log = DeltaLog.forTable(spark, new Path(path))
-    val snapshot = log.update()
-    val options = snapshot.metadata.configuration
-    val root = StreamingTableMetadata.normalizePath(spark, log.dataPath)
-    val owner = options(StreamingTableMetadata.TargetIdentityMarkerKey)
-    val tableId = options(StreamingTableMetadata.TableIdMarkerKey)
+    val log        = DeltaLog.forTable(spark, new Path(path))
+    val snapshot   = log.update()
+    val options    = snapshot.metadata.configuration
+    val root       = StreamingTableMetadata.normalizePath(spark, log.dataPath)
+    val owner      = options(StreamingTableMetadata.TargetIdentityMarkerKey)
+    val tableId    = options(StreamingTableMetadata.TableIdMarkerKey)
     val generation = StreamingTableDefinition.sha256(s"$owner\n$tableId\n${snapshot.metadata.id}\n$root")
-    if (generation != expected ||
-        !options.get(StreamingTableMetadata.OwnerMarkerKey).contains(StreamingTableMetadata.OwnerMarkerValue) ||
-        !options.get(StreamingTableMetadata.DeltaIdMarkerKey).contains(snapshot.metadata.id) ||
-        !options.get(StreamingTableMetadata.TargetPathMarkerKey).contains(root))
+    if (
+      generation != expected ||
+      !options.get(StreamingTableMetadata.OwnerMarkerKey).contains(StreamingTableMetadata.OwnerMarkerValue) ||
+      !options.get(StreamingTableMetadata.DeltaIdMarkerKey).contains(snapshot.metadata.id) ||
+      !options.get(StreamingTableMetadata.TargetPathMarkerKey).contains(root)
+    )
       StreamingTableErrors.invalid("Cannot replace an unverified streaming target generation")
 
     val query = Option(spark.sparkContext.getLocalProperty("sql.streaming.queryId"))
@@ -83,13 +94,13 @@ private[streaming] object StreamingDeltaReset {
     var next = 0L
     log.getChanges(0L, failOnDataLoss = true).takeWhile(_._1 <= snapshot.version).foreach { case (version, actions) =>
       val changed = actions.exists {
-        case file: AddFile => file.dataChange
+        case file: AddFile    => file.dataChange
         case file: RemoveFile => file.dataChange
-        case _ => false
+        case _                => false
       }
       val owned = actions.exists {
         case txn: SetTransaction => txn.appId == query && txn.version <= batch
-        case _ => false
+        case _                   => false
       }
       if (version != next || (changed && !owned))
         StreamingTableErrors.invalid("Refusing to replace streaming history not owned by this query")
@@ -110,10 +121,10 @@ final class StreamingDeltaResetSink extends StreamSinkProvider {
       partitionColumns: Seq[String],
       outputMode: OutputMode
   ): Sink = {
-    val owner = parameters(StreamingDeltaReset.Owner)
+    val owner   = parameters(StreamingDeltaReset.Owner)
     val options = parameters - StreamingDeltaReset.Owner
-    val delta = new DeltaDataSource()
-    val append = delta.createSink(sqlContext, options, partitionColumns, outputMode)
+    val delta   = new DeltaDataSource()
+    val append  = delta.createSink(sqlContext, options, partitionColumns, outputMode)
     new Sink {
       override def addBatch(batchId: Long, data: DataFrame): Unit = {
         val replacements = data.queryExecution.analyzed.collect {

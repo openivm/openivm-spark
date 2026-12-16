@@ -13,14 +13,14 @@ import scala.jdk.CollectionConverters._
 
 class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    DeltaInputPlan.RequireScope -> "true",
+    DeltaInputPlan.RequireScope          -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    FeatureGate.ProfileRefreshKey -> "true"
+    FeatureGate.ProfileRefreshKey        -> "true"
   )
 
-  private val json = new ObjectMapper()
+  private val json    = new ObjectMapper()
   private val options = "WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
-  private val hash = "0123456789abcdef0123456789abcdef"
+  private val hash    = "0123456789abcdef0123456789abcdef"
 
   private def inspect(statement: String): JsonNode = json.readTree(DeltaInputPlan.explain(spark, statement))
 
@@ -29,22 +29,25 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
 
   private def authorized[A](statement: String)(run: => A): A = {
     val id = bind(statement, inspect(statement))
-    try run finally DeltaInputPlan.release(spark, id)
+    try run
+    finally DeltaInputPlan.release(spark, id)
   }
 
   it("checks decorated SQL and session at execution, pruning through a star view without freezing a rolling filter") {
-    val src = "dip_raw"
+    val src  = "dip_raw"
     val view = "dip_visible"
-    val mv = "dip_projection"
+    val mv   = "dip_projection"
     spark.sql(s"CREATE TABLE $src (id INT, region STRING, observed DATE, ignored STRING) USING DELTA")
-    sql(s"INSERT INTO $src VALUES (1,'east',current_date(),'x'),(2,'west',current_date(),'y')," +
-      "(3,'east',DATE'1999-01-01','z')")
+    sql(
+      s"INSERT INTO $src VALUES (1,'east',current_date(),'x'),(2,'west',current_date(),'y')," +
+        "(3,'east',DATE'1999-01-01','z')"
+    )
     sql(s"CREATE VIEW $view AS SELECT * FROM $src WHERE region='east'")
     val create = s"/* batch:1 */ CREATE MATERIALIZED VIEW IF NOT EXISTS $mv " +
       s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS " +
       s"SELECT v.id FROM $view $options v WHERE v.observed >= date_sub(current_date(),2)"
     val inspected = inspect(create)
-    val input = inspected.get("sources").get(0)
+    val input     = inspected.get("sources").get(0)
     inspected.get("statement_sha256").asText() shouldBe RewriteLineage.sha256Utf8(create)
     input.get("retained_columns").elements().asScala.map(_.asText()).toSet shouldBe Set("id", "region", "observed")
     val filter = input.get("static_filter_sql").asText()
@@ -56,15 +59,17 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     intercept[IllegalArgumentException](spark.sql(create))
     Files.exists(state) shouldBe false
     val ticket = bind(create, inspected)
-    val pool = Executors.newSingleThreadExecutor()
+    val pool   = Executors.newSingleThreadExecutor()
     try {
       intercept[IllegalArgumentException](spark.sql(create.replace("batch:1", "batch:2")))
       intercept[IllegalArgumentException](spark.newSession().sql(create))
       intercept[IllegalArgumentException](bind(create, inspect(create)))
       sql(s"INSERT INTO $src VALUES (4,'east',current_date(),'new')")
-      pool.submit(new Callable[Unit] {
-        override def call(): Unit = { spark.sql(create).collect(); () }
-      }).get(60, TimeUnit.SECONDS)
+      pool
+        .submit(new Callable[Unit] {
+          override def call(): Unit = { spark.sql(create).collect(); () }
+        })
+        .get(60, TimeUnit.SECONDS)
       intercept[IllegalArgumentException](spark.sql(create))
     } finally {
       pool.shutdownNow()
@@ -79,8 +84,8 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     val id = authorized(refresh)(spark.sql(refresh).head().getString(4))
     assertMvCorrect(mv, "SELECT * FROM VALUES (1),(4),(6) AS t(id)")
     val reference = RefreshEvidence.expected(spark, mv, id)
-    val leaf = reference.queryExecution.analyzed.collect { case r: LogicalRDD => r }.head
-    val stored = StreamingDatasetAccess.ofRows(spark, leaf)
+    val leaf      = reference.queryExecution.analyzed.collect { case r: LogicalRDD => r }.head
+    val stored    = StreamingDatasetAccess.ofRows(spark, leaf)
     stored.columns.toSet shouldBe Set("id", "region", "observed")
     val expected = spark.sql(s"SELECT id,region,observed FROM $src WHERE region='east'")
     stored.exceptAll(expected).count() shouldBe 0L
@@ -89,8 +94,8 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
 
   it("rejects a changed view, non-append race and stale approval before any retained state is written") {
     val table = "dip_guard_table"
-    val view = "dip_guard_view"
-    val mv = "dip_guard_output"
+    val view  = "dip_guard_view"
+    val mv    = "dip_guard_output"
     spark.sql(s"CREATE TABLE $table (id INT, kind STRING) USING DELTA")
     sql(s"INSERT INTO $table VALUES (1,'A')")
     def source(label: String): Unit = {
@@ -98,8 +103,8 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     }
     source("A")
     val create = s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $view $options"
-    val plan = inspect(create)
-    val first = bind(create, plan)
+    val plan   = inspect(create)
+    val first  = bind(create, plan)
     source("B")
     try intercept[IllegalArgumentException](spark.sql(create)).getMessage should include("scope changed")
     finally DeltaInputPlan.release(spark, first)
@@ -121,23 +126,26 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     }
     sql("INSERT INTO dip_east VALUES (1,'first','private'), (2,'  ','private')")
     sql("INSERT INTO dip_west VALUES (3,'third','private')")
-    sql("CREATE VIEW dip_union AS SELECT 'east' AS region, * FROM dip_east UNION ALL " +
-      "SELECT 'west' AS region, * FROM dip_west")
+    sql(
+      "CREATE VIEW dip_union AS SELECT 'east' AS region, * FROM dip_east UNION ALL " +
+        "SELECT 'west' AS region, * FROM dip_west"
+    )
     val statement = s"CREATE MATERIALIZED VIEW dip_regions REFRESH POLICY INCREMENTAL STRICT AS " +
       s"SELECT x.id FROM dip_union $options AS x WHERE TRUE AND x.region='east' AND NULLIF(TRIM(x.code),'') IS NOT NULL"
     val branches = inspect(statement).get("sources").elements().asScala.toVector
     branches.size shouldBe 2
     branches.foreach { branch =>
-      val region = branch.get("name").asText().split("_").last
+      val region    = branch.get("name").asText().split("_").last
       val predicate = branch.get("static_filter_sql").asText()
       predicate should include(s"'$region'")
       predicate should not include "x."
       branch.get("retained_columns").elements().asScala.map(_.asText()).toSet shouldBe Set("id", "code")
     }
     authorized(statement)(spark.sql(statement))
-    val id = RefreshEvidence.createRefreshId(spark, "dip_regions")
+    val id   = RefreshEvidence.createRefreshId(spark, "dip_regions")
     val plan = RefreshEvidence.expected(spark, "dip_regions", id).queryExecution.analyzed
-    val retained = plan.collect { case leaf: LogicalRDD => StreamingDatasetAccess.ofRows(spark, leaf) }.reduce(_ union _)
+    val retained =
+      plan.collect { case leaf: LogicalRDD => StreamingDatasetAccess.ofRows(spark, leaf) }.reduce(_ union _)
     val expected = spark.sql("SELECT 1 AS id, 'first' AS code")
     retained.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(retained).count() shouldBe 0L

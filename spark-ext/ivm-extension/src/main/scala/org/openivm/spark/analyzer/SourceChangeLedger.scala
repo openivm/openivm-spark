@@ -347,8 +347,11 @@ private[spark] object SourceChangeLedger extends Logging {
     else None
 
   private def hasDependents(spark: SparkSession, baseTable: String): Boolean =
-    MvCatalog.list(spark).exists(m =>
-      !m.properties.contains(DeltaSourcePolicy.Property) && m.sourceTables.exists(_.equalsIgnoreCase(baseTable)))
+    MvCatalog
+      .list(spark)
+      .exists(m =>
+        !m.properties.contains(DeltaSourcePolicy.Property) && m.sourceTables.exists(_.equalsIgnoreCase(baseTable))
+      )
 
   private def shortName(source: String): String =
     lower(source.split("\\.").last.stripPrefix("`").stripSuffix("`"))

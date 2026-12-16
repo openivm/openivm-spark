@@ -335,7 +335,7 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       if (ctx.tableProperties() != null) buildProperties(ctx.tableProperties())
       else Map.empty[String, String]
     val (queryText, sourceOptions) = StreamingQuerySql.batch(extractQueryBody(ctx.queryBody()), delegate)
-    val queryPlan = session.sessionState.sqlParser.parsePlan(queryText)
+    val queryPlan                  = session.sessionState.sqlParser.parsePlan(queryText)
     CreateMaterializedViewCommand(
       name,
       queryPlan,

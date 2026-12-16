@@ -24,12 +24,18 @@ import scala.collection.mutable
 
 /** A relation-local replay of an immutable (start, end] Delta interval. No watermark or session state is modified. */
 object DeltaSourceChanges {
-  final case class Overwrite(version: Long, operation: String, previousFiles: Long, removedFiles: Long, addedFiles: Long)
+  final case class Overwrite(
+      version: Long,
+      operation: String,
+      previousFiles: Long,
+      removedFiles: Long,
+      addedFiles: Long
+  )
 
-  private val ChangeType = "_change_type"
+  private val ChangeType      = "_change_type"
   private val TimestampColumn = "_commit_timestamp"
-  private val Version = "_commit_version"
-  private val FeedColumns = Vector(ChangeType, TimestampColumn, Version)
+  private val Version         = "_commit_version"
+  private val FeedColumns     = Vector(ChangeType, TimestampColumn, Version)
 
   private final case class Change(
       version: Long,
@@ -58,36 +64,44 @@ object DeltaSourceChanges {
     def read(spark: SparkSession): DataFrame = {
       val live = checkIdentity(log, snapshot.metadata.id, end)
       val conf = spark.sessionState.conf
-      require(changes.isEmpty || (!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles), "Delta replay requires strict file reads")
+      require(
+        changes.isEmpty || (!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles),
+        "Delta replay requires strict file reads"
+      )
       if (changes.isEmpty) {
         val empty = spark.createDataFrame(spark.sparkContext.emptyRDD[Row], snapshot.schema)
         stamp(empty, "insert", new Timestamp(0L), end)
       } else if (cdf) {
         // Delta's batch CDF reader uses the current schema, even for a bounded historical interval.
-        require(compatible(snapshot.metadata, live.metadata) && live.protocol == snapshot.protocol, "Delta CDF metadata changed")
-        val rows = ranges(changes.map(_.version)).map { case (first, last) =>
-          val frame = spark.read
-            .format("delta")
-            .option("readChangeFeed", "true")
-            .option("startingVersion", first.toString)
-            .option("endingVersion", last.toString)
-            .option("ignoreMissingFiles", "false")
-            .option("ignoreCorruptFiles", "false")
-            .load(log.dataPath.toString)
-          val valid = col(ChangeType).isin("insert", "delete", "update_preimage", "update_postimage") &&
-            col(Version).between(first, last) && col(TimestampColumn).isNotNull
-          frame
-            .filter(when(valid, lit(true)).otherwise(raise_error(lit(s"Invalid Delta CDF row in [$first,$last]"))))
-            .select((dataColumns(snapshot) ++ FeedColumns.map(col)): _*)
-        }.reduce(_.union(_))
+        require(
+          compatible(snapshot.metadata, live.metadata) && live.protocol == snapshot.protocol,
+          "Delta CDF metadata changed"
+        )
+        val rows = ranges(changes.map(_.version))
+          .map { case (first, last) =>
+            val frame = spark.read
+              .format("delta")
+              .option("readChangeFeed", "true")
+              .option("startingVersion", first.toString)
+              .option("endingVersion", last.toString)
+              .option("ignoreMissingFiles", "false")
+              .option("ignoreCorruptFiles", "false")
+              .load(log.dataPath.toString)
+            val valid = col(ChangeType).isin("insert", "delete", "update_preimage", "update_postimage") &&
+              col(Version).between(first, last) && col(TimestampColumn).isNotNull
+            frame
+              .filter(when(valid, lit(true)).otherwise(raise_error(lit(s"Invalid Delta CDF row in [$first,$last]"))))
+              .select((dataColumns(snapshot) ++ FeedColumns.map(col)): _*)
+          }
+          .reduce(_.union(_))
         // Without explicit CDC files, CDF can report copied target rows on both sides of an insert-only MERGE.
         val rewrites = changes.filter(c => c.insertOnly && c.removed.nonEmpty && c.cdc.isEmpty).map(_.version)
         if (rewrites.isEmpty) rows
         else {
           val rewritten = col(Version).isin(rewrites: _*)
-          val images = rows.filter(rewritten)
-          val positive = images.filter(col(ChangeType).isin("insert", "update_postimage")).drop(ChangeType)
-          val negative = images.filter(col(ChangeType).isin("delete", "update_preimage")).drop(ChangeType)
+          val images    = rows.filter(rewritten)
+          val positive  = images.filter(col(ChangeType).isin("insert", "update_postimage")).drop(ChangeType)
+          val negative  = images.filter(col(ChangeType).isin("delete", "update_preimage")).drop(ChangeType)
           rows.filter(!rewritten).unionByName(positive.exceptAll(negative).withColumn(ChangeType, lit("insert")))
         }
       } else changes.map(readFiles(log, snapshot, _)).reduce(_.union(_))
@@ -103,38 +117,49 @@ object DeltaSourceChanges {
       skip: Boolean,
       managed: Boolean
   ): Plan = {
-    require(start >= -1L && end >= 0L && end >= start && end - start >= 0 && end - start <= Int.MaxValue,
-      s"Invalid Delta range ($start,$end]")
+    require(
+      start >= -1L && end >= 0L && end >= start && end - start >= 0 && end - start <= Int.MaxValue,
+      s"Invalid Delta range ($start,$end]"
+    )
     val cdf = mode.toLowerCase(Locale.ROOT) match {
       case "log" => false
       case "cdf" => true
       case _     => throw new IllegalArgumentException(s"Unknown Delta replay mode '$mode'")
     }
     val live = checkIdentity(log, tableId, end)
-    val commits = log.getChanges(start + 1L, failOnDataLoss = true).take((end - start).toInt).zipWithIndex.map {
-      case ((version, actions), index) =>
+    val commits = log
+      .getChanges(start + 1L, failOnDataLoss = true)
+      .take((end - start).toInt)
+      .zipWithIndex
+      .map { case ((version, actions), index) =>
         require(version == start + index + 1L, s"Non-contiguous Delta log in ($start,$end] at $version")
         version -> actions.toVector
-    }.toVector
+      }
+      .toVector
     require(commits.size.toLong == end - start, s"Incomplete Delta log in ($start,$end]")
-    val actions = commits.flatMap(_._2)
+    val actions         = commits.flatMap(_._2)
     val changesMetadata = actions.exists { case _: Metadata | _: Protocol => true; case _ => false }
     val needsOldFiles = actions.exists {
       case _: RemoveFile => true
-      case f: AddFile => changesMetadata || f.deletionVector != null
-      case _ => false
+      case f: AddFile    => changesMetadata || f.deletionVector != null
+      case _             => false
     }
     val needCoverage = !managed && actions.exists { case info: CommitInfo => isOverwrite(info); case _ => false }
     // An append with no intervening metadata change has exactly the end snapshot's schema and protocol.
     // The predecessor JSON may already have expired while the entire unconsumed interval is still present.
     val anchor = if (changesMetadata || needsOldFiles || needCoverage) math.max(start, 0L) else end
-    val base = if (anchor == live.version) live else log.getSnapshotAt(anchor)
+    val base   = if (anchor == live.version) live else log.getSnapshotAt(anchor)
     require(base.version == anchor && base.metadata.id == tableId, s"Delta table identity changed at $anchor")
-    require(!base.schema.fieldNames.exists(n => FeedColumns.contains(n.toLowerCase(Locale.ROOT))),
-      "Source schema conflicts with Delta change columns")
-    require(!cdf || base.metadata.configuration.exists { case (key, value) =>
-      key.equalsIgnoreCase("delta.enableChangeDataFeed") && value.equalsIgnoreCase("true")
-    }, s"Delta change data feed is disabled at ${base.version}")
+    require(
+      !base.schema.fieldNames.exists(n => FeedColumns.contains(n.toLowerCase(Locale.ROOT))),
+      "Source schema conflicts with Delta change columns"
+    )
+    require(
+      !cdf || base.metadata.configuration.exists { case (key, value) =>
+        key.equalsIgnoreCase("delta.enableChangeDataFeed") && value.equalsIgnoreCase("true")
+      },
+      s"Delta change data feed is disabled at ${base.version}"
+    )
 
     commits.foreach { case (version, entries) => validateActions(base, version, entries) }
 
@@ -143,8 +168,10 @@ object DeltaSourceChanges {
     val active = mutable.HashMap.empty[String, AddFile]
     if (changesMetadata) {
       val target = if (end == live.version) live else log.getSnapshotAt(end)
-      require(target.version == end && compatible(base.metadata, target.metadata) && target.protocol == base.protocol,
-        s"Incompatible Delta snapshot at $end")
+      require(
+        target.version == end && compatible(base.metadata, target.metadata) && target.protocol == base.protocol,
+        s"Incompatible Delta snapshot at $end"
+      )
     }
     if (start >= 0 && needsOldFiles) {
       val paths = actions.collect { case f: RemoveFile => f.path; case f: AddFile => f.path }.distinct
@@ -152,34 +179,36 @@ object DeltaSourceChanges {
         require(active.put(file.path, file).isEmpty, s"Ambiguous active Delta file ${file.path}")
       }
     }
-    var fileCount = if (needCoverage && start >= 0) base.numOfFiles else 0L
-    val accepted = Vector.newBuilder[Long]
-    val skipped = Vector.newBuilder[Long]
+    var fileCount   = if (needCoverage && start >= 0) base.numOfFiles else 0L
+    val accepted    = Vector.newBuilder[Long]
+    val skipped     = Vector.newBuilder[Long]
     val maintenance = Vector.newBuilder[Long]
-    val overwrites = Vector.newBuilder[Overwrite]
-    val changes = Vector.newBuilder[Change]
-    val checks = new FileChecks(log)
+    val overwrites  = Vector.newBuilder[Overwrite]
+    val changes     = Vector.newBuilder[Change]
+    val checks      = new FileChecks(log)
 
     commits.foreach { case (version, entries) =>
-      val before = fileCount
+      val before     = fileCount
       val tombstones = entries.collect { case f: RemoveFile => f }
-      val files = entries.collect { case f: AddFile => f }
+      val files      = entries.collect { case f: AddFile => f }
       // A DV update can add and remove the same path, in either order in the commit.
       val removed = tombstones.flatMap { r =>
-        val old = active.remove(r.path).filter(_.deletionVector == r.deletionVector)
+        val old = active
+          .remove(r.path)
+          .filter(_.deletionVector == r.deletionVector)
           .getOrElse(throw new IllegalStateException(s"Unknown Delta file or deletion vector at $version: ${r.path}"))
         if (r.dataChange) Some(old) else None
       }
       files.foreach(f => require(active.put(f.path, f).isEmpty, s"Duplicate Delta file at $version: ${f.path}"))
       fileCount += files.size.toLong - tombstones.size
-      val added = files.filter(_.dataChange)
-      val cdc = entries.collect { case f: AddCDCFile => f }
-      val info = entries.collectFirst { case i: CommitInfo => i }
+      val added  = files.filter(_.dataChange)
+      val cdc    = entries.collect { case f: AddCDCFile => f }
+      val info   = entries.collectFirst { case i: CommitInfo => i }
       val noRows = added.isEmpty && removed.isEmpty
       require(!noRows || cdc.isEmpty, s"Delta CDC without a data change at $version")
       if (noRows && (files.nonEmpty || tombstones.nonEmpty || !info.exists(isOverwrite))) maintenance += version
       else {
-        val commit = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
+        val commit    = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
         val operation = commit.operation.trim.toUpperCase(Locale.ROOT)
         val reset = !managed && version > 0L && isOverwrite(commit) &&
           files.size == added.size && tombstones.size == removed.size &&
@@ -193,7 +222,9 @@ object DeltaSourceChanges {
           val append = version == 0L || insertOnly(commit, operation, added, removed, cdc)
           if (skip && !managed && !append) skipped += version
           else {
-            val timestamp = commit.inCommitTimestamp.map(t => new Timestamp(t)).orElse(Option(commit.timestamp))
+            val timestamp = commit.inCommitTimestamp
+              .map(t => new Timestamp(t))
+              .orElse(Option(commit.timestamp))
               .getOrElse(new Timestamp(log.getSnapshotAt(version).timestamp))
             if (cdf && cdc.nonEmpty) cdc.foreach(checks.change)
             else {
@@ -206,14 +237,25 @@ object DeltaSourceChanges {
         }
       }
     }
-    new Plan(log, base, end, cdf, changes.result(), ranges(accepted.result()), ranges(skipped.result()),
-      ranges(maintenance.result()), overwrites.result())
+    new Plan(
+      log,
+      base,
+      end,
+      cdf,
+      changes.result(),
+      ranges(accepted.result()),
+      ranges(skipped.result()),
+      ranges(maintenance.result()),
+      overwrites.result()
+    )
   }
 
   private def checkIdentity(log: DeltaLog, tableId: String, end: Long): Snapshot = {
     val live = log.update()
-    require(tableId.nonEmpty && live.metadata.id == tableId && live.version >= end,
-      s"Delta table $tableId at ${log.dataPath} no longer contains version $end")
+    require(
+      tableId.nonEmpty && live.metadata.id == tableId && live.version >= end,
+      s"Delta table $tableId at ${log.dataPath} no longer contains version $end"
+    )
     live
   }
 
@@ -224,13 +266,15 @@ object DeltaSourceChanges {
       key.toLowerCase(Locale.ROOT).startsWith("delta.")
     }
     left.id == right.id && left.format == right.format && left.schema == right.schema &&
-      left.partitionColumns == right.partitionColumns && deltaProperties(left) == deltaProperties(right)
+    left.partitionColumns == right.partitionColumns && deltaProperties(left) == deltaProperties(right)
   }
 
   private def validateActions(base: Snapshot, version: Long, actions: Seq[Action]): Unit = {
-    require(actions.nonEmpty && actions.count(_.isInstanceOf[CommitInfo]) <= 1 &&
-      actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.count(_.isInstanceOf[Protocol]) <= 1,
-      s"Ambiguous Delta commit $version")
+    require(
+      actions.nonEmpty && actions.count(_.isInstanceOf[CommitInfo]) <= 1 &&
+        actions.count(_.isInstanceOf[Metadata]) <= 1 && actions.count(_.isInstanceOf[Protocol]) <= 1,
+      s"Ambiguous Delta commit $version"
+    )
     actions.foreach {
       case m: Metadata => require(compatible(base.metadata, m), s"Delta metadata changed at $version")
       case p: Protocol => require(p == base.protocol, s"Delta protocol changed at $version")
@@ -260,7 +304,8 @@ object DeltaSourceChanges {
       added: Vector[AddFile]
   ): Boolean = {
     val params = parameters(info)
-    val scoped = Seq("predicate", "partitionpredicate", "replacewhere", "replaceon", "replaceusing").exists(params.contains)
+    val scoped =
+      Seq("predicate", "partitionpredicate", "replacewhere", "replaceon", "replaceusing").exists(params.contains)
     val dynamic = params.get("isdynamicpartitionoverwrite").contains("true") ||
       params.get("partitionoverwritemode").contains("dynamic")
     val oldPaths = removed.iterator.map(_.path).toSet
@@ -272,10 +317,14 @@ object DeltaSourceChanges {
       // Delta 3 does not tag dynamic writes. Removing a partition absent from the output rules them out;
       // replacing every old partition in place does not, even if every old file disappeared.
       val output = added.iterator.map(_.partitionValues).toSet
-      require(base.metadata.partitionColumns.isEmpty || info.operation.equalsIgnoreCase("TRUNCATE") ||
-        params.get("isdynamicpartitionoverwrite").contains("false") ||
-        params.get("partitionoverwritemode").contains("static") || removed.exists(f => !output.contains(f.partitionValues)),
-        "Ambiguous partitioned Delta overwrite")
+      require(
+        base.metadata.partitionColumns.isEmpty || info.operation.equalsIgnoreCase("TRUNCATE") ||
+          params.get("isdynamicpartitionoverwrite").contains("false") ||
+          params.get("partitionoverwritemode").contains("static") || removed.exists(f =>
+            !output.contains(f.partitionValues)
+          ),
+        "Ambiguous partitioned Delta overwrite"
+      )
       true
     }
   }
@@ -290,10 +339,12 @@ object DeltaSourceChanges {
     val plainAdds = added.nonEmpty && removed.isEmpty && cdc.isEmpty
     operation match {
       case "MERGE" =>
-        plainAdds || DeltaCommitClassifier.classifyCommit(Seq(info)) == BatchVerdict.InsertOnly || insertClausesOnly(info)
-      case "SET TBLPROPERTIES" if plainAdds => true
-      case "DELETE" | "UPDATE" | "RESTORE" | "TRUNCATE" => false
-      case "WRITE" if isOverwrite(info) => false
+        plainAdds || DeltaCommitClassifier.classifyCommit(Seq(info)) == BatchVerdict.InsertOnly || insertClausesOnly(
+          info
+        )
+      case "SET TBLPROPERTIES" if plainAdds                                           => true
+      case "DELETE" | "UPDATE" | "RESTORE" | "TRUNCATE"                               => false
+      case "WRITE" if isOverwrite(info)                                               => false
       case "WRITE" if plainAdds && parameters(info).get("mode").forall(_ == "append") => true
       case "STREAMING UPDATE" => plainAdds && parameters(info).get("outputmode").contains("append")
       case _ if info.isBlindAppend.contains(true) && plainAdds => true
@@ -304,14 +355,14 @@ object DeltaSourceChanges {
   private def insertClausesOnly(info: CommitInfo): Boolean = {
     val params = parameters(info)
     params.get("matchedpredicates").contains("[]") && params.get("notmatchedbysourcepredicates").contains("[]") &&
-      info.operationParameters.get("notMatchedPredicates").exists { value =>
-        val mapper = new ObjectMapper()
-        val parsed = mapper.readTree(value)
-        val clauses = if (parsed.isTextual) mapper.readTree(parsed.asText()) else parsed
-        clauses.isArray && clauses.size() > 0 && (0 until clauses.size()).forall { i =>
-          clauses.get(i).path("actionType").asText().equalsIgnoreCase("insert")
-        }
+    info.operationParameters.get("notMatchedPredicates").exists { value =>
+      val mapper  = new ObjectMapper()
+      val parsed  = mapper.readTree(value)
+      val clauses = if (parsed.isTextual) mapper.readTree(parsed.asText()) else parsed
+      clauses.isArray && clauses.size() > 0 && (0 until clauses.size()).forall { i =>
+        clauses.get(i).path("actionType").asText().equalsIgnoreCase("insert")
       }
+    }
   }
 
   private def readFiles(log: DeltaLog, snapshot: Snapshot, change: Change): DataFrame = {
@@ -321,9 +372,12 @@ object DeltaSourceChanges {
     if (change.removed.isEmpty) signed(scan(change.added), "insert")
     else if (change.added.isEmpty) signed(scan(change.removed), "delete")
     else {
-      require(SourceVersionDelta.supportsBagDiff(snapshot.schema), "Cannot compare rewritten Delta files containing maps")
-      val before = scan(change.removed)
-      val after = scan(change.added)
+      require(
+        SourceVersionDelta.supportsBagDiff(snapshot.schema),
+        "Cannot compare rewritten Delta files containing maps"
+      )
+      val before   = scan(change.removed)
+      val after    = scan(change.added)
       val inserted = signed(after.exceptAll(before), "insert")
       if (change.insertOnly) inserted else inserted.union(signed(before.exceptAll(after), "delete"))
     }
@@ -339,7 +393,7 @@ object DeltaSourceChanges {
     versions.foldLeft(Vector.empty[(Long, Long)]) { (result, version) =>
       result.lastOption match {
         case Some((first, last)) if last + 1L == version => result.updated(result.size - 1, first -> version)
-        case _ => result :+ (version -> version)
+        case _                                           => result :+ (version -> version)
       }
     }
 
@@ -351,7 +405,8 @@ object DeltaSourceChanges {
 
     def data(file: AddFile): Unit = {
       check(absolute(file.path), Some(file.size))
-      Option(file.deletionVector).filter(_.storageType != DeletionVectorDescriptor.INLINE_DV_MARKER)
+      Option(file.deletionVector)
+        .filter(_.storageType != DeletionVectorDescriptor.INLINE_DV_MARKER)
         .foreach(dv => check(dv.absolutePath(log.dataPath), None))
     }
 

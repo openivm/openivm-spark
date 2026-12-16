@@ -4,16 +4,23 @@ import org.apache.spark.sql.{Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference}
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.types.{BooleanType, StringType}
-import org.openivm.spark.streaming.{StreamingTableManager, StreamingTableMetadata, StreamingTableSpec, StreamingTableStatus}
+import org.openivm.spark.streaming.{
+  StreamingTableManager,
+  StreamingTableMetadata,
+  StreamingTableSpec,
+  StreamingTableStatus
+}
 
 /** Command nodes for the standalone native Structured Streaming table surface. */
-case class CreateStreamingTableCommand(spec: StreamingTableSpec, statementHash: String = "") extends LeafRunnableCommand {
+case class CreateStreamingTableCommand(spec: StreamingTableSpec, statementHash: String = "")
+    extends LeafRunnableCommand {
 
   override val output: Seq[Attribute] = StreamingTableCommands.lifecycleOutput
 
   override def run(spark: SparkSession): Seq[Row] =
-    DeltaInputPlan.withApproval(spark, statementHash, StreamingTableMetadata.canonicalIdentity(spark, spec.name)) { expected =>
-      Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.create(spark, spec, expected)))
+    DeltaInputPlan.withApproval(spark, statementHash, StreamingTableMetadata.canonicalIdentity(spark, spec.name)) {
+      expected =>
+        Seq(StreamingTableCommands.lifecycleRow(StreamingTableManager.create(spark, spec, expected)))
     }
 }
 

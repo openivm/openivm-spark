@@ -427,7 +427,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       // A certificate covers only the source clocks. A day boundary or
       // any data change must still take the partition repair path below.
       val forwarded =
-        if (!input.pinned.hasLogicalInputs && flag.nonEmpty && previous == today && projected.nonEmpty && input.batches.nonEmpty)
+        if (
+          !input.pinned.hasLogicalInputs && flag.nonEmpty && previous == today && projected.nonEmpty && input.batches.nonEmpty
+        )
           ForwardedClock.onPinned(input, frozen)
         else None
       if (feeds.isEmpty && ordinal.nonEmpty) return ordinal.flatMap(_.tick(input))

@@ -231,10 +231,12 @@ private[spark] object CdfCreateSnapshots {
   }
 
   private[commands] def readSnapshot(spark: SparkSession, source: Source): DataFrame = {
-    val reader = spark.read.format("delta")
+    val reader = spark.read
+      .format("delta")
       .option("ignoreMissingFiles", "false")
       .option("ignoreCorruptFiles", "false")
-      .option("versionAsOf", source.version).load(source.dataPath)
+      .option("versionAsOf", source.version)
+      .load(source.dataPath)
     verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
     reader
   }

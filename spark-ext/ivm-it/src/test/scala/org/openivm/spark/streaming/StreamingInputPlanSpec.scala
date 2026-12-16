@@ -26,7 +26,9 @@ class StreamingInputPlanSpec extends AnyFunSpec with StreamingSqlTestSupport {
 
   private def execute(sql: String, plan: JsonNode): StreamingQuery = {
     val ticket = DeltaInputPlan.approve(spark, sql, plan.get("approval_sha256").asText())
-    val status = try spark.sql(sql).collect().head finally DeltaInputPlan.release(spark, ticket)
+    val status =
+      try spark.sql(sql).collect().head
+      finally DeltaInputPlan.release(spark, ticket)
     track(spark.streams.get(status.getAs[String]("query_id")))
   }
 
@@ -42,8 +44,8 @@ class StreamingInputPlanSpec extends AnyFunSpec with StreamingSqlTestSupport {
       val target = "strscope_project_output"
       createDeltaSource(events, "id INT")
       createDeltaSource(labels, "id INT, label STRING, not_required STRING")
-      val sql = declaration(events, labels, target)
-      val plan = explain(sql)
+      val sql     = declaration(events, labels, target)
+      val plan    = explain(sql)
       val sources = plan.get("sources").elements().asScala.toVector
       sources.map(_.get("role").asText()).sorted shouldBe Seq("lookup", "stream")
       val lookup = sources.find(_.get("role").asText() == "lookup").get
@@ -79,7 +81,7 @@ class StreamingInputPlanSpec extends AnyFunSpec with StreamingSqlTestSupport {
       val target = "strscope_drift_output"
       createDeltaSource(events, "id INT")
       createDeltaSource(labels, "id INT, label STRING")
-      val sql = declaration(events, labels, target)
+      val sql      = declaration(events, labels, target)
       val location = scratchPath("unapproved-checkpoint")
       intercept[Exception](execute(sql.replace("'true'", "'false'"), explain(sql)))
       intercept[Exception](execute(sql.replace(s"$target AS", s"$target LOCATION '$location' AS"), explain(sql)))

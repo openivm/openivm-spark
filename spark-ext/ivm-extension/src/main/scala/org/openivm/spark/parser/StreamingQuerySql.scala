@@ -168,8 +168,9 @@ private[parser] object StreamingQuerySql {
     val tokenDepths = depths(tokens)
     val options     = staticOptions(queryText, tokens, tokenDepths, delegate)
     val declarations = options.map { case (_, _, name, values) =>
-      val policy = try DeltaSourcePolicy.parse(values)
-      catch { case e: IllegalArgumentException => parseError(queryText, e.getMessage) }
+      val policy =
+        try DeltaSourcePolicy.parse(values)
+        catch { case e: IllegalArgumentException => parseError(queryText, e.getMessage) }
       DeltaSourcePolicy.Declaration(name, policy)
     }
     val edits = options.map { case (_, clause, _, _) => clause }

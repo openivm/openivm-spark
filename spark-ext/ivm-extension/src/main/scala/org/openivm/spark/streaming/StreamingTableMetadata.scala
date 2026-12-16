@@ -927,8 +927,10 @@ object StreamingTableMetadata {
       if (replacement.lookupVersions.isEmpty) replacement
       else {
         val original = readManifest(spark, target)
-        if (original.inputScopeDigest != replacement.inputScopeDigest ||
-            original.lookupVersions.keySet != replacement.lookupVersions.keySet)
+        if (
+          original.inputScopeDigest != replacement.inputScopeDigest ||
+          original.lookupVersions.keySet != replacement.lookupVersions.keySet
+        )
           StreamingTableErrors.invalid(s"Static Delta lookup identity changed for ${target.sqlIdentifier}")
         replacement.copy(lookupVersions = original.lookupVersions)
       }
@@ -1644,17 +1646,27 @@ object StreamingTableMetadata {
           node.asText()
         })
         .getOrElse(StreamingTableErrors.invalid(s"Missing sourcePaths in manifest for $targetName"))
-      val lookupVersions = Option(definition.get("lookupVersions")).map { versions =>
-        if (!versions.isObject ||
-            requiredText(definition, "lookupVersionsHash", targetName) != StreamingTableDefinition.sha256(versions.toString))
-          StreamingTableErrors.invalid(s"Invalid static Delta lookup baselines for $targetName")
-        versions.fieldNames().asScala.map { key =>
-          val value = versions.get(key)
-          if (!value.isIntegralNumber || !value.canConvertToLong || value.asLong() < 0L)
-            StreamingTableErrors.invalid(s"Invalid static Delta lookup version for $targetName")
-          key -> value.asLong()
-        }.toMap
-      }.getOrElse(Map.empty[String, Long])
+      val lookupVersions = Option(definition.get("lookupVersions"))
+        .map { versions =>
+          if (
+            !versions.isObject ||
+            requiredText(definition, "lookupVersionsHash", targetName) != StreamingTableDefinition.sha256(
+              versions.toString
+            )
+          )
+            StreamingTableErrors.invalid(s"Invalid static Delta lookup baselines for $targetName")
+          versions
+            .fieldNames()
+            .asScala
+            .map { key =>
+              val value = versions.get(key)
+              if (!value.isIntegralNumber || !value.canConvertToLong || value.asLong() < 0L)
+                StreamingTableErrors.invalid(s"Invalid static Delta lookup version for $targetName")
+              key -> value.asLong()
+            }
+            .toMap
+        }
+        .getOrElse(Map.empty[String, Long])
       val inputScopeDigest = Option(definition.get("inputScopeDigest")).map { value =>
         if (!value.isTextual || !value.asText().matches("[0-9a-f]{64}"))
           StreamingTableErrors.invalid(s"Invalid input scope digest for $targetName")

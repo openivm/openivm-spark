@@ -116,7 +116,9 @@ object StreamingRuntimeOptions {
     }
     val forbidden = options.keySet.intersect(WriterOwnedKeys)
     if (options.contains(StreamingRawDelta.Mode) || options.contains(StreamingRawDelta.Skip))
-      StreamingTableErrors.invalid("changeFeedMode and skipChangeCommits belong in a source WITH clause, not sink OPTIONS")
+      StreamingTableErrors.invalid(
+        "changeFeedMode and skipChangeCommits belong in a source WITH clause, not sink OPTIONS"
+      )
     if (forbidden.nonEmpty)
       StreamingTableErrors.invalid(
         s"Streaming-table OPTIONS may not override extension-owned ${forbidden.toSeq.sorted.mkString(", ")}"
@@ -529,7 +531,9 @@ object StreamingTableDefinition {
             .fieldNames()
             .asScala
             .toList
-            .filter(key => !options.has(StreamingRawDelta.Mode) && ReclassifiedReaderOptions.contains(key.toLowerCase(Locale.ROOT)))
+            .filter(key =>
+              !options.has(StreamingRawDelta.Mode) && ReclassifiedReaderOptions.contains(key.toLowerCase(Locale.ROOT))
+            )
             .foreach(key => options.remove(key))
         }
       }
@@ -762,7 +766,10 @@ object StreamingTableDefinition {
         } else Map.empty[String, String]
       val merged = mergeOptions(seed.options, declaredOptions, seed.identity)
       if (seed.provider == "delta")
-        validateDeltaReaderOptions(spark, if (merged.contains(StreamingRawDelta.Mode)) StreamingRawDelta.native(merged) else merged)
+        validateDeltaReaderOptions(
+          spark,
+          if (merged.contains(StreamingRawDelta.Mode)) StreamingRawDelta.native(merged) else merged
+        )
       val operationalKeys = operationalReaderKeys(merged)
       val (operational, semantic) = merged.partition { case (key, _) =>
         operationalKeys.contains(key)

@@ -13,16 +13,22 @@ import org.apache.spark.sql.catalyst.expressions.{UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.storage.StorageLevel
-import org.openivm.spark.common.rocksdb.{OpenIvmRocksDB, OpenIvmRocksDBBatchOps, OpenIvmRocksDBRegistry, OpenIvmStateBarrier, RocksDBCodec}
+import org.openivm.spark.common.rocksdb.{
+  OpenIvmRocksDB,
+  OpenIvmRocksDBBatchOps,
+  OpenIvmRocksDBRegistry,
+  OpenIvmStateBarrier,
+  RocksDBCodec
+}
 import org.rocksdb.RocksDB
 
 /** Immutable segments of an append subscription's projected input. Only the head published
   * with the MV cursor is visible. A failed write cannot change an older cut or its replay.
   */
 private[spark] object RetainedDeltaRows {
-  private val Family = RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
+  private val Family  = RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
   private val Pending = RocksDBCodec.utf8("accepted_input:pending")
-  private val Staged = RocksDBCodec.utf8("accepted_input:staged:")
+  private val Staged  = RocksDBCodec.utf8("accepted_input:staged:")
 
   final case class Head(id: String, version: Long, digest: String)
 
@@ -44,8 +50,8 @@ private[spark] object RetainedDeltaRows {
     override def compute(partition: Partition, context: TaskContext): Iterator[InternalRow] =
       partition match {
         case p: Payload => decode(p.bytes, width)
-        case b: Block => decode(b.load(), width)
-        case _ => throw new IllegalStateException("Unknown accepted input partition")
+        case b: Block   => decode(b.load(), width)
+        case _          => throw new IllegalStateException("Unknown accepted input partition")
       }
   }
 
@@ -54,8 +60,13 @@ private[spark] object RetainedDeltaRows {
   def statePath(spark: SparkSession, view: String): String = {
     val path =
       if (view.matches("stream-lookup/[0-9a-f]{64}"))
-        OpenIvmStatePaths.openIvmRoot(spark).resolve("streaming").resolve("lookups")
-          .resolve(view.stripPrefix("stream-lookup/")).resolve("rocksdb").toString
+        OpenIvmStatePaths
+          .openIvmRoot(spark)
+          .resolve("streaming")
+          .resolve("lookups")
+          .resolve(view.stripPrefix("stream-lookup/"))
+          .resolve("rocksdb")
+          .toString
       else OpenIvmStatePaths.perMvDbPath(spark, view)
     require(new java.io.File(path).getCanonicalPath == path, "Non-canonical or symbolic input state path")
     path
@@ -83,15 +94,22 @@ private[spark] object RetainedDeltaRows {
   def retire(spark: SparkSession, owner: String): Unit =
     if (OpenIvmStatePaths.isExistingDb(statePath(spark, owner))) {
       val db = open(spark, owner)
-      db.withBatch(batch => OpenIvmRocksDBBatchOps.deleteRange(db, batch, Family,
-        RocksDBCodec.utf8("accepted_input:"), RocksDBCodec.utf8("accepted_input;")))
+      db.withBatch(batch =>
+        OpenIvmRocksDBBatchOps.deleteRange(
+          db,
+          batch,
+          Family,
+          RocksDBCodec.utf8("accepted_input:"),
+          RocksDBCodec.utf8("accepted_input;")
+        )
+      )
       ()
     }
 
   /** Only after proving there was no unfinalized target write can these segments be abandoned. */
   def reclaim(spark: SparkSession, view: String, keep: Set[String]): Unit =
     if (OpenIvmStatePaths.isExistingDb(statePath(spark, view))) {
-      val db = open(spark, view)
+      val db     = open(spark, view)
       val staged = db.prefixScan(Family, Staged).map { case (_, id) => RocksDBCodec.fromUtf8(id) }.toVector
       staged.filterNot(keep).foreach(discard(spark, view, _))
       if (staged.nonEmpty) db.withBatch(batch => committed(db, batch))
@@ -102,17 +120,17 @@ private[spark] object RetainedDeltaRows {
     new Iterator[Array[Byte]] {
       override def hasNext: Boolean = records.hasNext
       override def next(): Array[Byte] = {
-      val buffer = new ByteArrayOutputStream()
-      val output = new DataOutputStream(new DeflaterOutputStream(buffer))
-      try {
-        while (records.hasNext && output.size() < 1024 * 1024) {
-          val bytes = project(records.next()).getBytes
-          output.writeInt(bytes.length)
-          output.write(bytes)
-        }
-        output.writeInt(-1)
-      } finally output.close()
-      buffer.toByteArray
+        val buffer = new ByteArrayOutputStream()
+        val output = new DataOutputStream(new DeflaterOutputStream(buffer))
+        try {
+          while (records.hasNext && output.size() < 1024 * 1024) {
+            val bytes = project(records.next()).getBytes
+            output.writeInt(bytes.length)
+            output.write(bytes)
+          }
+          output.writeInt(-1)
+        } finally output.close()
+        buffer.toByteArray
       }
     }
   }
@@ -120,7 +138,7 @@ private[spark] object RetainedDeltaRows {
   private def decode(block: Array[Byte], width: Int): Iterator[InternalRow] = {
     val stream = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(block)))
     try {
-      val rows = Vector.newBuilder[InternalRow]
+      val rows   = Vector.newBuilder[InternalRow]
       var length = stream.readInt()
       while (length != -1) {
         val bytes = new Array[Byte](length)
@@ -144,26 +162,32 @@ private[spark] object RetainedDeltaRows {
   ): Head = {
     val schema = rows.schema
     val blocks = rows.queryExecution.toRdd.mapPartitions(encode(_, schema)).persist(StorageLevel.DISK_ONLY)
-    val db = open(rows.sparkSession, view)
-    val id = UUID.randomUUID().toString
-    val hash = MessageDigest.getInstance("SHA-256")
-    var count = 0L
+    val db     = open(rows.sparkSession, view)
+    val id     = UUID.randomUUID().toString
+    val hash   = MessageDigest.getInstance("SHA-256")
+    var count  = 0L
     try {
       if (!view.startsWith("stream-lookup/"))
-        db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, Family, Staged ++ RocksDBCodec.utf8(id), RocksDBCodec.utf8(id)))
+        db.withBatch(batch =>
+          OpenIvmRocksDBBatchOps.put(db, batch, Family, Staged ++ RocksDBCodec.utf8(id), RocksDBCodec.utf8(id))
+        )
       // Bound each result independently of the size of an input file or Spark partition.
       // Run the jobs outside the shard lock. Only the final seal makes these writes addressable.
       blocks.partitions.indices.grouped(8).foreach { group =>
         var remaining = group.toVector
-        var offset = 0
+        var offset    = 0
         while (remaining.nonEmpty) {
           val start = offset
-          val results = blocks.context.runJob(blocks, (it: Iterator[Array[Byte]]) => {
-            val rest = it.drop(start)
-            val bytes = scala.collection.mutable.ArrayBuffer.empty[Array[Byte]]
-            while (bytes.size < 4 && rest.hasNext) bytes += rest.next()
-            bytes.toArray -> rest.hasNext
-          }, remaining)
+          val results = blocks.context.runJob(
+            blocks,
+            (it: Iterator[Array[Byte]]) => {
+              val rest  = it.drop(start)
+              val bytes = scala.collection.mutable.ArrayBuffer.empty[Array[Byte]]
+              while (bytes.size < 4 && rest.hasNext) bytes += rest.next()
+              bytes.toArray -> rest.hasNext
+            },
+            remaining
+          )
           db.withBatch { batch =>
             results.foreach { case (chunk, _) =>
               chunk.foreach { block =>
@@ -179,7 +203,7 @@ private[spark] object RetainedDeltaRows {
           offset = Math.addExact(offset, 4)
         }
       }
-      val link = parent.fold("")(p => s"${p.id}\n${p.version}\n${p.digest}")
+      val link       = parent.fold("")(p => s"${p.id}\n${p.version}\n${p.digest}")
       val stampBytes = RocksDBCodec.utf8(s"$identity\n$version\n$count\n$link")
       db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, Family, key(id, -1), stampBytes))
       Head(id, version, hex(hash.digest(stampBytes)))
@@ -192,15 +216,22 @@ private[spark] object RetainedDeltaRows {
   }
 
   def discard(spark: SparkSession, view: String, id: String): Unit = {
-    val db = open(spark, view)
+    val db     = open(spark, view)
     val prefix = s"accepted_input:v1:${UUID.fromString(id)}"
-    db.withBatch(batch => OpenIvmRocksDBBatchOps.deleteRange(db, batch, Family,
-      RocksDBCodec.utf8(prefix + ":"), RocksDBCodec.utf8(prefix + ";")))
+    db.withBatch(batch =>
+      OpenIvmRocksDBBatchOps.deleteRange(
+        db,
+        batch,
+        Family,
+        RocksDBCodec.utf8(prefix + ":"),
+        RocksDBCodec.utf8(prefix + ";")
+      )
+    )
     ()
   }
 
   def retireChain(spark: SparkSession, view: String, identity: String, head: Head): Unit = {
-    val db = open(spark, view)
+    val db   = open(spark, view)
     var next = Option(head)
     while (next.nonEmpty) {
       val current = next.get
@@ -212,10 +243,13 @@ private[spark] object RetainedDeltaRows {
   private def hex(bytes: Array[Byte]): String = bytes.map(b => f"${b & 255}%02x").mkString
 
   private def stamp(db: OpenIvmRocksDB, head: Head, identity: String): (Array[Byte], Long, Option[Head]) = {
-    val bytes = db.get(Family, key(head.id, -1)).getOrElse(throw new IllegalStateException("Missing accepted input state"))
+    val bytes =
+      db.get(Family, key(head.id, -1)).getOrElse(throw new IllegalStateException("Missing accepted input state"))
     val fields = RocksDBCodec.fromUtf8(bytes).split("\n", -1)
-    require((fields.length == 4 || fields.length == 6) && fields.head == identity && fields(1).toLong == head.version,
-      "Accepted input state does not match the subscription")
+    require(
+      (fields.length == 4 || fields.length == 6) && fields.head == identity && fields(1).toLong == head.version,
+      "Accepted input state does not match the subscription"
+    )
     val count = fields(2).toLong
     require(count >= 0, "Invalid accepted input block count")
     val parent = if (fields.length == 6) Some(Head(fields(3), fields(4).toLong, fields(5))) else None
@@ -236,27 +270,35 @@ private[spark] object RetainedDeltaRows {
       proof: String,
       schema: StructType
   ): DataFrame = {
-    val db = open(spark, view)
-    val path = statePath(spark, view)
+    val db     = open(spark, view)
+    val path   = statePath(spark, view)
     val blocks = scala.collection.mutable.ArrayBuffer.empty[Partition]
-    var next = Option(head)
+    var next   = Option(head)
     db.withSession {
       while (next.nonEmpty) {
-        val current = next.get
+        val current                = next.get
         val (bytes, count, parent) = stamp(db, current, identity)
-        val hash = MessageDigest.getInstance("SHA-256")
-        var index = 0L
+        val hash                   = MessageDigest.getInstance("SHA-256")
+        var index                  = 0L
         while (index < count) {
-          val checksum = db.get(Family, key(current.id, -2L - index)).getOrElse(
-            throw new IllegalStateException("Missing accepted input checksum"))
+          val checksum = db
+            .get(Family, key(current.id, -2L - index))
+            .getOrElse(throw new IllegalStateException("Missing accepted input checksum"))
           hash.update(checksum)
           val blockKey = key(current.id, index)
-          blocks += new Block(blocks.size, () => OpenIvmStateBarrier.withInputBlock(path) {
-            val block = db.get(Family, blockKey).getOrElse(throw new IllegalStateException("Missing accepted input block"))
-            require(MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(block), checksum),
-              "Accepted input block digest mismatch")
-            block
-          })
+          blocks += new Block(
+            blocks.size,
+            () =>
+              OpenIvmStateBarrier.withInputBlock(path) {
+                val block =
+                  db.get(Family, blockKey).getOrElse(throw new IllegalStateException("Missing accepted input block"))
+                require(
+                  MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(block), checksum),
+                  "Accepted input block digest mismatch"
+                )
+                block
+              }
+          )
           index += 1L
         }
         require(hex(hash.digest(bytes)) == current.digest, "Accepted input digest mismatch")

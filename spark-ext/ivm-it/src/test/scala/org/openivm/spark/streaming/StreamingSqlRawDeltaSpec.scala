@@ -5,16 +5,20 @@ import org.scalatest.funspec.AnyFunSpec
 
 class StreamingSqlRawDeltaSpec extends AnyFunSpec with StreamingSqlTestSupport {
   private def raw(name: String, cdf: Boolean): Unit =
-    spark.sql(
-      s"""CREATE TABLE $name (id INT, value STRING) USING DELTA
+    spark
+      .sql(
+        s"""CREATE TABLE $name (id INT, value STRING) USING DELTA
          |TBLPROPERTIES ('delta.enableChangeDataFeed'='$cdf', 'delta.enableDeletionVectors'='false')""".stripMargin
-    ).collect()
+      )
+      .collect()
 
   private def mixedMerge(name: String): Unit =
-    spark.sql(
-      s"""MERGE INTO $name t USING (SELECT * FROM VALUES (1, 'updated'), (2, 'mixed-insert') AS src(id, value)) s
+    spark
+      .sql(
+        s"""MERGE INTO $name t USING (SELECT * FROM VALUES (1, 'updated'), (2, 'mixed-insert') AS src(id, value)) s
          |ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *""".stripMargin
-    ).collect()
+      )
+      .collect()
 
   describe("raw Delta inputs to streaming tables") {
     Seq("log", "cdf").foreach { mode =>
@@ -34,21 +38,29 @@ class StreamingSqlRawDeltaSpec extends AnyFunSpec with StreamingSqlTestSupport {
         skipped.status.queryId shouldBe first.status.queryId
         assertBagEqual(target, "SELECT * FROM VALUES (1, 'before'), (1, 'before')")
 
-        spark.sql(
-          s"""MERGE INTO $source t USING (SELECT * FROM VALUES (3, 'insert-only') AS src(id, value)) s
+        spark
+          .sql(
+            s"""MERGE INTO $source t USING (SELECT * FROM VALUES (3, 'insert-only') AS src(id, value)) s
              |ON t.id = s.id WHEN NOT MATCHED THEN INSERT *""".stripMargin
-        ).collect()
+          )
+          .collect()
         insertRows(source, "(4, 'DELETE')")
         insertRows(source, "(5, 'later')")
         val resumed = createStreamingSqlToCompletion(declaration)
         resumed.status.checkpointLocation shouldBe first.status.checkpointLocation
         resumed.progress.count(_.numInputRows > 0) should be >= 2
         spark.table(target).columns.toSeq shouldBe Seq("id", "value")
-        assertBagEqual(target, "SELECT * FROM VALUES (1, 'before'), (1, 'before'), (3, 'insert-only'), (4, 'DELETE'), (5, 'later')")
-        val retuned = createStreamingSqlToCompletion(declaration.replace("'maxFilesPerTrigger'='1'", "'maxFilesPerTrigger'='3'"))
+        assertBagEqual(
+          target,
+          "SELECT * FROM VALUES (1, 'before'), (1, 'before'), (3, 'insert-only'), (4, 'DELETE'), (5, 'later')"
+        )
+        val retuned =
+          createStreamingSqlToCompletion(declaration.replace("'maxFilesPerTrigger'='1'", "'maxFilesPerTrigger'='3'"))
         retuned.status.queryId shouldBe first.status.queryId
         retuned.inputRows shouldBe 0L
-        intercept[Exception](createStreamingSql(declaration.replace("'true'", "'false'"))).getMessage should include("definition")
+        intercept[Exception](createStreamingSql(declaration.replace("'true'", "'false'"))).getMessage should include(
+          "definition"
+        )
       }
 
       it(s"fails an append-output $mode stream on a whole overwrite even when skip is enabled") {
@@ -56,10 +68,12 @@ class StreamingSqlRawDeltaSpec extends AnyFunSpec with StreamingSqlTestSupport {
         val target = s"strraw_${mode}_reset_out"
         raw(source, cdf = mode == "cdf")
         insertRows(source, "(1, 'before')")
-        val query = process(createStreamingSql(
-          s"""CREATE STREAMING TABLE $target AS SELECT * FROM STREAM($source)
+        val query = process(
+          createStreamingSql(
+            s"""CREATE STREAMING TABLE $target AS SELECT * FROM STREAM($source)
              |WITH ('changeFeedMode'='$mode', 'skipChangeCommits'='true')""".stripMargin
-        ))
+          )
+        )
         spark.sql(s"INSERT OVERWRITE TABLE $source VALUES (2, 'replacement')").collect()
         val error = intercept[StreamingQueryException](process(query))
         error.getMessage.toLowerCase should include("overwrite")
@@ -92,7 +106,7 @@ class StreamingSqlRawDeltaSpec extends AnyFunSpec with StreamingSqlTestSupport {
       insertRows(events, "(3, 'kept')")
       process(query)
       stopStreamingSql(target)
-      val check = "spark.databricks.delta.retentionDurationCheck.enabled"
+      val check    = "spark.databricks.delta.retentionDurationCheck.enabled"
       val original = spark.conf.getOption(check)
       spark.conf.set(check, "false")
       try spark.sql(s"VACUUM $labels RETAIN 0 HOURS").collect()
@@ -101,10 +115,12 @@ class StreamingSqlRawDeltaSpec extends AnyFunSpec with StreamingSqlTestSupport {
       val resumed = createStreamingSql(statement.replace("'log') AS e", "'LOG', 'maxFilesPerTrigger'='1') AS e"))
       resumed.queryId shouldBe first.queryId
       process(resumed)
-      assertBagEqual(target,
+      assertBagEqual(
+        target,
         """SELECT * FROM VALUES ('first', 'ORIGINAL', 'original'), ('second', 'ORIGINAL', 'updated'),
           |('third', 'ADDED', 'added'), ('kept', 'ADDED', 'rewritten'), ('again', 'ORIGINAL', 'updated'),
-          |('persisted', 'ADDED', 'rewritten')""".stripMargin)
+          |('persisted', 'ADDED', 'rewritten')""".stripMargin
+      )
     }
 
     it("isolates repeated view leaves and a different provider on the same table") {
@@ -119,9 +135,14 @@ class StreamingSqlRawDeltaSpec extends AnyFunSpec with StreamingSqlTestSupport {
       val statement =
         s"""CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS
            |SELECT * FROM STREAM($view) WITH ('changeFeedMode'='log', 'skipChangeCommits'='true', 'startingVersion'='0')
-           |UNION ALL SELECT * FROM STREAM($source) WITH ('changeFeedMode'='cdf', 'startingVersion'='${sourceVersion(source)}')""".stripMargin
+           |UNION ALL SELECT * FROM STREAM($source) WITH ('changeFeedMode'='cdf', 'startingVersion'='${sourceVersion(
+            source
+          )}')""".stripMargin
       createStreamingSqlToCompletion(statement)
-      assertBagEqual(target, "SELECT * FROM VALUES (1, 'before'), (1, 'before'), (3, 'later'), (3, 'later'), (3, 'later')")
+      assertBagEqual(
+        target,
+        "SELECT * FROM VALUES (1, 'before'), (1, 'before'), (3, 'later'), (3, 'later'), (3, 'later')"
+      )
     }
 
     it("rejects a non-append CDF correction by default instead of filtering its preimage") {
@@ -129,9 +150,11 @@ class StreamingSqlRawDeltaSpec extends AnyFunSpec with StreamingSqlTestSupport {
       val target = "strraw_strict_out"
       raw(source, cdf = true)
       insertRows(source, "(1, 'original')")
-      val query = process(createStreamingSql(
-        s"CREATE STREAMING TABLE $target AS SELECT * FROM STREAM($source) WITH ('changeFeedMode'='cdf')"
-      ))
+      val query = process(
+        createStreamingSql(
+          s"CREATE STREAMING TABLE $target AS SELECT * FROM STREAM($source) WITH ('changeFeedMode'='cdf')"
+        )
+      )
       mixedMerge(source)
       intercept[StreamingQueryException](process(query)).getMessage.toLowerCase should include("correction")
       assertBagEqual(target, "SELECT 1, 'original'")
@@ -140,8 +163,10 @@ class StreamingSqlRawDeltaSpec extends AnyFunSpec with StreamingSqlTestSupport {
     it("preserves event-time watermarks after hiding the CDF columns") {
       val source = "strraw_watermark_src"
       val target = "strraw_watermark_out"
-      spark.sql(s"""CREATE TABLE $source (id INT, ts TIMESTAMP) USING DELTA
-                    |TBLPROPERTIES ('delta.enableChangeDataFeed'='true')""".stripMargin).collect()
+      spark
+        .sql(s"""CREATE TABLE $source (id INT, ts TIMESTAMP) USING DELTA
+                    |TBLPROPERTIES ('delta.enableChangeDataFeed'='true')""".stripMargin)
+        .collect()
       insertRows(source, "(1, TIMESTAMP '2024-01-01 00:01:00'), (2, TIMESTAMP '2024-01-01 01:00:00')")
       createStreamingSqlToCompletion(
         s"""CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow') AS
@@ -189,10 +214,12 @@ class StreamingSqlRawDeltaSpec extends AnyFunSpec with StreamingSqlTestSupport {
         intercept[Exception](createStreamingSql(s"CREATE STREAMING TABLE $target AS SELECT * FROM $input"))
         spark.catalog.tableExists(target) shouldBe false
       }
-      val error = intercept[Exception](createStreamingSql(
-        s"""CREATE STREAMING TABLE $target AS SELECT e.id FROM STREAM($source) e
+      val error = intercept[Exception](
+        createStreamingSql(
+          s"""CREATE STREAMING TABLE $target AS SELECT e.id FROM STREAM($source) e
            |JOIN $alias WITH ('changeFeedMode'='log') d ON e.id=d.id""".stripMargin
-      ))
+        )
+      )
       error.getMessage should include("managed")
       spark.catalog.tableExists(target) shouldBe false
     }
