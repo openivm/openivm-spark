@@ -114,7 +114,7 @@ private[commands] object ClockedCdf {
     val refreshTypeName = "GROUP_RECOMPUTE"
     def changes(input: Inputs): Option[Result] = for {
       previous <- input.meta.properties.get(RangeAggregateState.Property)
-      update <- RangeAggregateState.attempt(
+      update <- RangeAggregateState.prepare(
         input.spark,
         input.meta.location,
         frozen,
@@ -169,7 +169,7 @@ private[commands] object ClockedCdf {
         insertOnly: => Boolean,
         writeSlice: SliceWriter = _ => false,
         locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
-    ): Option[Result] = Try {
+    ): Option[Result] = {
       val last    = previous(meta.properties)
       val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked)
       val inputs  = pinned.sources.map(s => s.name -> s).toMap
@@ -187,8 +187,14 @@ private[commands] object ClockedCdf {
           }
           batch.startVersionExclusive
         }
-        require(s.tracked && watermarks.get(name).contains(ChangeWatermark.DeltaVersion(start)))
-        require(CdfCreateSnapshots.trackedAtCreate(meta.properties, name, s.dataPath, s.tableId, start))
+        require(
+          s.tracked && watermarks.get(name).contains(ChangeWatermark.DeltaVersion(start)),
+          s"Clocked CDF source '$name' has no matching watermark at version $start"
+        )
+        require(
+          CdfCreateSnapshots.trackedAtCreate(meta.properties, name, s.dataPath, s.tableId, start),
+          s"Clocked CDF source '$name' does not match the recorded Delta identity at version $start"
+        )
       }
       val head = DeltaTableVersion.deltaLogOption(spark, meta.location).get.update()
       require(
@@ -226,7 +232,7 @@ private[commands] object ClockedCdf {
       else if (plan.drivingTable.exists(pinned.emptySources.contains) && head.checksumOpt.exists(_.numFiles == 0L))
         Some(Update("clocked_empty_driver", () => ()))
       else plan.changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly, writeSlice))
-    }.toOption.flatten
+    }
   }
 
   def admit(
