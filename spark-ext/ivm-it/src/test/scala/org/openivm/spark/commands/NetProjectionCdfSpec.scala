@@ -207,8 +207,23 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
       refreshMv("labels")
       assertMvCorrect("labels", query)
     }
-    val checksum = log.update().checksumOpt.isDefined
+    val snapshot = log.update()
+    val checksum = snapshot.checksumOpt.isDefined
     check("DELETE FROM deliveries WHERE id=2")
+    if (checksum) {
+      val committed = log.update()
+      committed.version shouldBe snapshot.version + 1L
+      val changes = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", committed.version)
+        .load(path)
+      changes.filter("_change_type='delete'").count() shouldBe 6L
+      changes.filter("_change_type='insert'").count() shouldBe 5L
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .count(r => r.viewName.endsWith("labels") && r.stepName == "terminal_file_replacement") shouldBe 1
+    }
     if (spark.version.startsWith("4.")) assert(checksum)
     if (checksum) folds shouldBe 1
     val zeros = spark

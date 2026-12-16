@@ -8377,7 +8377,8 @@ case class RefreshMaterializedViewCommand(
             CompactCdfWrite.priorState(signed.get, meta, provenTerminal) match {
               case Some(old) =>
                 profile.timeStep("terminal_projection_fold") {
-                  CompactCdfWrite.publish(NetProjection.replacement(old, signed.get, recordSmallGroup), meta.location)
+                  val next = NetProjection.replacement(old, signed.get, recordSmallGroup)
+                  CompactCdfWrite.publishTerminal(next, meta, profile)
                 }
               case None =>
                 NetProjection.write(
@@ -11818,7 +11819,7 @@ case class RefreshMaterializedViewCommand(
                     true
                   case SharedMaxByAggregateRule.Replace(writers, _) =>
                     profile.timeStep("max_by_checked_winners", s"writers=$writers") {
-                      CompactCdfWrite.publish(checked.rows, meta.location, writers = writers)
+                      CompactCdfWrite.publishTerminal(checked.rows, meta, profile, writers)
                     }
                     true
                   case SharedMaxByAggregateRule.Merge =>

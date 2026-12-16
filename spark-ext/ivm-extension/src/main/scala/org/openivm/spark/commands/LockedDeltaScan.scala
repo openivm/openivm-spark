@@ -49,7 +49,7 @@ private[commands] object LockedDeltaScan {
 
   // A checksum may omit its file list. Replay only small, contiguous logs
   // starting at version zero, and cross-check the result against the CRC.
-  private def committedFiles(snapshot: Snapshot, maxBytes: Long, logBudget: Long): Option[Seq[AddFile]] = {
+  private[commands] def committedFiles(snapshot: Snapshot, maxBytes: Long, logBudget: Long): Option[Seq[AddFile]] = {
     val log = snapshot.deltaLog
     if (snapshot.version < 0 || snapshot.version >= log.checkpointInterval(snapshot.metadata)) return None
     val crc    = snapshot.checksumOpt.filter(_.tableSizeBytes <= maxBytes).getOrElse(return None)
