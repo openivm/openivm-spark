@@ -78,7 +78,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       calendarDomain: Option[CalendarDomain] = None,
       eligibleKeys: Option[Set[String]] = None,
       useCurrentOwner: Boolean = false,
-      allowTaggedOwners: Boolean = false
+      allowTaggedOwners: Boolean = false,
+      priorOwner: => Option[LogicalPlan] = None
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
     val root =
@@ -588,6 +589,38 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     }
     val current = pin(root)
 
+    // Each preserved owner contributes at least one row to a chain of
+    // LEFT JOINs. The old output therefore supplies both lookup columns for
+    // every unchanged owner. New or moved owners have their own CDF trace.
+    lazy val retained = priorOwner
+    def retainedLookup(
+        owner: LogicalPlan,
+        id: Expression,
+        key: Expression
+    ): Option[(LogicalPlan, Attribute, Attribute)] = {
+      def index(column: Expression): Option[Int] = {
+        def visible(p: LogicalPlan): Option[Attribute] = p match {
+          case n if n eq owner => Some(column).collect { case a: Attribute if n.outputSet.contains(a) => a }
+          case j: Join if j.joinType == LeftOuter => visible(j.left)
+          case s: SubqueryAlias                   => visible(s.child)
+          case q: Project =>
+            visible(q.child).flatMap(a => q.projectList.find(e => strip(e).semanticEquals(a)).map(_.toAttribute))
+          case _ => None
+        }
+        visible(root).flatMap(a => root.output.indices.find(i => root.output(i).exprId == a.exprId))
+      }
+      for {
+        i    <- index(id)
+        k    <- index(key)
+        plan <- retained
+        if plan.output.size == root.output.size
+        if plan.output(i).dataType == id.dataType && plan.output(k).dataType == key.dataType
+        if plan.output(i).name == root.output(i).name && plan.output(k).name == root.output(k).name
+      } yield RefreshProfile.timeActiveStep("ordinal_retained_lookup") {
+        (plan, plan.output(i), plan.output(k))
+      }
+    }
+
     // Each trace visits the changed leaves in the same order. Keep all the
     // columns proved on every branch, then deduplicate equivalent CDF scans.
     val feeds = changed.iterator.map { source =>
@@ -619,10 +652,15 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         case Some(Lookup(owner, id, key, includeImages, matches, previous)) =>
           val foreignKeys = owners(previous)
           val changed     = foreignKeys.output.head
-          val condition   = matches(id, changed)
-          val matched     = Join(pin(owner), foreignKeys, LeftSemi, Some(condition), JoinHint.NONE)
-          val name        = proofs.head._1.name
-          val currentKeys = Project(Seq(Alias(key, name)()), matched)
+          val saved =
+            if (useCurrentOwner && !includeImages && previous.isEmpty && owner.exists(_.isInstanceOf[Window]))
+              retainedLookup(owner, id, key)
+            else None
+          val (relation, joinOn, project) = saved.getOrElse((pin(owner), id, key))
+          val condition                   = matches(joinOn, changed)
+          val matched                     = Join(relation, foreignKeys, LeftSemi, Some(condition), JoinHint.NONE)
+          val name                        = proofs.head._1.name
+          val currentKeys                 = Project(Seq(Alias(project, name)()), matched)
           if (includeImages) {
             val changedKeys = Project(Seq(Alias(through(key, attrs, columns), name)()), delta)
             Union(Seq(currentKeys, changedKeys))

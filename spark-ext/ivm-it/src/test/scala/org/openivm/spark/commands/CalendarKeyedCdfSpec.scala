@@ -768,6 +768,43 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     }
   }
 
+  it("uses visible lookup keys from ranked groups without losing new or moved owners") {
+    sql("CREATE TABLE release_history(team STRING, region INT, revision INT) USING DELTA")
+    sql("CREATE TABLE release_labels(region INT, label STRING) USING DELTA")
+    sql("INSERT INTO release_history VALUES ('a',1,1),('a',1,2),('b',2,1),('c',NULL,2)")
+    sql("INSERT INTO release_labels VALUES (1,'west'), (NULL,'unassigned')")
+    val q = """WITH history AS (
+      | SELECT team,region,revision,lag(revision) OVER (PARTITION BY team ORDER BY revision) AS prior_revision
+      | FROM release_history), grouped AS (
+      | SELECT team,region,max(revision) AS latest, min(prior_revision) AS first_seen
+      | FROM history GROUP BY team,region)
+      | SELECT row_number() OVER (ORDER BY team, g.region) AS pos, g.team, g.region AS zone,
+      |        g.latest,g.first_seen,l.label,current_timestamp() AS checked
+      | FROM grouped g LEFT JOIN release_labels l ON g.region <=> l.region""".stripMargin
+    val view = "ranked_release_labels"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(view)
+      val id    = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      val state = MvCatalog.lookup(spark, id).get.properties(ClockedCdf.Property)
+      val us = org.apache.spark.sql.catalyst.util.DateTimeUtils
+        .instantToMicros(java.time.Instant.parse(state.takeWhile(_ != '|')))
+      assertMvCorrect(view, q.replace("current_timestamp()", s"timestamp_micros($us)"))
+    }
+    sql("INSERT INTO release_labels VALUES (2,'east')")
+    check()
+    sql("UPDATE release_history SET region=2 WHERE team='a' AND revision=2")
+    sql("INSERT INTO release_history VALUES ('d',2,1)")
+    sql("UPDATE release_labels SET label='new' WHERE region=2 OR region IS NULL")
+    check()
+    sql("DELETE FROM release_labels WHERE region=2")
+    sql("DELETE FROM release_history WHERE team='b'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_retained_lookup") shouldBe 3
+  }
+
   it("repairs a ranked calendar spine after changes to grouped facts, lookup rows and the day") {
     sql("CREATE TABLE days(day DATE) USING DELTA")
     sql("INSERT INTO days VALUES (current_date()-1), (current_date()), (current_date()+1)")

@@ -639,7 +639,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             calendarDomain = grid,
             eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)).orElse(extrema.map(_.keys)),
             allowTaggedOwners = extrema.nonEmpty,
-            useCurrentOwner = ordinal.exists(_.clock.isDefined)
+            useCurrentOwner = ordinal.exists(_.clock.isDefined),
+            priorOwner = if (previous == today && spark.sparkContext.isLocal) {
+              val old = StatementClockProjection.previousRows(spark, input.meta)
+              Some(LockedDeltaScan.pinned(old, input.meta.lastVersion).queryExecution.analyzed)
+            } else None
           )
           .toOption
         (changes, rows) = pair
