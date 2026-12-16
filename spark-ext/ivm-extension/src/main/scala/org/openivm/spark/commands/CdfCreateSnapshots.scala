@@ -405,11 +405,18 @@ private[spark] object CdfCreateSnapshots {
   /** Current versions of the tracked `sources` that are no longer the physical Delta table the view recorded
     * (same data path and table ID). Views without a recorded vector report none.
     */
-  def replacedSources(spark: SparkSession, properties: Map[String, String], sources: Seq[String]): Map[String, Long] = {
+  def replacedSources(
+      spark: SparkSession,
+      properties: Map[String, String],
+      sources: Seq[String],
+      locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
+  ): Map[String, Long] = {
     val recorded = recordedIdentities(properties)
     sources.flatMap { source =>
       recorded.get(source.toLowerCase(java.util.Locale.ROOT)).flatMap { case (dataPath, tableId) =>
-        DeltaTableVersion.deltaLogOption(spark, source).flatMap { log =>
+        // The upstream read lock covers both change collection and this check.
+        // Refresh the log and compare both identities even on a locked source.
+        locked.get(source).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source)).flatMap { log =>
           val snapshot = log.update()
           val replaced = path(log.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
           if (replaced && snapshot.version >= 0L) Some(source -> snapshot.version) else None

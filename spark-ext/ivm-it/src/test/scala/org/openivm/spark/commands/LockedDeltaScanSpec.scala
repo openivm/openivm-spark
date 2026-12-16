@@ -56,6 +56,27 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
     ids(fixed) shouldBe Seq(2, 3, 3, 4)
   }
 
+  it("checks locked source identities even when a replacement has the same version") {
+    val name = "default.locked_items"
+    sql(s"CREATE TABLE $name (k INT) USING DELTA")
+    val rows    = spark.table(name)
+    val log     = DeltaTableVersion.deltaLogFromPlan(rows.queryExecution.analyzed).get
+    val current = log.update()
+    val locked  = Map(name -> ResolvedSource(rows, log, current.version))
+    val tableId = current.metadata.id
+    val path    = log.dataPath.toString
+    def check(location: String, id: String): Unit = {
+      val vector   = s"""[{"tracked":true,"source":"$name","path":"$location","tableId":"$id"}]"""
+      val props    = Map(CdfCreateSnapshots.Property -> vector)
+      val expected = if (location == path && id == tableId) Map.empty[String, Long] else Map(name -> current.version)
+      CdfCreateSnapshots.replacedSources(spark, props, Seq(name), locked) shouldBe expected
+      CdfCreateSnapshots.replacedSources(spark, props, Seq(name)) shouldBe expected
+    }
+    check(path, tableId)
+    check(path, "former-id")
+    check(path + "-relocated", tableId)
+  }
+
   it("uses the current deletion vector when the CRC omits AddFiles") {
     val option = "spark.databricks.delta.allFilesInCrc.enabled"
     val saved  = spark.conf.getOption(option)

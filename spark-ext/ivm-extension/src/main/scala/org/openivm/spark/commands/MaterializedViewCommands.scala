@@ -6408,7 +6408,7 @@ case class RefreshMaterializedViewCommand(
           meta.refreshType != RefreshTypeCode.Static
         )
           profile.timeObservedStep("source_identity_check") {
-            CdfCreateSnapshots.replacedSources(spark, meta.properties, changeFeedSources)
+            CdfCreateSnapshots.replacedSources(spark, meta.properties, changeFeedSources, resolvedCdf)
           }
         else Map.empty
       val identityCheckedBatches =
