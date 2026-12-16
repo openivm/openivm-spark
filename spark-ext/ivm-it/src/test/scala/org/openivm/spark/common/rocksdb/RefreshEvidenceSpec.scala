@@ -83,6 +83,28 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
     RefreshEvidence.createRefreshId(spark, mv) shouldBe created.get("refresh_id").asText()
   }
 
+  it("replays a qualified projection after its locked upstream has advanced") {
+    val parent = "rev_locked_parent"
+    val child  = "rev_locked_child"
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE rev_locked_input USING DELTA AS SELECT 1 AS k, 10 AS v")
+    sql(s"CREATE MATERIALIZED VIEW $parent $policy AS SELECT k, v FROM rev_locked_input")
+    sql(s"CREATE MATERIALIZED VIEW $child $policy AS SELECT p.k, p.v + 1 AS x FROM default.$parent p")
+    sql("INSERT INTO rev_locked_input VALUES (2, 20)")
+    refreshMv(parent)
+    refreshMv(child)
+    val row = latest(child)
+    row.get("outcome").asText() shouldBe "incremental_executed"
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r =>
+        r.refreshId == row.get("refresh_id").asText() && r.stepName == "locked_definition_analysis"
+      ) shouldBe true
+    sql("INSERT INTO rev_locked_input VALUES (3, 30)")
+    refreshMv(parent)
+    assertReplays(child, row)
+  }
+
   it("replays the exact statement clock of strictly incremental ranked views") {
     val src = "rev_rank_src"
     val mv  = "rev_rank_mv"
