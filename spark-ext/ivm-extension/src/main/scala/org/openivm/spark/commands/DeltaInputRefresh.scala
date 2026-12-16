@@ -28,7 +28,8 @@ private[commands] object DeltaInputRefresh {
       inputs: CdfCreateSnapshots.Captured,
       intervals: Seq[CdfChangeBatch],
       outcome: String,
-      reason: Option[String]
+      reason: Option[String],
+      republish: Boolean = false
   )
 
   private def transaction(intent: String): String = "openivm.inputs." + RewriteLineage.sha256Utf8(intent)
@@ -91,7 +92,8 @@ private[commands] object DeltaInputRefresh {
       meta: MvMetadata,
       query: LogicalPlan,
       lag: Option[MvStateLag],
-      profile: RefreshProfile
+      profile: RefreshProfile,
+      expectedScope: Option[String]
   ): Result = {
     val view = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
@@ -115,7 +117,14 @@ private[commands] object DeltaInputRefresh {
     require(consumed.forall { case (s, v) => positions.get(s).contains(ChangeWatermark.DeltaVersion(v)) },
       "Delta input watermark and MV state disagree")
     val pinned = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen)
+    val scope = DeltaInputs.currentScope(spark, meta, query, pinned)
+    DeltaInputPlan.validate(spark, expectedScope, Some(scope))
     val base = snapshot.version
+    DeltaInputPlan.publication(expectedScope, meta).foreach { case (outcome, reason) =>
+      require(lag.isEmpty && base == meta.lastVersion, "Cannot republish an altered target")
+      val restored = DeltaInputs.recorded(spark, view, query, pinned, meta.properties(Property), scope.digest)
+      return Result(meta, restored, Nil, outcome, reason, republish = true)
+    }
     if (lag.nonEmpty) {
       // A late state-sync restore or an external write is not a reason to rebuild.
       // Complete only our own single Delta transaction with its exact staged cut.
@@ -126,7 +135,7 @@ private[commands] object DeltaInputRefresh {
         pending.path("base").asLong(-1L) == base - 1L && lag.exists(_.liveVersion == base) &&
         committed(target, base, intent), s"Unproven Delta input publication for $view")
       val encoded = pending.get("cut").asText()
-      val restored = DeltaInputs.recorded(spark, view, meta.querySql, query, pinned, encoded)
+      val restored = DeltaInputs.recorded(spark, view, query, pinned, encoded, scope.digest)
       val clock = pending.get("clock").asText()
       program.previous(Map(ClockedCdf.Property -> clock))
       val reason = pending.get("reason").asText()
@@ -154,6 +163,7 @@ private[commands] object DeltaInputRefresh {
           throw new IllegalStateException(s"No proven incremental plan for Delta subscription $view"))
       }
     cut.pinned.verify(spark)
+    scope.verifyRoots(spark)
     instruction match {
       case ClockedCdf.Unchanged =>
         val (outcome, reason) =

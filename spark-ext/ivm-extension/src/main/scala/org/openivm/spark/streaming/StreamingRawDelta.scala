@@ -12,6 +12,7 @@ import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.sources.StreamSourceProvider
 import org.apache.spark.sql.types.StructType
+import org.openivm.spark.commands.CdfCreateSnapshots
 import org.openivm.spark.common.{DeltaSourceChanges, DeltaSourcePolicy}
 
 import java.util.Locale
@@ -47,7 +48,7 @@ private[streaming] object StreamingRawDelta {
   def native(options: Map[String, String]): Map[String, String] =
     options.filterNot { case (key, _) =>
       val normalized = key.toLowerCase(Locale.ROOT)
-      EngineKeys.contains(normalized) || normalized == TableId
+      EngineKeys.contains(normalized) || normalized == TableId || normalized == StreamingDeltaReset.Owner
     }
 
   def validate(snapshot: Snapshot, id: String, policy: DeltaSourcePolicy): Unit = {
@@ -74,11 +75,32 @@ private[streaming] object StreamingRawDelta {
     rows.where(keep).drop(FeedColumns.toSeq: _*)
   }
 
-  def changes(log: DeltaLog, id: String, start: Long, end: Long, policy: DeltaSourcePolicy): DeltaSourceChanges.Plan = {
+  def snapshotAt(spark: SparkSession, path: String, id: String, version: Long): DataFrame = {
+    val pinned = spark.read.format("delta")
+      .option("ignoreMissingFiles", "false")
+      .option("ignoreCorruptFiles", "false")
+      .option("versionAsOf", version)
+      .load(path)
+    CdfCreateSnapshots.verifyRead(pinned, "streaming input", path, id, version)
+    pinned
+  }
+
+  def changes(
+      log: DeltaLog,
+      id: String,
+      start: Long,
+      end: Long,
+      policy: DeltaSourcePolicy,
+      allowReset: Boolean = false
+  ): DeltaSourceChanges.Plan = {
     val plan = DeltaSourceChanges.plan(log, id, start, end, policy.mode, policy.skip, managed = false)
-    if (plan.overwrites.nonEmpty || (plan.accepted.nonEmpty && !plan.insertOnly))
+    if (plan.overwrites.nonEmpty && !allowReset)
       StreamingTableErrors.invalid(
-        s"Raw Delta versions ($start, $end] contain a correction or overwrite; an append stream cannot retract prior output"
+        "A whole overwrite requires an AvailableNow append stream with one stateless raw Delta driver"
+      )
+    if (plan.overwrites.isEmpty && plan.accepted.nonEmpty && !plan.insertOnly)
+      StreamingTableErrors.invalid(
+        s"Raw Delta versions ($start, $end] contain a correction; an append stream cannot retract prior output"
       )
     plan
   }
@@ -122,7 +144,7 @@ final class StreamingRawDeltaProvider extends StreamSourceProvider {
       snapshot,
       metadataPath
     )
-    new StreamingRawDeltaSource(reader, policy, id)
+    new StreamingRawDeltaSource(reader, policy, id, parameters.get(StreamingDeltaReset.Owner))
   }
 }
 
@@ -134,7 +156,8 @@ private[streaming] trait StreamingDeltaStart {
 private final class StreamingRawDeltaSource(
     reader: DeltaSource with StreamingDeltaStart,
     policy: DeltaSourcePolicy,
-    id: String
+    id: String,
+    resetOwner: Option[String]
 ) extends Source with SupportsTriggerAvailableNow {
   override def schema: StructType =
     if (policy.mode == "cdf") StructType(reader.schema.fields.filterNot(field => StreamingRawDelta.FeedColumns(field.name)))
@@ -143,9 +166,24 @@ private final class StreamingRawDeltaSource(
   override def getOffset: Option[Offset] = reader.getOffset
   override def getDefaultReadLimit(): ReadLimit = reader.getDefaultReadLimit
   override def prepareForTriggerAvailableNow(): Unit = reader.prepareForTriggerAvailableNow()
-  override def latestOffset(start: ReadOffset, limit: ReadLimit): ReadOffset = reader.latestOffset(start, limit)
+  override def latestOffset(start: ReadOffset, limit: ReadLimit): ReadOffset = {
+    val proposed = reader.latestOffset(start, limit)
+    if (proposed == null || resetOwner.isEmpty) return proposed
+    val offset = reader.toDeltaSourceOffset(proposed)
+    // Delta may admit a prefix of an add/remove commit. A replacement snapshot must be admitted
+    // as one atomic commit, never emitted once for each file of the same overwrite.
+    if (offset.isInitialSnapshot || offset.index < 0L || Option(start).exists(reader.toDeltaSourceOffset(_) == offset))
+      proposed
+    else {
+      val version = offset.reservoirVersion
+      val cut = DeltaSourceChanges.plan(reader.deltaLog, id, version - 1L, version, policy.mode, policy.skip, managed = false)
+      if (cut.overwrites.nonEmpty) before(version + 1L) else proposed
+    }
+  }
   override def commit(end: Offset): Unit = reader.commit(end)
   override def stop(): Unit = reader.stop()
+
+  private def before(v: Long): DeltaSourceOffset = DeltaSourceOffset(id, v, DeltaSourceOffset.BASE_INDEX, false)
 
   override def getBatch(start: Option[Offset], end: Offset): DataFrame = {
     val from = start.map(reader.toDeltaSourceOffset)
@@ -164,7 +202,18 @@ private final class StreamingRawDeltaSource(
     first.filter(_ <= last).filterNot(_ => from.contains(to) || to.isInitialSnapshot) match {
       case None => nativeBatch(start, end)
       case Some(version) =>
-        val plan = StreamingRawDelta.changes(reader.deltaLog, id, version - 1L, last, policy)
+        val plan = StreamingRawDelta.changes(reader.deltaLog, id, version - 1L, last, policy, allowReset = resetOwner.nonEmpty)
+        if (plan.overwrites.nonEmpty) {
+          val reset = plan.overwrites.last
+          val resume = before(reset.version + 1L)
+          if (to.compareTo(resume) < 0)
+            StreamingTableErrors.invalid("Cannot replay a partial whole-source overwrite as a complete snapshot")
+          val scan = new StreamingDeltaReset.SnapshotInput(
+            reader.spark.sqlContext, schema, resetOwner.get, reader.deltaLog.dataPath.toString, id, reset.version
+          )
+          val baseline = StreamingDatasetAccess.ofRows(reader.spark, LogicalRelation(scan, isStreaming = true))
+          return if (to == resume) baseline else baseline.unionByName(getBatch(Some(resume), end))
+        }
         val rewritten = plan.accepted.flatMap { case (lo, hi) =>
           reader.deltaLog.getChanges(lo, failOnDataLoss = true).take((hi - lo + 1L).toInt).collect {
             case (v, actions) if actions.exists { case remove: RemoveFile => remove.dataChange; case _ => false } => v
@@ -172,7 +221,6 @@ private final class StreamingRawDeltaSource(
         }
         if (plan.skipped.isEmpty && rewritten.isEmpty) nativeBatch(start, end)
         else {
-          def before(v: Long): DeltaSourceOffset = DeltaSourceOffset(id, v, DeltaSourceOffset.BASE_INDEX, false)
           def range(lo: Long, hi: Long): DataFrame = {
             val left  = if (lo == version && !from.exists(_.isInitialSnapshot)) start else Some(before(lo))
             val right = if (hi == last) end else before(hi + 1L)

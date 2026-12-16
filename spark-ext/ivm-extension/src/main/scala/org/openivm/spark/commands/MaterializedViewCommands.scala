@@ -3410,13 +3410,18 @@ case class CreateMaterializedViewCommand(
     refreshPolicy: RefreshPolicy = RefreshPolicy.Auto,
     orReplace: Boolean = false,
     replacing: Option[MaterializedViewReplacement.Intent] = None,
-    sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil
+    sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil,
+    statementHash: String = ""
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =
-    if (orReplace) MaterializedViewReplacement.run(spark, this) else runStatement(spark)
+    if (orReplace) MaterializedViewReplacement.run(spark, this)
+    else DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
+      if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
+      runStatement(spark, approval)
+    }
 
-  private def runStatement(spark: SparkSession): Seq[Row] = {
+  private def runStatement(spark: SparkSession, approval: Option[String]): Seq[Row] = {
     import MvCommandHelper._
 
     val createT0    = System.nanoTime()
@@ -3542,6 +3547,7 @@ case class CreateMaterializedViewCommand(
                   createUpstreamReadKeys.toSet,
                   createSourcePathKeys.toSet,
                   replacedDataPath,
+                  approval,
                   classification => createInsightClassification = Some(classification),
                   () => publication.metadataPublicationAttempted = true
                 )
@@ -3593,6 +3599,7 @@ case class CreateMaterializedViewCommand(
       expectedUpstreamMvLockKeys: Set[String],
       lockedSourcePathKeys: Set[String],
       lockedReplacedPath: Option[String],
+      approval: Option[String],
       recordInsightClassification: OpenIvmMaterializedViewInsightEvents.Classification => Unit,
       beforeMetadataPublication: () => Unit
   ): String = {
@@ -3615,6 +3622,17 @@ case class CreateMaterializedViewCommand(
       case Some(meta) if replacing.isDefined =>
         Some(MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath))
       case Some(meta) if ifNotExists =>
+        if (sourceOptions.nonEmpty || meta.properties.contains(DeltaSourcePolicy.Property)) {
+          require(sourceOptions.nonEmpty && meta.properties.contains(DeltaSourcePolicy.Property),
+            "Existing Delta input policy differs from CREATE IF NOT EXISTS")
+          val live = spark.sql(originalQueryText).queryExecution.analyzed
+          val (sources, schemas, _, _) = collectSourceSchemas(live)
+          val rules = DeltaInputs.resolve(spark, live, sourceOptions, sources)
+          val cut = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, live)
+          val scope = DeltaInputPlan.batch(spark, meta.name, originalQueryText, live, cut, rules)
+          DeltaInputPlan.validate(spark, approval, Some(scope))
+          require(scope.digest == DeltaInputs.definition(meta.properties), "Existing Delta input scope changed")
+        }
         if (OpenIvmExecutionSpan.hasActiveExport) {
           profile.timeObservedStep("create_guard_validation") {
             recordExistingCreateTelemetry(spark, meta, profile.refreshId)
@@ -4268,7 +4286,9 @@ case class CreateMaterializedViewCommand(
           require(recovered.contains(DeltaSourcePolicy.Property) == sourceRules.nonEmpty, "CREATE source options changed")
           recovered.get(DeltaSourcePolicy.Property).foreach { saved =>
             val current = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, Nil, physicalInitialPlan)
-            DeltaInputs.recorded(spark, metaName(name), originalQueryText, analyzed, current, saved, Some(sourceRules))
+            val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, current, sourceRules)
+            DeltaInputPlan.validate(spark, approval, Some(scope))
+            DeltaInputs.recorded(spark, metaName(name), analyzed, current, saved, scope.digest)
           }
           require(recovered.contains(ClockedCdf.Property) == clocked.isDefined, "CREATE clock proof changed")
           clocked.foreach(_.previous(recovered))
@@ -4285,7 +4305,11 @@ case class CreateMaterializedViewCommand(
             cdfCreateSnapshots = Some(captured)
             val subscription =
               if (sourceRules.isEmpty) Map.empty[String, String]
-              else DeltaInputs.create(spark, metaName(name), analyzed, originalQueryText, sourceRules, captured)
+              else {
+                val scope = DeltaInputPlan.batch(spark, name, originalQueryText, analyzed, captured, sourceRules)
+                DeltaInputPlan.validate(spark, approval, Some(scope))
+                DeltaInputs.create(spark, metaName(name), sourceRules, captured, scope)
+              }
             MvMetadata.changeWatermarkProperties(
               captured.versions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
             ) ++ captured.properties ++ clocked.toSeq.flatMap(_.state) ++ subscription
@@ -4879,6 +4903,7 @@ case class CreateMaterializedViewCommand(
           val version = DeltaTableVersion.requireLatest(spark, dataLocation)
           OpenIvmStateBarrier.withMutation(spark) {
             beforeMetadataPublication()
+            DeltaInputPlan.bindTarget(approval, writtenDataTableId.get)
             val witnessToken =
               if (interceptWitnessEnabled(spark)) Some(UUID.randomUUID().toString) else None
             groupedInitial.foreach { initial =>
@@ -5183,7 +5208,8 @@ case class RefreshMaterializedViewCommand(
     sourceVersionAdvance: Option[SourceVersionAdvanceRequest] = None,
     expectedQueryHash: Option[String] = None,
     expectedTableId: Option[String] = None,
-    policyChange: Option[RefreshPolicy] = None
+    policyChange: Option[RefreshPolicy] = None,
+    statementHash: String = ""
 ) extends LeafRunnableCommand {
 
   require(expectedTableId.isEmpty || expectedQueryHash.isDefined, "A table ID pin requires an expected query hash")
@@ -5213,9 +5239,11 @@ case class RefreshMaterializedViewCommand(
   // The refresh's shuffle files are deleted when it ends instead of when the driver next collects
   // their dependencies; see RefreshShuffleScope.
   override def run(spark: SparkSession): Seq[Row] =
-    org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext)(runRefresh(spark))
+    DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
+      org.apache.spark.openivm.RefreshShuffleScope(spark.sparkContext)(runRefresh(spark, approval))
+    }
 
-  private def runRefresh(spark: SparkSession): Seq[Row] = {
+  private def runRefresh(spark: SparkSession, approval: Option[String]): Seq[Row] = {
     import MvCommandHelper._
 
     val initialMeta =
@@ -5226,7 +5254,7 @@ case class RefreshMaterializedViewCommand(
         val rows = org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
           name.catalog.foreach(isolated.catalog.setCurrentCatalog)
           name.database.foreach(isolated.catalog.setCurrentDatabase)
-          copy(name = storedName).run(isolated)
+          copy(name = storedName).runRefresh(isolated, approval)
         }
         return if (expectedQueryHash.isEmpty) rows
         else rows.map(row => Row.fromSeq(row.toSeq.updated(2, sqlIdent(name))))
@@ -5362,7 +5390,8 @@ case class RefreshMaterializedViewCommand(
                       id => targetTableId = Some(id),
                       (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
                       spark,
-                      upstreamMvDeps
+                      upstreamMvDeps,
+                      approval
                     )
                   }
                 }
@@ -5768,7 +5797,8 @@ case class RefreshMaterializedViewCommand(
       recordTargetId: String => Unit,
       recordOutcome: (String, String, Option[String]) => Unit,
       compilerSession: SparkSession,
-      lockedUpstreams: Seq[MvCommandHelper.DirectMvDependency]
+      lockedUpstreams: Seq[MvCommandHelper.DirectMvDependency],
+      approval: Option[String]
   ): Seq[Row] = {
     import MvCommandHelper._
     import org.openivm.spark.compiler.LptsSparkDialect
@@ -6027,6 +6057,7 @@ case class RefreshMaterializedViewCommand(
           s"Materialized view ${sqlIdent(name)} requires recovery before advancing source versions"
         )
       val previous = staleWitness.fold(recoveredMeta)(witness => recoveredMeta.copy(lastVersion = witness.dataVersion))
+      if (!previous.properties.contains(DeltaSourcePolicy.Property)) DeltaInputPlan.validate(spark, approval, None)
       if (previous.properties.contains(DeltaSourcePolicy.Property))
         require(sourceVersionAdvance.isEmpty && policyChange.forall(_ == previous.refreshPolicy) && staleWitness.isEmpty,
           "A Delta subscription cannot be repinned, repaired, or switched to a different policy")
@@ -6321,7 +6352,7 @@ case class RefreshMaterializedViewCommand(
           "Delta subscription has no incremental baseline")
         val query = evidenceQuery.getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
         evidenceQuery = Some(query)
-        val completed = DeltaInputRefresh.run(spark, meta, query, stateLag, profile)
+        val completed = DeltaInputRefresh.run(spark, meta, query, stateLag, profile, approval)
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed.meta)
         evidenceCapture = Some(completed.inputs)
@@ -6332,9 +6363,10 @@ case class RefreshMaterializedViewCommand(
         OpenIvmExecutionSpan.recordActiveSourceVersions(observed)
         OpenIvmInsightEvents.sourceVersions(spark, refreshId, viewMeta,
           org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Refresh, "pending_source_versions", observed)
-        profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
+        if (!completed.republish) profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
           postRefreshCleanup(spark, name, meta, completed.intervals, viewNameStr, profile, sqlLog, qlogOrder,
             Some(completed.meta.lastVersion), Some(completed.meta))
+          DeltaInputPlan.remember(approval, completed.meta, completed.outcome, completed.reason)
         }
         emitEnd(completed.outcome, meta.refreshTypeName, completed.intervals.size)
         return Seq.empty
@@ -14725,6 +14757,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     RangeAggregateState.retireStored(spark, meta)
     val mvQual  = metaName(meta.name)
     val mvShort = meta.name.identifier
+    if (meta.properties.contains(DeltaSourcePolicy.Property) && FeatureGate.deltaCatalogEnabled(spark))
+      RetainedDeltaRows.retire(spark, mvQual)
     val shortOwnedByAnother = mvShort != mvQual &&
       MvCatalog.lookupStored(spark, TableIdentifier(mvShort)).isDefined
     val propagation = ChangePropagationFactory.forSession(spark)

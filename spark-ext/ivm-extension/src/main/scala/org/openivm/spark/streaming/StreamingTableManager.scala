@@ -13,10 +13,11 @@ import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener}
 import org.apache.spark.sql.types.{TimestampNTZType, TimestampType}
-import org.openivm.spark.commands.{MaterializedViewLifecycle, RefreshMutex}
+import org.openivm.spark.commands.{DeltaInputPlan, MaterializedViewLifecycle, RefreshMutex}
 import org.openivm.spark.common.{
   LifecycleDeadline,
   LifecycleDeadlineContext,
+  RetainedDeltaRows,
   LifecycleLockTimeoutException,
   MvCatalog,
   MvMetadata,
@@ -138,16 +139,31 @@ object StreamingTableManager {
   ): Unit =
     beforeCascadeDropHookForTesting = hook
 
-  def create(spark: SparkSession, spec: StreamingTableSpec): StreamingTableStatus =
-    withInsightOperation(spark, spec.name.mkString("."), command = "create") { insight =>
-      createInternal(spark, spec, insight)
-    }
-
-  private def createInternal(
+  def create(
       spark: SparkSession,
       spec: StreamingTableSpec,
-      insight: InsightOperation
-  ): StreamingTableStatus = {
+      expectedScope: Option[String] = None
+  ): StreamingTableStatus =
+    withInsightOperation(spark, spec.name.mkString("."), command = "create") { insight =>
+      createInternal(spark, spec, insight, expectedScope)
+    }
+
+  private final case class Prepared(
+      frame: DataFrame,
+      runtime: StreamingRuntimeOptions,
+      identity: String,
+      definition: StreamingTableDefinition,
+      plannedPath: Option[String],
+      expandsViews: Boolean,
+      inputs: Option[StreamingInputScope]
+  )
+
+  private[spark] def inputPlan(spark: SparkSession, spec: StreamingTableSpec): Option[DeltaInputPlan.Scope] =
+    SparkSessionAccess.withActiveSession(spark) {
+      prepare(spark, spec).inputs.map(_.scope)
+    }
+
+  private def prepare(spark: SparkSession, spec: StreamingTableSpec): Prepared = {
     StreamingLifecycleSettings.validateProgressRetention(spark)
     StreamingTableMetadata.validateProvider(spec)
     StreamingTableMetadata.validateUserProperties(spec.tableProperties)
@@ -173,13 +189,26 @@ object StreamingTableManager {
     val plannedPath = StreamingTableMetadata.plannedTargetPath(spark, spec.name, spec.location)
     plannedPath.foreach(path => StreamingTableMetadata.validateTargetPath(spark, path))
     StreamingTableMetadata.validateNoSourceTargetOverlap(spark, definition.sourcePaths, plannedPath)
+    val inputs = StreamingInputScope.prepare(spark, spec, frame.queryExecution.analyzed, identity, plannedPath, definition)
+    val scoped = definition.copy(inputScopeDigest = inputs.map(_.scope.digest))
+    Prepared(frame, runtime, identity, scoped, plannedPath, !(expandedQuery eq spec.query), inputs)
+  }
+
+  private def createInternal(
+      spark: SparkSession,
+      spec: StreamingTableSpec,
+      insight: InsightOperation,
+      expectedScope: Option[String]
+  ): StreamingTableStatus = {
+    val Prepared(frame, runtime, identity, definition, plannedPath, expandsViews, inputs) = prepare(spark, spec)
+    DeltaInputPlan.validate(spark, expectedScope, inputs.map(_.scope))
     val dependencySources = resolveManagedDependencySources(spark, definition)
     val rebuildAdmission = prepareRebuildAdmission(
       spark,
       spec,
       runtime,
       definition,
-      expandsViews = !(expandedQuery eq spec.query)
+      expandsViews
     )
     val descendants = rebuildAdmission.getOrElse(Seq.empty)
     val lockKeys = StreamingTableRegistry.provisionalKey(identity, plannedPath) +:
@@ -193,6 +222,7 @@ object StreamingTableManager {
 
     RefreshMutex.withLocks(readLockKeys, writeLockKeys, admissionDeadline) {
       StreamingTableRegistry.withTargetLocks(spark, lockKeys, admissionDeadline) {
+        inputs.foreach(_.verify(spark))
         val verifiedDependencySources = resolveManagedDependencySources(spark, definition)
         if (verifiedDependencySources != dependencySources)
           StreamingTableErrors.invalid(
@@ -204,6 +234,11 @@ object StreamingTableManager {
           val target   = StreamingTableMetadata.resolveDeltaTarget(spark, spec.name, requireTableIdMarker = true)
           val manifest = StreamingTableMetadata.readManifest(spark, target)
           StreamingTableMetadata.verifyOwned(spark, target, manifest)
+          inputs.foreach(_.verifyTarget(spark, target.identity, target.dataPath))
+          if (DeltaInputPlan.required(spark) && manifest.inputScopeDigest != definition.inputScopeDigest)
+            StreamingTableErrors.invalid("Guarded streaming input scope changed; cannot adopt or rebuild a different definition")
+          if (compatibleDefinition(manifest, definition) && manifest.inputScopeDigest != definition.inputScopeDigest)
+            StreamingTableErrors.invalid("The streaming input scope no longer matches its checkpoint definition")
           StreamingTableMetadata.validateNoSourceTargetOverlap(
             spark,
             definition.sourcePaths,
@@ -220,13 +255,20 @@ object StreamingTableManager {
             manifest,
             insight,
             rebuildAdmission,
-            expandsViews = !(expandedQuery eq spec.query)
+            expandsViews,
+            inputs
           )
         } else {
           if (plannedPath.isEmpty)
             StreamingTableErrors.invalid(
               "Cannot resolve a catalog-native target path before CREATE; specify LOCATION for this catalog"
             )
+          inputs.foreach { approved =>
+            val current = interrupted.map(_.dataPath)
+              .orElse(StreamingTableMetadata.plannedTargetPath(spark, spec.name, spec.location))
+              .getOrElse(StreamingTableErrors.invalid("Cannot verify the streaming checkpoint path"))
+            approved.verifyTarget(spark, StreamingTableMetadata.canonicalIdentity(spark, spec.name), current)
+          }
           val recovery = StreamingTableMetadata.pendingResetIntent(spark, identity)
           recovery match {
             case Some(intent) =>
@@ -396,9 +438,11 @@ object StreamingTableManager {
             definition.sourcePaths,
             Some(target.dataPath)
           )
+          inputs.foreach(_.verifyTarget(spark, target.identity, target.dataPath))
+          DeltaInputPlan.bindTarget(expectedScope, target.deltaTableId)
           val manifest = StreamingTableMetadata.writeManifest(spark, target, definition)
           publishDependencyTarget(spark, target, definition, verifiedDependencySources)
-          val status = startNative(spark, frame, spec, runtime, target, manifest, "initializing", insight.operationId)
+          val status = startNative(spark, frame, spec, runtime, target, manifest, "initializing", insight.operationId, inputs)
           insight.observe(status)
           StreamingInsightEvents.action(
             spark,
@@ -656,6 +700,7 @@ object StreamingTableManager {
             details = Seq("target_path" -> current.dataPath)
           )
           StreamingTableRegistry.forget(spark, registryKey)
+          RetainedDeltaRows.retire(spark, RetainedDeltaRows.streamOwner(target.identity))
           StreamingDependencyCatalog.remove(spark, target.identity)
           val status = StreamingTableStatus(
             tableName = target.sqlIdentifier,
@@ -987,7 +1032,8 @@ object StreamingTableManager {
       storedManifest: StreamingTableManifest,
       insight: InsightOperation,
       rebuildAdmission: Option[Seq[StreamingTableCascadeTarget]],
-      expandsViews: Boolean
+      expandsViews: Boolean,
+      inputs: Option[StreamingInputScope]
   ): StreamingTableStatus = {
     reconcileResetJournal(spark, target, storedManifest, definition, runtime)
     val manifest     = adoptResumableDrift(spark, target, storedManifest, spec, definition, expandsViews)
@@ -1025,7 +1071,7 @@ object StreamingTableManager {
             "submit OPTIONS ('onQueryChange'='rebuild') to replace this owned target"
         )
       }
-      rebuild(spark, frame, spec, runtime, definition, target, manifest, rebuildDecision, insight, rebuildAdmission)
+      rebuild(spark, frame, spec, runtime, definition, target, manifest, rebuildDecision, insight, rebuildAdmission, inputs)
     } else {
       val registryKey   = StreamingTableRegistry.targetKey(target)
       val observedQuery = StreamingTableRegistry.findActive(spark, registryKey, target)
@@ -1118,7 +1164,8 @@ object StreamingTableManager {
           target,
           effectiveManifest,
           if (changedTuning) "restarted" else "initializing",
-          insight.operationId
+          insight.operationId,
+          inputs
         )
         insight.observe(status)
         StreamingInsightEvents.action(
@@ -1177,8 +1224,14 @@ object StreamingTableManager {
       manifest: StreamingTableManifest,
       rebuildDecision: StreamingRebuildDecision,
       insight: InsightOperation,
-      rebuildAdmission: Option[Seq[StreamingTableCascadeTarget]]
+      rebuildAdmission: Option[Seq[StreamingTableCascadeTarget]],
+      inputs: Option[StreamingInputScope]
   ): StreamingTableStatus = {
+    inputs.foreach { approved =>
+      val path = StreamingTableMetadata.plannedTargetPath(spark, spec.name, spec.location)
+        .getOrElse(StreamingTableErrors.invalid("Cannot verify the replacement streaming checkpoint path"))
+      approved.verifyTarget(spark, target.identity, path)
+    }
     val pending = StreamingTableMetadata.pendingResetIntent(spark, target)
     val descendants = pending
       .map(_.descendants)
@@ -1319,6 +1372,7 @@ object StreamingTableManager {
         details = Seq("target_path" -> current.dataPath)
       )
       StreamingTableRegistry.forget(spark, registryKey)
+      RetainedDeltaRows.retire(spark, RetainedDeltaRows.streamOwner(target.identity))
       StreamingDependencyCatalog.remove(spark, target.identity)
       val upstreamDropped = afterDescendants.copy(upstreamDropped = true)
       StreamingTableMetadata.updateResetIntent(spark, afterDescendants, upstreamDropped)
@@ -1344,10 +1398,11 @@ object StreamingTableManager {
         definition.sourcePaths,
         Some(replacement.dataPath)
       )
+      inputs.foreach(_.verifyTarget(spark, replacement.identity, replacement.dataPath))
       val replacementManifest = StreamingTableMetadata.writeManifest(spark, replacement, definition)
       publishDependencyTarget(spark, replacement, definition)
       val status =
-        startNative(spark, frame, spec, runtime, replacement, replacementManifest, "rebuilding", insight.operationId)
+        startNative(spark, frame, spec, runtime, replacement, replacementManifest, "rebuilding", insight.operationId, inputs)
       insight.observe(status)
       StreamingInsightEvents.action(
         spark,
@@ -1873,6 +1928,7 @@ object StreamingTableManager {
           )
         }
         StreamingTableRegistry.forget(spark, registryKey)
+        RetainedDeltaRows.retire(spark, RetainedDeltaRows.streamOwner(descendant.identity))
         StreamingDependencyCatalog.remove(spark, descendant.identity)
         result
 
@@ -2081,18 +2137,21 @@ object StreamingTableManager {
       target: StreamingTableTarget,
       manifest: StreamingTableManifest,
       status: String,
-      operationId: String
+      operationId: String,
+      inputs: Option[StreamingInputScope]
   ): StreamingTableStatus = {
     val key       = StreamingTableRegistry.targetKey(target)
     val queryName = target.queryName(runtime.displayName)
-    if (manifest.lookupVersions.nonEmpty || manifest.semanticJson.contains(StreamingRawDelta.Mode))
-      StreamingDeltaLookup.bind(frame.queryExecution.analyzed, target, manifest)
+    if (manifest.inputScopeDigest != inputs.map(_.scope.digest) || (manifest.lookupVersions.nonEmpty && inputs.isEmpty))
+      StreamingTableErrors.invalid("Cannot resume streaming lookups outside the approved input scope")
+    inputs.foreach(approved => StreamingDeltaLookup.bind(frame.queryExecution.analyzed, target, manifest, approved))
     StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))
     val output =
       if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths) else frame
     val resumed = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
-    var writer = resumed.writeStream
-      .format("delta")
+    val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
+    var writer = resettable.getOrElse(resumed).writeStream
+      .format(if (resettable.isDefined) classOf[StreamingDeltaResetSink].getName else "delta")
       .outputMode(runtime.outputMode)
       .options(runtime.sinkOptions)
       .option("checkpointLocation", target.checkpointLocation)
@@ -2106,7 +2165,10 @@ object StreamingTableManager {
       queryName,
       StreamingLifecycleSettings.fromSpark(spark).firstProgressTimeout
     )
-    val query = writer.toTable(target.sqlIdentifier)
+    val query = if (resettable.isEmpty) writer.toTable(target.sqlIdentifier) else {
+      if (spec.partitionColumns.nonEmpty) writer = writer.partitionBy(spec.partitionColumns: _*)
+      writer.option(StreamingDeltaReset.Owner, StreamingDeltaReset.generation(target)).start(target.dataPath)
+    }
     StreamingTableRegistry.register(spark, key, target, manifest.definitionHash, query)
     val observed = statusFor(spark, target, manifest, forcedStatus = Some(status))
     if (!observed.isActive && observed.lastFailure.nonEmpty) observed.copy(status = "failed") else observed

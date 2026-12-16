@@ -30,6 +30,11 @@ private[streaming] object StreamingPlanCompatibility {
     r.copy(dataSource = r.dataSource.copy(options = r.dataSource.options + ("startingVersion" -> "0")))
   }
 
+  def enableReset(plan: LogicalPlan, owner: String): LogicalPlan = plan.transformUp {
+    case r: StreamingRelation if r.dataSource.className == StreamingRawDelta.Provider =>
+      r.copy(dataSource = r.dataSource.copy(options = r.dataSource.options.updated(StreamingDeltaReset.Owner, owner)))
+  }
+
   def initialRestore(plan: SparkPlan, keys: Seq[Attribute]): Option[SparkPlan] = plan match {
     case r: StateStoreRestoreExec if r.stateInfo.exists(_.storeVersion == 0L) && r.keyExpressions == keys =>
       Some(r.child)

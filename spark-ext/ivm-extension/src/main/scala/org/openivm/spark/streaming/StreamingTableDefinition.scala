@@ -209,7 +209,8 @@ final case class StreamingTableDefinition(
     sourcePaths: Seq[String],
     sourceIdentities: Seq[String],
     legacyFingerprints: Set[String] = Set.empty,
-    lookupVersions: Map[String, Long] = Map.empty
+    lookupVersions: Map[String, Long] = Map.empty,
+    inputScopeDigest: Option[String] = None
 ) {
 
   def hasSameSemantics(other: StreamingTableDefinition): Boolean = fingerprint == other.fingerprint

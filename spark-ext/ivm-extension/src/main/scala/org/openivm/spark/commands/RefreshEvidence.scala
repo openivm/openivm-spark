@@ -194,7 +194,7 @@ object RefreshEvidence extends Logging {
       )
     }
     val cut = CdfCreateSnapshots.recorded(spark, recorded, meta.sourceTables, schemas, plan)
-    val inputs = if (!local) cut else DeltaInputs.replay(spark, MvCommandHelper.metaName(meta.name), cut, sources)
+    val inputs = if (!local) cut else DeltaInputs.replay(spark, meta, plan, cut, sources)
     val rows = inputs.initialRows(spark, plan)
     val replayed =
       if (clock == null || clock.isNull) rows

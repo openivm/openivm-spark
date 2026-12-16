@@ -82,7 +82,8 @@ final case class StreamingTableManifest(
     operationalJson: String,
     operationalHash: String,
     sourcePaths: Seq[String],
-    lookupVersions: Map[String, Long] = Map.empty
+    lookupVersions: Map[String, Long] = Map.empty,
+    inputScopeDigest: Option[String] = None
 )
 
 final case class StreamingTableResetIntent(
@@ -897,7 +898,8 @@ object StreamingTableMetadata {
       operationalJson = definition.operationalJson,
       operationalHash = definition.operationalHash,
       sourcePaths = definition.sourcePaths,
-      lookupVersions = definition.lookupVersions
+      lookupVersions = definition.lookupVersions,
+      inputScopeDigest = definition.inputScopeDigest
     )
 
   def writeManifest(
@@ -924,10 +926,11 @@ object StreamingTableMetadata {
     val manifest =
       if (replacement.lookupVersions.isEmpty) replacement
       else {
-        val original = readManifest(spark, target).lookupVersions
-        if (original.keySet != replacement.lookupVersions.keySet)
+        val original = readManifest(spark, target)
+        if (original.inputScopeDigest != replacement.inputScopeDigest ||
+            original.lookupVersions.keySet != replacement.lookupVersions.keySet)
           StreamingTableErrors.invalid(s"Static Delta lookup identity changed for ${target.sqlIdentifier}")
-        replacement.copy(lookupVersions = original)
+        replacement.copy(lookupVersions = original.lookupVersions)
       }
     val path = definitionPath(target)
     writeReplacingAtomically(
@@ -1597,6 +1600,7 @@ object StreamingTableMetadata {
     definition.put("operationalHash", manifest.operationalHash)
     val paths = definition.putArray("sourcePaths")
     manifest.sourcePaths.sorted.foreach(path => paths.add(path))
+    manifest.inputScopeDigest.foreach(digest => definition.put("inputScopeDigest", digest))
     if (manifest.lookupVersions.nonEmpty) {
       val versions = definition.putObject("lookupVersions")
       manifest.lookupVersions.toSeq.sortBy(_._1).foreach { case (key, version) => versions.put(key, version) }
@@ -1651,6 +1655,11 @@ object StreamingTableMetadata {
           key -> value.asLong()
         }.toMap
       }.getOrElse(Map.empty[String, Long])
+      val inputScopeDigest = Option(definition.get("inputScopeDigest")).map { value =>
+        if (!value.isTextual || !value.asText().matches("[0-9a-f]{64}"))
+          StreamingTableErrors.invalid(s"Invalid input scope digest for $targetName")
+        value.asText()
+      }
       StreamingTableManifest(
         formatVersion,
         target,
@@ -1660,7 +1669,8 @@ object StreamingTableMetadata {
         operational,
         operationalHash,
         sourcePaths,
-        lookupVersions
+        lookupVersions,
+        inputScopeDigest
       )
     } catch {
       case error: org.apache.spark.sql.AnalysisException => throw error

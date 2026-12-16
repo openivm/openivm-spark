@@ -51,15 +51,28 @@ With no starting offset the stream starts from Delta's current snapshot.
 `skipChangeCommits` defaults to `false`: stream corrections fail instead of
 silently changing prior append output. With `true`, the entire mutating commit is omitted, including
 inserts in a mixed MERGE. Insert-only MERGEs and business tombstone rows
-written as appends still flow. A whole-source overwrite fails in either case.
+written as appends still flow.
 Mode and skip are semantic checkpoint settings. Without `changeFeedMode`,
 legacy `STREAM` options, including native `skipChangeCommits`, are unchanged.
 
 Static lookups default to the current snapshot for new events. With skipping
-enabled, OpenIVM retains the lookup's creation snapshot and accepted appends
-in RocksDB, pinning the selected head to each native batch in the checkpoint.
+enabled, OpenIVM retains only the required lookup columns and safely filtered
+rows from the creation snapshot and accepted appends in RocksDB. The checkpoint
+pins the approved scope and the selected history for each native batch.
 Vacuuming already retained files cannot bring back a skipped update. Retain
 the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
+
+Set `spark.openivm.retention.requireScope=true` to require a single-use
+`DeltaInputPlan` approval before writing a raw declaration. `explain` describes
+the sources, retained columns, filters, state location and checkpoint without
+writing the target. Approve the exact SQL and release its ticket after dispatch.
+
+A proven whole-source overwrite replaces a stateless, single-driver
+`AvailableNow` result in one native Delta transaction. It uses the reset
+snapshot and subsequent accepted rows, keeping the table, children, query ID
+and checkpoint. A lookup-only reset replaces that lookup's retained history
+for new events, not prior output. A predicate-scoped overwrite is not a reset.
+Continuous, stateful and multi-driver outputs reject driver resets.
 
 ## TEXT file sources
 

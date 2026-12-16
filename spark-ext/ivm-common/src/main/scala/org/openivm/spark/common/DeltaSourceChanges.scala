@@ -181,9 +181,7 @@ object DeltaSourceChanges {
       else {
         val commit = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
         val operation = commit.operation.trim.toUpperCase(Locale.ROOT)
-        val internal = managed || commit.userMetadata.exists(tag =>
-          tag == DeltaCommitClassifier.WindowCdfCommit || tag == DeltaCommitClassifier.FullRecomputeCdfCommit)
-        val reset = !internal && version > 0L && isOverwrite(commit) &&
+        val reset = !managed && version > 0L && isOverwrite(commit) &&
           files.size == added.size && tombstones.size == removed.size &&
           wholeSource(base, commit, before, removed, added)
         if (reset) {
@@ -193,7 +191,7 @@ object DeltaSourceChanges {
         } else if (noRows) maintenance += version
         else {
           val append = version == 0L || insertOnly(commit, operation, added, removed, cdc)
-          if (skip && !internal && !append) skipped += version
+          if (skip && !managed && !append) skipped += version
           else {
             val timestamp = commit.inCommitTimestamp.map(t => new Timestamp(t)).orElse(Option(commit.timestamp))
               .getOrElse(new Timestamp(log.getSnapshotAt(version).timestamp))

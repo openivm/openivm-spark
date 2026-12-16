@@ -333,6 +333,19 @@ private[openivm] object OpenIvmStateBarrier {
     ()
   }
 
+  /** A scheduler thread can serialize an immutable input block for a refresh that already holds
+    * the read barrier. Queueing behind a capture waiting on that refresh would deadlock both.
+    */
+  private[common] def withInputBlock[A](dbPath: String)(body: => A): A = {
+    val state = forDbPath(dbPath)
+    if (state == null) body
+    else {
+      bargeRead(state)
+      try body
+      finally state.lock.readLock().unlock()
+    }
+  }
+
   private[openivm] def withDbOperation[A](dbPath: String)(body: => A): A = {
     val checkpointPath = checkpointWorkerPath.get()
     if (checkpointPath != null) {

@@ -1,0 +1,316 @@
+package org.openivm.spark.commands
+
+import java.util.{Locale, UUID, WeakHashMap}
+import java.util.concurrent.TimeUnit
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.types.StructType
+import org.openivm.spark.common._
+import org.openivm.spark.common.rocksdb.OpenIvmStateSync
+import org.openivm.spark.streaming.StreamingTableManager
+
+import scala.collection.mutable
+
+/** Read-only inspection and statement admission for clients that cannot change the submitted SQL.
+  * Only fingerprints and physical cuts, never rows or predicates, survive the inspection call.
+  */
+object DeltaInputPlan {
+  import RewriteLineage.sha256Utf8
+
+  val RequireScope = "spark.openivm.retention.requireScope"
+  private val json = new ObjectMapper()
+
+  private[spark] final case class Source(
+      name: String,
+      path: String,
+      tableId: String,
+      version: Long,
+      role: String,
+      policy: DeltaSourcePolicy,
+      managed: Boolean,
+      schema: StructType,
+      retained: Option[RetainedProjection]
+  )
+
+  private final case class Pin(path: String, tableId: String, version: Long, mode: String, managed: Boolean)
+
+  private[spark] final class Scope private[DeltaInputPlan] (
+      private[DeltaInputPlan] val report: ObjectNode,
+      private[DeltaInputPlan] val pins: Vector[Pin],
+      private[DeltaInputPlan] val targetId: Option[String],
+      val digest: String,
+      binding: OpenIvmStateSync.PublicationBinding
+  ) {
+    def verifyRoots(spark: SparkSession): Unit =
+      require(OpenIvmStateSync.publicationBinding(spark) == binding, "Delta input state ownership changed")
+  }
+
+  private[commands] def mvKey(spark: SparkSession, name: TableIdentifier): String = {
+    val full = MvCatalog.qualifiedName(spark, name)
+    val parts = Seq(full.catalog.getOrElse(spark.catalog.currentCatalog()), full.database.get, full.table)
+    val key = parts.map(DistinctPresence.quote).mkString(".")
+    if (spark.sessionState.conf.caseSensitiveAnalysis) key else key.toLowerCase(Locale.ROOT)
+  }
+
+  private def scope(
+      spark: SparkSession,
+      kind: String,
+      target: String,
+      owner: String,
+      checkpoint: Option[String],
+      targetId: Option[String],
+      definition: String,
+      inputs: Seq[Source]
+  ): Scope = {
+    val binding = OpenIvmStateSync.publicationBinding(spark)
+    val node = json.createObjectNode()
+    node.put("v", 1)
+    node.put("requires_scope", true)
+    node.put("kind", kind)
+    node.put("target", target)
+    node.put("owner", owner)
+    node.put("definition_sha256", sha256Utf8(definition))
+    node.put("state_root", binding.localRoot)
+    node.put("state_sync_uri", binding.destination.filter(_ => !binding.guarded).orNull)
+    node.put("guarded_state_sync_uri", binding.destination.filter(_ => binding.guarded).orNull)
+    node.put("checkpoint_root", checkpoint.orNull)
+    node.put("catalog_backend", FeatureGate.catalogBackend(spark))
+    val state = RetainedDeltaRows.statePath(spark, owner)
+    if (kind == "mv") node.put("catalog_state_path", state) else node.putNull("catalog_state_path")
+    val sources = node.putArray("sources")
+    val entries = inputs.toVector.sortBy(s => (s.name, s.role, s.path)).map { input =>
+      val entry = sources.addObject()
+      val snapshot = DeltaLog.forTable(spark, new Path(input.path)).update()
+      require(snapshot.metadata.id == input.tableId && input.version >= 0 && snapshot.version >= input.version,
+        s"Delta input ${input.name} changed physical identity")
+      entry.put("name", input.name)
+      entry.put("role", input.role)
+      entry.put("path", input.path)
+      entry.put("table_id", input.tableId)
+      entry.put("schema_sha256", sha256Utf8(input.schema.json))
+      entry.put("physical_schema_sha256", sha256Utf8(snapshot.metadata.schema.json))
+      entry.put("protocol_sha256", sha256Utf8(snapshot.protocol.json))
+      entry.put("partitions_sha256", sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray)))
+      entry.put("change_feed_mode", input.policy.mode)
+      entry.put("skip_change_commits", input.policy.skip)
+      entry.put("managed", input.managed)
+      val filter = input.retained.flatMap(_.filterSql)
+      entry.put("static_filter_sql", filter.orNull)
+      entry.put("static_filter_sha256", filter.map(sha256Utf8).orNull)
+      entry.put("state_path", input.retained.map(_ => state).orNull)
+      val columns = entry.putArray("retained_columns")
+      input.retained.foreach(_.columns.foreach(columns.add(_)))
+      entry -> Pin(input.path, input.tableId, input.version, input.policy.mode, input.managed)
+    }
+    val digest = sha256Utf8(json.writeValueAsString(node))
+    node.put("scope_sha256", digest)
+    entries.foreach { case (entry, pin) => entry.put("version", pin.version) }
+    new Scope(node, entries.map(_._2), targetId, digest, binding)
+  }
+
+  private[spark] def streaming(
+      spark: SparkSession,
+      target: String,
+      checkpoint: String,
+      definition: String,
+      inputs: Seq[Source],
+      targetId: Option[String]
+  ): Scope = scope(spark, "streaming_table", target, RetainedDeltaRows.streamOwner(target), Some(checkpoint),
+    targetId, definition, inputs)
+
+  private[commands] def batch(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sql: String,
+      query: LogicalPlan,
+      cut: CdfCreateSnapshots.Captured,
+      rules: Map[String, DeltaInputs.Rule]
+  ): Scope = {
+    val views = RefreshEvidence.viewDefinitions(query)
+      .getOrElse(throw new IllegalArgumentException("Delta inputs require replayable view definitions"))
+    val inputs = cut.sources.map { s =>
+      require(s.tracked, "Untracked Delta input")
+      val rule = rules(s.name)
+      Source(s.name, s.dataPath, s.tableId, s.version, "mv", rule.policy, rule.managed, s.schema, rule.projection)
+    }
+    val settings = FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
+    val targetId = MvCatalog.lookupReadOnly(spark, name).flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+    scope(spark, "mv", mvKey(spark, name), MvCommandHelper.metaName(name), None, targetId,
+      s"${sha256Utf8(sql)}:$views:$settings", inputs)
+  }
+
+  private def inspect(spark: SparkSession, command: LogicalPlan): Option[Scope] = command match {
+    case c: CreateMaterializedViewCommand if c.sourceOptions.nonEmpty =>
+      val sql = PublicOutputNames.plan(spark, c.originalQueryText).fold(c.originalQueryText)(_.physicalSql)
+      val query = spark.sql(sql).queryExecution.analyzed
+      val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
+      val rules = DeltaInputs.resolve(spark, query, c.sourceOptions, sources)
+      val cut = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
+      Some(batch(spark, c.name, sql, query, cut, rules))
+    case c: RefreshMaterializedViewCommand =>
+      MvCatalog.lookupReadOnly(spark, c.name).filter(_.properties.contains(DeltaSourcePolicy.Property)).map { meta =>
+        val query = spark.sql(meta.querySql).queryExecution.analyzed
+        val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
+        val cut = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
+        DeltaInputs.currentScope(spark, meta, query, cut)
+      }
+    case c: CreateStreamingTableCommand => StreamingTableManager.inputPlan(spark, c.spec)
+    case _ => None
+  }
+
+  private final case class Permit(target: String, targetId: Option[String], sql: String, digest: String, pins: Vector[Pin], created: Long)
+  private final case class Publication(version: Long, cut: String, outcome: String, reason: Option[String])
+  private final class Ticket(val id: String, val permit: Permit) {
+    var active = false
+    var completed = false
+    var touched: Long = System.nanoTime()
+    var targetId: Option[String] = permit.targetId
+    var publication: Option[Publication] = None
+  }
+  private final class Session {
+    val proposals = mutable.Map.empty[String, Permit]
+    val tickets = mutable.Map.empty[String, Ticket]
+  }
+  private val sessions = new WeakHashMap[SparkSession, Session]()
+  private val running = mutable.Map.empty[String, Ticket]
+  private val expiry = TimeUnit.MINUTES.toNanos(15)
+
+  private def session(spark: SparkSession): Session = {
+    val state = sessions.computeIfAbsent(spark, _ => new Session)
+    val now = System.nanoTime()
+    state.proposals.keysIterator.filter(k => now - state.proposals(k).created > expiry).toList.foreach(state.proposals.remove)
+    state.tickets.valuesIterator.filter(t => !t.active && now - t.touched > expiry).toList.foreach(t => state.tickets.remove(t.id))
+    state
+  }
+
+  /** Return a pre-write description. Calling this method alone never authorizes execution. */
+  def explain(spark: SparkSession, sql: String): String = {
+    val command = spark.sessionState.sqlParser.parsePlan(sql)
+    val result = inspect(spark, command) match {
+      case None => json.createObjectNode().put("v", 1).put("requires_scope", false)
+      case Some(plan) =>
+        val statement = sha256Utf8(sql)
+        val target = plan.report.get("target").asText()
+        val nonce = UUID.randomUUID().toString
+        val approval = sha256Utf8(s"$statement:${plan.digest}:$nonce")
+        sessions.synchronized {
+          val proposed = session(spark).proposals
+          require(proposed.size < 1024, "Too many unclaimed Delta input proposals")
+          proposed.update(approval, Permit(target, plan.targetId, statement, plan.digest, plan.pins, System.nanoTime()))
+        }
+        plan.report.put("statement_sha256", statement).put("approval_sha256", approval)
+    }
+    json.writeValueAsString(result)
+  }
+
+  /** Reserve exactly one adapter dispatch, including its failed attempts, on this Spark session. */
+  def approve(spark: SparkSession, sql: String, approval: String): String = sessions.synchronized {
+    val state = session(spark)
+    val permit = state.proposals.remove(approval).getOrElse(
+      throw new IllegalStateException("Unknown or expired Delta input proposal"))
+    require(permit.sql == sha256Utf8(sql), "Delta input statement bytes changed")
+    require(!state.tickets.valuesIterator.exists(t => t.permit.target == permit.target || t.permit.sql == permit.sql),
+      "Delta input statement or target already reserved")
+    val id = UUID.randomUUID().toString
+    state.tickets.update(id, new Ticket(id, permit))
+    id
+  }
+
+  def release(spark: SparkSession, handle: String): Boolean = sessions.synchronized {
+    val state = session(spark)
+    require(!state.tickets.get(handle).exists(_.active), "Delta input dispatch is still active")
+    state.tickets.remove(handle).isDefined
+  }
+
+  private[commands] def withApproval[A](spark: SparkSession, sqlHash: String, target: => String)(
+      body: Option[String] => A
+  ): A = {
+    val ticket = sessions.synchronized {
+      Option(sessions.get(spark)).flatMap { _ =>
+        val state = session(spark)
+        lazy val key = target
+        state.tickets.valuesIterator.find(t => t.permit.sql == sqlHash || t.permit.target == key).map { t =>
+          require(!t.active && !t.completed && t.permit.sql == sqlHash && t.permit.target == key,
+            "Delta input dispatch is active, completed or was substituted")
+          t.active = true
+          running.update(t.id, t)
+          t
+        }
+      }
+    }
+    var success = false
+    try {
+      val value = body(ticket.map(_.id))
+      success = true
+      value
+    } finally ticket.foreach { t =>
+      sessions.synchronized {
+        t.active = false
+        t.completed = success
+        t.touched = System.nanoTime()
+        running.remove(t.id)
+      }
+    }
+  }
+
+  private[spark] def required(spark: SparkSession): Boolean =
+    spark.sparkContext.getConf.getBoolean(RequireScope, false) || spark.conf.getOption(RequireScope).exists(_.toBoolean)
+
+  private[commands] def requireApproval(spark: SparkSession, expected: Option[String]): Unit =
+    if (required(spark))
+      require(expected.nonEmpty, "Missing Delta input scope approval")
+
+  private[spark] def bindTarget(handle: Option[String], target: String): Unit = sessions.synchronized {
+    handle.foreach { id =>
+      val ticket = running(id)
+      require(ticket.targetId.forall(_ == target), "Delta input target was substituted")
+      ticket.targetId = Some(target)
+    }
+  }
+
+  private[commands] def remember(handle: Option[String], meta: MvMetadata, outcome: String, reason: Option[String]): Unit =
+    sessions.synchronized {
+      handle.foreach(id => running(id).publication =
+        Some(Publication(meta.lastVersion, sha256Utf8(meta.properties(DeltaSourcePolicy.Property)), outcome, reason)))
+    }
+
+  // The adapter may retry after Delta and the cursor committed but synchronous state publication failed.
+  // Re-publish that exact cut, rather than treating the retry as a new refresh of a later source version.
+  private[commands] def publication(handle: Option[String], meta: MvMetadata): Option[(String, Option[String])] =
+    sessions.synchronized {
+      handle.flatMap(id => running(id).publication).map { published =>
+        require(published.version == meta.lastVersion && published.cut == sha256Utf8(meta.properties(DeltaSourcePolicy.Property)),
+          "Delta input publication changed before retry")
+        published.outcome -> published.reason
+      }
+    }
+
+  private[spark] def validate(spark: SparkSession, expected: Option[String], actual: Option[Scope]): Unit = {
+    if (actual.nonEmpty) requireApproval(spark, expected)
+    expected.foreach { handle =>
+      val ticket = sessions.synchronized(running.get(handle)).getOrElse(
+        throw new IllegalStateException("Inactive Delta input approval"))
+      val permit = ticket.permit
+      val plan = actual.getOrElse(throw new IllegalStateException("Approved Delta input disappeared"))
+      require(ticket.targetId == plan.targetId, "Delta input target changed since approval")
+      require(permit.digest == plan.digest && permit.pins.size == plan.pins.size, "Delta input scope changed")
+      permit.pins.zip(plan.pins).foreach { case (from, to) =>
+        require(from.copy(version = to.version) == to && from.version <= to.version, "Delta input was substituted")
+        if (from.version < to.version) {
+          val log = DeltaLog.forTable(spark, new Path(to.path))
+          val changes = DeltaSourceChanges.plan(log, to.tableId, from.version, to.version, to.mode,
+            skip = false, managed = to.managed)
+          require(changes.overwrites.isEmpty && (changes.accepted.isEmpty || changes.insertOnly),
+            "Only proved appends or maintenance may follow Delta input approval")
+        }
+      }
+      plan.verifyRoots(spark)
+    }
+  }
+}

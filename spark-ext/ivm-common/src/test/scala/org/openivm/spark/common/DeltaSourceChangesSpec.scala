@@ -199,6 +199,7 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
         changes.overwrites shouldBe empty
         changes.skipped shouldBe empty
         assertChanges(changes, "(1,'old','delete',2L),(2,'new','insert',2L)")
+        plan(table, 1, 2, mode, skip = true, managed = false).overwrites.map(_.version) shouldBe Vector(2L)
       }
     }
 
