@@ -3,10 +3,11 @@ package org.openivm.spark.streaming
 import org.apache.hadoop.fs.Path
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.{Explode, PosExplode}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project, SubqueryAlias, Union, View}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Generate, Project, SubqueryAlias, Union, View}
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
+import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol, RemoveFile}
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset
 import org.apache.spark.sql.delta.util.JsonUtils
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
@@ -29,9 +30,9 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
   private val ReplayOptions = Set("path", "ignoredeletes", "ignorechanges", "maxfilespertrigger")
 
   // Spark calls getBatch(None, committedEnd) on restart and discards the frame.
-  // For a completed snapshot of version zero, replay the creation commit instead
-  // of reconstructing and sorting that snapshot. A real batch always has a start
-  // offset, which takes precedence over startingVersion. Never edit the checkpoint.
+  // When one data commit makes up the entire initial snapshot, replay that
+  // commit instead of reconstructing and sorting the snapshot. A real batch has
+  // a start offset, which takes precedence over startingVersion.
   def resumeFrame(frame: DataFrame, runtime: StreamingRuntimeOptions, checkpoint: String): DataFrame = try {
     val spark = frame.sparkSession
     if (
@@ -48,62 +49,88 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
     val plan = InlineCTE(alwaysInline = true)(frame.queryExecution.analyzed)
     if (
       plan.exists {
-        case _: Project | _: Filter | _: SubqueryAlias | _: View | _: Union => false
-        case other                                                          => other.children.nonEmpty
+        case _: Project | _: Filter | _: SubqueryAlias | _: View | _: Union                           => false
+        case g: Generate if g.generator.isInstanceOf[Explode] || g.generator.isInstanceOf[PosExplode] => false
+        case other => other.children.nonEmpty
       }
     ) return frame
 
     val leaves  = plan.collectLeaves()
     val offsets = StreamingReplayCheckpointLog.committedFirstOffsets(spark, checkpoint).getOrElse(return frame)
-    val ids     = offsets.flatMap(firstSnapshotId)
-    if (ids.size != offsets.size || ids.size != leaves.size || ids.distinct.size != ids.size) return frame
+    val ends    = offsets.flatMap(completedSnapshot)
+    if (ends.size != offsets.size || ends.size != leaves.size || ends.isEmpty) return frame
+    val version = ends.head.reservoirVersion - 1L
+    // A UNION may read the same table more than once. Keep every occurrence,
+    // in Spark's checkpoint order, and require a common replay version.
+    if (!ends.forall(_.reservoirVersion == ends.head.reservoirVersion)) return frame
     // Reject the whole UNION if even one source is partial or changed position.
     // Preserve all source options, including file limits, for the unread batches.
-    val ready = leaves.zip(ids).forall { case (leaf, id) =>
+    val ready = leaves.zip(ends).forall { case (leaf, end) =>
       StreamingPlanCompatibility.extract(leaf).exists {
         case v1: CompatibleV1StreamingRelation if v1.dataSource.className.equalsIgnoreCase("delta") =>
           val options = org.apache.spark.sql.catalyst.util.CaseInsensitiveMap(v1.dataSource.options)
           options.keys.forall(k => ReplayOptions(k.toLowerCase(java.util.Locale.ROOT))) &&
           options
             .get("path")
-            .exists(p => canReplayCreation(spark, new Path(p), id, options.get("maxFilesPerTrigger").map(_.toInt)))
+            .exists(p =>
+              singleDataCommit(
+                spark,
+                new Path(p),
+                end.reservoirId,
+                version,
+                options.get("maxFilesPerTrigger").map(_.toInt)
+              )
+            )
         case _ => false
       }
     }
     if (!ready) return frame
-    StreamingDatasetAccess.ofRows(spark, StreamingPlanCompatibility.replayFromCreation(plan))
+    StreamingDatasetAccess.ofRows(spark, StreamingPlanCompatibility.replayFromCommit(plan, version))
   } catch { case NonFatal(_) => frame }
 
   // Check the persisted Delta v1 offset. Only -1 marks the boundary after
   // the snapshot, never a partial file index or a schema-change marker.
-  private[streaming] def firstSnapshotId(json: String): Option[String] = {
+  private[streaming] def completedSnapshot(json: String): Option[DeltaSourceOffset] = {
     val wire = JsonUtils.fromJson[com.fasterxml.jackson.databind.JsonNode](json)
     deltaOffset(json)
       .filter { offset =>
         wire.path("sourceVersion").asText == "1" && wire.path("index").asText == "-1" &&
-        wire.path("isStartingVersion").isBoolean && !offset.isInitialSnapshot && offset.reservoirVersion == 1L
+        wire.path("isStartingVersion").isBoolean && !offset.isInitialSnapshot && offset.reservoirVersion > 0L
       }
-      .map(_.reservoirId)
   }
 
-  private def canReplayCreation(spark: SparkSession, path: Path, id: String, limit: Option[Int]): Boolean = {
+  private def singleDataCommit(
+      spark: SparkSession,
+      path: Path,
+      id: String,
+      version: Long,
+      limit: Option[Int]
+  ): Boolean = {
     val log      = DeltaLog.forTable(spark, path)
     val snapshot = log.update()
-    if (snapshot.version < 1L || snapshot.metadata.id != id) return false
-    val commit = new Path(log.logPath, "00000000000000000000.json")
-    val conf   = spark.sessionState.conf
-    val size   = commit.getFileSystem(spark.sessionState.newHadoopConf()).getFileStatus(commit).getLen
-    if (size > math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)) return false
-    val (version, actions) = log.getChanges(0L, failOnDataLoss = true).next()
-    // Even when a limit is specified, the replayed creation must fit without hitting that limit.
-    version == 0L && limit.forall(_ > actions.count(_.isInstanceOf[AddFile])) && actions.contains(
-      snapshot.metadata
-    ) && actions.contains(snapshot.protocol) &&
-    !actions.exists {
-      case a: AddFile    => !a.dataChange || a.deletionVector != null
-      case _: RemoveFile => true
-      case _             => false
-    }
+    if (
+      snapshot.version <= version || snapshot.metadata.id != id || version >= log.checkpointInterval(snapshot.metadata)
+    )
+      return false
+    // A streaming parent creates its table and writes metadata before the
+    // first append. Require the complete, bounded prefix and no earlier data.
+    val conf    = spark.sessionState.conf
+    val count   = version.toInt + 1
+    val commits = snapshot.logSegment.deltas.take(count)
+    if (
+      commits.size != count || snapshot.logSegment.deltas.size != snapshot.version + 1L ||
+      commits.iterator.map(_.getLen).sum > math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+    )
+      return false
+    val changes = log.getChanges(0L, failOnDataLoss = true).take(count).toVector
+    if (changes.size != count || !changes.indices.forall(i => changes(i)._1 == i.toLong)) return false
+    val actions = changes.flatMap(_._2)
+    val files   = actions.collect { case f: AddFile => f }
+    actions.collect { case m: Metadata => m }.lastOption.contains(snapshot.metadata) &&
+    actions.collect { case p: Protocol => p }.lastOption.contains(snapshot.protocol) &&
+    !actions.exists(_.isInstanceOf[RemoveFile]) && files.nonEmpty && files.map(_.path).distinct.size == files.size &&
+    files.size == changes.last._2.count(_.isInstanceOf[AddFile]) &&
+    limit.forall(_ > files.size) && files.forall(f => f.dataChange && f.deletionVector == null)
   }
 
   // Caller must hold the table lifecycle admission locks and have stopped any old writer.

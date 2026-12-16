@@ -117,15 +117,70 @@ class StreamingCommittedReplayRepairSpec extends AnyFunSpec with StreamingSqlTes
       assertFramesBagEqual(spark.table("strreplay_missing_target"), spark.table(source))
     }
 
-    it("rejects partial, initial-snapshot and non-creation offsets") {
-      def id(version: Long, index: Long, initial: Boolean) = StreamingCommittedReplayRepair.firstSnapshotId(
-        s"""{"sourceVersion":1,"reservoirId":"tbl","reservoirVersion":$version,"index":$index,"isStartingVersion":$initial}"""
-      )
+    it("replays one initial append after metadata commits for an exploded stream used twice") {
+      val source = "replay_inbox"
+      val parent = "replay_events"
+      val target = "replay_edges"
+      createDeltaSource(source, "id INT")
+      insertRows(source, "(1), (1), (NULL)")
+      val first = s"CREATE STREAMING TABLE $parent OPTIONS ('trigger'='availableNow') AS SELECT id FROM STREAM $source"
+      createStreamingSqlToCompletion(first)
+      val version = DeltaTableVersion.deltaLogOption(spark, parent).get.update().version
+      version should be > 0L
+      def expand(from: String) =
+        s"SELECT pos, v FROM $from LATERAL VIEW POSEXPLODE(array(id, 2)) AS pos, v"
+      val branch     = expand(s"STREAM($parent)")
+      val ddl        = s"CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS $branch UNION ALL $branch"
+      val checkpoint = createStreamingSqlToCompletion(ddl).status.checkpointLocation
+      val before     = checkpointText(checkpoint, "offsets/0")
+      insertRows(source, "(3), (3)")
+      createStreamingSqlToCompletion(first)
+      def input  = spark.readStream.format("delta").table(parent).selectExpr("posexplode(array(id, 2)) AS (pos,v)")
+      val resume = StreamingCommittedReplayRepair.resumeFrame(input.union(input), runtime, checkpoint)
+      val starts = resume.queryExecution.analyzed
+        .collectLeaves()
+        .flatMap(StreamingPlanCompatibility.extract(_).collect { case r: CompatibleV1StreamingRelation =>
+          r.dataSource.options.get("startingVersion")
+        })
+      starts shouldBe Seq.fill(2)(Some(version.toString))
+      checkpointText(checkpoint, "offsets/0") shouldBe before
+      createStreamingSqlToCompletion(ddl)
+      val expected = spark.sql(expand(parent))
+      assertFramesBagEqual(spark.table(target), expected.union(expected))
+      insertRows(source, "(4)")
+      createStreamingSqlToCompletion(first)
+      createStreamingSqlToCompletion(ddl)
+      val next = spark.sql(expand(parent))
+      assertFramesBagEqual(spark.table(target), next.union(next))
+    }
+
+    it("does not substitute the last append for a snapshot with multiple data commits") {
+      val source = "replay_multiple_data"
+      val target = "replay_multiple_target"
+      createDeltaSource(source, "id INT")
+      insertRows(source, "(1)")
+      insertRows(source, "(2)")
+      val ddl = s"CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS SELECT * FROM STREAM $source"
+      val checkpoint = createStreamingSqlToCompletion(ddl).status.checkpointLocation
+      insertRows(source, "(3)")
+      val input = spark.readStream.format("delta").table(source)
+      assert(StreamingCommittedReplayRepair.resumeFrame(input, runtime, checkpoint) eq input)
+      createStreamingSqlToCompletion(ddl)
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
+    it("rejects partial, initial-snapshot and nonpositive offsets") {
+      def id(version: Long, index: Long, initial: Boolean) = StreamingCommittedReplayRepair
+        .completedSnapshot(
+          s"""{"sourceVersion":1,"reservoirId":"tbl","reservoirVersion":$version,"index":$index,"isStartingVersion":$initial}"""
+        )
+        .map(_.reservoirId)
       id(1L, -1L, false) shouldBe Some("tbl")
       id(1L, 0L, false) shouldBe None
       id(1L, -20L, false) shouldBe None
       id(1L, -1L, true) shouldBe None
-      id(2L, -1L, false) shouldBe None
+      id(0L, -1L, false) shouldBe None
+      id(3L, -1L, false) shouldBe Some("tbl")
     }
   }
 
