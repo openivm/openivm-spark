@@ -86,6 +86,11 @@ private[spark] object RetainedDeltaRows {
   def pending(spark: SparkSession, view: String): Option[String] =
     open(spark, view).get(Family, Pending).map(RocksDBCodec.fromUtf8)
 
+  private[spark] def committed(spark: SparkSession, view: String): Unit = {
+    val db = open(spark, view)
+    db.withBatch(batch => committed(db, batch))
+  }
+
   private[common] def committed(db: OpenIvmRocksDB, batch: org.rocksdb.WriteBatch): Unit = {
     OpenIvmRocksDBBatchOps.delete(db, batch, Family, Pending)
     db.foreachPrefix(Family, Staged)((k, _) => OpenIvmRocksDBBatchOps.delete(db, batch, Family, k))

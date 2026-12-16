@@ -46,6 +46,12 @@ without file actions can accompany it. A missing or duplicate transaction,
 another logical write, or a metadata or protocol change fails the refresh
 without advancing the input cursors.
 
+With the Delta catalog, the MV metadata commits the source vector before
+the separate CDF watermark table. A retry can restore a lagging watermark
+from that verified cut, never advance the cut from an ahead watermark.
+An intercept-mode child receives only the signed changes not already staged,
+even when compaction advances the parent between attempts.
+
 With `spark.openivm.profile.refresh=true`, `RefreshEvidence.evidence` records
 the previous clock in `previous_clock_micros` when applicable, the evaluated
 clock, and a `snapshot_bound` source vector. For each source the inclusive

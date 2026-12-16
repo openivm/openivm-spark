@@ -17,6 +17,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.internal.SQLConf
 
 import org.openivm.spark.common.{ChangeFeedStatistics, DeltaCommitClassifier, DeltaTableVersion, MvMetadata}
 
@@ -87,11 +88,14 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       input: DataFrame,
       meta: MvMetadata,
       inputBytes: Long,
-      eligible: => Boolean
+      eligible: => Boolean,
+      winners: Boolean = false
   ): Option[DataFrame] = {
-    val spark  = input.sparkSession
-    val conf   = spark.sessionState.conf
-    val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+    val spark = input.sparkSession
+    val conf  = spark.sessionState.conf
+    // One row per key on each side bounds the size of the winner join.
+    val limit  = if (winners) conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES) else conf.filesOpenCostInBytes
+    val budget = math.min(limit, conf.filesMaxPartitionBytes)
     for {
       log <- DeltaTableVersion.deltaLogOption(spark, meta.location)
       head = log.update()
@@ -105,9 +109,14 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
 
   // Whole-result folds require a terminal view and bound both the old
   // snapshot and the change scans. Bucket repairs may have consumers.
-  def priorState(delta: DataFrame, meta: MvMetadata, eligible: => Boolean): Option[DataFrame] = try {
+  def priorState(
+      delta: DataFrame,
+      meta: MvMetadata,
+      eligible: => Boolean,
+      winners: Boolean = false
+  ): Option[DataFrame] = try {
     compactBytes(delta, keyProbe = false)
-      .flatMap(bytes => smallTarget(delta, meta, bytes, eligible))
+      .flatMap(bytes => smallTarget(delta, meta, bytes, eligible, winners))
       .map(old => LockedDeltaScan.pinned(old, meta.lastVersion))
   } catch { case NonFatal(_) => None }
 

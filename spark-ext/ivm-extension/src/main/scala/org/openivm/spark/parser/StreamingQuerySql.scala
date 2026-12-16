@@ -20,6 +20,7 @@ package org.openivm.spark.parser
 import java.util.Locale
 
 import org.apache.spark.sql.catalyst.analysis.{
+  CTESubstitution,
   MultiAlias,
   UnresolvedAlias,
   UnresolvedRelation,
@@ -146,6 +147,7 @@ private[parser] object StreamingQuerySql {
   )
 
   private val RelationContextStarts = Set("FROM", "JOIN", "LATERAL")
+  private val BatchMarker           = "openivm.batch.occurrence"
   private val RelationContextStops = Set(
     "EXCEPT",
     "GROUP",
@@ -173,6 +175,15 @@ private[parser] object StreamingQuerySql {
         catch { case e: IllegalArgumentException => parseError(queryText, e.getMessage) }
       DeltaSourcePolicy.Declaration(name, policy)
     }
+    if (declarations.exists(_.identifier.size == 1) && tokens.count(_.keyword("WITH")) > options.size) {
+      // A CTE reference is not a catalog lookup, even if a different branch reads a table with the same name.
+      val scoped = CTESubstitution(parse(queryText, delegate, markBatch = true))
+      val physical = scoped.collectWithSubqueries {
+        case r: UnresolvedRelation if !r.isStreaming && r.options.containsKey(BatchMarker) => r.options.get(BatchMarker)
+      }
+      if (physical.distinct.size != options.size)
+        parseError(queryText, "Delta source options cannot be attached to a CTE reference")
+    }
     val edits = options.map { case (_, clause, _, _) => clause }
     applyEdits(queryText, edits) -> declarations
   }
@@ -197,7 +208,7 @@ private[parser] object StreamingQuerySql {
       }
     }
 
-  def parse(queryText: String, delegate: ParserInterface): LogicalPlan = {
+  def parse(queryText: String, delegate: ParserInterface, markBatch: Boolean = false): LogicalPlan = {
     val tokens            = tokenize(queryText)
     val tokenDepths       = depths(tokens)
     val existingNames     = tokens.iterator.filter(_.identifier).map(identifierText).map(lower).toSet
@@ -207,8 +218,9 @@ private[parser] object StreamingQuerySql {
     val edits             = mutable.ArrayBuffer.empty[TextEdit]
 
     staticOptions(queryText, tokens, tokenDepths, delegate).foreach { case (start, clause, name, options) =>
-      val marker = freshMarker("s", existingNames, allocatedNames)
-      sourceBindings += SourceBinding(marker, name, options, streaming = false)
+      val marker     = freshMarker("s", existingNames, allocatedNames)
+      val properties = if (markBatch) Map(BatchMarker -> marker) else options
+      sourceBindings += SourceBinding(marker, name, properties, streaming = false)
       edits += TextEdit(start, clause.end, quoted(marker))
     }
 

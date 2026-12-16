@@ -35,10 +35,27 @@ object DeltaInputPlan {
       policy: DeltaSourcePolicy,
       managed: Boolean,
       schema: StructType,
-      retained: Option[RetainedProjection]
-  )
+      retained: Option[RetainedProjection],
+      operationalSkip: Boolean = false
+  ) {
+    val pin: Pin = Pin(path, tableId, version, policy, managed)
+  }
 
-  private final case class Pin(path: String, tableId: String, version: Long, mode: String, managed: Boolean)
+  private[spark] final case class Pin(
+      path: String,
+      tableId: String,
+      version: Long,
+      policy: DeltaSourcePolicy,
+      managed: Boolean
+  ) {
+    def verifyAdvance(log: DeltaLog, end: Long): Unit = {
+      val changes = DeltaSourceChanges.plan(log, tableId, version, end, policy.mode, skip = false, managed = managed)
+      require(
+        changes.overwrites.isEmpty && (changes.accepted.isEmpty || changes.insertOnly),
+        "Only proved appends or maintenance may follow Delta input approval"
+      )
+    }
+  }
 
   private[spark] final class Scope private[DeltaInputPlan] (
       private[DeltaInputPlan] val report: ObjectNode,
@@ -100,7 +117,8 @@ object DeltaInputPlan {
       entry.put("protocol_sha256", sha256Utf8(snapshot.protocol.json))
       entry.put("partitions_sha256", sha256Utf8(json.writeValueAsString(snapshot.metadata.partitionColumns.toArray)))
       entry.put("change_feed_mode", input.policy.mode)
-      entry.put("skip_change_commits", input.policy.skip)
+      // Native skip is pinned for this dispatch, but not part of the checkpoint's semantic identity.
+      entry.put("skip_change_commits", input.policy.skip && !input.operationalSkip)
       entry.put("managed", input.managed)
       val filter = input.retained.flatMap(_.filterSql)
       entry.put("static_filter_sql", filter.orNull)
@@ -108,11 +126,14 @@ object DeltaInputPlan {
       entry.put("state_path", input.retained.map(_ => state).orNull)
       val columns = entry.putArray("retained_columns")
       input.retained.foreach(_.columns.foreach(columns.add(_)))
-      entry -> Pin(input.path, input.tableId, input.version, input.policy.mode, input.managed)
+      entry -> input.pin
     }
     val digest = sha256Utf8(json.writeValueAsString(node))
     node.put("scope_sha256", digest)
-    entries.foreach { case (entry, pin) => entry.put("version", pin.version) }
+    entries.foreach { case (entry, pin) =>
+      entry.put("skip_change_commits", pin.policy.skip)
+      entry.put("version", pin.version)
+    }
     new Scope(node, entries.map(_._2), targetId, digest, binding)
   }
 
@@ -352,15 +373,7 @@ object DeltaInputPlan {
       require(permit.digest == plan.digest && permit.pins.size == plan.pins.size, "Delta input scope changed")
       permit.pins.zip(plan.pins).foreach { case (from, to) =>
         require(from.copy(version = to.version) == to && from.version <= to.version, "Delta input was substituted")
-        if (from.version < to.version) {
-          val log = DeltaLog.forTable(spark, new Path(to.path))
-          val changes = DeltaSourceChanges
-            .plan(log, to.tableId, from.version, to.version, to.mode, skip = false, managed = to.managed)
-          require(
-            changes.overwrites.isEmpty && (changes.accepted.isEmpty || changes.insertOnly),
-            "Only proved appends or maintenance may follow Delta input approval"
-          )
-        }
+        if (from.version < to.version) from.verifyAdvance(DeltaLog.forTable(spark, new Path(to.path)), to.version)
       }
       plan.verifyRoots(spark)
     }

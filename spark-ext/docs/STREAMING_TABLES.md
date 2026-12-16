@@ -54,6 +54,9 @@ inserts in a mixed MERGE. Insert-only MERGEs and business tombstone rows
 written as appends still flow.
 Mode and skip are semantic checkpoint settings. Without `changeFeedMode`,
 legacy `STREAM` options, including native `skipChangeCommits`, are unchanged.
+Even with an annotated static lookup, changing only a native driver's
+`skipChangeCommits` reuses its checkpoint. The approval report still shows
+the actual setting for each dispatch.
 
 Static lookups default to the current snapshot for new events. With skipping
 enabled, OpenIVM retains only the required lookup columns and safely filtered
@@ -66,6 +69,9 @@ Set `spark.openivm.retention.requireScope=true` to require a single-use
 `DeltaInputPlan` approval before writing a raw declaration. `explain` describes
 the sources, retained columns, filters, state location and checkpoint without
 writing the target. Approve the exact SQL and release its ticket after dispatch.
+Admission rechecks the target generation (including absence) under the
+lifecycle locks. Intervening source commits must be appends or maintenance;
+an overwrite or correction during the wait requires fresh inspection.
 
 A proven whole-source overwrite replaces a stateless, single-driver
 `AvailableNow` result in one native Delta transaction. It uses the reset

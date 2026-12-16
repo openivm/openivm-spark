@@ -13,7 +13,7 @@ import org.openivm.spark.commands.{
   MaterializedViewLifecycle,
   RefreshEvidence
 }
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RetainedDeltaRows}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recovery") with CdfMode {
@@ -140,6 +140,53 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
         .get
       log.startTransaction(None, None).commit(Seq(marker), DeltaOperations.ManualUpdate)
     }
+  }
+
+  it("repairs only a lagging Delta watermark from the published cut after a crash and target compaction") {
+    val saved = spark.conf.getOption(FeatureGate.CatalogBackendKey)
+    spark.conf.set(FeatureGate.CatalogBackendKey, "delta")
+    try {
+      val src = "rdr_delta_source"
+      val mv  = "rdr_delta_cut"
+      spark.sql(s"CREATE TABLE $src USING DELTA AS SELECT 1 AS id")
+      create(mv, s"SELECT id FROM $src $options")
+      val meta   = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+      val source = meta.sourceTables.head
+      sql(s"INSERT INTO $src VALUES (2),(2)")
+      var intent = Option.empty[String]
+      CommandConcurrencyInjection.withBeforeRefreshFinalize {
+        intent = RetainedDeltaRows.pending(spark, mv)
+      } {
+        guarded(mv).getString(5) shouldBe "incremental_executed"
+      }
+      RetainedDeltaRows.pending(spark, mv) shouldBe None
+      val written = mvDataVersion(mv)
+      // Recreate the cut after the metadata merge and before markConsumed and intent retirement.
+      CdfWatermarkCatalog.removeForView(spark, mv)
+      CdfWatermarkCatalog.put(spark, mv, source, 0L)
+      RetainedDeltaRows.prepare(spark, mv, intent.get)
+      OpenIvmRocksDBRegistry.closeAll()
+      sql(s"OPTIMIZE delta.`${meta.location}`").collect()
+      val compacted = mvDataVersion(mv)
+      compacted should be > written
+      sql(s"INSERT INTO $src VALUES (3)")
+      guarded(mv).getString(5) shouldBe "incremental_executed"
+      mvDataVersion(mv) shouldBe compacted
+      CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(1L)
+      RetainedDeltaRows.pending(spark, mv) shouldBe None
+      assertMvCorrect(mv, "SELECT * FROM VALUES (1),(2),(2) AS t(id)")
+      guarded(mv).getString(5) shouldBe "incremental_executed"
+      assertMvCorrect(mv, s"SELECT id FROM $src")
+      val end = mvDataVersion(mv)
+      CdfWatermarkCatalog.removeForView(spark, mv)
+      CdfWatermarkCatalog.put(spark, mv, source, 1L)
+      guarded(mv).getString(5) shouldBe "no_pending_deltas"
+      CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(2L)
+      CdfWatermarkCatalog.put(spark, mv, source, 3L)
+      intercept[IllegalArgumentException](guarded(mv)).getMessage should include("watermark")
+      mvDataVersion(mv) shouldBe end
+    } finally
+      saved.fold(spark.conf.unset(FeatureGate.CatalogBackendKey))(spark.conf.set(FeatureGate.CatalogBackendKey, _))
   }
 
   it("republishes an approved refresh after sync fails without applying newly arrived rows in its retry") {

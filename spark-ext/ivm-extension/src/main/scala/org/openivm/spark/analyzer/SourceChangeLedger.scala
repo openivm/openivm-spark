@@ -38,10 +38,19 @@ private[spark] object SourceChangeLedger extends Logging {
   /** An intercept-mode child consumes its parent's signed target changes, never its raw input policy.
     * Publish the stage and target position together so an interrupted parent can finish exactly once.
     */
-  def publishCascade(spark: SparkSession, source: String, target: SourceLedgerEntry, rows: => DataFrame): Unit =
+  def publishCascade(spark: SparkSession, source: String, previous: Long, target: SourceLedgerEntry)(
+      changesAfter: Long => Option[DataFrame]
+  ): Unit =
     StagedDmlNode.withBaseTableMutationLock(source) {
-      if (!StagingCatalog.ledger(spark, source).contains(target)) {
-        val deltas = stage(spark, source, Seq((rows, StagingDelta.OpTypes.MvViewDelta, false)))
+      // Staging may have committed before the parent catalog failed. A later OPTIMIZE changes the
+      // physical tip, not the already staged transaction. Only capture the unrecorded suffix.
+      val recorded = StagingCatalog.ledger(spark, source).filter(_.tableId == target.tableId)
+      val start    = recorded.fold(previous)(entry => math.max(previous, entry.version))
+      require(start <= target.version, "Cascade ledger is ahead of the verified parent")
+      if (start < target.version) {
+        val deltas = changesAfter(start).toSeq.flatMap { rows =>
+          stage(spark, source, Seq((rows, StagingDelta.OpTypes.MvViewDelta, false)))
+        }
         publish(spark, source, target, deltas)
       }
     }
