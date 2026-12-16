@@ -51,7 +51,9 @@ GROUP BY s.region_id, r.label;
 
 `log` reads affected Delta files, including deletion vectors. `cdf` requires
 an enabled change feed and reads bounded ranges. Neither adds feed columns
-to the query. The default `skipChangeCommits=false` applies signed corrections.
+to the query. When cancelling copied rows in a file rewrite, both modes
+preserve floating-point signs (including `-0.0`) before evaluating the view.
+The default `skipChangeCommits=false` applies signed corrections.
 With `true`, an ordinary update, delete or mutating MERGE contributes **no**
 rows, including inserts in the same commit. Appended business events (even
 ones called deletes) and proven insert-only MERGEs still count. Maintenance

@@ -1,6 +1,13 @@
 package org.openivm.spark.streaming
 
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.testkit.ParkedCommandBarrier
 import org.scalatest.funspec.AnyFunSpec
+
+import scala.concurrent.{Await, ExecutionContext, Future}
+import scala.concurrent.duration._
+import scala.util.Try
 
 class StreamingDeltaResetSpec extends AnyFunSpec with StreamingSqlTestSupport {
   private val options = "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
@@ -47,6 +54,65 @@ class StreamingDeltaResetSpec extends AnyFunSpec with StreamingSqlTestSupport {
       insertRows(source, "(4, 'later')")
       createStreamingSqlToCompletion(sql)
       assertBagEqual(target, "SELECT 4, 'LATER'")
+    }
+
+    it("rejects a racing append after ownership verification without advancing the reset batch") {
+      val source = "strreset_race_src"
+      val target = "strreset_race_out"
+      raw(source)
+      insertRows(source, "(1, 'old')")
+      val sql     = statement(target, s"SELECT * FROM STREAM($source) $options")
+      val first   = createStreamingSqlToCompletion(sql).status
+      val path    = targetPath(target)
+      val log     = DeltaLog.forTable(spark, new Path(path))
+      val before  = log.update()
+      val batch   = before.transactions(first.queryId)
+      val barrier = ParkedCommandBarrier.forObservation(120.seconds)
+      spark.sql(s"INSERT OVERWRITE TABLE $source VALUES (2, 'reset')").collect()
+      StreamingDeltaReset.afterOutputVerifiedForTesting = () => barrier.park()
+      val result =
+        try {
+          val reset = Future(createStreamingSqlToCompletion(sql, 3.minutes))(ExecutionContext.global)
+          barrier.use {
+            assert(barrier.awaitEntered(), barrier.describe)
+            spark.newSession().sql("SELECT 3 AS id, 'foreign' AS value").write.format("delta").mode("append").save(path)
+          }
+          Try(Await.result(reset, 3.minutes))
+        } finally StreamingDeltaReset.afterOutputVerifiedForTesting = () => ()
+
+      assertBagEqual(target, "SELECT * FROM VALUES (1, 'old'), (3, 'foreign')")
+      result.failed.get.getMessage.toLowerCase should include("concurrent")
+      intercept[Exception](createStreamingSqlToCompletion(sql)).getMessage should include("not owned by this query")
+      val after = log.update()
+      after.version shouldBe before.version + 1L
+      after.transactions(first.queryId) shouldBe batch
+      pathExists(s"${first.checkpointLocation}/commits/${batch + 1L}") shouldBe false
+    }
+
+    it("replays a committed reset without replacing partitions twice and resumes ordinary appends") {
+      val source = "strreset_retry_src"
+      val target = "strreset_retry_out"
+      raw(source)
+      insertRows(source, "(1, 'old'), (2, 'old')")
+      val sql = s"""CREATE STREAMING TABLE $target PARTITIONED BY (id) OPTIONS ('trigger'='availableNow')
+                   |AS SELECT * FROM STREAM($source) $options""".stripMargin
+      val first = createStreamingSqlToCompletion(sql).status
+      spark.sql(s"INSERT OVERWRITE TABLE $source VALUES (3, 'reset'), (3, 'reset')").collect()
+      createStreamingSqlToCompletion(sql)
+      val log       = DeltaLog.forTable(spark, new Path(targetPath(target)))
+      val committed = log.update()
+      val batch     = committed.transactions(first.queryId)
+      val marker    = new Path(first.checkpointLocation, s"commits/$batch")
+      val fs        = marker.getFileSystem(spark.sessionState.newHadoopConf())
+      // Simulate termination after Delta committed but before Spark recorded the batch.
+      assert(fs.delete(marker, false))
+      createStreamingSqlToCompletion(sql).status.queryId shouldBe first.queryId
+      fs.exists(marker) shouldBe true
+      log.update().version shouldBe committed.version
+      insertRows(source, "(4, 'later')")
+      createStreamingSqlToCompletion(sql)
+      log.update().transactions(first.queryId) shouldBe batch + 1L
+      assertBagEqual(target, s"SELECT * FROM $source")
     }
 
     it("does not authorize a replacement from a predicate-scoped overwrite") {

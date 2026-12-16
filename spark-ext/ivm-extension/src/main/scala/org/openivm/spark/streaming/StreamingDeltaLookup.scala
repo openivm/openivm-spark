@@ -13,6 +13,7 @@ import org.openivm.spark.common.{DeltaSourceChanges, DeltaSourcePolicy, Retained
 import org.openivm.spark.common.RetainedDeltaRows.Head
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 
+import java.io.FileNotFoundException
 import java.nio.charset.StandardCharsets
 
 /** Keep copied-row subtraction a bounded batch operation, not a stateful streaming EXCEPT ALL. */
@@ -50,8 +51,13 @@ private[streaming] final class StreamingDeltaLookup(
     val log      = DeltaLog.forTable(sqlContext.sparkSession, new Path(path))
     val snapshot = log.update()
     StreamingRawDelta.validate(snapshot, tableId, policy)
-    if (!policy.skip) snapshotAt(snapshot.version).rdd
-    else
+    if (!policy.skip) {
+      val rows = snapshotAt(snapshot.version)
+      // The projection resolves top-level names. TableScan decodes every nested Row by position.
+      if (rows.schema.fields.toSeq.map(_.dataType) != schema.fields.toSeq.map(_.dataType))
+        StreamingTableErrors.invalid("Delta lookup schema changed after analysis; cannot decode its rows safely")
+      rows.rdd
+    } else
       retained
         .getOrElse(StreamingTableErrors.invalid(s"Missing retained lookup for $path"))
         .rows(log, snapshot.version)
@@ -105,24 +111,39 @@ private[streaming] object StreamingDeltaLookup {
     private val identity = sha256(
       s"$view\n$generation\n${lookup.subscription}\n$base\n${approved.scope.digest}\n$shape"
     )
-    private val file = new Path(StreamingTableMetadata.definitionPath(target).getParent, s"lookup-$identity")
-    private val fs   = file.getFileSystem(spark.sessionState.newHadoopConf())
+    private val file   = new Path(StreamingTableMetadata.definitionPath(target).getParent, s"lookup-$identity")
+    private val fs     = file.getFileSystem(spark.sessionState.newHadoopConf())
+    private var reload = false
     private var current = {
       approved.verifyRetention(spark, target)
       OpenIvmStateSync.maybeRestore(spark)
-      if (fs.exists(file)) {
-        val cut = decode(StreamingTableMetadata.readText(fs, file))
-        if (cut.head.version < base || cut.head.version > lookup.initialVersion)
-          StreamingTableErrors.invalid(s"Invalid retained lookup version for ${lookup.path}")
-        RetainedDeltaRows.verify(spark, view, cut.head, identity)
-        cut
-      } else {
-        if (fs.exists(new Path(target.checkpointLocation, "metadata")))
-          StreamingTableErrors.invalid(s"Missing retained lookup for ${lookup.path}; cannot recreate a live checkpoint")
+      recover(lookup.initialVersion, allowMissing = true).getOrElse {
         val cut = Cut("", -1L, append(lookup.snapshotAt(base), base, None))
-        StreamingTableMetadata.writeNewAtomically(fs, file, encode(cut))
+        publish(None, cut)
         cut
       }
+    }
+
+    private def recover(through: Long, allowMissing: Boolean): Option[Cut] = {
+      val durable =
+        try Some(decode(StreamingTableMetadata.readText(fs, file)))
+        catch {
+          case _: FileNotFoundException
+              if allowMissing && !fs.exists(file) && !fs.exists(new Path(target.checkpointLocation, "metadata")) =>
+            None
+          case _: FileNotFoundException =>
+            StreamingTableErrors.invalid(
+              s"Missing retained lookup for ${lookup.path}; cannot recreate a live checkpoint"
+            )
+        }
+      durable.foreach { cut =>
+        if (cut.head.version < base || cut.head.version > through)
+          StreamingTableErrors.invalid(s"Invalid retained lookup version for ${lookup.path}")
+        RetainedDeltaRows.verify(spark, view, cut.head, identity)
+      }
+      if (RetainedDeltaRows.reclaimLookup(spark, view, identity, durable.map(_.head)))
+        OpenIvmStateSync.backupNow(spark)
+      durable
     }
 
     private def append(rows: DataFrame, version: Long, parent: Option[Head]): Head = {
@@ -133,9 +154,19 @@ private[streaming] object StreamingDeltaLookup {
       )
         StreamingTableErrors.invalid("Retained Delta projection differs from its approved schema")
       approved.verifyRetention(spark, target)
-      val head = RetainedDeltaRows.append(clipped, view, identity, version, parent)
-      OpenIvmStateSync.backupNow(spark)
-      head
+      RetainedDeltaRows.append(clipped, view, identity, version, parent)
+    }
+
+    private def publish(previous: Option[Cut], next: Cut): Unit = {
+      val staged = previous.forall(_.head != next.head)
+      // A failed close or rename may already have published the new head. Propagate
+      // the failure and reload the durable cut before any retry can discard a segment.
+      reload = true
+      if (staged) OpenIvmStateSync.backupNow(spark)
+      if (previous.isEmpty) StreamingTableMetadata.writeNewAtomically(fs, file, encode(next))
+      else StreamingTableMetadata.writeReplacingAtomically(spark, file, encode(next))
+      if (staged) RetainedDeltaRows.committedLookup(spark, view, identity, next.head)
+      reload = false
     }
 
     private def encode(cut: Cut): Array[Byte] = {
@@ -154,6 +185,10 @@ private[streaming] object StreamingDeltaLookup {
 
     def rows(log: DeltaLog, end: Long): DataFrame = synchronized {
       approved.verifyRetention(spark, target)
+      if (reload) {
+        current = recover(end, allowMissing = false).get
+        reload = false
+      }
       val context = spark.sparkContext
       val query = Option(context.getLocalProperty("sql.streaming.queryId"))
         .getOrElse(StreamingTableErrors.invalid("Missing native lookup query ID"))
@@ -185,7 +220,7 @@ private[streaming] object StreamingDeltaLookup {
             }
           }
         val next = Cut(query, batch, head)
-        StreamingTableMetadata.writeReplacingAtomically(spark, file, encode(next))
+        publish(Some(current), next)
         current = next
         retired.foreach(old => RetainedDeltaRows.retireChain(spark, view, identity, old))
       }

@@ -6,6 +6,27 @@ import org.openivm.spark.common.{MvCatalog, RetainedDeltaRows, StagingCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class DeltaInputCascadeSpec extends IvmParitySpecBase("delta-input-cascade") with InterceptMode {
+  it("propagates a sign-only log rewrite through a strict string projection and its child") {
+    val src    = "dic_zero_src"
+    val parent = "dic_zero_text"
+    val child  = "dic_zero_counts"
+    sql(s"CREATE TABLE $src (x DOUBLE) USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='false')")
+    sql(s"INSERT INTO $src VALUES (0D),(0D),(NULL)")
+    val projection = s"SELECT CAST(x AS STRING) AS label FROM $src"
+    sql(
+      s"CREATE MATERIALIZED VIEW $parent REFRESH POLICY INCREMENTAL STRICT AS $projection WITH ('changeFeedMode'='log')"
+    )
+    sql(
+      s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT label, COUNT(*) AS n FROM $parent GROUP BY label"
+    )
+    sql(s"UPDATE $src SET x = -x WHERE x IS NOT NULL")
+    refreshMv(parent)
+    refreshMv(child)
+    assertMvCorrect(parent, projection)
+    assertMvCorrect(child, "SELECT * FROM VALUES ('-0.0',2L),(NULL,1L) AS t(label,n)")
+  }
+
   it("keeps a raw log subscription out of DML staging while publishing signed changes to a legacy child") {
     val src    = "dic_raw"
     val parent = "dic_parent"

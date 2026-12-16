@@ -104,7 +104,9 @@ object DeltaSourceChanges {
           val images    = rows.filter(rewritten)
           val positive  = images.filter(col(ChangeType).isin("insert", "update_postimage")).drop(ChangeType)
           val negative  = images.filter(col(ChangeType).isin("delete", "update_preimage")).drop(ChangeType)
-          rows.filter(!rewritten).unionByName(positive.exceptAll(negative).withColumn(ChangeType, lit("insert")))
+          rows
+            .filter(!rewritten)
+            .unionByName(FloatingPointBits.exceptAll(positive, negative).withColumn(ChangeType, lit("insert")))
         }
       } else changes.map(readFiles(log, snapshot, _)).reduce(_.union(_))
     }
@@ -390,8 +392,8 @@ object DeltaSourceChanges {
       )
       val before   = scan(change.removed)
       val after    = scan(change.added)
-      val inserted = signed(after.exceptAll(before), "insert")
-      if (change.insertOnly) inserted else inserted.union(signed(before.exceptAll(after), "delete"))
+      val inserted = signed(FloatingPointBits.exceptAll(after, before), "insert")
+      if (change.insertOnly) inserted else inserted.union(signed(FloatingPointBits.exceptAll(before, after), "delete"))
     }
   }
 

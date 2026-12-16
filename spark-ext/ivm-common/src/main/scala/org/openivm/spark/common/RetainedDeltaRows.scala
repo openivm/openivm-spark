@@ -57,9 +57,16 @@ private[spark] object RetainedDeltaRows {
 
   def streamOwner(identity: String): String = "stream-lookup/" + RewriteLineage.sha256Utf8(identity)
 
+  private def isStream(view: String): Boolean = view.matches("stream-lookup/[0-9a-f]{64}")
+
+  private def streamStages(identity: String): Array[Byte] = {
+    require(identity.matches("[0-9a-f]{64}"), "Invalid retained lookup identity")
+    RocksDBCodec.utf8(s"accepted_input:stream-staged:$identity:")
+  }
+
   def statePath(spark: SparkSession, view: String): String = {
     val path =
-      if (view.matches("stream-lookup/[0-9a-f]{64}"))
+      if (isStream(view))
         OpenIvmStatePaths
           .openIvmRoot(spark)
           .resolve("streaming")
@@ -120,6 +127,53 @@ private[spark] object RetainedDeltaRows {
       if (staged.nonEmpty) db.withBatch(batch => committed(db, batch))
     }
 
+  def committedLookup(spark: SparkSession, view: String, identity: String, head: Head): Unit = {
+    require(isStream(view), "Expected a retained lookup owner")
+    val db     = open(spark, view)
+    val marker = streamStages(identity) ++ RocksDBCodec.utf8(head.id)
+    db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, Family, marker))
+    ()
+  }
+
+  /** A backup can contain still-staged segments that the checkpoint has since published. Follow
+    * the durable cut, not the last in-memory head, before removing anything from this subscription.
+    */
+  def reclaimLookup(spark: SparkSession, view: String, identity: String, published: Option[Head]): Boolean = {
+    require(isStream(view), "Expected a retained lookup owner")
+    if (!OpenIvmStatePaths.isExistingDb(statePath(spark, view))) return false
+    val db     = open(spark, view)
+    val prefix = streamStages(identity)
+    db.withSession {
+      val staged = db.prefixScan(Family, prefix).toVector
+      if (staged.isEmpty) false
+      else {
+        val abandoned = scala.collection.mutable.Set.empty[String]
+        staged.foreach { case (marker, value) =>
+          val id = RocksDBCodec.fromUtf8(value)
+          require(
+            UUID.fromString(id).toString == id && java.util.Arrays.equals(marker, prefix ++ value),
+            "Invalid lookup stage"
+          )
+          db.get(Family, key(id, -1L)).foreach { seal =>
+            require(RocksDBCodec.fromUtf8(seal).startsWith(identity + "\n"), "Foreign retained lookup segment")
+          }
+          abandoned += id
+        }
+        var next = published
+        while (next.nonEmpty && abandoned.nonEmpty) {
+          val current = next.get
+          abandoned -= current.id
+          next = verifiedParent(db, current, identity)((_, _) => ())
+        }
+        db.withBatch { batch =>
+          abandoned.foreach(id => deleteSegment(db, batch, id))
+          staged.foreach { case (marker, _) => OpenIvmRocksDBBatchOps.delete(db, batch, Family, marker) }
+        }
+        abandoned.nonEmpty
+      }
+    }
+  }
+
   private def encode(records: Iterator[InternalRow], schema: StructType): Iterator[Array[Byte]] = {
     val project = UnsafeProjection.create(schema)
     new Iterator[Array[Byte]] {
@@ -165,17 +219,17 @@ private[spark] object RetainedDeltaRows {
       version: Long,
       parent: Option[Head]
   ): Head = {
+    val stream = isStream(view)
+    val stage  = if (stream) streamStages(identity) else Staged
     val schema = rows.schema
     val blocks = rows.queryExecution.toRdd.mapPartitions(encode(_, schema)).persist(StorageLevel.DISK_ONLY)
     val db     = open(rows.sparkSession, view)
     val id     = UUID.randomUUID().toString
+    val marker = stage ++ RocksDBCodec.utf8(id)
     val hash   = MessageDigest.getInstance("SHA-256")
     var count  = 0L
     try {
-      if (!view.startsWith("stream-lookup/"))
-        db.withBatch(batch =>
-          OpenIvmRocksDBBatchOps.put(db, batch, Family, Staged ++ RocksDBCodec.utf8(id), RocksDBCodec.utf8(id))
-        )
+      db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, Family, marker, RocksDBCodec.utf8(id)))
       // Bound each result independently of the size of an input file or Spark partition.
       // Run the jobs outside the shard lock. Only the final seal makes these writes addressable.
       blocks.partitions.indices.grouped(8).foreach { group =>
@@ -214,25 +268,33 @@ private[spark] object RetainedDeltaRows {
       Head(id, version, hex(hash.digest(stampBytes)))
     } catch {
       case failure: Throwable =>
-        try discard(rows.sparkSession, view, id)
-        catch { case cleanup: Throwable => failure.addSuppressed(cleanup) }
+        try {
+          if (stream)
+            db.withBatch { batch =>
+              deleteSegment(db, batch, id)
+              OpenIvmRocksDBBatchOps.delete(db, batch, Family, marker)
+            }
+          else discard(rows.sparkSession, view, id)
+        } catch { case cleanup: Throwable => failure.addSuppressed(cleanup) }
         throw failure
     } finally blocks.unpersist(blocking = true)
   }
 
   def discard(spark: SparkSession, view: String, id: String): Unit = {
-    val db     = open(spark, view)
-    val prefix = s"accepted_input:v1:${UUID.fromString(id)}"
-    db.withBatch(batch =>
-      OpenIvmRocksDBBatchOps.deleteRange(
-        db,
-        batch,
-        Family,
-        RocksDBCodec.utf8(prefix + ":"),
-        RocksDBCodec.utf8(prefix + ";")
-      )
-    )
+    val db = open(spark, view)
+    db.withBatch(batch => deleteSegment(db, batch, id))
     ()
+  }
+
+  private def deleteSegment(db: OpenIvmRocksDB, batch: org.rocksdb.WriteBatch, id: String): Unit = {
+    val prefix = s"accepted_input:v1:${UUID.fromString(id)}"
+    OpenIvmRocksDBBatchOps.deleteRange(
+      db,
+      batch,
+      Family,
+      RocksDBCodec.utf8(prefix + ":"),
+      RocksDBCodec.utf8(prefix + ";")
+    )
   }
 
   def retireChain(spark: SparkSession, view: String, identity: String, head: Head): Unit = {
@@ -267,6 +329,24 @@ private[spark] object RetainedDeltaRows {
     ()
   }
 
+  private def verifiedParent(db: OpenIvmRocksDB, head: Head, identity: String)(
+      visit: (Array[Byte], Array[Byte]) => Unit
+  ): Option[Head] = {
+    val (bytes, count, parent) = stamp(db, head, identity)
+    val hash                   = MessageDigest.getInstance("SHA-256")
+    var index                  = 0L
+    while (index < count) {
+      val checksum = db
+        .get(Family, key(head.id, -2L - index))
+        .getOrElse(throw new IllegalStateException("Missing accepted input checksum"))
+      hash.update(checksum)
+      visit(key(head.id, index), checksum)
+      index += 1L
+    }
+    require(hex(hash.digest(bytes)) == head.digest, "Accepted input digest mismatch")
+    parent
+  }
+
   def read(
       spark: SparkSession,
       view: String,
@@ -281,16 +361,7 @@ private[spark] object RetainedDeltaRows {
     var next   = Option(head)
     db.withSession {
       while (next.nonEmpty) {
-        val current                = next.get
-        val (bytes, count, parent) = stamp(db, current, identity)
-        val hash                   = MessageDigest.getInstance("SHA-256")
-        var index                  = 0L
-        while (index < count) {
-          val checksum = db
-            .get(Family, key(current.id, -2L - index))
-            .getOrElse(throw new IllegalStateException("Missing accepted input checksum"))
-          hash.update(checksum)
-          val blockKey = key(current.id, index)
+        next = verifiedParent(db, next.get, identity) { (blockKey, checksum) =>
           blocks += new Block(
             blocks.size,
             () =>
@@ -304,10 +375,7 @@ private[spark] object RetainedDeltaRows {
                 block
               }
           )
-          index += 1L
         }
-        require(hex(hash.digest(bytes)) == current.digest, "Accepted input digest mismatch")
-        next = parent
       }
     }
     StreamingDatasetAccess.fromInternalRows(spark, new InputRDD(spark, blocks.toArray, proof, schema.length), schema)

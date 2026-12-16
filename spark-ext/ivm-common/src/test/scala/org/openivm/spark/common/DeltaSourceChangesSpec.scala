@@ -1,7 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, Metadata, Protocol, RemoveFile}
 import org.apache.spark.sql.types.{LongType, StringType, TimestampType}
@@ -71,6 +71,10 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
     val actual =
       plan.read(spark).selectExpr("id", "v", "_change_type", "_commit_version", "_commit_timestamp IS NOT NULL")
     val expected = spark.sql(s"SELECT *, true FROM VALUES $values AS changes(id,v,kind,ver)")
+    assertBag(actual, expected)
+  }
+
+  private def assertBag(actual: DataFrame, expected: DataFrame): Unit = {
     actual.exceptAll(expected).count() shouldBe 0L
     expected.exceptAll(actual).count() shouldBe 0L
   }
@@ -115,6 +119,51 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val changes = plan(table, 1, 2, skip = true)
       changes.insertOnly shouldBe true
       assertChanges(changes, "(3,'added','insert',2L)")
+    }
+
+    it("preserves signed zero in scalar and nested log changes before a string projection") {
+      val table = "dsc_zero_log"
+      spark.sql(s"""CREATE TABLE $table (id INT, d DOUBLE, f FLOAT, samples ARRAY<STRUCT<dx:DOUBLE,fx:FLOAT>>)
+                   |USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='false')""".stripMargin)
+      spark.sql(s"""INSERT INTO $table SELECT id, CAST(d AS DOUBLE), CAST(f AS FLOAT),
+                   |array(named_struct('dx', CAST(dx AS DOUBLE), 'fx', CAST(fx AS FLOAT)), NULL)
+                   |FROM VALUES (1,'-0.0',NULL,NULL,NULL), (1,'-0.0',NULL,NULL,NULL),
+                   |(2,NULL,'0.0',NULL,NULL), (3,NULL,NULL,'-0.0',NULL), (4,NULL,NULL,NULL,'0.0'),
+                   |(5,NULL,NULL,NULL,NULL) AS readings(id,d,f,dx,fx)""".stripMargin)
+      spark.sql(s"""UPDATE $table SET d = -d, f = -f,
+                   |samples = array(named_struct('dx', -samples[0].dx, 'fx', -samples[0].fx), NULL)
+                   |WHERE id < 5""".stripMargin)
+      val columns    = Seq("id", "CAST(d AS STRING)", "CAST(f AS STRING)", "CAST(samples AS STRING)")
+      val actual     = plan(table, 1, 2).read(spark).selectExpr((columns :+ "_change_type"): _*)
+      val projection = columns.mkString(", ")
+      val expected = spark.sql(s"""SELECT $projection, 'delete' FROM $table VERSION AS OF 1 WHERE id < 5
+                                    |UNION ALL SELECT $projection, 'insert' FROM $table WHERE id < 5""".stripMargin)
+      assertBag(actual, expected)
+    }
+
+    it("preserves signed zero and duplicate inserts in CDF MERGE rewrites without CDC files") {
+      val table = "dsc_zero_cdf"
+      spark.sql(
+        s"CREATE TABLE $table (d DOUBLE, f FLOAT) USING DELTA " +
+          "TBLPROPERTIES ('delta.enableChangeDataFeed'='true', 'delta.enableDeletionVectors'='false')"
+      )
+      spark.sql(s"INSERT INTO $table VALUES (CAST('0.0' AS DOUBLE),NULL),(NULL,CAST('0.0' AS FLOAT)),(NULL,NULL)")
+      val inserts = spark.sql("""SELECT CAST(d AS DOUBLE) AS d, CAST(f AS FLOAT) AS f
+                                |FROM VALUES ('-0.0',NULL),('-0.0',NULL),(NULL,'-0.0') AS incoming(d,f)""".stripMargin)
+      val source  = log(table)
+      val removed = source.getChanges(1L, failOnDataLoss = true).next()._2.collect { case f: AddFile => f.remove }
+      val txn     = source.startTransaction(None, None)
+      val added   = txn.writeFiles(spark.table(table).union(inserts))
+      val merge   = DeltaOperations.Merge(None, Nil, Seq(DeltaOperations.MergePredicate(None, "insert")), Nil)
+      txn.commit(removed ++ added, merge)
+      source.getChanges(2L, failOnDataLoss = true).next()._2.exists(_.isInstanceOf[AddCDCFile]) shouldBe false
+      val changes = plan(table, 1, 2, "cdf", skip = true)
+      changes.insertOnly shouldBe true
+      val actual =
+        changes.read(spark).selectExpr("CAST(d AS STRING)", "CAST(f AS STRING)", "_change_type", "_commit_version")
+      val expected = spark.sql("""SELECT * FROM VALUES ('-0.0',NULL,'insert',2L),('-0.0',NULL,'insert',2L),
+                                 |(NULL,'-0.0','insert',2L) AS net(d,f,kind,ver)""".stripMargin)
+      assertBag(actual, expected)
     }
 
     it("uses the exact old and new deletion vectors and distinguishes a DV-capable append from a DV rewrite") {
