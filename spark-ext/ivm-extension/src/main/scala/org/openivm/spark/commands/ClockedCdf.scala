@@ -121,7 +121,8 @@ private[commands] object ClockedCdf {
         frozen,
         input.pinned,
         Some(previous),
-        input.batches
+        input.batches,
+        verifiedRead = Some(input.read)
       )
     } yield RangeUpdate(input.pinned, update)
   }

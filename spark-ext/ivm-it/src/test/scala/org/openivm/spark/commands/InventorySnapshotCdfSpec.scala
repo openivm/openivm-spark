@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, LocalDate, ZoneOffset}
@@ -49,17 +49,6 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     body
   }
 
-  private def compactAndVacuum(table: String): Unit = {
-    val files = spark.table(table).inputFiles.toSet
-    sql(s"OPTIMIZE $table").collect()
-    val retired = files -- spark.table(table).inputFiles
-    retired.nonEmpty shouldBe true
-    val maintenance = spark.newSession()
-    maintenance.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
-    maintenance.sql(s"VACUUM $table RETAIN 0 HOURS").collect()
-    retired.foreach(path => new java.io.File(new java.net.URI(path)).exists() shouldBe false)
-  }
-
   it("keeps the clock and the next event incremental across property and target maintenance") {
     val body    = inventory("invmaint_")
     val mv      = "invmaint_days"
@@ -93,10 +82,19 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     assertMvCorrect(mv, body)
     val id       = spark.sessionState.sqlParser.parseTableIdentifier(mv)
     val previous = MvCatalog.lookup(spark, id).get
+    val log      = DeltaTableVersion.deltaLogOption(spark, "invcuts_owners").get
+    val start    = log.update()
     sql("ALTER TABLE invcuts_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
     sql("ALTER TABLE invcuts_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
-    intercept[Exception](refreshMv(mv)).getMessage should include("INCREMENTAL STRICT")
-    MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe previous.changeWatermarks
+    val end = log.update().version
+    val error = intercept[IllegalArgumentException] {
+      CdfCreateSnapshots.verifyChanges(log, start.metadata.id, start.version, end, allowMaintenance = true)
+    }
+    error.getMessage should include(s"Unverified Delta metadata or protocol change at version ${start.version + 1}")
+    intercept[IllegalStateException](refreshMv(mv)).getMessage should include("INCREMENTAL STRICT")
+    val rejected = MvCatalog.lookup(spark, id).get
+    rejected.changeWatermarks shouldBe previous.changeWatermarks
+    ClockedCdf.recordedInstant(rejected) shouldBe ClockedCdf.recordedInstant(previous)
     mvDataVersion(mv) shouldBe previous.lastVersion
   }
 

@@ -337,7 +337,8 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
       query: LogicalPlan,
       snapshots: Captured,
       previous: Option[String],
-      batches: Seq[CdfChangeBatch]
+      batches: Seq[CdfChangeBatch],
+      verifiedRead: Option[CdfChangeBatch => DataFrame] = None
   ): Option[Prepared] = {
     val conf = spark.sessionState.conf
     if (conf.ignoreMissingFiles || conf.ignoreCorruptFiles) return None
@@ -399,7 +400,8 @@ private[commands] object RangeAggregateState extends org.apache.spark.internal.L
         case Some(df) =>
           val previousRows = extract(df, position)
           bySource.get(s.name).fold(previousRows) { batch =>
-            input.update(input.changes(spark, batch), Some(previousRows))
+            val changes = verifiedRead.fold(input.changes(spark, batch))(read => read(batch))
+            input.update(changes, Some(previousRows))
           }
       }
       totals.select(struct(totals.columns.map(col).toIndexedSeq: _*).as(s"g$position"))
