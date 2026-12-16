@@ -432,7 +432,16 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         sourceOf(leaf).get -> StreamingDatasetAccess.ofRows(spark, LocalRelation(leaf.output.map(_.newInstance())))
     }.toMap
     require(empty.keySet == sources.toSet)
-    val ordinal = if (globalRank || clockRank.nonEmpty) Some(OrdinalSuffix.analyze(frozen, clockRank).get) else None
+    val ordinal =
+      if (globalRank || clockRank.nonEmpty) {
+        val joined = globalRank && groupProjectionEnabled(spark) && frozen.exists(_.isInstanceOf[Join]) &&
+          !frozen.exists {
+            case j: Join      => j.joinType != LeftOuter
+            case _: Aggregate => true
+            case _            => false
+          }
+        Some(OrdinalSuffix.analyze(frozen, clockRank, composite = joined).get)
+      } else None
     val (keys, rows) = UnionRepairKeys
       .repair(
         spark,

@@ -414,4 +414,47 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .scanAll(spark)
       .count(r => r.viewName.endsWith("positions") && r.stepName == "ordered_partition_repair") shouldBe 2
   }
+
+  it("renumbers a ranked fact by its visible order after dimension changes and key moves") {
+    sql("CREATE TABLE rank_events(day INT, event INT, code INT) USING DELTA")
+    sql("CREATE TABLE rank_codes(k INT, label STRING) USING DELTA")
+    sql("CREATE TABLE rank_days(d INT, id INT) USING DELTA")
+    sql("CREATE TABLE rank_names(id INT, name STRING) USING DELTA")
+    sql("INSERT INTO rank_days VALUES (1,20),(3,30),(5,40)")
+    sql("INSERT INTO rank_names VALUES (20,'A'),(30,'B')")
+    sql("INSERT INTO rank_events VALUES (NULL,1,NULL),(1,2,1),(3,3,2),(3,4,3),(5,5,4)")
+    sql("INSERT INTO rank_codes VALUES (1,'early'),(2,'seen'),(4,'last')")
+    val q = """SELECT CAST(ROW_NUMBER() OVER (ORDER BY r.day,r.event) AS BIGINT) AS pos,
+              |       r.day,r.event AS event_id,c.label,n.name
+              |FROM rank_events r LEFT JOIN rank_days d ON r.day=d.d
+              |LEFT JOIN rank_codes c ON r.code=c.k
+              |LEFT JOIN rank_names n ON d.id=n.id""".stripMargin
+    val mv = "ranked_events"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val version = mvDataVersion(mv)
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("UPDATE rank_names SET name='renamed' WHERE id=30")
+    check()
+    sql("INSERT INTO rank_codes VALUES (3,'new')")
+    sql("DELETE FROM rank_codes WHERE k=2")
+    check()
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(mv))
+    changes.where("pos <= 2").count() shouldBe 0L
+    changes.where("pos > 2").count() should be > 0L
+    sql("UPDATE rank_days SET id=20 WHERE d=3")
+    sql("DELETE FROM rank_names WHERE id=20")
+    sql("UPDATE rank_events SET day=NULL WHERE event=4")
+    sql("DELETE FROM rank_events WHERE event=5")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+  }
 }

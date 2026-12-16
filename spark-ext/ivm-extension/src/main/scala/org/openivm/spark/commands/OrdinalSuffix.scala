@@ -20,7 +20,7 @@ private[commands] final case class OrdinalSuffix(
 ) {
   import DistinctPresence.quote
 
-  def joinedSuffix: Boolean = clock.isEmpty && order.size == 1 && unnumbered.exists(_.isInstanceOf[Join])
+  def joinedSuffix: Boolean = clock.isEmpty && unnumbered.exists(_.isInstanceOf[Join])
 
   private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit =
     rows.write
@@ -50,7 +50,11 @@ private[commands] final case class OrdinalSuffix(
       clock
         .fold(saved)(_.update(saved))
         .unionByName(changed)
-        .withColumn(rank, (row_number().over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType))
+        .withColumn(
+          rank,
+          (row_number()
+            .over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType).cast(rows.schema(rank).dataType)
+        )
 
     // Clock labels can change even in the prefix. Use the same filter to
     // remove and recompute whole groups, so hash collisions only add work.
@@ -66,13 +70,16 @@ private[commands] final case class OrdinalSuffix(
         case None => ()
       }
     }
-    keys.persist()
+    // A changed dimension may feed many owners. Only compact the key
+    // lookup when all its inputs fit. Keep payload joins distributed.
+    val probe = if (joinedSuffix && repairGroups.isEmpty) CompactCdfWrite.forLookupKeys(keys).getOrElse(keys) else keys
+    probe.persist()
     try {
       // The earliest changed leading key bounds the untouched prefix,
       // including when the affected cells have a composite key. A clock
       // tick may also change the labels in the prefix.
       val prefix = if (clock.isEmpty && keys.columns.contains(order.head)) {
-        keys.select(key).orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
+        probe.select(key).orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
       } else Some(None)
       prefix.foreach { first =>
         val prior  = StatementClockProjection.previousRows(input.spark, input.meta)
@@ -82,15 +89,19 @@ private[commands] final case class OrdinalSuffix(
         val offset = if (first.isEmpty) 0L else old.where(before).count()
         // A hash collision can widen the suffix repair, but cannot pull a row
         // out of the untouched prefix. A scoped aggregate must be widened too.
-        val scope = if (local) input.keyPredicate(keys.select(order.map(k => col(quote(k))): _*)) else None
+        // A lookup may determine only part of the order. Recompute the
+        // whole bucket on that subset. Project the cached distinct result
+        // so predicate generation does not re-read the lookup join.
+        val scope =
+          if (local) input.keyPredicate(probe.select(probe.columns.toSeq.map(k => col(quote(k))): _*)) else None
         val updated = scope match {
           case Some(filter) =>
             val saved   = old.where(!before).where(s"NOT coalesce(($filter), false)")
             val current = repairGroups.fold(rows)(_(filter))
             numbered(saved, current.where(!before).where(filter), offset)
           case None =>
-            val saved = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
-            numbered(saved, UnionRepairKeys.restrict(rows, keys), offset)
+            val saved = UnionRepairKeys.restrict(old.where(!before), probe, exclude = true)
+            numbered(saved, UnionRepairKeys.restrict(rows, probe), offset)
         }
         // A global ROW_NUMBER already has a single writer. For a small
         // pinned target, carry the prefix without publishing it as changes.
@@ -98,7 +109,7 @@ private[commands] final case class OrdinalSuffix(
         if (!CompactCdfWrite.trySlice(updated, input.meta, suffix, singleWriter = true))
           publish(updated, input, suffix)
       }
-    } finally keys.unpersist()
+    } finally probe.unpersist()
   }
 }
 
@@ -114,7 +125,7 @@ private[commands] object OrdinalSuffix {
       case Seq(w) => w
       case _      => return None
     }
-    require(win.partitionSpec.isEmpty && win.child.exists(_.isInstanceOf[Aggregate]))
+    require(win.child.exists(_.isInstanceOf[Aggregate]) || (composite && win.child.exists(_.isInstanceOf[Join])))
     val keys = win.orderSpec.collect { case SortOrder(a: Attribute, Ascending, NullsFirst, _) =>
       a
     }
@@ -126,24 +137,36 @@ private[commands] object OrdinalSuffix {
       case Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)) => a.toAttribute
       case _                                                    => return None
     }
-    def exposed(p: LogicalPlan): (Seq[Attribute], AttributeSet) = p match {
-      case w if w eq win    => keys -> AttributeSet(Seq(rank))
+    def exposed(p: LogicalPlan): (Seq[AttributeSet], AttributeSet) = p match {
+      case w if w eq win =>
+        // A rename in the SELECT list can live below the window. Spark
+        // keeps the original too for ORDER BY, then projects it away.
+        val aliases = win.child match {
+          case p: Project => p.projectList.collect { case a @ Alias(in: Attribute, _) => a.exprId -> in.exprId }.toMap
+          case _          => Map.empty[ExprId, ExprId]
+        }
+        def origin(a: Attribute) = aliases.getOrElse(a.exprId, a.exprId)
+        keys.map(k => AttributeSet(win.child.output.filter(a => origin(a) == origin(k)))) -> AttributeSet(Seq(rank))
       case a: SubqueryAlias => exposed(a.child)
       case p: Project =>
         val (k, r) = exposed(p.child)
         def direct(e: Expression, a: Attribute): Boolean = e match {
           case x: Attribute => x.exprId == a.exprId
           case x: Alias     => direct(x.child, a)
-          case c: Cast      => c.dataType == a.dataType && direct(c.child, a)
-          case _            => false
+          case c: Cast =>
+            val widenedRank = composite && r.contains(a) && a.dataType == IntegerType && c.dataType == LongType
+            (c.dataType == a.dataType || widenedRank) && direct(c.child, a)
+          case _ => false
         }
         val outputs = p.projectList.filter(_.references.intersect(r).nonEmpty)
         require(outputs.nonEmpty && outputs.forall(e => r.exists(direct(e, _))))
-        k.map(a => p.projectList.find(direct(_, a)).get.toAttribute) -> AttributeSet(outputs.map(_.toAttribute))
+        k.map(attrs =>
+          AttributeSet(p.projectList.filter(e => attrs.exists(direct(e, _))).map(_.toAttribute))
+        ) -> AttributeSet(outputs.map(_.toAttribute))
       case _ => throw new IllegalArgumentException("rank is consumed")
     }
     val (visibleKey, visibleRank) = exposed(root)
-    require(root.output.count(visibleRank.contains) == 1)
+    require(visibleKey.forall(_.nonEmpty) && root.output.count(visibleRank.contains) == 1)
     require(root.output.map(_.name.toLowerCase(java.util.Locale.ROOT)).distinct.size == root.output.size)
     // Retain the output schema and Catalyst attribute identities for key tracing.
     // The placeholder is replaced by the suffix rank before anything is written.
@@ -151,6 +174,11 @@ private[commands] object OrdinalSuffix {
       case w if w eq win => Project(win.child.output :+ Alias(Literal(0), rank.name)(exprId = rank.exprId), win.child)
     }
     require(clock.nonEmpty || !unnumbered.exists(_.isInstanceOf[Window]))
-    OrdinalSuffix(visibleKey.map(_.name), visibleRank.head.name, unnumbered, clock)
+    OrdinalSuffix(
+      visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
+      visibleRank.head.name,
+      unnumbered,
+      clock
+    )
   }.toOption
 }

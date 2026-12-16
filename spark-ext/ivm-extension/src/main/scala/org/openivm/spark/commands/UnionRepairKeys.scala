@@ -418,7 +418,22 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
                       required(prev.left)
                     case other => other
                   }
-                  Lookup(required(owner), id, key)
+                  val needed = required(owner)
+                  // For fact LEFT JOIN b ON fact.k = b.k LEFT JOIN dim ON
+                  // b.id = dim.id, a matched dimension always has a bridge
+                  // row. The bridge alone supplies the affected keys. A
+                  // null-safe match could also read a null-extended row.
+                  val bridge = needed match {
+                    case j: Join
+                        if bindCalendar.nonEmpty && eligibleKeys.nonEmpty && !nullSafe &&
+                          id.isInstanceOf[Attribute] && j.joinType == LeftOuter &&
+                          id.references.subsetOf(j.right.outputSet) && key.references.subsetOf(j.left.outputSet) =>
+                      equiKeys(j, j.right).collectFirst {
+                        case (left, right: Attribute, _) if key.semanticEquals(left) => Lookup(j.right, id, right)
+                      }
+                    case _ => None
+                  }
+                  bridge.getOrElse(Lookup(needed, id, key))
                 }
               trace(other, foreign).map { arm =>
                 require(windowSlice || arm.lookup.isEmpty)
