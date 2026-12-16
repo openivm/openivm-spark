@@ -126,7 +126,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
 
   // Lookups after a grouped fact may multiply rows. Trace every lookup back
   // to the preserved group, then replace the entire group including duplicates.
-  private def enrichedGroups(plan: LogicalPlan): Boolean = {
+  private def projectedGroups(plan: LogicalPlan): Boolean = {
     @scala.annotation.tailrec
     def fact(node: LogicalPlan): Boolean = node match {
       case p: Project                                                                    => fact(p.child)
@@ -135,10 +135,19 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       case a: Aggregate => a.groupingExpressions.nonEmpty && !a.child.exists(_.isInstanceOf[Join])
       case _            => false
     }
-    plan.exists(_.isInstanceOf[Join]) && !plan.exists {
-      case _: Window | _: Union => true
-      case _                    => false
-    } && fact(plan)
+    plan match {
+      // A grouped join and an ungrouped projection can share an owner key.
+      // Trace it through every arm so a row may move from one to the other.
+      case u: Union if !u.byName && !u.allowMissingCol && !u.exists(_.isInstanceOf[Window]) =>
+        u.children.exists { a =>
+          a.exists(_.isInstanceOf[Aggregate]) && a.exists(_.isInstanceOf[Join])
+        } && u.children.exists(a => !a.exists(n => n.isInstanceOf[Aggregate] || n.isInstanceOf[Join]))
+      case _ =>
+        plan.exists(_.isInstanceOf[Join]) && !plan.exists {
+          case _: Window | _: Union => true
+          case _                    => false
+        } && fact(plan)
+    }
   }
 
   // Strict plans can share the same source pinning and partition repair
@@ -192,7 +201,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           if sources.size > 1 && groupProjectionEnabled(spark) && plan.exists(_.isInstanceOf[Aggregate]) &&
             plan.exists(_.isInstanceOf[Join]) =>
         Try(InlineCTE(alwaysInline = true)(plan)).toOption
-          .filter(enrichedGroups)
+          .filter(projectedGroups)
           .flatMap(p => build(spark, p, sources, now, staticKeys = true))
       case _ => None
     }
@@ -389,7 +398,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       extrema: Option[ClockComparison.Proof]
   ) extends Plan {
-    private val groupedLookup = groupedInterval(frozen) || enrichedGroups(frozen)
+    private val groupedLookup = groupedInterval(frozen) || projectedGroups(frozen)
     val reason =
       if (extrema.nonEmpty) "timestamp_boundary_repair"
       else if (ordinal.nonEmpty) "ordinal_suffix_repair"

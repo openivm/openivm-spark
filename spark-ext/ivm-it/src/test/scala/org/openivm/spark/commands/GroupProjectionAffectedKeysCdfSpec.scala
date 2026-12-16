@@ -31,6 +31,31 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .exists(r => r.viewName.endsWith("labeled") && r.stepName == "scoped_group_repair") shouldBe true
   }
 
+  it("repairs a grouped join and its UNION ALL projection when an owner switches arms") {
+    sql("CREATE TABLE runs(k INT, ok BOOLEAN) USING DELTA")
+    sql("CREATE TABLE results(k INT, score INT) USING DELTA")
+    sql("INSERT INTO runs VALUES (1,true),(2,false),(3,false),(NULL,true)")
+    sql("INSERT INTO results VALUES (1,1),(2,2),(2,3),(3,4),(NULL,5)")
+    val q = """WITH active AS (SELECT * FROM runs)
+              |SELECT r.k,sum(s.score) AS score FROM active r JOIN results s ON r.k=s.k
+              |WHERE NOT r.ok GROUP BY r.k
+              |UNION ALL SELECT k,0L AS score FROM active WHERE ok""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW scores REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("scores")
+      assertMvCorrect("scores", q)
+    }
+    sql("UPDATE runs SET ok = NOT ok WHERE k IN (1,2)")
+    sql("DELETE FROM results WHERE k=3")
+    check()
+    sql("UPDATE results SET k=3 WHERE k=1")
+    sql("INSERT INTO runs VALUES (2,true),(NULL,true)")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.viewName.endsWith("scores") && r.stepName == "scoped_group_repair") shouldBe true
+  }
+
   it("joins just one UNION ALL arm when every other arm has a disqualifying literal") {
     sql("CREATE TABLE inputs(id INT, v STRING) USING DELTA")
     sql("CREATE TABLE matches(id INT, w STRING) USING DELTA")
