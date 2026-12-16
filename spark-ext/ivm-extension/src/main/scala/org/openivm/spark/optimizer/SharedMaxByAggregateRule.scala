@@ -18,6 +18,10 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
   val StoredWinnersEnabledKey  = "spark.openivm.refresh.maxByStoredWinners.enabled"
   val KeyedRecomputeEnabledKey = "spark.openivm.refresh.maxByKeyedRecompute.enabled"
 
+  // A conflict-free append can also produce all rows from the same
+  // winner comparison, including the groups with no new candidates.
+  final case class Repair(keys: DataFrame, rows: DataFrame, snapshot: Option[() => DataFrame] = None)
+
   def keyedRecompute(
       spark: SparkSession,
       sql: String,
@@ -27,7 +31,7 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       saved: => Option[DataFrame] = None,
       onStoredWinners: Boolean => Unit = _ => (),
       allowKeyedRecompute: Boolean = true
-  ): Option[(DataFrame, DataFrame)] = try {
+  ): Option[Repair] = try {
     new SharedMaxByAggregateRule(spark).keyedRecompute(
       spark.sql(sql),
       source,
@@ -232,7 +236,7 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       saved: => Option[DataFrame],
       onStoredWinners: Boolean => Unit,
       allowKeyedRecompute: Boolean
-  ): Either[String, (DataFrame, DataFrame)] = {
+  ): Either[String, SharedMaxByAggregateRule.Repair] = {
     if (!SharedMaxByAggregateRule.stableQuery(query.queryExecution.analyzed)) return scala.util.Left("unstable_query")
 
     query.queryExecution.optimizedPlan match {
@@ -279,14 +283,14 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
                   None
               }
             append match {
-              case Some((keys, current, repaired)) =>
-                onStoredWinners(repaired)
-                scala.util.Right(keys -> current)
+              case Some(repair) =>
+                onStoredWinners(repair.snapshot.isEmpty)
+                scala.util.Right(repair)
               case None if allowKeyedRecompute =>
                 scala.util.Right(
-                  StreamingDatasetAccess.ofRows(spark, affected) -> StreamingDatasetAccess.ofRows(
-                    spark,
-                    restrict(affected)
+                  SharedMaxByAggregateRule.Repair(
+                    StreamingDatasetAccess.ofRows(spark, affected),
+                    StreamingDatasetAccess.ofRows(spark, restrict(affected))
                   )
                 )
               case None => scala.util.Left("stored_winners_unavailable")
@@ -321,7 +325,7 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       affected: LogicalPlan,
       saved: DataFrame,
       restrict: LogicalPlan => LogicalPlan
-  ): Option[(DataFrame, DataFrame, Boolean)] = {
+  ): Option[SharedMaxByAggregateRule.Repair] = {
     val outputs = AttributeSet(branches.head.key.toAttribute +: branches.map(_.result.toAttribute))
     if (!project.references.subsetOf(outputs)) return None
 

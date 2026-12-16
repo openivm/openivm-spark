@@ -3,7 +3,7 @@ package org.openivm.spark.optimizer
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.Count
-import org.apache.spark.sql.catalyst.plans.{LeftAnti, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftAnti, LeftOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.commands.CdfNetChangeGrouping
@@ -40,7 +40,7 @@ private[optimizer] object StoredMaxByAppend {
       winners: Seq[Winner],
       verifyMissing: Boolean,
       recompute: LogicalPlan => LogicalPlan
-  ): Option[(DataFrame, DataFrame, Boolean)] = {
+  ): Option[SharedMaxByAggregateRule.Repair] = {
     if (!originalOutput.forall(a => CdfNetChangeGrouping.lossless(a.dataType))) return None
     val additions = incoming.queryExecution.analyzed
     val current   = saved.select(originalOutput.map(a => saved.col(s"`${a.name.replace("`", "``")}`")): _*)
@@ -91,7 +91,9 @@ private[optimizer] object StoredMaxByAppend {
       val ranked   = Aggregate(Seq(winner.incomingKey, winner.incomingRank), Seq(key, size), eligible)
       Project(Seq(key.toAttribute), Filter(GreaterThan(size.toAttribute, Literal(1L)), ranked))
     }
-    val uncertain = StreamingDatasetAccess.ofRows(spark, Distinct(Union(conflictingExisting +: duplicateIncomingRanks)))
+    // Only existence and semi/anti joins consume these keys. A key that
+    // needs repair for multiple reasons must not cause another shuffle.
+    val uncertain = StreamingDatasetAccess.ofRows(spark, Union(conflictingExisting +: duplicateIncomingRanks))
     val replacement = originalOutput.map { a =>
       decision.find(_._1.contains(a)) match {
         case Some((_, newWins, _)) =>
@@ -111,6 +113,24 @@ private[optimizer] object StoredMaxByAppend {
           .ofRows(spark, Project(replacement, safe))
           .unionByName(StreamingDatasetAccess.ofRows(spark, recompute(unsafe)))
       }
-    Some((StreamingDatasetAccess.ofRows(spark, affected), updated, needsRepair))
+    // If all comparisons were decisive, a full outer join of the two
+    // winner sets can also carry untouched groups into a single write.
+    // Use a marker since even a NULL group key can have incoming rows.
+    def snapshot(): DataFrame = {
+      val marker   = Alias(Literal.TrueLiteral, "__openivm_added_max_by_row")()
+      val outer    = joined.copy(left = Project(additions.output :+ marker, additions), joinType = FullOuter)
+      val nullable = AttributeMap(outer.output.map(a => a -> a))
+      val keep     = Filter(bind(Or(savedExists, winners.head.present), nullable), outer)
+      val result = originalOutput.zip(replacement).map { case (a, change) =>
+        val value = change match {
+          case alias: Alias => alias.child
+          case other        => other
+        }
+        Alias(bind(If(IsNull(marker.toAttribute), previous(a), value), nullable), a.name)()
+      }
+      StreamingDatasetAccess.ofRows(spark, Project(result, keep))
+    }
+    val complete = if (needsRepair) None else Some(() => snapshot())
+    Some(SharedMaxByAggregateRule.Repair(StreamingDatasetAccess.ofRows(spark, affected), updated, complete))
   }
 }

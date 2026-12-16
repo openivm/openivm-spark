@@ -47,7 +47,7 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
       |(' a ', 2, 0, 16, -1), ('z', 1, 3, 5, -1), (NULL, 1, 2, 4, 1)
       |AS delta(id, sequence, physical, logical, openivm_multiplicity)""".stripMargin)
     var eligibility = ""
-    val (keys, current) = SharedMaxByAggregateRule
+    val SharedMaxByAggregateRule.Repair(keys, current, _) = SharedMaxByAggregateRule
       .keyedRecompute(spark, query, spark.table("max_by_events"), signed, reason => eligibility = reason)
       .getOrElse(fail("expected single-source keyed MAX_BY repair"))
     eligibility shouldBe "applied"
@@ -60,7 +60,7 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
       "AS winner FROM candidates GROUP BY key",
       "AS winner FROM candidates WHERE sequence >= 2 GROUP BY key"
     )
-    val (_, filteredCurrent) = SharedMaxByAggregateRule
+    val SharedMaxByAggregateRule.Repair(_, filteredCurrent, _) = SharedMaxByAggregateRule
       .keyedRecompute(spark, differentFilters, spark.table("max_by_events"), signed, reason => eligibility = reason)
       .getOrElse(fail(s"expected keyed MAX_BY repair with independent filters, got $eligibility"))
     eligibility shouldBe "applied"
@@ -77,7 +77,7 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
     val scalarRank = differentFilters.replace("named_struct('seq', sequence)", "sequence")
     for (appendQuery <- Seq(differentFilters, scalarRank)) {
       var repaired = Option.empty[Boolean]
-      val (appendKeys, appendRows) = SharedMaxByAggregateRule
+      val SharedMaxByAggregateRule.Repair(appendKeys, appendRows, _) = SharedMaxByAggregateRule
         .keyedRecompute(
           spark,
           appendQuery,
@@ -150,6 +150,37 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     sql("INSERT INTO max_by_initial VALUES ('B',8,20,2),('c',4,7,1),(NULL,5,8,2)")
     refreshMv("combined_max_by")
     assertMvCorrect("combined_max_by", query)
+  }
+
+  it("folds a bounded append into terminal winners without losing untouched or NULL groups") {
+    sql("CREATE TABLE max_by_rows (id INT, t INT, v INT) USING DELTA")
+    sql("INSERT INTO max_by_rows VALUES (1,9,20),(1,5,3),(2,6,8),(3,4,50),(NULL,4,32)")
+    val query =
+      """WITH mandatory AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_rows GROUP BY id
+        |), optional AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_rows WHERE v < 10 GROUP BY id
+        |)
+        |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
+        |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW bounded_winners REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def count(name: String): Int =
+      RefreshProfileCatalog.scanAll(spark).count(r => r.viewName.endsWith("bounded_winners") && r.stepName == name)
+    val log = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, mvDataLocation("bounded_winners")).get
+    val measured = log.update().checksumOpt.isDefined
+    if (spark.version.startsWith("4.")) assert(measured)
+    val folds = if (measured) 1 else 0
+    // An older base row can still supply an improved optional winner.
+    sql("INSERT INTO max_by_rows VALUES (1,7,5),(3,9,12),(NULL,5,21)")
+    refreshMv("bounded_winners")
+    assertMvCorrect("bounded_winners", query)
+    count("max_by_winner_fold") shouldBe folds
+    // A duplicated incoming rank must still take the tie repair.
+    sql("INSERT INTO max_by_rows VALUES (1,10,7),(1,10,7),(4,1,1)")
+    refreshMv("bounded_winners")
+    assertMvCorrect("bounded_winners", query)
+    count("max_by_winner_fold") shouldBe folds
+    count("max_by_winner_merge") shouldBe (2 - folds)
   }
 
   it("recovers earlier optional winners when a group first enters the result") {
