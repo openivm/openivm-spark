@@ -37,7 +37,8 @@
       "full_refresh_executed",
       "runtime_empty_delta_skip",
       "incremental_executed",
-      "committed_with_cleanup_warning"
+      "committed_with_cleanup_warning",
+      "correctness_repair_executed"
     ]
   },
   "x-openivm-outcomes-requiring-source-versions": [
@@ -49,7 +50,8 @@
     "full_refresh_executed",
     "runtime_empty_delta_skip",
     "incremental_executed",
-    "committed_with_cleanup_warning"
+    "committed_with_cleanup_warning",
+    "correctness_repair_executed"
   ],
   "x-openivm-source-version-order": "canonical_relation_ascending",
   "x-openivm-source-version-uniqueness": "canonical_relation",

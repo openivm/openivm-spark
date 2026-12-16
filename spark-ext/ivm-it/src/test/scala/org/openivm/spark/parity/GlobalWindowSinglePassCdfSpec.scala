@@ -347,7 +347,7 @@ abstract class GlobalWindowSinglePassCdfBase(backing: Boolean, cache: Boolean = 
         mvDataVersion("gw_rank") shouldBe before + 1
         statements.count(_.contains("REPLACE WHERE true")) shouldBe 1
       }
-      statements.count(_.trim == "CACHE TABLE `openivm_new_gw_rank`") shouldBe (if (cache) 1 else 0)
+      statements.count(_.trim == "CACHE TABLE `openivm_new_gw_rank`") shouldBe 0
       statements.mkString("\n") should not include "/_ivm/view_deltas/"
       statements.exists(_.trim.toUpperCase.startsWith("DELETE FROM")) shouldBe false
     }

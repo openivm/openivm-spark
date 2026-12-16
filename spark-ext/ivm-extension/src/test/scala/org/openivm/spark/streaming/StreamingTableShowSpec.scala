@@ -7,6 +7,31 @@ import org.scalatest.time.{Millis, Seconds, Span}
 
 class StreamingTableShowSpec extends AnyFunSpec with StreamingTableTestFixture with Eventually {
   describe("filtered streaming status") {
+    it("resolves current and explicit streaming namespaces without submitting jobs") {
+      val other   = spark.newSession()
+      val group   = java.util.UUID.randomUUID().toString
+      val context = other.sparkContext
+      val name    = "ns_" + group.replace("-", "")
+      other.sql(s"CREATE DATABASE $name")
+      try {
+        other.catalog.setCurrentDatabase(name)
+        val expected  = other.sql("SELECT current_catalog(), current_database()").head()
+        val catalog   = expected.getString(0)
+        val namespace = expected.getString(1)
+        namespace shouldBe name
+        context.setJobGroup(group, "streaming name resolution")
+        try {
+          StreamingTableMetadata.qualifiedNameParts(other, Seq("t")) shouldBe Seq(catalog, namespace, "t")
+          StreamingTableMetadata.qualifiedNameParts(other, Seq("x", "t")) shouldBe Seq(catalog, "x", "t")
+          StreamingTableMetadata.qualifiedNameParts(other, Seq("cat", "x", "t")) shouldBe Seq("cat", "x", "t")
+          context.statusTracker.getJobIdsForGroup(group) shouldBe empty
+        } finally context.clearJobGroup()
+      } finally {
+        other.catalog.setCurrentDatabase("default")
+        other.sql(s"DROP DATABASE IF EXISTS $name")
+      }
+    }
+
     it("avoids catalog enumeration for exact names before direct metadata resolution") {
       var listings = 0
       def list(): Seq[Seq[String]] = {

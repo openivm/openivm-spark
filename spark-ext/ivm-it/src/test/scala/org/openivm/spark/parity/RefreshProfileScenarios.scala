@@ -5,7 +5,9 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
 import org.apache.spark.sql.Row
 import org.openivm.spark.common.{
   ChangeFeedMode,
+  DeltaTableVersion,
   FeatureGate,
+  MvCatalog,
   RefreshProfileCatalog,
   RefreshSqlLogAsyncFlusher,
   RefreshSqlLogCatalog,
@@ -223,6 +225,13 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
         details.head should include("clock_domain_id=")
         details.head should include("start_monotonic_ns=")
         details.head should include("duration_ns=")
+      }
+      val files    = detailsForStep(rows, "finalize_data_version").head
+      val mv       = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("profile_mv3")).get
+      val snapshot = DeltaTableVersion.requireSnapshot(spark, mv.location)
+      snapshot.checksumOpt match {
+        case Some(crc) => files should include(s"target_files=${crc.numFiles};target_bytes=${crc.tableSizeBytes}")
+        case None      => files should not include "target_files="
       }
       val stmtDetails = detailsForStep(rows, "execute_refresh_sql_stmt")
       stmtDetails should not be empty

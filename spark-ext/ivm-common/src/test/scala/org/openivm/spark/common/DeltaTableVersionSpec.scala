@@ -148,6 +148,27 @@ class DeltaTableVersionSpec extends AnyFunSpec with BeforeAndAfterAll with Match
       qualifiedJobs shouldBe 0
     }
 
+    it("batches qualified Delta registrations and checks the catalog again after a replacement") {
+      val first  = newLocation("registration_first")
+      val second = newLocation("registration_second")
+      val id     = UUID.randomUUID().toString.replace("-", "")
+      val left   = s"default.left_$id"
+      val right  = s"default.right_$id"
+      val lookup = s"default.lookup_$id"
+      spark.sql(s"CREATE TABLE $left USING DELTA LOCATION '$first' AS SELECT 1 AS k")
+      spark.sql(s"CREATE TABLE $right USING DELTA LOCATION '$second' AS SELECT 2 AS k")
+      spark.sql(s"CREATE VIEW $lookup AS SELECT * FROM $left")
+      val names  = Seq(left, right, left, lookup, first, s"right_$id", s"spark_catalog.$left")
+      def read() = DeltaTableVersion.catalogLogs(spark, names).map { case (n, log) => n -> log.update().metadata.id }
+      val (before, jobs) = countingJobs(read())
+      jobs shouldBe 0
+      before.keySet shouldBe Set(left, right)
+      before(left) should not be before(right)
+      spark.sql(s"DROP TABLE $left")
+      spark.sql(s"CREATE TABLE $left USING DELTA LOCATION '$second'")
+      read()(left) shouldBe before(right)
+    }
+
     it("submits no Spark job, unlike the Delta history read it replaces") {
       val location = newLocation("jobs")
       spark.sql(s"CREATE TABLE delta.`$location` USING DELTA AS SELECT 1 AS id")

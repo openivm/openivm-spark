@@ -1,0 +1,248 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.RefreshProfileCatalog
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.openivm.profile.refresh"                -> "true",
+    LeftJoinAffectedKeys.EnabledKey                -> "true",
+    NestedLeftJoinAffectedKeys.PhysicalKeysEnabled -> "true",
+    AppendOnlyProjection.EnabledKey                -> "true"
+  )
+
+  it("scopes the physical projection without compiling the native refresh program") {
+    sql("CREATE TABLE typed_facts_source (id BIGINT, item STRING, part STRING, route STRING) USING DELTA")
+    sql("CREATE TABLE typed_parts_source (part STRING) USING DELTA")
+    sql("CREATE TABLE typed_routes_source (route STRING) USING DELTA")
+    sql(
+      "INSERT INTO typed_facts_source VALUES (1, 'a', 'p1', 'r1'), (1, 'a', 'p1', 'r1'), " +
+        "(2, 'p1', 'p1', 'r2'), (3, 'c', 'p2', 'r2'), (4, 'missing', NULL, NULL)"
+    )
+    sql("INSERT INTO typed_parts_source VALUES ('p1'), ('p1'), (NULL)")
+    sql("INSERT INTO typed_routes_source VALUES ('r1'), ('r1')")
+    for (name <- Seq("typed_facts", "typed_parts", "typed_routes"))
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM ${name}_source")
+
+    // A retraction from a lookup used twice must reach the typed path even
+    // when it needs the signed change views during lookup compaction.
+    val query = """SELECT f.id, f.item, p.part, r.route, p2.part AS item_part
+                  |FROM default.typed_facts f
+                  |LEFT JOIN (SELECT DISTINCT part FROM default.typed_parts WHERE part IS NOT NULL) p ON f.part = p.part
+                  |LEFT JOIN (SELECT DISTINCT route FROM default.typed_routes WHERE route IS NOT NULL) r ON f.route = r.route
+                  |LEFT JOIN (SELECT DISTINCT part FROM default.typed_parts WHERE part IS NOT NULL) p2 ON f.item = p2.part""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW typed_parent REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(
+      "CREATE MATERIALIZED VIEW typed_child REFRESH POLICY INCREMENTAL STRICT AS SELECT id, item, part, route, item_part FROM typed_parent"
+    )
+
+    def refreshAndCheck(): Unit = {
+      Seq("typed_facts", "typed_parts", "typed_routes", "typed_parent", "typed_child").foreach(refreshMv)
+      assertMvCorrect("typed_parent", query)
+      assertMvCorrect("typed_child", query)
+    }
+
+    sql("DELETE FROM typed_parts_source WHERE part = 'p1'")
+    sql("INSERT INTO typed_parts_source VALUES ('p2')")
+    sql("INSERT INTO typed_routes_source VALUES ('r2'), ('r2')")
+    sql(
+      "INSERT INTO typed_facts_source VALUES (5, 'extra', 'p1', 'r1'), (4, 'missing', NULL, NULL), (4, 'missing', NULL, NULL)"
+    )
+    refreshMv("typed_facts")
+    sql("INSERT INTO typed_facts_source VALUES (4, 'missing', NULL, NULL)")
+    val beforeAppend = mvDataVersion("typed_parent")
+    refreshAndCheck()
+
+    // ID 4 has an existing duplicate-prone key but no lookup change. Leave
+    // the old row in place, including its change-feed identity.
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", (beforeAppend + 1).toString)
+      .load(mvDataLocation("typed_parent"))
+      .where("id = 4")
+      .select("_change_type")
+      .collect()
+      .map(_.getString(0))
+    changes.toSeq shouldBe Seq.fill(3)("insert")
+
+    sql("DELETE FROM typed_facts_source WHERE item = 'extra'")
+    sql("UPDATE typed_facts_source SET route = 'r2' WHERE id = 1")
+    sql("DELETE FROM typed_routes_source WHERE route = 'r1'")
+    refreshAndCheck()
+
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%typed_parent'")
+      .select("step_name")
+      .collect()
+      .map(_.getString(0))
+    steps.count(_ == "left_join_typed_reuse_analysis") shouldBe 2
+    steps.count(_ == "left_join_typed_cache_keys") shouldBe 2
+    steps.count(_ == "left_join_distinct_membership") shouldBe 2
+    steps.count(_ == "left_join_typed_append_facts") shouldBe 1
+    steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
+    steps should not contain "generate_refresh_sql.compile"
+  }
+
+  it("replaces all siblings of appended facts when a lookup changes in the same refresh") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE entry_src(k STRING, v INT) USING DELTA")
+    sql("CREATE TABLE price_src(k STRING, p INT) USING DELTA")
+    sql("INSERT INTO entry_src VALUES ('a',1),('a',1),('b',2),(NULL,3)")
+    sql("INSERT INTO price_src VALUES ('a',9),(NULL,5)")
+    sql(s"CREATE MATERIALIZED VIEW entries $policy AS SELECT * FROM entry_src")
+    sql(s"CREATE MATERIALIZED VIEW prices $policy AS SELECT * FROM price_src")
+    val query = "SELECT e.k, e.v, p.p FROM entries e LEFT JOIN prices p ON e.k=p.k"
+    sql(s"CREATE MATERIALIZED VIEW rated $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW rated_copy $policy AS SELECT * FROM rated")
+    def check(): Unit = {
+      Seq("entries", "prices", "rated", "rated_copy").foreach(refreshMv)
+      assertMvCorrect("rated", query)
+      assertMvCorrect("rated_copy", query)
+    }
+    sql("INSERT INTO entry_src VALUES ('a',1), ('c',4), (NULL,3)")
+    sql("INSERT INTO price_src VALUES ('b',6), ('b',6), ('c',7)")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("rated")).map(_.stepName)
+    steps.count(_ == "left_join_group_replace") shouldBe 1
+    if (spark.version.startsWith("4.")) steps.count(_ == "locked_snapshot_files") shouldBe 2
+    sql("DELETE FROM price_src WHERE k='b'")
+    sql("INSERT INTO entry_src VALUES ('b',2), ('c',5)")
+    check()
+  }
+
+  it("uses group replacement for mixed lookups only when every key scan fits") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE mixed_entries_src(k STRING, v INT) USING DELTA")
+    sql("CREATE TABLE mixed_prices_src(k STRING, p INT) USING DELTA")
+    sql("CREATE TABLE mixed_units_src(v INT, unit STRING) USING DELTA")
+    sql("INSERT INTO mixed_entries_src VALUES ('a',1),('a',1),('b',2),(NULL,3)")
+    sql("INSERT INTO mixed_prices_src VALUES ('a',9),(NULL,5)")
+    sql(s"CREATE MATERIALIZED VIEW mixed_entries $policy AS SELECT * FROM mixed_entries_src")
+    sql(s"CREATE MATERIALIZED VIEW mixed_prices $policy AS SELECT * FROM mixed_prices_src")
+    sql(s"CREATE MATERIALIZED VIEW mixed_units $policy AS SELECT * FROM mixed_units_src")
+    val query = """SELECT e.k, e.v, p.p, u.unit FROM mixed_entries e
+                  |LEFT JOIN mixed_prices p ON e.k=p.k
+                  |LEFT JOIN mixed_units u ON e.v=u.v""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW mixed_rates $policy AS $query")
+    sql("INSERT INTO mixed_entries_src VALUES ('a',1), ('c',4), (NULL,3)")
+    sql("INSERT INTO mixed_prices_src VALUES ('b',6), ('b',6), ('c',7)")
+    sql("INSERT INTO mixed_units_src VALUES (1,'one'),(2,'two')")
+    def check(): Seq[String] = {
+      Seq("mixed_entries", "mixed_prices", "mixed_units", "mixed_rates").foreach(refreshMv)
+      assertMvCorrect("mixed_rates", query)
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .filter(_.viewName.endsWith("mixed_rates"))
+        .groupBy(_.refreshId)
+        .values
+        .maxBy(_.head.profileTimestamp.getTime)
+        .map(_.stepName)
+    }
+    val steps = check()
+    withClue(steps.mkString(", ")) {
+      steps should contain("left_join_direct_lookup_keys")
+      steps should contain("left_join_typed_keyed_replace")
+      steps should not contain "left_join_group_replace"
+    }
+    val bounded = NestedLeftJoinAffectedKeys.BoundedLookupKeysEnabled
+    val parts   = "spark.sql.shuffle.partitions"
+    val cost    = "spark.sql.files.openCostInBytes"
+    val saved   = Seq(bounded, parts, cost).map(k => k -> spark.conf.getOption(k))
+    try {
+      spark.conf.set(bounded, "true")
+      spark.conf.set(parts, "4")
+      // Reusing an existing fact key must preserve all its siblings. A moved
+      // lookup also repairs rows at the old key, including null fact keys.
+      sql("INSERT INTO mixed_entries_src VALUES ('a',2), ('d',4), (NULL,3)")
+      sql("INSERT INTO mixed_prices_src VALUES ('a',7), ('d',8)")
+      sql("UPDATE mixed_units_src SET v=3 WHERE v=1")
+      val repair   = check()
+      val facts    = spark.table("mixed_entries").queryExecution.analyzed
+      val log      = org.openivm.spark.common.DeltaTableVersion.deltaLogFromPlan(facts).get
+      val measured = log.update().checksumOpt.isDefined
+      if (spark.version.startsWith("4.")) measured shouldBe true
+      // Older Delta builds can omit the checksum. Never infer a small scan from missing statistics.
+      repair should contain(if (measured) "left_join_group_replace" else "left_join_typed_keyed_replace")
+
+      spark.conf.set(cost, "1")
+      sql("INSERT INTO mixed_entries_src VALUES ('d',3), ('e',5)")
+      sql("INSERT INTO mixed_prices_src VALUES ('c',0)")
+      sql("DELETE FROM mixed_units_src WHERE v=2")
+      check() should contain("left_join_typed_keyed_replace")
+    } finally
+      saved.foreach {
+        case (key, Some(value)) => spark.conf.set(key, value)
+        case (key, None)        => spark.conf.unset(key)
+      }
+  }
+
+  it("repairs every sibling on both sides of a moved lookup key with extra join conditions") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE orders_src(id BIGINT, part STRING, v INT) USING DELTA")
+    sql("CREATE TABLE rates_src(id BIGINT, part STRING, price INT) USING DELTA")
+    sql("INSERT INTO orders_src VALUES (1,'a',1),(1,'a',1),(1,'b',2),(2,'a',3),(NULL,'x',4)")
+    sql("INSERT INTO rates_src VALUES (1,'a',9),(1,'b',7),(NULL,'x',5)")
+    sql(s"CREATE MATERIALIZED VIEW orders $policy AS SELECT * FROM orders_src")
+    sql(s"CREATE MATERIALIZED VIEW rates $policy AS SELECT * FROM rates_src")
+    val query = """SELECT o.id, o.part, o.v, r.price, s.price AS alternate FROM orders o
+                  |LEFT JOIN rates r ON r.id = o.id AND o.part = r.part
+                  |LEFT JOIN rates s ON o.id = s.id AND s.part = 'b'""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW priced $policy AS $query")
+    def check(): Unit = {
+      Seq("orders", "rates", "priced").foreach(refreshMv)
+      assertMvCorrect("priced", query)
+    }
+    sql("UPDATE rates_src SET id=2 WHERE price=9")
+    sql("INSERT INTO orders_src VALUES (1,'b',2),(2,'a',3)")
+    check()
+    sql("DELETE FROM rates_src WHERE price=7 OR id IS NULL")
+    sql("INSERT INTO rates_src VALUES (2,'a',12),(2,'a',12),(3,'a',13)")
+    check()
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%priced'")
+      .select("step_name")
+      .collect()
+      .map(_.getString(0))
+    withClue(steps.distinct.mkString(" ")) {
+      steps.count(_ == "left_join_direct_lookup_keys") shouldBe 2
+      steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
+    }
+  }
+
+  it("keeps all distinct lookup values per fact and restores unmatched facts") {
+    sql("CREATE TABLE owners(id BIGINT, part STRING) USING DELTA")
+    sql("CREATE TABLE parts(id INT, part STRING, sku STRING) USING DELTA")
+    sql("INSERT INTO owners VALUES (1,'a'),(1,'a'),(2,'b'),(3,NULL)")
+    sql("INSERT INTO parts VALUES (1,'a','red'),(2,'a','red'),(3,'a','blue'),(4,NULL,'green')")
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW existing_parts $policy AS SELECT * FROM parts")
+    sql(s"CREATE MATERIALIZED VIEW existing_owners $policy AS SELECT * FROM owners")
+    val query = """SELECT o.id, p.item, r.sku
+                  |FROM existing_owners o LEFT JOIN
+                  |(SELECT DISTINCT part, sku AS item FROM existing_parts) p
+                  |ON o.part = p.part
+                  |LEFT JOIN existing_parts r ON o.id = r.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW by_owner $policy AS $query")
+    def check(): Unit = {
+      refreshMv("existing_owners")
+      refreshMv("existing_parts")
+      refreshMv("by_owner")
+      assertMvCorrect("by_owner", query)
+    }
+    sql("DELETE FROM parts WHERE id=2")
+    sql("UPDATE parts SET part='b' WHERE id=3")
+    check()
+    sql("DELETE FROM parts WHERE id IN (1,4)")
+    sql("INSERT INTO owners VALUES (4,'b')")
+    check()
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .where("view_name LIKE '%by_owner'")
+      .select("step_name")
+      .collect()
+      .map(_.getString(0))
+    withClue(steps.distinct.mkString(" ")) {
+      steps.count(_ == "left_join_typed_keyed_replace") shouldBe 2
+    }
+  }
+}

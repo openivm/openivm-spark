@@ -20,7 +20,9 @@ trait ChangePropagation {
 
   /**
    * Validate that every source table is configured correctly for this mode.
-   * Called once at `CREATE MATERIALIZED VIEW` time, before the compile bridge.
+   * Called once at `CREATE MATERIALIZED VIEW` time, before the compile bridge,
+   * for every refresh policy except `FULL`, and again when a `FULL` view
+   * changes to another policy.
    *
    * Intercept: no-op.
    * CDF: throws `AnalysisException` if any source lacks
