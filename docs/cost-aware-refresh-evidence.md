@@ -1,24 +1,21 @@
 # GAIN: NO
 
-**N/A - not demonstrated.** No qualified cost-aware refresh selector was produced. There are no valid paired SF100 timings, and this change does not modify the refresh engine.
+**SF100: N/A.** No valid paired SF100 Batch 2 measurements. This note compares two existing fixed refresh routes; it does not implement or measure a selector.
 
-## What the experiment established
+## What ran
 
-On the pinned OpenIVM Spark baseline (`899d03101d30bda09b91710bc172538a67f0553a`), the cost hint records a recommendation; it does not choose the refresh path. The existing CDF group-projection repair is a separate opt-in. In a generated Spark 3.5 witness, that existing route dispatched and preserved public schemas and exact multiset results, including a strict downstream MV, in all four sparse/dense append-only and mixed-sign cases. It also did less physical work than the ordinary incremental route in those cases. This does not show that a selector would improve on the existing repair, or on a whole Batch 2 workload.
+On OpenIVM Spark `e1aa5dcda9b87dd8b8528063511cdad0c0acc534`, synthetic Delta fixtures compared ordinary signed incremental SQL with the existing opt-in CDF affected-key repair. Each comparison ran the same generated workload once per fixed route, then compared the public schema and both directions of `EXCEPT ALL` against independent SQL recomputation. The subject and its downstream aggregate MV both used `INCREMENTAL STRICT`. Refresh profiles confirmed the executing path; in the holdouts the ordinary path materialized a view delta and executed `MERGE` and `INSERT`.
 
-An explicitly full leaf MV was used only as a separate reference. It does not have the same incremental and downstream obligations as the strict test MV. A cost gate would need trustworthy sign mix, affected-key fraction and target-file dispersion, and would need to count branch/scan work and the cost of proving those facts. Unknown facts or undeclared modes should leave execution unchanged; a cheaper estimate does not authorize a full rewrite or the loss of downstream changes.
+| Control | Spark | Comparisons | Less physical work |
+| --- | --- | ---: | --- |
+| Initial: sparse/dense append-only and mixed-sign changes | 3.5 | 4 | Repair, 4/4 |
+| Holdout: skewed keys, clustered/scattered changes and a 16-file partitioned target | 3.5 | 4 | Repair, 4/4 |
+| Same independently fixed holdout | 4.1 | 4 | Repair, 4/4 |
 
-## Reproduce the public checks
+The initial fixture joins generated sources and a lookup, including NULL keys and duplicates. The holdouts change the cardinality and skew, and vary how changes are spread across partitions. Every comparison passed subject and downstream parity. Ordinary incremental execution moved **10.1–27.9×** as many instrumented work bytes as repair across these cases. Work bytes sum Spark task input, shuffle read/write, and output bytes for the whole refresh; they are not scan bytes alone. Single-run elapsed times also favored repair in all 12 comparisons, but are not an SF100 result.
 
-In the pinned devcontainer on the baseline, run:
+## What this does not establish
 
-```bash
-npx --no-install nx run spark-ext:test --configuration=spark-3.5 -- \
-  'ivmIt/testOnly org.openivm.spark.parity.RefreshPolicySpec org.openivm.spark.parity.RefreshProfileSpec org.openivm.spark.commands.GroupProjectionAffectedKeysCdfSpec'
-npx --no-install nx run spark-ext:test --configuration=spark-4.1 -- \
-  'ivmIt/testOnly org.openivm.spark.parity.RefreshPolicySpec org.openivm.spark.parity.RefreshProfileSpec org.openivm.spark.commands.GroupProjectionAffectedKeysCdfSpec'
-```
+There was **no crossover**: always using the existing repair won these cases. This does not establish that repair wins for other query shapes, storage layouts, or change distributions. The existing cost hint is advisory; no chooser ran, so these controls do not measure decision overhead or validate a new per-view admission policy. A full refresh is not a candidate for the strict subject.
 
-The repair spec exercises duplicate rows, NULL keys, mixed source/lookup mutations, verified affected-key dispatch, and exact downstream parity. The policy/profile specs exercise strict rejection, full-writer observability, and publication across policy transitions. These checks are not a workload timing test.
-
-The resumed search stopped after two attempts without an improvement. The first produced no testable change; the second was rejected at Scala compilation before any refresh executed. No candidate was eligible for correctness or timing qualification, and no benchmark percentage is extrapolated from the baseline checks or generated witness.
+A selector would be worth testing if another workload showed a repeatable crossover between two permitted, proven incremental routes—for example, if sufficiently dispersed target writes or a high affected-key fraction made signed incremental SQL cheaper. It would still have to beat the best fixed route after accounting for proof and decision work, while preserving the strict policy and downstream results.
