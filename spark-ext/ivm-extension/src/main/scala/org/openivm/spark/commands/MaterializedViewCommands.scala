@@ -8199,7 +8199,8 @@ case class RefreshMaterializedViewCommand(
                   checkedUnionAppends,
                   batchInsertOnly,
                   writeSlice,
-                  resolvedCdf
+                  resolvedCdf,
+                  keys => profile.timeStep("ordinal_scope_keys") { hashedKeyPredicate(keys) }
                 )
               )
             }

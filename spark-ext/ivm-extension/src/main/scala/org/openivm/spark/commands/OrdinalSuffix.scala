@@ -39,6 +39,26 @@ private[commands] final case class OrdinalSuffix(
     val sort = order.map(k => col(quote(k)).asc_nulls_first)
     val key  = col(quote(order.head))
     require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
+    def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame =
+      clock
+        .fold(saved)(_.update(saved))
+        .unionByName(changed)
+        .withColumn(rank, (row_number().over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType))
+
+    // Clock labels can change even in the prefix. Use the same filter to
+    // remove and recompute whole groups, so hash collisions only add work.
+    // Avoid joining both the old rows and the new query to the key relation.
+    if (clock.isDefined && input.spark.sparkContext.isLocal) {
+      val probe = CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
+      input.keyPredicate(probe) match {
+        case Some(filter) =>
+          val old   = StatementClockProjection.previousRows(input.spark, input.meta)
+          val saved = LockedDeltaScan.wholeTarget(old, input.meta.lastVersion).where(s"NOT coalesce(($filter), false)")
+          CompactCdfWrite.publishClock(numbered(saved, rows.where(filter), 0L), input.meta)
+          return
+        case None => ()
+      }
+    }
     keys.persist()
     try {
       // The earliest changed leading key bounds the untouched prefix,
@@ -48,16 +68,12 @@ private[commands] final case class OrdinalSuffix(
         keys.select(key).orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
       } else Some(None)
       prefix.foreach { first =>
-        val old      = StatementClockProjection.previousRows(input.spark, input.meta)
-        val before   = first.fold(lit(false))(v => key.isNull || key < lit(v))
-        val offset   = if (first.isEmpty) 0L else old.where(before).count()
-        val saved    = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
-        val retained = clock.fold(saved)(_.update(saved))
-        val changed  = UnionRepairKeys.restrict(rows, keys)
-        val numbered = retained
-          .unionByName(changed)
-          .withColumn(rank, (row_number().over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType))
-        publish(numbered, input, s"${quote(rank)} > $offset")
+        val old     = StatementClockProjection.previousRows(input.spark, input.meta)
+        val before  = first.fold(lit(false))(v => key.isNull || key < lit(v))
+        val offset  = if (first.isEmpty) 0L else old.where(before).count()
+        val saved   = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
+        val changed = UnionRepairKeys.restrict(rows, keys)
+        publish(numbered(saved, changed, offset), input, s"${quote(rank)} > $offset")
       }
     } finally keys.unpersist()
   }

@@ -721,6 +721,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     check()
     sql("DELETE FROM released WHERE team IS NULL OR at_ts > timestamp '2024-05-01 00:00:00'")
     check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.viewName.endsWith("last_release") && r.stepName == "ordinal_scope_keys") shouldBe true
     checkNextDay("last_release", q, "ordinal_suffix_repair")
 
     Seq(

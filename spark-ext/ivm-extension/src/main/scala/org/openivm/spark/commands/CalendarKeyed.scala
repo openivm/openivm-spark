@@ -375,8 +375,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       val snapshots = scala.collection.mutable.Map.empty[(String, Seq[ExprId]), LogicalPlan]
       // Owner discovery and payload repair read the same lookup snapshots.
       // Bound the key probe separately so payload joins keep their parallelism.
+      val clockedLookup = spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.exists(_.clock.isDefined))
       val reuseLookups = frozen.exists {
-        case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || (flag.nonEmpty && spark.sparkContext.isLocal)
+        case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || clockedLookup
         case _       => false
       }
       input.pinned.bind(
