@@ -4,12 +4,17 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  Attribute,
   Cast,
   CurrentCatalog,
   CurrentDatabase,
   CurrentUser,
+  Encode,
   Expression,
+  Md5,
   Sha2,
+  SortOrder,
   UserDefinedExpression,
   WindowFrame,
   WindowSpecDefinition
@@ -21,7 +26,8 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LogicalPlan,
   OneRowRelation,
   Sample,
-  View
+  View,
+  Window
 }
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
@@ -74,23 +80,52 @@ private[commands] object FullSourceSnapshot {
       case udt: UserDefinedType[_] => containsBinary(udt.sqlType)
       case _                       => false
     }
-    def binaryExpression(expr: Expression): Boolean = expr match {
-      // SHA2 hashes the UTF-8 bytes of a string; the inserted cast does not use binary output formatting.
-      case hash: Sha2 =>
-        val input = hash.left match {
-          case cast: Cast if cast.dataType == BinaryType && cast.child.dataType == StringType => cast.child
-          case other                                                                          => other
+    // Hashes consume the UTF-8 bytes of a string. Only strip that input
+    // conversion and keep checking the expression that produced the string.
+    def hashInput(input: Expression): Expression = input match {
+      case cast: Cast if cast.dataType == BinaryType && cast.child.dataType == StringType => cast.child
+      case other                                                                          => other
+    }
+    // Spark projects ENCODE(text, charset) into temporary columns below a
+    // window. Comparing those bytes never formats them for display. Only
+    // exempt their pass-through attributes and direct ORDER BY references.
+    // Spark can stack several window specs on a shared input Project.
+    // Follow only intervening windows. Their expressions (including any
+    // use of the encoded value as a payload) are still checked below.
+    @scala.annotation.tailrec
+    def windowInput(node: LogicalPlan): LogicalPlan = node match {
+      case w: Window => windowInput(w.child)
+      case _         => node
+    }
+    lazy val encodedOrder = plan
+      .collectWithSubqueries { case w: Window =>
+        val keys = w.orderSpec.collect { case SortOrder(a: Attribute, _, _, _) => a.exprId }.toSet
+        windowInput(w.child).expressions.collect {
+          case a: Alias if a.child.isInstanceOf[Encode] && keys(a.exprId) => a.exprId
         }
-        binaryExpression(input) || binaryExpression(hash.right)
+      }
+      .flatten
+      .toSet
+    def encoded(a: Attribute): Boolean = a.dataType == BinaryType && encodedOrder(a.exprId)
+    def binaryExpression(expr: Expression): Boolean = expr match {
+      case SortOrder(a: Attribute, _, _, same) if encoded(a) => same.exists(binaryExpression)
+      case hash: Md5                                         => binaryExpression(hashInput(hash.child))
+      case hash: Sha2 => binaryExpression(hashInput(hash.left)) || binaryExpression(hash.right)
       case _: WindowSpecDefinition | _: WindowFrame =>
         expr.children.exists(binaryExpression)
       case other =>
         (other.resolved && containsBinary(other.dataType)) || other.children.exists(binaryExpression)
     }
-    plan.collectWithSubqueries {
+    def binaryUse(e: Expression): Boolean = e match {
+      case a: Attribute if encoded(a) => false
+      case a: Alias if a.child.isInstanceOf[Encode] && encodedOrder(a.exprId) =>
+        a.child.children.exists(binaryExpression)
+      case _ => binaryExpression(e)
+    }
+    plan.output.exists(a => containsBinary(a.dataType)) || plan.collectWithSubqueries {
       case node
-          if node.output.exists(attr => containsBinary(attr.dataType)) ||
-            node.expressions.exists(binaryExpression) =>
+          if node.output.exists(attr => containsBinary(attr.dataType) && !encoded(attr)) ||
+            node.expressions.exists(binaryUse) =>
         node
     }.nonEmpty
   }

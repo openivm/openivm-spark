@@ -25,7 +25,7 @@ REFRESH MATERIALIZED VIEW sales_summary;
 | Policy | Behavior |
 | --- | --- |
 | `AUTO` | Use the engine's normal classification and fallback rules. Older registrations without a policy also use `AUTO`. |
-| `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. A later refresh skips the recompute and reports no pending deltas when the query is deterministic, reads no views, user-defined functions or session values (the current catalog, database or user, or a session variable), every source is a Delta table with the identity and version that the last recompute read, and the SQL session settings that can affect its rows (such as the session time zone, ANSI mode and the Spark version) match the last recompute's. |
+| `FULL` | Recompute from the defining query on refresh rather than applying an incremental update. A later refresh skips the recompute and reports no pending deltas when the query is deterministic, reads no views, user-defined functions or session values (the current catalog, database or user, or a session variable), every source is a Delta table with the identity and version that the last recompute read, and the SQL session settings that can affect its rows (such as the session time zone, ANSI mode and the Spark version) match the last recompute's. In CDF mode its sources do not need `delta.enableChangeDataFeed`: the view reads source snapshots, not change rows, and its own table still records a change feed for incremental consumers. Changing the view to another policy requires the sources to enable the change feed. |
 | `INCREMENTAL` | Require an incrementalizable definition on CREATE or ALTER; allow a safe runtime fallback if incremental maintenance is unavailable for a refresh. |
 | `INCREMENTAL STRICT` | Require an incrementalizable definition and fail a refresh rather than silently switching to full recomputation. |
 
@@ -35,6 +35,29 @@ for the next refresh. To inspect the registered policy with a guarded refresh,
 see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` and
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
+
+### Opt-in STRICT correctness repair
+
+In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
+location recomputes the view instead of reading the new table's change feed.
+`INCREMENTAL STRICT` normally rejects that recomputation. Set
+`spark.openivm.refresh.strictRepair.enabled=true` (session or Spark
+configuration, default `false`) to allow it when the only cause is one of:
+
+| Code | Cause |
+| --- | --- |
+| `cdf_watermark_missing` | The view has no recorded change-feed watermark for the source. |
+| `cdf_change_data_unavailable` | Change data for the pending versions is disabled, removed or truncated. |
+| `source_identity_changed` | The source was dropped and recreated or replaced. |
+| `source_replaced` | The source was overwritten. |
+
+The repair reads every source at one pinned version, records those versions as
+the view's watermarks and keeps the `INCREMENTAL STRICT` policy. Its refresh
+receipt has outcome `correctness_repair_executed` and reason
+`strict_repair:<codes>`, with the codes sorted and comma-separated. Any other
+cause, such as a view changed outside OpenIVM (`state_lag`), a definition that
+no longer compiles or a pending policy or layout change, is still rejected with
+`incremental_strict_rejected`.
 
 In Delta CDF mode, a data-only recompute of a materialized view can feed its
 consumers incrementally, even if the parent uses `AUTO` or `FULL`. This requires

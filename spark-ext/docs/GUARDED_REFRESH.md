@@ -75,11 +75,13 @@ it is not an alias-based or distributed lock.
 owned direct Delta table once under their own locks and reuse that relation for
 presence, path and the redacted live query hash. Each command still checks a
 fresh Delta snapshot at the registered location for ownership and physical
-identity. Backing views and unsupported relations use the existing catalog and
-`SHOW TBLPROPERTIES` path. Nothing is cached between commands. Unset the flag
+identity. For a permanent view over a backing table, the guard reads the
+public view's redacted hash from the same analyzed plan it uses to check the
+backing path. Unrecognized plans and views without a hash still use
+`SHOW TBLPROPERTIES`. Nothing is cached between commands. Unset the flag
 or set it to `false` to restore the catalog path. The guarded REFRESH profile
-step `guard_query_hash` records `resolution=direct_delta` or `resolution=catalog`
-when validation reaches the live hash check; eligibility does not write profile rows.
+step `guard_query_hash` records `resolution=direct_delta`, `resolution=public_view`
+or `resolution=catalog`. Eligibility does not write profile rows.
 
 See [materialized views](MATERIALIZED_VIEWS.md) for ordinary DDL and
 [state synchronization](STATE_SYNCHRONIZATION.md) for publication and restore semantics.

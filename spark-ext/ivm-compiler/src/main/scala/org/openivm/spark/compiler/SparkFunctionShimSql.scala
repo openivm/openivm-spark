@@ -1992,7 +1992,7 @@ private[compiler] object SparkFunctionShimSql {
     true
   }
 
-  private def skipTriviaForward(sql: String, start: Int, endExclusive: Int): Int = {
+  private[compiler] def skipTriviaForward(sql: String, start: Int, endExclusive: Int): Int = {
     var i       = start
     var changed = true
     while (i < endExclusive && changed) {

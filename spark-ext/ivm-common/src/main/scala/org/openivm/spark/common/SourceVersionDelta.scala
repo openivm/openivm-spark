@@ -179,7 +179,7 @@ object SourceVersionDelta {
         s"${batch.startVersionInclusive}..${batch.endVersionInclusive} */"
     }
     val sql = buildBagDiffSql(batch, sourceSchema)
-    spark.sql(sql)
+    TempViewSql.execute(spark, sql)
     sql
   }
 

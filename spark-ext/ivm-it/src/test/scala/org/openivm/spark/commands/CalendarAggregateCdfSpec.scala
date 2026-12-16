@@ -1,0 +1,117 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.time.{LocalDate, ZoneId}
+
+class CalendarAggregateCdfSpec extends IvmParitySpecBase("calendar-aggregate") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.openivm.profile.refresh"                           -> "true",
+    "spark.sql.session.timeZone"                              -> "Pacific/Kiritimati",
+    "spark.databricks.delta.merge.deletionVectors.persistent" -> "true"
+  )
+
+  it("revisits only the changed groups of a date-filtered MAX and SUM, including null keys") {
+    val source    = "calendar_meter_rows"
+    val view      = "monthly_meters"
+    val timestamp = "cast(current_date() AS TIMESTAMP)"
+    val month     = "date_format(current_date(), 'yyyyMM')"
+    val key       = "cast(date_format(date_trunc('month', t), 'yyyyMMdd') AS INT)"
+    val query = s"""SELECT arm AS entity, $key AS day_key, meter,
+      | max(date_trunc('SECOND', t)) AS latest, sum(amount) AS total
+      |FROM $source
+      |WHERE to_timestamp(ym, 'yyyyMM') BETWEEN current_date() - INTERVAL 180 DAYS AND current_date()
+      | AND date_trunc('SECOND', t) >= current_date() - INTERVAL 180 DAYS
+      |GROUP BY arm, $key, meter""".stripMargin
+    sql(
+      s"CREATE TABLE $source (id INT, arm STRING, meter STRING, t TIMESTAMP, ym STRING, amount DECIMAL(12,2)) USING DELTA"
+    )
+    sql(s"""INSERT INTO $source VALUES
+      |(1,NULL,'a',$timestamp,$month,1),(2,NULL,'a',$timestamp,$month,1),
+      |(3,'moving',NULL,$timestamp,$month,NULL),(4,'untouched','b',$timestamp,$month,12)""".stripMargin)
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val initial = mvDataVersion(view)
+    val meta    = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    meta.refreshType shouldBe RefreshTypeCode.GroupRecompute
+
+    sql(s"UPDATE $source SET amount = 5, t = t + INTERVAL 1 SECOND WHERE id = 1")
+    sql(s"UPDATE $source SET arm = 'other' WHERE id = 3")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+
+    sql(s"DELETE FROM $source WHERE id IN (1,3)")
+    sql(s"INSERT INTO $source VALUES (5,'new',NULL,$timestamp,$month,NULL)")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", initial + 1)
+      .load(mvDataLocation(view))
+    changes.where("entity = 'untouched'").count() shouldBe 0L
+    changes.where("entity IS NULL AND _change_type = 'insert'").count() shouldBe 2L
+
+    val before = mvDataVersion(view)
+    sql(s"INSERT INTO $source VALUES (6,'hidden','b',$timestamp,NULL,8)")
+    refreshMv(view)
+    mvDataVersion(view) shouldBe before
+    assertMvCorrect(view, query)
+    val steps = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .filter(_.getAs[String]("view_name").endsWith(view))
+      .map(_.getAs[String]("step_name"))
+    steps.count(_ == "calendar_aggregate_groups") shouldBe 3
+    steps should not contain "execute_full_refresh_writer"
+  }
+
+  it("adds and removes group members across a local day boundary without any Delta commits") {
+    val source = "calendar_daily_meter_rows"
+    val view   = "calendar_daily_meters"
+    // Both NULL -> true and true -> NULL are membership changes under SQL filtering.
+    val query =
+      s"SELECT id, sum(amount) AS total FROM $source WHERE CASE WHEN d = current_date() THEN true END GROUP BY id"
+    sql(s"CREATE TABLE $source (id INT, d DATE, amount DOUBLE) USING DELTA")
+    sql(s"""INSERT INTO $source VALUES
+      |(1,current_date(),4),(1,date_add(current_date(),1),7),
+      |(2,current_date(),1),(NULL,date_add(current_date(),1),NULL)""".stripMargin)
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    val zone     = ZoneId.of(spark.sessionState.conf.sessionLocalTimeZone)
+    val tomorrow = LocalDate.now(zone).plusDays(1).atStartOfDay(zone).toInstant
+    val plan =
+      ClockedCdf.prepare(spark, query, spark.sql(query).queryExecution.analyzed, meta.sourceTables, tomorrow).get
+    val action = plan.refresh(
+      spark,
+      meta,
+      Map(meta.sourceTables.head -> spark.table(source).schema),
+      Nil,
+      Map.empty,
+      insertOnly = false
+    )
+    val update = action.collect { case u: ClockedCdf.Update => u }.get
+    CommandLocalState.withDmlBypass(update.write())
+    spark.conf.get("spark.databricks.delta.merge.deletionVectors.persistent") shouldBe "true"
+    assertMvCorrect(view, query.replace("current_date()", "date_add(current_date(),1)"))
+
+    def accepts(sqlText: String): Boolean =
+      ClockedCdf.prepare(spark, sqlText, spark.sql(sqlText).queryExecution.analyzed, meta.sourceTables).nonEmpty
+    accepts(s"SELECT sum(amount) AS total FROM $source WHERE d = current_date() GROUP BY id") shouldBe false
+    accepts(
+      s"SELECT id, sum(amount) AS total FROM $source WHERE d = current_date() GROUP BY id HAVING sum(amount) > 1"
+    ) shouldBe false
+    accepts(
+      s"SELECT id, max(current_timestamp()) AS latest FROM $source WHERE d = current_date() GROUP BY id"
+    ) shouldBe false
+  }
+
+  it("restores the user's deletion vector setting after a failed nullable-key merge") {
+    val rows = spark.sql("SELECT cast(NULL AS INT) AS id, 1 AS total")
+    intercept[org.apache.spark.sql.AnalysisException] {
+      CommandLocalState.withDmlBypass {
+        WindowActiveKeys.replaceKeys("missing_calendar_merge_target", rows.select("id"), rows)
+      }
+    }
+    spark.conf.get("spark.databricks.delta.merge.deletionVectors.persistent") shouldBe "true"
+  }
+}

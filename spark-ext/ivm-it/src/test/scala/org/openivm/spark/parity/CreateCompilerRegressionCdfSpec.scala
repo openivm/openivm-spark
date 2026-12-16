@@ -37,7 +37,10 @@ class CreateCompilerRegressionCdfSpec extends IvmParitySpecBase("create-compiler
     val query = "SELECT * FROM retention_months WHERE region IN ('east', 'north') AND " +
       "TO_TIMESTAMP(YEARMONTH, 'yyyyMM') BETWEEN CURRENT_DATE() - INTERVAL 180 DAYS AND CURRENT_DATE()"
     val fixed = query.replace("CURRENT_DATE()", "DATE '2026-12-10'")
-    createClockView("live_retention", query)
+    sql(s"CREATE MATERIALIZED VIEW live_retention REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val id = spark.sessionState.sqlParser.parseTableIdentifier("live_retention")
+    MvCatalog.lookup(spark, id).map(_.refreshType) should contain(RefreshTypeCode.SimpleProjection)
+    assertMvCorrect("live_retention", query)
     sql(s"CREATE MATERIALIZED VIEW fixed_retention REFRESH POLICY INCREMENTAL STRICT AS $fixed")
     spark.table("fixed_retention").columns.toSeq shouldBe Seq("payload$id", "region", "YearMonth")
     assertMvCorrect("fixed_retention", fixed)

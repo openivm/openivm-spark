@@ -47,6 +47,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
         case Binary               => "encode('')"
         case Integer              => "CAST(NULL AS INTEGER)"
         case Long                 => "CAST(NULL AS BIGINT)"
+        case Float64              => "CAST(NULL AS DOUBLE)"
         case Boolean              => "CAST(NULL AS BOOLEAN)"
         case TextArray            => "string_split('openivm_type', ',')"
         case Timestamp            => "CAST(NULL AS TIMESTAMP)"
@@ -63,6 +64,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
         case Binary                        => s"CAST($payload AS BLOB)"
         case Integer                       => s"CAST($payload AS INTEGER)"
         case Long                          => s"CAST($payload AS BIGINT)"
+        case Float64                       => s"CAST($payload AS DOUBLE)"
         case Boolean                       => s"CAST($payload AS BOOLEAN)"
         case TextArray                     => s"string_split($payload, '${id}separator')"
         case Timestamp                     => s"CAST($payload AS TIMESTAMP)"
@@ -209,6 +211,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
                     case Binary    => Set("ENCODE('')", "''::BLOB", "CAST(''ASBLOB)", "CAST(''ASBINARY)").contains(seed)
                     case Integer   => Set("CAST(NULLASINTEGER)", "CAST(NULLASINT)").contains(seed)
                     case Long      => Set("CAST(NULLASBIGINT)").contains(seed)
+                    case Float64   => seed == "CAST(NULLASDOUBLE)"
                     case Boolean   => Set("CAST(NULLASBOOLEAN)").contains(seed)
                     case Timestamp => Set("CAST(NULLASTIMESTAMP)").contains(seed)
                     case DateBound => Set("CAST(NULLASDATE)").contains(seed)
@@ -316,6 +319,7 @@ private[spark] final class SparkExpressionMarker(opaque: Boolean = false, stable
 private[compiler] object SparkExpressionMarker {
   sealed trait ResultType
   case object Text                              extends ResultType
+  case object Float64                           extends ResultType
   case object Binary                            extends ResultType
   case object Integer                           extends ResultType
   case object Long                              extends ResultType

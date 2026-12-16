@@ -164,11 +164,16 @@ class CountedDistinctProjectionCdfSpec extends CountedDistinctProjectionScenario
     ) {
       sql(mutation)
       refreshMv("cve_staged")
+      val version = mvDataVersion(view)
       val receipt = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
       val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == receipt.getAs[String]("refresh_id"))
       steps.exists(_.stepName == "counted_distinct_projection") shouldBe true
-      val statements = steps.filter(_.stepName == "execute_refresh_sql_stmt")
-      statements.map(_.detail.contains("stmt_kind=merge")) shouldBe Seq(true)
+      // The CDF projection writes through Delta's merge API. Check the actual
+      // backing table commit as well as the direct refresh profile.
+      steps.count(_.stepName == "cdf_distinct_count_merge") shouldBe 1
+      mvDataVersion(view) shouldBe version + 1
+      val history = io.delta.tables.DeltaTable.forPath(spark, mvDataLocation(view)).history(1)
+      history.select("operation").head().getString(0) shouldBe "MERGE"
       assertMvCorrect(view, query)
       refreshMv("cve_counts")
       assertMvCorrect("cve_counts", s"SELECT COUNT(*) n FROM ($query) q")
