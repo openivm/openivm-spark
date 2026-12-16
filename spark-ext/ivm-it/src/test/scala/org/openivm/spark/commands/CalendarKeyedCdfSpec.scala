@@ -755,15 +755,16 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       "INSERT INTO moments VALUES ('a',20200101,TIMESTAMP '2020-01-01',2,1),('b',20200102,TIMESTAMP '2020-01-02',4,2),('a',20200103,TIMESTAMP '2020-01-03',40,1),(NULL,20200101,TIMESTAMP '2020-01-01',4,1)"
     )
     sql("INSERT INTO timeline_tags VALUES(1,1),(2,2)")
+    sql("ALTER TABLE moments ADD COLUMNS (loaded_at TIMESTAMP)")
     val q = """WITH ticks AS (
      | SELECT day, MAX(stamp) stamp FROM moments GROUP BY day
      |), reading AS (SELECT current_timestamp() AS ts), bounds AS (
      | SELECT t.day AS ref, to_date(cast(t.day as string),'yyyyMMdd') AS d, t.stamp,
      | CASE WHEN t.day=MAX(t.day) OVER () THEN r.ts ELSE t.stamp END AS checked
      | FROM ticks t CROSS JOIN reading r
-     |), observed AS (
+     |), raw AS (SELECT * FROM moments), observed AS (
      | SELECT m.subject, b.ref, max(m.metric) value, max(v.bonus) bonus
-     | FROM moments m CROSS JOIN bounds b LEFT JOIN timeline_tags v ON m.code=v.category
+     | FROM raw m CROSS JOIN bounds b LEFT JOIN timeline_tags v ON m.code=v.category
      | WHERE m.day<=b.ref GROUP BY m.subject,b.ref
      |), candidates AS (
      | SELECT DISTINCT subject,value + ref AS label FROM observed WHERE value>=3
@@ -801,17 +802,27 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     labels.predicate((keys, _) => Option(keys.columns.head).filter(_ == "d")) shouldBe None
     labels.predicate((_, _) => Some("false")) shouldBe Some("false")
     // A new period changes the number of candidates even for unchanged subjects.
-    check("INSERT INTO moments VALUES ('a',20200104,TIMESTAMP '2020-01-04',50,1)")
+    check("INSERT INTO moments VALUES ('a',20200104,TIMESTAMP '2020-01-04',50,1,NULL)")
     check("DELETE FROM moments WHERE day=20200104")
     check("UPDATE timeline_tags SET bonus=51 WHERE category=1")
     check("UPDATE moments SET subject='a' WHERE subject='b'")
-    val before = mvDataVersion(mv)
-    checkNextDay(mv, q, "clocked_group_period", days = 370)
-    val feed = spark.read
+    // A replacement can change every input load timestamp. A star in an
+    // intermediate CTE must not turn it into a change to every subject.
+    val rewritten = mvDataVersion(mv)
+    check("UPDATE moments SET loaded_at = current_timestamp()")
+    def daysSince(version: Long) = spark.read
       .format("delta")
       .option("readChangeFeed", "true")
-      .option("startingVersion", before + 1)
+      .option("startingVersion", version + 1)
       .load(mvDataLocation(mv))
-    feed.select("d").distinct().collect().map(_.getDate(0).toString).toSeq shouldBe Seq("2020-01-03")
+      .select("d")
+      .distinct()
+      .collect()
+      .map(_.getDate(0).toString)
+      .toSeq
+    daysSince(rewritten) shouldBe Seq("2020-01-03")
+    val before = mvDataVersion(mv)
+    checkNextDay(mv, q, "clocked_group_period", days = 370)
+    daysSince(before) shouldBe Seq("2020-01-03")
   }
 }
