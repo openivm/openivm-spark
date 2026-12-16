@@ -10061,7 +10061,7 @@ case class RefreshMaterializedViewCommand(
                 )
               }
               withPlanTimeBroadcastDisabled {
-                withSessionConf(spark, directAggregateMergeConf(spark, meta.location)) {
+                withSessionConf(spark, smallTargetMergeConf(spark, meta.location)) {
                   executeSqlAt(prunedMerge, 1, fusedAggregateSources = Seq(0, 1))
                 }
               }
@@ -11591,7 +11591,11 @@ case class RefreshMaterializedViewCommand(
                       val cols = input.columns.map(quoteCol).mkString(", ")
                       s"INSERT INTO $target SELECT $cols FROM $changed"
                     } else WindowRankOne.appendMergeSql(target, input.columns, input.shape, input.changedName)
-                    withPlanTimeBroadcastDisabled { executeSqlAt(write, idx) }
+                    val overrides =
+                      if (append) Map.empty[String, String] else smallTargetMergeConf(spark, meta.location)
+                    withPlanTimeBroadcastDisabled {
+                      withSessionConf(spark, overrides) { executeSqlAt(write, idx) }
+                    }
                     result(if (append) "append" else "upsert")
                   }
                 }
@@ -13150,16 +13154,16 @@ case class RefreshMaterializedViewCommand(
         .toMap
   }
 
-  private val DirectAggregateCopyOnWriteMaxBytes = 16L * 1024 * 1024
+  private val CopyOnWriteMaxBytes = 16L * 1024 * 1024
 
-  /** A small direct-aggregate MERGE target is rewritten copy-on-write instead of through
-    * persistent deletion vectors, which saves Delta's separate deletion-vector join job.
+  /** For small aggregate and rank-one targets, copy-on-write saves Delta's
+    * separate deletion-vector join job.
     */
-  private def directAggregateMergeConf(spark: SparkSession, targetLocation: String): Map[String, String] = {
+  private def smallTargetMergeConf(spark: SparkSession, targetLocation: String): Map[String, String] = {
     val smallTarget =
       try {
         val snapshot = DeltaLog.forTable(spark, new Path(targetLocation)).unsafeVolatileSnapshot
-        snapshot.version >= 0 && snapshot.sizeInBytes <= DirectAggregateCopyOnWriteMaxBytes
+        snapshot.version >= 0 && snapshot.sizeInBytes <= CopyOnWriteMaxBytes
       } catch { case NonFatal(_) => false }
     if (smallTarget) Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
     else Map.empty

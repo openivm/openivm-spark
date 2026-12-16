@@ -313,7 +313,10 @@ class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pa
 }
 
 class WindowMultiSourceStoredWinnerCdfSpec extends IvmParitySpecBase("window-multi-source-cdf-winner") with CdfMode {
+  private def mergeVectors = "spark.databricks.delta.merge.deletionVectors.persistent"
+
   override protected def extraSparkConf: Map[String, String] = Map(
+    mergeVectors                             -> "true",
     FeatureGate.ProfileRefreshKey            -> "true",
     FeatureGate.StateSyncAsyncEnabledKey     -> "false",
     FeatureGate.WindowTopOneAppendEnabledKey -> "true"
@@ -342,6 +345,7 @@ class WindowMultiSourceStoredWinnerCdfSpec extends IvmParitySpecBase("window-mul
     refresh("append")
     sql("INSERT INTO deliveries VALUES (5,'c',1),(6,'a',9),(7,NULL,10)")
     refresh("upsert")
+    spark.conf.get(mergeVectors) shouldBe "true"
     sql("INSERT INTO deliveries VALUES (6,'a',9),(8,NULL,3)")
     refresh("unchanged")
     sql("DELETE FROM deliveries WHERE id=7")
