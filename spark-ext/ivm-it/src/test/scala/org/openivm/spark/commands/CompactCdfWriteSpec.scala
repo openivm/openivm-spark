@@ -72,6 +72,38 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     labels shouldBe empty
   }
 
+  it("uses a single match per key for bounded EXISTS chains including null-safe checks") {
+    import org.apache.spark.sql.catalyst.optimizer.{PullupCorrelatedPredicates, RewritePredicateSubquery}
+    import org.apache.spark.sql.openivm.StreamingDatasetAccess
+    sql("CREATE TABLE membership_input(id INT, a INT, b INT) USING DELTA")
+    sql("INSERT INTO membership_input VALUES (1,1,NULL),(1,1,NULL),(2,NULL,3),(3,4,9)")
+    sql("CREATE TABLE membership_keys(k INT) USING DELTA")
+    sql("INSERT INTO membership_keys VALUES (1),(1),(NULL),(NULL),(3)")
+    val q = """SELECT id, EXISTS (SELECT 1 FROM membership_keys l WHERE l.k = f.a) a,
+      | EXISTS (SELECT 1 FROM membership_keys r WHERE r.k <=> f.b) b FROM membership_input f""".stripMargin
+    var labels = List.empty[String]
+    def hinted(query: String) = {
+      labels = Nil
+      val plan = RewritePredicateSubquery(PullupCorrelatedPredicates(sql(query).queryExecution.analyzed))
+      CompactCdfWrite(StreamingDatasetAccess.ofRows(spark, plan), Some((step, _) => labels = step :: labels))(_ => ())
+    }
+    val actual = hinted(q)
+    actual.collect().toSeq should contain theSameElementsAs sql(q).collect().toSeq
+    val tables = Seq("membership_input", "membership_keys")
+    val measured =
+      tables.forall(name => DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined)
+    labels shouldBe (if (measured) List("coalesced_membership") else Nil)
+    hinted(q.replace("l.k = f.a", "l.k = f.a AND l.k < f.id"))
+    labels shouldBe empty
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      spark.conf.set(option, "1")
+      hinted(q)
+      labels shouldBe empty
+    } finally spark.conf.set(option, saved)
+  }
+
   it("coalesces small owner probes while preserving NULL keys and both change images") {
     sql("CREATE TABLE probe_owners(k INT, v INT) USING DELTA")
     sql("INSERT INTO probe_owners VALUES (1,9),(1,3),(2,5),(NULL,4),(3,7)")

@@ -2,7 +2,10 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
   Attribute,
+  IsNotNull,
+  Literal,
   EqualNullSafe,
   EqualTo,
   PredicateHelper,
@@ -12,7 +15,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
@@ -49,16 +52,18 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       })
 
   // Count every occurrence in a UNION ALL, including repeated feeds.
-  private def compactBytes(rows: DataFrame, keyProbe: Boolean): Option[Long] = {
+  private def compactBytes(rows: DataFrame, keyProbe: Boolean, membership: Boolean = false): Option[Long] = {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return None
     val input = rows.queryExecution.analyzed
     if (
       input.exists {
-        case v: View if v.isTempView || keyProbe => false
-        case _: Distinct if keyProbe             => false
-        case a: Aggregate if keyProbe            => !exactGroup(a)
+        case v: View if v.isTempView || keyProbe || membership => false
+        case _: Distinct if keyProbe                           => false
+        case a: Aggregate if keyProbe                          => !exactGroup(a)
+        case j: Join if membership && j.joinType.isInstanceOf[ExistenceJoin] =>
+          membershipKey(j).isEmpty
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
@@ -66,7 +71,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       }
     ) return None
     val leaves = input.collectLeaves()
-    if (!leaves.exists(feedBytes(_).isDefined)) return None
+    if (!membership && !leaves.exists(feedBytes(_).isDefined)) return None
     val bytes = leaves.foldLeft(BigInt(0)) { (sum, leaf) =>
       sum + feedBytes(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return None)
     }
@@ -86,12 +91,19 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       .getOrElse(rows)
   } catch { case NonFatal(_) => rows }
 
+  private def membershipKey(j: Join): Option[Attribute] = j.condition match {
+    case Some(_: EqualTo | _: EqualNullSafe) =>
+      joinKeys(j).find(a => j.right.outputSet.contains(a) && CdfNetChangeGrouping.lossless(a.dataType))
+    case _ => None
+  }
+
+  private def single(child: LogicalPlan): LogicalPlan = Repartition(1, shuffle = false, child)
+
   // A semi join can only discard keys. Bound all of its scans, including
   // repeated inputs. Leave the actual payload joins distributed.
   def forLookupKeys(rows: DataFrame): Option[DataFrame] = try {
     val measured = ChangeFeedStatistics.sized(rows.sparkSession, rows)
     compactBytes(measured, keyProbe = true).map { _ =>
-      def single(child: LogicalPlan) = Repartition(1, shuffle = false, child)
       val probes = measured.queryExecution.analyzed.transformUp {
         case d: Distinct  => d.copy(child = single(d.child))
         case a: Aggregate => a.copy(child = single(a.child))
@@ -268,6 +280,35 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val conf  = spark.sessionState.conf
     val cost  = conf.filesOpenCostInBytes
     val plan  = rows.queryExecution.analyzed
+    // Projected EXISTS produces exactly one boolean per left row. Count
+    // every input, including dimensions used in multiple subqueries.
+    if (
+      compact.nonEmpty && plan.exists {
+        case j: Join => j.joinType.isInstanceOf[ExistenceJoin]
+        case _       => false
+      }
+    ) {
+      return compactBytes(rows, keyProbe = false, membership = true)
+        .map { bytes =>
+          val joined = plan.transformUp {
+            // Spark multiplies the size estimates across successive existence joins.
+            // A distinct right key makes the cardinality bound visible to the planner.
+            // Test a separate marker so NULL <=> NULL is still a match.
+            case j @ Join(left, right, ExistenceJoin(found), _, _) =>
+              val key    = membershipKey(j).get
+              val keys   = Distinct(Project(Seq(key), single(right)))
+              val marker = Alias(Literal(true), "__openivm_match")()
+              val joined = j.copy(left = single(left), right = Project(Seq(key, marker), keys), joinType = LeftOuter)
+              val exists =
+                Alias(IsNotNull(joined.output.last), found.name)(exprId = found.exprId, qualifier = found.qualifier)
+              Project(left.output :+ exists, joined)
+          }
+          val result = StreamingDatasetAccess.ofRows(spark, joined)
+          compact.foreach(_("coalesced_membership", bytes))
+          result
+        }
+        .getOrElse(rows)
+    }
     if (
       !spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || cost <= 0 ||
       !plan.exists {
