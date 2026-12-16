@@ -111,6 +111,47 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     check()
   }
 
+  it("uses a projected fact group when the hidden lookup key is computed") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE changes_src(id BIGINT, code STRING) USING DELTA")
+    sql("CREATE TABLE codes_src(code STRING, label STRING) USING DELTA")
+    sql("INSERT INTO changes_src VALUES (1,'a'),(1,'a'),(1,'b'),(NULL,'b'),(NULL,NULL)")
+    sql("INSERT INTO codes_src VALUES ('A','old')")
+    sql(s"CREATE MATERIALIZED VIEW changes $policy AS SELECT * FROM changes_src")
+    sql(s"CREATE MATERIALIZED VIEW codes $policy AS SELECT * FROM codes_src")
+    val query = """WITH f AS (SELECT id, UPPER(code) AS lookup FROM changes)
+                  |SELECT f.id, c.label FROM f LEFT JOIN codes c ON f.lookup=c.code""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW labeled $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW copied $policy AS SELECT * FROM labeled")
+    def check(): Unit = {
+      Seq("changes", "codes", "labeled", "copied").foreach(refreshMv)
+      assertMvCorrect("labeled", query)
+      assertMvCorrect("copied", query)
+    }
+    val bounded = NestedLeftJoinAffectedKeys.BoundedLookupKeysEnabled
+    val parts   = "spark.sql.shuffle.partitions"
+    val saved   = Seq(bounded, parts).map(k => k -> spark.conf.getOption(k))
+    try {
+      spark.conf.set(bounded, "true")
+      spark.conf.set(parts, "4")
+      sql("INSERT INTO changes_src VALUES (1,'b'),(2,'a')")
+      sql("INSERT INTO codes_src VALUES ('B','new'),('B','new')")
+      check()
+      sql("DELETE FROM codes_src WHERE code='B'")
+      sql("UPDATE changes_src SET id=NULL WHERE id=2")
+      check()
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("labeled")).map(_.stepName)
+      withClue(steps.mkString(", ")) {
+        steps.count(s => s == "left_join_group_replace" || s == "left_join_typed_keyed_replace") shouldBe 2
+        if (spark.version.startsWith("4.")) steps should contain("left_join_group_replace")
+      }
+    } finally
+      saved.foreach {
+        case (key, Some(value)) => spark.conf.set(key, value)
+        case (key, None)        => spark.conf.unset(key)
+      }
+  }
+
   it("uses group replacement for mixed lookups only when every key scan fits") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE mixed_entries_src(k STRING, v INT) USING DELTA")

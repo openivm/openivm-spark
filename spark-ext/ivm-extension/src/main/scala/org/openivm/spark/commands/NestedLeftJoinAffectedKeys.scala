@@ -391,13 +391,20 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           }
         }
       else None
-    val useHiddenKey = typedReplacement && hidden.nonEmpty
-    val outputKeys   = if (useHiddenKey) hidden else plan.output
+    val boundedLookups = isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true")
+    val hasHiddenKey   = typedReplacement && hidden.nonEmpty
+    // A computed lookup key may have no direct lineage. With all parents locked
+    // we can instead replace each entire group of a projected fact column.
+    // Probe the original join predicates, even when that column is not unique.
+    val outputKeys =
+      if (!hasHiddenKey) plan.output
+      else if (boundedLookups && directFact.isEmpty && observed.tail.exists(active)) hidden ++ plan.output
+      else hidden
     val (targetKey, baseKey) = outputKeys.iterator
       .flatMap { output =>
         baseAttribute(plan, output)
           .filter { a =>
-            val isKey = useHiddenKey || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
+            val isKey = hasHiddenKey || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
             isKey && CdfNetChangeGrouping.lossless(a.dataType)
           }
           .map(output -> _)
@@ -583,7 +590,6 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val arms = probes(plan, targetKey)
     if (arms.isEmpty) None
     else {
-      val boundedLookups = isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true")
       val combined =
         if (boundedLookups)
           try combineLookupProbes(spark, arms, node => sourceOf(node).contains(observed.head))
@@ -629,12 +635,17 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       // the entire current group even if none of its lookups changed.
       // Keep indirect lookups distributed unless their semi joins and all
       // changed inputs fit in Spark's budget for one small scan.
+      val alternateKey = hasHiddenKey && !hidden.contains(targetKey)
       val snapshot =
         if (
-          appendFact && directLookup && (!indirectLookup || boundedLookups) && useHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty
+          hasHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty &&
+          (alternateKey || (appendFact && directLookup && (!indirectLookup || boundedLookups)))
         ) {
-          val added   = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
-          val all     = StreamingDatasetAccess.ofRows(spark, rows).union(added).toDF(targetKey.name)
+          val probed = StreamingDatasetAccess.ofRows(spark, rows)
+          val all = (if (appendFact) {
+                       val added = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
+                       probed.union(added)
+                     } else probed).toDF(targetKey.name)
           val compact = if (indirectLookup) CompactCdfWrite.forLookupKeys(all) else Some(all)
           compact.map(_ -> StreamingDatasetAccess.ofRows(spark, plan))
         } else None
