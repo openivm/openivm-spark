@@ -8447,8 +8447,12 @@ case class RefreshMaterializedViewCommand(
       // A projected aggregate may store its grouping key under an alias in
       // the public output. Other projections carry the group and hidden state
       // in the restored physical query. Restrict both from signed CDF images.
-      val groupedWinner = meta.refreshType == RefreshTypeCode.AggregateGroup && !meta.queryHasJoin &&
-        meta.sourceTables.size == 1 && groupRepairEnabled && wrapperResets.isEmpty && !hasUnion &&
+      // Nested extrema can compile as GROUP_RECOMPUTE. Trace the outer key
+      // through each grouping level on the same locked input.
+      val groupedWinner = !meta.queryHasJoin && meta.sourceTables.size == 1 &&
+        (meta.refreshType == RefreshTypeCode.AggregateGroup ||
+          (meta.refreshType == RefreshTypeCode.GroupRecompute && meta.usesBackingDataTable && feedRepairAllowed)) &&
+        groupRepairEnabled && wrapperResets.isEmpty && !hasUnion &&
         meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).exists { sql =>
           val normalized = sql.toLowerCase(java.util.Locale.ROOT)
           normalized.contains("max_by") || (meta.usesBackingDataTable &&

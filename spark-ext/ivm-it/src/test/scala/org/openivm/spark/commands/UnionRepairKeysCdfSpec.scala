@@ -624,6 +624,34 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     steps.count(r => r.viewName.endsWith("score_ranges") && r.stepName == "group_winner_keys") shouldBe 2
   }
 
+  it("repairs a nested pivot when a winner changes groups or disappears") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE offers_raw(id INT, owner STRING, ts INT, tier STRING, units INT) USING DELTA")
+    sql(
+      "INSERT INTO offers_raw VALUES (1,'a',1,'x',9),(2,'a',1,'x',1),(3,'a',1,'y',3),(4,NULL,2,'x',4),(5,'b',2,'x',5)"
+    )
+    sql(s"CREATE MATERIALIZED VIEW offers $policy AS SELECT * FROM offers_raw")
+    val pivot =
+      """WITH sizes AS (
+        |  SELECT owner, ts, tier, MAX(units) AS v FROM offers GROUP BY owner, ts, tier
+        |) SELECT owner, ts, MAX(IF(tier='x', CAST(v AS STRING), NULL)) AS x,
+        |       MAX(IF(tier='y', CAST(v AS STRING), NULL)) AS y FROM sizes GROUP BY owner, ts""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW offer_pivot $policy AS $pivot")
+    sql(s"CREATE MATERIALIZED VIEW offer_reader $policy AS SELECT * FROM offer_pivot")
+    def check(): Unit = {
+      Seq("offers", "offer_pivot", "offer_reader").foreach(refreshMv)
+      assertMvCorrect("offer_pivot", pivot)
+      assertMvCorrect("offer_reader", pivot)
+    }
+    sql("UPDATE offers_raw SET owner=NULL, ts=2 WHERE id=1")
+    check()
+    sql("DELETE FROM offers_raw WHERE id IN (1,5)")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("offer_pivot") && r.stepName == "group_winner_keys") shouldBe 2
+  }
+
   it("repairs visible keys across a projected UNION without losing siblings or null keys") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE a_issues(k STRING, n INT) USING DELTA")
