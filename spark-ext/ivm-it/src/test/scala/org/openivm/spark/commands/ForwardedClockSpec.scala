@@ -15,7 +15,11 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
     val parent = """SELECT region,item,observed,current_timestamp() AS placed
        |FROM (SELECT *,row_number() OVER (PARTITION BY region,item ORDER BY observed DESC) rn FROM clk_series) t
        |WHERE rn=1""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW clk_daily REFRESH POLICY INCREMENTAL STRICT AS $parent")
+    // Cross a real Delta checkpoint after the first clock update. The
+    // short-log file list then gives way to Delta's normal snapshot.
+    sql(
+      s"CREATE MATERIALIZED VIEW clk_daily USING DELTA TBLPROPERTIES ('delta.checkpointInterval'='2') REFRESH POLICY INCREMENTAL STRICT AS $parent"
+    )
     val query = """WITH scored AS (
       | SELECT *, datediff(current_date(),observed)>7 AS expired FROM clk_daily)
       | SELECT *, row_number() OVER (PARTITION BY region ORDER BY expired ASC NULLS LAST,placed DESC,item) AS pos,
@@ -34,6 +38,8 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
       m.properties.contains(ForwardedClock.Property) shouldBe false
       (hits - before) shouldBe (if (expectForward) 1 else 0)
     }
+    refreshMv("clk_daily")
+    check(expectForward = true)
     refreshMv("clk_daily")
     check(expectForward = true)
     sql("INSERT INTO clk_series VALUES ('a',4,current_date())")

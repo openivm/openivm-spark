@@ -456,8 +456,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             // Every row gets the same new timestamp. Reuse the pinned values
             // and let Delta report removed and added files through CDF instead
             // of producing separate UPDATE images for every row.
-            forwarded
-              .getOrElse(StatementClockProjection.previousRows(spark, input.meta))
+            val old = forwarded.getOrElse(StatementClockProjection.previousRows(spark, input.meta))
+            LockedDeltaScan
+              .pinned(old, input.meta.lastVersion)
               .withColumn(column, org.apache.spark.sql.functions.expr(s"timestamp_micros($micros)"))
               .write
               .format("delta")
