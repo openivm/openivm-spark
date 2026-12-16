@@ -31,6 +31,37 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .exists(r => r.viewName.endsWith("labeled") && r.stepName == "scoped_group_repair") shouldBe true
   }
 
+  it("preserves distinct pairs and bag multiplicities across changes in both lookups") {
+    sql("CREATE TABLE connections(x INT, y STRING) USING DELTA")
+    sql("CREATE TABLE xs(x INT, label STRING) USING DELTA")
+    sql("CREATE TABLE ys(y STRING, id INT) USING DELTA")
+    sql("INSERT INTO connections VALUES (1,'a'),(1,'a'),(1,'b'),(2,'b'),(NULL,'a'),(3,NULL)")
+    sql("INSERT INTO xs VALUES (1,'one'),(2,'two')")
+    sql("INSERT INTO ys VALUES ('a',10)")
+    val queries = Seq("links" -> "", "pairs" -> "DISTINCT").map { case (name, dedup) =>
+      val q = s"""WITH p AS (SELECT $dedup x, y FROM connections)
+                 |SELECT p.x, p.y, xs.label, ys.id FROM p
+                 |JOIN xs ON p.x=xs.x JOIN ys ON p.y=ys.y""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $q")
+      name -> q
+    }
+    def check(): Unit = queries.foreach { case (name, q) =>
+      refreshMv(name)
+      assertMvCorrect(name, q)
+    }
+    sql("INSERT INTO ys VALUES ('b',11), ('b',12)")
+    sql("INSERT INTO xs VALUES (1,'extra')")
+    check()
+    sql("DELETE FROM xs WHERE x=1")
+    sql("DELETE FROM ys WHERE y='a'")
+    sql("UPDATE connections SET y='a' WHERE x=2")
+    check()
+    val steps = RefreshProfileCatalog.scanAll(spark)
+    queries.foreach { case (name, _) =>
+      steps.count(r => r.viewName.endsWith(name) && r.stepName == "scoped_group_repair") shouldBe 2
+    }
+  }
+
   it("tracks normalized groups across repeated sources and a filtered join") {
     sql("CREATE TABLE tasks(a STRING, b STRING) USING DELTA")
     sql("CREATE TABLE owners(k STRING, name STRING) USING DELTA")

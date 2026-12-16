@@ -137,6 +137,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       case _            => false
     }
     plan match {
+      case _ if pairedLookups(plan) => true
       // A grouped join and an ungrouped projection can share an owner key.
       // Trace it through every arm so a row may move from one to the other.
       case u: Union if !u.byName && !u.allowMissingCol && !u.exists(_.isInstanceOf[Window]) =>
@@ -148,6 +149,23 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         // several columns. The key proof must still cover every occurrence.
         plan.exists(_.isInstanceOf[Join]) && !plan.exists(_.isInstanceOf[Window]) && fact(plan)
     }
+  }
+
+  // A pair of dimension lookups can expose both raw bridge keys. Replacing
+  // a complete key group also handles the loss of its last matching pair.
+  private def pairedLookups(plan: LogicalPlan): Boolean = plan match {
+    case Project(cols, Join(Join(base, _, Inner, Some(a: EqualTo), _), _, Inner, Some(b: EqualTo), _)) =>
+      val direct = AttributeSet(cols.collect {
+        case k: Attribute           => k
+        case Alias(k: Attribute, _) => k
+      })
+      val keys = Seq(a, b).map(_.references.intersect(base.outputSet))
+      keys.forall(k => k.size == 1 && k.subsetOf(direct)) && keys.head != keys.last &&
+      !plan.exists {
+        case _: Aggregate | _: Window | _: Union => true
+        case _                                   => false
+      }
+    case _ => false
   }
 
   // Strict plans can share the same source pinning and partition repair
@@ -198,8 +216,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           case _ => None
         }
       case plan
-          if sources.size > 1 && groupProjectionEnabled(spark) && plan.exists(_.isInstanceOf[Aggregate]) &&
-            plan.exists(_.isInstanceOf[Join]) =>
+          if sources.size > 1 && groupProjectionEnabled(spark) && plan.exists(_.isInstanceOf[Join]) &&
+            (plan.exists(_.isInstanceOf[Aggregate]) || plan.exists {
+              case Join(_: Join, _, Inner, _, _) => true
+              case _                             => false
+            }) =>
         Try(InlineCTE(alwaysInline = true)(plan)).toOption
           .filter(projectedGroups)
           .flatMap(p => build(spark, p, sources, now, staticKeys = true))
