@@ -204,6 +204,23 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe before.changeWatermarks
   }
 
+  it("does not transfer an annotated CTE reference to a same-named physical UNION arm") {
+    sql("CREATE TABLE dsu_shadow (id INT) USING DELTA")
+    sql("CREATE TABLE dsu_other (id INT) USING DELTA")
+    val hidden = s"WITH dsu_shadow AS (SELECT id FROM dsu_other) SELECT id FROM DSU_SHADOW $log " +
+      "UNION ALL SELECT id FROM default.dsu_shadow"
+    val statement = s"CREATE MATERIALIZED VIEW dsu_bad_scope REFRESH POLICY INCREMENTAL STRICT AS $hidden"
+    intercept[ParseException](DeltaInputPlan.explain(spark, statement)).getMessage should include("CTE reference")
+    intercept[ParseException](sql(statement))
+    spark.catalog.tableExists("dsu_bad_scope") shouldBe false
+
+    sql("INSERT INTO dsu_shadow VALUES (1)")
+    create("dsu_bound_scope", s"WITH dsu_shadow AS (SELECT id FROM dsu_shadow $log) SELECT id FROM dsu_shadow")
+    sql("DELETE FROM dsu_shadow WHERE id=1")
+    guarded("dsu_bound_scope").getString(6) shouldBe "skip_change_commits"
+    assertMvCorrect("dsu_bound_scope", "SELECT 1 AS id")
+  }
+
   it("records exact managed cuts only for the mixed subscription and preserves legacy managed-only evidence") {
     val raw    = "dsu_wire_events"
     val parent = "dsu_wire_parent"

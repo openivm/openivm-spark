@@ -16,18 +16,41 @@ private[streaming] final class StreamingInputScope private (
     val projections: Map[String, RetainedProjection],
     target: String,
     checkpoint: String,
-    inputs: Seq[DeltaInputPlan.Source]
+    inputs: Seq[DeltaInputPlan.Source],
+    generation: Option[String],
+    guarded: Boolean = false
 ) {
-  def verify(spark: SparkSession): Unit = {
+  def forApprovedDispatch: StreamingInputScope =
+    new StreamingInputScope(scope, projections, target, checkpoint, inputs, generation, guarded = true)
+
+  /** Absence is a pinned generation too. Check the target chosen by the locked branch before
+    * touching its journal, manifest or checkpoint, not after a new generation has been created.
+    */
+  def verifyUnderLock(spark: SparkSession, current: Option[StreamingTableTarget]): Unit = {
+    if (guarded && current.map(StreamingDeltaReset.generation) != generation)
+      StreamingTableErrors.invalid("Streaming target generation changed during lifecycle admission")
+    verifyInputs(spark, admission = guarded)
+  }
+
+  def verifyAdmission(spark: SparkSession): Unit =
+    if (guarded) verifyInputs(spark, admission = true)
+
+  def verify(spark: SparkSession): Unit = verifyInputs(spark, admission = false)
+
+  private def verifyInputs(spark: SparkSession, admission: Boolean): Unit = {
     scope.verifyRoots(spark)
     inputs.foreach { source =>
-      val snapshot = DeltaLog.forTable(spark, new Path(source.path)).update()
+      val log      = DeltaLog.forTable(spark, new Path(source.path))
+      val snapshot = log.update()
       if (
         snapshot.version < source.version || snapshot.metadata.id != source.tableId ||
         snapshot.schema != source.schema ||
         DeltaSourcePolicy.isManaged(spark, source.path, source.tableId) != source.managed
       )
         StreamingTableErrors.invalid("Delta input identity, schema or ownership changed after scope validation")
+      // The ticket checked inspection -> preparation. Prove the rest of the interval without
+      // skipping mutations; after admission normal per-batch policy handling takes over.
+      if (admission && snapshot.version > source.version) source.pin.verifyAdvance(log, snapshot.version)
     }
   }
 
@@ -57,7 +80,7 @@ private[streaming] object StreamingInputScope {
       definition: StreamingTableDefinition
   ): Option[StreamingInputScope] = {
     if (!definition.sources.exists(_.semanticOptions.contains(StreamingRawDelta.Mode))) return None
-    val (targetPath, targetId) = if (StreamingTableMetadata.catalogTableExists(spark, spec.name)) {
+    val (targetPath, generation) = if (StreamingTableMetadata.catalogTableExists(spark, spec.name)) {
       val existing = StreamingTableMetadata
         .interruptedCreation(spark, spec.name)
         .getOrElse(
@@ -65,7 +88,7 @@ private[streaming] object StreamingInputScope {
         )
       if (spec.location.exists(path => StreamingTableMetadata.normalizePath(spark, path) != existing.dataPath))
         StreamingTableErrors.invalid("The requested LOCATION does not match the owned streaming checkpoint")
-      existing.dataPath -> Some(existing.deltaTableId)
+      existing.dataPath -> Some(StreamingDeltaReset.generation(existing))
     } else
       plannedPath.getOrElse(
         StreamingTableErrors.invalid("Cannot determine the streaming checkpoint; specify LOCATION")
@@ -126,10 +149,12 @@ private[streaming] object StreamingInputScope {
         policy,
         managed,
         snapshot.schema,
-        retained
+        retained,
+        operationalSkip = source.isStreaming && !explicit
       )
     }
-    val scope = DeltaInputPlan.streaming(spark, identity, checkpoint, definition.fingerprint, inputs, targetId)
-    Some(new StreamingInputScope(scope, projections, identity, checkpoint, inputs))
+    val scope =
+      DeltaInputPlan.streaming(spark, identity, checkpoint, definition.fingerprint, inputs, generation)
+    Some(new StreamingInputScope(scope, projections, identity, checkpoint, inputs, generation))
   }
 }

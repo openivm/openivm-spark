@@ -84,31 +84,29 @@ private[commands] object DeltaInputRefresh {
       .flatMap(_.sourceTables.filter(source => qualifiedSourceKey(spark, source) == target))
       .distinct
     val tableId = next.properties(MvMetadata.TargetDeltaTableIdKey)
-    lazy val changes = DeltaSourceChanges
-      .plan(
-        DeltaLog.forTable(spark, new Path(next.location)),
-        tableId,
-        previous.lastVersion,
-        next.lastVersion,
-        "cdf",
-        skip = false,
-        managed = true
-      )
-      .read(spark)
     consumers.foreach { source =>
-      SourceChangeLedger.publishCascade(
-        spark,
-        source,
-        SourceLedgerEntry(tableId, next.lastVersion), {
+      val end = SourceLedgerEntry(tableId, next.lastVersion)
+      SourceChangeLedger.publishCascade(spark, source, previous.lastVersion, end) { start =>
+        val changes = DeltaSourceChanges.plan(
+          DeltaLog.forTable(spark, new Path(next.location)),
+          tableId,
+          start,
+          next.lastVersion,
+          "cdf",
+          skip = false,
+          managed = true
+        )
+        if (changes.accepted.isEmpty) None
+        else {
           val rows = MvProjectionSource.project(
-            changes,
+            changes.read(spark),
             spark.table(source).schema,
             Seq("_change_type"),
             MvProjectionSource.outputNames(spark, source)
           )
-          rows.withColumn(CdfChangePropagation.SignColumn, NetProjection.changeWeight).drop("_change_type")
+          Some(rows.withColumn(CdfChangePropagation.SignColumn, NetProjection.changeWeight).drop("_change_type"))
         }
-      )
+      }
     }
   }
 
@@ -166,10 +164,13 @@ private[commands] object DeltaInputRefresh {
         ),
       "Delta subscription target or maintenance plan changed"
     )
-    val positions = meta.changeWatermarks
+    val separate  = FeatureGate.deltaCatalogEnabled(spark)
+    val positions = meta.changeWatermarks.collect { case (name, ChangeWatermark.DeltaVersion(v)) => name -> v }
     val consumed  = CdfWatermarkCatalog.getAll(spark, view, sources)
     require(
-      consumed.forall { case (s, v) => positions.get(s).contains(ChangeWatermark.DeltaVersion(v)) },
+      positions.keySet == sources.toSet && (if (separate)
+                                              consumed.forall { case (s, v) => v >= 0 && v <= positions(s) }
+                                            else consumed == positions),
       "Delta input watermark and MV state disagree"
     )
     val pinned = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen)
@@ -182,9 +183,15 @@ private[commands] object DeltaInputRefresh {
       return Result(meta, restored, Nil, outcome, reason, republish = true)
     }
     val staged =
-      if (lag.isEmpty && base == meta.lastVersion) None
+      if (!separate && lag.isEmpty && base == meta.lastVersion) None
       else RetainedDeltaRows.pending(spark, view).map(intent => intent -> json.readTree(intent))
-    if (lag.nonEmpty || staged.exists(_._2.path("base").asLong(-1L) != base)) {
+    val published = staged.filter { case (_, pending) =>
+      separate && pending.path("table").asText() == tableId && pending.path("cut").asText() == meta.properties(
+        Property
+      ) &&
+      pending.path("clock").asText() == meta.properties(ClockedCdf.Property)
+    }
+    if (lag.nonEmpty || (published.isEmpty && staged.exists(_._2.path("base").asLong(-1L) != base))) {
       // A late state-sync restore or an external write is not a reason to rebuild.
       // Complete only our own single Delta transaction with its exact staged cut.
       val (intent, pending) = staged
@@ -216,6 +223,39 @@ private[commands] object DeltaInputRefresh {
       provesTargetInterval(target, meta.lastVersion, base, None),
       "Delta subscription target advanced during refresh"
     )
+    // The Delta catalog commits the authoritative vector before its separate watermark table.
+    // A retry may see that cut and its old RocksDB intent together, even after later maintenance.
+    if (separate) {
+      val behind = positions.filter { case (s, v) => !consumed.get(s).contains(v) }
+      if (behind.nonEmpty || published.nonEmpty) {
+        val committed = DeltaInputs.recorded(spark, view, query, pinned, meta.properties(Property), scope.digest)
+        require(committed.versions == positions, "Delta input cursor differs from the committed cut")
+        committed.verify(spark)
+        val resume = published.flatMap { case (intent, pending) =>
+          val start = pending.path("base").asLong(-1L)
+          require(
+            start == meta.lastVersion || provesTargetInterval(
+              target,
+              start,
+              meta.lastVersion,
+              Some(transaction(intent))
+            ),
+            "Unproven published Delta input transaction"
+          )
+          if (start < meta.lastVersion && behind.nonEmpty) Some(pending.get("reason").asText()) else None
+        }
+        CdfWatermarkCatalog.putAll(spark, view, behind)
+        resume.foreach { reason =>
+          return Result(
+            meta.copy(lastVersion = base),
+            committed,
+            Nil,
+            if (reason == Reset) Repair else "incremental_executed",
+            Some(reason)
+          )
+        }
+      }
+    }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     val cut = profile.timeStep("delta_input_cut") {
       DeltaInputs.collect(spark, meta, query, pinned, previousMicros)

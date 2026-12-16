@@ -59,7 +59,8 @@ with `dataChange=false` only advances the source position.
 
 Options belong to this definition, not to the table, session or downstream
 consumers. Every occurrence of a given input must agree. An annotation on a
-stored view applies to its physical inputs. Never annotate managed MVs,
+stored view applies to its physical inputs. For a CTE, annotate the table
+inside its definition, not the CTE reference. Never annotate managed MVs,
 streaming tables or their aliases: these remain exact. A definition without
 annotations retains the existing session behavior. See also
 [streaming input options](STREAMING_TABLES.md).

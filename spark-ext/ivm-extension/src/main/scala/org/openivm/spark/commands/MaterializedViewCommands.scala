@@ -14382,7 +14382,10 @@ case class RefreshMaterializedViewCommand(
     val witnessName = metaName(meta.name)
     val previousWitness =
       if (interceptWitnessEnabled(spark)) StagingCatalog.completedRefreshWitness(spark, witnessName) else None
-    val witnessToken        = previousWitness.map(_ => UUID.randomUUID().toString)
+    val witnessToken = previousWitness.map(_ => UUID.randomUUID().toString)
+    def recordWitness(): Unit = witnessToken.foreach(token =>
+      StagingCatalog.recordCompletedRefresh(spark, witnessName, token, newVersion, previousWitness.get.tableId)
+    )
     var consumedWithAdvance = false
     profile.timeObservedStep("finalize_catalog_advance") {
       replacementMeta match {
@@ -14430,7 +14433,11 @@ case class RefreshMaterializedViewCommand(
         if (!actual.contains(token))
           throw new IllegalStateException(s"Catalog did not commit the refresh witness for $viewNameStr")
       }
-      if (!consumedWithAdvance) propagation.markConsumed(spark, viewNameStr, changeBatches)
+      if (sourceLocal) recordWitness()
+      if (!consumedWithAdvance) {
+        propagation.markConsumed(spark, if (sourceLocal) witnessName else viewNameStr, changeBatches)
+        if (sourceLocal) RetainedDeltaRows.committed(spark, witnessName)
+      }
     }
 
     // Non-cascade trigger synthesis is intercept-mode only.  Under CDF mode
@@ -14516,9 +14523,7 @@ case class RefreshMaterializedViewCommand(
         }
       }
     }
-    witnessToken.foreach(token =>
-      StagingCatalog.recordCompletedRefresh(spark, witnessName, token, newVersion, previousWitness.get.tableId)
-    )
+    if (!sourceLocal) recordWitness()
   }
 
   /** Consume source changes after proving their materialized runtime delta views

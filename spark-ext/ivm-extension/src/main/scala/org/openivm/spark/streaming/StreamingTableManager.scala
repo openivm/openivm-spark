@@ -201,8 +201,9 @@ object StreamingTableManager {
       insight: InsightOperation,
       expectedScope: Option[String]
   ): StreamingTableStatus = {
-    val Prepared(frame, runtime, identity, definition, plannedPath, expandsViews, inputs) = prepare(spark, spec)
-    DeltaInputPlan.validate(spark, expectedScope, inputs.map(_.scope))
+    val Prepared(frame, runtime, identity, definition, plannedPath, expandsViews, preparedInputs) = prepare(spark, spec)
+    DeltaInputPlan.validate(spark, expectedScope, preparedInputs.map(_.scope))
+    val inputs            = if (expectedScope.isDefined) preparedInputs.map(_.forApprovedDispatch) else preparedInputs
     val dependencySources = resolveManagedDependencySources(spark, definition)
     val rebuildAdmission = prepareRebuildAdmission(
       spark,
@@ -223,7 +224,6 @@ object StreamingTableManager {
 
     RefreshMutex.withLocks(readLockKeys, writeLockKeys, admissionDeadline) {
       StreamingTableRegistry.withTargetLocks(spark, lockKeys, admissionDeadline) {
-        inputs.foreach(_.verify(spark))
         val verifiedDependencySources = resolveManagedDependencySources(spark, definition)
         if (verifiedDependencySources != dependencySources)
           StreamingTableErrors.invalid(
@@ -232,7 +232,8 @@ object StreamingTableManager {
         StreamingTableRegistry.requireNoPendingStop(spark, identity)
         val interrupted = StreamingTableMetadata.interruptedCreation(spark, spec.name)
         if (interrupted.isEmpty && StreamingTableMetadata.catalogTableExists(spark, spec.name)) {
-          val target   = StreamingTableMetadata.resolveDeltaTarget(spark, spec.name, requireTableIdMarker = true)
+          val target = StreamingTableMetadata.resolveDeltaTarget(spark, spec.name, requireTableIdMarker = true)
+          inputs.foreach(_.verifyUnderLock(spark, Some(target)))
           val manifest = StreamingTableMetadata.readManifest(spark, target)
           StreamingTableMetadata.verifyOwned(spark, target, manifest)
           inputs.foreach(_.verifyTarget(spark, target.identity, target.dataPath))
@@ -262,6 +263,7 @@ object StreamingTableManager {
             inputs
           )
         } else {
+          inputs.foreach(_.verifyUnderLock(spark, interrupted))
           if (plannedPath.isEmpty)
             StreamingTableErrors.invalid(
               "Cannot resolve a catalog-native target path before CREATE; specify LOCATION for this catalog"
@@ -394,6 +396,7 @@ object StreamingTableManager {
               if (interrupted.isEmpty && spec.location.isEmpty)
                 discardUncommittedCreation(spark, spec.name, identity, plannedPath.get, definition, insight)
           }
+          inputs.foreach(_.verifyAdmission(spark))
           val target =
             try StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, interrupted)
             catch {
@@ -443,7 +446,8 @@ object StreamingTableManager {
             Some(target.dataPath)
           )
           inputs.foreach(_.verifyTarget(spark, target.identity, target.dataPath))
-          DeltaInputPlan.bindTarget(expectedScope, target.deltaTableId)
+          DeltaInputPlan.bindTarget(expectedScope, StreamingDeltaReset.generation(target))
+          inputs.foreach(_.verifyAdmission(spark))
           val manifest = StreamingTableMetadata.writeManifest(spark, target, definition)
           publishDependencyTarget(spark, target, definition, verifiedDependencySources)
           val status =
@@ -1040,6 +1044,7 @@ object StreamingTableManager {
       expandsViews: Boolean,
       inputs: Option[StreamingInputScope]
   ): StreamingTableStatus = {
+    inputs.foreach(_.verifyAdmission(spark))
     reconcileResetJournal(spark, target, storedManifest, definition, runtime)
     val manifest     = adoptResumableDrift(spark, target, storedManifest, spec, definition, expandsViews)
     val adoptedDrift = manifest ne storedManifest
@@ -1172,6 +1177,7 @@ object StreamingTableManager {
             runtime = Some(before.copy(status = "stopped", isActive = false))
           )
         }
+        inputs.foreach(_.verifyAdmission(spark))
         publishDependencyTarget(spark, target, definition)
         val status = startNative(
           spark,
@@ -1312,6 +1318,7 @@ object StreamingTableManager {
         () => stopNative(spark, target, registryKey, insight.stopDeadline, insight.operationId)
       )
     ) {
+      inputs.foreach(_.verifyAdmission(spark))
       val intent = pending.getOrElse {
         val verified = resolveCascadeDescendantsForRebuild(spark, target, manifest)
         if (verified != descendants)
@@ -1395,6 +1402,7 @@ object StreamingTableManager {
       val upstreamDropped = afterDescendants.copy(upstreamDropped = true)
       StreamingTableMetadata.updateResetIntent(spark, afterDescendants, upstreamDropped)
 
+      inputs.foreach(_.verifyAdmission(spark))
       val replacement = StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema)
       StreamingInsightEvents.action(
         spark,
@@ -1417,6 +1425,7 @@ object StreamingTableManager {
         Some(replacement.dataPath)
       )
       inputs.foreach(_.verifyTarget(spark, replacement.identity, replacement.dataPath))
+      inputs.foreach(_.verifyAdmission(spark))
       val replacementManifest = StreamingTableMetadata.writeManifest(spark, replacement, definition)
       publishDependencyTarget(spark, replacement, definition)
       val status =
@@ -2172,6 +2181,7 @@ object StreamingTableManager {
     val queryName = target.queryName(runtime.displayName)
     if (manifest.inputScopeDigest != inputs.map(_.scope.digest) || (manifest.lookupVersions.nonEmpty && inputs.isEmpty))
       StreamingTableErrors.invalid("Cannot resume streaming lookups outside the approved input scope")
+    inputs.foreach(_.verifyAdmission(spark))
     inputs.foreach(approved => StreamingDeltaLookup.bind(frame.queryExecution.analyzed, target, manifest, approved))
     StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))
     val output =
@@ -2187,6 +2197,7 @@ object StreamingTableManager {
       .option("checkpointLocation", target.checkpointLocation)
       .queryName(queryName)
     writer = writer.trigger(runtime.sparkTrigger)
+    inputs.foreach(_.verifyAdmission(spark))
     StreamingTableRegistry.prepare(
       spark,
       key,
