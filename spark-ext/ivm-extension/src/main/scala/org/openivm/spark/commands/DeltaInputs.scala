@@ -5,6 +5,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
+import org.apache.spark.sql.delta.DeltaTable
+import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.lit
@@ -48,12 +51,26 @@ private[commands] object DeltaInputs {
     visit(query)
   }
 
+  // The outer SQL does not expose pins in stored views. Binding those scans to a live cursor would change their rows.
+  private def requireLiveInputs(query: LogicalPlan): Unit = {
+    val pinned = query.collectWithSubqueries {
+      case DeltaTable(index: TahoeLogFileIndex) => index.versionToUse.nonEmpty
+      case relation: DataSourceV2Relation =>
+        relation.table match {
+          case delta: DeltaTableV2 => delta.timeTravelOpt.nonEmpty
+          case _                   => false
+        }
+    }
+    require(!pinned.contains(true), "Delta input subscriptions do not support time-travel scans, including in views")
+  }
+
   def resolve(
       spark: SparkSession,
       query: LogicalPlan,
       declarations: Seq[Declaration],
       sources: Seq[String]
   ): Map[String, Rule] = {
+    requireLiveInputs(query)
     val leaves = occurrences(query).groupBy(_._1)
     require(leaves.keySet == sources.toSet, "Every Delta subscription must have a resolved physical input")
     val declared = declarations
@@ -290,6 +307,7 @@ private[commands] object DeltaInputs {
     json.readTree(properties(Property)).get("definition").asText()
 
   def currentScope(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): DeltaInputPlan.Scope = {
+    requireLiveInputs(query)
     val state = json.readTree(meta.properties(Property))
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector)
     val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules)
@@ -387,9 +405,12 @@ private[commands] object DeltaInputs {
     }.toMap
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
     RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
-    val before = prior.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+    val before    = prior.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+    val overwrite = changes.values.exists(_.overwrites.nonEmpty)
+    // For a proved reset the pinned end snapshot already includes every exact correction.
+    // Only skipping inputs still need their accepted rows to rebuild the logical cut.
     val feeds = changes.collect {
-      case (name, change) if change.accepted.nonEmpty =>
+      case (name, change) if change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip) =>
         val p = old(name)
         name -> MvProjectionSource.project(
           change.read(spark),
@@ -422,35 +443,19 @@ private[commands] object DeltaInputs {
       }
     }
     val after = current.flatMap(_.retained(spark, view)).toMap
-    val exactResets = current.flatMap { p =>
-      if (p.rule.policy.skip || p.baseline == old(p.name).baseline) None
-      else {
-        lazy val fresh = {
-          val reset = CdfCreateSnapshots.readSnapshot(spark, p.source.copy(version = p.baseline))
-          if (!changes(p.name).accepted.exists(_._2 > p.baseline)) reset
-          else {
-            val signed = feeds(p.name)
-              .withColumn(CdfChangePropagation.SignColumn, NetProjection.changeWeight)
-              .drop("_change_type")
-            NetProjection.replacement(reset, signed)
-          }
-        }
-        Some(p.name -> (() => fresh))
-      }
-    }.toMap
-    val next = json.createObjectNode()
+    val next  = json.createObjectNode()
     next.put("definition", signature)
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
     current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name))))
     val active = intervals.filter(b => feeds.contains(b.baseTable))
     Cut(
-      captured.withInputs(after ++ exactResets, Some(before)),
+      captured.withInputs(after, Some(before)),
       intervals,
       active,
       feeds,
       active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly),
-      changes.values.exists(_.overwrites.nonEmpty),
+      overwrite,
       changes.values.exists(_.skipped.nonEmpty),
       json.writeValueAsString(next)
     )

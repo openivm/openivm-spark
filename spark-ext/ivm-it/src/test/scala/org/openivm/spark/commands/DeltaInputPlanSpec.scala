@@ -8,7 +8,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.catalog.DeltaCatalog
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RewriteLineage}
+import org.openivm.spark.common.{DeltaSourcePolicy, FeatureGate, MvCatalog, RewriteLineage}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.jdk.CollectionConverters._
@@ -93,6 +93,72 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
       } finally
         saved.fold(spark.conf.unset(FeatureGate.CatalogBackendKey))(spark.conf.set(FeatureGate.CatalogBackendKey, _))
     }
+  }
+
+  it("rejects a time-travel scan hidden by nested stored views before approving or publishing a subscription") {
+    val src    = "dip_frozen_src"
+    val inner  = "dip_frozen_inner"
+    val outer  = "dip_frozen_outer"
+    val target = "dip_frozen_result"
+    sql(s"CREATE TABLE $src USING DELTA AS SELECT 1 AS id")
+    sql(s"CREATE VIEW $inner AS SELECT id FROM $src")
+    sql(s"CREATE VIEW $outer AS SELECT id FROM $inner")
+    val ddl    = s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS SELECT id FROM $outer"
+    val create = s"$ddl $options"
+    val plan   = inspect(create)
+    val ticket = bind(create, plan)
+    try {
+      sql(s"CREATE OR REPLACE VIEW $inner AS SELECT id FROM $src VERSION AS OF 0")
+      intercept[IllegalArgumentException](inspect(s"$ddl WITH ('changeFeedMode'='log')")).getMessage should include(
+        "time-travel"
+      )
+      sql(s"INSERT INTO $src VALUES (2)")
+      assertMvCorrect(outer, "SELECT 1 AS id")
+      intercept[IllegalArgumentException](inspect(create)).getMessage should include("time-travel")
+      intercept[IllegalArgumentException](spark.sql(create).collect()).getMessage should include("time-travel")
+    } finally DeltaInputPlan.release(spark, ticket)
+    spark.catalog.tableExists(target) shouldBe false
+    MvCatalog.lookupReadOnly(spark, spark.sessionState.sqlParser.parseTableIdentifier(target)) shouldBe None
+    Files.exists(Paths.get(plan.get("catalog_state_path").asText())) shouldBe false
+  }
+
+  it("rejects time-travel in the unannotated arm of a mixed subscription without advancing its refresh") {
+    val src    = "dip_asof_src"
+    val side   = "dip_asof_side"
+    val view   = "dip_asof_view"
+    val target = "dip_asof_result"
+    sql(s"CREATE TABLE $src USING DELTA AS SELECT 1 AS id")
+    sql(s"CREATE TABLE $side USING DELTA AS SELECT 8 AS id")
+    val at   = spark.sql(s"DESCRIBE HISTORY $src").selectExpr("CAST(timestamp AS STRING)").head().getString(0)
+    val live = s"CREATE OR REPLACE VIEW $view AS SELECT id FROM $src"
+    sql(live)
+    val catalog  = spark.sessionState.catalog
+    val recorded = catalog.getTableMetadata(spark.sessionState.sqlParser.parseTableIdentifier(view))
+    val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $target " +
+      s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS " +
+      s"SELECT id FROM $side $options UNION ALL SELECT id FROM $view"
+    val refresh = s"REFRESH MATERIALIZED VIEW $target EXPECT QUERY HASH '$hash' IF EXISTS"
+    authorized(create)(spark.sql(create).collect())
+    val name    = spark.sessionState.sqlParser.parseTableIdentifier(target)
+    def current = MvCatalog.lookupReadOnly(spark, name).get
+    val before  = current
+    sql(s"INSERT INTO $src VALUES (2)")
+    sql(s"INSERT INTO $side VALUES (9)")
+    Seq(create, refresh).foreach { statement =>
+      authorized(statement) {
+        sql(s"$live TIMESTAMP AS OF '$at'")
+        assertMvCorrect(view, "SELECT 1 AS id")
+        intercept[IllegalArgumentException](inspect(statement)).getMessage should include("time-travel")
+        intercept[IllegalArgumentException](spark.sql(statement).collect()).getMessage should include("time-travel")
+      }
+      catalog.alterTable(recorded)
+    }
+    mvDataVersion(target) shouldBe before.lastVersion
+    current.changeWatermarks shouldBe before.changeWatermarks
+    current.properties(DeltaSourcePolicy.Property) shouldBe before.properties(DeltaSourcePolicy.Property)
+    assertMvCorrect(target, "SELECT * FROM VALUES (1),(8) AS t(id)")
+    authorized(refresh)(spark.sql(refresh).head()).getString(5) shouldBe "incremental_executed"
+    assertMvCorrect(target, "SELECT * FROM VALUES (1),(2),(8),(9) AS t(id)")
   }
 
   it("checks decorated SQL and session at execution, pruning through a star view without freezing a rolling filter") {

@@ -1,8 +1,10 @@
 package org.openivm.spark.common.rocksdb
 
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.hadoop.fs.{FileUtil, Path}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
 import org.apache.spark.sql.delta.actions.{CommitInfo, SetTransaction}
@@ -13,8 +15,11 @@ import org.openivm.spark.commands.{
   MaterializedViewLifecycle,
   RefreshEvidence
 }
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RetainedDeltaRows}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, OpenIvmStatePaths, RetainedDeltaRows}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+import org.openivm.spark.streaming.StreamingTableMetadata
+
+import scala.concurrent.duration._
 
 class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recovery") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -295,6 +300,59 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
     CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(3L)
   }
 
+  it("preserves nested signed zeros at the exact reset cut and defers a later append") {
+    val src = "rdr_reset_signs"
+    val mv  = "rdr_reset_labels"
+    sql(s"CREATE TABLE $src (payload STRUCT<x:DOUBLE>) USING DELTA")
+    sql(s"INSERT INTO $src SELECT named_struct('x', 7D)")
+    val projection = s"SELECT CAST(payload.x AS STRING) AS label FROM $src"
+    create(mv, s"$projection WITH ('changeFeedMode'='cdf')")
+    sql(s"INSERT OVERWRITE TABLE $src SELECT named_struct('x', 0D)")
+    sql(s"INSERT INTO $src SELECT named_struct('x', CAST('-0.0' AS DOUBLE))")
+    val reset = CommandConcurrencyInjection.withAfterRefreshCollect {
+      sql(s"INSERT INTO $src SELECT named_struct('x', 9D)").collect()
+    } {
+      guarded(mv)
+    }
+    reset.getString(6) shouldBe "whole_source_overwrite"
+    assertMvCorrect(mv, "SELECT * FROM VALUES ('0.0'), ('-0.0') AS t(label)")
+    val cut = json.readTree(RefreshEvidence.evidence(spark, mv, reset.getString(4))).get("sources").get(0)
+    cut.get("baseline_version").asLong() shouldBe 2L
+    cut.get("version").asLong() shouldBe 3L
+    guarded(mv).getString(5) shouldBe "incremental_executed"
+    assertMvCorrect(mv, projection)
+    guarded(mv).getString(5) shouldBe "no_pending_deltas"
+  }
+
+  it("applies an exact reset suffix without grouping unused maps or losing a skipping sibling") {
+    val src  = "rdr_reset_map"
+    val side = "rdr_reset_retained"
+    val mv   = "rdr_reset_mixed"
+    spark.sql(
+      s"CREATE TABLE $src (id INT, extras MAP<STRING,INT>) USING DELTA " +
+        "TBLPROPERTIES ('delta.enableDeletionVectors'='false')"
+    )
+    sql(s"CREATE TABLE $side (id INT) USING DELTA")
+    sql(s"INSERT INTO $src SELECT 1, map('n', 1)")
+    sql(s"INSERT INTO $side VALUES (10)")
+    create(
+      mv,
+      s"""SELECT id FROM $src WITH ('changeFeedMode'='log')
+         |UNION ALL SELECT id FROM $side WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')""".stripMargin
+    )
+    sql(s"INSERT OVERWRITE TABLE $src SELECT id, map('n', id) FROM VALUES (2),(3),(3),(4) AS t(id)")
+    sql(s"INSERT INTO $src SELECT 5, map('n',5)")
+    sql(s"UPDATE $src SET id=6 WHERE id=4")
+    sql(s"DELETE FROM $src WHERE id=2")
+    sql(s"DELETE FROM $side WHERE id=10")
+    sql(s"INSERT INTO $side VALUES (11)")
+    val reset = guarded(mv)
+    reset.getString(5) shouldBe "correctness_repair_executed"
+    reset.getString(6) shouldBe "whole_source_overwrite"
+    assertMvCorrect(mv, "SELECT * FROM VALUES (3),(3),(5),(6),(10),(11) AS t(id)")
+    guarded(mv).getString(5) shouldBe "no_pending_deltas"
+  }
+
   it("pins an accepted end before the next append and refuses settings drift even on an overwrite") {
     val src = "rdr_cut_src"
     val mv  = "rdr_cut_mv"
@@ -317,5 +375,107 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
     assertMvCorrect(mv, "SELECT * FROM VALUES (1),(2),(3) AS t(id)")
     guarded(mv).getString(6) shouldBe "whole_source_overwrite"
     assertMvCorrect(mv, s"SELECT id FROM $src")
+  }
+
+  it("reclaims reset lookup ancestors after restoring the pre-cut backup, including partial retirement") {
+    val events = "rdr_lookup_events"
+    val labels = "rdr_lookup_labels"
+    val other  = "rdr_lookup_sibling"
+    val target = "rdr_lookup_output"
+    val owner  = RetainedDeltaRows.streamOwner(StreamingTableMetadata.canonicalIdentity(spark, Seq(target)))
+    val remote = new File(warehouseDir, "state-sync-remote")
+    val image  = new File(warehouseDir, "lookup-before-cut")
+    val statement =
+      s"""CREATE STREAMING TABLE $target AS SELECT e.id, l.label, s.code FROM STREAM($events) e
+         |JOIN $labels $options l ON e.id=l.id JOIN $other $options s ON e.id=s.id""".stripMargin
+
+    def start() = {
+      val id = spark.sql(statement).head().getAs[String]("query_id")
+      Option(spark.streams.get(id)).getOrElse(fail("Lookup stream did not start"))
+    }
+    def segments(): Set[String] = {
+      val path = RetainedDeltaRows.statePath(spark, owner)
+      val db   = OpenIvmRocksDBRegistry.getOrOpen(spark, path, OpenIvmStatePaths.PerMvColumnFamilies)
+      db.withSession {
+        db.prefixScan("default", RocksDBCodec.utf8("accepted_input:v1:"))
+          .map { case (key, _) => RocksDBCodec.fromUtf8(key).split(":", 4)(2) }
+          .toSet
+      }
+    }
+    def restore(from: File): Unit = {
+      val deadline = 30.seconds.fromNow
+      while (!OpenIvmStateSync.allBackupStatesIdleForTesting && deadline.hasTimeLeft()) Thread.sleep(20L)
+      OpenIvmStateSync.allBackupStatesIdleForTesting shouldBe true
+      OpenIvmRocksDBRegistry.closeAll()
+      deleteDir(new File(warehouseDir, "_openivm"))
+      OpenIvmStateSync.resetForTesting()
+      OpenIvmStateSync.setStateSyncUriHookForTesting(_ => Some(from.toURI.toString))
+      try OpenIvmStateSync.maybeRestore(spark)
+      finally OpenIvmStateSync.setStateSyncUriHookForTesting(null)
+    }
+
+    spark.sql(s"CREATE TABLE $events USING DELTA AS SELECT 1 AS id")
+    spark.sql(s"CREATE TABLE $labels USING DELTA AS SELECT 1 AS id, 'old' AS label")
+    spark.sql(s"CREATE TABLE $other USING DELTA AS SELECT * FROM VALUES (1, 'x'), (2, 'y'), (3, 'z') AS t(id,code)")
+    val first = start()
+    val (old, oldHead) =
+      try {
+        first.processAllAvailable()
+        val initial = segments()
+        spark.sql(s"INSERT INTO $labels VALUES (2, 'append')")
+        spark.sql(s"INSERT INTO $events VALUES (2)")
+        first.processAllAvailable()
+        val prior = segments()
+        (prior -- initial).size shouldBe 1
+        spark.sql(s"INSERT OVERWRITE TABLE $labels VALUES (3, 'reset')")
+        val captured = new AtomicBoolean(false)
+        val conf     = spark.sessionState.newHadoopConf()
+        val source   = new Path(remote.toURI)
+        val fs       = source.getFileSystem(conf)
+        // Save the actual committed archive while the lookup still has its previous checkpoint.
+        OpenIvmStateSync.setAfterSnapshotCommitHookForTesting { () =>
+          val inBatch = spark.sparkContext.getLocalProperty("sql.streaming.queryId") == first.id.toString
+          if (inBatch && captured.compareAndSet(false, true))
+            require(FileUtil.copy(fs, source, fs, new Path(image.toURI), false, conf), "Could not save lookup backup")
+        }
+        spark.sql(s"INSERT INTO $events VALUES (3)")
+        first.processAllAvailable()
+        captured.get() shouldBe true
+        prior -> (prior -- initial).head
+      } finally {
+        OpenIvmStateSync.setAfterSnapshotCommitHookForTesting(null)
+        first.stop()
+      }
+    val published = segments()
+    (old intersect published).size shouldBe 1
+    (old -- published).size shouldBe 2
+    (published -- old).size shouldBe 1
+
+    val leaked = Seq(false, true).map { partial =>
+      restore(image)
+      segments() shouldBe (old ++ published)
+      // Once the superseded head is gone, following its link can no longer find the parent.
+      if (partial) RetainedDeltaRows.discard(spark, owner, oldHead)
+      val resumed = start()
+      try {
+        resumed.id shouldBe first.id
+        spark.sql(s"INSERT INTO $events VALUES (1), (2), (3)")
+        resumed.processAllAvailable()
+      } finally resumed.stop()
+      val local = segments()
+      restore(remote)
+      val restored = segments()
+      published.subsetOf(local) shouldBe true
+      published.subsetOf(restored) shouldBe true
+      (local -- published).size -> (restored -- published).size
+    }
+    val expected = spark.sql(
+      """SELECT * FROM VALUES (1,'old','x'), (2,'append','y'),
+        |(3,'reset','z'), (3,'reset','z'), (3,'reset','z')""".stripMargin
+    )
+    val actual = spark.table(target)
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+    leaked shouldBe Seq(0 -> 0, 0 -> 0)
   }
 }

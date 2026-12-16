@@ -25,6 +25,16 @@ class StreamingDeltaLookupSpec extends AnyFunSpec with StreamingSqlTestSupport {
     }
   }
 
+  private def lookupCut(target: String): Path = {
+    val owned = StreamingTableMetadata.resolveDeltaTarget(spark, Seq(target), requireTableIdMarker = true)
+    val dir   = StreamingTableMetadata.definitionPath(owned).getParent
+    val fs    = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.listStatus(dir).map(_.getPath).filter(_.getName.startsWith("lookup-")).toSeq match {
+      case Seq(single) => single
+      case _           => fail("Expected one retained lookup cut")
+    }
+  }
+
   it("binds top-level lookup fields by name but rejects reordered nested fields before emitting a stale row") {
     val events = "strlookup_nested_events"
     val labels = "strlookup_nested_labels"
@@ -134,6 +144,70 @@ class StreamingDeltaLookupSpec extends AnyFunSpec with StreamingSqlTestSupport {
     }
   }
 
+  it("rolls back a lookup reset interrupted before the cut without retiring the published ancestors") {
+    val events = "strlookup_rollback_events"
+    val labels = "strlookup_rollback_labels"
+    val target = "strlookup_rollback_out"
+    val owner  = RetainedDeltaRows.streamOwner(StreamingTableMetadata.canonicalIdentity(spark, Seq(target)))
+    val uri    = new File(scratchPath("lookup-rollback")).toURI.toString
+    val armed  = new AtomicBoolean(false)
+    OpenIvmStateSync.setStateSyncUriHookForTesting(_ => Some(uri))
+    OpenIvmStateSync.setBackupPassHookForTesting { (_, session, _) =>
+      if (session.sparkContext.getLocalProperty("streaming.sql.batchId") != null && armed.compareAndSet(true, false))
+        throw new IOException("interrupted reset before lookup publication")
+    }
+    try {
+      createDeltaSource(events, "id INT")
+      createDeltaSource(labels, "id INT, label STRING")
+      insertRows(events, "(1)")
+      insertRows(labels, "(1, 'base')")
+      val sql =
+        s"""CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS
+           |SELECT e.id, d.label FROM STREAM($events) e JOIN $labels $retained d ON e.id=d.id""".stripMargin
+      val first = createStreamingSqlToCompletion(sql)
+      insertRows(labels, "(2, 'append')")
+      insertRows(events, "(2)")
+      createStreamingSqlToCompletion(sql)
+      val file   = lookupCut(target)
+      val fs     = file.getFileSystem(spark.sessionState.newHadoopConf())
+      val before = StreamingTableMetadata.readText(fs, file)
+      val cut    = before.split("\n", -1)
+      val prior  = Head(cut(3), cut(4).toLong, cut(5))
+      val live   = segments(owner)
+      def staged: Set[String] = {
+        val db = OpenIvmRocksDBRegistry.getOrOpen(spark, RetainedDeltaRows.statePath(spark, owner), Seq.empty)
+        db.withSession {
+          db.prefixScan("default", RocksDBCodec.utf8(s"accepted_input:stream-staged:${cut(0)}:"))
+            .map { case (_, id) => RocksDBCodec.fromUtf8(id) }
+            .toSet
+        }
+      }
+      live.size shouldBe 2
+      staged shouldBe empty
+      spark.sql(s"INSERT OVERWRITE TABLE $labels VALUES (3, 'reset')").collect()
+      insertRows(events, "(1), (2), (3)")
+      armed.set(true)
+      val failure = intercept[Exception](createStreamingSqlToCompletion(sql))
+      withClue(failure.getMessage) { armed.get() shouldBe false }
+      StreamingTableMetadata.readText(fs, file) shouldBe before
+      val pending = staged
+      val all     = segments(owner)
+      (all -- live).size shouldBe 1
+      RetainedDeltaRows.reclaimLookup(spark, owner, cut(0), Some(prior)) shouldBe true
+      segments(owner) shouldBe live
+      staged shouldBe empty
+      val restored = RetainedDeltaRows.read(spark, owner, prior, cut(0), "rollback", spark.table(labels).schema)
+      assertFramesBagEqual(restored, spark.sql("SELECT * FROM VALUES (1, 'base'), (2, 'append')"))
+      createStreamingSqlToCompletion(sql).status.queryId shouldBe first.status.queryId
+      assertBagEqual(target, "SELECT * FROM VALUES (1, 'base'), (2, 'append'), (3, 'reset')")
+      (segments(owner) intersect live) shouldBe empty
+      withClue("Unprotected segments in the reset backup: ") { (all -- pending).size shouldBe 0 }
+    } finally {
+      OpenIvmStateSync.setBackupPassHookForTesting(null)
+      OpenIvmStateSync.setStateSyncUriHookForTesting(null)
+    }
+  }
+
   it("recovers a published lookup cut whose head and parent were still staged at interruption") {
     val events = "strlookup_cut_events"
     val labels = "strlookup_cut_labels"
@@ -148,14 +222,10 @@ class StreamingDeltaLookupSpec extends AnyFunSpec with StreamingSqlTestSupport {
     createStreamingSqlToCompletion(sql)
     val owned = StreamingTableMetadata.resolveDeltaTarget(spark, Seq(target), requireTableIdMarker = true)
     val owner = RetainedDeltaRows.streamOwner(owned.identity)
-    val dir   = StreamingTableMetadata.definitionPath(owned).getParent
-    val fs    = dir.getFileSystem(spark.sessionState.newHadoopConf())
-    val file = fs.listStatus(dir).map(_.getPath).filter(_.getName.startsWith("lookup-")).toSeq match {
-      case Seq(single) => single
-      case _           => fail("Expected one retained lookup cut")
-    }
-    val cut  = StreamingTableMetadata.readText(fs, file).split("\n", -1)
-    val base = Head(cut(3), cut(4).toLong, cut(5))
+    val file  = lookupCut(target)
+    val fs    = file.getFileSystem(spark.sessionState.newHadoopConf())
+    val cut   = StreamingTableMetadata.readText(fs, file).split("\n", -1)
+    val base  = Head(cut(3), cut(4).toLong, cut(5))
     def append(id: Int, parent: Head): Head =
       RetainedDeltaRows.append(
         spark.table(labels).where(s"id=$id"),

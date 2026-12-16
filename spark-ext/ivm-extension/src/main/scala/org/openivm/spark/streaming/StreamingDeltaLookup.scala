@@ -141,10 +141,13 @@ private[streaming] object StreamingDeltaLookup {
           StreamingTableErrors.invalid(s"Invalid retained lookup version for ${lookup.path}")
         RetainedDeltaRows.verify(spark, view, cut.head, identity)
       }
-      if (RetainedDeltaRows.reclaimLookup(spark, view, identity, durable.map(_.head)))
-        OpenIvmStateSync.backupNow(spark)
+      reclaim(durable)
       durable
     }
+
+    private def reclaim(published: Option[Cut]): Unit =
+      if (RetainedDeltaRows.reclaimLookup(spark, view, identity, published.map(_.head)))
+        OpenIvmStateSync.backupNow(spark)
 
     private def append(rows: DataFrame, version: Long, parent: Option[Head]): Head = {
       val clipped = projection.select(rows)
@@ -157,15 +160,19 @@ private[streaming] object StreamingDeltaLookup {
       RetainedDeltaRows.append(clipped, view, identity, version, parent)
     }
 
-    private def publish(previous: Option[Cut], next: Cut): Unit = {
+    private def publish(previous: Option[Cut], next: Cut, superseded: Option[Head] = None): Unit = {
       val staged = previous.forall(_.head != next.head)
       // A failed close or rename may already have published the new head. Propagate
       // the failure and reload the durable cut before any retry can discard a segment.
       reload = true
+      superseded.foreach(head => RetainedDeltaRows.stageLookupReset(spark, view, identity, head))
       if (staged) OpenIvmStateSync.backupNow(spark)
       if (previous.isEmpty) StreamingTableMetadata.writeNewAtomically(fs, file, encode(next))
       else StreamingTableMetadata.writeReplacingAtomically(spark, file, encode(next))
-      if (staged) RetainedDeltaRows.committedLookup(spark, view, identity, next.head)
+      // Replacement verifies the durable bytes before returning. A restored pre-cut backup
+      // goes through the same reachability check in recover, using whichever cut was published.
+      if (superseded.nonEmpty) reclaim(Some(next))
+      else if (staged) RetainedDeltaRows.committedLookup(spark, view, identity, next.head)
       reload = false
     }
 
@@ -198,7 +205,7 @@ private[streaming] object StreamingDeltaLookup {
       if ((current.query.nonEmpty && query != current.query) || batch < current.batch || end < current.head.version)
         StreamingTableErrors.invalid(s"Cannot rewind a retained Delta lookup for ${lookup.path}")
       if (batch > current.batch) {
-        var retired = Option.empty[Head]
+        var superseded = Option.empty[Head]
         val head =
           if (end == current.head.version) current.head
           else {
@@ -215,14 +222,13 @@ private[streaming] object StreamingDeltaLookup {
               case None => append(accepted, end, Some(current.head))
               case Some(reset) =>
                 val baseline = lookup.snapshotAt(reset.version)
-                retired = Some(current.head)
+                superseded = Some(current.head)
                 append(baseline.unionByName(accepted), end, None)
             }
           }
         val next = Cut(query, batch, head)
-        publish(Some(current), next)
+        publish(Some(current), next, superseded)
         current = next
-        retired.foreach(old => RetainedDeltaRows.retireChain(spark, view, identity, old))
       }
       val proof   = "openivm_stream_lookup_v1:" + sha256(s"$identity:$query:$batch:${current.head.digest}")
       val clipped = RetainedDeltaRows.read(spark, view, current.head, identity, proof, storedSchema)
