@@ -1,9 +1,9 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp}
+import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
 
@@ -28,7 +28,7 @@ private[commands] object ClockedCdf {
     def refreshType: Int
     def refreshTypeName: String
     def unchanged(previous: Instant): Boolean = false
-    def changes(input: Inputs): Option[Update]
+    def changes(input: Inputs): Option[Result]
   }
 
   final case class Inputs(
@@ -101,8 +101,42 @@ private[commands] object ClockedCdf {
   sealed trait Result
   case object Unchanged                                                                         extends Result
   final case class Update(step: String, write: () => Unit, uniformClock: Option[String] = None) extends Result
+  final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
+      extends Result
+
+  // A range program must always advance a verified generation. Seeding it
+  // from current source rows is only allowed at CREATE or a new baseline.
+  private final case class RangeGroups(frozen: LogicalPlan) extends Plan {
+    val reason          = "range_input_groups"
+    val refreshType     = RefreshTypeCode.GroupRecompute
+    val refreshTypeName = "GROUP_RECOMPUTE"
+    def changes(input: Inputs): Option[Result] = for {
+      previous <- input.meta.properties.get(RangeAggregateState.Property)
+      update <- RangeAggregateState.attempt(
+        input.spark,
+        input.meta.location,
+        frozen,
+        input.pinned,
+        Some(previous),
+        input.batches
+      )
+    } yield RangeUpdate(input.pinned, update)
+  }
+
+  private def ranges(spark: SparkSession, analyzed: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
+    if (!RangeAggregateState.candidate(analyzed)) None
+    else
+      Try {
+        val clock     = Literal.create(java.sql.Timestamp.from(now), TimestampType)
+        val frozen    = analyzed.transformAllExpressions { case _: CurrentTimestamp => clock }
+        val schemas   = sources.map(name => name -> spark.table(name).schema).toMap
+        val snapshots = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, frozen)
+        RangeAggregateState.analyze(spark, snapshots, frozen).map(_ => RangeGroups(frozen))
+      }.toOption.flatten
 
   final case class Program(plan: Plan, now: Instant, signature: String) {
+    def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
+
     def classification: MvCommandHelper.EffectiveClassification =
       MvCommandHelper.EffectiveClassification(
         plan.refreshTypeName,
@@ -243,6 +277,7 @@ private[commands] object ClockedCdf {
       .orElse(ClockedLookupWindows.plan(spark, analyzed, sources, now))
       .orElse(CalendarSpan.plan(spark, analyzed, now))
       .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now))
+      .orElse(ranges(spark, analyzed, sources, now))
       .filter { p =>
         p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&
         MvDeterminism.varyingExpressions(p.frozen).isEmpty &&

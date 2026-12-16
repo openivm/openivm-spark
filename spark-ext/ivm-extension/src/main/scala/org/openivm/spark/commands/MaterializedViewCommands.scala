@@ -4252,6 +4252,10 @@ case class CreateMaterializedViewCommand(
             )
           CdfCreateSnapshots.verifyRecovered(spark, recovered, qualNames)
           require(recovered.contains(ClockedCdf.Property) == clocked.isDefined, "CREATE clock proof changed")
+          require(
+            !clocked.exists(_.usesRanges) || recovered.contains(RangeAggregateState.Property),
+            "Cannot recover a range aggregate without its group state"
+          )
           clocked.foreach(_.previous(recovered))
           recovered
         case None =>
@@ -4519,9 +4523,10 @@ case class CreateMaterializedViewCommand(
                   initialQuery = s"SELECT * FROM `$temp`"
                 }
                 if (groupedInitial.isEmpty) cdfCreateSnapshots.foreach { snapshots =>
-                  val temp = "openivm_cdf_initial_" + UUID.randomUUID().toString.replace("-", "")
+                  val temp        = "openivm_cdf_initial_" + UUID.randomUUID().toString.replace("-", "")
+                  val rangeGroups = clocked.exists(_.usesRanges)
                   if (
-                    !forceFull && effectiveRefreshType == RefreshTypeCode.FullRefresh &&
+                    !forceFull && (effectiveRefreshType == RefreshTypeCode.FullRefresh || rangeGroups) &&
                     pinBinding.resolvedPins.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(viewBodySql) &&
                     RangeAggregateState.candidate(initialCountPlan)
                   ) {
@@ -4529,6 +4534,7 @@ case class CreateMaterializedViewCommand(
                       RangeAggregateState.attempt(spark, dataLocation, initialCountPlan, snapshots, None, Nil)
                     }
                   }
+                  require(!rangeGroups || rangeBaseline.nonEmpty, "Could not seed range groups")
                   val initial = rangeBaseline.map(_.rows).getOrElse(snapshots.initialRows(spark, initialCountPlan))
                   // Apply the refresh transforms to the same pinned inputs on first load, too.
                   val grouped =
@@ -7622,9 +7628,10 @@ case class RefreshMaterializedViewCommand(
             lockedUpstreams.size == meta.sourceTables.distinct.size && StatementClockProjection.candidate(
               fullRefreshPlan
             )
-          val checkSet   = canSeed && RollingSetAppend.candidate(spark, fullRefreshPlan)
-          val checkRange = canSeed && meta.properties.contains(RangeAggregateState.Property)
-          val forcedCdf  = forcedFull && propagation.mode == ChangeFeedMode.Cdf
+          val checkSet = canSeed && RollingSetAppend.candidate(spark, fullRefreshPlan)
+          val checkRange =
+            (canSeed && meta.properties.contains(RangeAggregateState.Property)) || clockedProgram.exists(_.usesRanges)
+          val forcedCdf = forcedFull && propagation.mode == ChangeFeedMode.Cdf
           val baseline =
             if (clocked || initializingPolicy || snapshotBoundRecompute || forcedCdf)
               Some(
@@ -7653,6 +7660,7 @@ case class RefreshMaterializedViewCommand(
                 RangeAggregateState.attempt(spark, meta.location, fullRefreshPlan, pinned.capture, None, Nil)
               }
             }
+          require(!clockedProgram.exists(_.usesRanges) || rangeRebaseline.nonEmpty, "Could not reseed range groups")
           policyBaselineProperties = baseline.map(_.properties).getOrElse {
             if (forcedFull && propagation.requiresDmlInterception)
               MvMetadata.changeWatermarkProperties(changeBatches.collect { case b: StagingChangeBatch =>
@@ -7969,6 +7977,33 @@ case class RefreshMaterializedViewCommand(
         } finally rangeRebaseline.foreach(_.discardIfUnpublished(meta))
         Seq.empty
       }
+      def publishRanges(
+          pinned: CdfCreateSnapshots.Captured,
+          update: RangeAggregateState.Prepared,
+          state: Map[String, String]
+      ): Seq[Row] =
+        try {
+          val result = applyBoundedCdf(
+            cdfChangeBatches,
+            "range_input_groups_apply",
+            state.updated(RangeAggregateState.Property, update.stamp)
+          ) {
+            pinned.verify(spark)
+            update.rows.write
+              .format("delta")
+              .mode("overwrite")
+              .option("replaceWhere", "true")
+              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+              .save(meta.location)
+          }
+          update.committed()
+          result
+        } catch {
+          case NonFatal(e) =>
+            update.discardIfUnpublished(meta)
+            throw e
+        }
+
       if (clocked && !initializingPolicy) {
         def writeSlice(slice: ClockedCdf.KeySlice): Boolean =
           profile.timeStep("clocked_slice_keys") {
@@ -8023,6 +8058,8 @@ case class RefreshMaterializedViewCommand(
           case Some(update: ClockedCdf.Update) =>
             rewrittenClock = update.uniformClock
             return applyBoundedCdf(cdfChangeBatches, update.step, clockedProgram.get.state)(update.write())
+          case Some(ClockedCdf.RangeUpdate(pinned, update)) =>
+            return publishRanges(pinned, update, clockedProgram.get.state)
           case None => return executeFull("clocked_cdf_plan_unavailable")
         }
       }
@@ -8080,30 +8117,7 @@ case class RefreshMaterializedViewCommand(
             cdfChangeBatches
           )
         }
-        if (pending.nonEmpty) {
-          val update = pending.get
-          try {
-            val result = applyBoundedCdf(
-              cdfChangeBatches,
-              "range_input_groups_apply",
-              Map(RangeAggregateState.Property -> update.stamp)
-            ) {
-              pinned.verify(spark)
-              update.rows.write
-                .format("delta")
-                .mode("overwrite")
-                .option("replaceWhere", "true")
-                .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-                .save(meta.location)
-            }
-            update.committed()
-            return result
-          } catch {
-            case NonFatal(e) =>
-              update.discardIfUnpublished(meta)
-              throw e
-          }
-        }
+        if (pending.nonEmpty) return publishRanges(pinned, pending.get, Map.empty)
       }
       if (
         forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh ||
