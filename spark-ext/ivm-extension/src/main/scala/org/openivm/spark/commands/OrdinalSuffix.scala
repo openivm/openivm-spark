@@ -31,12 +31,6 @@ private[commands] final case class OrdinalSuffix(
 ) {
   import DistinctPresence.quote
 
-  def joinedSuffix: Boolean = clock.isEmpty && unnumbered.exists(_.isInstanceOf[Join])
-
-  def directSuffix: Boolean = clock.isEmpty && !unnumbered.exists {
-    case _: Aggregate | _: Join => true; case _ => false
-  }
-
   private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit =
     rows.write
       .format("delta")
@@ -63,7 +57,7 @@ private[commands] final case class OrdinalSuffix(
     require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
     def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
       val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
-      val suffix   = if (joinedSuffix) CompactCdfWrite.forRankedSuffix(combined) else combined
+      val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
       suffix.withColumn(
         rank,
         (row_number()
@@ -88,7 +82,7 @@ private[commands] final case class OrdinalSuffix(
     // A changed dimension may feed many owners. Only compact the key
     // lookup when all its inputs fit. Keep payload joins distributed.
     val probe =
-      if ((joinedSuffix || directSuffix) && repairGroups.isEmpty) CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
+      if (clock.isEmpty && repairGroups.isEmpty) CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
       else keys
     probe.persist()
     try {
@@ -100,7 +94,7 @@ private[commands] final case class OrdinalSuffix(
       } else Some(None)
       prefix.foreach { first =>
         val prior  = StatementClockProjection.previousRows(input.spark, input.meta)
-        val local  = input.spark.sparkContext.isLocal && (joinedSuffix || directSuffix || repairGroups.nonEmpty)
+        val local  = input.spark.sparkContext.isLocal && (clock.isEmpty || repairGroups.nonEmpty)
         val target = if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
         val old    = if (hasConstant) target.where(col(quote(rank)) > 0) else target
         val before = first.fold(lit(false))(v => key.isNull || key < lit(v))

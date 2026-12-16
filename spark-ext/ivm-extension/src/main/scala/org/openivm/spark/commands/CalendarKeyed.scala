@@ -531,11 +531,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       // Owner discovery and payload repair read the same lookup snapshots.
       // Bound the key probe separately so payload joins keep their parallelism.
       val localLookup =
-        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.exists(o =>
-          o.clock.isDefined || o.joinedSuffix
-        ) || groupedLookup)
+        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup)
       val reuseLookups =
-        (spark.sparkContext.isLocal && (numberedHistory || ordinal.exists(_.directSuffix))) || frozen.exists {
+        (spark.sparkContext.isLocal && (numberedHistory || ordinal.exists(_.clock.isEmpty))) || frozen.exists {
           case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
           case _       => false
         }

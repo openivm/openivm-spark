@@ -647,7 +647,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     plan match {
       case union: Union
           if union.children.size == 2 && !union.children.head.exists(_.isInstanceOf[Join]) &&
-            union.children.last.exists(_.isInstanceOf[Join]) =>
+            union.children.last.exists {
+              case _: Join | _: Aggregate | _: Distinct => true
+              case _                                    => false
+            } =>
         ()
       case _ => return rows
     }
@@ -662,7 +665,16 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           (!ranked && j.right.exists(_.isInstanceOf[Join])) ||
           ExtractEquiJoinKeys.unapply(j).isEmpty ||
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
-        case a: Aggregate if ranked => !exactGroup(a, countFlags = true)
+        case _: Union if !ranked    => false
+        case d: Distinct if !ranked => !d.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
+        case a: Aggregate if exactGroup(a, countFlags = true) => false
+        // The global ranking can pack the lookups *above* a grouped source
+        // without changing how Spark reduces its metrics, including averages.
+        case a: Aggregate =>
+          ranked || a.groupingExpressions.isEmpty || !bounded(a) || a.child.exists {
+            case _: Aggregate | _: Distinct | _: Join => true
+            case _                                    => false
+          }
         case w: Window =>
           !bounded(w) || w.partitionSpec.isEmpty || !w.windowExpressions.forall {
             case Alias(WindowExpression(_: RowNumber, _), _) => true
@@ -678,9 +690,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     if (scanBytes(plan).forall(_ > budget)) return rows
     RefreshProfile.timeActiveStep("ordinal_compact_joins") {
       val packed = plan.transformUp {
-        case j: Join      => j.copy(left = single(j.left), right = single(j.right))
-        case a: Aggregate => a.copy(child = single(a.child))
-        case win: Window  => win.copy(child = single(win.child))
+        case j: Join                                          => j.copy(left = single(j.left), right = single(j.right))
+        case a: Aggregate if exactGroup(a, countFlags = true) => a.copy(child = single(a.child))
+        case d: Distinct                                      => d.copy(child = single(d.child))
+        case win: Window                                      => win.copy(child = single(win.child))
       }
       StreamingDatasetAccess.ofRows(spark, single(packed))
     }

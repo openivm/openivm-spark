@@ -376,4 +376,21 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     val inexact = query(s"CAST(($flag) AS DOUBLE)")
     (CompactCdfWrite.forRankedSuffix(inexact) eq inexact) shouldBe true
   }
+
+  it("packs lookups after a grouped average while preserving how the input is reduced before ranking") {
+    import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Repartition}
+
+    sql("CREATE TABLE rank_means(k INT, v DOUBLE) USING DELTA")
+    sql("INSERT INTO rank_means VALUES (1,0.1),(1,0.2),(2,0.4),(NULL,0.8)")
+    val rows = sql("""SELECT k,v FROM rank_means WHERE k=2
+                     |UNION ALL
+                     |SELECT g.k,g.v FROM (SELECT k,AVG(v) AS v FROM rank_means GROUP BY k) g
+                     |LEFT JOIN rank_means d ON g.k <=> d.k""".stripMargin)
+    val packed   = CompactCdfWrite.forRankedSuffix(rows)
+    val measured = DeltaTableVersion.deltaLogOption(spark, "rank_means").get.update().checksumOpt.isDefined
+    (packed eq rows) shouldBe !measured
+    val plan = packed.queryExecution.analyzed
+    plan.collect { case a: Aggregate => a.child.exists(_.isInstanceOf[Repartition]) } shouldBe Seq(false)
+    packed.collect().toSeq should contain theSameElementsAs rows.collect().toSeq
+  }
 }

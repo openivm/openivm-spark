@@ -707,4 +707,24 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .scanAll(spark)
       .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
   }
+
+  it("repairs grouped union rankings when an old maximum moves between keys") {
+    sql("CREATE TABLE rank_observed(k STRING, n INT) USING DELTA")
+    sql("CREATE TABLE rank_assigned(k STRING, n INT) USING DELTA")
+    sql("INSERT INTO rank_observed VALUES ('a',1),('b',2),('b',5),(NULL,4)")
+    sql("INSERT INTO rank_assigned VALUES ('b',3),('c',1),(NULL,1)")
+    val q = """WITH entries AS (
+              |  SELECT k,n FROM rank_observed UNION ALL SELECT k,n FROM rank_assigned)
+              |SELECT ROW_NUMBER() OVER (ORDER BY k) AS pos,k,MAX(n) AS last_seen,COUNT(*) AS sightings
+              |FROM entries GROUP BY k""".stripMargin
+    val mv = "ranked_entries"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    sql("UPDATE rank_observed SET k='d' WHERE n=5 OR k IS NULL")
+    sql("DELETE FROM rank_assigned WHERE k='c'")
+    refreshMv(mv)
+    assertMvCorrect(mv, q)
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_scope_keys") shouldBe true
+  }
 }
