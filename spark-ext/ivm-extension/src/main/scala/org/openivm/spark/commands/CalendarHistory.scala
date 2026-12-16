@@ -61,7 +61,80 @@ private[commands] object CalendarHistory extends PredicateHelper {
       slice: Slice,
       output: Axes
   )
-  private def refs(n: LogicalPlan): Set[Long] = n.collect { case r: CTERelationRef => r.cteId }.toSet
+  // Count each reference, including repeated uses within one UNION. The
+  // analyzer orders definitions before their users. Walk both ways on this
+  // small graph instead of expanding a potentially exponential inline plan.
+  private def references(p: LogicalPlan): Seq[Long] = p.collect { case r: CTERelationRef => r.cteId }
+
+  private def sharedDefinitions(tree: WithCTE): Set[Long] = {
+    val graph  = tree.cteDefs.map(d => d.id -> references(d.child))
+    val output = references(tree.plan)
+    val shared =
+      (graph.flatMap(_._2) ++ output).groupBy(identity).collect { case (id, uses) if uses.size > 1 => id }.toSet
+    val cached = mutable.Set.empty[Long]
+    def best(): Option[Long] = {
+      val uses  = mutable.Map.empty[Long, BigInt].withDefaultValue(0)
+      val sizes = mutable.Map.empty[Long, BigInt].withDefaultValue(0)
+      output.foreach(id => uses(id) += 1)
+      graph.reverseIterator.foreach { case (id, children) =>
+        val copies = if (cached(id)) BigInt(1) else uses(id)
+        children.foreach(child => uses(child) += copies)
+      }
+      graph.foreach { case (id, children) => sizes(id) = 1 + children.filterNot(cached).map(sizes).sum }
+      // Require savings of at least one full copy of the definition graph.
+      // Recompute after each cut so overlapping subtrees do not count twice.
+      shared.iterator
+        .filterNot(cached)
+        .map(id => (sizes(id) * (uses(id) - 1), id))
+        .filter(_._1 >= graph.size)
+        .toList
+        .sorted
+        .lastOption
+        .map(_._2)
+    }
+    var next = best()
+    while (next.nonEmpty) {
+      cached += next.get
+      next = best()
+    }
+    cached.toSet
+  }
+
+  // The clock and input versions are frozen and find() rejects volatile
+  // expressions. Share only the scoped replacement, never the key discovery
+  // queries which deliberately compare two different versions.
+  private[commands] final class ScopedHistory(spark: SparkSession) {
+    private val staged = mutable.ArrayBuffer.empty[org.apache.spark.rdd.RDD[org.apache.spark.sql.catalyst.InternalRow]]
+    def withCleanup(write: => Unit): Unit = try write
+    finally staged.foreach(_.unpersist())
+
+    def rows(tree: WithCTE): DataFrame = {
+      val chosen = sharedDefinitions(tree)
+      def live(defs: Seq[CTERelationDef], body: LogicalPlan): DataFrame = {
+        val plan   = tree.copy(plan = body, cteDefs = defs)
+        val needed = closure(plan, refs(body))
+        StreamingDatasetAccess.ofRows(spark, plan.copy(cteDefs = defs.filter(d => needed(d.id))))
+      }
+      if (chosen.isEmpty) return StreamingDatasetAccess.ofRows(spark, tree)
+      val updated = tree.cteDefs.foldLeft(Vector.empty[CTERelationDef]) { (done, d) =>
+        if (!chosen(d.id)) done :+ d
+        else {
+          val input = live(done, d.child)
+          val rows =
+            input.queryExecution.toRdd.map(_.copy()).persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK)
+          staged += rows
+          val source = StreamingDatasetAccess.fromInternalRows(spark, rows, input.schema).queryExecution.analyzed
+          val cols = source.output.zip(d.output).map { case (a, out) =>
+            Alias(a, out.name)(exprId = out.exprId, qualifier = out.qualifier, explicitMetadata = Some(out.metadata))
+          }
+          done :+ d.copy(child = Project(cols, source))
+        }
+      }
+      live(updated, tree.plan)
+    }
+  }
+
+  private def refs(n: LogicalPlan): Set[Long] = references(n).toSet
   private def closure(withs: WithCTE, ids: Set[Long]): Set[Long] =
     withs.cteDefs.reverse.foldLeft(ids) { case (needed, c) => if (needed(c.id)) needed ++ refs(c.child) else needed }
 
@@ -437,7 +510,8 @@ private[commands] object CalendarHistory extends PredicateHelper {
         }
       }
 
-      val exempt = closure(root, proof.collapsed)
+      val sharing = new ScopedHistory(spark)
+      val exempt  = closure(root, proof.collapsed)
       def selected(test: (Expression, Expression, LogicalPlan) => LogicalPlan): DataFrame = {
         val tree = fresh.tree
         def restrict(node: LogicalPlan, keys: Axes): LogicalPlan = {
@@ -455,7 +529,7 @@ private[commands] object CalendarHistory extends PredicateHelper {
             case _ => c
           }
         }
-        rows(tree.copy(plan = restrict(tree.plan, proof.output), cteDefs = scoped))
+        sharing.rows(tree.copy(plan = restrict(tree.plan, proof.output), cteDefs = scoped))
       }
       def literals(filter: String): DataFrame = {
 
@@ -471,15 +545,16 @@ private[commands] object CalendarHistory extends PredicateHelper {
           )
         )
       }
-      input.replaceKeys(affected, literals, keepDistinct = true, alternatives = dates +: entities.toSeq) {
-        selected { (key, day, p) =>
-          val rel    = affected.select(spec.name, spec.date).queryExecution.analyzed
-          val fields = rel.output.map(a => Alias(a, a.name)())
-          val cond   = And(EqualNullSafe(key, fields.head.toAttribute), EqualNullSafe(day, fields.last.toAttribute))
-          Join(p, Project(fields, rel), LeftSemi, Some(cond), JoinHint.NONE)
+      sharing.withCleanup {
+        input.replaceKeys(affected, literals, keepDistinct = true, alternatives = dates +: entities.toSeq) {
+          selected { (key, day, p) =>
+            val rel    = affected.select(spec.name, spec.date).queryExecution.analyzed
+            val fields = rel.output.map(a => Alias(a, a.name)())
+            val cond   = And(EqualNullSafe(key, fields.head.toAttribute), EqualNullSafe(day, fields.last.toAttribute))
+            Join(p, Project(fields, rel), LeftSemi, Some(cond), JoinHint.NONE)
+          }
         }
       }
-
     }
   }
 }

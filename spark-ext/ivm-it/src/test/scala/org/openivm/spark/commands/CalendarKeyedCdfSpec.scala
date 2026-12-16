@@ -757,6 +757,37 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     checkNextDay("daily_cells", query, "ranked_aggregate_spine")
   }
 
+  it("shares repeated history inputs within one write and releases them on failure") {
+    val query = """WITH facts AS (
+      | SELECT * FROM VALUES (1, 10), (1, 10), (2, NULL), (NULL, 30) AS t(id, v)
+      |), summary AS (
+      | SELECT id, sum(v) AS n FROM facts GROUP BY id
+      |), twice AS (
+      | SELECT * FROM summary UNION ALL SELECT * FROM summary
+      |), result AS (
+      | SELECT * FROM twice UNION ALL SELECT * FROM twice
+      |)
+      |SELECT a.id, a.n, b.n AS other FROM result a LEFT JOIN summary b ON a.id <=> b.id""".stripMargin
+    val original = sql(query)
+    val tree     = original.queryExecution.analyzed.asInstanceOf[org.apache.spark.sql.catalyst.plans.logical.WithCTE]
+    val context  = spark.sparkContext
+    val before   = context.getPersistentRDDs.keySet
+    val expected = original.collect().toSeq
+    val sharing  = new CalendarHistory.ScopedHistory(spark)
+    val thrown = intercept[IllegalStateException] {
+      sharing.withCleanup {
+        val scoped = sharing.rows(tree)
+        val actual = scoped.collect().toSeq
+        assert(actual.diff(expected).isEmpty && expected.diff(actual).isEmpty)
+        assert(scoped.schema == original.schema)
+        assert(context.getPersistentRDDs.keySet.diff(before).nonEmpty)
+        throw new IllegalStateException("write failed")
+      }
+    }
+    thrown.getMessage shouldBe "write failed"
+    assert(context.getPersistentRDDs.keySet.diff(before).isEmpty)
+  }
+
   it("limits clock repairs to the changed reporting periods and follows cross-period candidates") {
     val mv = "timeline_result"
     sql("CREATE TABLE moments(subject STRING, day INT, stamp TIMESTAMP, metric INT, code INT) USING DELTA")
