@@ -43,9 +43,9 @@ object DeltaTableVersion {
   def latest(spark: SparkSession, tableNameOrPath: String): Long =
     current(spark, tableNameOrPath)._2
 
-  private def current(spark: SparkSession, name: String): (DeltaLog, Long) =
+  private def current(spark: SparkSession, name: String, known: Option[DeltaLog] = None): (DeltaLog, Long) =
     OpenIvmMetrics.time(LookupMetric) {
-      val log = deltaLogFor(spark, name)
+      val log = known.getOrElse(deltaLogFor(spark, name))
       log -> log.update().version
     }
 
@@ -56,9 +56,13 @@ object DeltaTableVersion {
   def latestOption(spark: SparkSession, tableNameOrPath: String): Option[Long] =
     currentOption(spark, tableNameOrPath).map(_._2)
 
-  private[common] def currentOption(spark: SparkSession, name: String): Option[(DeltaLog, Long)] =
+  private[common] def currentOption(
+      spark: SparkSession,
+      name: String,
+      known: Option[DeltaLog] = None
+  ): Option[(DeltaLog, Long)] =
     try {
-      val result = current(spark, name)
+      val result = current(spark, name, known)
       if (result._2 < 0L) None else Some(result)
     } catch {
       case NonFatal(_) => None
@@ -162,6 +166,35 @@ object DeltaTableVersion {
             relation.relation.asInstanceOf[HadoopFsRelation].location.isInstanceOf[TahoeFileIndex] =>
         relation.relation.asInstanceOf[HadoopFsRelation].location.asInstanceOf[TahoeFileIndex].deltaLog
     }
+
+  // Resolve ordinary qualified tables together. Never retain this result across
+  // a collection or validation boundary, where registrations can have changed.
+  private[spark] def catalogLogs(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] = {
+    if (names.size < 2) return Map.empty
+    val tables = names.distinct.flatMap { name =>
+      try {
+        val id = CatalystSqlParser.parseTableIdentifier(name)
+        if (!looksLikePath(name) && id.database.nonEmpty && id.catalog.isEmpty) Some(id -> name) else None
+      } catch { case NonFatal(_) => None }
+    }.toMap
+    val batches = tables.keys.toSeq.groupBy(_.database).values
+    batches
+      .filter(_.size > 1)
+      .flatMap { ids =>
+        try
+          spark.sessionState.catalog.getTablesByName(ids).flatMap { table =>
+            for {
+              name <- tables.get(table.identifier.copy(catalog = None))
+              if table.identifier.catalog.forall(_ == "spark_catalog") && table.provider
+                .exists(_.equalsIgnoreCase("delta"))
+              log = DeltaLog.forTable(spark, table)
+              if log.tableExists
+            } yield name -> log
+          }
+        catch { case NonFatal(_) => Nil }
+      }
+      .toMap
+  }
 
   private def looksLikePath(tableNameOrPath: String): Boolean =
     tableNameOrPath.startsWith("/") || tableNameOrPath.startsWith("file:") || tableNameOrPath.contains("/")

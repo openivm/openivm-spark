@@ -71,9 +71,10 @@ final class CdfChangePropagation extends ChangePropagation {
       onRead: (String, DeltaLog) => Unit = (_, _) => ()
   ): Seq[ChangeBatch] = {
     val effective = effectivePersistedVersions(spark, viewName, sources, persisted)
+    val logs      = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
     sources.distinct.flatMap { src =>
       val currentOpt = resolved.get(src).map(_.version).orElse {
-        DeltaTableVersion.currentOption(spark, src).map { case (log, version) =>
+        DeltaTableVersion.currentOption(spark, src, logs.get(src)).map { case (log, version) =>
           onRead(src, log)
           version
         }
