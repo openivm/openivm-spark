@@ -4,7 +4,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
@@ -41,12 +41,12 @@ object DeltaTableVersion {
    * target has no Delta transaction log.
    */
   def latest(spark: SparkSession, tableNameOrPath: String): Long =
-    current(spark, tableNameOrPath)._2
+    current(spark, tableNameOrPath)._2.version
 
-  private def current(spark: SparkSession, name: String, known: Option[DeltaLog] = None): (DeltaLog, Long) =
+  private def current(spark: SparkSession, name: String, known: Option[DeltaLog] = None): (DeltaLog, Snapshot) =
     OpenIvmMetrics.time(LookupMetric) {
       val log = known.getOrElse(deltaLogFor(spark, name))
-      log -> log.update().version
+      log -> log.update()
     }
 
   /**
@@ -62,8 +62,8 @@ object DeltaTableVersion {
       known: Option[DeltaLog] = None
   ): Option[(DeltaLog, Long)] =
     try {
-      val result = current(spark, name, known)
-      if (result._2 < 0L) None else Some(result)
+      val (log, snapshot) = current(spark, name, known)
+      if (snapshot.version < 0L) None else Some(log -> snapshot.version)
     } catch {
       case NonFatal(_) => None
     }
@@ -73,13 +73,16 @@ object DeltaTableVersion {
    * Mirrors the failure mode of the Delta history read it replaces: a target
    * without a transaction log is an error, not a `-1` version.
    */
-  def requireLatest(spark: SparkSession, tableNameOrPath: String): Long = {
-    val version = latest(spark, tableNameOrPath)
-    if (version < 0L)
+  def requireLatest(spark: SparkSession, tableNameOrPath: String): Long =
+    requireSnapshot(spark, tableNameOrPath).version
+
+  private[spark] def requireSnapshot(spark: SparkSession, tableNameOrPath: String): Snapshot = {
+    val snapshot = current(spark, tableNameOrPath)._2
+    if (snapshot.version < 0L)
       throw new IllegalStateException(
         s"$tableNameOrPath has no committed Delta version; expected a committed Delta table"
       )
-    version
+    snapshot
   }
 
   private[common] def deltaLogFor(spark: SparkSession, tableNameOrPath: String): DeltaLog =

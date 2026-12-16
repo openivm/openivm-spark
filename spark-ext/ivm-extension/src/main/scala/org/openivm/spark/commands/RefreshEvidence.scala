@@ -10,6 +10,7 @@ import scala.util.control.NonFatal
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Sample, View}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.openivm.spark.common.{
@@ -246,7 +247,7 @@ object RefreshEvidence extends Logging {
     RefreshPolicyTransition.publicSnapshot(
       spark,
       meta,
-      spark.table(view).schema,
+      spark.table(if (meta.name.catalog.isDefined) MvCommandHelper.sqlIdent(meta.name) else view).schema,
       PublicOutputNames.of(meta.properties),
       row.get("mv_version").asLong()
     )
@@ -278,10 +279,16 @@ object RefreshEvidence extends Logging {
     value.asBoolean()
   }
 
-  private def lookup(spark: SparkSession, view: String): MvMetadata =
+  private def lookup(spark: SparkSession, view: String): MvMetadata = {
+    val parser = spark.sessionState.sqlParser
+    val id = parser.parseMultipartIdentifier(view) match {
+      case Seq(catalog, database, table) => TableIdentifier(table, Some(database), Some(catalog))
+      case _                             => parser.parseTableIdentifier(view)
+    }
     MvCatalog
-      .lookupReadOnly(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
+      .lookupReadOnly(spark, id)
       .getOrElse(throw new IllegalArgumentException(s"$view is not a materialized view"))
+  }
 
   private def exact(capture: CdfCreateSnapshots.Captured): Seq[Source] =
     capture.sources.map(s => Source(s.name, Some(s.dataPath), Some(s.tableId), Some(s.version), s.tracked, "exact"))

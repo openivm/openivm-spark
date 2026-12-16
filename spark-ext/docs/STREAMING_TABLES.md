@@ -58,6 +58,9 @@ Even with an annotated static lookup, changing only a native driver's
 `skipChangeCommits` reuses its checkpoint. The approval report still shows
 the actual setting for each dispatch.
 
+Attach reader options to physical inputs or stored views, not to CTE
+references. For a lookup CTE, put the options inside its definition.
+
 Static lookups default to the current snapshot for new events. With skipping
 enabled, OpenIVM retains only the required lookup columns and safely filtered
 rows from the creation snapshot and accepted appends in RocksDB. The checkpoint

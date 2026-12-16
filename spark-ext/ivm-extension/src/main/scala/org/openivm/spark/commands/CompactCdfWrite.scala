@@ -10,7 +10,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   WindowExpression,
   SubqueryExpression
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -44,6 +44,19 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       input.exists {
         case v: View if v.isTempView || keyProbe => false
         case _: Distinct if keyProbe             => false
+        case a: Aggregate if keyProbe            =>
+          // A grouped owner lookup cannot expand its input. Only regroup
+          // order-independent values with an exact Spark representation.
+          a.groupingExpressions.isEmpty || !bounded(a) ||
+          !a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) ||
+          a.aggregateExpressions.exists(_.exists {
+            case e: AggregateExpression =>
+              e.aggregateFunction match {
+                case _: Count | _: Min | _: Max => !CdfNetChangeGrouping.lossless(e.dataType)
+                case _                          => true
+              }
+            case _ => false
+          })
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
@@ -74,11 +87,13 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   // A semi join can only discard keys. Bound all of its scans, including
   // repeated inputs. Leave the actual payload joins distributed.
   def forLookupKeys(rows: DataFrame): Option[DataFrame] = try {
-    compactBytes(rows, keyProbe = true).map { _ =>
+    val measured = ChangeFeedStatistics.sized(rows.sparkSession, rows)
+    compactBytes(measured, keyProbe = true).map { _ =>
       def single(child: LogicalPlan) = Repartition(1, shuffle = false, child)
-      val probes = rows.queryExecution.analyzed.transformUp {
-        case d: Distinct => d.copy(child = single(d.child))
-        case j: Join     => j.copy(left = single(j.left), right = single(j.right))
+      val probes = measured.queryExecution.analyzed.transformUp {
+        case d: Distinct  => d.copy(child = single(d.child))
+        case a: Aggregate => a.copy(child = single(a.child))
+        case j: Join      => j.copy(left = single(j.left), right = single(j.right))
       }
       StreamingDatasetAccess.ofRows(rows.sparkSession, probes)
     }
@@ -184,6 +199,68 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   }
 
+  // A filtered COUNT over a complete partition keeps at most one non-null
+  // match per left key. The join itself may fan out, so only bound the
+  // writers above the filter. Leave the join and the window distributed.
+  private def oneMatchPerKey(root: LogicalPlan): Boolean = {
+    import org.apache.spark.sql.catalyst.expressions.{
+      Alias,
+      IsNotNull,
+      SpecifiedWindowFrame,
+      UnboundedFollowing,
+      UnboundedPreceding
+    }
+    val join = root.collect { case j: Join => j } match {
+      case Seq(j)
+          if j.joinType == LeftOuter && j.expressions
+            .forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e)) =>
+        j
+      case _ => return false
+    }
+    if (
+      root.exists {
+        case _: Join  => false
+        case _: Union => true
+        case n        => !bounded(n)
+      }
+    ) return false
+    def path(node: LogicalPlan): List[LogicalPlan] = node match {
+      case _: Project | _: SubqueryAlias | _: Filter => node :: path(node.children.head)
+      case _                                         => List(node)
+    }
+    root.exists {
+      case Filter(test, child) =>
+        val toWindow = path(child)
+        toWindow.last match {
+          case w: Window if w.partitionSpec.nonEmpty =>
+            val toJoin = path(w.child)
+            val terms  = splitConjunctivePredicates(test)
+            val single = terms.flatMap(WindowRankOne.oneRankAttribute).flatMap(WindowRankOne.atWindow(_, toWindow))
+            val nonNull = terms
+              .collect { case IsNotNull(k: Attribute) => k }
+              .flatMap(WindowRankOne.atWindow(_, toWindow ::: toJoin))
+            (toJoin.last eq join) && w.partitionSpec.forall {
+              case a: Attribute => WindowRankOne.atWindow(a, toJoin).exists(join.left.outputSet.contains)
+              case _            => false
+            } && w.windowExpressions.exists {
+              case f @ Alias(WindowExpression(a: AggregateExpression, spec), _) if !a.isDistinct && a.filter.isEmpty =>
+                (a.aggregateFunction, spec.frameSpecification) match {
+                  case (
+                        Count(Seq(field: Attribute)),
+                        SpecifiedWindowFrame(_, UnboundedPreceding, UnboundedFollowing)
+                      ) =>
+                    single.exists(_.exprId == f.exprId) &&
+                    WindowRankOne.atWindow(field, toJoin).exists(k => nonNull.exists(_.exprId == k.exprId))
+                  case _ => false
+                }
+              case _ => false
+            }
+          case _ => false
+        }
+      case _ => false
+    }
+  }
+
   def apply(rows: DataFrame, compact: Option[(String, Long) => Unit] = None)(observe: Int => Unit): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
@@ -199,7 +276,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     ) return rows
     val root   = InlineCTE(alwaysInline = true)(plan)
     val ranked = compact.nonEmpty && root.exists(_.isInstanceOf[Window]) && rankedLookups(root)
-    if (!ranked && root.exists(n => !bounded(n))) return rows
+    if (!ranked && root.exists(n => !bounded(n)) && !oneMatchPerKey(root)) return rows
     val bytes = root.collectLeaves().foldLeft(BigInt(0)) { (sum, leaf) =>
       sum + sourceBytes(leaf).filter(_ >= 0L).getOrElse(return rows)
     }

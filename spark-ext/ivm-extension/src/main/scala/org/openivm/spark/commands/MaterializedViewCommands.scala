@@ -6999,9 +6999,14 @@ case class RefreshMaterializedViewCommand(
         profile.timeObservedStep("finalize_consume_frozen_sources") {
           consumeFrozenSourceDeltas()
         }
-        val dataVersion = profile.timeObservedStep("finalize_data_version") {
-          DeltaTableVersion.requireLatest(spark, cleanupMeta.location)
-        }
+        // The commit lookup already has the checksum. Never scan a table to report file counts.
+        val dataVersion = profile
+          .timeObservedStepWith("finalize_data_version", "") {
+            DeltaTableVersion.requireSnapshot(spark, cleanupMeta.location)
+          } { snapshot =>
+            snapshot.checksumOpt.fold("")(crc => s"target_files=${crc.numFiles};target_bytes=${crc.tableSizeBytes}")
+          }
+          .version
         if (policyChange.contains(RefreshPolicy.Full) && previous.refreshType == RefreshTypeCode.WindowPartition)
           WindowStateCatalog.retireDerivedState(spark, viewNameStr)
         runningWindowStateUpdate.foreach { update =>
@@ -8503,8 +8508,8 @@ case class RefreshMaterializedViewCommand(
           .filterNot { case (_, id) => locked.contains(id) }
       }
 
-      def bindInput(source: String, id: (String, String)): BoundedLeftJoinFact =
-        BoundedLeftJoinFact.capture(
+      def bindInput(source: String, id: (String, String)): BoundedLeftJoinFact = {
+        val fact = BoundedLeftJoinFact.capture(
           spark,
           meta,
           viewNameStr,
@@ -8512,8 +8517,12 @@ case class RefreshMaterializedViewCommand(
           id,
           changedInputs.get(source),
           cdfBatchVerdicts.get(source),
+          bindSnapshotFiles,
           projectionInputs.get(source)
         )
+        if (fact.filesBound) profile.appendStep("pinned_snapshot_files", "", 0L)
+        fact
+      }
 
       if (
         meta.refreshType == RefreshTypeCode.WindowPartition && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) &&
@@ -11198,7 +11207,16 @@ case class RefreshMaterializedViewCommand(
                       profile.appendStep("window_slice", "rejected=target_schema", 0L)
                       return false
                     }
-                    val predicate = profile.timeStep("window_slice_predicate") { hashedKeyPredicate(keys) }
+                    val predicate = profile.timeStep("window_slice_predicate") {
+                      val probe =
+                        if (keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
+                          CompactCdfWrite.forLookupKeys(keys).map { packed =>
+                            profile.appendStep("coalesced_window_keys", "", 0L)
+                            packed
+                          }
+                        else None
+                      hashedKeyPredicate(probe.getOrElse(keys))
+                    }
                     withPlanTimeBroadcastDisabled {
                       predicate match {
                         case Some(filter) =>
@@ -14382,7 +14400,10 @@ case class RefreshMaterializedViewCommand(
     val witnessName = metaName(meta.name)
     val previousWitness =
       if (interceptWitnessEnabled(spark)) StagingCatalog.completedRefreshWitness(spark, witnessName) else None
-    val witnessToken = previousWitness.map(_ => UUID.randomUUID().toString)
+    val sameCut = sourceLocal && newVersion == meta.lastVersion && changeBatches.isEmpty
+    val witnessToken = previousWitness
+      .filterNot(w => sameCut && meta.properties.get(StagingCatalog.CompletedRefreshTokenKey).contains(w.token))
+      .map(_ => UUID.randomUUID().toString)
     def recordWitness(): Unit = witnessToken.foreach(token =>
       StagingCatalog.recordCompletedRefresh(spark, witnessName, token, newVersion, previousWitness.get.tableId)
     )

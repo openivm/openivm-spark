@@ -147,7 +147,7 @@ private[parser] object StreamingQuerySql {
   )
 
   private val RelationContextStarts = Set("FROM", "JOIN", "LATERAL")
-  private val BatchMarker           = "openivm.batch.occurrence"
+  private val SourceMarker          = "openivm.source.occurrence"
   private val RelationContextStops = Set(
     "EXCEPT",
     "GROUP",
@@ -175,15 +175,8 @@ private[parser] object StreamingQuerySql {
         catch { case e: IllegalArgumentException => parseError(queryText, e.getMessage) }
       DeltaSourcePolicy.Declaration(name, policy)
     }
-    if (declarations.exists(_.identifier.size == 1) && tokens.count(_.keyword("WITH")) > options.size) {
-      // A CTE reference is not a catalog lookup, even if a different branch reads a table with the same name.
-      val scoped = CTESubstitution(parse(queryText, delegate, markBatch = true))
-      val physical = scoped.collectWithSubqueries {
-        case r: UnresolvedRelation if !r.isStreaming && r.options.containsKey(BatchMarker) => r.options.get(BatchMarker)
-      }
-      if (physical.distinct.size != options.size)
-        parseError(queryText, "Delta source options cannot be attached to a CTE reference")
-    }
+    if (declarations.exists(_.identifier.size == 1) && tokens.count(_.keyword("WITH")) > options.size)
+      parse(queryText, delegate)
     val edits = options.map { case (_, clause, _, _) => clause }
     applyEdits(queryText, edits) -> declarations
   }
@@ -208,7 +201,7 @@ private[parser] object StreamingQuerySql {
       }
     }
 
-  def parse(queryText: String, delegate: ParserInterface, markBatch: Boolean = false): LogicalPlan = {
+  def parse(queryText: String, delegate: ParserInterface): LogicalPlan = {
     val tokens            = tokenize(queryText)
     val tokenDepths       = depths(tokens)
     val existingNames     = tokens.iterator.filter(_.identifier).map(identifierText).map(lower).toSet
@@ -218,9 +211,8 @@ private[parser] object StreamingQuerySql {
     val edits             = mutable.ArrayBuffer.empty[TextEdit]
 
     staticOptions(queryText, tokens, tokenDepths, delegate).foreach { case (start, clause, name, options) =>
-      val marker     = freshMarker("s", existingNames, allocatedNames)
-      val properties = if (markBatch) Map(BatchMarker -> marker) else options
-      sourceBindings += SourceBinding(marker, name, properties, streaming = false)
+      val marker = freshMarker("s", existingNames, allocatedNames)
+      sourceBindings += SourceBinding(marker, name, options, streaming = false)
       edits += TextEdit(start, clause.end, quoted(marker))
     }
 
@@ -249,9 +241,25 @@ private[parser] object StreamingQuerySql {
     }
 
     ensureNonOverlapping(queryText, edits.toSeq)
-    val rewritten = applyEdits(queryText, edits.toSeq)
-    val parsed    = delegate.parseQuery(rewritten)
-    bindMarkers(queryText, parsed, sourceBindings.toSeq, watermarkBindings.toSeq)
+    val rewritten  = applyEdits(queryText, edits.toSeq)
+    val parsed     = delegate.parseQuery(rewritten)
+    val sources    = sourceBindings.toSeq
+    val watermarks = watermarkBindings.toSeq
+    val annotated = sources.collect {
+      case s if s.name.size == 1 && (!s.streaming || s.options.keys.exists(_.equalsIgnoreCase("changeFeedMode"))) =>
+        s.marker
+    }.toSet
+    if (annotated.nonEmpty && parsed.collectWithSubqueries { case _: UnresolvedWith => () }.nonEmpty) {
+      // Check each occurrence in Spark's lexical CTE scope before any standalone table/view expansion.
+      val marked = sources.map(s => s.copy(options = Map(SourceMarker -> s.marker), streaming = false))
+      val scoped = CTESubstitution(bindMarkers(queryText, parsed, marked, watermarks))
+      val physical = scoped.collectWithSubqueries {
+        case r: UnresolvedRelation if r.options.containsKey(SourceMarker) => r.options.get(SourceMarker)
+      }.toSet
+      if (!annotated.subsetOf(physical))
+        parseError(queryText, "Delta source options cannot be attached to a CTE reference")
+    }
+    bindMarkers(queryText, parsed, sources, watermarks)
   }
 
   private[parser] def isStreamingStatement(sqlText: String): Boolean =
