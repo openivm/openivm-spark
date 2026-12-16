@@ -314,8 +314,17 @@ object RefreshEvidence extends Logging {
   ): Unit = {
     val varying   = analyzed.toSeq.flatMap(MvDeterminism.varyingExpressions)
     val dependent = clock.dependent || analyzed.exists(EvaluationClock.dependsOn)
-    val binding   = if (dependent && clock.micros.isEmpty) EvaluationClock.Unbound else clock.binding
-    val node      = json.createObjectNode()
+    // A clock-aware incremental program binds its timestamp before the writer
+    // sees the plan. The committed view records that same instant across retries.
+    val micros =
+      if (dependent && clock == EvaluationClock.NotEvaluated)
+        ClockedCdf.recordedInstant(meta).map(DateTimeUtils.instantToMicros)
+      else clock.micros
+    val binding =
+      if (micros.nonEmpty) EvaluationClock.Bound
+      else if (dependent) EvaluationClock.Unbound
+      else clock.binding
+    val node = json.createObjectNode()
     node.put("v", Format)
     node.put("operation", operation)
     node.put("view", MvCommandHelper.metaName(meta.name))
@@ -341,7 +350,7 @@ object RefreshEvidence extends Logging {
       node.put("clock_dependent", dependent)
       node.put("nondeterministic", varying.exists(e => !MvDeterminism.isTimeDependent(e)) || analyzed.exists(sampled))
     }
-    clock.micros match {
+    micros match {
       case Some(micros) =>
         val value = node.putObject("evaluation_clock")
         value.put("micros", micros)

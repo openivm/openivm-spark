@@ -83,6 +83,30 @@ class RefreshEvidenceSpec extends IvmParitySpecBase("refresh-evidence") with Cdf
     RefreshEvidence.createRefreshId(spark, mv) shouldBe created.get("refresh_id").asText()
   }
 
+  it("replays the exact statement clock of strictly incremental ranked views") {
+    val src = "rev_rank_src"
+    val mv  = "rev_rank_mv"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10), (2, 20)")
+    sql(
+      s"""CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS
+         |WITH ranked AS (
+         |  SELECT k,v,row_number() OVER (PARTITION BY k ORDER BY v DESC) AS r FROM $src
+         |)
+         |SELECT k,v,current_timestamp() AS checked FROM ranked WHERE r=1""".stripMargin
+    )
+    val created = latest(mv)
+    sql(s"INSERT INTO $src VALUES (1, 30)")
+    refreshMv(mv)
+    val updated = latest(mv)
+    updated.get("outcome").asText() shouldBe "incremental_executed"
+    Seq(created, updated).foreach { row =>
+      row.get("clock_binding").asText() shouldBe EvaluationClock.Bound
+      assertReplays(mv, row)
+    }
+    clockMicros(updated) should be > clockMicros(created)
+  }
+
   it("records and replays the statement clock of declared FULL refreshes") {
     val src = "rev_clock_src"
     val mv  = "rev_clock_mv"

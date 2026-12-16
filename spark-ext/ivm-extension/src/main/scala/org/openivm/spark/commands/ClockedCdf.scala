@@ -17,6 +17,11 @@ import scala.util.Try
 private[commands] object ClockedCdf {
   val Property = "_ivm_clocked_cdf_v1"
 
+  private def readInstant(saved: String): Instant = Instant.parse(saved.takeWhile(_ != '|'))
+
+  def recordedInstant(meta: MvMetadata): Option[Instant] =
+    meta.properties.get(Property).flatMap(saved => Try(readInstant(saved)).toOption)
+
   trait Plan {
     def frozen: LogicalPlan
     def reason: String
@@ -101,7 +106,7 @@ private[commands] object ClockedCdf {
 
     def previous(properties: Map[String, String]): Instant = {
       val saved   = properties(Property)
-      val instant = Instant.parse(saved.takeWhile(_ != '|'))
+      val instant = readInstant(saved)
       require(saved == s"$instant|$signature", "Clocked CDF query or SQL settings changed")
       instant
     }
