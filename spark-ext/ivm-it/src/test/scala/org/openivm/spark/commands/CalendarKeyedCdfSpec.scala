@@ -532,6 +532,12 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     sql("DELETE FROM timed_items WHERE n=4")
     check(clockOnly = false)
     check(clockOnly = true)
+    // Exceed the raw collection budget with one repeated group and a
+    // second group beyond it. The bounded repair must still cover both.
+    sql(
+      "INSERT INTO timed_items SELECT IF(id=131073,'tail','head'),array(6),CAST(id AS INT) FROM range(131074)"
+    )
+    check(clockOnly = false)
     for (
       unsafe <- Seq(
         q.replace("n DESC", "current_timestamp(), n DESC"),

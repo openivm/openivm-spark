@@ -12649,9 +12649,21 @@ case class RefreshMaterializedViewCommand(
         org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(keys.sparkSession, child)
       case _ => keys
     }
-    val raw = input.selectExpr(bucket).limit(limit + 1).collect()
-    if (raw.length > limit) return None
-    val hashes = raw.map(_.getLong(0)).distinct
+    val buckets = input.selectExpr(bucket)
+    val sample  = buckets.limit(limit + 1).collect()
+    val seen    = sample.map(_.getLong(0)).distinct
+    val hashes =
+      if (sample.length <= limit) seen
+      else {
+        // A feed may contain many rows for the same owner. Retry with
+        // distributed deduplication only if even the smallest possible
+        // complete set could still fit in the encoded predicate.
+        val encodedBytes = 4 * ((seen.length * java.lang.Long.BYTES + 2) / 3)
+        if (keepDistinct || encodedBytes > WindowReplaceMaxPredicateBytes) return None
+        val unique = buckets.distinct().limit(limit + 1).collect()
+        if (unique.length > limit) return None
+        unique.map(_.getLong(0))
+      }
     if (hashes.isEmpty) Some("false")
     else if (hashes.length <= CdfWindowReplaceMaxLiteralKeys)
       Some(s"$bucket IN (${hashes.mkString(",")})")
