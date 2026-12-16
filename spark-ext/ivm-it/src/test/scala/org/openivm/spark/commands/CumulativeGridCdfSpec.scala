@@ -131,34 +131,5 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     check()
   }
 
-  it("relabels a cumulative grid only for a uniform projected timestamp and an unchanged fact bag") {
-    sql("CREATE TABLE label_f(k STRING,z STRING,hr INT,tag STRING,ts TIMESTAMP,unused INT) USING DELTA")
-    sql("CREATE TABLE label_h(k STRING,z STRING,ord INT,lo INT,hi INT,bin INT,weight BIGINT) USING DELTA")
-    sql("""INSERT INTO label_f VALUES ('a','u',1,'x',TIMESTAMP'2025-01-01',1),
-      ('a','u',1,'x',TIMESTAMP'2025-01-01',2),('b','u',2,NULL,TIMESTAMP'2025-01-02',3)""")
-    sql("INSERT INTO label_h VALUES ('a','u',1,0,1,1,5),('b','u',-2,0,1,0,4)")
-    val strict = "REFRESH POLICY INCREMENTAL STRICT"
-    sql(s"CREATE MATERIALIZED VIEW label_hours $strict AS SELECT * FROM label_f")
-    sql(s"CREATE MATERIALIZED VIEW label_edges $strict AS SELECT * FROM label_h")
-    val statement = query
-      .replace("grid_hours", "label_hours")
-      .replace("grid_edges", "label_edges")
-      .replace("c.hits,f.tag", "c.hits,f.tag,f.ts")
-    sql(s"CREATE MATERIALIZED VIEW labelled_curve $strict AS $statement")
-    def relabels = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "window_grid_labels")
-    def check(change: String, allowed: Boolean): Unit = {
-      sql(change)
-      refreshMv("label_hours")
-      val before = relabels
-      refreshMv("labelled_curve")
-      assertMvCorrect("labelled_curve", statement)
-      relabels shouldBe before + (if (allowed) 1 else 0)
-    }
-    check("UPDATE label_f SET ts=TIMESTAMP'2025-01-03',unused=unused+10", true)
-    check("UPDATE label_f SET ts=TIMESTAMP'2025-01-04' WHERE k='b'", false)
-    check("UPDATE label_f SET ts=TIMESTAMP'2025-01-05',tag='updated'", false)
-    check("DELETE FROM label_f WHERE unused=12", false)
-  }
-
   private def profiles = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "window_cumulative_grid")
 }

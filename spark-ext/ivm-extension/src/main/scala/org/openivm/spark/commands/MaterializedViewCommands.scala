@@ -6057,7 +6057,6 @@ case class RefreshMaterializedViewCommand(
         emitEnd("policy_changed", meta.refreshTypeName, 0)
         return Seq.empty
       }
-      evidenceQuery = RefreshEvidence.analyzedQuery(spark, profile, meta)
       val compileRefreshType = meta.properties
         .get(MvMetadata.CompileRefreshTypeKey)
         .map(_.trim)
@@ -6252,6 +6251,7 @@ case class RefreshMaterializedViewCommand(
       )
 
       if (sourceVersionsAlreadyApplied) {
+        evidenceQuery = RefreshEvidence.analyzedQuery(spark, profile, meta)
         logInfo(
           s"[openivm-mv] advance_source_versions view='${sqlIdent(name)}' outcome='already_applied' " +
             s"versions='${preparedSourceAdvance.get.repin.targetVersions.toSeq.sorted.mkString(",")}'"
@@ -6387,6 +6387,18 @@ case class RefreshMaterializedViewCommand(
           }
         }.toMap
       } else Map.empty[String, CdfChangePropagation.ResolvedSource]
+      // Capture the public view definitions before writing. When every input is
+      // locked, the same analysis can serve the incremental planner too.
+      lazy val pinnedQuery = SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
+      lazy val lockedDefinition =
+        if (!forcedFull && resolvedCdf.nonEmpty && meta.sourceTables.forall(resolvedCdf.contains) && !pinnedQuery)
+          profile.timeObservedStep("locked_definition_analysis") {
+            val inputs = resolvedCdf.iterator.map { case (source, input) => source -> input.rows }.toMap
+            AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, inputs)
+          }
+        else None
+      if (profile.isActive)
+        evidenceQuery = lockedDefinition.orElse(RefreshEvidence.analyzedQuery(spark, profile, meta))
       // Only a bounded UNION preflight can reuse an unlocked log. Keep
       // these handles local to this refresh and separate from resolvedCdf.
       // The schema check resolves the name again. A proven append still
@@ -6826,11 +6838,11 @@ case class RefreshMaterializedViewCommand(
           }.toMap
         else Map.empty[String, DataFrame]
       lazy val originalAnalyzed =
-        if (lockedInputs.isEmpty || SparkTimeTravelSql.hasSnapshotPin(meta.querySql))
+        if (lockedInputs.isEmpty || pinnedQuery)
           spark.sql(meta.querySql).queryExecution.analyzed
         else
-          AppendOnlyProjection
-            .analyzeWithResolvedSources(spark, meta.querySql, lockedInputs)
+          (if (bindSnapshotFiles) None else lockedDefinition)
+            .orElse(AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, lockedInputs))
             .getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
       val canConsumeCdfWithoutWrite =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty &&
@@ -8512,23 +8524,6 @@ case class RefreshMaterializedViewCommand(
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
       ) {
-        if (grid.isDefined && changedInputs.size == 1 && !batchInsertOnly) {
-          val source = changedInputs.keys.head
-          val input  = resolvedCdf(source)
-          val reused = profile.timeStep("window_grid_labels_analysis") {
-            InvariantGridPayload.carry(
-              grid.get.rows,
-              lockedInputs.getOrElse(source, input.rows),
-              input.log,
-              changedRows(source),
-              StatementClockProjection.previousRows(spark, meta)
-            )
-          }
-          if (reused.isDefined)
-            return applyBoundedCdf(cdfChangeBatches, "window_grid_labels") {
-              overwriteKeySlice(reused.get, "true")
-            }
-        }
         val groupTarget = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
         val strategy =
           if (grid.isDefined) "window_cumulative_grid"
