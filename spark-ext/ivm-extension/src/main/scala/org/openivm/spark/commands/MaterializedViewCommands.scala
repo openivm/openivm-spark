@@ -8473,23 +8473,6 @@ case class RefreshMaterializedViewCommand(
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
         cdfChangeBatches.forall(batch => batch.hasBaseline && meta.sourceTables.contains(batch.baseTable))
       ) {
-        if (grid.isDefined && changedInputs.size == 1 && !batchInsertOnly) {
-          val source = changedInputs.keys.head
-          val input  = resolvedCdf(source)
-          val reused = profile.timeStep("window_grid_labels_analysis") {
-            InvariantGridPayload.carry(
-              grid.get.rows,
-              lockedInputs.getOrElse(source, input.rows),
-              input.log,
-              changedRows(source),
-              StatementClockProjection.previousRows(spark, meta)
-            )
-          }
-          if (reused.isDefined)
-            return applyBoundedCdf(cdfChangeBatches, "window_grid_labels") {
-              overwriteKeySlice(reused.get, "true")
-            }
-        }
         val groupTarget = sqlIdent(if (meta.usesBackingDataTable) dataTableId(name) else name)
         val strategy =
           if (grid.isDefined) "window_cumulative_grid"
