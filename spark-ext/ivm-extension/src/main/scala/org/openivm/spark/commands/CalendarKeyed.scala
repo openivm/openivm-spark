@@ -444,11 +444,15 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     require(empty.keySet == sources.toSet)
     val ordinal =
       if (globalRank || clockRank.nonEmpty) {
+        val rolling = frozen.exists {
+          case w: Window => w.partitionSpec.nonEmpty
+          case _         => false
+        }
         val projectedRank =
           globalRank && groupProjectionEnabled(spark) && (sources.size == 1 || frozen.exists(_.isInstanceOf[Join])) &&
             !frozen.exists {
-              case j: Join      => j.joinType != LeftOuter
-              case _: Aggregate => true
+              case j: Join      => j.joinType != LeftOuter && !(rolling && j.joinType == Inner)
+              case _: Aggregate => !rolling
               case _            => false
             }
         Some(OrdinalSuffix.analyze(frozen, clockRank, composite = projectedRank).get)

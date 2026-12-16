@@ -136,6 +136,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       equalities(join, side).collect { case (a: Attribute, b, safe) => (a, b, safe) }
     val joins   = root.collect { case j: Join => j }
     val windows = root.collect { case w: Window => w }
+    val partitionRepair =
+      windowSlice && bindCalendar.nonEmpty && eligibleKeys.nonEmpty && windows.nonEmpty && !useCurrentOwner
     // Catalyst puts a computed partition expression in a Project under the
     // window. The SELECT can independently apply the same expression (e.g.
     // lower(trim(id))). Prove that the output is a function of the partition,
@@ -394,6 +396,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
                   equalities(j, other).find { case (e, _, _) =>
                     e.references.nonEmpty && e.references.subsetOf(owner.outputSet)
                   }.get
+              def equality(safe: Boolean): (Expression, Expression) => Expression =
+                if (safe) EqualNullSafe.apply else EqualTo.apply
               val lookup =
                 if (useCurrentOwner && owner.exists(_.isInstanceOf[Window])) {
                   // Match the projected owner after its ranking. A missing
@@ -404,7 +408,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
                       key.references.subsetOf(owner.outputSet)
                   )
                   Lookup(owner, id, key)
-                } else if (rankedLookup || (windowSlice && owner.exists(_.isInstanceOf[Window])))
+                } else if (rankedLookup || (windowSlice && !partitionRepair && owner.exists(_.isInstanceOf[Window])))
                   beforeRank(owner, id, key, nonNull = windowSlice && !nullSafe)
                 else {
                   // Prior LEFT JOINs can repeat preserved rows, but never
@@ -428,18 +432,46 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
                         if bindCalendar.nonEmpty && eligibleKeys.nonEmpty && !nullSafe &&
                           id.isInstanceOf[Attribute] && j.joinType == LeftOuter &&
                           id.references.subsetOf(j.right.outputSet) && key.references.subsetOf(j.left.outputSet) =>
-                      equiKeys(j, j.right).collectFirst {
-                        case (left, right: Attribute, _) if key.semanticEquals(left) => Lookup(j.right, id, right)
-                      }
+                      equiKeys(j, j.right).iterator
+                        .flatMap {
+                          case (left, right: Attribute, _) if key.semanticEquals(left) =>
+                            Some(Lookup(j.right, id, right))
+                          // A different partition key needs one more semi join.
+                          // Trace it before the ranking, while both columns
+                          // are still available in the input.
+                          case (left, right: Attribute, safe) if partitionRepair =>
+                            scala.util.Try {
+                              val facts = beforeRank(j.left, left, key, nonNull = !safe)
+                              facts.copy(matches = equality(safe), previous = Some(Lookup(j.right, id, right)))
+                            }.toOption
+                          case _ => None
+                        }
+                        .take(1)
+                        .toList
+                        .headOption
                     case _ => None
                   }
-                  bridge.getOrElse(Lookup(needed, id, key))
+                  // For a rolling aggregate, read the grouping columns directly
+                  // when they determine both sides of the lookup. The owner
+                  // probe needs the keys, not another copy of the daily sums.
+                  bridge.getOrElse {
+                    val grouped =
+                      if (partitionRepair && needed.exists(_.isInstanceOf[Aggregate]))
+                        scala.util.Try(beforeRank(needed, id, key, nonNull = !nullSafe)).toOption
+                      else None
+                    grouped.getOrElse {
+                      require(!partitionRepair || !needed.exists(_.isInstanceOf[Window]))
+                      Lookup(needed, id, key)
+                    }
+                  }
                 }
               trace(other, foreign).map { arm =>
                 require(windowSlice || arm.lookup.isEmpty)
-                val matches: (Expression, Expression) => Expression =
-                  if (nullSafe) EqualNullSafe.apply else EqualTo.apply
-                arm.copy(lookup = Some(lookup.copy(matches = matches, previous = arm.lookup)))
+                def link(step: Lookup): Lookup = step.previous match {
+                  case Some(prev) => step.copy(previous = Some(link(prev)))
+                  case None       => step.copy(matches = equality(nullSafe), previous = arm.lookup)
+                }
+                arm.copy(lookup = Some(link(lookup)))
               }
             }
             if (reverse) opposite ++ own else own ++ opposite

@@ -518,4 +518,82 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "ordinal_suffix_repair")
     queries.foreach { case (name, _) => steps.count(_.viewName.endsWith(name)) shouldBe 2 }
   }
+
+  it("repairs rolling totals by partition before restoring the global row number") {
+    sql("CREATE TABLE roll_builds(day INT, suite STRING, passes INT, builds INT) USING DELTA")
+    sql("CREATE TABLE roll_dates(d INT, label STRING) USING DELTA")
+    sql("INSERT INTO roll_builds VALUES (1,'a',13,27),(2,'a',1,2),(4,'a',2,3),(1,'b',2,2),(3,NULL,4,5)")
+    sql("INSERT INTO roll_dates VALUES (1,'first'),(4,'last')")
+    val q = """WITH daily AS (SELECT day, suite, SUM(passes) AS p, SUM(builds) AS n
+              |                FROM roll_builds GROUP BY day, suite)
+              |SELECT ROW_NUMBER() OVER (ORDER BY day,suite) AS pos, day, suite, label,
+              |       CAST(SUM(p) OVER (PARTITION BY suite ORDER BY day ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+              |            * 100.0 / NULLIF(SUM(n) OVER (PARTITION BY suite ORDER BY day
+              |                       ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), 0) AS DOUBLE) AS rate
+              |FROM daily LEFT JOIN roll_dates ON day = d""".stripMargin
+    val mv = "roll_by_suite"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("INSERT INTO roll_builds VALUES (3,'a',1,4),(1,'b',1,0)")
+    check()
+    sql("INSERT INTO roll_dates VALUES (3,'third')")
+    check()
+    sql("UPDATE roll_builds SET suite='b' WHERE day=2")
+    sql("DELETE FROM roll_builds WHERE day=3 AND suite IS NULL")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+
+    // A window that reads the global rank must never see the placeholder rank.
+    val dependent = spark.sql("""SELECT pos, day, suite, SUM(pos) OVER (PARTITION BY suite ORDER BY day)
+                                |FROM (SELECT day, suite, ROW_NUMBER() OVER (ORDER BY day,suite) AS pos
+                                |      FROM roll_builds)""".stripMargin)
+    OrdinalSuffix.analyze(dependent.queryExecution.analyzed, composite = true) shouldBe None
+  }
+
+  it("finds changed streak partitions through an intermediate lookup before reranking") {
+    sql("CREATE TABLE streak_events(build INT, suite STRING, failures INT) USING DELTA")
+    sql("CREATE TABLE streak_runs(run INT, seq INT) USING DELTA")
+    sql("CREATE TABLE streak_builds(build INT, group_id INT) USING DELTA")
+    sql("CREATE TABLE streak_groups(id INT, label STRING) USING DELTA")
+    sql("INSERT INTO streak_events VALUES (1,'a',1),(2,'a',0),(3,'a',1),(2,'b',1),(3,'b',1)")
+    sql("INSERT INTO streak_runs VALUES (1,1),(2,2),(3,3)")
+    sql("INSERT INTO streak_builds VALUES (1,5),(2,6),(3,5)")
+    sql("INSERT INTO streak_groups VALUES (5,'old')")
+    val q = """WITH runs AS (
+              |  SELECT e.build, e.suite, r.seq, MAX(e.failures) AS failed
+              |  FROM streak_events e INNER JOIN streak_runs r ON e.build=r.run
+              |  GROUP BY e.build,e.suite,r.seq),
+              |groups_of_failures AS (
+              |  SELECT build,suite,seq,seq-ROW_NUMBER() OVER (PARTITION BY suite ORDER BY seq) AS g
+              |  FROM runs WHERE failed=1),
+              |streaks AS (
+              |  SELECT build,suite,COUNT(*) OVER (PARTITION BY suite,g ORDER BY seq) AS len
+              |  FROM groups_of_failures)
+              |SELECT ROW_NUMBER() OVER (ORDER BY r.build,r.suite) AS pos, r.build,r.suite,s.len,d.label
+              |FROM runs r LEFT JOIN streaks s ON r.build=s.build AND r.suite=s.suite
+              |LEFT JOIN streak_builds b ON r.build=b.build
+              |LEFT JOIN streak_groups d ON b.group_id=d.id""".stripMargin
+    val mv = "ranked_streaks"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("INSERT INTO streak_groups VALUES (6,'added')")
+    check()
+    sql("UPDATE streak_events SET failures=1 WHERE build=2 AND suite='a'")
+    sql("UPDATE streak_groups SET label='new' WHERE id=5")
+    check()
+    sql("DELETE FROM streak_builds WHERE build=3")
+    sql("DELETE FROM streak_runs WHERE run=1")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+  }
 }

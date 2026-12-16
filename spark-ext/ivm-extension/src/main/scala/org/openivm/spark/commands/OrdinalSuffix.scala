@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Sum}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, Project, SubqueryAlias, Window}
 import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, row_number}
@@ -154,6 +155,16 @@ private[commands] object OrdinalSuffix {
         def origin(a: Attribute) = aliases.getOrElse(a.exprId, a.exprId)
         keys.map(k => AttributeSet(win.child.output.filter(a => origin(a) == origin(k)))) -> AttributeSet(Seq(rank))
       case a: SubqueryAlias => exposed(a.child)
+      // Independent rolling totals are repaired by complete partition.
+      // UnionRepairKeys proves the repair key is constant in each partition.
+      case w: Window if composite && w.partitionSpec.nonEmpty && w.windowExpressions.forall {
+            case Alias(WindowExpression(a: AggregateExpression, _), _) =>
+              a.aggregateFunction.isInstanceOf[Sum] && a.dataType == LongType && !a.isDistinct
+            case _ => false
+          } =>
+        val prior = exposed(w.child)
+        require(w.references.intersect(prior._2).isEmpty)
+        prior
       case p: Project =>
         val (k, r) = exposed(p.child)
         def direct(e: Expression, a: Attribute): Boolean = e match {
@@ -179,9 +190,21 @@ private[commands] object OrdinalSuffix {
     val unnumbered = root.transformDown {
       case w if w eq win => Project(win.child.output :+ Alias(Literal(0), rank.name)(exprId = rank.exprId), win.child)
     }
-    require(clock.nonEmpty || (composite && !unnumbered.exists {
-      case _: Join | _: Aggregate => true; case _ => false
-    }) || !unnumbered.exists(_.isInstanceOf[Window]))
+    val plainProjection = composite && !unnumbered.exists {
+      case _: Join | _: Aggregate => true
+      case _                      => false
+    }
+    // A streak may be formed by a partitioned ROW_NUMBER followed by a
+    // count. The repair key must cover whole partitions at both stages.
+    val nested = win.child.collect { case w: Window => w }
+    require(clock.nonEmpty || plainProjection || nested.isEmpty || (composite && nested.forall { w =>
+      w.partitionSpec.nonEmpty && w.windowExpressions.forall {
+        case Alias(WindowExpression(_: RowNumber, _), _) => true
+        case Alias(WindowExpression(a: AggregateExpression, _), _) =>
+          a.aggregateFunction.isInstanceOf[Count] && !a.isDistinct
+        case _ => false
+      }
+    }))
     OrdinalSuffix(
       visibleKey.map(attrs => root.output.find(attrs.contains).get.name),
       visibleRank.head.name,
