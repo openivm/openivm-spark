@@ -103,9 +103,9 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
     sql("INSERT INTO entry_src VALUES ('a',1), ('c',4), (NULL,3)")
     sql("INSERT INTO price_src VALUES ('b',6), ('b',6), ('c',7)")
     check()
-    RefreshProfileCatalog
-      .scanAll(spark)
-      .count(r => r.viewName.endsWith("rated") && r.stepName == "left_join_group_replace") shouldBe 1
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("rated")).map(_.stepName)
+    steps.count(_ == "left_join_group_replace") shouldBe 1
+    if (spark.version.startsWith("4.")) steps.count(_ == "locked_snapshot_files") shouldBe 2
     sql("DELETE FROM price_src WHERE k='b'")
     sql("INSERT INTO entry_src VALUES ('b',2), ('c',5)")
     check()
