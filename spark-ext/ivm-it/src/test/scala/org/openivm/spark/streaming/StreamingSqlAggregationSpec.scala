@@ -139,17 +139,13 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
       val emptyRestore      = new java.util.concurrent.CountDownLatch(1)
       val mergeAfterRestore = new java.util.concurrent.CountDownLatch(1)
       val packed            = new java.util.concurrent.CountDownLatch(1)
-      val sharded           = new java.util.concurrent.CountDownLatch(1)
       val listener = new org.apache.spark.scheduler.SparkListener {
         override def onOtherEvent(event: org.apache.spark.scheduler.SparkListenerEvent): Unit = event match {
           case start: org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart =>
             if (
               start.physicalPlanDescription.contains("REPARTITION_BY_NUM") &&
               start.physicalPlanDescription.contains("StateStoreSave")
-            ) {
-              packed.countDown()
-              if (start.physicalPlanDescription.contains("pmod(")) sharded.countDown()
-            }
+            ) packed.countDown()
             def visit(node: org.apache.spark.sql.execution.SparkPlanInfo): Unit = {
               def state(child: org.apache.spark.sql.execution.SparkPlanInfo): Boolean =
                 child.nodeName == "StateStoreSave" || (child.nodeName == "InputAdapter" && child.children.exists(state))
@@ -174,9 +170,6 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
         |)""".stripMargin
       val partitions = "spark.sql.shuffle.partitions"
       val before     = spark.conf.get(partitions)
-      val split      = "spark.sql.files.maxPartitionBytes"
-      val openCost   = "spark.sql.files.openCostInBytes"
-      val saved      = Seq(split, openCost).map(k => k -> spark.conf.get(k))
       try {
         spark.conf.set(partitions, "4")
         def run(): Unit = {
@@ -201,26 +194,13 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
             "(7,TIMESTAMP '2024-01-01 01:02:00','a','update'), " +
             "(8,TIMESTAMP '2024-01-01 01:00:00','b','loses')"
         )
-        // Change only the final write distribution on restart. Exercise the
-        // hot-directory split with two file-sized chunks and four writers.
-        val size = org.openivm.spark.common.DeltaTableVersion
-          .deltaLogOption(spark, source)
-          .flatMap(_.update().checksumOpt)
-          .map(_.tableSizeBytes)
-          .filter(_ > 4)
-        size.foreach { bytes =>
-          spark.conf.set(split, ((bytes + 1) / 2).toString)
-          spark.conf.set(openCost, (bytes / 4).toString)
-        }
         run()
-        if (size.nonEmpty) assert(sharded.await(10, java.util.concurrent.TimeUnit.SECONDS))
         assert(mergeAfterRestore.await(10, java.util.concurrent.TimeUnit.SECONDS))
         assertFramesBagEqual(
           spark.table(target),
           spark.sql(first + " UNION ALL SELECT 'a',7,'update' UNION ALL SELECT 'b',9,'held'")
         )
       } finally {
-        saved.foreach { case (k, v) => spark.conf.set(k, v) }
         spark.conf.set(partitions, before)
         spark.sparkContext.removeSparkListener(listener)
       }
