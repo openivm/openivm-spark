@@ -20,6 +20,9 @@ class ScalarCountProductCdfSpec extends IvmParitySpecBase("scalar-count-product"
       |left_n AS num_left,distinct_k FROM row_counts""".stripMargin
     val view = "product_summary"
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $text")
+    val child     = "product_consumer"
+    val projected = s"SELECT num_left, num_right, distinct_k FROM $view"
+    sql(s"CREATE MATERIALIZED VIEW $child REFRESH POLICY INCREMENTAL STRICT AS $projected")
     val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
     def check(): Unit = {
       refreshMv(view)
@@ -27,6 +30,8 @@ class ScalarCountProductCdfSpec extends IvmParitySpecBase("scalar-count-product"
       val instant = java.time.Instant.parse(meta.properties(ClockedCdf.Property).takeWhile(_ != '|'))
       val micros  = org.apache.spark.sql.catalyst.util.DateTimeUtils.instantToMicros(instant)
       assertMvCorrect(view, text.replace("current_timestamp()", s"timestamp_micros($micros)"))
+      refreshMv(child)
+      assertMvCorrect(child, projected)
     }
     sql("INSERT INTO product_right VALUES (1),(NULL),(NULL)")
     check()

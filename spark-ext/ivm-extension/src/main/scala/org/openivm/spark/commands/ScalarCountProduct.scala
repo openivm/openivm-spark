@@ -9,7 +9,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{coalesce, lit, sum}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{LongType, TimestampType}
-import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
 
 import java.time.Instant
 import scala.util.Try
@@ -96,6 +96,7 @@ private[commands] object ScalarCountProduct {
               .format("delta")
               .mode("overwrite")
               .option("replaceWhere", "true")
+              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
               .save(input.meta.location)
           }
         )
