@@ -127,16 +127,16 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
   }
 
   it("counts distinct members and preserves unmatched owners across a second lookup") {
-    sql("CREATE TABLE owners(id STRING, n INT, d INT) USING DELTA")
+    sql("CREATE TABLE class_owners(id STRING, n INT, d INT) USING DELTA")
     sql("CREATE TABLE members(id STRING, n INT, v INT) USING DELTA")
     sql("CREATE TABLE classes(k STRING, title STRING) USING DELTA")
-    sql("INSERT INTO owners VALUES ('x1',1,5),('x1',1,8),('y1',1,8),('y2',2,5),(NULL,2,5)")
+    sql("INSERT INTO class_owners VALUES ('x1',1,5),('x1',1,8),('y1',1,8),('y2',2,5),(NULL,2,5)")
     sql("INSERT INTO members VALUES ('x1',1,7),('x1',1,7),('y2',2,4)")
     sql("INSERT INTO classes VALUES ('x','a')")
     val q = """WITH totals AS (
               |  SELECT id, n, COUNT(DISTINCT v) AS c FROM members GROUP BY id, n
               |)
-              |SELECT p.d, p.id, p.n, COALESCE(t.c,0) c, l.title FROM owners p
+              |SELECT p.d, p.id, p.n, COALESCE(t.c,0) c, l.title FROM class_owners p
               |LEFT JOIN totals t ON p.id=t.id AND p.n=t.n
               |LEFT JOIN classes l ON SUBSTRING(p.id,1,1)=l.k""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW counts_by_class REFRESH POLICY INCREMENTAL STRICT AS $q")
@@ -148,7 +148,7 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     sql("INSERT INTO classes VALUES ('y','b'), ('y','c')")
     check()
     sql("DELETE FROM classes WHERE k='x'")
-    sql("UPDATE owners SET id='y2', n=2 WHERE d=8 AND id='x1'")
+    sql("UPDATE class_owners SET id='y2', n=2 WHERE d=8 AND id='x1'")
     sql("DELETE FROM members WHERE v=7")
     check()
     RefreshProfileCatalog
@@ -222,10 +222,10 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
               |SELECT r.k,sum(s.score) AS score FROM active r JOIN results s ON r.k=s.k
               |WHERE NOT r.ok GROUP BY r.k
               |UNION ALL SELECT k,0L AS score FROM active WHERE ok""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW scores REFRESH POLICY INCREMENTAL STRICT AS $q")
+    sql(s"CREATE MATERIALIZED VIEW run_scores REFRESH POLICY INCREMENTAL STRICT AS $q")
     def check(): Unit = {
-      refreshMv("scores")
-      assertMvCorrect("scores", q)
+      refreshMv("run_scores")
+      assertMvCorrect("run_scores", q)
     }
     sql("UPDATE runs SET ok = NOT ok WHERE k IN (1,2)")
     sql("DELETE FROM results WHERE k=3")
@@ -235,7 +235,7 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     check()
     RefreshProfileCatalog
       .scanAll(spark)
-      .exists(r => r.viewName.endsWith("scores") && r.stepName == "scoped_group_repair") shouldBe true
+      .exists(r => r.viewName.endsWith("run_scores") && r.stepName == "scoped_group_repair") shouldBe true
   }
 
   it("joins just one UNION ALL arm when every other arm has a disqualifying literal") {
