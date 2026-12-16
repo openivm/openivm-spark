@@ -11086,7 +11086,16 @@ case class RefreshMaterializedViewCommand(
                       profile.appendStep("window_slice", "rejected=target_schema", 0L)
                       return false
                     }
-                    val predicate = profile.timeStep("window_slice_predicate") { hashedKeyPredicate(keys) }
+                    val predicate = profile.timeStep("window_slice_predicate") {
+                      val probe =
+                        if (keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
+                          CompactCdfWrite.forLookupKeys(keys).map { packed =>
+                            profile.appendStep("coalesced_window_keys", "", 0L)
+                            packed
+                          }
+                        else None
+                      hashedKeyPredicate(probe.getOrElse(keys))
+                    }
                     withPlanTimeBroadcastDisabled {
                       predicate match {
                         case Some(filter) =>
