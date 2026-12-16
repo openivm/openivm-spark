@@ -265,6 +265,46 @@ private[commands] object CalendarHistory extends PredicateHelper {
         Timeline(root, freeze(root, now), proof)
       }.toOption
 
+  // A column copied through SELECT * is not necessarily observed. Follow
+  // consumers back through the CTE graph, preserving ordinal remaps on
+  // aliases and UNION ALL. Tests, ordering, and bag identity still count.
+  private def required(
+      root: WithCTE,
+      sourceOf: LogicalPlan => Option[String]
+  ): Map[String, Set[String]] = {
+    val demanded = mutable.Map.empty[Long, Set[Int]]
+    val widths   = root.cteDefs.map(c => c.id -> c.output.size).toMap
+    val sources  = mutable.Map.empty[String, Set[String]]
+    def visit(p: LogicalPlan, needed: AttributeSet): Unit = sourceOf(p) match {
+      case Some(source) =>
+        val selected = p.output.filter(needed.contains).map(_.name)
+        sources.update(source, sources.getOrElse(source, Set.empty) ++ selected)
+      case _ =>
+        def ordinals = p.output.indices.filter(i => needed.contains(p.output(i))).toSet
+        p match {
+          case r: CTERelationRef =>
+            require(widths(r.cteId) == r.output.size)
+            demanded.update(r.cteId, demanded.getOrElse(r.cteId, Set.empty) ++ ordinals)
+          case p: Project =>
+            val fields = p.projectList.filter(e => needed.contains(e.toAttribute))
+            visit(p.child, AttributeSet(fields.flatMap(_.references.toSeq)))
+          case u: Union =>
+            val keep = ordinals
+            u.children.foreach(c => visit(c, AttributeSet(keep.toSeq.map(c.output))))
+          case _: Join | _: Filter | _: SubqueryAlias | _: Generate | _: Aggregate | _: Window =>
+            val used = needed ++ p.references
+            p.children.foreach(c => visit(c, used.intersect(c.outputSet)))
+          case _ => p.children.foreach(c => visit(c, c.outputSet))
+        }
+    }
+    visit(root.plan, root.outputSet)
+    root.cteDefs.reverse.foreach { c =>
+      demanded.remove(c.id).foreach(ix => visit(c.child, AttributeSet(ix.toSeq.map(c.child.output))))
+    }
+    require(demanded.isEmpty)
+    sources.toMap
+  }
+
   private case class Timeline(root: WithCTE, frozen: WithCTE, proof: Proof) extends ClockedCdf.Plan {
     val refreshType     = RefreshTypeCode.GroupRecompute
     val refreshTypeName = "GROUP_RECOMPUTE"
@@ -283,19 +323,10 @@ private[commands] object CalendarHistory extends PredicateHelper {
     // exactly, or when the source has no used attributes.
     private def net(input: ClockedCdf.Inputs): Map[String, DataFrame] = {
       val sourceOf = WindowRefreshSources.resolve(input.spark, input.meta.sourceTables).get
-      val required = (frozen.plan +: frozen.cteDefs.map(_.child))
-        .flatMap { body =>
-          val seen = used(body)
-          body.collect {
-            case n if sourceOf(n).nonEmpty =>
-              n.output.filter(seen.contains).map(a => sourceOf(n).get -> a.name)
-          }.flatten
-        }
-        .groupBy(_._1)
-        .map { case (n, fields) => n -> fields.map(_._2).toSet }
+      val needed   = required(frozen, sourceOf)
       input.batches.map { b =>
         val feed    = input.read(b)
-        val columns = required.getOrElse(b.baseTable, Set.empty[String])
+        val columns = needed.getOrElse(b.baseTable, Set.empty[String])
         val keysUsed = (if (proof.direct(b.baseTable)) Set(proof.slice.name) else Set.empty[String]) ++
           proof.reverse.collect { case r if r.lookup == b.baseTable => r.lookupKey }
         val fields = feed.schema.fields.toSeq.filter(f => columns(f.name))
