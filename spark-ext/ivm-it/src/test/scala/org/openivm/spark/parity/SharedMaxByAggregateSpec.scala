@@ -123,7 +123,9 @@ class SharedMaxByAggregateSpec extends IvmParitySpecBase("shared-max-by-aggregat
 }
 
 class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf") with CdfMode {
+  override protected def sparkMaster: String = "local[2]"
   override protected def extraSparkConf: Map[String, String] = super.extraSparkConf ++ Map(
+    "spark.sql.shuffle.partitions"                           -> "4",
     FeatureGate.ProfileRefreshKey                            -> "true",
     SharedMaxByAggregateRule.StoredWinnersEnabledKey         -> "true",
     SharedMaxByAggregateRule.KeyedRecomputeEnabledKey        -> "true",
@@ -151,6 +153,99 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     assertMvCorrect("combined_max_by", query)
   }
 
+  it("reuses the checked winner rows and releases both decisive and ambiguous comparisons") {
+    sql("CREATE TABLE max_by_rows (id INT, t INT, v INT) USING DELTA")
+    sql("INSERT INTO max_by_rows VALUES (1,9,20),(1,5,3),(2,6,8),(3,4,50),(NULL,4,32)")
+    val query =
+      """WITH mandatory AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_rows GROUP BY id
+        |), optional AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),t) AS w FROM max_by_rows WHERE v < 10 GROUP BY id
+        |)
+        |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
+        |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW bounded_winners REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def count(name: String): Int =
+      RefreshProfileCatalog.scanAll(spark).count(r => r.viewName.endsWith("bounded_winners") && r.stepName == name)
+    val log = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, mvDataLocation("bounded_winners")).get
+    val measured = log.update().checksumOpt.isDefined
+    if (spark.version.startsWith("4.")) assert(measured)
+    def caches = spark.sparkContext.getPersistentRDDs.iterator.collect {
+      case (id, rdd) if rdd.name == "openivm_checked_winners" => id
+    }.toSet
+    val folds          = if (measured) 1 else 0
+    val existingCaches = caches
+    // An older base row can still supply an improved optional winner.
+    sql("INSERT INTO max_by_rows VALUES (1,7,5),(3,9,12),(NULL,5,21)")
+    refreshMv("bounded_winners")
+    assertMvCorrect("bounded_winners", query)
+    count("max_by_checked_winners") shouldBe folds
+    (caches -- existingCaches) shouldBe empty
+    // A duplicated incoming rank must still take the tie repair.
+    sql("INSERT INTO max_by_rows VALUES (1,10,7),(1,10,7),(4,1,1)")
+    refreshMv("bounded_winners")
+    assertMvCorrect("bounded_winners", query)
+    count("max_by_checked_winners") shouldBe folds
+    (caches -- existingCaches) shouldBe empty
+    count("max_by_winner_merge") shouldBe (2 - folds)
+
+    // Make the next input and the stored result fit separately, but not together.
+    // The distributed comparison must retain the untouched group (including
+    // earlier optional winners) while replacing the changed ones.
+    if (measured) {
+      val source = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, "max_by_rows").get
+      val before = source.update().sizeInBytes
+      sql("INSERT INTO max_by_rows VALUES (1,12,23),(2,9,13),(3,12,17),(NULL,10,5)")
+      val bytes    = math.max(log.update().sizeInBytes, source.update().sizeInBytes - before)
+      val limit    = "spark.sql.adaptive.advisoryPartitionSizeInBytes"
+      val previous = spark.conf.getOption(limit)
+      spark.conf.set(limit, s"${bytes}b")
+      try refreshMv("bounded_winners")
+      finally previous.fold(spark.conf.unset(limit))(spark.conf.set(limit, _))
+      assertMvCorrect("bounded_winners", query)
+      RefreshProfileCatalog
+        .scanAll(spark)
+        .filter(r => r.viewName.endsWith("bounded_winners") && r.stepName == "max_by_checked_winners")
+        .map(_.detail) should contain("writers=2")
+      (caches -- existingCaches) shouldBe empty
+    }
+  }
+
+  it("skips losing appends and distinguishes new groups from updates to filtered winners") {
+    sql("CREATE TABLE offers(id INT, t INT, v INT) USING DELTA")
+    sql("INSERT INTO offers VALUES (1,9,20),(1,5,3),(2,6,8),(NULL,4,32)")
+    val query =
+      """WITH mandatory AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t)) AS w FROM offers GROUP BY id
+        |), optional AS (
+        | SELECT id, max_by(named_struct('t',t,'v',v),struct(t)) AS w FROM offers WHERE v < 10 GROUP BY id
+        |)
+        |SELECT m.id, m.w.t AS mt, m.w.v AS mv, o.w.t AS ot, o.w.v AS ov
+        |FROM mandatory m LEFT JOIN optional o ON m.id=o.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW offer_winners REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val log = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, mvDataLocation("offer_winners")).get
+    def check(values: String, step: String): Unit = {
+      sql("INSERT INTO offers VALUES " + values)
+      refreshMv("offer_winners")
+      assertMvCorrect("offer_winners", query)
+      RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("offer_winners")).map(_.stepName) should contain(
+        step
+      )
+    }
+    val initial = log.update().version
+    check("(1,2,7),(NULL,3,10)", "max_by_unchanged")
+    log.update().version shouldBe initial
+    check("(1,3,13),(4,6,3)", "max_by_append")
+    log.update().version shouldBe (initial + 1)
+    // Force the distributed join. A new optional winner must not drop any
+    // untouched group, even when the primary winner does not change.
+    val limit    = "spark.sql.adaptive.advisoryPartitionSizeInBytes"
+    val previous = spark.conf.getOption(limit)
+    spark.conf.set(limit, "1b")
+    try check("(1,7,5),(NULL,8,7)", "max_by_winner_merge")
+    finally previous.fold(spark.conf.unset(limit))(spark.conf.set(limit, _))
+  }
+
   it("recovers earlier optional winners when a group first enters the result") {
     sql("CREATE TABLE max_by_feed (id INT, t INT, kind INT, v INT) USING DELTA")
     sql("INSERT INTO max_by_feed VALUES (1,9,2,70),(3,4,1,50)")
@@ -172,6 +267,7 @@ class SharedMaxByAggregateCdfSpec extends IvmParitySpecBase("shared-max-by-cdf")
     refreshMv("max_by_current")
     assertMvCorrect("max_by_current", query)
     val steps = RefreshProfileCatalog.scanAll(spark).map(_.stepName).toSet
+    steps should contain("coalesced_cdf_group")
     steps should contain("max_by_stored_winners")
     steps should contain("max_by_winner_merge")
     sql("DELETE FROM max_by_feed WHERE id=1 AND kind=1")

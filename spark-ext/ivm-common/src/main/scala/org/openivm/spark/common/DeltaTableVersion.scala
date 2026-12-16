@@ -4,7 +4,7 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{AnalysisException, SparkSession}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
@@ -41,8 +41,12 @@ object DeltaTableVersion {
    * target has no Delta transaction log.
    */
   def latest(spark: SparkSession, tableNameOrPath: String): Long =
+    current(spark, tableNameOrPath)._2.version
+
+  private def current(spark: SparkSession, name: String, known: Option[DeltaLog] = None): (DeltaLog, Snapshot) =
     OpenIvmMetrics.time(LookupMetric) {
-      deltaLogFor(spark, tableNameOrPath).update().version
+      val log = known.getOrElse(deltaLogFor(spark, name))
+      log -> log.update()
     }
 
   /**
@@ -50,9 +54,16 @@ object DeltaTableVersion {
    * Delta table (unknown identifier, no transaction log, unreadable path).
    */
   def latestOption(spark: SparkSession, tableNameOrPath: String): Option[Long] =
+    currentOption(spark, tableNameOrPath).map(_._2)
+
+  private[common] def currentOption(
+      spark: SparkSession,
+      name: String,
+      known: Option[DeltaLog] = None
+  ): Option[(DeltaLog, Long)] =
     try {
-      val version = latest(spark, tableNameOrPath)
-      if (version < 0L) None else Some(version)
+      val (log, snapshot) = current(spark, name, known)
+      if (snapshot.version < 0L) None else Some(log -> snapshot.version)
     } catch {
       case NonFatal(_) => None
     }
@@ -62,13 +73,16 @@ object DeltaTableVersion {
    * Mirrors the failure mode of the Delta history read it replaces: a target
    * without a transaction log is an error, not a `-1` version.
    */
-  def requireLatest(spark: SparkSession, tableNameOrPath: String): Long = {
-    val version = latest(spark, tableNameOrPath)
-    if (version < 0L)
+  def requireLatest(spark: SparkSession, tableNameOrPath: String): Long =
+    requireSnapshot(spark, tableNameOrPath).version
+
+  private[spark] def requireSnapshot(spark: SparkSession, tableNameOrPath: String): Snapshot = {
+    val snapshot = current(spark, tableNameOrPath)._2
+    if (snapshot.version < 0L)
       throw new IllegalStateException(
         s"$tableNameOrPath has no committed Delta version; expected a committed Delta table"
       )
-    version
+    snapshot
   }
 
   private[common] def deltaLogFor(spark: SparkSession, tableNameOrPath: String): DeltaLog =
@@ -155,6 +169,35 @@ object DeltaTableVersion {
             relation.relation.asInstanceOf[HadoopFsRelation].location.isInstanceOf[TahoeFileIndex] =>
         relation.relation.asInstanceOf[HadoopFsRelation].location.asInstanceOf[TahoeFileIndex].deltaLog
     }
+
+  // Resolve ordinary qualified tables together. Never retain this result across
+  // a collection or validation boundary, where registrations can have changed.
+  private[spark] def catalogLogs(spark: SparkSession, names: Seq[String]): Map[String, DeltaLog] = {
+    if (names.size < 2) return Map.empty
+    val tables = names.distinct.flatMap { name =>
+      try {
+        val id = CatalystSqlParser.parseTableIdentifier(name)
+        if (!looksLikePath(name) && id.database.nonEmpty && id.catalog.isEmpty) Some(id -> name) else None
+      } catch { case NonFatal(_) => None }
+    }.toMap
+    val batches = tables.keys.toSeq.groupBy(_.database).values
+    batches
+      .filter(_.size > 1)
+      .flatMap { ids =>
+        try
+          spark.sessionState.catalog.getTablesByName(ids).flatMap { table =>
+            for {
+              name <- tables.get(table.identifier.copy(catalog = None))
+              if table.identifier.catalog.forall(_ == "spark_catalog") && table.provider
+                .exists(_.equalsIgnoreCase("delta"))
+              log = DeltaLog.forTable(spark, table)
+              if log.tableExists
+            } yield name -> log
+          }
+        catch { case NonFatal(_) => Nil }
+      }
+      .toMap
+  }
 
   private def looksLikePath(tableNameOrPath: String): Boolean =
     tableNameOrPath.startsWith("/") || tableNameOrPath.startsWith("file:") || tableNameOrPath.contains("/")

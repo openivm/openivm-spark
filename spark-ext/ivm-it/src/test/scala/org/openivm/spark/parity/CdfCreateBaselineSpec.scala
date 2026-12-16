@@ -14,6 +14,27 @@ class CdfCreateBaselineSpec extends IvmParitySpecBase("cdf-create-baseline-race"
   override protected def sparkMaster: String                 = "local[2]"
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
 
+  it("rejects a stale locked Delta handle even when its schema is unchanged") {
+    import org.openivm.spark.common.{CdfChangePropagation, DeltaTableVersion}
+    val name = "cdf_locked_version"
+    sql(s"CREATE TABLE $name USING DELTA AS SELECT 1 k").collect()
+    val rows = spark.table(name)
+    val log  = DeltaTableVersion.deltaLogOption(spark, name).get
+    val held = CdfChangePropagation.ResolvedSource(rows, log, log.update().version)
+    def capture() = CdfCreateSnapshots.capture(
+      spark,
+      Seq(name),
+      Map(name -> rows.schema),
+      Nil,
+      rows.queryExecution.analyzed,
+      Map(name -> held)
+    )
+    val pinned = capture()
+    sql(s"INSERT INTO $name VALUES (2)").collect()
+    intercept[IllegalArgumentException](capture()).getMessage should include("advanced during capture")
+    pinned.initialRows(spark, rows.queryExecution.analyzed).count() shouldBe 1L
+  }
+
   it("keeps a source-free STRICT view unchanged on fresh and recovered CREATE paths") {
     val body        = "SELECT CAST(0 AS INT) AS id UNION ALL SELECT id FROM VALUES (1), (2) AS t(id)"
     val freshName   = "cdf_create_static_fresh"

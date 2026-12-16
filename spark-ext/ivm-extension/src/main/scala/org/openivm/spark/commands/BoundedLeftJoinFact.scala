@@ -22,7 +22,8 @@ private[commands] final class BoundedLeftJoinFact private (
     path: String,
     id: String,
     current: DataFrame,
-    val changes: Option[DataFrame]
+    val changes: Option[DataFrame],
+    val filesBound: Boolean
 ) {
   def bind(input: LogicalPlan, sourceOf: LogicalPlan => Option[String]): LogicalPlan = input.transformUp {
     case leaf: LogicalRelation if sourceOf(leaf).contains(name) =>
@@ -50,6 +51,7 @@ private[commands] object BoundedLeftJoinFact {
       identity: (String, String),
       batch: Option[CdfChangeBatch],
       verdict: Option[BatchVerdict],
+      bindSnapshotFiles: Boolean,
       resolved: Option[DataFrame] = None
   ): BoundedLeftJoinFact = {
     val log = resolved
@@ -67,7 +69,10 @@ private[commands] object BoundedLeftJoinFact {
     require(
       start >= 0L && current.version >= end && batch.forall(b =>
         b.baseTable == source && b.startVersionExclusive == start && end > start &&
-          verdict.exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Mutating)
+          // A stream can advance its offset without writing any output rows.
+          // Still pin and verify that version, and let its empty feed contribute
+          // no keys. Other inputs in this refresh can have real changes.
+          verdict.exists(v => v == BatchVerdict.InsertOnly || v == BatchVerdict.Mutating || v == BatchVerdict.Noop)
       )
     )
     require(CdfCreateSnapshots.trackedAtCreate(meta.properties, source, path, id, start))
@@ -84,6 +89,9 @@ private[commands] object BoundedLeftJoinFact {
         .option("endingVersion", end)
         .load(path)
     }
-    new BoundedLeftJoinFact(source, path, id, rows, changes)
+    // Both the reverse lookup and the replacement scan the same end version.
+    // Keep the normal Delta reader when the transaction log cannot prove the file set.
+    val snapshot = if (bindSnapshotFiles) LockedDeltaScan.pinned(rows, end) else rows
+    new BoundedLeftJoinFact(source, path, id, snapshot, changes, snapshot ne rows)
   }
 }

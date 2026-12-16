@@ -179,13 +179,11 @@ object StreamingTableMetadata {
     if (name.isEmpty || name.exists(part => Option(part).forall(_.trim.isEmpty)))
       StreamingTableErrors.invalid("Streaming-table names must contain at least one non-empty identifier")
     name.map(_.trim) match {
-      case Seq(table) =>
-        val (catalog, namespace) = currentCatalogAndNamespace(spark)
-        Seq(catalog, namespace, table)
-      case Seq(namespace, table) =>
-        val (catalog, _) = currentCatalogAndNamespace(spark)
-        Seq(catalog, namespace, table)
-      case parts => parts
+      // Resolve against the caller's live catalog without starting a Spark
+      // job for each name during CREATE and each streaming status poll.
+      case Seq(table)            => Seq(spark.catalog.currentCatalog(), spark.catalog.currentDatabase, table)
+      case Seq(namespace, table) => Seq(spark.catalog.currentCatalog(), namespace, table)
+      case parts                 => parts
     }
   }
 
@@ -1940,9 +1938,4 @@ object StreamingTableMetadata {
   private def quoteIdentifier(identifier: String): String = s"`${identifier.replace("`", "``")}`"
 
   private def sqlString(value: String): String = s"'${value.replace("'", "''")}'"
-
-  private def currentCatalogAndNamespace(spark: SparkSession): (String, String) = {
-    val row = spark.sql("SELECT current_catalog() AS catalog, current_database() AS namespace").head()
-    row.getAs[String]("catalog") -> row.getAs[String]("namespace")
-  }
 }

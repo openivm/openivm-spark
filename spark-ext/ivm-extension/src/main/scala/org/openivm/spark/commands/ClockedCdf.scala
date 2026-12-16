@@ -1,0 +1,302 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.types.{StructType, TimestampType}
+import org.openivm.spark.common._
+import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
+
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import scala.util.Try
+
+/** A clock-dependent query is incremental only if its plan accounts for clock motion
+  * as well as signed input changes. Pin one instant across all scans and retries.
+  */
+private[commands] object ClockedCdf {
+  val Property = "_ivm_clocked_cdf_v1"
+
+  private def readInstant(saved: String): Instant = Instant.parse(saved.takeWhile(_ != '|'))
+
+  def recordedInstant(meta: MvMetadata): Option[Instant] =
+    meta.properties.get(Property).flatMap(saved => Try(readInstant(saved)).toOption)
+
+  trait Plan {
+    def frozen: LogicalPlan
+    def reason: String
+    def refreshType: Int
+    def refreshTypeName: String
+    def unchanged(previous: Instant): Boolean = false
+    // Only plans that cannot emit a row without this input can name a driver.
+    def drivingTable: Option[String] = None
+    def changes(input: Inputs): Option[Result]
+  }
+
+  final case class Inputs(
+      spark: SparkSession,
+      meta: MvMetadata,
+      previous: Instant,
+      pinned: CdfCreateSnapshots.Captured,
+      batches: Seq[CdfChangeBatch],
+      read: CdfChangeBatch => DataFrame,
+      insertOnly: Boolean,
+      writeSlice: SliceWriter
+  ) {
+    lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
+
+    // For small deltas, the same predicate on group or partition keys
+    // restricts both the input and the replacement. Keep large keys in Spark.
+    def replaceKeys(
+        keys: => DataFrame,
+        selected: String => DataFrame,
+        clock: Option[(String, Long)] = None,
+        keepDistinct: Boolean = false,
+        alternatives: Seq[DataFrame] = Nil
+    )(joined: => DataFrame): Unit = {
+      lazy val exact = keys
+      val slices     = if (alternatives.nonEmpty) alternatives else Seq(exact)
+      if (!writeSlice(KeySlice(slices, selected, clock, keepDistinct))) {
+        exact.persist()
+        try {
+          if (clock.nonEmpty || !exact.isEmpty) WindowActiveKeys.replaceKeys(target, exact, joined, clock)
+        } finally exact.unpersist()
+      }
+    }
+
+    def target: String = {
+      import MvCommandHelper._
+      sqlIdent(if (meta.usesBackingDataTable) dataTableId(meta.name) else meta.name)
+    }
+  }
+
+  final case class KeySlice(
+      alternatives: Seq[DataFrame],
+      selected: String => DataFrame,
+      clock: Option[(String, Long)],
+      keepDistinct: Boolean
+  ) {
+    def predicate(select: (DataFrame, Boolean) => Option[String]): Option[String] = {
+      val tests = alternatives.map(select(_, keepDistinct))
+      if (tests.exists(_.isEmpty)) None
+      else {
+        val active = tests.flatten.filterNot(_ == "false")
+        Some(if (active.isEmpty) "false" else active.mkString(" OR "))
+      }
+    }
+
+    // All rows need the new statement timestamp. Preserve the old bag outside
+    // the changed groups without feeding those rows through the query again.
+    def withClock(spark: SparkSession, meta: MvMetadata, predicate: String): DataFrame = {
+      val (column, micros) = clock.get
+      val old              = StatementClockProjection.previousRows(spark, meta)
+      val retained = LockedDeltaScan
+        .pinned(old, meta.lastVersion)
+        .where(s"NOT coalesce(($predicate), false)")
+        .withColumn(column, org.apache.spark.sql.functions.expr(s"timestamp_micros($micros)"))
+      retained.unionByName(selected(predicate).where(predicate))
+    }
+  }
+
+  type SliceWriter = KeySlice => Boolean
+
+  sealed trait Result
+  case object Unchanged                                                                         extends Result
+  final case class Update(step: String, write: () => Unit, uniformClock: Option[String] = None) extends Result
+  final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
+      extends Result
+
+  // A range program must always advance a verified generation. Seeding it
+  // from current source rows is only allowed at CREATE or a new baseline.
+  private final case class RangeGroups(frozen: LogicalPlan) extends Plan {
+    val reason          = "range_input_groups"
+    val refreshType     = RefreshTypeCode.GroupRecompute
+    val refreshTypeName = "GROUP_RECOMPUTE"
+    def changes(input: Inputs): Option[Result] = for {
+      previous <- input.meta.properties.get(RangeAggregateState.Property)
+      update <- RangeAggregateState.prepare(
+        input.spark,
+        input.meta.location,
+        frozen,
+        input.pinned,
+        Some(previous),
+        input.batches
+      )
+    } yield RangeUpdate(input.pinned, update)
+  }
+
+  private def ranges(spark: SparkSession, analyzed: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
+    if (!RangeAggregateState.candidate(analyzed)) None
+    else
+      Try {
+        val clock     = Literal.create(java.sql.Timestamp.from(now), TimestampType)
+        val frozen    = analyzed.transformAllExpressions { case _: CurrentTimestamp => clock }
+        val schemas   = sources.map(name => name -> spark.table(name).schema).toMap
+        val snapshots = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, frozen)
+        RangeAggregateState.analyze(spark, snapshots, frozen).map(_ => RangeGroups(frozen))
+      }.toOption.flatten
+
+  final case class Program(plan: Plan, now: Instant, signature: String) {
+    def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
+
+    def classification: MvCommandHelper.EffectiveClassification =
+      MvCommandHelper.EffectiveClassification(
+        plan.refreshTypeName,
+        plan.refreshType,
+        plan.refreshTypeName,
+        plan.reason,
+        emitsCascadeViewDelta = true
+      )
+
+    // The executable program is the typed Catalyst plan, not native SQL.
+    def compiled: CompiledRefresh = CompiledRefresh(plan.refreshType, plan.refreshTypeName, "", "")
+
+    def state: Map[String, String] = Map(Property -> s"$now|$signature")
+
+    def previous(properties: Map[String, String]): Instant = {
+      val saved   = properties(Property)
+      val instant = readInstant(saved)
+      require(saved == s"$instant|$signature", "Clocked CDF query or SQL settings changed")
+      instant
+    }
+
+    def refresh(
+        spark: SparkSession,
+        meta: MvMetadata,
+        schemas: Map[String, StructType],
+        batches: Seq[CdfChangeBatch],
+        appends: Map[String, CdfChangeAvailability.ProvenAppend],
+        insertOnly: => Boolean,
+        writeSlice: SliceWriter = _ => false,
+        locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
+    ): Option[Result] = {
+      val last    = previous(meta.properties)
+      val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked)
+      val inputs  = pinned.sources.map(s => s.name -> s).toMap
+      val changed = batches.map(b => b.baseTable -> b).toMap
+      require(changed.size == batches.size && changed.keySet.subsetOf(inputs.keySet))
+      require(appends.isEmpty || appends.keySet == changed.keySet)
+      val watermarks = meta.changeWatermarks
+      inputs.foreach { case (name, s) =>
+        val start = changed.get(name).fold(s.version) { batch =>
+          require(batch.hasBaseline && batch.endVersionInclusive == s.version)
+          if (appends.nonEmpty) require(appends(name) == CdfChangeAvailability.ProvenAppend(s.dataPath, s.tableId))
+          else {
+            val log = locked.get(name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).get
+            CdfCreateSnapshots.verifyChanges(log, s.tableId, batch.startVersionExclusive, s.version)
+          }
+          batch.startVersionExclusive
+        }
+        require(
+          s.tracked && watermarks.get(name).contains(ChangeWatermark.DeltaVersion(start)),
+          s"Clocked CDF source '$name' has no matching watermark at version $start"
+        )
+        require(
+          CdfCreateSnapshots.trackedAtCreate(meta.properties, name, s.dataPath, s.tableId, start),
+          s"Clocked CDF source '$name' does not match the recorded Delta identity at version $start"
+        )
+      }
+      val head = DeltaTableVersion.deltaLogOption(spark, meta.location).get.update()
+      require(
+        head.version == meta.lastVersion && meta.properties
+          .get(MvMetadata.TargetDeltaTableIdKey)
+          .contains(head.metadata.id)
+      )
+      require(
+        head.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq == plan.frozen.output.map(a =>
+          a.name -> a.dataType
+        )
+      )
+      def read(batch: CdfChangeBatch): DataFrame = {
+        val source = inputs(batch.baseTable)
+        val raw = spark.read
+          .format("delta")
+          .option("ignoreMissingFiles", "false")
+          .option("ignoreCorruptFiles", "false")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", batch.startVersionExclusive + 1L)
+          .option("endingVersion", source.version)
+          .load(source.dataPath)
+        MvProjectionSource.project(
+          raw,
+          source.schema,
+          Seq("_change_type"),
+          locked
+            .get(source.name)
+            .fold(MvProjectionSource.outputNames(spark, source.name))(s =>
+              MvProjectionSource.outputNames(s.rows.queryExecution.analyzed)
+            )
+        )
+      }
+      if (batches.isEmpty && plan.unchanged(last)) Some(Unchanged)
+      else if (plan.drivingTable.exists(pinned.emptySources.contains) && head.checksumOpt.exists(_.numFiles == 0L))
+        Some(Update("clocked_empty_driver", () => ()))
+      else plan.changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly, writeSlice))
+    }
+  }
+
+  def admit(
+      spark: SparkSession,
+      policy: RefreshPolicy,
+      sql: String,
+      analyzed: LogicalPlan,
+      sources: Seq[String]
+  ): Option[Program] =
+    if (
+      (policy == RefreshPolicy.Incremental || policy == RefreshPolicy.IncrementalStrict) &&
+      ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf
+    )
+      prepare(spark, sql, analyzed, sources, staticKeys = policy == RefreshPolicy.IncrementalStrict)
+    else None
+
+  def prepare(
+      spark: SparkSession,
+      sql: String,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      instant: Instant = Instant.now(),
+      staticKeys: Boolean = true
+  ): Option[Program] = {
+    if (sources.isEmpty) return None
+    val timed = analyzed.exists(_.expressions.exists(_.exists {
+      case _: CurrentTimestamp | _: CurrentDate => true
+      case _                                    => false
+    }))
+    // A strict keyed plan can reuse the same pinned source and target checks.
+    // These plans need no work on a clock tick without a source commit.
+    val keyed =
+      if (!timed && staticKeys)
+        KeyedMembership
+          .plan(spark, analyzed, sources)
+          .orElse(LatestDistinctSnapshot.plan(spark, analyzed, sources))
+          .orElse(CalendarKeyed.static(spark, analyzed, sources, instant))
+      else None
+    if ((!timed && keyed.isEmpty) || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
+    val now = instant.truncatedTo(ChronoUnit.MICROS)
+    // Test the history proof on the shared CTE graph before other recognizers
+    // inline it once per consumer. A time axis may feed every step in the query.
+    keyed
+      .orElse(CalendarHistory.plan(spark, analyzed, sources, now))
+      .orElse(CalendarProjection.plan(spark, analyzed, sources, now))
+      .orElse(InventorySnapshot.plan(spark, analyzed, sources, now))
+      .orElse(CalendarAggregate.plan(spark, analyzed, sources, now))
+      .orElse(CalendarRanking.plan(spark, analyzed, sources, now))
+      .orElse(CalendarKeyed.plan(spark, analyzed, sources, now))
+      .orElse(ClockedUnionPartition.plan(spark, analyzed, sources, now))
+      .orElse(RankedAggregateSpine.plan(spark, analyzed, sources, now))
+      .orElse(ClockedLookupWindows.plan(spark, analyzed, sources, now))
+      .orElse(CalendarSpan.plan(spark, analyzed, now))
+      .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now))
+      .orElse(ranges(spark, analyzed, sources, now))
+      .filter { p =>
+        p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&
+        MvDeterminism.varyingExpressions(p.frozen).isEmpty &&
+        !p.frozen.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+      }
+      .map { p =>
+        val settings =
+          FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(analyzed))
+        Program(p, now, settings + ":" + RewriteLineage.sha256Utf8(sql))
+      }
+  }
+}

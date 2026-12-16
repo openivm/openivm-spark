@@ -28,6 +28,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View
 }
 import org.apache.spark.sql.functions.col
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.IntegerType
 
 import scala.util.control.NonFatal
@@ -55,6 +56,15 @@ private[commands] object SharedProjectionUnion {
           fields.dropRight(1).map(f => f.name -> f.dataType)
       }
       .map(_.withColumn(weight, col(weight).cast(IntegerType)))
+  } catch { case NonFatal(_) => None }
+
+  /** Repair reads are already bound to their source snapshot. Keep the
+    * key lookup and the two-sided write intact, but scan shared inputs once.
+    */
+  def shareReads(rows: DataFrame): Option[DataFrame] = try {
+    val plan = rows.queryExecution.analyzed
+    if (!plan.deterministic || !plan.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType))) None
+    else compact(plan).map(StreamingDatasetAccess.ofRows(rows.sparkSession, _)).filter(_.schema == rows.schema)
   } catch { case NonFatal(_) => None }
 
   /** Emit each matching projection from one scan of an identical signed input.

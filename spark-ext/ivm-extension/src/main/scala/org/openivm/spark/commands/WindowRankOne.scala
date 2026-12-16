@@ -95,6 +95,12 @@ private[commands] object WindowRankOne {
     }
   }
 
+  def uniqueOn(plan: LogicalPlan, keys: Seq[Attribute]): Boolean =
+    rankedInput(plan).exists { case (prefix, _, partition) =>
+      val matched = keys.filter(plan.outputSet.contains).flatMap(atWindow(_, prefix)).map(_.exprId).toSet
+      partition.forall(k => matched.contains(k.exprId))
+    }
+
   private def rankedInput(plan: LogicalPlan): Option[(List[LogicalPlan], Window, Seq[Attribute])] = {
     val (prefix, window) = findWindow(plan, Nil).getOrElse(return None)
     if (window.child.exists(_.isInstanceOf[Window])) return None
@@ -390,7 +396,7 @@ private[commands] object WindowRankOne {
       case _                    => None
     }
 
-  private def atWindow(attribute: Attribute, path: List[LogicalPlan]): Option[Attribute] =
+  private[commands] def atWindow(attribute: Attribute, path: List[LogicalPlan]): Option[Attribute] =
     path.foldLeft(Option(attribute)) {
       case (current, project: Project) =>
         current.flatMap { attr =>

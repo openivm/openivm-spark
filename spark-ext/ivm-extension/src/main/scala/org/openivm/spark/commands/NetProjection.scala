@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
 import org.apache.spark.sql.functions.{col, coalesce, count, first, lit, max, min, raise_error, sum, when}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.LongType
+import org.apache.spark.sql.types.{DataType, LongType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
 import scala.util.control.NonFatal
@@ -17,20 +17,24 @@ import scala.util.control.NonFatal
 private[commands] object NetProjection {
   import DistinctPresence.{quote, SignColumn}
 
+  def changeWeight: org.apache.spark.sql.Column = {
+    val kind = col("_change_type")
+    when(kind.isin("insert", "update_postimage"), lit(1))
+      .when(kind.isin("delete", "update_preimage"), lit(-1))
+      .otherwise(raise_error(lit("Unexpected CDF row in signed projection")))
+  }
+
   def signed(
       spark: SparkSession,
       input: LogicalPlan,
       sources: Seq[String],
       read: String => DataFrame,
-      exactFloats: Boolean = false
+      supported: DataType => Boolean = CdfNetChangeGrouping.lossless
   ): Option[DataFrame] = {
     val names = input.output.map(_.name.toLowerCase(java.util.Locale.ROOT))
     if (
       names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
-      !input.output.forall(a =>
-        if (exactFloats) CdfNetChangeGrouping.supports(a.dataType) else CdfNetChangeGrouping.lossless(a.dataType)
-      ) ||
-      input.exists(_.isInstanceOf[Generate]) ||
+      !input.output.forall(a => supported(a.dataType)) ||
       MvDeterminism.varyingExpressions(input).nonEmpty ||
       input.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
     ) return None
@@ -38,16 +42,13 @@ private[commands] object NetProjection {
     def changes(source: String): DataFrame = {
       val rows = read(source)
       require(!rows.columns.exists(_.equalsIgnoreCase(SignColumn)))
-      val kind = col("_change_type")
-      rows.withColumn(
-        SignColumn,
-        when(kind.isin("insert", "update_postimage"), lit(1))
-          .when(kind.isin("delete", "update_preimage"), lit(-1))
-          .otherwise(raise_error(lit("Unexpected CDF row in signed projection")))
-      )
+      rows.withColumn(SignColumn, changeWeight)
     }
     AppendOnlyProjection.signedProjection(spark, input, sources, requireLosslessInput = false, Some(changes))
   }
+
+  def consolidateChanges(rows: DataFrame, observe: Long => Unit): DataFrame =
+    consolidated(CompactCdfWrite.forGrouping(rows, observe))
 
   def consolidated(rows: DataFrame): DataFrame = {
     val fields = rows.schema.fields.toSeq.filterNot(_.name == SignColumn)
@@ -65,7 +66,7 @@ private[commands] object NetProjection {
     else net.select((fields.map(f => col(quote(f.name))) :+ col(SignColumn)): _*)
   }
 
-  def changes(
+  def signedChanges(
       spark: SparkSession,
       query: => LogicalPlan,
       source: String,
@@ -74,9 +75,12 @@ private[commands] object NetProjection {
   ): Option[DataFrame] = try {
     val plan   = InlineCTE(alwaysInline = true)(query)
     val target = spark.read.format("delta").load(path)
-    if (target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType))
+    if (
+      plan.exists(_.isInstanceOf[Generate]) ||
+      target.schema.fields.map(f => f.name -> f.dataType).toSeq != plan.output.map(a => a.name -> a.dataType)
+    )
       None
-    else signed(spark, plan, Seq(source), _ => read, exactFloats = true).map(consolidated)
+    else signed(spark, plan, Seq(source), _ => read, CdfNetChangeGrouping.supports)
   } catch { case NonFatal(_) => None }
 
   // Spark's EXCEPT ALL generator. Avoid materializing an array of row indices.
@@ -88,7 +92,24 @@ private[commands] object NetProjection {
     StreamingDatasetAccess.ofRows(rows.sparkSession, output)
   }
 
-  def write(rows: DataFrame, target: String, path: String, version: Long)(
+  def replacement(current: DataFrame, changes: DataFrame, observe: Long => Unit = _ => ()): DataFrame = {
+    val weight = col(SignColumn)
+    val next   = consolidateChanges(current.withColumn(SignColumn, lit(1L)).unionByName(changes), observe)
+    expand(
+      next.where(
+        when(weight > 0 && weight <= Long.MaxValue, lit(true))
+          .otherwise(raise_error(lit("Invalid signed projection multiplicity")))
+      )
+    )
+  }
+
+  def write(
+      rows: DataFrame,
+      target: String,
+      path: String,
+      version: Long,
+      projectedSnapshot: => Option[DataFrame] = None
+  )(
       bounded: (DataFrame, Long) => Option[String]
   ): Unit = {
     val spark  = rows.sparkSession
@@ -102,24 +123,20 @@ private[commands] object NetProjection {
       if (stats.getDecimal(0).longValueExact() >= 0)
         inserts.write.format("delta").mode("append").save(path)
       else {
-        val old = spark.read.format("delta").option("versionAsOf", version).load(path)
+        lazy val old = spark.read.format("delta").option("versionAsOf", version).load(path)
         def affected(keys: DataFrame): DataFrame = {
           val matches =
             old.columns.map(name => col("t." + quote(name)).eqNullSafe(col("d." + quote(name)))).reduce(_ && _)
           old.as("t").join(keys.as("d"), matches, "left_semi")
         }
-        def replacement(current: DataFrame): DataFrame = {
-          val next = consolidated(current.withColumn(SignColumn, lit(1L)).unionByName(net))
-          expand(
-            next.where(
-              when(weight > 0 && weight <= Long.MaxValue, lit(true))
-                .otherwise(raise_error(lit("Invalid signed projection multiplicity")))
-            )
-          )
-        }
         bounded(net.drop(SignColumn), stats.getLong(2)) match {
           case Some(filter) =>
-            replacement(old.where(filter)).write
+            // A locked parent already stores the new bag. Restrict its
+            // projection to the very same buckets as the overwrite, including
+            // collisions. This avoids regrouping the old target plus the net.
+            projectedSnapshot
+              .fold(replacement(old.where(filter), net))(_.where(filter))
+              .write
               .format("delta")
               .mode("overwrite")
               .option("replaceWhere", filter)
@@ -130,7 +147,7 @@ private[commands] object NetProjection {
             // the affected SQL groups, with multiplicities computed by bits.
             val keys    = net.drop(SignColumn).distinct()
             val current = affected(keys)
-            WindowActiveKeys.replaceKeys(target, keys, replacement(current))
+            WindowActiveKeys.replaceKeys(target, keys, replacement(current, net))
           case None =>
             // Wide change sets stay relational.
             val neg       = net.filter(weight < 0).withColumn(SignColumn, -weight)

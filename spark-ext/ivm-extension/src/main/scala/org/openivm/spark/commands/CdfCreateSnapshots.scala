@@ -8,6 +8,8 @@ import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common.{
+  CdfChangeBatch,
+  CdfChangePropagation,
   ChangeWatermark,
   DeltaTableVersion,
   FeatureGate,
@@ -34,9 +36,17 @@ private[spark] object CdfCreateSnapshots {
   )
 
   final class Captured private[CdfCreateSnapshots] (
-      val sources: Seq[Source]
+      val sources: Seq[Source],
+      locked: Map[String, CdfChangePropagation.ResolvedSource],
+      val emptySources: Set[String] = Set.empty
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
+
+    def before(batches: Seq[CdfChangeBatch]): Captured =
+      atVersions(batches.map(b => b.baseTable -> b.startVersionExclusive).toMap)
+
+    def atVersions(versions: Map[String, Long]): Captured =
+      new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked)
 
     def properties: Map[String, String] = {
       val array = json.createArrayNode()
@@ -92,7 +102,7 @@ private[spark] object CdfCreateSnapshots {
           val matches = raw.schema.fields.filter(_.name.equalsIgnoreCase(field.name))
           matches.length != 1 || matches.head.dataType != field.dataType
         }
-        val projection = resolved.get(source.name) match {
+        val projection = resolved.get(source.name).orElse(locked.get(source.name).map(_.rows)) match {
           case Some(relation) => MvProjectionSource.projection(relation.queryExecution.analyzed)
           case None           => MvProjectionSource.projectionView(spark, source.name)
         }
@@ -300,7 +310,8 @@ private[spark] object CdfCreateSnapshots {
       sourceNames: Seq[String],
       schemas: Map[String, StructType],
       pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
-      analyzedInitial: LogicalPlan
+      analyzedInitial: LogicalPlan,
+      locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
   ): Captured = {
     def scans(plan: LogicalPlan): Seq[(LogicalRelation, TahoeFileIndex)] = {
       val local = plan match {
@@ -326,12 +337,19 @@ private[spark] object CdfCreateSnapshots {
         case _ => Nil
       }
     }
+    // An absence of data files is a proof for this exact version only.
+    // Recovered snapshots and before-images deliberately start without it.
+    val empty = Set.newBuilder[String]
     val trackedSources = sourceNames.distinct.map { name =>
-      val log = DeltaTableVersion.deltaLogOption(spark, name).getOrElse {
+      // A refresh may already hold the upstream MV lock and the exact
+      // physical log. Check its current version before binding the read.
+      val held = locked.get(name)
+      val log = held.map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).getOrElse {
         throw new IllegalStateException(s"CREATE source '$name' has no readable Delta log")
       }
       val snapshot = log.update()
       require(snapshot.version >= 0L, s"CREATE source '$name' has no committed Delta snapshot")
+      require(held.forall(_.version == snapshot.version), s"Locked source '$name' advanced during capture")
       val sourcePins = pins.filter(_.emitsResolved == name)
       sourcePins.foreach { pin =>
         require(
@@ -349,6 +367,7 @@ private[spark] object CdfCreateSnapshots {
           require(versions.size == 1, s"CREATE pinned source '$name' has no uniquely resolved physical snapshot")
           versions.head
         }
+      if (version == snapshot.version && snapshot.checksumOpt.exists(_.numFiles == 0L)) empty += name
       Source(name, log.dataPath.toString, snapshot.metadata.id, version, schemas(name), tracked = true)
     }
     val untracked = allScans
@@ -371,7 +390,7 @@ private[spark] object CdfCreateSnapshots {
         val dataPath = index.deltaLog.dataPath.toString
         Source(dataPath, dataPath, snapshot.metadata.id, versions.head, logical.schema, tracked = false)
       }
-    new Captured(trackedSources ++ untracked)
+    new Captured(trackedSources ++ untracked, locked, empty.result())
   }
 
   /** The recorded data path and table ID of each tracked source, by lower-case name. */
@@ -392,15 +411,29 @@ private[spark] object CdfCreateSnapshots {
   /** Current versions of the tracked `sources` that are no longer the physical Delta table the view recorded
     * (same data path and table ID). Views without a recorded vector report none.
     */
-  def replacedSources(spark: SparkSession, properties: Map[String, String], sources: Seq[String]): Map[String, Long] = {
+  def replacedSources(
+      spark: SparkSession,
+      properties: Map[String, String],
+      sources: Seq[String],
+      locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
+  ): Map[String, Long] = {
     val recorded = recordedIdentities(properties)
+    val direct   = sources.filter(s => !locked.contains(s) && recorded.contains(s.toLowerCase(java.util.Locale.ROOT)))
+    val logs     = DeltaTableVersion.catalogLogs(spark, direct)
     sources.flatMap { source =>
       recorded.get(source.toLowerCase(java.util.Locale.ROOT)).flatMap { case (dataPath, tableId) =>
-        DeltaTableVersion.deltaLogOption(spark, source).flatMap { log =>
-          val snapshot = log.update()
-          val replaced = path(log.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
-          if (replaced && snapshot.version >= 0L) Some(source -> snapshot.version) else None
-        }
+        // The upstream read lock covers both change collection and this check.
+        // Refresh the log and compare both identities even on a locked source.
+        locked
+          .get(source)
+          .map(_.log)
+          .orElse(logs.get(source))
+          .orElse(DeltaTableVersion.deltaLogOption(spark, source))
+          .flatMap { log =>
+            val snapshot = log.update()
+            val replaced = path(log.dataPath.toString) != path(dataPath) || snapshot.metadata.id != tableId
+            if (replaced && snapshot.version >= 0L) Some(source -> snapshot.version) else None
+          }
       }
     }.toMap
   }
@@ -434,7 +467,7 @@ private[spark] object CdfCreateSnapshots {
   ): Captured = {
     val current = capture(spark, sourceNames, schemas, Nil, analyzed)
     require(current.sources.size == vector.size, "The recorded source vector does not match the query's sources")
-    new Captured(current.sources.map { source =>
+    val recordedSources = current.sources.map { source =>
       val matches = vector.filter { entry =>
         entry.tracked == source.tracked &&
         (if (source.tracked) entry.name == source.name else path(entry.dataPath) == path(source.dataPath))
@@ -446,6 +479,7 @@ private[spark] object CdfCreateSnapshots {
         s"Source '${source.name}' was replaced after its snapshot was recorded"
       )
       source.copy(version = entry.version)
-    })
+    }
+    new Captured(recordedSources, Map.empty)
   }
 }

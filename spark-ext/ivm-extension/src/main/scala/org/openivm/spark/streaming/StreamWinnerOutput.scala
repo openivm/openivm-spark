@@ -1,6 +1,19 @@
 package org.openivm.spark.streaming
 
-import org.apache.spark.sql.SparkSession
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  EventTimeWatermark,
+  Filter,
+  Project,
+  SubqueryAlias,
+  Union
+}
+import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.execution.exchange.{REPARTITION_BY_NUM, ShuffleExchangeExec}
+import scala.util.control.NonFatal
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{Final, MaxBy, PartialMerge}
 import org.apache.spark.sql.catalyst.rules.Rule
@@ -17,6 +30,11 @@ import org.openivm.spark.commands.CdfNetChangeGrouping
 private[spark] final class StreamWinnerOutput(session: SparkSession) extends ColumnarRule {
   override def preColumnarTransitions: Rule[SparkPlan] = new Rule[SparkPlan] {
     override def apply(plan: SparkPlan): SparkPlan = plan match {
+      case e: ShuffleExchangeExec if e.shuffleOrigin == REPARTITION_BY_NUM =>
+        e.mapChildren(rewrite)
+      case _ => rewrite(plan)
+    }
+    private def rewrite(plan: SparkPlan): SparkPlan = plan match {
       case p @ ProjectExec(fields, a: SortAggregateExec)
           if a.isStreaming && fields.forall(_.deterministic) && FeatureGate.enabled(session) =>
         finalizeWinner(a).map(out => p.copy(child = out)).getOrElse(p)
@@ -86,4 +104,47 @@ private[spark] final class StreamWinnerOutput(session: SparkSession) extends Col
     result = ProjectExec(Seq(output), initialWinner(store, keys))
     if result.schema == a.schema
   } yield result
+}
+
+// Adjust only the final Delta write. Coalescing across the state stores
+// serializes their work. Repartitioning after the aggregate lets all the
+// existing state partitions run independently, including on a restart.
+private[streaming] object StreamWinnerOutput {
+  def forSink(frame: DataFrame, runtime: StreamingRuntimeOptions, sources: Seq[String]): DataFrame = try {
+    val spark = frame.sparkSession
+    val conf  = spark.sessionState.conf
+    if (
+      !spark.sparkContext.isLocal || runtime.outputMode != "append" || runtime.trigger != "availablenow" ||
+      sources.isEmpty || conf.numShufflePartitions <= 1 || conf.filesOpenCostInBytes <= 0L || !FeatureGate.enabled(
+        spark
+      )
+    )
+      return frame
+
+    val plan   = InlineCTE(alwaysInline = true)(frame.queryExecution.analyzed)
+    val leaves = plan.collectLeaves()
+    val eligible = leaves.size == sources.size && leaves.forall(_.isStreaming) &&
+      plan.exists(_.isInstanceOf[EventTimeWatermark]) && !plan.exists {
+        case _: Aggregate | _: EventTimeWatermark | _: Project | _: Filter | _: Union | _: SubqueryAlias => false
+        case n => n.children.nonEmpty
+      }
+    if (!eligible) return frame
+    plan.collect { case a: Aggregate => a } match {
+      case Seq(group)
+          if group.groupingExpressions.nonEmpty && group.aggregateExpressions.exists(_.exists(_.isInstanceOf[MaxBy])) =>
+        // Use the entire input's existing Delta statistics as an estimate.
+        // Never reconstruct missing sizes or count streaming input rows.
+        val sizes = sources.flatMap { p =>
+          val log = DeltaLog.forTable(spark, new Path(p))
+          log.unsafeVolatileSnapshot.checksumOpt.map(_.tableSizeBytes).filter(_ >= 0L)
+        }
+        if (sizes.size != sources.size) return frame
+        val bytes   = sizes.iterator.map(s => BigInt(s)).sum
+        val cost    = conf.filesOpenCostInBytes
+        val writers = ((bytes + cost - 1) / cost).max(1)
+        if (writers >= conf.numShufflePartitions || bytes > conf.filesMaxPartitionBytes) frame
+        else frame.repartition(writers.toInt)
+      case _ => frame
+    }
+  } catch { case NonFatal(_) => frame }
 }

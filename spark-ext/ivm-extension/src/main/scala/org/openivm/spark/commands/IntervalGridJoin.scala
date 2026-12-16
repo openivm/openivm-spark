@@ -36,7 +36,7 @@ private[commands] object IntervalGridJoin extends PredicateHelper {
     * before generating the grid. Compressed file size misses this work for
     * sparse grids. Skip the extra exchange for statically small grids.
     */
-  private def writers(spark: SparkSession, upperBytes: Option[BigInt], unpartitioned: => Boolean): Int = {
+  private[commands] def writers(spark: SparkSession, upperBytes: Option[BigInt], unpartitioned: => Boolean): Int = {
     val sc = spark.sparkContext
     if (
       !sc.isLocal || spark.sessionState.conf.numShufflePartitions != 1 ||
@@ -162,7 +162,7 @@ private[commands] object IntervalGridJoin extends PredicateHelper {
       if (direct.size == names.size) Some(direct -> g) else None
   }
 
-  private def domain(grid: LogicalPlan): Option[(Attribute, Int)] = for {
+  private[commands] def domain(grid: LogicalPlan): Option[(Attribute, Int)] = for {
     (names, g) <- projection(grid)
     if names.size == 1 && g.child.isInstanceOf[OneRowRelation]
     expr = names.head

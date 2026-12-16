@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   And,
   Attribute,
   AttributeMap,
+  AttributeReference,
   AttributeSet,
   Cast,
   EqualNullSafe,
@@ -212,7 +213,21 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       }
     }
 
+    // An input built only from literal rows reads no source, so it holds the same rows before
+    // and after the refresh and moves no partition.
+    def constant(plan: LogicalPlan): Boolean = plan match {
+      case _: OneRowRelation             => true
+      case local: LocalRelation          => !local.isStreaming
+      case _: View                       => false
+      case leaf if leaf.children.isEmpty => false
+      case node =>
+        node.expressions.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e)) &&
+        node.children.forall(constant)
+    }
+
     def projectKey(plan: LogicalPlan, key: Expression): Option[LogicalPlan] = plan match {
+      case fixed if constant(fixed) && key.deterministic && !SubqueryExpression.hasSubquery(key) =>
+        Some(LocalRelation(AttributeReference(keyName, key.dataType)()))
       case project: Project =>
         val inputs = AttributeMap(project.projectList.zip(project.output).map {
           case (alias: Alias, output) => output -> alias.child
@@ -620,7 +635,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   }
 
   /** The window-input attribute an output attribute passes through unchanged, if any. */
-  private def toWindow(window: Window, node: LogicalPlan, id: ExprId): Option[ExprId] =
+  private[commands] def toWindow(window: Window, node: LogicalPlan, id: ExprId): Option[ExprId] =
     if (node eq window) Some(id).filter(i => window.child.output.exists(_.exprId == i)).map { i =>
       // `SELECT k AS k, ... OVER (PARTITION BY k)` aliases the key beside the partition column
       // in the projection under the window; both carry the same value on every row.
@@ -899,7 +914,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
   }
 
-  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame): Unit = {
+  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame, clock: Option[(String, Long)] = None): Unit = {
     val spark    = rows.sparkSession
     val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
     val affected = s"openivm_keys_$suffix"
@@ -907,6 +922,9 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     try {
       keys.createOrReplaceTempView(affected)
       rows.createOrReplaceTempView(current)
+      val retained = clock.fold("") { case (column, micros) =>
+        s"\nWHEN NOT MATCHED BY SOURCE THEN UPDATE SET ${quote(column)} = timestamp_micros($micros)"
+      }
       val merge = keyedReplaceMerge(
         target,
         rows.schema,
@@ -914,8 +932,17 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
         s"SELECT * FROM ${quote(current)}",
         affected,
         keys.columns.toSeq
-      )
-      spark.sql(merge).collect()
+      ) + retained
+      // With deletion vectors Delta re-tests the null-safe ON condition
+      // on null-padded outer rows. An unmatched all-NULL delete marker
+      // can then appear matched and fail its insert-clause check.
+      val overrides =
+        if (keys.schema.forall(_.nullable))
+          Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+        else Map.empty[String, String]
+      MvCommandHelper.withSessionConf(spark, overrides) {
+        spark.sql(merge).collect()
+      }
     } finally {
       spark.catalog.dropTempView(current)
       spark.catalog.dropTempView(affected)

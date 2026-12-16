@@ -18,6 +18,15 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
   val StoredWinnersEnabledKey  = "spark.openivm.refresh.maxByStoredWinners.enabled"
   val KeyedRecomputeEnabledKey = "spark.openivm.refresh.maxByKeyedRecompute.enabled"
 
+  sealed trait WinnerWrite
+  case object Unchanged                               extends WinnerWrite
+  case object Append                                  extends WinnerWrite
+  case object Merge                                   extends WinnerWrite
+  final case class Replace(writers: Int, files: Long) extends WinnerWrite
+
+  final case class CheckedWinners(rows: DataFrame, write: WinnerWrite, release: () => Unit)
+  final case class WinnerCheck(replacement: Option[Replace], keep: CheckedWinners => Unit)
+
   def keyedRecompute(
       spark: SparkSession,
       sql: String,
@@ -26,7 +35,8 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       report: String => Unit = _ => (),
       saved: => Option[DataFrame] = None,
       onStoredWinners: Boolean => Unit = _ => (),
-      allowKeyedRecompute: Boolean = true
+      allowKeyedRecompute: Boolean = true,
+      checkWinners: => Option[WinnerCheck] = None
   ): Option[(DataFrame, DataFrame)] = try {
     new SharedMaxByAggregateRule(spark).keyedRecompute(
       spark.sql(sql),
@@ -34,7 +44,8 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       delta,
       saved,
       onStoredWinners,
-      allowKeyedRecompute
+      allowKeyedRecompute,
+      checkWinners
     ) match {
       case scala.util.Right(plan) =>
         report("applied")
@@ -231,7 +242,8 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       delta: DataFrame,
       saved: => Option[DataFrame],
       onStoredWinners: Boolean => Unit,
-      allowKeyedRecompute: Boolean
+      allowKeyedRecompute: Boolean,
+      checkWinners: => Option[SharedMaxByAggregateRule.WinnerCheck]
   ): Either[String, (DataFrame, DataFrame)] = {
     if (!SharedMaxByAggregateRule.stableQuery(query.queryExecution.analyzed)) return scala.util.Left("unstable_query")
 
@@ -271,7 +283,16 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
             val append =
               try {
                 saved.flatMap(
-                  storedRecompute(project, branches, exposedKey.toAttribute, deltaPlan, affected, _, restrict)
+                  storedRecompute(
+                    project,
+                    branches,
+                    exposedKey.toAttribute,
+                    deltaPlan,
+                    affected,
+                    _,
+                    restrict,
+                    checkWinners
+                  )
                 )
               } catch {
                 case NonFatal(error) =>
@@ -320,7 +341,8 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       delta: LogicalPlan,
       affected: LogicalPlan,
       saved: DataFrame,
-      restrict: LogicalPlan => LogicalPlan
+      restrict: LogicalPlan => LogicalPlan,
+      checkWinners: => Option[SharedMaxByAggregateRule.WinnerCheck]
   ): Option[(DataFrame, DataFrame, Boolean)] = {
     val outputs = AttributeSet(branches.head.key.toAttribute +: branches.map(_.result.toAttribute))
     if (!project.references.subsetOf(outputs)) return None
@@ -392,7 +414,8 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       delta,
       definitions.map(_._3),
       verifyMissing,
-      restrict
+      restrict,
+      checkWinners
     )
   }
 

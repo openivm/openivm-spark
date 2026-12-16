@@ -128,6 +128,36 @@ private[commands] object ForwardedClock {
         .get(StatementClockProjection.Property)
         .contains(FullSourceSnapshot.encode(meta.lastVersion, proof.snapshot.copy(sources = previous)))
     )
+    lazy val plan = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
+    propagate(spark, meta, current, changed, old, plan)
+  }
+
+  // ClockedCdf already checked the consumed versions and the pinned Delta
+  // identities. Still require one certified clock-only commit per input.
+  def onPinned(input: ClockedCdf.Inputs, plan: LogicalPlan): Option[DataFrame] = scala.util.Try {
+    val current = input.pinned.sources.map(s => FullSourceSnapshot.Source(s.name, s.dataPath, s.tableId, s.version))
+    val changed = input.batches.map(b => b.baseTable -> b).toMap
+    require(
+      changed.nonEmpty && changed.size == input.batches.size && changed.keySet.subsetOf(current.map(_.name).toSet)
+    )
+    propagate(
+      input.spark,
+      input.meta,
+      current,
+      changed,
+      StatementClockProjection.previousRows(input.spark, input.meta),
+      plan
+    )
+  }.toOption
+
+  private def propagate(
+      spark: SparkSession,
+      meta: MvMetadata,
+      current: Seq[FullSourceSnapshot.Source],
+      changed: Map[String, CdfChangeBatch],
+      old: => DataFrame,
+      plan: => LogicalPlan
+  ): DataFrame = {
     val columns = current.flatMap { source =>
       changed.get(source.name).map { b =>
         require(
@@ -146,7 +176,6 @@ private[commands] object ForwardedClock {
       }
     }.toMap
     val sourceOf  = WindowRefreshSources.resolve(spark, meta.sourceTables).get
-    val plan      = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
     val forwarded = trace(plan, sourceOf, columns)
     val times = forwarded.values.toSet.toSeq.map { name: String =>
       val s = current.find(_.name == name).get

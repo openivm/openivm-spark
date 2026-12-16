@@ -122,6 +122,7 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
     appends.forall(row => rebound(row.getAs[String]("refresh_id"))) shouldBe true
     val checked = steps.filter(_.getAs[String]("step_name") == "direct_cdf_union_checked_appends")
     checked should have size 1
+    checked.head.getAs[String]("detail") should include("source_count=2;reused_logs=2")
     val checkedId    = checked.head.getAs[String]("refresh_id")
     val checkedSteps = steps.filter(_.getAs[String]("refresh_id") == checkedId).map(_.getAs[String]("step_name"))
     checkedSteps should not contain "cdf_commit_classify"

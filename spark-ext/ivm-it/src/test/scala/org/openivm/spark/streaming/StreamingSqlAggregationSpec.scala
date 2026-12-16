@@ -138,9 +138,14 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
       val direct            = new java.util.concurrent.CountDownLatch(1)
       val emptyRestore      = new java.util.concurrent.CountDownLatch(1)
       val mergeAfterRestore = new java.util.concurrent.CountDownLatch(1)
+      val packed            = new java.util.concurrent.CountDownLatch(1)
       val listener = new org.apache.spark.scheduler.SparkListener {
         override def onOtherEvent(event: org.apache.spark.scheduler.SparkListenerEvent): Unit = event match {
           case start: org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart =>
+            if (
+              start.physicalPlanDescription.contains("REPARTITION_BY_NUM") &&
+              start.physicalPlanDescription.contains("StateStoreSave")
+            ) packed.countDown()
             def visit(node: org.apache.spark.sql.execution.SparkPlanInfo): Unit = {
               def state(child: org.apache.spark.sql.execution.SparkPlanInfo): Boolean =
                 child.nodeName == "StateStoreSave" || (child.nodeName == "InputAdapter" && child.children.exists(state))
@@ -156,15 +161,27 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
         }
       }
       spark.sparkContext.addSparkListener(listener)
-      val statement = s"""CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow') AS
+      val statement = s"""CREATE STREAMING TABLE $target PARTITIONED BY (part) OPTIONS ('trigger' = 'availableNow') AS
         |SELECT winner.part, winner.id, winner.payload FROM (
         |  SELECT MAX_BY(named_struct('part',e.part,'id',e.id,'payload',e.payload),
         |                named_struct('ts',e.ts,'id',e.id)) AS winner
         |  FROM STREAM $source WATERMARK e.ts DELAY OF INTERVAL 1 MINUTE AS e
         |  GROUP BY e.part, window(e.ts, '10 minutes')
         |)""".stripMargin
+      val partitions = "spark.sql.shuffle.partitions"
+      val before     = spark.conf.get(partitions)
       try {
-        createStreamingSqlToCompletion(statement)
+        spark.conf.set(partitions, "4")
+        def run(): Unit = {
+          val completed = createStreamingSqlToCompletion(statement)
+          assert(completed.progress.exists(_.stateOperators.exists(_.numShufflePartitions == 4L)))
+          assert(spark.conf.get(partitions) == "4")
+        }
+        run()
+        val known = org.openivm.spark.common.DeltaTableVersion
+          .deltaLogOption(spark, source)
+          .exists(_.update().checksumOpt.isDefined)
+        if (known) assert(packed.await(10, java.util.concurrent.TimeUnit.SECONDS))
         assert(direct.await(10, java.util.concurrent.TimeUnit.SECONDS))
         assert(emptyRestore.await(10, java.util.concurrent.TimeUnit.SECONDS))
         val first = "SELECT * FROM VALUES ('a',2,CAST(NULL AS STRING)), (NULL,3,'b') AS t(part,id,payload)"
@@ -177,13 +194,16 @@ class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSuppor
             "(7,TIMESTAMP '2024-01-01 01:02:00','a','update'), " +
             "(8,TIMESTAMP '2024-01-01 01:00:00','b','loses')"
         )
-        createStreamingSqlToCompletion(statement)
+        run()
         assert(mergeAfterRestore.await(10, java.util.concurrent.TimeUnit.SECONDS))
         assertFramesBagEqual(
           spark.table(target),
           spark.sql(first + " UNION ALL SELECT 'a',7,'update' UNION ALL SELECT 'b',9,'held'")
         )
-      } finally spark.sparkContext.removeSparkListener(listener)
+      } finally {
+        spark.conf.set(partitions, before)
+        spark.sparkContext.removeSparkListener(listener)
+      }
     }
 
     it("keeps one deterministic latest payload per key in a closed event-time window") {

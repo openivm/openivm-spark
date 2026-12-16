@@ -3,6 +3,46 @@ package org.openivm.spark.commands
 import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
+class NetProjectionSnapshotCdfSpec extends IvmParitySpecBase("projection-snapshot-cdf") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey   -> "true",
+    AppendOnlyProjection.EnabledKey -> "true"
+  )
+
+  it("reprojects a pinned parent without dropping colliding rows or duplicate deliveries") {
+    sql("CREATE TABLE source_bag(id INT, a STRING, b STRING) USING DELTA")
+    sql("INSERT INTO source_bag VALUES (1,NULL,'X'), (2,'x',NULL), (3,'x',NULL), (4,NULL,NULL)")
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW parent_bag $policy AS SELECT * FROM source_bag")
+    val q = "SELECT lower(a) a, lower(b) b FROM parent_bag WHERE id > 0"
+    sql(s"CREATE MATERIALIZED VIEW projected_bag $policy AS $q")
+    val counts = "SELECT a, count(*) n FROM projected_bag GROUP BY a"
+    sql(s"CREATE MATERIALIZED VIEW bag_counts $policy AS $counts")
+    def check(): Unit = {
+      refreshMv("parent_bag")
+      refreshMv("projected_bag")
+      refreshMv("bag_counts")
+      assertMvCorrect("projected_bag", q)
+      assertMvCorrect("bag_counts", counts)
+    }
+    // Both (NULL, 'x') and ('x', NULL) hash to the same bucket.
+    sql("UPDATE source_bag SET b='y' WHERE id=1")
+    check()
+    sql("DELETE FROM source_bag WHERE id=2")
+    check()
+    sql("INSERT INTO source_bag VALUES (5,'z',NULL)")
+    check()
+    // Preserve the signed repair when the log does not have a checksum.
+    val plan        = spark.table("parent_bag").queryExecution.analyzed
+    val log         = org.openivm.spark.common.DeltaTableVersion.deltaLogFromPlan(plan).get
+    val hasChecksum = log.update().checksumOpt.isDefined
+    if (spark.version.startsWith("4.")) assert(hasChecksum)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("projected_bag"))
+    steps.count(_.stepName == "signed_projection_replace") shouldBe 2
+    steps.count(_.stepName == "signed_projection_snapshot") shouldBe (if (hasChecksum) 2 else 0)
+  }
+}
+
 class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey   -> "true",
@@ -103,5 +143,87 @@ class NetProjectionCdfSpec extends IvmParitySpecBase("net-projection-cdf") with 
     RefreshProfileCatalog
       .scanAll(spark)
       .count(r => r.viewName.endsWith("labels") && r.stepName == "projection_cdf_net") shouldBe 4
+  }
+}
+
+class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projection") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey   -> "true",
+    AppendOnlyProjection.EnabledKey -> "true",
+    "spark.sql.shuffle.partitions"  -> "4"
+  )
+
+  it("avoids a shuffle only for bounded changes and counts every occurrence of a feed") {
+    sql("CREATE TABLE parcels(id INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO parcels VALUES (1),(1),(2),(NULL)")
+    val frame = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", 1)
+      .option("endingVersion", 1)
+      .table("parcels")
+    val feed    = org.openivm.spark.common.ChangeFeedStatistics.sized(spark, frame).select("id")
+    var bytes   = 0L
+    val reduced = CompactCdfWrite.forGrouping(feed, b => bytes = b)
+    bytes should be > 0L
+    val cost      = "spark.sql.files.openCostInBytes"
+    val adaptive  = "spark.sql.adaptive.enabled"
+    val originals = Seq(cost, adaptive).map(k => k -> spark.conf.get(k))
+    try {
+      spark.conf.set(adaptive, "false")
+      val groups = reduced.groupBy("id").count()
+      groups.queryExecution.executedPlan.exists(_.nodeName == "Coalesce") shouldBe true
+      groups.queryExecution.executedPlan.exists(_.nodeName == "Exchange") shouldBe false
+      groups.collect().toSeq should contain theSameElementsAs feed.groupBy("id").count().collect().toSeq
+
+      def unchanged(rows: org.apache.spark.sql.DataFrame): Unit =
+        (CompactCdfWrite.forGrouping(rows, _ => ()) eq rows) shouldBe true
+
+      unchanged(frame)
+      unchanged(feed.union(spark.range(1).selectExpr("cast(id as int) AS id")))
+      unchanged(feed.crossJoin(feed))
+      spark.conf.set(cost, bytes)
+      unchanged(feed.union(feed))
+      spark.conf.set(cost, bytes - 1L)
+      unchanged(feed)
+      spark.conf.get("spark.sql.shuffle.partitions") shouldBe "4"
+    } finally originals.foreach { case (k, v) => spark.conf.set(k, v) }
+  }
+
+  it("folds signed changes into a small terminal bag until a downstream consumer is created") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE deliveries(id INT, k STRING, d DOUBLE) USING DELTA")
+    sql("""INSERT INTO deliveries VALUES (1,NULL,1D),(2,NULL,1D),(3,'x',CAST('-0.0' AS DOUBLE)),
+      | (4,'x',CAST('0.0' AS DOUBLE)),(5,'a',NULL),(6,'A',NULL)""".stripMargin)
+    val query = "SELECT lower(k) label, d FROM deliveries"
+    sql(s"CREATE MATERIALIZED VIEW labels $policy AS $query")
+    val path = mvDataLocation("labels")
+    val log  = org.openivm.spark.common.DeltaTableVersion.deltaLogOption(spark, path).get
+    def folds = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("labels") && r.stepName == "terminal_projection_fold")
+    def check(dml: String): Unit = {
+      sql(dml)
+      refreshMv("labels")
+      assertMvCorrect("labels", query)
+    }
+    val checksum = log.update().checksumOpt.isDefined
+    check("DELETE FROM deliveries WHERE id=2")
+    if (spark.version.startsWith("4.")) assert(checksum)
+    if (checksum) folds shouldBe 1
+    val zeros = spark
+      .sql("SELECT d FROM labels WHERE label='x'")
+      .collect()
+      .map(row => java.lang.Double.doubleToRawLongBits(row.getDouble(0)))
+    zeros.toSeq should contain theSameElementsAs Seq(Long.MinValue, 0L)
+    check("UPDATE deliveries SET k=upper(k) WHERE id=5")
+    check("UPDATE deliveries SET k='X', d=NULL WHERE id IN (1,6)")
+    val before = folds
+    val child  = "SELECT label, COUNT(*) n FROM labels GROUP BY label"
+    sql(s"CREATE MATERIALIZED VIEW counts $policy AS $child")
+    check("DELETE FROM deliveries WHERE id=3")
+    refreshMv("counts")
+    folds shouldBe before
+    assertMvCorrect("counts", child)
   }
 }
