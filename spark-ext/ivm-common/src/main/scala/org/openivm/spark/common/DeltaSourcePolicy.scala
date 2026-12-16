@@ -11,6 +11,7 @@ final case class DeltaSourcePolicy(mode: String, skip: Boolean) {
 }
 
 object DeltaSourcePolicy {
+  val Property = "_ivm_delta_inputs_v1"
   final case class Declaration(identifier: Seq[String], policy: DeltaSourcePolicy)
 
   def parse(options: Map[String, String]): DeltaSourcePolicy = {

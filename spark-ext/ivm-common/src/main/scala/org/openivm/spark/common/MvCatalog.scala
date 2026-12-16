@@ -722,6 +722,11 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       perMvDb.withBatch { batch =>
         writeMetadata(perMvDb, batch, meta)
         rewriteProperties(perMvDb, batch, meta.properties)
+        if (meta.properties.contains(DeltaSourcePolicy.Property)) {
+          val versions = meta.changeWatermarks.collect { case (name, ChangeWatermark.DeltaVersion(v)) => name -> v }
+          RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, versions)
+          RetainedDeltaRows.committed(perMvDb, batch)
+        }
       }
     }
 

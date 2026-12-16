@@ -464,7 +464,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       case p: Project if (windowSlice && windows.nonEmpty) || bindCalendar.nonEmpty =>
         p.child -> p.projectList.filter(_.references.nonEmpty)
       case u: Union if bindCalendar.nonEmpty && !u.byName && !u.allowMissingCol => u -> u.output
-      case a: Aggregate if windowSlice && windows.nonEmpty && a.groupingExpressions.nonEmpty =>
+      case a: Aggregate if windowSlice && (windows.nonEmpty || bindCalendar.nonEmpty) && a.groupingExpressions.nonEmpty =>
         a -> a.output
       case u: Union if upstream.nonEmpty && !u.byName && !u.allowMissingCol =>
         if (u.exists(_.isInstanceOf[Window])) u -> u.output.filter(_.dataType == org.apache.spark.sql.types.StringType)

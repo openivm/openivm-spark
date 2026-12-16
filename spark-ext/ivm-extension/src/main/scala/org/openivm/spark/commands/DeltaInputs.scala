@@ -1,0 +1,357 @@
+package org.openivm.spark.commands
+
+import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import com.fasterxml.jackson.databind.node.ObjectNode
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
+import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Except, Intersect, LogicalPlan, Union, View}
+import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.functions.{col, lit}
+import org.apache.spark.sql.types.StructType
+import org.openivm.spark.common._
+
+import scala.jdk.CollectionConverters._
+
+/** One subscription per physical input and MV, independent of the session's staging ledger. */
+private[commands] object DeltaInputs {
+  import CdfCreateSnapshots.{Captured, Source}
+  import DeltaSourcePolicy.{Declaration, Property}
+  import DistinctPresence.quote
+  import RewriteLineage.sha256Utf8
+
+  private val json = new ObjectMapper()
+
+  final case class Rule(policy: DeltaSourcePolicy, managed: Boolean, columns: Seq[String])
+
+  private def occurrences(query: LogicalPlan): Seq[(String, LogicalPlan)] = {
+    def visit(plan: LogicalPlan): Seq[(String, LogicalPlan)] = plan match {
+      case _: LogicalRelation | _: DataSourceV2Relation =>
+        WindowRefreshSources.identifier(plan).map(id => MvCommandHelper.metaName(id) -> plan).toSeq
+      case v: View if MvProjectionSource.isProjection(v) => Seq(MvCommandHelper.metaName(v.desc.identifier) -> v)
+      case n =>
+        val subs = n.expressions.flatMap(_.collect { case s: SubqueryExpression => s.plan })
+        (n.children ++ subs).flatMap(visit)
+    }
+    visit(query)
+  }
+
+  def resolve(
+      spark: SparkSession,
+      query: LogicalPlan,
+      declarations: Seq[Declaration],
+      sources: Seq[String]
+  ): Map[String, Rule] = {
+    val leaves = occurrences(query).groupBy(_._1)
+    require(leaves.keySet == sources.toSet, "Every Delta subscription must have a resolved physical input")
+    val declared = declarations.flatMap { declaration =>
+      val name = declaration.identifier.map(quote).mkString(".")
+      val input = occurrences(spark.table(name).queryExecution.analyzed)
+      require(input.nonEmpty, s"Delta options on $name did not resolve to a table")
+      input.map { case (physical, _) => physical -> declaration.policy }
+    }.groupBy(_._1)
+    require(declared.keySet.subsetOf(leaves.keySet), "Delta options cannot be attached to a CTE or unresolved relation")
+    val references = (query.output ++ query.collectWithSubqueries {
+      // Set operations also compare or forward columns by position, not expression id.
+      case n @ (_: Union | _: Distinct | _: Except | _: Intersect) => n.children.flatMap(_.output)
+      case n => n.references.toSeq
+    }.flatten).map(_.exprId).toSet
+    val resolved = sources.map { name =>
+      val options = declared.getOrElse(name, Nil).map(_._2)
+      require(options.isEmpty || (options.distinct.size == 1 && options.size == leaves(name).size),
+        s"Every occurrence of $name must declare the same Delta source options")
+      val log = DeltaTableVersion.deltaLogOption(spark, name).getOrElse(
+        throw new IllegalArgumentException(s"Delta source $name has no physical log"))
+      val snapshot = log.update()
+      require(snapshot.version >= 0L, s"Delta source $name has no committed version")
+      val managed = DeltaSourcePolicy.isManaged(spark, log.dataPath.toString, snapshot.metadata.id)
+      require(!managed || options.isEmpty, s"Raw Delta options are not allowed on managed input $name")
+      val cdf = CdfChangePropagation.logHasCdf(log)
+      val default = if (cdf || (!managed && ChangeFeedMode.fromSession(spark) == ChangeFeedMode.Cdf)) "cdf" else "log"
+      val policy = options.headOption.getOrElse(DeltaSourcePolicy(default, skip = false))
+      require(policy.mode != "cdf" || cdf, s"Delta change data feed is not enabled for $name")
+      val schema = leaves(name).head._2.schema
+      require(!schema.fieldNames.exists(n => Set("_change_type", "_commit_version", "_commit_timestamp")
+        .contains(n.toLowerCase(java.util.Locale.ROOT))), s"Source $name conflicts with Delta change metadata")
+      val used = leaves(name).flatMap(_._2.output).filter(a => references(a.exprId)).map(_.name).toSet
+      val columns = if (policy.skip) schema.fieldNames.toVector.filter(used) else Nil
+      (name, snapshot.metadata.id, Rule(policy, managed, columns))
+    }
+    resolved.groupBy(_._2).values.foreach { same =>
+      require(same.map(_._3.policy).distinct.size == 1, "Conflicting Delta source options on aliases of one table")
+    }
+    resolved.map { case (name, _, rule) => name -> rule }.toMap
+  }
+
+  def program(spark: SparkSession, sql: String, analyzed: LogicalPlan, sources: Seq[String]): ClockedCdf.Program = {
+    val expanded = analyzed.transformDownWithSubqueries {
+      case v: View if !MvProjectionSource.isProjection(v) => v.child
+    }
+    ClockedCdf.prepare(spark, sql, expanded, sources, sourceLocal = true).getOrElse(
+      throw new IllegalStateException("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: no signed Delta input plan"))
+  }
+
+  private final case class Point(source: Source, rule: Rule, baseline: Long, head: Option[RetainedDeltaRows.Head]) {
+    val name: String = source.name
+    def signature: String = sha256Utf8(json.writeValueAsString(Array(name, source.dataPath, source.tableId,
+      source.schema.toDDL, rule.policy.mode, rule.policy.skip.toString, rule.managed.toString,
+      json.writeValueAsString(rule.columns.asJava))))
+    def identity: String = sha256Utf8(s"$signature:$baseline")
+    def proof(view: String): String =
+      "openivm_accepted_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${head.get.digest}")
+
+    def project(rows: DataFrame): DataFrame = rows.select(rule.columns.map(n => col(quote(n))): _*)
+
+    def retain(view: String, rows: DataFrame, version: Long): Point =
+      copy(head = Some(RetainedDeltaRows.append(project(rows), view, identity, version, head)))
+
+    def retained(spark: SparkSession, view: String): Option[(String, () => DataFrame)] = head.map { state =>
+      require(baseline <= state.version && state.version <= source.version, "Invalid accepted input cut")
+      RetainedDeltaRows.verify(spark, view, state, identity)
+      lazy val frame = {
+        val schema = StructType(rule.columns.map(source.schema(_)))
+        val rows = RetainedDeltaRows.read(spark, view, state, identity, proof(view), schema)
+        val columns = source.schema.fields.toSeq.map { f =>
+          if (rule.columns.contains(f.name)) col(quote(f.name))
+          else lit(null).cast(f.dataType).as(f.name, f.metadata)
+        }
+        rows.select(columns: _*)
+      }
+      name -> (() => frame)
+    }
+
+    def entry(view: String, start: Long, change: Option[DeltaSourceChanges.Plan]): ObjectNode = {
+      val node = json.createObjectNode()
+      node.put("name", name)
+      node.put("path", source.dataPath)
+      node.put("table_id", source.tableId)
+      node.put("version", source.version)
+      node.put("tracked", true)
+      node.put("binding", if (rule.policy.skip) "logical" else "exact")
+      node.put("managed", rule.managed)
+      node.put("change_feed_mode", rule.policy.mode)
+      node.put("skip_change_commits", rule.policy.skip)
+      node.put("start_version", start)
+      node.put("baseline_version", baseline)
+      node.put("source_signature", signature)
+      head.foreach { state =>
+        node.put("history_id", state.id)
+        node.put("history_version", state.version)
+        node.put("history_sha256", state.digest)
+        node.put("retained_scan", proof(view))
+        val names = node.putArray("retained_columns")
+        rule.columns.foreach(names.add(_))
+      }
+      def ranges(key: String, intervals: Seq[(Long, Long)]): Unit = {
+        val array = node.putArray(key)
+        intervals.foreach { case (from, to) => array.addArray().add(from).add(to) }
+      }
+      ranges("accepted_ranges", change.toSeq.flatMap(_.accepted))
+      ranges("skipped_ranges", change.toSeq.flatMap(_.skipped))
+      ranges("maintenance_ranges", change.toSeq.flatMap(_.maintenance))
+      val resets = node.putArray("overwrites")
+      change.toSeq.flatMap(_.overwrites).foreach { reset =>
+        val proof = resets.addObject()
+        proof.put("version", reset.version)
+        proof.put("operation", reset.operation)
+        proof.put("scope", "whole_source")
+        proof.put("previous_files", reset.previousFiles)
+        proof.put("removed_files", reset.removedFiles)
+        proof.put("added_files", reset.addedFiles)
+      }
+      node
+    }
+  }
+
+  private def point(view: String, source: Source, node: JsonNode): Point = {
+    require(node.path("name").asText == source.name && node.path("path").asText == source.dataPath &&
+      node.path("table_id").asText == source.tableId && node.path("version").isIntegralNumber &&
+      node.path("version").asLong() == source.version && node.path("skip_change_commits").isBoolean &&
+      node.path("managed").isBoolean && node.path("baseline_version").isIntegralNumber,
+      s"Delta input ${source.name} changed identity or lost its cursor")
+    val policy = DeltaSourcePolicy(node.path("change_feed_mode").asText(), node.get("skip_change_commits").asBoolean())
+    val rule = Rule(policy, node.get("managed").asBoolean(), node.path("retained_columns").elements().asScala.map(_.asText()).toVector)
+    val state = if (!policy.skip) None else {
+      require(!rule.managed && node.path("history_version").isIntegralNumber && node.path("retained_columns").isArray)
+      Some(RetainedDeltaRows.Head(node.get("history_id").asText(), node.get("history_version").asLong(),
+        node.get("history_sha256").asText()))
+    }
+    val result = Point(source, rule, node.get("baseline_version").asLong(), state)
+    require(result.baseline >= 0 && result.baseline <= source.version &&
+      node.path("source_signature").asText() == result.signature &&
+      (if (policy.skip) node.path("retained_scan").asText() == result.proof(view) && node.path("binding").asText() == "logical"
+       else node.path("binding").asText() == "exact"), "Delta input definition changed")
+    result
+  }
+
+  private def vector(view: String, cut: Captured, nodes: Seq[JsonNode]): Seq[Point] = {
+    val byName = nodes.map(n => n.get("name").asText() -> n).toMap
+    require(nodes.size == byName.size && byName.keySet == cut.versions.keySet && cut.sources.forall(_.tracked),
+      "Delta input vector does not cover the defining query")
+    cut.sources.map(source => point(view, source, byName(source.name)))
+  }
+
+  def replay(spark: SparkSession, view: String, cut: Captured, nodes: Seq[JsonNode]): Captured =
+    cut.withInputs(vector(view, cut, nodes).flatMap(_.retained(spark, view)).toMap)
+
+  def create(
+      spark: SparkSession,
+      view: String,
+      query: LogicalPlan,
+      sql: String,
+      rules: Map[String, Rule],
+      captured: Captured
+  ): Map[String, String] = {
+    require(captured.sources.forall(_.tracked) && captured.versions.keySet == rules.keySet, "Untracked Delta input")
+    val points = captured.sources.sortBy(_.name).map { source =>
+      val rule = rules(source.name)
+      val base = Point(source, rule, source.version, None)
+      if (rule.policy.skip) base.retain(view, CdfCreateSnapshots.readSnapshot(spark, source), source.version)
+      else base
+    }
+    val state = json.createObjectNode()
+    state.put("definition", definition(view, sql, query, points))
+    state.putNull("previous_clock_micros")
+    val entries = state.putArray("sources")
+    points.foreach(p => entries.add(p.entry(view, p.source.version, None)))
+    Map(Property -> json.writeValueAsString(state))
+  }
+
+  private def definition(view: String, sql: String, query: LogicalPlan, points: Seq[Point]): String = {
+    val views = RefreshEvidence.viewDefinitions(query)
+      .getOrElse(throw new IllegalArgumentException("Delta inputs require replayable view definitions"))
+    sha256Utf8(s"$view:${sha256Utf8(sql)}:$views:${points.map(_.signature).sorted.mkString(":")}")
+  }
+
+  def definition(properties: Map[String, String]): String =
+    json.readTree(properties(Property)).get("definition").asText()
+
+  def recorded(
+      spark: SparkSession,
+      view: String,
+      sql: String,
+      query: LogicalPlan,
+      captured: Captured,
+      encoded: String,
+      rules: Option[Map[String, Rule]] = None
+  ): Captured = {
+    val state = json.readTree(encoded)
+    val entries = state.get("sources").elements().asScala.toVector
+    val versions = entries.map(n => n.get("name").asText() -> n.get("version").asLong()).toMap
+    val intervals = captured.sources.map { source =>
+      val version = versions(source.name)
+      require(version >= 0 && version <= source.version, "Captured source version is no longer available")
+      CdfChangeBatch(source.name, version, source.version)
+    }
+    val cut = captured.before(intervals)
+    val points = vector(view, cut, entries)
+    require(state.get("definition").asText() == definition(view, sql, query, points) &&
+      rules.forall(_ == points.map(p => p.name -> p.rule).toMap), "Recovered Delta input definition changed")
+    cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+  }
+
+  final case class Cut(
+      pinned: Captured,
+      intervals: Seq[CdfChangeBatch],
+      active: Seq[CdfChangeBatch],
+      feeds: Map[String, DataFrame],
+      insertOnly: Boolean,
+      overwrite: Boolean,
+      skipped: Boolean,
+      encoded: String
+  )
+
+  def collect(
+      spark: SparkSession,
+      meta: MvMetadata,
+      analyzed: LogicalPlan,
+      captured: Captured,
+      previousClock: Option[Long]
+  ): Cut = {
+    val view = MvCommandHelper.metaName(meta.name)
+    val state = json.readTree(meta.properties(Property))
+    val entries = state.get("sources").elements().asScala.toVector
+    val versions = meta.changeWatermarks.collect { case (s, ChangeWatermark.DeltaVersion(v)) => s -> v }
+    require(versions.keySet == captured.versions.keySet, "Missing Delta input baseline")
+    val intervals = captured.sources.flatMap { source =>
+      val start = versions(source.name)
+      require(source.tracked && start <= source.version &&
+        CdfCreateSnapshots.trackedAtCreate(meta.properties, source.name, source.dataPath, source.tableId, start),
+        s"Delta input ${source.name} changed identity or moved backwards")
+      if (start == source.version) None else Some(CdfChangeBatch(source.name, start, source.version))
+    }
+    val prior = captured.before(intervals)
+    val points = vector(view, prior, entries)
+    val signature = definition(view, meta.querySql, analyzed, points)
+    require(state.path("definition").asText() == signature && meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(signature),
+      "Delta input query, view, or source definition changed")
+    val old = points.map(p => p.name -> p).toMap
+    val logs = captured.sources.map { s =>
+      val log = DeltaTableVersion.deltaLogOption(spark, s.name).get
+      val rule = old(s.name).rule
+      require(DeltaSourcePolicy.isManaged(spark, s.dataPath, s.tableId) == rule.managed, "Delta input ownership changed")
+      require(rule.policy.mode != "cdf" || CdfChangePropagation.logHasCdf(log), "Delta change feed is no longer enabled")
+      s.name -> log
+    }.toMap
+    val changes = intervals.map { b =>
+      val p = old(b.baseTable)
+      val policy = p.rule.policy
+      b.baseTable -> DeltaSourceChanges.plan(logs(b.baseTable), p.source.tableId, b.startVersionExclusive,
+        b.endVersionInclusive, policy.mode, policy.skip, p.rule.managed)
+    }.toMap
+    CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
+    val before = prior.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+    val feeds = changes.collect { case (name, change) if change.accepted.nonEmpty =>
+      val p = old(name)
+      name -> MvProjectionSource.project(change.read(spark), p.source.schema, Seq("_change_type"),
+        MvProjectionSource.outputNames(spark, name))
+    }
+    val current = captured.sources.sortBy(_.name).map { s =>
+      val p = old(s.name).copy(source = s)
+      changes.get(s.name) match {
+        case Some(change) if p.rule.policy.skip =>
+          val reset = change.overwrites.lastOption.map(_.version)
+          val restart = reset.fold(p)(v => p.copy(baseline = v, head = None))
+          val base = reset.map(v => CdfCreateSnapshots.readSnapshot(spark, s.copy(version = v)))
+          val appended = change.accepted.lastOption.map(_._2).filter(_ > restart.baseline)
+          val plus = appended.map { _ =>
+            val feed = feeds(s.name)
+            val positive = org.apache.spark.sql.functions.when(NetProjection.changeWeight === 1, lit(true))
+              .otherwise(org.apache.spark.sql.functions.raise_error(lit("Negative change in an append subscription")))
+            feed.where(positive).drop("_change_type")
+          }
+          (base.toSeq ++ plus).reduceOption(_.unionByName(_)) match {
+            case None => p
+            case Some(rows) => restart.retain(view, rows, appended.getOrElse(restart.baseline))
+          }
+        case Some(change) => p.copy(baseline = change.overwrites.lastOption.fold(p.baseline)(_.version))
+        case None => p
+      }
+    }
+    val after = current.flatMap(_.retained(spark, view)).toMap
+    val exactResets = current.flatMap { p =>
+      if (p.rule.policy.skip || p.baseline == old(p.name).baseline) None
+      else {
+        lazy val fresh = {
+          val reset = CdfCreateSnapshots.readSnapshot(spark, p.source.copy(version = p.baseline))
+          if (!changes(p.name).accepted.exists(_._2 > p.baseline)) reset
+          else {
+            val signed = feeds(p.name).withColumn(CdfChangePropagation.SignColumn, NetProjection.changeWeight)
+              .drop("_change_type")
+            NetProjection.replacement(reset, signed)
+          }
+        }
+        Some(p.name -> (() => fresh))
+      }
+    }.toMap
+    val next = json.createObjectNode()
+    next.put("definition", signature)
+    previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
+    val array = next.putArray("sources")
+    current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name))))
+    val active = intervals.filter(b => feeds.contains(b.baseTable))
+    Cut(captured.withInputs(after ++ exactResets, Some(before)), intervals, active, feeds,
+      active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly),
+      changes.values.exists(_.overwrites.nonEmpty), changes.values.exists(_.skipped.nonEmpty), json.writeValueAsString(next))
+  }
+}

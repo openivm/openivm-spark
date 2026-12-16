@@ -2327,7 +2327,7 @@ private[commands] object MvCommandHelper {
           Some(properties.filter { case (key, _) =>
             key.startsWith(
               MvMetadata.WatermarkKeyPrefix
-            ) || key == CdfCreateSnapshots.Property || key == ClockedCdf.Property
+            ) || key == CdfCreateSnapshots.Property || key == ClockedCdf.Property || key == DeltaSourcePolicy.Property
           })
         case Some("pending") =>
           val (name, dataIdent) = reclaimPendingFor.getOrElse {
@@ -3598,7 +3598,9 @@ case class CreateMaterializedViewCommand(
   ): String = {
     import MvCommandHelper._
 
-    val propagation = ChangePropagationFactory.forSession(spark)
+    val propagation =
+      if (sourceOptions.nonEmpty) new CdfChangePropagation else ChangePropagationFactory.forSession(spark)
+    require(!properties.keys.exists(_.equalsIgnoreCase(DeltaSourcePolicy.Property)), "Reserved Delta subscription property")
 
     profile.timeStep("create_mv_system_tables", "scope=mv_and_staging") {
       MvCatalog.ensureTables(spark)
@@ -3690,7 +3692,16 @@ case class CreateMaterializedViewCommand(
     // change rows: it recomputes from versioned source snapshots, and its own
     // data table still carries the change feed its consumers read. Changing it
     // to an incremental policy validates the sources then.
-    if (refreshPolicy != RefreshPolicy.Full)
+    val sourceRules =
+      if (sourceOptions.isEmpty) Map.empty[String, DeltaInputs.Rule]
+      else {
+        require(refreshPolicy != RefreshPolicy.Full && pinBinding.resolvedPins.isEmpty,
+          "Delta source options require an incremental, unpinned definition")
+        profile.timeStep("create_validate_sources") {
+          DeltaInputs.resolve(spark, analyzed, sourceOptions, qualNames)
+        }
+      }
+    if (refreshPolicy != RefreshPolicy.Full && sourceRules.isEmpty)
       profile.timeStep("create_validate_sources") {
         propagation.validateSources(spark, qualNames)
       }
@@ -3762,7 +3773,9 @@ case class CreateMaterializedViewCommand(
     )
     lazy val createCompileRequest   = originalCreateCompileRequest.copy(viewSql = expressionBridge.nativeSql)
     var authoritativeClassification = Option.empty[EffectiveClassification]
-    val clocked                     = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames)
+    val clocked =
+      if (sourceRules.nonEmpty) Some(DeltaInputs.program(spark, originalQueryText, analyzed, qualNames))
+      else ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames)
     val compiled = if (clocked.isDefined) {
       authoritativeClassification = clocked.map(_.classification)
       clocked.get.compiled
@@ -4252,6 +4265,11 @@ case class CreateMaterializedViewCommand(
               s"Existing Delta path $dataLocation lacks a verified CREATE source snapshot; refusing CDF recovery"
             )
           CdfCreateSnapshots.verifyRecovered(spark, recovered, qualNames)
+          require(recovered.contains(DeltaSourcePolicy.Property) == sourceRules.nonEmpty, "CREATE source options changed")
+          recovered.get(DeltaSourcePolicy.Property).foreach { saved =>
+            val current = CdfCreateSnapshots.capture(spark, qualNames, qualSchemas, Nil, physicalInitialPlan)
+            DeltaInputs.recorded(spark, metaName(name), originalQueryText, analyzed, current, saved, Some(sourceRules))
+          }
           require(recovered.contains(ClockedCdf.Property) == clocked.isDefined, "CREATE clock proof changed")
           clocked.foreach(_.previous(recovered))
           recovered
@@ -4265,9 +4283,12 @@ case class CreateMaterializedViewCommand(
               physicalInitialPlan
             )
             cdfCreateSnapshots = Some(captured)
+            val subscription =
+              if (sourceRules.isEmpty) Map.empty[String, String]
+              else DeltaInputs.create(spark, metaName(name), analyzed, originalQueryText, sourceRules, captured)
             MvMetadata.changeWatermarkProperties(
               captured.versions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
-            ) ++ captured.properties ++ clocked.toSeq.flatMap(_.state)
+            ) ++ captured.properties ++ clocked.toSeq.flatMap(_.state) ++ subscription
           } else {
             val tracked = qualNames.filterNot(pinnedVersions.contains)
             if (!forceFull && propagation.requiresDmlInterception) SourceChangeLedger.reconcile(spark, tracked)
@@ -4354,6 +4375,7 @@ case class CreateMaterializedViewCommand(
       userProps ++ baseProps ++ countProp ++ havingProp ++ backingViewProp ++ clusterColsProp ++ cascadeDeltaProps ++
         queryShapeProps ++ classificationProps ++ timeTravelPinProps ++ pinIdentityProps ++ compiledProps ++
         watermarkProps ++ mvDependencyMapProps ++ groupedWindowPlan.toSeq.flatMap(_.properties) ++
+        watermarkProps.get(DeltaSourcePolicy.Property).map(_ => MvMetadata.DefinitionIdentityKey -> DeltaInputs.definition(watermarkProps)) ++
         publicOutputs.properties ++ distinctPresenceProps ++ MvMetadata.refreshPolicyProperties(refreshPolicy) ++
         staticSettings.map(_ => FullSourceSnapshot.StaticIgnoresBinaryStyleKey -> staticIgnoresBinaryStyle.toString) +
         (MvMetadata.CreateRefreshIdKey -> profile.refreshId)
@@ -4395,6 +4417,7 @@ case class CreateMaterializedViewCommand(
 
     val requiredDataTableProps =
       FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
+        (if (sourceRules.nonEmpty) Map("delta.enableChangeDataFeed" -> "true") else Map.empty[String, String]) ++
         (if (
            effectiveRefreshType == RefreshTypeCode.AggregateGroup &&
            usesBackingDataTable && havingPred.isEmpty && topKViewSuffix.isEmpty &&
@@ -5921,7 +5944,8 @@ case class RefreshMaterializedViewCommand(
             evidenceCapture,
             evaluationClock,
             liveRead = outcome == "full_refresh_executed" && evidenceCapture.isEmpty,
-            query = evidenceQuery
+            query = evidenceQuery,
+            reason = decisionReason
           )
         profile.timeStep("profile_persist") {
           profile.persist()
@@ -6003,6 +6027,9 @@ case class RefreshMaterializedViewCommand(
           s"Materialized view ${sqlIdent(name)} requires recovery before advancing source versions"
         )
       val previous = staleWitness.fold(recoveredMeta)(witness => recoveredMeta.copy(lastVersion = witness.dataVersion))
+      if (previous.properties.contains(DeltaSourcePolicy.Property))
+        require(sourceVersionAdvance.isEmpty && policyChange.forall(_ == previous.refreshPolicy) && staleWitness.isEmpty,
+          "A Delta subscription cannot be repinned, repaired, or switched to a different policy")
       if (policyChange.nonEmpty) {
         val ownership = MaterializedViewLifecycle.liveOwnership(spark, name, previous)
         require(ownership.owned, s"Cannot change policy of $viewLabel: ${ownership.reason}")
@@ -6289,6 +6316,29 @@ case class RefreshMaterializedViewCommand(
               staleWitness.map(_ => MvStateLag(DeltaTableVersion.requireLatest(spark, meta.location)))
             }
         }
+      if (meta.properties.contains(DeltaSourcePolicy.Property)) {
+        require(!forcedFull && clocked && !initializingPolicy && refreshResolvedPins.isEmpty,
+          "Delta subscription has no incremental baseline")
+        val query = evidenceQuery.getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
+        evidenceQuery = Some(query)
+        val completed = DeltaInputRefresh.run(spark, meta, query, stateLag, profile)
+        if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
+          DeltaInputRefresh.publishInterceptCascade(spark, meta, completed.meta)
+        evidenceCapture = Some(completed.inputs)
+        decisionReason = completed.reason
+        val observed = completed.inputs.sources.map { source =>
+          OpenIvmTelemetryContract.SourceVersion(source.name, watermarksBySource(source.name), source.version)
+        }
+        OpenIvmExecutionSpan.recordActiveSourceVersions(observed)
+        OpenIvmInsightEvents.sourceVersions(spark, refreshId, viewMeta,
+          org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Refresh, "pending_source_versions", observed)
+        profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
+          postRefreshCleanup(spark, name, meta, completed.intervals, viewNameStr, profile, sqlLog, qlogOrder,
+            Some(completed.meta.lastVersion), Some(completed.meta))
+        }
+        emitEnd(completed.outcome, meta.refreshTypeName, completed.intervals.size)
+        return Seq.empty
+      }
       stateLag.foreach { lag =>
         logWarning(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' outcome='state_lag_full_refresh' " +
@@ -14217,7 +14267,8 @@ case class RefreshMaterializedViewCommand(
       suppressNonCascadeTrigger: Boolean = false
   ): Unit = {
     import MvCommandHelper._
-    val propagation = ChangePropagationFactory.forSession(spark)
+    val sourceLocal = meta.properties.contains(DeltaSourcePolicy.Property)
+    val propagation = if (sourceLocal) new CdfChangePropagation else ChangePropagationFactory.forSession(spark)
     val newVersion = committedDataVersion.getOrElse {
       DeltaTableVersion.requireLatest(spark, meta.location)
     }
@@ -14236,6 +14287,7 @@ case class RefreshMaterializedViewCommand(
               properties = updated.properties ++ witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _)
             )
           )
+          consumedWithAdvance = sourceLocal && !FeatureGate.deltaCatalogEnabled(spark)
         case None if propagation.mode == ChangeFeedMode.Cdf =>
           val cdfWatermarks = changeBatches
             .collect {
@@ -14281,7 +14333,7 @@ case class RefreshMaterializedViewCommand(
       val (allMvs, viewsByTable) = profile.timeObservedStep("finalize_dependency_inventory") {
         val all = MvCatalog.list(spark)
         val byTable = all
-          .filterNot(_.refreshPolicy == RefreshPolicy.Full)
+          .filterNot(m => m.refreshPolicy == RefreshPolicy.Full || m.properties.contains(DeltaSourcePolicy.Property))
           .flatMap(m => m.sourceTables.map(t => t -> metaName(m.name)))
           .groupBy(_._1)
           .map { case (t, pairs) => t -> pairs.map(_._2) }

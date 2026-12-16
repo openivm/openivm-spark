@@ -6,6 +6,7 @@ import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, Metadata, RemoveFile}
 import org.apache.spark.sql.functions.col
 import org.openivm.spark.common.{
+  DeltaSourcePolicy,
   DeltaTableVersion,
   MvCatalog,
   SourceLedgerEntry,
@@ -33,6 +34,17 @@ import scala.util.control.NonFatal
  * publishes an OVERWRITE for its existing dependents once, since nothing proves what they reflect.
  */
 private[spark] object SourceChangeLedger extends Logging {
+
+  /** An intercept-mode child consumes its parent's signed target changes, never its raw input policy.
+    * Publish the stage and target position together so an interrupted parent can finish exactly once.
+    */
+  def publishCascade(spark: SparkSession, source: String, target: SourceLedgerEntry, rows: => DataFrame): Unit =
+    StagedDmlNode.withBaseTableMutationLock(source) {
+      if (!StagingCatalog.ledger(spark, source).contains(target)) {
+        val deltas = stage(spark, source, Seq((rows, StagingDelta.OpTypes.MvViewDelta, false)))
+        publish(spark, source, target, deltas)
+      }
+    }
 
   /** Capture the unrecorded commits of every base-table source. Materialized-view sources, matched
     * by short name as their refreshes match downstream sources, are kept complete by those
@@ -335,7 +347,8 @@ private[spark] object SourceChangeLedger extends Logging {
     else None
 
   private def hasDependents(spark: SparkSession, baseTable: String): Boolean =
-    MvCatalog.list(spark).exists(_.sourceTables.exists(_.equalsIgnoreCase(baseTable)))
+    MvCatalog.list(spark).exists(m =>
+      !m.properties.contains(DeltaSourcePolicy.Property) && m.sourceTables.exists(_.equalsIgnoreCase(baseTable)))
 
   private def shortName(source: String): String =
     lower(source.split("\\.").last.stripPrefix("`").stripSuffix("`"))

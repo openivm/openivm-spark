@@ -1,0 +1,157 @@
+package org.openivm.spark.commands
+
+import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.spark.sql.catalyst.parser.ParseException
+import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscription") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey -> "true",
+    FeatureGate.StrictRepairEnabledKey -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey -> "false"
+  )
+
+  private val hash = "13f140c62070c1fc33dc64e67446f346"
+  private val log = "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')"
+  private val exact = "WITH ('changeFeedMode'='log', 'skipChangeCommits'='false')"
+  private val cdf = "WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')"
+
+  private def create(view: String, query: String): Unit = {
+    sql(s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+      s"REFRESH POLICY INCREMENTAL STRICT AS $query").collect()
+  }
+
+  private def guarded(view: String) =
+    sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  it("keeps independent exact and append subscriptions on the same DV-enabled non-CDF table") {
+    val raw = "dsu_events"
+    val kept = "dsu_kept"
+    val corrected = "dsu_corrected"
+    spark.sql(s"CREATE TABLE $raw (k INT, payload STRING, tombstone BOOLEAN) USING DELTA " +
+      "TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+    sql(s"INSERT INTO $raw VALUES (1,'a',false),(1,'a',false),(2,NULL,false)")
+    create(kept, s"SELECT * FROM $raw $log")
+    create(corrected, s"SELECT * FROM $raw $exact")
+    val before = mvDataVersion(kept)
+    sql(s"UPDATE $raw SET payload='revised' WHERE k=2")
+    sql(s"DELETE FROM $raw WHERE k=1")
+    val skip = guarded(kept)
+    skip.getString(5) shouldBe "noop_fast_exit"
+    skip.getString(6) shouldBe "skip_change_commits"
+    mvDataVersion(kept) shouldBe before
+    val evidence = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, kept, skip.getString(4)))
+    val src = evidence.get("sources").get(0)
+    src.get("skipped_ranges").toString shouldBe "[[2,3]]"
+    src.get("accepted_ranges").size() shouldBe 0
+    guarded(kept).getString(5) shouldBe "no_pending_deltas"
+    sql(s"INSERT INTO $raw VALUES (1,'a',true)")
+    guarded(kept).getString(5) shouldBe "incremental_executed"
+    guarded(corrected).getString(5) shouldBe "incremental_executed"
+    spark.table(kept).schema shouldBe spark.table(raw).schema
+    assertMvCorrect(kept, "SELECT * FROM VALUES (1,'a',false),(1,'a',false),(2,NULL,false),(1,'a',true) AS t(k,payload,tombstone)")
+    assertMvCorrect(corrected, s"SELECT * FROM $raw")
+  }
+
+  it("binds a native view through its stored projection and pins appends on either side of a skipped CDF update") {
+    val raw = "dsu_clock_src"
+    val alias = "dsu_clock_alias"
+    val mv = "dsu_clock"
+    sql(s"CREATE TABLE $raw (id INT, d DATE, deleted BOOLEAN) USING DELTA")
+    sql(s"INSERT INTO $raw VALUES (1,current_date(),false),(9,current_date(),true)")
+    sql(s"CREATE VIEW $alias AS SELECT id AS k, d FROM $raw WHERE NOT deleted")
+    val source = s"`default`.`$alias` WITH ('CHANGEFEEDMODE'='CDF', 'SkipChangeCommits'='True')"
+    create(mv, s"WITH incoming AS (SELECT x.k, x.d FROM $source AS x) " +
+      "SELECT k FROM incoming WHERE d >= date_sub(current_date(), 1) UNION ALL SELECT k FROM incoming WHERE d = current_date()")
+    sql(s"INSERT INTO $raw VALUES (2,current_date(),false)")
+    sql(s"UPDATE $raw SET deleted=true WHERE id=1")
+    sql(s"INSERT INTO $raw VALUES (3,current_date(),false)")
+    val row = guarded(mv)
+    row.getString(5) shouldBe "incremental_executed"
+    val ev = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, mv, row.getString(4)))
+    ev.get("previous_clock_micros").asLong() should be <= ev.get("evaluation_clock").get("micros").asLong()
+    ev.get("sources").get(0).get("accepted_ranges").toString shouldBe "[[2,2],[4,4]]"
+    assertMvCorrect(mv, "SELECT * FROM VALUES (1),(2),(3),(1),(2),(3) AS t(k)")
+    sql(s"CREATE OR REPLACE VIEW $alias AS SELECT id AS k, d FROM $raw WHERE deleted")
+    val version = mvDataVersion(mv)
+    intercept[IllegalArgumentException](guarded(mv))
+    mvDataVersion(mv) shouldBe version
+  }
+
+  it("refreshes only affected groups when a log fact skips a delete and its exact CDF lookup changes") {
+    val fact = "dsu_fact"
+    val dim = "dsu_dim"
+    val mv = "dsu_groups"
+    spark.sql(s"CREATE TABLE $fact (k INT, amount BIGINT) USING DELTA")
+    sql(s"CREATE TABLE $dim (k INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO $fact VALUES (1,4),(1,2),(2,5),(3,1)")
+    sql(s"INSERT INTO $dim VALUES (1,'A'),(2,'B')")
+    create(mv, s"SELECT f.k, d.label, SUM(f.amount) AS total FROM $fact $log f " +
+      s"LEFT JOIN $dim $cdf AS d ON f.k=d.k GROUP BY f.k, d.label")
+    sql(s"DELETE FROM $fact WHERE k=1")
+    sql(s"UPDATE $dim SET label='C' WHERE k=1")
+    sql(s"INSERT INTO $fact VALUES (2,7)")
+    guarded(mv).getString(5) shouldBe "incremental_executed"
+    assertMvCorrect(mv, "SELECT * FROM VALUES (1,'C',6L),(2,'B',12L),(3,NULL,1L) AS t(k,label,total)")
+    sql(s"INSERT OVERWRITE TABLE $dim VALUES (1,'D'),(3,'E')")
+    guarded(mv).getString(6) shouldBe "whole_source_overwrite"
+    assertMvCorrect(mv, "SELECT * FROM VALUES (1,'D',6L),(2,NULL,12L),(3,'E',1L) AS t(k,label,total)")
+  }
+
+  it("rebaselines at the proven overwrite, not the latest snapshot, and gives downstream MVs signed changes") {
+    val raw = "dsu_reset_source"
+    val mv = "dsu_reset"
+    val child = "dsu_reset_child"
+    spark.sql(s"CREATE TABLE $raw (k INT) USING DELTA")
+    sql(s"INSERT INTO $raw VALUES (1),(2)")
+    create(mv, s"SELECT k FROM $raw $log")
+    create(child, s"SELECT k, count(*) AS n FROM $mv GROUP BY k")
+    sql(s"INSERT INTO $raw VALUES (5)")
+    sql(s"INSERT OVERWRITE TABLE $raw VALUES (9),(9)")
+    sql(s"DELETE FROM $raw WHERE k=9")
+    sql(s"INSERT INTO $raw VALUES (8)")
+    val row = guarded(mv)
+    row.size shouldBe 7
+    row.getString(5) shouldBe "correctness_repair_executed"
+    row.getString(6) shouldBe "whole_source_overwrite"
+    val ev = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, mv, row.getString(4)))
+    val src = ev.get("sources").get(0)
+    src.get("baseline_version").asLong() shouldBe 3L
+    src.get("overwrites").get(0).get("version").asLong() shouldBe 3L
+    src.get("accepted_ranges").toString shouldBe "[[2,2],[5,5]]"
+    src.get("skipped_ranges").toString shouldBe "[[4,4]]"
+    assertMvCorrect(mv, "SELECT * FROM VALUES (9),(9),(8) AS t(k)")
+    guarded(child).getString(5) shouldBe "incremental_executed"
+    assertMvCorrect(child, "SELECT * FROM VALUES (9,2L),(8,1L) AS t(k,n)")
+    sql(s"INSERT OVERWRITE TABLE $raw SELECT 0 AS k WHERE false")
+    val empty = guarded(mv)
+    empty.getString(6) shouldBe "whole_source_overwrite"
+    assertMvCorrect(mv, "SELECT 0 AS k WHERE false")
+    refreshMv(child)
+    assertMvCorrect(child, "SELECT 0 AS k, 1L AS n WHERE false")
+  }
+
+  it("refuses contradictory source policies, unavailable feeds and managed aliases before publication") {
+    val table = "dsu_guard_src"
+    val mv = "dsu_guard_mv"
+    spark.sql(s"CREATE TABLE $table (k INT) USING DELTA")
+    Seq("'changeFeedMode'='snapshot'", "'skipChangeCommits'='true'",
+      "'changeFeedMode'='log','skipChangeCommits'='yes'", "'changeFeedMode'='log','ignoreDeletes'='true'",
+      "'changeFeedMode'='log','CHANGEFEEDMODE'='cdf'").foreach { option =>
+      intercept[ParseException](create(mv, s"SELECT * FROM $table WITH ($option)"))
+    }
+    intercept[IllegalArgumentException](create(mv, s"SELECT * FROM $table $cdf"))
+    intercept[IllegalArgumentException](create(mv,
+      s"SELECT a.k FROM $table $log a JOIN $table $exact b ON a.k=b.k"))
+    create(mv, s"SELECT k FROM $table $log")
+    sql(s"CREATE VIEW dsu_guard_alias AS SELECT k FROM $mv")
+    intercept[IllegalArgumentException](create("dsu_invalid", s"SELECT * FROM dsu_guard_alias $log"))
+    val id = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    val before = MvCatalog.lookup(spark, id).get
+    sql(s"DROP TABLE $table")
+    spark.sql(s"CREATE TABLE $table (k INT) USING DELTA")
+    intercept[IllegalArgumentException](guarded(mv))
+    MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe before.changeWatermarks
+  }
+}
