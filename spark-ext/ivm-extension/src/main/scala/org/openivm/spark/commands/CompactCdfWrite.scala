@@ -4,16 +4,18 @@ import org.apache.spark.sql.{DataFrame, SaveMode}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
+  CaseWhen,
   IsNotNull,
   Literal,
   EqualNullSafe,
   EqualTo,
+  Expression,
   PredicateHelper,
   RowNumber,
   WindowExpression,
   SubqueryExpression
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min, Sum}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.planning.ExtractEquiJoinKeys
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftOuter, LeftSemi}
@@ -48,14 +50,25 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
 
   // Regroup only exact, order-independent functions. A group can neither
   // multiply its inputs nor introduce a global row for an empty input.
-  private def exactGroup(a: Aggregate): Boolean =
+  private def exactGroup(a: Aggregate, countFlags: Boolean = false): Boolean =
     a.groupingExpressions.nonEmpty && bounded(a) &&
       a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
       !a.aggregateExpressions.exists(_.exists {
         case e: AggregateExpression =>
           e.aggregateFunction match {
             case _: Count | _: Min | _: Max => !CdfNetChangeGrouping.lossless(e.dataType)
-            case _                          => true
+            case s: Sum if countFlags       =>
+              // A 0/1 count is exact in any reduction order. Keep general
+              // sums on Spark's original plan, including floating-point sums.
+              def flag(v: Expression): Boolean = v match {
+                case Literal(n: Int, _) => n == 0 || n == 1
+                case _                  => false
+              }
+              s.child match {
+                case c: CaseWhen => !c.branches.forall(b => flag(b._2)) || !c.elseValue.forall(flag)
+                case _           => true
+              }
+            case _ => true
           }
         case _ => false
       })
@@ -347,7 +360,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   private def compactGroups(plan: LogicalPlan): Option[(String, LogicalPlan)] = {
     if (plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join])) return None
     val groups = plan.collect { case a: Aggregate => a }
-    if (groups.isEmpty || !groups.forall(exactGroup)) return None
+    if (groups.isEmpty || !groups.forall(g => exactGroup(g))) return None
     val label =
       if (groups.exists(_.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression]))))
         "coalesced_group_extrema"
@@ -363,9 +376,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   private def historyLookup(join: Join, keys: Seq[Attribute]): Boolean = {
     import org.apache.spark.sql.catalyst.expressions.{
       Ascending,
-      CaseWhen,
       Coalesce,
-      Expression,
       GreaterThanOrEqual,
       Lead,
       LessThan,
@@ -640,13 +651,25 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         ()
       case _ => return rows
     }
+    // A streak joins its grouped input back to a partitioned ranking of
+    // the same rows. Charge the scans on both sides to the same budget.
+    val ranked = plan.exists(_.isInstanceOf[Window])
     if (
       plan.exists {
         case n if n eq plan => false
         case j: Join =>
-          j.joinType != LeftOuter || j.hint != JoinHint.NONE || j.right.exists(_.isInstanceOf[Join]) ||
+          (j.joinType != LeftOuter && !(ranked && j.joinType == Inner)) || j.hint != JoinHint.NONE ||
+          (!ranked && j.right.exists(_.isInstanceOf[Join])) ||
           ExtractEquiJoinKeys.unapply(j).isEmpty ||
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
+        case a: Aggregate if ranked => !exactGroup(a, countFlags = true)
+        case w: Window =>
+          !bounded(w) || w.partitionSpec.isEmpty || !w.windowExpressions.forall {
+            case Alias(WindowExpression(_: RowNumber, _), _) => true
+            case Alias(WindowExpression(e: AggregateExpression, _), _) =>
+              e.aggregateFunction.isInstanceOf[Count] && !e.isDistinct
+            case _ => false
+          }
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: LogicalRelation | _: View) => !bounded(n)
         case _                                                                              => true
       }
@@ -654,7 +677,11 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
     if (scanBytes(plan).forall(_ > budget)) return rows
     RefreshProfile.timeActiveStep("ordinal_compact_joins") {
-      val packed = plan.transformUp { case j: Join => j.copy(left = single(j.left), right = single(j.right)) }
+      val packed = plan.transformUp {
+        case j: Join      => j.copy(left = single(j.left), right = single(j.right))
+        case a: Aggregate => a.copy(child = single(a.child))
+        case win: Window  => win.copy(child = single(win.child))
+      }
       StreamingDatasetAccess.ofRows(spark, single(packed))
     }
   } catch { case NonFatal(_) => rows }

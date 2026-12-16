@@ -287,7 +287,8 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           Nil
         // A constant UNION arm has no changes of its own. It still participates
         // in replacement when its key coincides with a changed group.
-        case _: OneRowRelation if bindCalendar.nonEmpty => Nil
+        case _: OneRowRelation if bindCalendar.nonEmpty                                           => Nil
+        case l: LocalRelation if bindCalendar.nonEmpty && eligibleKeys.nonEmpty && !l.isStreaming => Nil
         case u: Union if !u.byName && !u.allowMissingCol =>
           u.children.flatMap(c => trace(c, through(key, u.output, c.output)))
         case a: Aggregate if a.groupingExpressions.nonEmpty =>

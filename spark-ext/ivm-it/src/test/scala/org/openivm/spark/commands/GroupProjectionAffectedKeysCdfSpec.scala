@@ -654,4 +654,57 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     val moving = spark.sql(q.replace("'Unknown' AS k", "CAST(current_date() AS STRING) AS k"))
     OrdinalSuffix.analyze(moving.queryExecution.analyzed, composite = true) shouldBe None
   }
+
+  it("reranks events at microsecond precision and follows an identity cast below the window") {
+    sql("CREATE TABLE rank_events(id INT, event_time TIMESTAMP, group_id INT) USING DELTA")
+    sql("""INSERT INTO rank_events VALUES (1,timestamp_micros(1234567),1),
+          |(2,timestamp_micros(1234569),1),(3,NULL,2)""".stripMargin)
+    val q = """SELECT ROW_NUMBER() OVER (ORDER BY event_time, e.id) AS seq, event_time,
+              |       CAST(e.id AS INT) AS id, group_id FROM rank_events e""".stripMargin
+    val mv = "microsecond_order"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("INSERT INTO rank_events VALUES (4,timestamp_micros(1234568),3)")
+    check()
+    sql("UPDATE rank_events SET event_time=NULL WHERE id=2")
+    check()
+    sql("DELETE FROM rank_events WHERE id=3")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+    val lost = spark.sql(q.replace("AS INT", "AS SMALLINT"))
+    OrdinalSuffix.analyze(lost.queryExecution.analyzed, composite = true) shouldBe None
+  }
+
+  it("ranks distinct keys from multiple sources alongside a fixed values relation") {
+    sql("CREATE TABLE rank_primary(k STRING) USING DELTA")
+    sql("CREATE TABLE rank_secondary(k STRING) USING DELTA")
+    sql("INSERT INTO rank_primary VALUES ('a'),('b'),('shared')")
+    sql("INSERT INTO rank_secondary VALUES ('c'),('shared')")
+    val q = """WITH known(k) AS (VALUES ('a'),('fixed')),
+              | members AS (
+              | SELECT DISTINCT k FROM rank_primary
+              | UNION SELECT DISTINCT k FROM rank_secondary
+              | UNION SELECT k FROM known)
+              |SELECT ROW_NUMBER() OVER (ORDER BY k) AS pos,k FROM members""".stripMargin
+    val mv = "ranked_memberships"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    sql("DELETE FROM rank_primary WHERE k IN ('a','shared')")
+    check()
+    sql("INSERT INTO rank_secondary VALUES ('b'),('aa'),(NULL)")
+    check()
+    sql("UPDATE rank_secondary SET k='moved' WHERE k='shared'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_suffix_repair") shouldBe 3
+  }
 }

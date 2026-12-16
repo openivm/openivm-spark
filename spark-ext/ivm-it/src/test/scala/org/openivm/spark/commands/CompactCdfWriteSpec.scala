@@ -352,4 +352,28 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     } finally spark.conf.set(key, old)
     spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
   }
+
+  it("packs a ranked count of flags but keeps floating-point sums distributed") {
+    sql("CREATE TABLE rank_flags(k INT, attempt INT, failed BOOLEAN) USING DELTA")
+    sql("INSERT INTO rank_flags VALUES (1,1,true),(1,2,false),(1,3,true),(NULL,1,true),(2,3,NULL)")
+    val flag = "CASE WHEN failed THEN 1 ELSE 0 END"
+    def query(value: String) = {
+      val grouped = s"SELECT k,attempt,SUM($value) AS n FROM rank_flags GROUP BY k,attempt"
+      sql(s"""SELECT k,attempt,n,0 AS pos FROM ($grouped) WHERE k=2
+             |UNION ALL
+             |SELECT f.k,f.attempt,f.n,history.pos FROM ($grouped) f
+             |LEFT JOIN (
+             | SELECT k,attempt,ROW_NUMBER() OVER (PARTITION BY k ORDER BY attempt) AS pos
+             | FROM ($grouped) WHERE n>0
+             |) history ON f.k <=> history.k AND f.attempt=history.attempt
+             |WHERE f.k IS NULL OR f.k<>2""".stripMargin)
+    }
+    val input    = query(flag)
+    val packed   = CompactCdfWrite.forRankedSuffix(input)
+    val measured = DeltaTableVersion.deltaLogOption(spark, "rank_flags").get.update().checksumOpt.isDefined
+    (packed eq input) shouldBe !measured
+    packed.collect().toSeq should contain theSameElementsAs input.collect().toSeq
+    val inexact = query(s"CAST(($flag) AS DOUBLE)")
+    (CompactCdfWrite.forRankedSuffix(inexact) eq inexact) shouldBe true
+  }
 }

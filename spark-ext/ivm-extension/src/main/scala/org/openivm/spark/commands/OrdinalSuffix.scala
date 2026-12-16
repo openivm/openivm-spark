@@ -15,7 +15,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, row_number}
-import org.apache.spark.sql.types.{DateType, IntegerType, LongType, NullType, StringType}
+import org.apache.spark.sql.types.{DateType, IntegerType, LongType, NullType, StringType, TimestampType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
 /** A projected global ROW_NUMBER can shift following rows, even when the
@@ -167,19 +167,31 @@ private[commands] object OrdinalSuffix {
     }
     require(keys.nonEmpty && keys.size == win.orderSpec.size && (composite || clock.nonEmpty || keys.size == 1))
     require(keys.forall { key =>
-      key.dataType == StringType || key.dataType == IntegerType || key.dataType == LongType || key.dataType == DateType
+      key.dataType == StringType || key.dataType == IntegerType || key.dataType == LongType || key.dataType == DateType || (composite && key.dataType == TimestampType)
     })
     val rank = win.windowExpressions match {
       case Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)) => a.toAttribute
       case _                                                    => return None
+    }
+    @scala.annotation.tailrec
+    def original(e: Expression): Expression = e match {
+      case a: Alias                                  => original(a.child)
+      case c: Cast if c.child.dataType == c.dataType => original(c.child)
+      case _                                         => e
     }
     def exposed(p: LogicalPlan): (Seq[AttributeSet], AttributeSet) = p match {
       case w if w eq win =>
         // A rename in the SELECT list can live below the window. Spark
         // keeps the original too for ORDER BY, then projects it away.
         val aliases = win.child match {
-          case p: Project => p.projectList.collect { case a @ Alias(in: Attribute, _) => a.exprId -> in.exprId }.toMap
-          case _          => Map.empty[ExprId, ExprId]
+          case p: Project =>
+            p.projectList.flatMap { out =>
+              original(out) match {
+                case a: Attribute => Some(out.exprId -> a.exprId)
+                case _            => None
+              }
+            }.toMap
+          case _ => Map.empty[ExprId, ExprId]
         }
         def origin(a: Attribute) = aliases.getOrElse(a.exprId, a.exprId)
         keys.map(k => AttributeSet(win.child.output.filter(a => origin(a) == origin(k)))) -> AttributeSet(Seq(rank))
@@ -196,12 +208,10 @@ private[commands] object OrdinalSuffix {
         prior
       case p: Project =>
         val (k, r) = exposed(p.child)
-        def direct(e: Expression, a: Attribute): Boolean = e match {
+        def direct(e: Expression, a: Attribute): Boolean = original(e) match {
           case x: Attribute => x.exprId == a.exprId
-          case x: Alias     => direct(x.child, a)
-          case c: Cast =>
-            val widenedRank = composite && r.contains(a) && a.dataType == IntegerType && c.dataType == LongType
-            (c.dataType == a.dataType || widenedRank) && direct(c.child, a)
+          case c: Cast if composite && r.contains(a) && a.dataType == IntegerType && c.dataType == LongType =>
+            direct(c.child, a)
           case _ => false
         }
         val outputs = p.projectList.filter(_.references.intersect(r).nonEmpty)

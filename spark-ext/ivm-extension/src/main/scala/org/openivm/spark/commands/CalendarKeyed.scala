@@ -449,7 +449,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           case _         => false
         }
         val projectedRank =
-          globalRank && groupProjectionEnabled(spark) && (sources.size == 1 || frozen.exists(_.isInstanceOf[Join])) &&
+          globalRank && groupProjectionEnabled(spark) && (sources.size == 1 || frozen.exists(n =>
+            n.isInstanceOf[Join] || n.isInstanceOf[Union]
+          )) &&
             !frozen.exists {
               case j: Join => j.joinType != LeftOuter && !(rolling && j.joinType == Inner)
               case _       => false
