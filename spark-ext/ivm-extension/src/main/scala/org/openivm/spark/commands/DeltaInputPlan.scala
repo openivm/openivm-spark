@@ -10,6 +10,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.common.rocksdb.OpenIvmStateSync
@@ -244,8 +245,11 @@ object DeltaInputPlan {
 
   /** Return a pre-write description. Calling this method alone never authorizes execution. */
   def explain(spark: SparkSession, sql: String): String = {
-    val command = spark.sessionState.sqlParser.parsePlan(sql)
-    val result = inspect(spark, command) match {
+    // Catalyst captures cast and arithmetic modes from the thread's SQLConf during parsing.
+    val inspected = SparkSessionAccess.withActiveSession(spark) {
+      inspect(spark, spark.sessionState.sqlParser.parsePlan(sql))
+    }
+    val result = inspected match {
       case None => json.createObjectNode().put("v", 1).put("requires_scope", false)
       case Some(plan) =>
         val statement = sha256Utf8(sql)

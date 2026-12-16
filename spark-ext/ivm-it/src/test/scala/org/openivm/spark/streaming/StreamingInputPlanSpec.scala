@@ -8,6 +8,7 @@ import org.apache.spark.sql.streaming.StreamingQuery
 import org.openivm.spark.commands.DeltaInputPlan
 import org.scalatest.funspec.AnyFunSpec
 
+import java.util.concurrent.{Callable, Executors, TimeUnit}
 import scala.jdk.CollectionConverters._
 
 class StreamingInputPlanSpec extends AnyFunSpec with StreamingSqlTestSupport {
@@ -63,6 +64,62 @@ class StreamingInputPlanSpec extends AnyFunSpec with StreamingSqlTestSupport {
   }
 
   describe("streaming input scope") {
+    it("uses the submitting session for casts on workers and still rejects real ANSI drift") {
+      val source = "strscope_worker_input"
+      val target = "strscope_worker_result"
+      createDeltaSource(source, "v STRING, zone STRING")
+      insertRows(source, "('7','east')")
+      val sql = s"""CREATE STREAMING TABLE $target PARTITIONED BY (zone) OPTIONS ('trigger'='availableNow')
+                   |AS SELECT CAST(v AS INT) AS id, zone FROM STREAM($source)
+                   |WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')""".stripMargin
+      val ansi    = "spark.sql.ansi.enabled"
+      val saved   = spark.conf.get(ansi)
+      val other   = spark.newSession()
+      val default = SparkSession.getDefaultSession
+      val pool    = Executors.newSingleThreadExecutor()
+      other.conf.set(ansi, "true")
+
+      def dispatch(ambient: Option[SparkSession]): SqlStreamingStatus = {
+        val (status, digest) = pool
+          .submit(new Callable[(SqlStreamingStatus, String)] {
+            override def call(): (SqlStreamingStatus, String) = {
+              ambient.fold(SparkSession.clearActiveSession())(SparkSession.setActiveSession)
+              intercept[ParseException](explain("SELECT ("))
+              SparkSession.getActiveSession shouldBe ambient
+              SparkSession.getDefaultSession shouldBe default
+              val plan = explain(sql)
+              SparkSession.getActiveSession shouldBe ambient
+              SparkSession.getDefaultSession shouldBe default
+              val ticket = DeltaInputPlan.approve(spark, sql, plan.get("approval_sha256").asText())
+              try createStreamingSqlToCompletion(sql).status -> plan.get("scope_sha256").asText()
+              finally DeltaInputPlan.release(spark, ticket)
+            }
+          })
+          .get(180, TimeUnit.SECONDS)
+        StreamingTableMetadata.readOwnedManifest(spark, Seq(target)).inputScopeDigest shouldBe Some(digest)
+        status
+      }
+
+      try {
+        spark.conf.set(ansi, "false")
+        val first = dispatch(Some(other))
+        insertRows(source, "('bad','west')")
+        val approved = explain(sql)
+        spark.conf.set(ansi, "true")
+        intercept[Exception](execute(sql, approved)).getMessage should include("Delta input scope changed")
+        assertBagEqual(target, "SELECT 7, 'east'")
+        spark.conf.set(ansi, "false")
+        val resumed = dispatch(None)
+        resumed.queryId shouldBe first.queryId
+        resumed.checkpointLocation shouldBe first.checkpointLocation
+        dispatch(Some(other)).queryId shouldBe first.queryId
+        assertBagEqual(target, "SELECT * FROM VALUES (7, 'east'), (NULL, 'west')")
+      } finally {
+        spark.conf.set(ansi, saved)
+        pool.shutdownNow()
+      }
+    }
+
     it("rejects an annotated CTE lookup before resolving a same-named catalog table") {
       val events = "strscope_cte_events"
       val labels = "strscope_cte_labels"

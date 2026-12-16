@@ -205,6 +205,8 @@ Lifecycle commands use the same caller session.
 
 When invoked from a worker thread, CREATE, SHOW, STOP, and DROP temporarily
 bind that caller session as the thread-active session for Delta metadata work.
+`DeltaInputPlan.explain` also binds it before parsing, so casts and arithmetic
+use the same SQL settings during inspection and execution.
 The previous thread binding is restored on success or failure; the process-wide
 default session is not changed and no session is cloned.
 
