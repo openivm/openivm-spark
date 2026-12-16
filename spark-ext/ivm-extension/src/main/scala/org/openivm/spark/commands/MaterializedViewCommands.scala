@@ -7331,12 +7331,11 @@ case class RefreshMaterializedViewCommand(
               ) { writers =>
                 profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
               }
-          rows.write
-            .format("delta")
-            .mode("overwrite")
-            .option("replaceWhere", filter)
-            .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-            .save(meta.location)
+          val writer = rows.write.format("delta").option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+          val append = !clocked && !grid && filter != "true" && batchInsertOnly &&
+            profile.timeStep("slice_target_probe") { CompactCdfWrite.emptySlice(rows, meta, filter) }
+          if (append) profile.timeStep("slice_append") { writer.mode("append").save(meta.location) }
+          else writer.mode("overwrite").option("replaceWhere", filter).save(meta.location)
         }
 
       lazy val scratchColumnMapping = DeltaTableVersion.committedColumnMappingMode(spark, meta.location)

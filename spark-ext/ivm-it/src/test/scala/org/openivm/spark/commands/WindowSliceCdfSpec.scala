@@ -86,14 +86,19 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     }
     sql("INSERT INTO slice_ends VALUES ('b',4),('x',3),(NULL,10)")
     check()
+    // Both changes are inserts. Only the new group can bypass replacement.
+    sql("INSERT INTO slice_ends VALUES ('fresh',7)")
+    check()
+    sql("INSERT INTO slice_ends VALUES ('fresh',8)")
+    check()
     sql("UPDATE starts SET g='x' WHERE ts=1")
     sql("DELETE FROM slice_ends WHERE id='b' OR id IS NULL")
     check()
     sql("DELETE FROM starts WHERE g='a'")
     check()
-    RefreshProfileCatalog
-      .scanAll(spark)
-      .count(r => r.viewName.endsWith("ranked_process") && r.stepName == "window_slice_replace") shouldBe 3
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("ranked_process")).map(_.stepName)
+    steps.count(_ == "window_slice_replace") shouldBe 5
+    if (spark.version.startsWith("4.")) steps.count(_ == "slice_append") shouldBe 1
   }
 
   it("uses a repeated normalized partition expression without narrowing to the original string") {

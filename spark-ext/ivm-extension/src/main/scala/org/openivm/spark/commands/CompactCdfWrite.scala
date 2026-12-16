@@ -83,24 +83,47 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   } catch { case NonFatal(_) => None }
 
-  // Bound the old snapshot and all change scans together. Whole-result folds
-  // require a terminal view. Bucket repairs can also publish to consumers.
-  def priorState(delta: DataFrame, meta: MvMetadata, eligible: => Boolean): Option[DataFrame] = try {
-    val spark  = delta.sparkSession
+  private def smallTarget(
+      input: DataFrame,
+      meta: MvMetadata,
+      inputBytes: Long,
+      eligible: => Boolean
+  ): Option[DataFrame] = {
+    val spark  = input.sparkSession
     val conf   = spark.sessionState.conf
     val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
     for {
-      bytes <- compactBytes(delta, keyProbe = false)
-      log   <- DeltaTableVersion.deltaLogOption(spark, meta.location)
+      log <- DeltaTableVersion.deltaLogOption(spark, meta.location)
       head = log.update()
       if head.version == meta.lastVersion && meta.properties
         .get(MvMetadata.TargetDeltaTableIdKey)
         .contains(head.metadata.id)
       crc <- head.checksumOpt
-      if crc.tableSizeBytes >= 0L && crc.tableSizeBytes <= budget - bytes && eligible
-      old = StatementClockProjection.previousRows(spark, meta)
-    } yield LockedDeltaScan.pinned(old, meta.lastVersion)
+      if crc.tableSizeBytes >= 0L && crc.tableSizeBytes <= budget - inputBytes && eligible
+    } yield StatementClockProjection.previousRows(spark, meta)
+  }
+
+  // Whole-result folds require a terminal view and bound both the old
+  // snapshot and the change scans. Bucket repairs may have consumers.
+  def priorState(delta: DataFrame, meta: MvMetadata, eligible: => Boolean): Option[DataFrame] = try {
+    compactBytes(delta, keyProbe = false)
+      .flatMap(bytes => smallTarget(delta, meta, bytes, eligible))
+      .map(old => LockedDeltaScan.pinned(old, meta.lastVersion))
   } catch { case NonFatal(_) => None }
+
+  // An insert-only feed can still replace a ranked winner. Only omit the
+  // delete if the exact replacement predicate misses the entire old target.
+  // Require a file list so the probe cannot start a Delta snapshot shuffle.
+  def emptySlice(rows: DataFrame, meta: MvMetadata, filter: String): Boolean = try {
+    rows.sparkSession.sparkContext.isLocal && smallTarget(rows, meta, 0L, eligible = true).exists { old =>
+      val pinned = LockedDeltaScan.pinned(old, meta.lastVersion)
+      (pinned ne old) && old.schema.fields
+        .map(f => f.name -> f.dataType)
+        .sameElements(
+          rows.schema.fields.map(f => f.name -> f.dataType)
+        ) && pinned.where(filter).coalesce(1).isEmpty
+    }
+  } catch { case NonFatal(_) => false }
 
   def publish(rows: DataFrame, path: String, filter: String = "true"): Unit =
     rows
