@@ -260,8 +260,8 @@ object FeatureGate {
     *  - `cdf` — do not intercept; read Delta Change Data Feed
     *    (`readChangeFeed = true`) on every tracked source at refresh time.
     *    Requires `delta.enableChangeDataFeed = true` on every base table the
-    *    user creates an MV over (enforced at CREATE time with a clear
-    *    error). Backing Delta tables of MVs are auto-created with the same
+    *    user creates an MV over, except under `REFRESH POLICY FULL` (enforced
+    *    at CREATE time with a clear error). Backing Delta tables of MVs are auto-created with the same
     *    table property so MV-over-MV cascade continues to work end-to-end.
     *
     * Mutually exclusive at session scope.  Default `intercept` preserves
@@ -450,6 +450,14 @@ object FeatureGate {
     * proves that the advanced Delta versions contain no row changes.
     */
   val NoopFastExitEnabledKey: String = "spark.openivm.refresh.noopFastExit.enabled"
+
+  /** Let an INCREMENTAL STRICT refresh recompute its view from one captured snapshot of every source when
+    * the change rows of a source cannot be applied: its consumed version is missing, Delta no longer holds
+    * the range, a commit replaced its rows, or it is now a different physical Delta table. The view keeps
+    * its STRICT policy and the refresh reports `correctness_repair_executed`. Default OFF: such a refresh
+    * fails. Every other reason for a recompute still fails a STRICT refresh.
+    */
+  val StrictRepairEnabledKey: String = "spark.openivm.refresh.strictRepair.enabled"
 
   /** Let CREATE MATERIALIZED VIEW accept an incrementally maintained query that contains a random or
     * time-dependent expression (`rand()`, `uuid()`, `current_date()`, …). Default OFF: incremental
@@ -761,6 +769,12 @@ object FeatureGate {
 
   def noopFastExitEnabled(spark: SparkSession): Boolean =
     noopFastExitEnabled(spark.sparkContext.getConf)
+
+  def strictRepairEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(StrictRepairEnabledKey)
+      .orElse(spark.sparkContext.getConf.getOption(StrictRepairEnabledKey))
+      .exists(_.trim.equalsIgnoreCase("true"))
 
   def allowNonDeterministic(spark: SparkSession): Boolean =
     spark.conf
