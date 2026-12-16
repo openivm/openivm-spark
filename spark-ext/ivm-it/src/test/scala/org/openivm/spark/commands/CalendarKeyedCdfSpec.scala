@@ -397,6 +397,27 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     ) shouldBe None
   }
 
+  it("keeps duplicate and missing lookup rows when repairing conditional ages") {
+    sql("CREATE TABLE findings(id INT, image INT, active BOOLEAN, started DATE) USING DELTA")
+    sql("CREATE TABLE images(k INT, owner STRING) USING DELTA")
+    sql("INSERT INTO findings VALUES (1,7,true,current_date()-3),(2,8,false,NULL),(3,NULL,true,current_date())")
+    sql("INSERT INTO images VALUES (7,'a'),(7,'a')")
+    val query = """SELECT f.id, f.active, i.owner,
+                  | CASE WHEN f.active THEN datediff(current_date(), f.started) END AS age
+                  | FROM findings f LEFT JOIN images i ON f.image=i.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW finding_age REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def check(): Unit = {
+      refreshMv("finding_age")
+      assertMvCorrect("finding_age", query)
+    }
+    sql("INSERT INTO images VALUES (8,'b'),(7,'c')")
+    check()
+    sql("DELETE FROM images WHERE k=7")
+    sql("UPDATE findings SET active=true,started=current_date()-2 WHERE id=2")
+    check()
+    checkNextDay("finding_age", query, "calendar_flag_repair")
+  }
+
   it("repairs conditional ages on the same day, across midnight, and when rows open or close") {
     sql("CREATE TABLE work_items(id INT, active BOOLEAN, started TIMESTAMP) USING DELTA")
     sql("""INSERT INTO work_items VALUES (1,true,timestamp'2020-01-02 01:00:00'),

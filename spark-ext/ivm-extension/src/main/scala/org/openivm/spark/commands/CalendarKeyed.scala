@@ -373,10 +373,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       val sources   = input.meta.sourceTables
       val sourceOf  = WindowRefreshSources.resolve(spark, sources).get
       val snapshots = scala.collection.mutable.Map.empty[(String, Seq[ExprId]), LogicalPlan]
-      // Reuse the pinned file list when finding owners and again when resolving
-      // their EXISTS checks. A lookup can occur once per dimension in each job.
-      val membership = frozen.exists {
-        case j: Join => j.joinType.isInstanceOf[ExistenceJoin]
+      // Owner discovery and payload repair read the same lookup snapshots.
+      // Bound the key probe separately so payload joins keep their parallelism.
+      val reuseLookups = frozen.exists {
+        case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || (flag.nonEmpty && spark.sparkContext.isLocal)
         case _       => false
       }
       input.pinned.bind(
@@ -384,7 +384,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         frozen,
         (rows, s) => {
           val scan =
-            if (membership)
+            if (reuseLookups)
               LockedDeltaScan.pinned(StreamingDatasetAccess.ofRows(spark, rows), s.version).queryExecution.analyzed
             else rows
           snapshots.update((s.name, rows.output.map(_.exprId)), scan)
@@ -506,7 +506,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         () =>
           ordinal.fold {
             val probe = packed.getOrElse {
-              if (membership && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
+              if (reuseLookups && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
                 CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
               else keys
             }
