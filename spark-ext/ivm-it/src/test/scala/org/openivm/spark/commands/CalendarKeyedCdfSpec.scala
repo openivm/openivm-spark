@@ -555,4 +555,49 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       CalendarKeyed.plan(spark, plan, Seq("default.released"), java.time.Instant.now()) shouldBe None
     }
   }
+
+  it("repairs a ranked calendar spine after changes to grouped facts, lookup rows and the day") {
+    sql("CREATE TABLE days(day DATE) USING DELTA")
+    sql("INSERT INTO days VALUES (current_date()-1), (current_date()), (current_date()+1)")
+    sql("CREATE TABLE codes(state INT) USING DELTA")
+    sql("INSERT INTO codes VALUES (1), (2), (NULL)")
+    sql("CREATE TABLE labels(state INT, label STRING) USING DELTA")
+    sql("INSERT INTO labels VALUES (1,'active')")
+    sql("CREATE TABLE events(day DATE, state INT, duration INT) USING DELTA")
+    sql("""INSERT INTO events VALUES (current_date(),1,4), (current_date(),1,4),
+            | (current_date()+1,1,6), (current_date()-1,NULL,5)""".stripMargin)
+    val query = """WITH spine AS (
+                    | SELECT day, state FROM days CROSS JOIN codes WHERE day >= current_date()-1
+                    |), actual AS (
+                    | SELECT day, state, COUNT(*) n, AVG(duration) avg_duration
+                    | FROM events WHERE duration IS NOT NULL GROUP BY day, state
+                    |), joined AS (
+                    | SELECT s.day, s.state, coalesce(a.n,0) n, a.avg_duration FROM spine s
+                    | LEFT JOIN actual a ON s.day=a.day AND s.state=a.state
+                    |)
+                    |SELECT row_number() OVER (ORDER BY j.day, j.state) AS pos,
+                    | j.day,j.state,j.n,j.avg_duration,l.label
+                    | FROM joined j LEFT JOIN labels l ON j.state=l.state""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW daily_cells REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("daily_cells")).get
+    def recognized(q: String) = RankedAggregateSpine
+      .plan(spark, sql(q).queryExecution.analyzed, meta.sourceTables, java.time.Instant.now())
+      .isDefined
+    recognized(query) shouldBe true
+    recognized(query.replace(" AND s.state=a.state", "")) shouldBe false
+    recognized(query.replace("j.avg_duration,l.label", "j.avg_duration,length(l.label)+j.n AS mixed")) shouldBe false
+    recognized(query.replace("duration IS NOT NULL", "day <= current_date()")) shouldBe false
+    def check(): Unit = {
+      refreshMv("daily_cells")
+      assertMvCorrect("daily_cells", query)
+    }
+    sql("UPDATE events SET state=2 WHERE day=current_date()")
+    check()
+    sql("DELETE FROM events WHERE duration=6")
+    sql("UPDATE labels SET label='new' WHERE state=1")
+    check()
+    sql("DELETE FROM codes WHERE state=1")
+    check()
+    checkNextDay("daily_cells", query, "ranked_aggregate_spine")
+  }
 }

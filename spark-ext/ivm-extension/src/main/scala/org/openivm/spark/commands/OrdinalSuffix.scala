@@ -41,10 +41,11 @@ private[commands] final case class OrdinalSuffix(
     require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
     keys.persist()
     try {
-      // Only a change set with a single leading key can prove which
-      // prefix is untouched. A clock tick can also change the prefix.
-      val prefix = if (clock.isEmpty && keys.columns.toList == List(order.head)) {
-        keys.orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
+      // The earliest changed leading key bounds the untouched prefix,
+      // including when the affected cells have a composite key. A clock
+      // tick may also change the labels in the prefix.
+      val prefix = if (clock.isEmpty && keys.columns.contains(order.head)) {
+        keys.select(key).orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
       } else Some(None)
       prefix.foreach { first =>
         val old      = StatementClockProjection.previousRows(input.spark, input.meta)
@@ -65,7 +66,11 @@ private[commands] final case class OrdinalSuffix(
 private[commands] object OrdinalSuffix {
   // Above the window the rank must only be copied, never used to select
   // rows or calculate another column. The ordering key must survive too.
-  def analyze(root: LogicalPlan, clock: Option[RetainedClock] = None): Option[OrdinalSuffix] = scala.util.Try {
+  def analyze(
+      root: LogicalPlan,
+      clock: Option[RetainedClock] = None,
+      composite: Boolean = false
+  ): Option[OrdinalSuffix] = scala.util.Try {
     val win = root.collect { case w: Window if w.partitionSpec.isEmpty => w } match {
       case Seq(w) => w
       case _      => return None
@@ -74,7 +79,7 @@ private[commands] object OrdinalSuffix {
     val keys = win.orderSpec.collect { case SortOrder(a: Attribute, Ascending, NullsFirst, _) =>
       a
     }
-    require(keys.nonEmpty && keys.size == win.orderSpec.size && (clock.nonEmpty || keys.size == 1))
+    require(keys.nonEmpty && keys.size == win.orderSpec.size && (composite || clock.nonEmpty || keys.size == 1))
     require(keys.forall { key =>
       key.dataType == StringType || key.dataType == IntegerType || key.dataType == LongType || key.dataType == DateType
     })
