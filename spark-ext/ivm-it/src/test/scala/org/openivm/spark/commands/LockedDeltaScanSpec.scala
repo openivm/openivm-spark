@@ -1,11 +1,15 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.delta.files.TahoeBatchFileIndex
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.openivm.spark.common.CdfChangePropagation.ResolvedSource
-import org.openivm.spark.common.DeltaTableVersion
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.WindowSnapshotCacheEnabledKey -> "true")
+
   it("binds only the captured snapshot and preserves removals and partition filters") {
     sql("""CREATE TABLE scan_items(id INT, region STRING) USING DELTA PARTITIONED BY (region)
        TBLPROPERTIES ('delta.enableDeletionVectors'='false','delta.checkpointInterval'='4')""")
@@ -79,5 +83,29 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
       if (spark.version.startsWith("4.")) ids(first) shouldBe Seq(5L, 7L, 8L, 9L)
       ids(second) shouldBe Seq(5L, 9L)
     } finally saved.fold(spark.conf.unset(option))(v => spark.conf.set(option, v))
+  }
+
+  it("binds the file list of a windowed plan's direct relation reads") {
+    sql("""CREATE TABLE scan_window(k INT, v INT) USING DELTA
+       TBLPROPERTIES ('delta.enableDeletionVectors'='false','delta.checkpointInterval'='4')""")
+    sql("INSERT INTO scan_window VALUES (1,10),(1,20),(2,30)")
+    val source = "default.scan_window"
+    val plan = spark
+      .sql("SELECT k, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn FROM scan_window")
+      .queryExecution
+      .analyzed
+    val captured = CdfCreateSnapshots.capture(spark, Seq(source), Map(source -> spark.table(source).schema), Nil, plan)
+    val log      = DeltaTableVersion.deltaLogFromPlan(spark.table(source).queryExecution.analyzed).get
+    val hasFileList = log.update().checksumOpt.flatMap(_.allFiles).isDefined
+    sql("INSERT INTO scan_window VALUES (3,40)")
+    val rows = captured.initialRows(spark, plan, Map(source -> spark.table(source)))
+    rows.count() shouldBe 3L
+    val locked = rows.queryExecution.analyzed.collect { case scan: LogicalRelation =>
+      scan.relation match {
+        case files: HadoopFsRelation => files.location.isInstanceOf[TahoeBatchFileIndex]
+        case _                       => false
+      }
+    }
+    locked shouldBe Seq(hasFileList)
   }
 }
