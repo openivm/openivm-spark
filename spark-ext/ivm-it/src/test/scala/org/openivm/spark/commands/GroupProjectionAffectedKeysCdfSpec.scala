@@ -727,44 +727,4 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .scanAll(spark)
       .exists(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_scope_keys") shouldBe true
   }
-
-  it("uses retained ranked keys when a lookup changes and repairs moved winners") {
-    sql("CREATE TABLE ep_runs(build_key INT, ticket INT) USING DELTA")
-    sql("CREATE TABLE ep_builds(build_key INT, owner_id INT) USING DELTA")
-    sql("CREATE TABLE ep_order(ticket INT, phase INT) USING DELTA")
-    sql("CREATE TABLE ep_labels(ticket INT, label STRING) USING DELTA")
-    sql("INSERT INTO ep_runs VALUES (1,11),(2,12),(3,13)")
-    sql("INSERT INTO ep_builds VALUES (1,5),(2,5),(3,6)")
-    sql("INSERT INTO ep_order VALUES (99,1)")
-    sql("INSERT INTO ep_labels VALUES (11,'old'),(13,'stable')")
-    val q = """WITH ranked AS (
-              | SELECT b.owner_id, f.ticket,
-              | ROW_NUMBER() OVER (PARTITION BY b.owner_id ORDER BY p.phase, f.ticket) AS seq
-              | FROM ep_runs f JOIN ep_builds b ON f.build_key=b.build_key
-              | JOIN ep_order p ON p.ticket=f.ticket)
-              |SELECT ROW_NUMBER() OVER (ORDER BY w.owner_id,w.ticket,d.label) AS pos,
-              | w.owner_id,w.ticket,d.label
-              |FROM (SELECT owner_id,ticket FROM ranked WHERE seq=1) w
-              |LEFT JOIN ep_labels d ON w.ticket=d.ticket""".stripMargin
-    val mv = "ranked_episodes"
-    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
-    def check(): Unit = {
-      refreshMv(mv)
-      assertMvCorrect(mv, q)
-    }
-    // A previously empty result has no stored keys to discover the first winners.
-    sql("INSERT INTO ep_order VALUES (11,1),(12,2),(13,1)")
-    check()
-    sql("INSERT INTO ep_labels VALUES (11,'added')")
-    check()
-    RefreshProfileCatalog
-      .scanAll(spark)
-      .exists(r => r.viewName.endsWith(mv) && r.stepName == "ordinal_retained_lookup") shouldBe true
-    sql("UPDATE ep_order SET phase=0 WHERE ticket=12")
-    sql("INSERT INTO ep_labels VALUES (12,'new')")
-    check()
-    sql("UPDATE ep_builds SET owner_id=4 WHERE build_key=2")
-    sql("DELETE FROM ep_labels WHERE ticket=11")
-    check()
-  }
 }

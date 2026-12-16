@@ -98,17 +98,6 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       case a: Alias => a.child
       case _        => e
     }
-    def visibleIndex(owner: LogicalPlan, column: Expression): Option[Int] = {
-      def visible(p: LogicalPlan): Option[Attribute] = p match {
-        case n if n eq owner => Some(column).collect { case a: Attribute if n.outputSet.contains(a) => a }
-        case j: Join if j.joinType == LeftOuter => visible(j.left)
-        case s: SubqueryAlias                   => visible(s.child)
-        case q: Project =>
-          visible(q.child).flatMap(a => q.projectList.find(e => strip(e).semanticEquals(a)).map(_.toAttribute))
-        case _ => None
-      }
-      visible(root).flatMap(a => root.output.indices.find(i => root.output(i).exprId == a.exprId))
-    }
     def through(key: Expression, from: Seq[Attribute], to: Seq[Expression]): Expression = {
       val mapping = AttributeMap(from.zip(to.map(strip)))
       key.transformUp { case a: Attribute => mapping(a) }
@@ -412,11 +401,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               def equality(safe: Boolean): (Expression, Expression) => Expression =
                 if (safe) EqualNullSafe.apply else EqualTo.apply
               val lookup =
-                // Reuse a ranked owner only when both keys survive every preserving join.
-                if (
-                  owner.exists(_.isInstanceOf[Window]) && (useCurrentOwner ||
-                    (partitionRepair && visibleIndex(owner, id).nonEmpty && visibleIndex(owner, key).nonEmpty))
-                ) {
+                if (useCurrentOwner && owner.exists(_.isInstanceOf[Window])) {
                   // Match the projected owner after its ranking. A missing
                   // or changed owner is already covered by its own trace.
                   require(
@@ -614,9 +599,20 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         id: Expression,
         key: Expression
     ): Option[(LogicalPlan, Attribute, Attribute)] = {
+      def index(column: Expression): Option[Int] = {
+        def visible(p: LogicalPlan): Option[Attribute] = p match {
+          case n if n eq owner => Some(column).collect { case a: Attribute if n.outputSet.contains(a) => a }
+          case j: Join if j.joinType == LeftOuter => visible(j.left)
+          case s: SubqueryAlias                   => visible(s.child)
+          case q: Project =>
+            visible(q.child).flatMap(a => q.projectList.find(e => strip(e).semanticEquals(a)).map(_.toAttribute))
+          case _ => None
+        }
+        visible(root).flatMap(a => root.output.indices.find(i => root.output(i).exprId == a.exprId))
+      }
       for {
-        i    <- visibleIndex(owner, id)
-        k    <- visibleIndex(owner, key)
+        i    <- index(id)
+        k    <- index(key)
         plan <- retained
         if plan.output.size == root.output.size
         if plan.output(i).dataType == id.dataType && plan.output(k).dataType == key.dataType
@@ -658,28 +654,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           val foreignKeys = owners(previous)
           val changed     = foreignKeys.output.head
           val saved =
-            if (
-              (useCurrentOwner || partitionRepair) && !includeImages && previous.isEmpty && owner.exists(
-                _.isInstanceOf[Window]
-              )
-            )
+            if (useCurrentOwner && !includeImages && previous.isEmpty && owner.exists(_.isInstanceOf[Window]))
               retainedLookup(owner, id, key)
             else None
           val (relation, joinOn, project) = saved.getOrElse((pin(owner), id, key))
           val condition                   = matches(joinOn, changed)
-          // Only existence matters for distinct repair keys. Probe the projected
-          // side of the inner join with the changed facts to avoid fan-out.
-          val matched = relation match {
-            case Join(left, right, Inner, Some(test), JoinHint.NONE)
-                if partitionRepair && AppendOnlyProjection.rowLocal(test) &&
-                  project.references.nonEmpty && joinOn.references.nonEmpty &&
-                  project.references.subsetOf(right.outputSet) && joinOn.references.subsetOf(left.outputSet) =>
-              val hit = Join(left, foreignKeys, LeftSemi, Some(condition), JoinHint.NONE)
-              Join(right, hit, LeftSemi, Some(test), JoinHint.NONE)
-            case _ => Join(relation, foreignKeys, LeftSemi, Some(condition), JoinHint.NONE)
-          }
-          val name        = proofs.head._1.name
-          val currentKeys = Project(Seq(Alias(project, name)()), matched)
+          val matched                     = Join(relation, foreignKeys, LeftSemi, Some(condition), JoinHint.NONE)
+          val name                        = proofs.head._1.name
+          val currentKeys                 = Project(Seq(Alias(project, name)()), matched)
           if (includeImages) {
             val changedKeys = Project(Seq(Alias(through(key, attrs, columns), name)()), delta)
             Union(Seq(currentKeys, changedKeys))
