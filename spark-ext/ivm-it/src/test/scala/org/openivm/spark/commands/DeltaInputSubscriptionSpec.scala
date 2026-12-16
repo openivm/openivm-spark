@@ -5,6 +5,8 @@ import org.apache.spark.sql.catalyst.parser.ParseException
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
+import scala.jdk.CollectionConverters._
+
 class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscription") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey -> "true",
@@ -153,5 +155,63 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     spark.sql(s"CREATE TABLE $table (k INT) USING DELTA")
     intercept[IllegalArgumentException](guarded(mv))
     MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe before.changeWatermarks
+  }
+
+  it("records exact managed cuts only for the mixed subscription and preserves legacy managed-only evidence") {
+    val raw = "dsu_wire_events"
+    val parent = "dsu_wire_parent"
+    val plain = "dsu_wire_plain"
+    val mixed = "dsu_wire_mix"
+    val mapper = new ObjectMapper()
+    spark.sql(s"CREATE TABLE $raw (id INT) USING DELTA")
+    sql(s"INSERT INTO $raw VALUES (1)")
+    create(parent, s"SELECT id FROM $raw $exact")
+    create(plain, s"SELECT id FROM $parent")
+    create(mixed, s"SELECT id FROM $raw $log UNION ALL SELECT id FROM $parent")
+    def check(view: String, refresh: Option[String]): Unit = {
+      val id = refresh.getOrElse(RefreshEvidence.createRefreshId(spark, view))
+      val node = mapper.readTree(RefreshEvidence.evidence(spark, view, id))
+      val source = node.get("sources").elements().asScala.find(_.get("name").asText().endsWith(parent)).get
+      val fields = Set("name", "path", "table_id", "version", "tracked", "binding")
+      if (view == plain) {
+        source.fieldNames().asScala.toSet shouldBe fields
+        source.get("binding").asText() shouldBe (if (refresh.isEmpty) "exact" else "consumed")
+      } else {
+        source.fieldNames().asScala.toSet shouldBe fields ++ Set("managed", "change_feed_mode", "skip_change_commits",
+          "start_version", "baseline_version", "source_signature", "accepted_ranges", "skipped_ranges",
+          "maintenance_ranges", "overwrites")
+        source.get("managed").asBoolean() shouldBe true
+        source.get("binding").asText() shouldBe "exact"
+        source.get("change_feed_mode").asText() shouldBe "cdf"
+        source.get("skip_change_commits").asBoolean() shouldBe false
+        source.get("skipped_ranges").size() shouldBe 0
+        source.get("accepted_ranges").size() shouldBe refresh.size
+      }
+    }
+    Seq(plain, mixed).foreach(check(_, None))
+    sql(s"UPDATE $raw SET id = 2")
+    guarded(parent)
+    Seq(plain, mixed).foreach(view => check(view, Some(guarded(view).getString(4))))
+    assertMvCorrect(plain, "SELECT 2 AS id")
+    assertMvCorrect(mixed, "SELECT * FROM VALUES (1),(2) AS t(id)")
+  }
+
+  it("consumes a signed net-zero interval once without advancing the output or claiming a repair") {
+    val src = "dsu_net_source"
+    val mv = "dsu_net_zero"
+    sql(s"CREATE TABLE $src (id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1)")
+    create(mv, s"SELECT * FROM $src $cdf")
+    val before = mvDataVersion(mv)
+    sql(s"INSERT INTO $src VALUES (2),(2)")
+    sql(s"DELETE FROM $src WHERE id = 2")
+    val receipt = guarded(mv)
+    receipt.getString(5) shouldBe "cdf_net_zero_skip"
+    receipt.isNullAt(6) shouldBe true
+    mvDataVersion(mv) shouldBe before
+    guarded(mv).getString(5) shouldBe "no_pending_deltas"
+    sql(s"INSERT INTO $src VALUES (2)")
+    guarded(mv)
+    assertMvCorrect(mv, s"SELECT * FROM $src")
   }
 }

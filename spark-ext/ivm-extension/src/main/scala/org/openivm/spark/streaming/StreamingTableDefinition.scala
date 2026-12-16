@@ -14,7 +14,7 @@ import org.apache.spark.sql.delta.DeltaOptions
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeFileIndex
 import org.apache.spark.sql.delta.openivm.DeltaOptionsAccess
-import org.apache.spark.sql.execution.datasources.{DataSource, HadoopFsRelation}
+import org.apache.spark.sql.execution.datasources.{DataSource, HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.delta.sources.DeltaSource
 import org.apache.spark.sql.delta.DeltaLog
@@ -115,6 +115,8 @@ object StreamingRuntimeOptions {
         )
     }
     val forbidden = options.keySet.intersect(WriterOwnedKeys)
+    if (options.contains(StreamingRawDelta.Mode) || options.contains(StreamingRawDelta.Skip))
+      StreamingTableErrors.invalid("changeFeedMode and skipChangeCommits belong in a source WITH clause, not sink OPTIONS")
     if (forbidden.nonEmpty)
       StreamingTableErrors.invalid(
         s"Streaming-table OPTIONS may not override extension-owned ${forbidden.toSeq.sorted.mkString(", ")}"
@@ -206,7 +208,8 @@ final case class StreamingTableDefinition(
     sources: Seq[StreamingSourceDefinition],
     sourcePaths: Seq[String],
     sourceIdentities: Seq[String],
-    legacyFingerprints: Set[String] = Set.empty
+    legacyFingerprints: Set[String] = Set.empty,
+    lookupVersions: Map[String, Long] = Map.empty
 ) {
 
   def hasSameSemantics(other: StreamingTableDefinition): Boolean = fingerprint == other.fingerprint
@@ -445,6 +448,12 @@ object StreamingTableDefinition {
       putMap(node, "operationalOptions", redactForDisplay(source.operationalOptions))
     }
 
+    val lookupVersions =
+      if (sources.exists(source => !source.isStreaming && source.semanticOptions.contains(StreamingRawDelta.Mode)))
+        lookups(analyzed).filter(_.policy.skip).groupBy(_.subscription).map { case (key, occurrences) =>
+          key -> occurrences.map(_.initialVersion).min
+        }
+      else Map.empty[String, Long]
     val semanticJson    = Mapper.writeValueAsString(semantic)
     val operationalJson = Mapper.writeValueAsString(operational)
     StreamingTableDefinition(
@@ -456,9 +465,16 @@ object StreamingTableDefinition {
       operationalHash = sha256(operationalJson),
       sources = sources,
       sourcePaths = sources.flatMap(_.deltaPath).distinct,
-      sourceIdentities = sources.map(_.identity).distinct
+      sourceIdentities = sources.map(_.identity).distinct,
+      lookupVersions = lookupVersions
     )
   }
+
+  private[streaming] def lookups(plan: LogicalPlan): Seq[StreamingDeltaLookup] =
+    allPlans(plan).collect {
+      case leaf: LogicalRelation if leaf.relation.isInstanceOf[StreamingDeltaLookup] =>
+        leaf.relation.asInstanceOf[StreamingDeltaLookup]
+    }
 
   def sha256(text: String): String =
     MessageDigest
@@ -512,7 +528,7 @@ object StreamingTableDefinition {
             .fieldNames()
             .asScala
             .toList
-            .filter(key => ReclassifiedReaderOptions.contains(key.toLowerCase(Locale.ROOT)))
+            .filter(key => !options.has(StreamingRawDelta.Mode) && ReclassifiedReaderOptions.contains(key.toLowerCase(Locale.ROOT)))
             .foreach(key => options.remove(key))
         }
       }
@@ -680,6 +696,19 @@ object StreamingTableDefinition {
         }
         .orElse {
           plan match {
+            case leaf: LogicalRelation if leaf.relation.isInstanceOf[StreamingDeltaLookup] =>
+              val lookup = leaf.relation.asInstanceOf[StreamingDeltaLookup]
+              Some(
+                SourceSeed(
+                  lookup.identity,
+                  "delta",
+                  attributesSignature(leaf.output),
+                  isStreaming = false,
+                  StreamingRawDelta.settings(lookup.policy),
+                  Some(lookup.path),
+                  Some(lookup.tableId)
+                )
+              )
             case relation: StreamingRelationV2 =>
               Some(
                 sourceFromTable(
@@ -731,8 +760,9 @@ object StreamingTableDefinition {
           options
         } else Map.empty[String, String]
       val merged = mergeOptions(seed.options, declaredOptions, seed.identity)
-      if (seed.provider == "delta") validateDeltaReaderOptions(spark, merged)
-      val operationalKeys = identityOperationalOptions.get()
+      if (seed.provider == "delta")
+        validateDeltaReaderOptions(spark, if (merged.contains(StreamingRawDelta.Mode)) StreamingRawDelta.native(merged) else merged)
+      val operationalKeys = operationalReaderKeys(merged)
       val (operational, semantic) = merged.partition { case (key, _) =>
         operationalKeys.contains(key)
       }
@@ -861,7 +891,8 @@ object StreamingTableDefinition {
         sourcePath.map(path => s"stream-path:${StreamingTableMetadata.normalizePath(spark, path)}")
       }
       .getOrElse(s"stream:${source.className}:${jsonString(relation.sourceName)}")
-    if (source.className.equalsIgnoreCase("delta")) {
+    val raw = source.className == StreamingRawDelta.Provider
+    if (source.className.equalsIgnoreCase("delta") || raw) {
       val log = source.catalogTable
         .flatMap(table =>
           org.openivm.spark.common.DeltaTableVersion.deltaLogOption(
@@ -879,12 +910,13 @@ object StreamingTableDefinition {
       if (snapshot.version < 0L)
         StreamingTableErrors.invalid(s"Delta streaming source ${relation.sourceName} has no committed snapshot")
       val path = StreamingTableMetadata.normalizePath(spark, log.dataPath)
+      if (raw) validateSourceGeneration(path, options(StreamingRawDelta.TableId), snapshot.metadata.id)
       SourceSeed(
         identity = s"$logicalIdentity|delta:$path#${snapshot.metadata.id}",
         provider = "delta",
         schema = attributesSignature(relation.output),
         isStreaming = true,
-        options = options,
+        options = if (raw) options - StreamingRawDelta.TableId else options,
         deltaPath = Some(path),
         deltaTableId = Some(snapshot.metadata.id)
       )
@@ -983,7 +1015,9 @@ object StreamingTableDefinition {
     }.toMap
     if (options.contains("startingversion") && options.contains("startingtimestamp"))
       StreamingTableErrors.invalid(s"$owner cannot set both startingVersion and startingTimestamp")
-    options
+    if (options.contains(StreamingRawDelta.Mode))
+      options ++ StreamingRawDelta.settings(StreamingRawDelta.policy(options))
+    else options
   }
 
   private def allPlans(root: LogicalPlan): Seq[LogicalPlan] = {
@@ -1052,6 +1086,9 @@ object StreamingTableDefinition {
       s"plan:${plan.getClass.getName}(" +
         s"name=${encodeSeq(relation.multipartIdentifier.map(normalizeIdentifier))}," +
         s"streaming=${relation.isStreaming},options=${encodeOptions(semanticReaderOptions(options))})"
+    case leaf: LogicalRelation if leaf.relation.isInstanceOf[StreamingDeltaLookup] =>
+      val lookup = leaf.relation.asInstanceOf[StreamingDeltaLookup]
+      s"delta-lookup:${jsonString(lookup.identity)}:${attributesSignature(leaf.output)}"
     case relation: StreamingRelationV2 =>
       s"plan:${plan.getClass.getName}(" +
         s"source=${jsonString(relation.sourceName)},table=${encodeTable(relation.table)}," +
@@ -1183,8 +1220,12 @@ object StreamingTableDefinition {
       }
       .mkString("options[", ",", "]")
 
+  private def operationalReaderKeys(options: Map[String, String]): Set[String] =
+    if (options.contains(StreamingRawDelta.Mode)) identityOperationalOptions.get() - StreamingRawDelta.Skip
+    else identityOperationalOptions.get()
+
   private def semanticReaderOptions(options: Map[String, String]): Map[String, String] = {
-    val operationalKeys = identityOperationalOptions.get()
+    val operationalKeys = operationalReaderKeys(options)
     options.filterNot { case (key, _) => operationalKeys.contains(key) }
   }
 

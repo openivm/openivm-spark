@@ -7,15 +7,17 @@ import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, UnresolvedWith, View}
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.openivm.spark.common.DeltaSourcePolicy
 
 import scala.jdk.CollectionConverters._
 import scala.util.Try
 
-/** Expands only explicit STREAM view boundaries, using Spark's stored-view resolution. */
+/** Expands explicit STREAM and raw lookup boundaries, using Spark's stored-view resolution. */
 private[streaming] object StreamingViewResolver {
 
   private val SessionCatalogName = "spark_catalog"
@@ -44,19 +46,22 @@ private[streaming] object StreamingViewResolver {
       expression.withNewPlan(expandPlan(spark, expression.plan))
     }
     withSubqueries match {
-      case relation: UnresolvedRelation if relation.isStreaming => resolveBoundary(spark, relation)
-      case other                                                => other
+      case relation: UnresolvedRelation if relation.isStreaming || !relation.options.isEmpty =>
+        resolveBoundary(spark, relation)
+      case other => other
     }
   }
 
   private def resolveBoundary(spark: SparkSession, relation: UnresolvedRelation): LogicalPlan = {
+    val options = relation.options.asCaseSensitiveMap().asScala.toMap
+    val policy  = StreamingRawDelta.parse(options, relation.isStreaming)
     relation.multipartIdentifier match {
       case Seq(format, path) if format.equalsIgnoreCase("text") && new Path(path).isAbsolute =>
-        val options = relation.options.asCaseSensitiveMap().asScala.toMap
+        if (policy.nonEmpty) StreamingTableErrors.invalid("changeFeedMode requires a raw Delta source")
         return spark.readStream.format("text").options(options).load(path).queryExecution.analyzed
       case _ =>
     }
-    if (isSessionCatalogTable(spark, relation.multipartIdentifier)) return relation
+    if (policy.isEmpty && isSessionCatalogTable(spark, relation.multipartIdentifier)) return relation
     val batch =
       try
         spark
@@ -65,20 +70,18 @@ private[streaming] object StreamingViewResolver {
           .analyzed
       catch {
         // Missing physical tables retain the existing catalog/Fabric resolution path.
-        case error: AnalysisException if Option(error.getMessage).exists(_.contains("[TABLE_OR_VIEW_NOT_FOUND]")) =>
+        case error: AnalysisException
+            if policy.isEmpty && Option(error.getMessage).exists(_.contains("[TABLE_OR_VIEW_NOT_FOUND]")) =>
           return relation
       }
-    val containsView = batch.exists(_.isInstanceOf[View])
-    val catalogView = spark.catalog
-      .getTable(StreamingTableMetadata.quoteMultipart(relation.multipartIdentifier))
-      .tableType
-      .equalsIgnoreCase("VIEW")
-    if (!containsView && !catalogView) return relation
+    if (policy.isEmpty && !batch.exists(_.isInstanceOf[View]) && !spark.catalog
+          .getTable(StreamingTableMetadata.quoteMultipart(relation.multipartIdentifier))
+          .tableType
+          .equalsIgnoreCase("VIEW")) return relation
 
     val name = relation.multipartIdentifier.mkString(".")
     if (batch.exists(_.expressions.exists(SubqueryExpression.hasSubquery)))
       StreamingTableErrors.invalid(s"STREAM view $name does not support subquery expressions")
-    val options = relation.options.asCaseSensitiveMap().asScala.toMap
     batch.transformUp {
       case view: View => view.child
       case leaf: LogicalRelation =>
@@ -93,12 +96,15 @@ private[streaming] object StreamingViewResolver {
                 }
                 if (delta.path != delta.deltaLog.dataPath)
                   StreamingTableErrors.invalid(s"STREAM view $name does not support partial Delta path leaves")
-                streamingLeaf(
+                bindLeaf(
                   spark,
                   leaf,
-                  delta.deltaLog.dataPath.toString,
+                  delta.deltaLog,
+                  delta.metadata.id,
                   leaf.catalogTable.map(_.identifier.quotedString),
                   options,
+                  policy,
+                  relation.isStreaming,
                   name
                 )
               case _ => unsupported(name, leaf)
@@ -118,12 +124,15 @@ private[streaming] object StreamingViewResolver {
             } yield (Seq(catalog.name()) ++ identifier.namespace().toSeq :+ identifier.name())
               .map(part => s"`${part.replace("`", "``")}`")
               .mkString(".")
-            streamingLeaf(
+            bindLeaf(
               spark,
               leaf,
-              delta.deltaLog.dataPath.toString,
+              delta.deltaLog,
+              delta.initialSnapshot.metadata.id,
               tableName.orElse(delta.catalogTable.map(_.identifier.quotedString)),
               options,
+              policy,
+              relation.isStreaming,
               name
             )
           case _ => unsupported(name, leaf)
@@ -158,19 +167,41 @@ private[streaming] object StreamingViewResolver {
     }
   }
 
-  private def streamingLeaf(
+  private def bindLeaf(
       spark: SparkSession,
       batch: LogicalPlan,
-      path: String,
+      log: DeltaLog,
+      id: String,
       tableName: Option[String],
       options: Map[String, String],
+      policy: Option[DeltaSourcePolicy],
+      streaming: Boolean,
       viewName: String
   ): LogicalPlan = {
-    val reader = spark.readStream.format("delta").options(options)
-    val stream = tableName.map(reader.table).getOrElse(reader.load(path)).queryExecution.analyzed
+    val path = log.dataPath.toString
+    val input = policy match {
+      case None =>
+        val reader = spark.readStream.format("delta").options(options)
+        tableName.map(reader.table).getOrElse(reader.load(path)).queryExecution.analyzed
+      case Some(raw) =>
+        val snapshot = log.update()
+        StreamingRawDelta.validate(snapshot, id, raw)
+        StreamingRawDelta.requireRaw(spark, path, id)
+        if (streaming) {
+          val settings = StreamingRawDelta.native(options) ++ StreamingRawDelta.settings(raw)
+          spark.readStream
+            .format(StreamingRawDelta.Provider)
+            .options(settings.updated(StreamingRawDelta.TableId, id))
+            .load(path)
+            .queryExecution.analyzed
+        } else {
+          val qualified = StreamingTableMetadata.normalizePath(spark, log.dataPath)
+          LogicalRelation(new StreamingDeltaLookup(spark.sqlContext, batch.schema, qualified, id, raw, snapshot.version))
+        }
+    }
     if (
-      stream.output.size != batch.output.size ||
-      stream.output.zip(batch.output).exists { case (actual, expected) =>
+      input.output.size != batch.output.size ||
+      input.output.zip(batch.output).exists { case (actual, expected) =>
         actual.name != expected.name || actual.dataType != expected.dataType
       }
     )
@@ -180,14 +211,14 @@ private[streaming] object StreamingViewResolver {
       )
     // Keep the resolved view's references, qualifiers, casts and branch occurrence order.
     Project(
-      stream.output.zip(batch.output).map { case (actual, expected) =>
+      input.output.zip(batch.output).map { case (actual, expected) =>
         Alias(actual, expected.name)(
           exprId = expected.exprId,
           qualifier = expected.qualifier,
           explicitMetadata = Some(expected.metadata)
         )
       },
-      stream
+      input
     )
   }
 

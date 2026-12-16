@@ -1934,6 +1934,8 @@ object StreamingTableManager {
       .flatMap { source =>
         (source.deltaPath, source.deltaTableId) match {
           case (Some(path), Some(deltaTableId)) =>
+            if (source.semanticOptions.contains(StreamingRawDelta.Mode))
+              StreamingRawDelta.requireRaw(spark, path, deltaTableId)
             val snapshot   = DeltaLog.forTable(spark, new Path(path)).update()
             val properties = snapshot.metadata.configuration
             if (
@@ -2083,6 +2085,8 @@ object StreamingTableManager {
   ): StreamingTableStatus = {
     val key       = StreamingTableRegistry.targetKey(target)
     val queryName = target.queryName(runtime.displayName)
+    if (manifest.lookupVersions.nonEmpty || manifest.semanticJson.contains(StreamingRawDelta.Mode))
+      StreamingDeltaLookup.bind(frame.queryExecution.analyzed, target, manifest)
     StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))
     val output =
       if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths) else frame

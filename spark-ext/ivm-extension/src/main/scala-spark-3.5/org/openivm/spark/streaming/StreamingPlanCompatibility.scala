@@ -1,7 +1,10 @@
 package org.openivm.spark.streaming
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, Snapshot}
+import org.apache.spark.sql.delta.sources.DeltaSource
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.{StateStoreRestoreExec, StateStoreSaveExec}
 import org.apache.spark.sql.streaming.OutputMode
@@ -10,6 +13,17 @@ import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2Relati
 import org.apache.spark.sql.execution.streaming.StreamingRelation
 
 private[streaming] object StreamingPlanCompatibility {
+  def policyReader(
+      spark: SparkSession,
+      log: DeltaLog,
+      options: DeltaOptions,
+      snapshot: Snapshot,
+      metadataPath: String
+  ): DeltaSource with StreamingDeltaStart =
+    new DeltaSource(spark, log, options, snapshot, metadataPath) with StreamingDeltaStart {
+      override def configuredStart: Option[Long] = getStartingVersion
+    }
+
   def replayFromCreation(plan: LogicalPlan): LogicalPlan = plan.transformUp { case r: StreamingRelation =>
     r.copy(dataSource = r.dataSource.copy(options = r.dataSource.options + ("startingVersion" -> "0")))
   }

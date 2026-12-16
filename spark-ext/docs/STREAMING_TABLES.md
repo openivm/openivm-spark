@@ -30,6 +30,39 @@ streaming source can carry its own case-insensitive `WITH (...)` reader options;
 duplicate keys and simultaneous `startingVersion` / `startingTimestamp` are
 rejected before Spark receives the native options.
 
+## Raw Delta input policies
+
+```sql
+CREATE STREAMING TABLE enriched_events AS
+SELECT e.id, d.label
+FROM STREAM(events) WITH ('changeFeedMode'='log', 'maxFilesPerTrigger'='50') AS e
+JOIN labels WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='true') AS d
+ON e.id = d.id;
+```
+
+`log` reads Delta log changes without enabling CDF. `cdf` requires CDF on
+the source. Both expose only the table columns, including through `SELECT *`
+and catalog views. A policy applies to each raw Delta leaf of that occurrence,
+not to other references. Managed streaming tables, MVs and their physical
+aliases cannot take these policies. Only streaming inputs accept starting
+offsets (`startingVersion` or `startingTimestamp`) and rate limits.
+
+With no starting offset the stream starts from Delta's current snapshot.
+`skipChangeCommits` defaults to `false`: stream corrections fail instead of
+silently changing prior append output. With `true`, the entire mutating commit is omitted, including
+inserts in a mixed MERGE. Insert-only MERGEs and business tombstone rows
+written as appends still flow. A whole-source overwrite fails in either case.
+Mode and skip are semantic checkpoint settings. Without `changeFeedMode`,
+legacy `STREAM` options, including native `skipChangeCommits`, are unchanged.
+
+Static lookups default to the current snapshot for new events. With skipping
+enabled, OpenIVM retains the lookup's creation snapshot and accepted appends
+in RocksDB, pinning the selected head to each native batch in the checkpoint.
+Vacuuming already retained files cannot bring back a skipped update. Retain
+the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
+
+## TEXT file sources
+
 For a catalog-free TEXT file source, use `STREAM(text.` followed by a
 backtick-quoted absolute Hadoop path or URI:
 
@@ -296,7 +329,8 @@ replacement of the extension-owned target. The previous checkpoint remains in
 the archive for diagnosis and audit.
 
 Operational source options are not part of the semantic definition: the rate
-limits `maxFilesPerTrigger` / `maxBytesPerTrigger` and the Delta change-commit
+limits `maxFilesPerTrigger` / `maxBytesPerTrigger` and, **without an explicit
+`changeFeedMode`**, the native Delta change-commit
 tolerances `ignoreDeletes`, `ignoreChanges` and `skipChangeCommits` (keys are
 case-insensitive). Reissuing a declaration that changes only these options
 restarts the same checkpoint and table with the new values and records them in
