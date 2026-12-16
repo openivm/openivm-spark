@@ -37,6 +37,8 @@ the seven columns stay unchanged. A whole-source reset has exactly
 not a `strict_repair:*` reason. A skip-only cut reports `noop_fast_exit`
 and `skip_change_commits`; an unchanged cut reports `no_pending_deltas`.
 Signed changes can cancel (`cdf_net_zero_skip`) without a target write.
+When a proven reset replaces a partitioned MV, the replacement removes
+absent partitions too, even if the session uses dynamic partition overwrite.
 
 When Delta automatically compacts an MV after its write, `mv_version`
 includes the compaction. Both normal completion and interrupted publication
@@ -161,6 +163,11 @@ static lookup has a non-null per-input RocksDB `state_path`. The local
 `state_root` is the canonical `_openivm` tree; the active sync destination is
 `state_sync_uri` or `guarded_state_sync_uri` when configured. Checkpoint archive
 storage is not the live stream `checkpoint_root`.
+
+For a three-part MV, the approved target retains its explicit catalog.
+The `db.table` owner still addresses the same state shard and can be used
+for `RefreshEvidence` without changing the session catalog. Naming a
+different catalog explicitly is not a way to reuse the approval.
 
 The binding includes the exact owner, input identities, schema and projected
 scope. At execution a fresh version is allowed only after proving every commit

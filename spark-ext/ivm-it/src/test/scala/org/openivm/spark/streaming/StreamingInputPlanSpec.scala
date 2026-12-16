@@ -3,6 +3,7 @@ package org.openivm.spark.streaming
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.streaming.StreamingQuery
 import org.openivm.spark.commands.DeltaInputPlan
 import org.scalatest.funspec.AnyFunSpec
@@ -62,6 +63,29 @@ class StreamingInputPlanSpec extends AnyFunSpec with StreamingSqlTestSupport {
   }
 
   describe("streaming input scope") {
+    it("rejects an annotated CTE lookup before resolving a same-named catalog table") {
+      val events = "strscope_cte_events"
+      val labels = "strscope_cte_labels"
+      val other  = "strscope_cte_other"
+      val target = "strscope_cte_out"
+      createDeltaSource(events, "id INT")
+      createDeltaSource(labels, "id INT, label STRING")
+      createDeltaSource(other, "id INT, label STRING")
+      insertRows(events, "(1)")
+      insertRows(labels, "(1,'catalog')")
+      insertRows(other, "(1,'cte')")
+      val prefix  = s"CREATE STREAMING TABLE $target AS WITH $labels AS (SELECT * FROM "
+      val join    = s") SELECT e.id, l.label FROM STREAM($events) e JOIN $labels"
+      val option  = " WITH ('changeFeedMode'='log')"
+      val invalid = s"$prefix$other$join$option l ON e.id=l.id"
+      intercept[ParseException](explain(invalid)).getMessage should include("CTE reference")
+      intercept[ParseException](spark.sql(invalid))
+      spark.catalog.tableExists(target) shouldBe false
+      val valid = s"$prefix$other$option$join l ON e.id=l.id"
+      process(execute(valid, explain(valid)))
+      assertBagEqual(target, "SELECT 1, 'cte'")
+    }
+
     it("requires approval before writing state and clips both the lookup snapshot and later appends") {
       val events = "strscope_project_events"
       val labels = "strscope_project_labels"

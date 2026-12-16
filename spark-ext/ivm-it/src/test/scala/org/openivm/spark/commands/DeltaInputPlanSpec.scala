@@ -4,6 +4,8 @@ import java.nio.file.{Files, Paths}
 import java.util.concurrent.{Callable, Executors, TimeUnit}
 
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
+import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.delta.catalog.DeltaCatalog
 import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RewriteLineage}
@@ -11,11 +13,17 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.jdk.CollectionConverters._
 
+class DeltaInputAliasCatalog extends DeltaCatalog {
+  setDelegateCatalog(SparkSession.active.sessionState.catalogManager.catalog("spark_catalog"))
+  override def name(): String = "dip_catalog"
+}
+
 class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     DeltaInputPlan.RequireScope          -> "true",
     FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    FeatureGate.ProfileRefreshKey        -> "true"
+    FeatureGate.ProfileRefreshKey        -> "true",
+    "spark.sql.catalog.dip_catalog"      -> classOf[DeltaInputAliasCatalog].getName
   )
 
   private val json    = new ObjectMapper()
@@ -31,6 +39,60 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     val id = bind(statement, inspect(statement))
     try run
     finally DeltaInputPlan.release(spark, id)
+  }
+
+  Seq("rocksdb", "delta").foreach { backend =>
+    it(s"preserves a non-current target catalog across $backend approval, replay and refresh") {
+      val saved = spark.conf.getOption(FeatureGate.CatalogBackendKey)
+      spark.conf.set(FeatureGate.CatalogBackendKey, backend)
+      try {
+        val table  = s"dip_catalog_$backend"
+        val target = s"`dip_catalog`.`default`.`$table`"
+        val owner  = s"`default`.`$table`"
+        val raw    = s"dip_catalog_${backend}_src"
+        val view   = s"dip_catalog_${backend}_view"
+        spark.sql(s"CREATE TABLE $raw (id INT) USING DELTA")
+        sql(s"INSERT INTO $raw VALUES (1)")
+        sql(s"CREATE VIEW $view AS SELECT 'east' AS region, id FROM $raw UNION ALL SELECT 'west', id FROM $raw")
+        val create = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $target TBLPROPERTIES " +
+          s"('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT AS " +
+          s"SELECT region, id FROM $view $options"
+        val refresh  = s"REFRESH MATERIALIZED VIEW $target EXPECT QUERY HASH '$hash' IF EXISTS"
+        val approved = inspect(create)
+        approved.get("owner").asText() shouldBe s"default.$table"
+        approved.get("target").asText() shouldBe target
+        authorized(create)(spark.sql(create).collect())
+        def replay(id: String): Unit = {
+          val expected = RefreshEvidence.expected(spark, owner, id)
+          val actual   = RefreshEvidence.actual(spark, owner, id)
+          actual.exceptAll(expected).count() shouldBe 0L
+          expected.exceptAll(actual).count() shouldBe 0L
+          json.readTree(RefreshEvidence.evidence(spark, owner, id)).get("source_policy_sha256") shouldBe
+            approved.get("scope_sha256")
+        }
+        val createId = RefreshEvidence.createRefreshId(spark, owner)
+        replay(createId)
+        RefreshEvidence.createRefreshId(spark, target) shouldBe createId
+        MvCatalog
+          .lookupReadOnly(spark, spark.sessionState.sqlParser.parseTableIdentifier(owner))
+          .get
+          .name
+          .catalog shouldBe
+          Some("dip_catalog")
+        authorized(create)(spark.sql(create).collect())
+        sql(s"INSERT INTO $raw VALUES (2)")
+        inspect(refresh).get("scope_sha256") shouldBe approved.get("scope_sha256")
+        val receipt = authorized(refresh)(spark.sql(refresh).head())
+        receipt.getString(5) shouldBe "incremental_executed"
+        replay(receipt.getString(4))
+        assertMvCorrect(owner, s"SELECT region, id FROM $view")
+        intercept[IllegalArgumentException](
+          inspect(refresh.replace("`dip_catalog`", "`spark_catalog`"))
+        ).getMessage should include("catalog")
+        spark.catalog.currentCatalog() shouldBe "spark_catalog"
+      } finally
+        saved.fold(spark.conf.unset(FeatureGate.CatalogBackendKey))(spark.conf.set(FeatureGate.CatalogBackendKey, _))
+    }
   }
 
   it("checks decorated SQL and session at execution, pruning through a star view without freezing a rolling filter") {

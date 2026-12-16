@@ -178,6 +178,38 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     assertMvCorrect(child, "SELECT 0 AS k, 1L AS n WHERE false")
   }
 
+  it("removes every old partition on whole and empty resets even with dynamic overwrite enabled") {
+    val raw          = "dsu_daily_source"
+    val mv           = "dsu_daily_reset"
+    val child        = "dsu_daily_counts"
+    val key          = "spark.sql.sources.partitionOverwriteMode"
+    val saved        = spark.conf.getOption(key)
+    val sourceWriter = spark.newSession()
+    sourceWriter.conf.set(key, "static")
+    spark.conf.set(key, "dynamic")
+    try {
+      spark.sql(s"CREATE TABLE $raw (id INT, event_day STRING) USING DELTA")
+      sql(s"INSERT INTO $raw VALUES (1,'20260101'),(2,'20260102')")
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"PARTITIONED BY (event_day) REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM $raw $log"
+      )
+      create(child, s"SELECT event_day, COUNT(*) AS n FROM $mv GROUP BY event_day")
+      assertMvCorrect(mv, s"SELECT * FROM $raw")
+      Seq("VALUES (3,'20260101'),(3,'20260101')", "SELECT 0, '20260101' WHERE false").foreach { rows =>
+        sourceWriter.sql(s"INSERT OVERWRITE TABLE $raw $rows").collect()
+        val receipt = guarded(mv)
+        receipt.getString(5) shouldBe "correctness_repair_executed"
+        receipt.getString(6) shouldBe "whole_source_overwrite"
+        assertMvCorrect(mv, s"SELECT * FROM $raw")
+        guarded(child).getString(5) shouldBe "incremental_executed"
+        assertMvCorrect(child, s"SELECT event_day, COUNT(*) AS n FROM $raw GROUP BY event_day")
+        guarded(mv).getString(5) shouldBe "no_pending_deltas"
+      }
+      spark.conf.get(key).toLowerCase(java.util.Locale.ROOT) shouldBe "dynamic"
+    } finally saved.fold(spark.conf.unset(key))(spark.conf.set(key, _))
+  }
+
   it("refuses contradictory source policies, unavailable feeds and managed aliases before publication") {
     val table = "dsu_guard_src"
     val mv    = "dsu_guard_mv"

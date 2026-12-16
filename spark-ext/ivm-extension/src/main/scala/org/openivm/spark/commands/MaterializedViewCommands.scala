@@ -14395,7 +14395,10 @@ case class RefreshMaterializedViewCommand(
     val witnessName = metaName(meta.name)
     val previousWitness =
       if (interceptWitnessEnabled(spark)) StagingCatalog.completedRefreshWitness(spark, witnessName) else None
-    val witnessToken = previousWitness.map(_ => UUID.randomUUID().toString)
+    val sameCut = sourceLocal && newVersion == meta.lastVersion && changeBatches.isEmpty
+    val witnessToken = previousWitness
+      .filterNot(w => sameCut && meta.properties.get(StagingCatalog.CompletedRefreshTokenKey).contains(w.token))
+      .map(_ => UUID.randomUUID().toString)
     def recordWitness(): Unit = witnessToken.foreach(token =>
       StagingCatalog.recordCompletedRefresh(spark, witnessName, token, newVersion, previousWitness.get.tableId)
     )
