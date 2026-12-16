@@ -11,6 +11,7 @@ import org.openivm.spark.common.{
   CdfChangeBatch,
   CdfChangePropagation,
   ChangeWatermark,
+  DeltaSourceChanges,
   DeltaTableVersion,
   FeatureGate,
   MvMetadata,
@@ -215,19 +216,32 @@ private[spark] object CdfCreateSnapshots {
 
   // CDF can resolve its columns against a later schema. Endpoint schemas
   // alone cannot prove there was no intervening rename or column remap.
-  def verifyChanges(log: org.apache.spark.sql.delta.DeltaLog, id: String, start: Long, end: Long): Unit = {
+  // Only the contiguous maintenance prefix is interchangeable with the
+  // before image. A later OPTIMIZE must not hide an intervening change.
+  def verifyChanges(
+      log: org.apache.spark.sql.delta.DeltaLog,
+      id: String,
+      start: Long,
+      end: Long,
+      allowMaintenance: Boolean = false
+  ): Long = {
     import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
-    require(log.getSnapshotAt(start).metadata.id == id)
+    val base = log.getSnapshotAt(start)
+    require(base.version == start && base.metadata.id == id && start <= end)
+    var equivalent = start
     if (end > start) {
       val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
       for (v <- start + 1L to end) {
         val (observed, actions) = commits.next()
-        require(observed == v && !actions.exists {
+        val maintenance         = allowMaintenance && DeltaSourceChanges.preservesSnapshot(base.metadata, actions)
+        require(observed == v && (maintenance || !actions.exists {
           case _: Metadata | _: Protocol => true
           case _                         => false
-        })
+        }))
+        if (maintenance && equivalent == v - 1L) equivalent = v
       }
     }
+    equivalent
   }
 
   private[commands] def readSnapshot(spark: SparkSession, source: Source): DataFrame = {

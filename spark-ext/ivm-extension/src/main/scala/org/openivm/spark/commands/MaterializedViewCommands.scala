@@ -8121,13 +8121,13 @@ case class RefreshMaterializedViewCommand(
         }
 
       if (clocked && !initializingPolicy) {
-        def writeSlice(slice: ClockedCdf.KeySlice): Boolean =
+        def writeSlice(current: MvMetadata, slice: ClockedCdf.KeySlice): Boolean =
           profile.timeStep("clocked_slice_keys") {
             slice.predicate(hashedKeyPredicate).filter(_.length <= WindowReplaceMaxPredicateBytes)
           } match {
             case Some(filter) if slice.clock.nonEmpty =>
               profile.timeStep("clocked_slice_carry") {
-                overwriteKeySlice(slice.withClock(spark, meta, filter), "true")
+                overwriteKeySlice(slice.withClock(spark, current, filter), "true")
               }
               true
             case Some("false") =>
@@ -8135,7 +8135,7 @@ case class RefreshMaterializedViewCommand(
               true
             case Some(filter) =>
               profile.timeStep("clocked_slice_replace") {
-                if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, meta, filter))) {
+                if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, current, filter))) {
                   profile.appendStep("clocked_tag_all_matched", "", 0L)
                   overwriteKeySlice(slice.selected(filter).where(filter), "true")
                 } else overwriteKeySlice(slice.selected(filter), filter)

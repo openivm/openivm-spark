@@ -35,6 +35,68 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     |FROM expanded x JOIN days ON x.d=days.day LEFT JOIN inventory_owners o ON x.owner=o.id
     |WHERE NOT x.deleted""".stripMargin
 
+  private def inventory(prefix: String): String = {
+    val body = query.replace("inventory_", prefix)
+    sql(s"CREATE TABLE ${prefix}events(id STRING,n INT,occurred TIMESTAMP,deleted BOOLEAN,owner STRING) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}owners(id STRING,tag STRING) USING DELTA")
+    sql(s"INSERT INTO ${prefix}events VALUES ('a',1,TIMESTAMP '2024-02-01',false,'one')")
+    sql(s"INSERT INTO ${prefix}owners VALUES ('one','first')")
+    sql(s"INSERT INTO ${prefix}owners VALUES ('two','stable')")
+    sql(s"CREATE MATERIALIZED VIEW ${prefix}days REFRESH POLICY INCREMENTAL STRICT AS $body")
+    body
+  }
+
+  private def compactAndVacuum(table: String): Unit = {
+    val files = spark.table(table).inputFiles.toSet
+    sql(s"OPTIMIZE $table").collect()
+    val retired = files -- spark.table(table).inputFiles
+    retired.nonEmpty shouldBe true
+    val maintenance = spark.newSession()
+    maintenance.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+    maintenance.sql(s"VACUUM $table RETAIN 0 HOURS").collect()
+    retired.foreach(path => new java.io.File(new java.net.URI(path)).exists() shouldBe false)
+  }
+
+  it("keeps the clock and the next event incremental across property and target maintenance") {
+    val body    = inventory("invmaint_")
+    val mv      = "invmaint_days"
+    val initial = mvDataVersion(mv)
+    sql("ALTER TABLE invmaint_events SET TBLPROPERTIES ('owner.note'='checked')")
+    refreshMv(mv)
+    mvDataVersion(mv) shouldBe initial
+    sql("INSERT INTO invmaint_events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'two')")
+    refreshMv(mv)
+    compactAndVacuum(s"delta.`${mvDataLocation(mv)}`")
+    val compacted = mvDataVersion(mv)
+    refreshMv(mv)
+    mvDataVersion(mv) shouldBe compacted
+    sql("INSERT INTO invmaint_events VALUES ('a',3,TIMESTAMP '2024-02-02',true,'one')")
+    refreshMv(mv)
+    assertMvCorrect(mv, body)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", compacted + 1)
+      .load(mvDataLocation(mv))
+    changes.where("n=2").count() shouldBe 0L
+  }
+
+  it("uses the maintenance prefix, not the latest lookup, as the before image after vacuum") {
+    val body = inventory("invcuts_")
+    val mv   = "invcuts_days"
+    compactAndVacuum("invcuts_owners")
+    sql("INSERT INTO invcuts_owners VALUES ('one','second')")
+    refreshMv(mv)
+    assertMvCorrect(mv, body)
+    val id       = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    val previous = MvCatalog.lookup(spark, id).get
+    sql("ALTER TABLE invcuts_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+    sql("ALTER TABLE invcuts_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    intercept[Exception](refreshMv(mv)).getMessage should include("INCREMENTAL STRICT")
+    MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe previous.changeWatermarks
+    mvDataVersion(mv) shouldBe previous.lastVersion
+  }
+
   it("replaces only affected event partitions across inserts, retractions, lookup duplicates and clock boundaries") {
     sql(
       "CREATE TABLE inventory_events(id STRING, n INT, occurred TIMESTAMP, deleted BOOLEAN, owner STRING) USING DELTA"

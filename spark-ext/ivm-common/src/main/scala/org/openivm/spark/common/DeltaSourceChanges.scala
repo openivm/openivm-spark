@@ -271,6 +271,29 @@ object DeltaSourceChanges {
     left.partitionColumns == right.partitionColumns && deltaProperties(left) == deltaProperties(right)
   }
 
+  /** A clock may use newer files for the same row bag, never a new table or a changed reader contract. */
+  private[spark] def preservesSnapshot(base: Metadata, actions: Seq[Action]): Boolean = {
+    def bindings(m: Metadata) = m.configuration.filter { case (key, _) =>
+      key.startsWith("_ivm_") || key.startsWith("openivm.streaming.")
+    }
+    actions.collect { case info: CommitInfo => info.operation } match {
+      case Seq("OPTIMIZE") =>
+        actions.forall {
+          case _: CommitInfo => true
+          case f: AddFile    => !f.dataChange
+          case f: RemoveFile => !f.dataChange
+          case _             => false
+        }
+      case Seq("VACUUM START" | "VACUUM END") => actions.size == 1
+      case Seq("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
+        actions.size == 2 && actions.exists {
+          case m: Metadata => compatible(base, m) && bindings(base) == bindings(m)
+          case _           => false
+        }
+      case _ => false
+    }
+  }
+
   private def validateActions(base: Snapshot, version: Long, actions: Seq[Action]): Unit = {
     require(
       actions.nonEmpty && actions.count(_.isInstanceOf[CommitInfo]) <= 1 &&

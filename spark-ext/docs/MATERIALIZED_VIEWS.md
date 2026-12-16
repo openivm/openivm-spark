@@ -36,6 +36,14 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
+property updates can leave the rows unchanged. When the Delta log proves
+this for every commit up to a newer snapshot, refresh can read that
+snapshot instead of files removed by maintenance. It still consumes all
+signed changes and evaluates the clock. Missing history or a change to
+table identity, schema, partitions, protocol or CDF is not a maintenance
+proof.
+
 ### Relation-local Delta inputs
 
 Attach options to a raw Delta table or stored view **before** its alias:
