@@ -6,9 +6,11 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Project, SubqueryAlias, Union, View}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset
 import org.apache.spark.sql.delta.util.JsonUtils
-import org.openivm.spark.common.DeltaTableVersion
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate}
 import org.openivm.spark.insights.OpenIvmInsightsContract
 
 import scala.util.control.NonFatal
@@ -23,6 +25,76 @@ private[streaming] final case class CommittedReplayBatch(
 /** Only the discarded V1 last-committed-batch replay is bypassed, never unread source data. */
 private[streaming] object StreamingCommittedReplayRepair extends Logging {
   private val CommitFile = "([0-9]{20})\\.json".r
+
+  // Spark calls getBatch(None, committedEnd) on restart and discards the frame.
+  // For a completed snapshot of version zero, replay the creation commit instead
+  // of reconstructing and sorting that snapshot. A real batch always has a start
+  // offset, which takes precedence over startingVersion. Never edit the checkpoint.
+  def resumeFrame(frame: DataFrame, runtime: StreamingRuntimeOptions, checkpoint: String): DataFrame = try {
+    val spark = frame.sparkSession
+    if (
+      !spark.sparkContext.isLocal || runtime.trigger != "availablenow" ||
+      runtime.outputMode != "append" || !FeatureGate.enabled(spark)
+    ) return frame
+    val root = new Path(checkpoint)
+    val fs   = root.getFileSystem(spark.sessionState.newHadoopConf())
+    if (
+      !fs.exists(new Path(root, "commits/0")) || !fs.exists(new Path(root, "offsets/0")) ||
+      fs.exists(new Path(root, "state"))
+    ) return frame
+
+    val plan = InlineCTE(alwaysInline = true)(frame.queryExecution.analyzed)
+    val source = plan.collectLeaves() match {
+      case Seq(leaf) if !plan.exists {
+            case _: Project | _: Filter | _: SubqueryAlias | _: View => false
+            case n                                                   => n ne leaf
+          } =>
+        StreamingPlanCompatibility
+          .extract(leaf)
+          .collect {
+            case v1: CompatibleV1StreamingRelation if v1.dataSource.className.equalsIgnoreCase("delta") =>
+              v1.dataSource
+          }
+          .getOrElse(return frame)
+      case _ => return frame
+    }
+    if (!source.options.keys.forall(k => k.equalsIgnoreCase("path") || k.equalsIgnoreCase("ignoreDeletes")))
+      return frame
+    val path = source.options.getOrElse("path", return frame)
+    val json = StreamingReplayCheckpointLog.committedFirstOffset(spark, checkpoint).getOrElse(return frame)
+    val id   = firstSnapshotId(json).getOrElse(return frame)
+    if (!canReplayCreation(spark, new Path(path), id)) return frame
+    StreamingDatasetAccess.ofRows(spark, StreamingPlanCompatibility.replayFromCreation(plan))
+  } catch { case NonFatal(_) => frame }
+
+  // Check the persisted Delta v1 offset. Only -1 marks the boundary after
+  // the snapshot, never a partial file index or a schema-change marker.
+  private[streaming] def firstSnapshotId(json: String): Option[String] = {
+    val wire = JsonUtils.fromJson[com.fasterxml.jackson.databind.JsonNode](json)
+    deltaOffset(json)
+      .filter { offset =>
+        wire.path("sourceVersion").asText == "1" && wire.path("index").asText == "-1" &&
+        wire.path("isStartingVersion").isBoolean && !offset.isInitialSnapshot && offset.reservoirVersion == 1L
+      }
+      .map(_.reservoirId)
+  }
+
+  private def canReplayCreation(spark: SparkSession, path: Path, id: String): Boolean = {
+    val log      = DeltaLog.forTable(spark, path)
+    val snapshot = log.update()
+    if (snapshot.version < 1L || snapshot.metadata.id != id) return false
+    val commit = new Path(log.logPath, "00000000000000000000.json")
+    val conf   = spark.sessionState.conf
+    val size   = commit.getFileSystem(spark.sessionState.newHadoopConf()).getFileStatus(commit).getLen
+    if (size > math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)) return false
+    val (version, actions) = log.getChanges(0L, failOnDataLoss = true).next()
+    version == 0L && actions.contains(snapshot.metadata) && actions.contains(snapshot.protocol) &&
+    !actions.exists {
+      case a: AddFile    => !a.dataChange || a.deletionVector != null
+      case _: RemoveFile => true
+      case _             => false
+    }
+  }
 
   // Caller must hold the table lifecycle admission locks and have stopped any old writer.
   def beforeStart(

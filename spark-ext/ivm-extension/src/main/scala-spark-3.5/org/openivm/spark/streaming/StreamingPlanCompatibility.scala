@@ -10,6 +10,10 @@ import org.apache.spark.sql.execution.datasources.v2.StreamingDataSourceV2Relati
 import org.apache.spark.sql.execution.streaming.StreamingRelation
 
 private[streaming] object StreamingPlanCompatibility {
+  def replayFromCreation(plan: LogicalPlan): LogicalPlan = plan.transformUp { case r: StreamingRelation =>
+    r.copy(dataSource = r.dataSource.copy(options = r.dataSource.options + ("startingVersion" -> "0")))
+  }
+
   def initialRestore(plan: SparkPlan, keys: Seq[Attribute]): Option[SparkPlan] = plan match {
     case r: StateStoreRestoreExec if r.stateInfo.exists(_.storeVersion == 0L) && r.keyExpressions == keys =>
       Some(r.child)
