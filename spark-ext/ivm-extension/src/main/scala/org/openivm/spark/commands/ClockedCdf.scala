@@ -289,7 +289,8 @@ private[commands] object ClockedCdf {
       .orElse(ClockedLookupWindows.plan(spark, analyzed, sources, now))
       .orElse(CalendarSpan.plan(spark, analyzed, now))
       .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now))
-      .orElse(ranges(spark, analyzed, sources, now))
+      // Range groups open their own physical CDF instead of using the subscription's accepted input.
+      .orElse(if (sourceLocal) None else ranges(spark, analyzed, sources, now))
       .filter { p =>
         p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&
         MvDeterminism.varyingExpressions(p.frozen).isEmpty &&

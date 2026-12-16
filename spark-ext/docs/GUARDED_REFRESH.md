@@ -38,6 +38,14 @@ not a `strict_repair:*` reason. A skip-only cut reports `noop_fast_exit`
 and `skip_change_commits`; an unchanged cut reports `no_pending_deltas`.
 Signed changes can cancel (`cdf_net_zero_skip`) without a target write.
 
+When Delta automatically compacts an MV after its write, `mv_version`
+includes the compaction. Both normal completion and interrupted publication
+require a contiguous target log with exactly one transaction for the staged
+refresh. Only row-preserving `OPTIMIZE` commits and `VACUUM` log entries
+without file actions can accompany it. A missing or duplicate transaction,
+another logical write, or a metadata or protocol change fails the refresh
+without advancing the input cursors.
+
 With `spark.openivm.profile.refresh=true`, `RefreshEvidence.evidence` records
 the previous clock in `previous_clock_micros` when applicable, the evaluated
 clock, and a `snapshot_bound` source vector. For each source the inclusive

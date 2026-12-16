@@ -6,7 +6,7 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.SetTransaction
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, CommitInfo, RemoveFile, SetTransaction}
 import org.openivm.spark.analyzer.SourceChangeLedger
 import org.openivm.spark.common._
 
@@ -34,13 +34,43 @@ private[commands] object DeltaInputRefresh {
 
   private def transaction(intent: String): String = "openivm.inputs." + RewriteLineage.sha256Utf8(intent)
 
-  private def committed(log: DeltaLog, version: Long, intent: String): Boolean =
-    log.getChanges(version, failOnDataLoss = true).take(1).exists { case (v, actions) =>
-      v == version && actions.exists {
-        case txn: SetTransaction => txn.appId == transaction(intent) && txn.version == 0L
-        case _                   => false
+  // Auto-compaction can commit before the writer returns. Prove the whole interval, not just its last commit.
+  private def provesTargetInterval(log: DeltaLog, start: Long, end: Long, expected: Option[String]): Boolean = {
+    if (start < 0L || end < start) return false
+    if (start == end) return expected.isEmpty
+    val commits   = log.getChanges(start + 1L, failOnDataLoss = true)
+    var cursor    = start
+    var remaining = expected
+    while (cursor < end) {
+      if (!commits.hasNext) return false
+      val (version, entries) = commits.next()
+      if (version != cursor + 1L) return false
+      val actions    = entries.toVector
+      val operations = actions.collect { case info: CommitInfo => info.operation }
+      val valid = operations match {
+        case Vector("OPTIMIZE") =>
+          actions.forall {
+            case _: CommitInfo    => true
+            case file: AddFile    => !file.dataChange
+            case file: RemoveFile => !file.dataChange
+            case _                => false
+          }
+        case Vector("VACUUM START") | Vector("VACUUM END") => actions.size == 1
+        case _ =>
+          val txns = actions.collect { case txn: SetTransaction => txn }
+          if (operations.size > 1 || txns.size != 1 || txns.head.version != 0L || !remaining.contains(txns.head.appId))
+            return false
+          remaining = None
+          actions.forall {
+            case _: CommitInfo | _: SetTransaction | _: AddCDCFile | _: AddFile | _: RemoveFile => true
+            case _                                                                              => false
+          }
       }
+      if (!valid) return false
+      cursor = version
     }
+    remaining.isEmpty
+  }
 
   private def before(meta: MvMetadata): String =
     RewriteLineage.sha256Utf8(meta.properties(Property) + "\n" + meta.properties(ClockedCdf.Property))
@@ -151,17 +181,20 @@ private[commands] object DeltaInputRefresh {
       val restored = DeltaInputs.recorded(spark, view, query, pinned, meta.properties(Property), scope.digest)
       return Result(meta, restored, Nil, outcome, reason, republish = true)
     }
-    if (lag.nonEmpty) {
+    val staged =
+      if (lag.isEmpty && base == meta.lastVersion) None
+      else RetainedDeltaRows.pending(spark, view).map(intent => intent -> json.readTree(intent))
+    if (lag.nonEmpty || staged.exists(_._2.path("base").asLong(-1L) != base)) {
       // A late state-sync restore or an external write is not a reason to rebuild.
       // Complete only our own single Delta transaction with its exact staged cut.
-      val intent = RetainedDeltaRows
-        .pending(spark, view)
+      val (intent, pending) = staged
         .getOrElse(throw new IllegalStateException(s"Unproven Delta input state lag for $view"))
-      val pending = json.readTree(intent)
+      val start = pending.path("base").asLong(-1L)
       require(
         pending.path("table").asText() == tableId && pending.path("before").asText() == before(meta) &&
-          pending.path("base").asLong(-1L) == base - 1L && lag.exists(_.liveVersion == base) &&
-          committed(target, base, intent),
+          lag.forall(_.liveVersion == base) && start <= base &&
+          provesTargetInterval(target, meta.lastVersion, start, None) &&
+          provesTargetInterval(target, start, base, Some(transaction(intent))),
         s"Unproven Delta input publication for $view"
       )
       val encoded  = pending.get("cut").asText()
@@ -180,7 +213,7 @@ private[commands] object DeltaInputRefresh {
       )
     }
     require(
-      base == meta.lastVersion || DeltaCommitClassifier.rowsUnchangedSince(spark, meta.location, meta.lastVersion),
+      provesTargetInterval(target, meta.lastVersion, base, None),
       "Delta subscription target advanced during refresh"
     )
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
@@ -219,6 +252,9 @@ private[commands] object DeltaInputRefresh {
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)
     instruction match {
+      case ClockedCdf.RangeUpdate(_, prepared) =>
+        prepared.discard()
+        throw new IllegalStateException("Range groups cannot consume a Delta subscription directly")
       case ClockedCdf.Unchanged =>
         val (outcome, reason) =
           if (cut.intervals.isEmpty) "no_pending_deltas" -> None
@@ -236,10 +272,12 @@ private[commands] object DeltaInputRefresh {
             .put("reason", update.step)
         )
         RetainedDeltaRows.prepare(spark, view, intent)
-        require(target.update().version == base, "Delta subscription target changed before write")
+        val ready = target.update()
+        require(ready.version == base && ready.metadata.id == tableId, "Delta subscription target changed before write")
+        val appId = transaction(intent)
         profile.timeStep(update.step) {
           CommandLocalState.withDmlBypass {
-            MvCommandHelper.withSessionConf(spark, Map(TxnId -> transaction(intent), TxnVersion -> "0")) {
+            MvCommandHelper.withSessionConf(spark, Map(TxnId -> appId, TxnVersion -> "0")) {
               update.write()
             }
           }
@@ -248,7 +286,7 @@ private[commands] object DeltaInputRefresh {
         val after = target.update()
         require(
           after.metadata.id == tableId && (after.version == base ||
-            (after.version == base + 1 && committed(target, after.version, intent))),
+            provesTargetInterval(target, base, after.version, Some(appId))),
           "Delta subscription write has no unique transaction proof"
         )
         cut.pinned.verify(spark)

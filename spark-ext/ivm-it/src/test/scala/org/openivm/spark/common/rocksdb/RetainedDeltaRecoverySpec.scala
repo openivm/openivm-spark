@@ -4,6 +4,8 @@ import java.io.File
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
+import org.apache.spark.sql.delta.actions.{CommitInfo, SetTransaction}
 import org.apache.spark.sql.execution.LogicalRDD
 import org.openivm.spark.commands.{
   CommandConcurrencyInjection,
@@ -16,10 +18,17 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recovery") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
-    FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "state-sync-remote").toURI.toString,
-    FeatureGate.StateSyncAsyncEnabledKey -> "false",
-    FeatureGate.ProfileRefreshKey        -> "true",
-    FeatureGate.StrictRepairEnabledKey   -> "true"
+    FeatureGate.StateSyncUriKey                      -> new File(warehouseDir, "state-sync-remote").toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey             -> "false",
+    FeatureGate.ProfileRefreshKey                    -> "true",
+    FeatureGate.StrictRepairEnabledKey               -> "true",
+    FeatureGate.DeltaAutoCompactKey                  -> "true",
+    "spark.databricks.delta.autoCompact.minNumFiles" -> "1",
+    "spark.sql.ansi.enabled"                         -> "false",
+    // Keep the two appends on the same calendar day even in a suite started near UTC midnight.
+    "spark.sql.session.timeZone" -> java.time.ZoneOffset
+      .ofHours(12 - java.time.LocalTime.now(java.time.ZoneOffset.UTC).getHour)
+      .getId
   )
 
   private val hash    = "20e295026e2a1f39c3916b6fa67fa374"
@@ -34,6 +43,104 @@ class RetainedDeltaRecoverySpec extends IvmParitySpecBase("retained-delta-recove
   }
   private def guarded(name: String) =
     sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  it("publishes a compacted partitioned append once, including after interrupted publication") {
+    val sources         = Seq("rdr_east", "rdr_west")
+    val mv              = "rdr_partitioned"
+    val child           = "rdr_by_region"
+    def date(days: Int) = s"date_format(date_sub(current_date(), $days),'yyyyMMdd')"
+    def append(days: Int): Unit = sources.foreach { table =>
+      sql(s"INSERT INTO $table VALUES ($days,${date(days)}), (181,${date(181)})")
+    }
+    def approved(statement: String) = {
+      val plan   = json.readTree(DeltaInputPlan.explain(spark, statement))
+      val ticket = DeltaInputPlan.approve(spark, statement, plan.get("approval_sha256").asText())
+      try spark.sql(statement).collect()
+      finally DeltaInputPlan.release(spark, ticket)
+    }
+    val compact = "spark.databricks.delta.autoCompact.enabled"
+    val saved   = spark.conf.getOption(compact)
+    spark.conf.unset(compact)
+    try {
+      sources.foreach(t => spark.sql(s"CREATE TABLE $t USING DELTA AS SELECT 1 AS id, ${date(1)} AS day_key"))
+      sql(
+        "CREATE VIEW rdr_regions AS SELECT 'east' AS region, * FROM rdr_east UNION ALL SELECT 'west', * FROM rdr_west"
+      )
+      val expected = "SELECT region, id, day_key FROM rdr_regions " +
+        s"WHERE region IN ('east','west') AND day_key BETWEEN ${date(179)} AND ${date(0)}"
+      val statement = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $mv TBLPROPERTIES " +
+        s"('${MaterializedViewLifecycle.QueryHashKey}'='$hash') PARTITIONED BY (day_key) REFRESH POLICY INCREMENTAL STRICT AS " +
+        expected.replace("rdr_regions", s"rdr_regions $options")
+      val refresh = s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS"
+      approved(statement)
+      create(child, s"SELECT region, COUNT(*) AS n FROM $mv GROUP BY region")
+      val log = DeltaLog.forTable(spark, mvDataLocation(mv))
+      Seq(12 -> false, 14 -> true).foreach { case (days, interrupt) =>
+        if (interrupt) sql(s"VACUUM delta.`${log.dataPath}` RETAIN 168 HOURS").collect()
+        val base = mvDataVersion(mv)
+        append(days)
+        approved(statement)
+        if (interrupt) {
+          val failure = intercept[IllegalStateException] {
+            CommandConcurrencyInjection.withBeforeRefreshFinalize(throw new IllegalStateException("after optimize")) {
+              approved(refresh)
+            }
+          }
+          failure.getMessage should include("after optimize")
+          OpenIvmRocksDBRegistry.closeAll()
+        }
+        val receipt = approved(refresh).head
+        receipt.getString(5) shouldBe "incremental_executed"
+        val end     = mvDataVersion(mv)
+        val commits = log.getChanges(base + 1L, failOnDataLoss = true).map(_._2.toVector).toVector
+        commits.flatMap(_.collect { case i: CommitInfo => i.operation }) shouldBe Vector("WRITE", "OPTIMIZE")
+        commits.flatten.count(_.isInstanceOf[SetTransaction]) shouldBe 1
+        json.readTree(RefreshEvidence.evidence(spark, mv, receipt.getString(4))).get("mv_version").asLong() shouldBe end
+        assertMvCorrect(mv, expected)
+        guarded(child).getString(5) shouldBe "incremental_executed"
+        assertMvCorrect(child, s"SELECT region, COUNT(*) AS n FROM ($expected) GROUP BY region")
+        approved(refresh).head.getString(5) shouldBe "no_pending_deltas"
+        mvDataVersion(mv) shouldBe end
+      }
+    } finally saved.foreach(spark.conf.set(compact, _))
+  }
+
+  it("rejects foreign data, metadata drift and duplicate transactions immediately and on retry") {
+    def reject(suffix: String)(interfere: DeltaLog => Unit): Unit = withClue(suffix) {
+      val src = s"rdr_${suffix}_src"
+      val mv  = s"rdr_${suffix}_mv"
+      spark.sql(s"CREATE TABLE $src USING DELTA AS SELECT 1 AS id")
+      create(mv, s"SELECT id FROM $src $options")
+      val initial = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+      val log     = DeltaLog.forTable(spark, initial.location)
+      sql(s"INSERT INTO $src VALUES (2)")
+      val failed = intercept[IllegalArgumentException] {
+        CommandConcurrencyInjection.withBeforeRefreshFinalize(interfere(log)) {
+          guarded(mv)
+        }
+      }
+      failed.getMessage should include("unique transaction proof")
+      val written = mvDataVersion(mv)
+      intercept[IllegalArgumentException](guarded(mv)).getMessage should include("Unproven Delta input publication")
+      mvDataVersion(mv) shouldBe written
+      CdfWatermarkCatalog.get(spark, mv, initial.sourceTables.head) shouldBe Some(0L)
+    }
+    reject("foreign")(log => spark.sql(s"INSERT INTO delta.`${log.dataPath}` VALUES (3)").collect())
+    reject("alter")(log =>
+      spark.sql(s"ALTER TABLE delta.`${log.dataPath}` SET TBLPROPERTIES ('recovery.test'='1')").collect()
+    )
+    reject("duplicate") { log =>
+      val marker = log
+        .getChanges(log.update().version, failOnDataLoss = true)
+        .next()
+        ._2
+        .collectFirst { case txn: SetTransaction =>
+          txn
+        }
+        .get
+      log.startTransaction(None, None).commit(Seq(marker), DeltaOperations.ManualUpdate)
+    }
+  }
 
   it("republishes an approved refresh after sync fails without applying newly arrived rows in its retry") {
     val src = "rdr_observer_source"
