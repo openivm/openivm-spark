@@ -52,3 +52,26 @@ The counts show that these paths do work, not that it is safe to remove any indi
 that source resolution dominates larger workloads. A candidate must preserve retained-file and
 missing-commit checks, table replacement and rebinding detection, exact pinned version ranges,
 and schema validation. Synthetic baseline timings alone cannot establish an end-to-end gain.
+
+
+## Current-base follow-up
+
+The measurements above describe the historical control only. A separate neutral Spark fixture
+compared the same ideas against OpenIVM Spark `e1aa5dcda9b87dd8b8528063511cdad0c0acc534`.
+The extension's `spark.openivm.refresh.appendOnlyUnionProjection.enabled` setting defaults to `false`.
+This fixture set it to `true`; that explicit setting is not a claim about a deployment's configuration.
+
+Current stock reuses commit summaries from availability checks and can prove direct UNION appends
+without a classifier range scan. On Spark 3.5.1 and 4.1.0, the cold and naturally warm direct
+refreshes recorded no classifier reopens. In the Spark 4.1.0 fixture:
+
+| Idea | Observed result |
+| --- | --- |
+| Reuse an exact-end snapshot | Snapshot lookup entries fell from 4 to 0 per refresh; covered log and data file opens did not change. |
+| Share summaries for later commits already inspected | A bounded helper control eliminated 2 commit JSON opens while still classifying the later delete as mutating. The real direct refresh showed no reduction in opens. |
+| Reuse projections across repeated aliases | Executed projection analyses fell from 11 to 4 per refresh. The wider holdout preserved output parity but showed no repeatable elapsed gain or reduction in file opens on either Spark target. |
+
+The neutral fixtures verified direct routing, duplicate-sensitive parity, later mutation handling,
+and independent missing-file detection. The filesystem meter counts covered opens, not physical
+disk or cloud reads. This draft contains evidence only; it changes no Spark behavior. **SF100: N/A.**
+No candidate qualified for a timed comparison; this is not a measured SF100 loss.
