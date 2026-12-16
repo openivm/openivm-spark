@@ -129,15 +129,31 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   private def projectedGroups(plan: LogicalPlan): Boolean = {
     @scala.annotation.tailrec
     def fact(node: LogicalPlan): Boolean = node match {
-      case p: Project                                                                    => fact(p.child)
-      case f: Filter                                                                     => fact(f.child)
-      case a: SubqueryAlias                                                              => fact(a.child)
+      case p: Project       => fact(p.child)
+      case f: Filter        => fact(f.child)
+      case a: SubqueryAlias => fact(a.child)
+      // A lookup aggregated on its join columns can gain or lose its
+      // last match. Trace the left key through both sides before admitting it.
+      case Join(_, right, LeftOuter, Some(_), _) if !right.exists(_.isInstanceOf[Join]) && right.exists {
+            case a: Aggregate => a.groupingExpressions.nonEmpty
+            case _            => false
+          } =>
+        true
       case Join(l, r, LeftOuter, Some(_: EqualTo), _) if !r.exists(_.isInstanceOf[Join]) => fact(l)
       case a: Aggregate => a.groupingExpressions.nonEmpty && !a.child.exists(_.isInstanceOf[Join])
       case _            => false
     }
     plan match {
       case _ if pairedLookups(plan) => true
+      // A repeated fact can carry its windowed history on the lookup
+      // side. Only keys constant in every group and partition pass trace.
+      case _ if plan.exists {
+            case Join(left, right, LeftOuter, Some(_), _) =>
+              left.exists(_.isInstanceOf[Aggregate]) && right.exists(_.isInstanceOf[Window]) &&
+              right.exists(_.isInstanceOf[Aggregate])
+            case _ => false
+          } =>
+        true
       // A grouped join and an ungrouped projection can share an owner key.
       // Trace it through every arm so a row may move from one to the other.
       case u: Union if !u.byName && !u.allowMissingCol && !u.exists(_.isInstanceOf[Window]) =>

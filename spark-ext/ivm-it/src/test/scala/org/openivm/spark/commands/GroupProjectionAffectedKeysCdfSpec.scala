@@ -31,6 +31,75 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .exists(r => r.viewName.endsWith("labeled") && r.stepName == "scoped_group_repair") shouldBe true
   }
 
+  it("repairs all later streak counts when a group moves or a lookup row vanishes") {
+    sql("CREATE TABLE checks(build INT, team STRING, failed INT) USING DELTA")
+    sql("CREATE TABLE builds(build INT, branch INT, seq INT) USING DELTA")
+    sql("INSERT INTO checks VALUES (1,'a',1),(1,'a',1),(2,'a',1),(3,'a',1),(3,'b',0),(4,'a',1)")
+    sql("INSERT INTO builds VALUES (1,9,1),(2,9,2),(3,9,3)")
+    val q = """WITH outcomes AS (
+              |  SELECT build, team, SUM(failed) AS failures FROM checks GROUP BY build, team
+              |), runs AS (
+              |  SELECT c.*, b.seq, b.branch FROM outcomes c LEFT JOIN builds b ON c.build=b.build
+              |), failed AS (
+              |  SELECT *, seq-row_number() OVER (PARTITION BY branch,team ORDER BY seq) AS streak
+              |  FROM runs WHERE failures>0
+              |), counts AS (
+              |  SELECT team, branch, build, COUNT(*) OVER (PARTITION BY branch,team,streak
+              |      ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS n
+              |  FROM failed
+              |)
+              |SELECT r.build, r.branch, r.team, r.failures, COALESCE(c.n,0) AS n FROM runs r
+              |LEFT JOIN counts c ON r.team=c.team AND r.branch=c.branch AND r.build=c.build
+              |WHERE r.seq IS NOT NULL""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW streaks REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("streaks")
+      assertMvCorrect("streaks", q)
+    }
+    sql("INSERT INTO builds VALUES (4,9,4)")
+    check()
+    sql("SELECT n FROM streaks WHERE build=4").head().getLong(0) shouldBe 4L
+    sql("UPDATE checks SET team='b' WHERE build=2")
+    check()
+    sql("SELECT n FROM streaks WHERE build=4").head().getLong(0) shouldBe 2L
+    sql("DELETE FROM builds WHERE build=3")
+    check()
+    sql("SELECT n FROM streaks WHERE build=4").head().getLong(0) shouldBe 1L
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("streaks") && r.stepName == "scoped_group_repair") shouldBe 3
+  }
+
+  it("counts distinct members and preserves unmatched owners across a second lookup") {
+    sql("CREATE TABLE owners(id STRING, n INT, d INT) USING DELTA")
+    sql("CREATE TABLE members(id STRING, n INT, v INT) USING DELTA")
+    sql("CREATE TABLE classes(k STRING, title STRING) USING DELTA")
+    sql("INSERT INTO owners VALUES ('x1',1,5),('x1',1,8),('y1',1,8),('y2',2,5),(NULL,2,5)")
+    sql("INSERT INTO members VALUES ('x1',1,7),('x1',1,7),('y2',2,4)")
+    sql("INSERT INTO classes VALUES ('x','a')")
+    val q = """WITH totals AS (
+              |  SELECT id, n, COUNT(DISTINCT v) AS c FROM members GROUP BY id, n
+              |)
+              |SELECT p.d, p.id, p.n, COALESCE(t.c,0) c, l.title FROM owners p
+              |LEFT JOIN totals t ON p.id=t.id AND p.n=t.n
+              |LEFT JOIN classes l ON SUBSTRING(p.id,1,1)=l.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW counts_by_class REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("counts_by_class")
+      assertMvCorrect("counts_by_class", q)
+    }
+    sql("INSERT INTO members VALUES ('x1',1,6), ('x1',1,7)")
+    sql("INSERT INTO classes VALUES ('y','b'), ('y','c')")
+    check()
+    sql("DELETE FROM classes WHERE k='x'")
+    sql("UPDATE owners SET id='y2', n=2 WHERE d=8 AND id='x1'")
+    sql("DELETE FROM members WHERE v=7")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("counts_by_class") && r.stepName == "scoped_group_repair") shouldBe 2
+  }
+
   it("preserves distinct pairs and bag multiplicities across changes in both lookups") {
     sql("CREATE TABLE connections(x INT, y STRING) USING DELTA")
     sql("CREATE TABLE xs(x INT, label STRING) USING DELTA")
