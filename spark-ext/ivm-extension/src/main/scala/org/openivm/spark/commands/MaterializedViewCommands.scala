@@ -3409,7 +3409,8 @@ case class CreateMaterializedViewCommand(
     partitionColumns: Seq[String] = Seq.empty,
     refreshPolicy: RefreshPolicy = RefreshPolicy.Auto,
     orReplace: Boolean = false,
-    replacing: Option[MaterializedViewReplacement.Intent] = None
+    replacing: Option[MaterializedViewReplacement.Intent] = None,
+    sourceOptions: Seq[DeltaSourcePolicy.Declaration] = Nil
 ) extends LeafRunnableCommand {
 
   override def run(spark: SparkSession): Seq[Row] =

@@ -31,6 +31,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, 
 import org.apache.spark.sql.catalyst.util.IntervalUtils
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.CalendarInterval
+import org.openivm.spark.common.DeltaSourcePolicy
 
 import scala.jdk.CollectionConverters._
 import scala.collection.mutable
@@ -66,7 +67,12 @@ private[parser] object StreamingQuerySql {
 
   private final case class TextEdit(start: Int, end: Int, replacement: String)
 
-  private final case class SourceBinding(marker: String, name: Seq[String], options: Map[String, String])
+  private final case class SourceBinding(
+      marker: String,
+      name: Seq[String],
+      options: Map[String, String],
+      streaming: Boolean = true
+  )
 
   private final case class AliasSpec(name: String, columns: Seq[String])
 
@@ -155,6 +161,41 @@ private[parser] object StreamingQuerySql {
     "WINDOW"
   )
 
+  /** Remove only relation options. The original identifier and alias stay in the SQL seen by both compilers. */
+  def batch(queryText: String, delegate: ParserInterface): (String, Seq[DeltaSourcePolicy.Declaration]) = {
+    if (!queryText.toLowerCase(Locale.ROOT).contains("with")) return queryText -> Nil
+    val tokens      = tokenize(queryText)
+    val tokenDepths = depths(tokens)
+    val options     = staticOptions(queryText, tokens, tokenDepths, delegate)
+    val declarations = options.map { case (_, _, name, values) =>
+      val policy = try DeltaSourcePolicy.parse(values)
+      catch { case e: IllegalArgumentException => parseError(queryText, e.getMessage) }
+      DeltaSourcePolicy.Declaration(name, policy)
+    }
+    val edits = options.map { case (_, clause, _, _) => clause }
+    applyEdits(queryText, edits) -> declarations
+  }
+
+  private def staticOptions(
+      text: String,
+      tokens: IndexedSeq[SqlToken],
+      tokenDepths: Array[Int],
+      delegate: ParserInterface
+  ): Seq[(Int, TextEdit, Seq[String], Map[String, String])] =
+    tokens.indices.flatMap { index =>
+      val token = tokens(index)
+      if (!token.identifier || token.keyword("STREAM") || !isStreamRelationPosition(tokens, tokenDepths, index)) None
+      else {
+        val (_, next) = parseMultipartIdentifier(text, tokens, index)
+        if (next + 1 >= tokens.length || !tokens(next).keyword("WITH") || !tokens(next + 1).symbol("(")) None
+        else {
+          val parsed = parseProperties(text, tokens, next + 1, "Delta source WITH")
+          val name   = delegate.parseMultipartIdentifier(text.substring(token.start, tokens(next - 1).end))
+          Some((token.start, TextEdit(tokens(next).start, tokens(parsed.nextToken - 1).end, ""), name, parsed.values))
+        }
+      }
+    }
+
   def parse(queryText: String, delegate: ParserInterface): LogicalPlan = {
     val tokens            = tokenize(queryText)
     val tokenDepths       = depths(tokens)
@@ -163,6 +204,12 @@ private[parser] object StreamingQuerySql {
     val sourceBindings    = mutable.ArrayBuffer.empty[SourceBinding]
     val watermarkBindings = mutable.ArrayBuffer.empty[WatermarkBinding]
     val edits             = mutable.ArrayBuffer.empty[TextEdit]
+
+    staticOptions(queryText, tokens, tokenDepths, delegate).foreach { case (start, clause, name, options) =>
+      val marker = freshMarker("s", existingNames, allocatedNames)
+      sourceBindings += SourceBinding(marker, name, options, streaming = false)
+      edits += TextEdit(start, clause.end, quoted(marker))
+    }
 
     tokens.indices.foreach { index =>
       val token = tokens(index)
@@ -609,7 +656,7 @@ private[parser] object StreamingQuerySql {
         val replacement = UnresolvedRelation(
           binding.name,
           new CaseInsensitiveStringMap(binding.options.asJava),
-          isStreaming = true
+          isStreaming = binding.streaming
         )
         replacement.copyTagsFrom(relation)
         replacement

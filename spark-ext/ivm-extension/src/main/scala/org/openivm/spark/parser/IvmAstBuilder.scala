@@ -332,7 +332,7 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     val properties =
       if (ctx.tableProperties() != null) buildProperties(ctx.tableProperties())
       else Map.empty[String, String]
-    val queryText = extractQueryBody(ctx.queryBody())
+    val (queryText, sourceOptions) = StreamingQuerySql.batch(extractQueryBody(ctx.queryBody()), delegate)
     val queryPlan = session.sessionState.sqlParser.parsePlan(queryText)
     CreateMaterializedViewCommand(
       name,
@@ -345,7 +345,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       partitionColumns =
         Option(ctx.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName)),
       refreshPolicy = Option(ctx.refreshPolicyClause()).map(refreshPolicy).getOrElse(RefreshPolicy.Auto),
-      orReplace = ctx.REPLACE() != null
+      orReplace = ctx.REPLACE() != null,
+      sourceOptions = sourceOptions
     )
   }
 

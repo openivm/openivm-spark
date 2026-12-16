@@ -21,10 +21,10 @@ import scala.util.Try
 private[commands] object ScalarCountProduct {
   private final case class Field(source: String, ordinal: Int)
 
-  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[ClockedCdf.Plan] = Try {
-    require(sources.size > 1)
+  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant, direct: Boolean = false): Option[ClockedCdf.Plan] = Try {
+    require(sources.size > 1 || direct)
     val root = InlineCTE(alwaysInline = true)(query)
-    require(root.exists { case j: Join => j.joinType == Cross; case _ => false })
+    require(direct || root.exists { case j: Join => j.joinType == Cross; case _ => false })
     require(!root.exists(_.expressions.exists(SubqueryExpression.hasSubquery)))
     val sourceOf = WindowRefreshSources.resolve(spark, sources).get
     def exposed(e: Expression): Option[ExprId] = e match {
@@ -53,17 +53,19 @@ private[commands] object ScalarCountProduct {
         }
       case other => throw new IllegalArgumentException(other.nodeName)
     }
-    val direct = counts(root, root.output.zipWithIndex.map { case (x, i) => x.exprId -> i }.toMap)
-    require(direct.nonEmpty && direct.toMap.size == direct.size)
+    val fields = counts(root, root.output.zipWithIndex.map { case (x, i) => x.exprId -> i }.toMap)
+    require(fields.nonEmpty && fields.toMap.size == fields.size)
+    require(!direct || (root.isInstanceOf[Aggregate] && fields.size == 1))
     val tick   = Literal.create(java.sql.Timestamp.from(now), TimestampType)
     val frozen = root.transformAllExpressions { case _: CurrentTimestamp => tick }
-    ProductPlan(frozen, direct.toMap)
+    ProductPlan(frozen, fields.toMap)
   }.toOption
 
   private final case class ProductPlan(frozen: LogicalPlan, fields: Map[ExprId, Field]) extends ClockedCdf.Plan {
     val reason          = "scalar_count_product"
     val refreshType     = RefreshTypeCode.GroupRecompute
     val refreshTypeName = "GROUP_RECOMPUTE"
+    override def unchanged(previous: Instant): Boolean = frozen.isInstanceOf[Aggregate]
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = {
       val batches = input.batches.map(b => b.baseTable -> b).toMap

@@ -37,11 +37,20 @@ private[spark] object CdfCreateSnapshots {
 
   final class Captured private[CdfCreateSnapshots] (
       val sources: Seq[Source],
-      locked: Map[String, CdfChangePropagation.ResolvedSource]
+      locked: Map[String, CdfChangePropagation.ResolvedSource],
+      retained: Map[String, () => DataFrame] = Map.empty,
+      previous: Option[Captured] = None
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
 
-    def before(batches: Seq[CdfChangeBatch]): Captured = {
+    private[commands] def withInputs(
+        rows: Map[String, () => DataFrame],
+        prior: Option[Captured] = None
+    ): Captured = new Captured(sources, locked, rows, prior)
+
+    private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
+
+    def before(batches: Seq[CdfChangeBatch]): Captured = previous.getOrElse {
       val starts = batches.map(b => b.baseTable -> b.startVersionExclusive).toMap
       new Captured(sources.map(s => s.copy(version = starts.getOrElse(s.name, s.version))), locked)
     }
@@ -88,10 +97,10 @@ private[spark] object CdfCreateSnapshots {
       val bindFiles = resolved.nonEmpty && FeatureGate.windowSnapshotCacheEnabled(spark) &&
         plan.exists(_.isInstanceOf[Window])
       val raws = sources.map { source =>
-        val reader = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
-        verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
-        val raw =
+        val raw = retained.get(source.name).map(_()).getOrElse {
+          val reader = readSnapshot(spark, source)
           if (bindFiles && resolved.contains(source.name)) LockedDeltaScan.pinned(reader, source.version) else reader
+        }
         source.name -> raw
       }.toMap
       val frames = sources.map { source =>
@@ -219,6 +228,15 @@ private[spark] object CdfCreateSnapshots {
         })
       }
     }
+  }
+
+  private[commands] def readSnapshot(spark: SparkSession, source: Source): DataFrame = {
+    val reader = spark.read.format("delta")
+      .option("ignoreMissingFiles", "false")
+      .option("ignoreCorruptFiles", "false")
+      .option("versionAsOf", source.version).load(source.dataPath)
+    verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
+    reader
   }
 
   def verifyRead(raw: DataFrame, name: String, location: String, id: String, version: Long): Unit = {

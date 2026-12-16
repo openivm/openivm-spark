@@ -124,6 +124,10 @@ private[commands] object ClockedCdf {
       instant
     }
 
+    def changes(input: Inputs): Option[Result] =
+      if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
+      else plan.changes(input)
+
     def refresh(
         spark: SparkSession,
         meta: MvMetadata,
@@ -186,8 +190,7 @@ private[commands] object ClockedCdf {
             )
         )
       }
-      if (batches.isEmpty && plan.unchanged(last)) Some(Unchanged)
-      else plan.changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly, writeSlice))
+      changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly, writeSlice))
     }.toOption.flatten
   }
 
@@ -211,7 +214,8 @@ private[commands] object ClockedCdf {
       analyzed: LogicalPlan,
       sources: Seq[String],
       instant: Instant = Instant.now(),
-      staticKeys: Boolean = true
+      staticKeys: Boolean = true,
+      sourceLocal: Boolean = false
   ): Option[Program] = {
     if (sources.isEmpty) return None
     val timed = analyzed.exists(_.expressions.exists(_.exists {
@@ -220,15 +224,21 @@ private[commands] object ClockedCdf {
     }))
     // A strict keyed plan can reuse the same pinned source and target checks.
     // These plans need no work on a clock tick without a source commit.
+    val now = instant.truncatedTo(ChronoUnit.MICROS)
     val keyed =
       if (!timed && staticKeys)
         KeyedMembership
           .plan(spark, analyzed, sources)
           .orElse(LatestDistinctSnapshot.plan(spark, analyzed, sources))
           .orElse(CalendarKeyed.static(spark, analyzed, sources, instant))
+          .orElse {
+            if (!sourceLocal) None
+            else CalendarProjection.plan(spark, analyzed, sources, now, static = true)
+              .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now, direct = true))
+              .orElse(CalendarKeyed.sourceKeys(spark, analyzed, sources, now))
+          }
       else None
     if ((!timed && keyed.isEmpty) || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
-    val now = instant.truncatedTo(ChronoUnit.MICROS)
     // Test the history proof on the shared CTE graph before other recognizers
     // inline it once per consumer. A time axis may feed every step in the query.
     keyed
