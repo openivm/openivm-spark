@@ -4,7 +4,10 @@ import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode {
+  private def deleteVectors = "spark.databricks.delta.delete.deletionVectors.persistent"
+
   override protected def extraSparkConf: Map[String, String] = Map(
+    deleteVectors                                               -> "true",
     FeatureGate.ProfileRefreshKey                               -> "true",
     FeatureGate.WindowSnapshotCacheEnabledKey                   -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
@@ -76,6 +79,7 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     def check(): Unit = {
       val start = mvDataVersion("ranked_process")
       Seq("start_feed", "end_feed", "ranked_process").foreach(refreshMv)
+      spark.conf.get(deleteVectors) shouldBe "true"
       assertMvCorrect("ranked_process", q)
       val cdf = spark.read
         .format("delta")

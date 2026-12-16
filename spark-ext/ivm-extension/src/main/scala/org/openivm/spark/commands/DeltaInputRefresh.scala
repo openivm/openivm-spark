@@ -287,7 +287,7 @@ private[commands] object DeltaInputRefresh {
           _ => false
         )
         program
-          .changes(inputs)
+          .changes(inputs, snapshot)
           .getOrElse(throw new IllegalStateException(s"No proven incremental plan for Delta subscription $view"))
       }
     cut.pinned.verify(spark)

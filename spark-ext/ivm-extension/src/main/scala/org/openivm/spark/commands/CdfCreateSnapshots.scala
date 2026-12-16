@@ -38,6 +38,7 @@ private[spark] object CdfCreateSnapshots {
   final class Captured private[CdfCreateSnapshots] (
       val sources: Seq[Source],
       locked: Map[String, CdfChangePropagation.ResolvedSource],
+      val emptySources: Set[String] = Set.empty,
       retained: Map[String, () => DataFrame] = Map.empty,
       previous: Option[Captured] = None
   ) {
@@ -46,14 +47,17 @@ private[spark] object CdfCreateSnapshots {
     private[commands] def withInputs(
         rows: Map[String, () => DataFrame],
         prior: Option[Captured] = None
-    ): Captured = new Captured(sources, locked, rows, prior)
+    ): Captured =
+      // A skipped delete can empty the Delta table while its retained rows still drive a future clock tick.
+      new Captured(sources, locked, emptySources -- rows.keySet, rows, prior)
 
     private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
 
-    def before(batches: Seq[CdfChangeBatch]): Captured = previous.getOrElse {
-      val starts = batches.map(b => b.baseTable -> b.startVersionExclusive).toMap
-      new Captured(sources.map(s => s.copy(version = starts.getOrElse(s.name, s.version))), locked)
-    }
+    def before(batches: Seq[CdfChangeBatch]): Captured =
+      previous.getOrElse(atVersions(batches.map(b => b.baseTable -> b.startVersionExclusive).toMap))
+
+    def atVersions(versions: Map[String, Long]): Captured =
+      new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked)
 
     def properties: Map[String, String] = {
       val array = json.createArrayNode()
@@ -355,6 +359,9 @@ private[spark] object CdfCreateSnapshots {
         case _ => Nil
       }
     }
+    // An absence of data files is a proof for this exact version only.
+    // Recovered snapshots and before-images deliberately start without it.
+    val empty = Set.newBuilder[String]
     val trackedSources = sourceNames.distinct.map { name =>
       // A refresh may already hold the upstream MV lock and the exact
       // physical log. Check its current version before binding the read.
@@ -382,6 +389,7 @@ private[spark] object CdfCreateSnapshots {
           require(versions.size == 1, s"CREATE pinned source '$name' has no uniquely resolved physical snapshot")
           versions.head
         }
+      if (version == snapshot.version && snapshot.checksumOpt.exists(_.numFiles == 0L)) empty += name
       Source(name, log.dataPath.toString, snapshot.metadata.id, version, schemas(name), tracked = true)
     }
     val untracked = allScans
@@ -404,7 +412,7 @@ private[spark] object CdfCreateSnapshots {
         val dataPath = index.deltaLog.dataPath.toString
         Source(dataPath, dataPath, snapshot.metadata.id, versions.head, logical.schema, tracked = false)
       }
-    new Captured(trackedSources ++ untracked, locked)
+    new Captured(trackedSources ++ untracked, locked, empty.result())
   }
 
   /** The recorded data path and table ID of each tracked source, by lower-case name. */
