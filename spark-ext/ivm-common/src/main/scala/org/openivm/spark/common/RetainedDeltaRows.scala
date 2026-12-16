@@ -135,6 +135,29 @@ private[spark] object RetainedDeltaRows {
     ()
   }
 
+  /** Before backing up a reset, make every segment of the previous chain independently
+    * reclaimable. Until the checkpoint switches heads, the old cut still protects all of them.
+    */
+  def stageLookupReset(spark: SparkSession, view: String, identity: String, previous: Head): Unit = {
+    require(isStream(view), "Expected a retained lookup owner")
+    val prefix = streamStages(identity)
+    val db     = open(spark, view)
+    db.withSession {
+      val ids  = Vector.newBuilder[Array[Byte]]
+      var next = Option(previous)
+      while (next.nonEmpty) {
+        val current = next.get
+        require(UUID.fromString(current.id).toString == current.id, "Invalid retained lookup segment")
+        next = verifiedParent(db, current, identity)((_, _) => ())
+        ids += RocksDBCodec.utf8(current.id)
+      }
+      db.withBatch { batch =>
+        ids.result().foreach(id => OpenIvmRocksDBBatchOps.put(db, batch, Family, prefix ++ id, id))
+      }
+    }
+    ()
+  }
+
   /** A backup can contain still-staged segments that the checkpoint has since published. Follow
     * the durable cut, not the last in-memory head, before removing anything from this subscription.
     */
@@ -295,16 +318,6 @@ private[spark] object RetainedDeltaRows {
       RocksDBCodec.utf8(prefix + ":"),
       RocksDBCodec.utf8(prefix + ";")
     )
-  }
-
-  def retireChain(spark: SparkSession, view: String, identity: String, head: Head): Unit = {
-    val db   = open(spark, view)
-    var next = Option(head)
-    while (next.nonEmpty) {
-      val current = next.get
-      next = stamp(db, current, identity)._3
-      discard(spark, view, current.id)
-    }
   }
 
   private def hex(bytes: Array[Byte]): String = bytes.map(b => f"${b & 255}%02x").mkString

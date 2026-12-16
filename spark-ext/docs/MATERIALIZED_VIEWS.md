@@ -76,8 +76,10 @@ definition, not an offset edit.
 
 The only full recomputation allowed for these subscriptions is a proved
 whole-source overwrite (including an empty one). The operation, scope and
-removed file set must agree. Rebaseline that input at the reset version,
-then apply later changes; do not discard another input's retained history.
+removed file set must agree. After validating every commit through the
+captured end version, exact inputs use that pinned snapshot, not the latest
+table. Skipping inputs retain their own history, restarting at their last
+proved overwrite and adding only accepted rows through the cut.
 Predicate and dynamic overwrites, removing the last partition with DELETE,
 and internal MV writes are not reset proofs. Missing history or required
 files, ambiguous resets, identity or incompatible schema changes, unsupported

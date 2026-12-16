@@ -387,9 +387,12 @@ private[commands] object DeltaInputs {
     }.toMap
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
     RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
-    val before = prior.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+    val before    = prior.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+    val overwrite = changes.values.exists(_.overwrites.nonEmpty)
+    // For a proved reset the pinned end snapshot already includes every exact correction.
+    // Only skipping inputs still need their accepted rows to rebuild the logical cut.
     val feeds = changes.collect {
-      case (name, change) if change.accepted.nonEmpty =>
+      case (name, change) if change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip) =>
         val p = old(name)
         name -> MvProjectionSource.project(
           change.read(spark),
@@ -422,35 +425,19 @@ private[commands] object DeltaInputs {
       }
     }
     val after = current.flatMap(_.retained(spark, view)).toMap
-    val exactResets = current.flatMap { p =>
-      if (p.rule.policy.skip || p.baseline == old(p.name).baseline) None
-      else {
-        lazy val fresh = {
-          val reset = CdfCreateSnapshots.readSnapshot(spark, p.source.copy(version = p.baseline))
-          if (!changes(p.name).accepted.exists(_._2 > p.baseline)) reset
-          else {
-            val signed = feeds(p.name)
-              .withColumn(CdfChangePropagation.SignColumn, NetProjection.changeWeight)
-              .drop("_change_type")
-            NetProjection.replacement(reset, signed)
-          }
-        }
-        Some(p.name -> (() => fresh))
-      }
-    }.toMap
-    val next = json.createObjectNode()
+    val next  = json.createObjectNode()
     next.put("definition", signature)
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
     current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name))))
     val active = intervals.filter(b => feeds.contains(b.baseTable))
     Cut(
-      captured.withInputs(after ++ exactResets, Some(before)),
+      captured.withInputs(after, Some(before)),
       intervals,
       active,
       feeds,
       active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly),
-      changes.values.exists(_.overwrites.nonEmpty),
+      overwrite,
       changes.values.exists(_.skipped.nonEmpty),
       json.writeValueAsString(next)
     )

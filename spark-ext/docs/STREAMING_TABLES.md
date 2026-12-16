@@ -69,6 +69,8 @@ rows from the creation snapshot and accepted appends in RocksDB. The checkpoint
 pins the approved scope and the selected history for each native batch.
 On retry, OpenIVM uses that checkpoint to reclaim unpublished segments
 without removing the lookup's published history or other subscriptions.
+After an interrupted lookup reset, the checkpoint determines which chain
+to keep, even when restoring a backup taken before the checkpoint changed.
 Vacuuming already retained files cannot bring back a skipped update. Retain
 the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
 
