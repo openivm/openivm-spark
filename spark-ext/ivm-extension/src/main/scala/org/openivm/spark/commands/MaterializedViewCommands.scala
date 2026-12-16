@@ -11603,7 +11603,11 @@ case class RefreshMaterializedViewCommand(
 
               def activateMaterializedWindowKeys(shape: WindowCascadeMergeShape, stmtIdx: Int): Unit = {
                 MvCommandHelper.pinTempViewPlan(spark, shape.affectedViewName)
-                executeSqlAt(s"CACHE TABLE ${quoteCol(shape.affectedViewName)}", stmtIdx)
+                val deferKeyCache =
+                  FeatureGate.windowSinglePassReplaceEnabled(spark) &&
+                    !propagation.requiresDmlInterception && propagation.requiresMvCdf
+                val cache = if (deferKeyCache) "CACHE LAZY TABLE" else "CACHE TABLE"
+                executeSqlAt(s"$cache ${quoteCol(shape.affectedViewName)}", stmtIdx)
                 materializedWindowAffectedView = Some(shape.affectedViewName)
                 windowSinglePassPlan =
                   if (FeatureGate.windowSinglePassReplaceEnabled(spark))
