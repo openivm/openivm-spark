@@ -21,7 +21,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Stack,
   PredicateHelper
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, MaxBy, Min}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Count, Max, MaxBy, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
@@ -36,6 +36,17 @@ import scala.util.control.NonFatal
   */
 private[commands] object UnionRepairKeys extends PredicateHelper {
   final case class Slice(keys: DataFrame, rows: DataFrame, restrict: String => DataFrame)
+
+  // Multi-DISTINCT expands one fact into several independent sets. Repair
+  // whole groups so deleting one copy need not retract a still-present value.
+  def distinctCounts(plan: LogicalPlan): Boolean = plan match {
+    case a: Aggregate if a.groupingExpressions.nonEmpty =>
+      a.aggregateExpressions.count(_.exists {
+        case AggregateExpression(_: Count, _, true, _, _) => true
+        case _                                            => false
+      }) > 1
+    case _ => false
+  }
 
   def windowSlices(
       spark: SparkSession,

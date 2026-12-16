@@ -16,21 +16,77 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     sql("INSERT INTO labels VALUES ('a','red'), ('a','red'), (NULL,'unused')")
     val q = """WITH totals AS (SELECT k,d,sum(v) AS total FROM activity GROUP BY k,d)
               |SELECT t.k,t.d,t.total,l.label FROM totals t LEFT JOIN labels l ON t.k=l.k""".stripMargin
-    sql(s"CREATE MATERIALIZED VIEW labeled REFRESH POLICY INCREMENTAL STRICT AS $q")
-    def check(): Unit = {
-      refreshMv("labeled")
-      assertMvCorrect("labeled", q)
+    val queries = Seq("labeled" -> q, "labeled_inner" -> q.replace("LEFT JOIN", "INNER JOIN"))
+    queries.foreach { case (name, query) =>
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $query")
+    }
+    def check(): Unit = queries.foreach { case (name, query) =>
+      refreshMv(name)
+      assertMvCorrect(name, query)
     }
     sql("INSERT INTO labels VALUES ('b','new'),('a','blue')")
     check()
     sql("UPDATE activity SET k='b' WHERE v=4")
     sql("DELETE FROM labels WHERE k='a'")
     check()
-    RefreshProfileCatalog
-      .scanAll(spark)
-      .exists(r => r.viewName.endsWith("labeled") && r.stepName == "scoped_group_repair") shouldBe true
+    val steps = RefreshProfileCatalog.scanAll(spark)
+    queries.foreach { case (name, _) =>
+      steps.count(r => r.viewName.endsWith(name) && r.stepName == "scoped_group_repair") shouldBe 2
+    }
   }
 
+  it("recounts separate distinct measures when keys move or lose their last copy") {
+    sql("CREATE TABLE measures(k INT, d INT, item INT, account INT) USING DELTA")
+    sql("INSERT INTO measures VALUES (1,1,1,1),(1,1,1,2),(2,2,2,2),(NULL,3,NULL,4)")
+    val q = """WITH facts AS (SELECT * FROM measures)
+              |SELECT k,d,COUNT(*) AS n,COUNT(DISTINCT item) AS items,COUNT(DISTINCT account) AS accounts
+              |FROM facts GROUP BY k,d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW measured REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("measured")
+      assertMvCorrect("measured", q)
+    }
+    sql("INSERT INTO measures VALUES (1,1,3,1),(2,2,2,2),(NULL,3,1,4)")
+    check()
+    sql("UPDATE measures SET k=NULL,d=3 WHERE item=1 AND account=2")
+    sql("DELETE FROM measures WHERE k=2")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("measured") && r.stepName == "scoped_group_repair") shouldBe 2
+  }
+
+  it("restores later balances across both arms of a grouped event stream") {
+    sql("CREATE TABLE periods(id INT, team INT, started INT, ended INT) USING DELTA")
+    sql("CREATE TABLE teams(team INT, owner STRING) USING DELTA")
+    sql("INSERT INTO periods VALUES (1,1,1,5),(2,1,2,NULL),(3,2,4,6),(4,NULL,3,7)")
+    sql("INSERT INTO teams VALUES (1,'old'),(2,'other')")
+    val q = """WITH events AS (
+              |  SELECT team,started AS d,1 AS delta FROM periods
+              |  UNION ALL SELECT team,ended AS d,-1 AS delta FROM periods WHERE ended IS NOT NULL
+              |), daily AS (
+              |  SELECT e.team,t.owner,e.d,SUM(delta) AS change_count
+              |  FROM events e LEFT JOIN teams t ON e.team=t.team
+              |  GROUP BY e.team,t.owner,e.d
+              |)
+              |SELECT team,owner,d,SUM(change_count) OVER (PARTITION BY team,owner ORDER BY d
+              |  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS balance FROM daily""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW balances REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv("balances")
+      assertMvCorrect("balances", q)
+    }
+    sql("UPDATE periods SET ended=3 WHERE id=2")
+    sql("UPDATE teams SET owner='new' WHERE team=1")
+    check()
+    sql("UPDATE periods SET team=2 WHERE id=1")
+    sql("DELETE FROM teams WHERE team=2")
+    sql("DELETE FROM periods WHERE team IS NULL")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("balances") && r.stepName == "scoped_group_repair") shouldBe 2
+  }
   it("repairs all later streak counts when a group moves or a lookup row vanishes") {
     sql("CREATE TABLE checks(build INT, team STRING, failed INT) USING DELTA")
     sql("CREATE TABLE builds(build INT, branch INT, seq INT) USING DELTA")

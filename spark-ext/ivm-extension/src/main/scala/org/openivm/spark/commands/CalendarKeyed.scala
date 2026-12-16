@@ -139,12 +139,25 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             case _            => false
           } =>
         true
-      case Join(l, r, LeftOuter, Some(_: EqualTo), _) if !r.exists(_.isInstanceOf[Join]) => fact(l)
+      case Join(l, r, LeftOuter | Inner, Some(_: EqualTo), _) if !r.exists(_.isInstanceOf[Join]) => fact(l)
       case a: Aggregate => a.groupingExpressions.nonEmpty && !a.child.exists(_.isInstanceOf[Join])
       case _            => false
     }
     plan match {
-      case _ if pairedLookups(plan) => true
+      case _ if pairedLookups(plan) || UnionRepairKeys.distinctCounts(plan) => true
+      // Events from different UNION arms can affect the same running
+      // balance. The key must survive grouping and be constant over the
+      // whole window partition, including rows after the changed event.
+      case p: Project if p.exists {
+            case w: Window if w.partitionSpec.nonEmpty =>
+              w.child.exists {
+                case a: Aggregate if a.groupingExpressions.nonEmpty =>
+                  a.child.exists(_.isInstanceOf[Union]) && a.child.exists(_.isInstanceOf[Join])
+                case _ => false
+              }
+            case _ => false
+          } =>
+        true
       // A repeated fact can carry its windowed history on the lookup
       // side. Only keys constant in every group and partition pass trace.
       case _ if plan.exists {
@@ -227,10 +240,16 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                 case _                                    => false
               } =>
             build(spark, p, sources, now, staticKeys = true)
+          case p: Project if groupProjectionEnabled(spark) && projectedGroups(p) =>
+            build(spark, p, sources, now, staticKeys = true)
           case u: Union if u.children.forall(groupedWindow) =>
             build(spark, u, sources, now, staticKeys = true)
           case _ => None
         }
+      case plan if sources.size == 1 && groupProjectionEnabled(spark) && plan.exists(UnionRepairKeys.distinctCounts) =>
+        Try(InlineCTE(alwaysInline = true)(plan)).toOption
+          .filter(UnionRepairKeys.distinctCounts)
+          .flatMap(p => build(spark, p, sources, now, staticKeys = true))
       case plan
           if sources.size > 1 && groupProjectionEnabled(spark) && plan.exists(_.isInstanceOf[Join]) &&
             (plan.exists(_.isInstanceOf[Aggregate]) || plan.exists {
