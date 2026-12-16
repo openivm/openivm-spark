@@ -5,7 +5,6 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.LeftOuter
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.datasources.LogicalRelation
@@ -21,7 +20,7 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
     */
   def query(
       spark: SparkSession,
-      querySql: String,
+      analyzed: => LogicalPlan,
       sources: Seq[String],
       active: Set[String],
       compiled: SparkRefreshRewriter.LeftJoinRepairSource
@@ -80,7 +79,6 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       case other => (other, Seq.empty)
     }
 
-    val analyzed        = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
     val (left, lookups) = joins(root(analyzed))
     if (lookups.isEmpty) return None
     val base       = input(left).getOrElse(return None)

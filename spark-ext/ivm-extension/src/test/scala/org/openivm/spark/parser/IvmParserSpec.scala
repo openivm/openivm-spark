@@ -601,6 +601,14 @@ class IvmParserSpec extends AnyFunSpec with Matchers with BeforeAndAfterAll {
       )
     }
 
+    it("still runs while the session has cached data") {
+      val cached = spark.range(3).toDF("id")
+      cached.cache().count()
+      try {
+        noException should be thrownBy spark.sql("SHOW OPENIVM REFRESH PROFILE").collect()
+      } finally cached.unpersist(blocking = true)
+    }
+
     describe("request-scoped OPENIVM INSIGHTS") {
       it("parses BEGIN, SHOW, END, and RELEASE with existing string-literal conventions") {
         val begin = spark.sessionState.sqlParser

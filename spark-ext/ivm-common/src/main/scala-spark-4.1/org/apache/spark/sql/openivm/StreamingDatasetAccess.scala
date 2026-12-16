@@ -11,6 +11,12 @@ import scala.jdk.CollectionConverters._
 
 /** Narrow bridge to Spark 4.1's classic Dataset factory. */
 object StreamingDatasetAccess {
+  def fromInternalRows(
+      spark: SparkSession,
+      rows: org.apache.spark.rdd.RDD[org.apache.spark.sql.catalyst.InternalRow],
+      schema: org.apache.spark.sql.types.StructType
+  ): DataFrame =
+    spark.asInstanceOf[ClassicSparkSession].internalCreateDataFrame(rows, schema)
 
   private val TablesRoot = """(?i)(abfss://[^\s,;"']+?/Tables)(?:[/\s,;"']|$)""".r
   private val LakehouseRoot =

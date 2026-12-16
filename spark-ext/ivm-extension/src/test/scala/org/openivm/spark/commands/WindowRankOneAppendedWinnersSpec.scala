@@ -31,6 +31,32 @@ class WindowRankOneAppendedWinnersSpec extends AnyFunSpec with Matchers {
 
   private def rows(spark: SparkSession, sql: String): Set[Row] = spark.sql(sql).collect().toSet
 
+  it("compares tied candidates with mixed ordering, null keys and duplicate deliveries") {
+    withSpark { spark =>
+      spark.sql("""CREATE TEMP VIEW previous AS SELECT * FROM VALUES
+                  |  (NULL,1,NULL,4,'a'),(1,2,1,1,'b'),(2,2,2,1,'c'),(3,3,2,3,'d'),(4,4,2,4,'e')
+                  |AS p(k,region,priority,ts,payload)""".stripMargin)
+      spark.sql("""CREATE TEMP VIEW incoming AS SELECT * FROM VALUES
+                  |  (NULL,1,5,4,'a'),(1,2,NULL,3,'b'),(2,2,2,NULL,'c'),(3,3,2,3,'d'),(4,4,2,4,'f'),
+                  |  (5,4,1,1,'g'),(5,4,1,1,'g'),(6,1,2,3,'h'),(6,1,2,3,'i'),(7,1,2,4,'j')
+                  |AS p(k,region,priority,ts,payload)""".stripMargin)
+      val query = "SELECT k,region,priority,ts,payload FROM (SELECT *,ROW_NUMBER() OVER " +
+        "(PARTITION BY k,region ORDER BY priority ASC NULLS LAST,ts DESC NULLS FIRST) AS rn FROM previous) r WHERE rn=1"
+      val shape = WindowRankOne.recognize(spark, query).get
+      val changed =
+        WindowRankOne.changedWinnersSql(shape, spark.table("previous").columns.toSeq, "previous", "incoming", "action")
+      spark.sql(changed).collect().toSeq should contain theSameElementsAs Seq(
+        Row(null, 1, 5, 4, "a", 1),
+        Row(2, 2, 2, null, "c", 1),
+        Row(4, 4, 2, 4, "f", 2),
+        Row(5, 4, 1, 1, "g", 0),
+        Row(6, 1, 2, 3, "h", 0),
+        Row(6, 1, 2, 3, "i", 0),
+        Row(7, 1, 2, 4, "j", 0)
+      )
+    }
+  }
+
   it("maintains a two-key rank-one view from appended rows only") {
     withSpark { spark =>
       val suffix = UUID.randomUUID().toString.replace("-", "").take(8)

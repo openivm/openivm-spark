@@ -16,6 +16,7 @@ import {
   restore,
   rerunMissed,
   targetId,
+  workflowPaths,
   type Options,
   type RecordState,
 } from './remediation.js';
@@ -175,14 +176,7 @@ export async function main(args: string[]): Promise<void> {
         !state.paused.every(
           (id) =>
             state.workflows.some((w) => w.id === id && w.state === 'active') &&
-            workflows.some(
-              (w) =>
-                w.id === id &&
-                [
-                  '.github/workflows/gci.yaml',
-                  '.github/workflows/devcontainer-image.yaml',
-                ].includes(w.path),
-            ),
+            workflows.some((w) => w.id === id && workflowPaths.includes(w.path)),
         )
       )
         throw new Error('Recovery workflow identity mismatch');

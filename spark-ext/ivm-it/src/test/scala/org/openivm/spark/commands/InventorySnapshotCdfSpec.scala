@@ -1,0 +1,164 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.time.{Instant, LocalDate, ZoneOffset}
+
+class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    Map("spark.sql.session.timeZone" -> "UTC", FeatureGate.ProfileRefreshKey -> "true")
+
+  private val query = """
+    |WITH cutoff AS (SELECT current_timestamp() AS ts),
+    |events AS (
+    |  SELECT e.*, lower(trim(e.id)) AS resource FROM inventory_events e
+    |  CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts
+    |),
+    |bounds AS (
+    |  SELECT min(to_date(occurred)) AS lo, max(ts) AS hi FROM events CROSS JOIN cutoff
+    |),
+    |days AS (
+    |  SELECT explode(sequence(lo,to_date(hi),interval 1 day)) AS day FROM bounds
+    |),
+    |states AS (
+    |  SELECT *, lead(occurred) OVER (PARTITION BY resource ORDER BY occurred, n) AS following FROM events
+    |),
+    |periods AS (
+    |  SELECT s.*, to_date(occurred) AS first_day,
+    |    least(coalesce(date_sub(to_date(following),1),to_date(hi)),to_date(occurred + INTERVAL 60 HOURS)) AS last_day
+    |  FROM states s CROSS JOIN bounds WHERE s.occurred IS NOT NULL
+    |),
+    |expanded AS (
+    |  SELECT *, explode(sequence(first_day,last_day,interval 1 day)) AS d FROM periods WHERE last_day>=first_day
+    |)
+    |SELECT coalesce(sha2(lower(trim(x.id)),256),'-') AS k, days.day, x.n, o.tag
+    |FROM expanded x JOIN days ON x.d=days.day LEFT JOIN inventory_owners o ON x.owner=o.id
+    |WHERE NOT x.deleted""".stripMargin
+
+  it("skips a clocked lookup only when both the driving input and the stored result are empty") {
+    sql("CREATE TABLE events0(id STRING, n INT, occurred TIMESTAMP, deleted BOOLEAN, owner STRING) USING DELTA")
+    sql("CREATE TABLE owners0(id STRING, tag STRING) USING DELTA")
+    val text = query.replace("inventory_events", "events0").replace("inventory_owners", "owners0")
+    sql(
+      s"CREATE MATERIALIZED VIEW days0 USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $text"
+    )
+    def check(): Unit = {
+      refreshMv("days0")
+      assertMvCorrect("days0", text)
+    }
+    def skips = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("days0") && r.stepName == "clocked_empty_driver")
+    sql("INSERT INTO owners0 VALUES ('alpha','a')")
+    val start = mvDataVersion("days0")
+    check()
+    mvDataVersion("days0") shouldBe start
+    if (spark.version.startsWith("4.")) skips shouldBe 1
+    val before = skips
+    sql("INSERT INTO events0 VALUES ('A',1,TIMESTAMP '2024-01-01 09:00:00',false,'alpha')")
+    check()
+    sql("DELETE FROM events0")
+    check()
+    skips shouldBe before
+    check()
+    if (spark.version.startsWith("4.")) skips shouldBe before + 1
+  }
+
+  it("replaces only affected event partitions across inserts, retractions, lookup duplicates and clock boundaries") {
+    sql(
+      "CREATE TABLE inventory_events(id STRING, n INT, occurred TIMESTAMP, deleted BOOLEAN, owner STRING) USING DELTA"
+    )
+    sql("CREATE TABLE inventory_owners(id STRING, tag STRING) USING DELTA")
+    val future = LocalDate.now(ZoneOffset.UTC).plusDays(3)
+    sql(s"""INSERT INTO inventory_events VALUES
+           | ('A',1,TIMESTAMP '2024-01-01 09:00:00',false,'alpha'),
+           | (' a ',2,TIMESTAMP '2024-01-03 11:00:00',false,'alpha'),
+           | ('b',3,TIMESTAMP '2024-01-01 00:00:00',false,'beta'),
+           | (NULL,4,TIMESTAMP '2024-01-04 00:00:00',false,NULL),
+           | ('still',5,TIMESTAMP '2024-01-06 13:00:00',false,'gamma'),
+           | ('later',6,TIMESTAMP '$future 12:00:00',false,'gamma')""".stripMargin)
+    sql("INSERT INTO inventory_owners VALUES ('alpha','a'),('gamma','unchanged')")
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    for (
+      unsupported <- Seq(
+        query.replace("sha2(lower(trim(x.id)),256)", "sha2(x.id,256)"),
+        query.replace("LEFT JOIN inventory_owners", "FULL JOIN inventory_owners"),
+        query.replace("AS k, days.day", "AS k, current_timestamp() AS rendered, days.day")
+      )
+    ) {
+      sql(unsupported).schema.nonEmpty shouldBe true
+      intercept[Exception](sql(s"CREATE MATERIALIZED VIEW unsupported_inventory $policy AS $unsupported"))
+      spark.catalog.tableExists("unsupported_inventory") shouldBe false
+    }
+    sql(s"CREATE MATERIALIZED VIEW inventory_days $policy AS $query")
+    val table    = spark.sessionState.sqlParser.parseTableIdentifier("inventory_days")
+    def metadata = MvCatalog.lookup(spark, table).get
+    metadata.refreshType shouldBe RefreshTypeCode.WindowPartition
+    val counts = "SELECT n, count(*) cnt FROM inventory_days GROUP BY n"
+    sql(s"CREATE MATERIALIZED VIEW inventory_counts $policy AS $counts")
+    def check(): Unit = {
+      val start = mvDataVersion("inventory_days")
+      refreshMv("inventory_days")
+      assertMvCorrect("inventory_days", query)
+      mvDataVersion("inventory_days") shouldBe start + 1
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", start + 1)
+        .load(mvDataLocation("inventory_days"))
+      feed.where("n = 5").count() shouldBe 0L
+      refreshMv("inventory_counts")
+      assertMvCorrect("inventory_counts", counts)
+    }
+    sql("INSERT INTO inventory_events VALUES ('a',7,TIMESTAMP '2024-01-02 00:00:00',true,'alpha')")
+    check()
+    sql("UPDATE inventory_events SET id='B' WHERE n=2")
+    sql("DELETE FROM inventory_events WHERE n IN (4,7)")
+    sql("INSERT INTO inventory_owners VALUES ('beta','b'), ('beta','b')")
+    check()
+    sql("DELETE FROM inventory_owners WHERE id='beta'")
+    check()
+    val start = mvDataVersion("inventory_days")
+    refreshMv("inventory_days")
+    mvDataVersion("inventory_days") shouldBe start
+
+    // Drive the same typed update across explicit instants without sleeping or
+    // changing the session clock. No source commits occur during this sequence.
+    var meta     = metadata
+    val analyzed = sql(meta.querySql).queryExecution.analyzed
+    val schemas  = meta.sourceTables.map(t => t -> spark.table(t).schema).toMap
+    def move(to: Instant, local: Boolean = false): Unit = {
+      val program = ClockedCdf.prepare(spark, meta.querySql, analyzed, meta.sourceTables, to).get
+      val update = program
+        .refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false)
+        .collect { case u: ClockedCdf.Update => u }
+        .get
+      update.step shouldBe (if (local) "clocked_window_local_calendar" else "clocked_window_partition")
+      CommandLocalState.withDmlBypass(update.write())
+      val reference = query.replace("current_timestamp()", s"timestamp_seconds(${to.getEpochSecond})")
+      assertMvCorrect("inventory_days", reference)
+      meta = meta.copy(lastVersion = mvDataVersion("inventory_days"), properties = meta.properties ++ program.state)
+    }
+    move(future.atTime(11, 0).toInstant(ZoneOffset.UTC))
+    move(future.atTime(12, 0).toInstant(ZoneOffset.UTC), local = true)
+    move(future.plusDays(1).atStartOfDay().toInstant(ZoneOffset.UTC))
+    move(future.atTime(11, 59).toInstant(ZoneOffset.UTC))
+
+    // Neither a sparse calendar nor one starting after the first event
+    // permits removal of the calendar join, even within the same day.
+    for (
+      other <- Seq(
+        query.replace("lo,to_date(hi),interval 1 day", "lo,to_date(hi),interval 2 days"),
+        query.replace("min(to_date(occurred))", "min(date_add(to_date(occurred),1))")
+      )
+    ) {
+      val now      = future.atTime(12, 1).toInstant(ZoneOffset.UTC)
+      val program  = ClockedCdf.prepare(spark, other, sql(other).queryExecution.analyzed, meta.sourceTables, now).get
+      val previous = program.copy(now = now.minusSeconds(60))
+      val retained = meta.copy(querySql = other, properties = meta.properties ++ previous.state)
+      val update   = program.refresh(spark, retained, schemas, Nil, Map.empty, insertOnly = false)
+      update.collect { case u: ClockedCdf.Update => u.step } shouldBe Some("clocked_window_partition")
+    }
+  }
+}

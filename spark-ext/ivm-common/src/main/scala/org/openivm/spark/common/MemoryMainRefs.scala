@@ -22,16 +22,19 @@ package org.openivm.spark.common
   * entirely, so neither call site depends on iteration order or name lengths.
   */
 object MemoryMainRefs {
+  // Skip string literals and comments before matching relation names.
+  private val Protected = """'(?:''|[^']++)*+'|--[^\r\n]*+|(?s:/\*.*?\*/)"""
 
-  /** `memory.main.<identifier>`, bare or backticked, bounded on both sides:
+  /** `memory.main.<identifier>`, bare or quoted, bounded on both sides:
     * the possessive `++` consumes the identifier to its end (so `customer` can
     * never match a prefix of `customer_address`) and the lookbehind keeps the
     * `memory` segment from starting inside a longer identifier.
+    * DuckDB can quote a reserved name before Spark dialect translation.
     */
-  private val Ref =
-    """(?i)(?<![A-Za-z0-9_.`])(?:`?memory`?\s*+\.\s*+`?main`?\s*+\.\s*+`?([A-Za-z0-9_]++)`?)""".r
+  private val Ref = (Protected + "|" +
+    """(?i)(?<![A-Za-z0-9_.`"])(?:`memory`|"memory"|memory)\s*+\.\s*+(?:`main`|"main"|main)\s*+\.\s*+([`"]?)([A-Za-z0-9_]++)\1(?![A-Za-z0-9_`"])""").r
 
-  private[common] def containsReference(sql: String): Boolean = Ref.findFirstIn(sql).isDefined
+  private[common] def containsReference(sql: String): Boolean = Ref.findAllMatchIn(sql).exists(_.group(2) != null)
 
   /** Replace every `memory.main.<identifier>` reference in `sql` with
     * `replacement(<identifier>)`. The identifier is passed exactly as written;
@@ -42,6 +45,6 @@ object MemoryMainRefs {
     else
       Ref.replaceAllIn(
         sql,
-        m => java.util.regex.Matcher.quoteReplacement(replacement(m.group(1)))
+        m => java.util.regex.Matcher.quoteReplacement(Option(m.group(2)).fold(m.matched)(replacement))
       )
 }
