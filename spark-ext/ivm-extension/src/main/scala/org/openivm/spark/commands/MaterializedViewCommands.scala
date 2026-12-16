@@ -7347,7 +7347,10 @@ case class RefreshMaterializedViewCommand(
             profile.timeStep("slice_target_probe") { CompactCdfWrite.emptySlice(rows, meta, filter) }
           if (append) profile.timeStep("slice_append") { writer.mode("append").save(meta.location) }
           else {
-            val overrides = smallTargetWriteConf(rows.sparkSession, meta.location, "delete")
+            // Dense cumulative grids can contain millions of repeated cells
+            // even when the compressed target fits the copy-on-write budget.
+            val overrides =
+              if (grid) Map.empty[String, String] else smallTargetWriteConf(rows.sparkSession, meta.location, "delete")
             withSessionConf(rows.sparkSession, overrides) {
               writer.mode("overwrite").option("replaceWhere", filter).save(meta.location)
             }
