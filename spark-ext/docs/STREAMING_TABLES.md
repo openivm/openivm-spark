@@ -61,10 +61,14 @@ the actual setting for each dispatch.
 Attach reader options to physical inputs or stored views, not to CTE
 references. For a lookup CTE, put the options inside its definition.
 
-Static lookups default to the current snapshot for new events. With skipping
-enabled, OpenIVM retains only the required lookup columns and safely filtered
+Static lookups default to the current snapshot for new events. They resolve
+top-level columns by name and reject incompatible nested changes, including
+reordered struct fields, before emitting rows. With skipping enabled,
+OpenIVM retains only the required lookup columns and safely filtered
 rows from the creation snapshot and accepted appends in RocksDB. The checkpoint
 pins the approved scope and the selected history for each native batch.
+On retry, OpenIVM uses that checkpoint to reclaim unpublished segments
+without removing the lookup's published history or other subscriptions.
 Vacuuming already retained files cannot bring back a skipped update. Retain
 the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
 
@@ -79,7 +83,11 @@ an overwrite or correction during the wait requires fresh inspection.
 A proven whole-source overwrite replaces a stateless, single-driver
 `AvailableNow` result in one native Delta transaction. It uses the reset
 snapshot and subsequent accepted rows, keeping the table, children, query ID
-and checkpoint. A lookup-only reset replaces that lookup's retained history
+and checkpoint. The replacement verifies ownership against the transaction's
+snapshot and requires Serializable isolation. An unrelated output write
+before or during that transaction fails the reset without advancing the
+committed checkpoint. Replaying an already committed batch does not write
+its output twice. A lookup-only reset replaces that lookup's retained history
 for new events, not prior output. A predicate-scoped overwrite is not a reset.
 Continuous, stateful and multi-driver outputs reject driver resets.
 
