@@ -387,6 +387,14 @@ class WindowMultiSourceStoredWinnerCdfSpec extends IvmParitySpecBase("window-mul
     refreshAndCheck(stored = true)
     sql("INSERT INTO observations_b VALUES (14, NULL, 60), (15, 'n', 1)")
     refreshAndCheck(stored = true)
+
+    val beforeOptimize = DeltaCommitClassifier.latestVersion(spark, "observations_b")
+    sql("OPTIMIZE observations_b")
+    DeltaCommitClassifier.latestVersion(spark, "observations_b") should be > beforeOptimize
+    DeltaCommitClassifier.classify(spark, "observations_b", beforeOptimize) shouldBe BatchVerdict.Noop
+    sql("INSERT INTO observations_a VALUES (16, 'w', 55)")
+    refreshAndCheck(stored = true)
+
     sql("DELETE FROM observations_a WHERE id = 6")
     refreshAndCheck(stored = false)
   }
