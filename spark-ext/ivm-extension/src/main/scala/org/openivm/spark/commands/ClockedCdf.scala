@@ -28,6 +28,8 @@ private[commands] object ClockedCdf {
     def refreshType: Int
     def refreshTypeName: String
     def unchanged(previous: Instant): Boolean = false
+    // Only plans that cannot emit a row without this input can name a driver.
+    def drivingTable: Option[String] = None
     def changes(input: Inputs): Option[Result]
   }
 
@@ -221,6 +223,8 @@ private[commands] object ClockedCdf {
         )
       }
       if (batches.isEmpty && plan.unchanged(last)) Some(Unchanged)
+      else if (plan.drivingTable.exists(pinned.emptySources.contains) && head.checksumOpt.exists(_.numFiles == 0L))
+        Some(Update("clocked_empty_driver", () => ()))
       else plan.changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly, writeSlice))
     }.toOption.flatten
   }

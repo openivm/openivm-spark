@@ -1,12 +1,13 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, LocalDate, ZoneOffset}
 
 class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map("spark.sql.session.timeZone" -> "UTC")
+  override protected def extraSparkConf: Map[String, String] =
+    Map("spark.sql.session.timeZone" -> "UTC", FeatureGate.ProfileRefreshKey -> "true")
 
   private val query = """
     |WITH cutoff AS (SELECT current_timestamp() AS ts),
@@ -34,6 +35,35 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     |SELECT coalesce(sha2(lower(trim(x.id)),256),'-') AS k, days.day, x.n, o.tag
     |FROM expanded x JOIN days ON x.d=days.day LEFT JOIN inventory_owners o ON x.owner=o.id
     |WHERE NOT x.deleted""".stripMargin
+
+  it("skips a clocked lookup only when both the driving input and the stored result are empty") {
+    sql("CREATE TABLE events0(id STRING, n INT, occurred TIMESTAMP, deleted BOOLEAN, owner STRING) USING DELTA")
+    sql("CREATE TABLE owners0(id STRING, tag STRING) USING DELTA")
+    val text = query.replace("inventory_events", "events0").replace("inventory_owners", "owners0")
+    sql(
+      s"CREATE MATERIALIZED VIEW days0 USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $text"
+    )
+    def check(): Unit = {
+      refreshMv("days0")
+      assertMvCorrect("days0", text)
+    }
+    def skips = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("days0") && r.stepName == "clocked_empty_driver")
+    sql("INSERT INTO owners0 VALUES ('alpha','a')")
+    val start = mvDataVersion("days0")
+    check()
+    mvDataVersion("days0") shouldBe start
+    if (spark.version.startsWith("4.")) skips shouldBe 1
+    val before = skips
+    sql("INSERT INTO events0 VALUES ('A',1,TIMESTAMP '2024-01-01 09:00:00',false,'alpha')")
+    check()
+    sql("DELETE FROM events0")
+    check()
+    skips shouldBe before
+    check()
+    if (spark.version.startsWith("4.")) skips shouldBe before + 1
+  }
 
   it("replaces only affected event partitions across inserts, retractions, lookup duplicates and clock boundaries") {
     sql(
