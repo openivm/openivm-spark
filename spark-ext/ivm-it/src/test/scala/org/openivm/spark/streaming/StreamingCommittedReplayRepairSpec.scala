@@ -56,6 +56,51 @@ class StreamingCommittedReplayRepairSpec extends AnyFunSpec with StreamingSqlTes
       assertFramesBagEqual(spark.table(target), spark.table(source))
     }
 
+    it("keeps per-source limits, change options and checkpoint positions on a completed UNION replay") {
+      val sources = Seq("replay_capped_a", "replay_capped_b")
+      val target  = "replay_capped_target"
+      val opts    = "'maxFilesPerTrigger'='2', 'ignoreDeletes'='true', 'ignoreChanges'='true'"
+      sources.foreach(source => spark.sql(s"CREATE TABLE $source USING DELTA AS SELECT 1 AS id").collect())
+      val body       = sources.map(source => s"SELECT id FROM STREAM($source) WITH ($opts)").mkString(" UNION ALL ")
+      val ddl        = s"CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS $body"
+      val checkpoint = createStreamingSqlToCompletion(ddl).status.checkpointLocation
+      val original   = checkpointText(checkpoint, "offsets/0")
+      sources.foreach(source => Seq(2, 2, 3).foreach(i => insertRows(source, s"($i)")))
+
+      def input(name: String) = spark.readStream
+        .format("delta")
+        .option("ignoreChanges", true)
+        .option("ignoreDeletes", true)
+        .option("maxFilesPerTrigger", 2L)
+        .table(name)
+      val left  = input(sources.head)
+      val right = input(sources.last)
+      def resume(df: org.apache.spark.sql.DataFrame) =
+        StreamingCommittedReplayRepair.resumeFrame(df, runtime, checkpoint)
+      val reversed = right.union(left)
+      assert(resume(reversed) eq reversed)
+      val incomplete = left.union(left)
+      assert(resume(incomplete) eq incomplete)
+      val rewritten = resume(left.union(right)).queryExecution.analyzed
+      val options = rewritten
+        .collectLeaves()
+        .flatMap(StreamingPlanCompatibility.extract(_).collect { case r: CompatibleV1StreamingRelation =>
+          org.apache.spark.sql.catalyst.util.CaseInsensitiveMap(r.dataSource.options)
+        })
+      options.size shouldBe 2
+      options.foreach { source =>
+        source("startingVersion") shouldBe "0"
+        source("maxFilesPerTrigger") shouldBe "2"
+        source("ignoreChanges") shouldBe "true"
+        source("ignoreDeletes") shouldBe "true"
+      }
+      checkpointText(checkpoint, "offsets/0") shouldBe original
+      val next = createStreamingSqlToCompletion(ddl)
+      next.inputRows shouldBe 6L
+      assert(next.progress.count(_.numInputRows > 0) >= 2)
+      assertFramesBagEqual(spark.table(target), spark.table(sources.head).union(spark.table(sources.last)))
+    }
+
     it("keeps an uncommitted first batch on the original source") {
       val source = "strreplay_missing_commit"
       spark.sql(s"CREATE TABLE $source USING DELTA AS SELECT 1 id").collect()

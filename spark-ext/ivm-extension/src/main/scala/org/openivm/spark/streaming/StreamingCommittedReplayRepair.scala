@@ -26,6 +26,8 @@ private[streaming] final case class CommittedReplayBatch(
 private[streaming] object StreamingCommittedReplayRepair extends Logging {
   private val CommitFile = "([0-9]{20})\\.json".r
 
+  private val ReplayOptions = Set("path", "ignoredeletes", "ignorechanges", "maxfilespertrigger")
+
   // Spark calls getBatch(None, committedEnd) on restart and discards the frame.
   // For a completed snapshot of version zero, replay the creation commit instead
   // of reconstructing and sorting that snapshot. A real batch always has a start
@@ -44,26 +46,31 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
     ) return frame
 
     val plan = InlineCTE(alwaysInline = true)(frame.queryExecution.analyzed)
-    val source = plan.collectLeaves() match {
-      case Seq(leaf) if !plan.exists {
-            case _: Project | _: Filter | _: SubqueryAlias | _: View => false
-            case n                                                   => n ne leaf
-          } =>
-        StreamingPlanCompatibility
-          .extract(leaf)
-          .collect {
-            case v1: CompatibleV1StreamingRelation if v1.dataSource.className.equalsIgnoreCase("delta") =>
-              v1.dataSource
-          }
-          .getOrElse(return frame)
-      case _ => return frame
+    if (
+      plan.exists {
+        case _: Project | _: Filter | _: SubqueryAlias | _: View | _: Union => false
+        case other                                                          => other.children.nonEmpty
+      }
+    ) return frame
+
+    val leaves  = plan.collectLeaves()
+    val offsets = StreamingReplayCheckpointLog.committedFirstOffsets(spark, checkpoint).getOrElse(return frame)
+    val ids     = offsets.flatMap(firstSnapshotId)
+    if (ids.size != offsets.size || ids.size != leaves.size || ids.distinct.size != ids.size) return frame
+    // Reject the whole UNION if even one source is partial or changed position.
+    // Preserve all source options, including file limits, for the unread batches.
+    val ready = leaves.zip(ids).forall { case (leaf, id) =>
+      StreamingPlanCompatibility.extract(leaf).exists {
+        case v1: CompatibleV1StreamingRelation if v1.dataSource.className.equalsIgnoreCase("delta") =>
+          val options = org.apache.spark.sql.catalyst.util.CaseInsensitiveMap(v1.dataSource.options)
+          options.keys.forall(k => ReplayOptions(k.toLowerCase(java.util.Locale.ROOT))) &&
+          options
+            .get("path")
+            .exists(p => canReplayCreation(spark, new Path(p), id, options.get("maxFilesPerTrigger").map(_.toInt)))
+        case _ => false
+      }
     }
-    if (!source.options.keys.forall(k => k.equalsIgnoreCase("path") || k.equalsIgnoreCase("ignoreDeletes")))
-      return frame
-    val path = source.options.getOrElse("path", return frame)
-    val json = StreamingReplayCheckpointLog.committedFirstOffset(spark, checkpoint).getOrElse(return frame)
-    val id   = firstSnapshotId(json).getOrElse(return frame)
-    if (!canReplayCreation(spark, new Path(path), id)) return frame
+    if (!ready) return frame
     StreamingDatasetAccess.ofRows(spark, StreamingPlanCompatibility.replayFromCreation(plan))
   } catch { case NonFatal(_) => frame }
 
@@ -79,7 +86,7 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
       .map(_.reservoirId)
   }
 
-  private def canReplayCreation(spark: SparkSession, path: Path, id: String): Boolean = {
+  private def canReplayCreation(spark: SparkSession, path: Path, id: String, limit: Option[Int]): Boolean = {
     val log      = DeltaLog.forTable(spark, path)
     val snapshot = log.update()
     if (snapshot.version < 1L || snapshot.metadata.id != id) return false
@@ -88,7 +95,10 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
     val size   = commit.getFileSystem(spark.sessionState.newHadoopConf()).getFileStatus(commit).getLen
     if (size > math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)) return false
     val (version, actions) = log.getChanges(0L, failOnDataLoss = true).next()
-    version == 0L && actions.contains(snapshot.metadata) && actions.contains(snapshot.protocol) &&
+    // Even when a limit is specified, the replayed creation must fit without hitting that limit.
+    version == 0L && limit.forall(_ > actions.count(_.isInstanceOf[AddFile])) && actions.contains(
+      snapshot.metadata
+    ) && actions.contains(snapshot.protocol) &&
     !actions.exists {
       case a: AddFile    => !a.dataChange || a.deletionVector != null
       case _: RemoveFile => true
