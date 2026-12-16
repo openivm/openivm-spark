@@ -5170,8 +5170,7 @@ case class RefreshMaterializedViewCommand(
       affectedIndex: Int,
       affectedName: String,
       keys: DataFrame,
-      current: DataFrame,
-      snapshot: Option[DataFrame]
+      current: DataFrame
   )
 
   override val output: Seq[Attribute] =
@@ -10727,24 +10726,16 @@ case class RefreshMaterializedViewCommand(
                           report("current_diff_stages")
                           None
                         case Some((currentIndex, snapshot, affectedName)) =>
-                          val delta = spark.table(s"openivm_delta_${source.split("\\.").last}")
-                          lazy val smallState =
-                            if (allowStoredMaxBy && batchInsertOnly && cdfSingleSourceBatch && cdfCurrentDiffMerge)
-                              CompactCdfWrite.priorState(delta, meta, provenTerminal, winnerFold = true)
-                            else None
                           def saved =
                             if (allowStoredMaxBy && batchInsertOnly)
                               Some(
-                                smallState
-                                  .map(_.coalesce(1))
-                                  .getOrElse(
-                                    spark.read
-                                      .format("delta")
-                                      .option("versionAsOf", meta.lastVersion.toString)
-                                      .load(meta.location)
-                                  )
+                                spark.read
+                                  .format("delta")
+                                  .option("versionAsOf", meta.lastVersion.toString)
+                                  .load(meta.location)
                               )
                             else None
+                          val delta = spark.table(s"openivm_delta_${source.split("\\.").last}")
                           val grouped =
                             if (allowStoredMaxBy && batchInsertOnly && cdfSingleSourceBatch)
                               CompactCdfWrite.forGrouping(delta, recordSmallGroup)
@@ -10765,15 +10756,14 @@ case class RefreshMaterializedViewCommand(
                                 ),
                               allowKeyedMaxBy
                             )
-                            .map { repair =>
+                            .map { case (keys, current) =>
                               KeyedMaxByRefresh(
                                 currentIndex,
                                 snapshot.name,
                                 currentIndex + 1,
                                 affectedName,
-                                repair.keys,
-                                repair.rows,
-                                repair.snapshot.filter(_ => smallState.isDefined).flatMap(make => Try(make()).toOption)
+                                keys,
+                                current
                               )
                             }
                       }
@@ -11595,15 +11585,7 @@ case class RefreshMaterializedViewCommand(
                   }
               }
               val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else winnerMerge
-              val foldedWinners = winnerMerge.flatMap(_ => keyedMaxBy.flatMap(_.snapshot))
-              if (foldedWinners.isDefined) {
-                profile.timeStep("max_by_winner_fold") {
-                  withPlanTimeBroadcastDisabled {
-                    CompactCdfWrite.publish(foldedWinners.get, meta.location)
-                  }
-                }
-                cascadeProducedChanges = false
-              } else if (terminalMerge.isDefined) {
+              if (terminalMerge.isDefined) {
                 val (merge, stages, reduced) = terminalMerge.get
                 withPlanTimeBroadcastDisabled {
                   stages.zipWithIndex.foreach { case (stage, index) =>

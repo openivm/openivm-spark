@@ -15,7 +15,6 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 
@@ -86,18 +85,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
 
   // Bound the old snapshot and all change scans together. Whole-result folds
   // require a terminal view. Bucket repairs can also publish to consumers.
-  def priorState(
-      delta: DataFrame,
-      meta: MvMetadata,
-      eligible: => Boolean,
-      winnerFold: Boolean = false
-  ): Option[DataFrame] = try {
-    val spark = delta.sparkSession
-    val conf  = spark.sessionState.conf
-    // A one-to-one join of two winner sets cannot multiply rows. Keep
-    // the feed small and allow the combined input up to one split.
-    val limit  = if (winnerFold) conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES) else conf.filesOpenCostInBytes
-    val budget = math.min(limit, conf.filesMaxPartitionBytes)
+  def priorState(delta: DataFrame, meta: MvMetadata, eligible: => Boolean): Option[DataFrame] = try {
+    val spark  = delta.sparkSession
+    val conf   = spark.sessionState.conf
+    val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
     for {
       bytes <- compactBytes(delta, keyProbe = false)
       log   <- DeltaTableVersion.deltaLogOption(spark, meta.location)
