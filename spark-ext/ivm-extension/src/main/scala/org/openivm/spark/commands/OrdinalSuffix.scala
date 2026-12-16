@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan, Project, SubqueryAlias, Window}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Join, LogicalPlan, Project, SubqueryAlias, Window}
 import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, row_number}
 import org.apache.spark.sql.types.{DateType, IntegerType, LongType, StringType}
@@ -19,6 +19,8 @@ private[commands] final case class OrdinalSuffix(
     clock: Option[RetainedClock]
 ) {
   import DistinctPresence.quote
+
+  def joinedSuffix: Boolean = clock.isEmpty && order.size == 1 && unnumbered.exists(_.isInstanceOf[Join])
 
   private def publish(rows: DataFrame, input: ClockedCdf.Inputs, filter: String): Unit =
     rows.write
@@ -68,12 +70,24 @@ private[commands] final case class OrdinalSuffix(
         keys.select(key).orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
       } else Some(None)
       prefix.foreach { first =>
-        val old     = StatementClockProjection.previousRows(input.spark, input.meta)
-        val before  = first.fold(lit(false))(v => key.isNull || key < lit(v))
-        val offset  = if (first.isEmpty) 0L else old.where(before).count()
-        val saved   = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
-        val changed = UnionRepairKeys.restrict(rows, keys)
-        publish(numbered(saved, changed, offset), input, s"${quote(rank)} > $offset")
+        val prior  = StatementClockProjection.previousRows(input.spark, input.meta)
+        val local  = input.spark.sparkContext.isLocal && joinedSuffix
+        val old    = if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
+        val before = first.fold(lit(false))(v => key.isNull || key < lit(v))
+        val offset = if (first.isEmpty) 0L else old.where(before).count()
+        // For one exposed key the current query still contains every group.
+        // Bound both sides by the untouched prefix before testing the hash,
+        // so a collision with an earlier key cannot duplicate a retained row.
+        val scope = if (local) input.keyPredicate(keys.select(key)) else None
+        val updated = scope match {
+          case Some(filter) =>
+            val saved = old.where(!before).where(s"NOT coalesce(($filter), false)")
+            numbered(saved, rows.where(!before).where(filter), offset)
+          case None =>
+            val saved = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
+            numbered(saved, UnionRepairKeys.restrict(rows, keys), offset)
+        }
+        publish(updated, input, s"${quote(rank)} > $offset")
       }
     } finally keys.unpersist()
   }
