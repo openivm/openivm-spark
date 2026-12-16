@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{
@@ -134,10 +135,10 @@ private[commands] object RefreshPolicyTransition {
       meta: MvMetadata,
       schemas: Map[String, StructType],
       pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
-      sql: String
+      plan: LogicalPlan,
+      resolved: Map[String, DataFrame] = Map.empty
   ): Baseline = {
     val propagation = ChangePropagationFactory.forSession(spark)
-    val plan        = spark.sql(sql).queryExecution.analyzed
     val capture     = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, pins, plan)
     val watermarks = if (propagation.requiresDmlInterception) {
       val pinned          = SparkTimeTravelSql.resolvedVersionPins(pins)
@@ -154,7 +155,7 @@ private[commands] object RefreshPolicyTransition {
       }
     } else capture.versions.map { case (src, version) => src -> ChangeWatermark.DeltaVersion(version) }
     Baseline(
-      capture.initialRows(spark, plan),
+      capture.initialRows(spark, plan, resolved),
       capture,
       MvMetadata.changeWatermarkProperties(watermarks) ++
         (if (propagation.mode == ChangeFeedMode.Cdf) capture.properties else Map.empty[String, String])
@@ -243,12 +244,17 @@ private[commands] object RefreshPolicyTransition {
       else if (hasSparkGenerator(plan))
         Some(authoritativeFullRefreshClassification(RefreshTypeCode.FullRefreshName, "no_real_delta"))
       else None
+    val clocked =
+      if (meta.refreshType == RefreshTypeCode.FullRefresh && needsIncremental)
+        ClockedCdf.admit(spark, policy, meta.querySql, plan, meta.sourceTables)
+      else None
     if (policy == RefreshPolicy.Full) {
       val obsolete = Set(
         MvMetadata.CompiledInitialLoadSqlKey,
         SparkExpressionPrepass.RestoredInitialLoadProperty,
         MvMetadata.LastCostModelHintKey,
         CdfCreateSnapshots.Property,
+        ClockedCdf.Property,
         "_ivm_grouped_window_input_v1",
         "_ivm_group_keys",
         "_ivm_count_col",
@@ -265,6 +271,17 @@ private[commands] object RefreshPolicyTransition {
         refreshTypeName = RefreshTypeCode.FullRefreshName,
         properties = retained ++ backing ++ requested ++ MvMetadata.cascadeViewDeltaProperties(true) ++
           MvMetadata.refreshClassificationProperties(RefreshTypeCode.FullRefreshName, "policy_full")
+      )
+    } else if (clocked.nonEmpty) {
+      val program = clocked.get
+      ChangePropagationFactory.forSession(spark).validateSources(spark, meta.sourceTables)
+      val c = program.classification
+      meta.copy(
+        refreshType = c.refreshType,
+        refreshTypeName = c.refreshTypeName,
+        properties = meta.properties ++ requested ++ program.state ++
+          MvMetadata.cascadeViewDeltaProperties(c.emitsCascadeViewDelta) ++
+          MvMetadata.refreshClassificationProperties(c.compileRefreshTypeName, c.reason)
       )
     } else if (sourceFreeClassification.nonEmpty) {
       val classification = sourceFreeClassification.get

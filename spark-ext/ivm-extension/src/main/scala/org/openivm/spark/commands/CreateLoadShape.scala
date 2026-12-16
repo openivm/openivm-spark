@@ -61,21 +61,27 @@ private[commands] object CreateLoadShape {
           if (latest < 0L || latest >= MaxLoggedCommits) None
           else {
             var files   = 0L
-            var bytes   = 0L
+            var bytes   = Option(0L)
             var records = Option(0L)
             log.getChanges(0L, failOnDataLoss = false).filter(_._1 <= latest).foreach { case (_, actions) =>
               actions.foreach {
-                case add: AddFile if add.dataChange =>
-                  files += 1L; bytes += add.size
-                  records = for { total <- records; n <- add.numLogicalRecords } yield total + n
-                case remove: RemoveFile if remove.dataChange =>
-                  files -= 1L; bytes -= remove.size.getOrElse(0L)
-                  records = for { total <- records; n <- remove.numLogicalRecords } yield total - n
+                // OPTIMIZE replaces files with dataChange=false. It changes
+                // the physical layout but preserves the logical row count.
+                case add: AddFile =>
+                  files += 1L
+                  bytes = bytes.map(_ + add.size)
+                  if (add.dataChange) records = for { total <- records; n <- add.numLogicalRecords } yield total + n
+                case remove: RemoveFile =>
+                  files -= 1L
+                  bytes = for { total <- bytes; size <- remove.size } yield total - size
+                  if (remove.dataChange)
+                    records = for { total <- records; n <- remove.numLogicalRecords } yield total - n
                 case _ => ()
               }
             }
             Some(
-              s"output_files=$files;output_bytes=$bytes;output_commits=${latest + 1L}" +
+              s"output_files=$files;output_commits=${latest + 1L}" +
+                bytes.fold("")(n => s";output_bytes=$n") +
                 records.fold("")(n => s";output_rows=$n")
             )
           }

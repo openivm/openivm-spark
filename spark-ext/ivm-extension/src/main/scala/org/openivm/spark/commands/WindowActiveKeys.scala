@@ -6,6 +6,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   And,
   Attribute,
   AttributeMap,
+  AttributeReference,
   AttributeSet,
   Cast,
   EqualNullSafe,
@@ -89,48 +90,68 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       spark: SparkSession,
       querySql: String,
       sources: Seq[String],
-      changed: Set[String]
+      changed: Set[String],
+      unlocked: => Seq[BoundedLeftJoinFact],
+      readChanges: String => DataFrame,
+      onGroupedLookup: () => Unit
   ): Either[String, (DataFrame, DataFrame)] = try {
-    // Prove the key for all occurrences, including unchanged lookups, so both
-    // UNION arms and nullable join inputs can be restricted before recomputation.
+    // Every occurrence of a changed input must determine the output key.
+    // A fixed lookup can supply payload without coarsening that key.
     if (SparkTimeTravelSql.hasSnapshotPin(querySql)) return Left("snapshot_pin")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return Left("ambiguous_source_names"))
     val root     = InlineCTE(alwaysInline = true)(spark.sql(querySql).queryExecution.analyzed)
-    analyzePlan(root, sourceOf, sources, projectionGroup = true).flatMap { plan =>
-      val bySource = plan.arms.groupBy(_.source)
-      val active   = plan.arms.filter(a => changed(a.source))
-      if (active.map(_.source).toSet != changed || bySource.exists(_._2.size != 1)) Left("ambiguous_source_key")
+    analyzePlan(root, sourceOf, changed.toSeq, projectionGroup = true).flatMap { plan =>
+      if (plan.arms.map(_.source).toSet != changed) Left("ambiguous_source_key")
       else {
-        val keys = keysFrame(
-          spark,
-          plan.copy(arms = active),
-          StagingDeltaView.deltaViewName,
-          Set.empty,
-          CdfChangePropagation.SignColumn,
-          CdfChangePropagation.TimestampColumn
-        )
-        val keyPlan  = keys.queryExecution.analyzed
-        val resolver = spark.sessionState.conf.resolver
-        def restrict(node: LogicalPlan, mapping: Seq[(String, String)]): LogicalPlan = {
-          val terms = mapping.map { case (source, output) =>
-            val left  = node.output.filter(a => resolver(a.name, source))
-            val right = keyPlan.output.filter(a => resolver(a.name, output))
-            require(left.size == 1 && right.size == 1 && left.head.dataType == right.head.dataType)
-            EqualNullSafe(left.head, right.head): Expression
+        if (
+          root.exists(
+            _.expressions
+              .exists(e => SubqueryExpression.hasSubquery(e) || e.exists(FullSourceSnapshot.changesWithoutCommit))
+          )
+        ) return Left("session_or_subquery_expression")
+        // Read both images of changes. Direct Delta inputs have no MV lock,
+        // so bind the replacement and its change feed at the same end version.
+        val direct  = unlocked
+        val current = direct.foldLeft(root)((input, fact) => fact.bind(input, sourceOf))
+        val unbound = direct.iterator.map(_.name).toSet
+        if (unbound.nonEmpty && current.exists(node => sourceOf(node).exists(unbound))) return Left("unbound_source")
+        val keys = plan.arms
+          .map { arm =>
+            val changes = direct.find(_.name == arm.source).flatMap(_.changes).getOrElse(readChanges(arm.source))
+            changes.select(arm.columns.map { case (in, out) => col(quote(in)).as(out) }: _*)
           }
-          Join(node, keyPlan, LeftSemi, Some(terms.reduce(And(_, _))), JoinHint.NONE)
-        }
-        def scope(node: LogicalPlan): LogicalPlan = sourceOf(node) match {
-          case Some(source) => restrict(node, bySource(source).head.columns)
-          case None         => node.mapChildren(scope)
-        }
-        // Retain the output check as well. A scoped input is not a substitute
-        // for restricting the rows emitted by each set-operation arm.
-        val replacement = restrict(scope(root), plan.keys.map(key => key -> key))
-        Right(keys -> StreamingDatasetAccess.ofRows(spark, replacement))
+          .reduce(_ unionByName _)
+          .distinct()
+        val grouped =
+          if (direct.isEmpty) UnionKeyLookups.rewrite(current, sourceOf)
+          else None
+        if (grouped.isDefined) onGroupedLookup()
+        Right(keys -> StreamingDatasetAccess.ofRows(spark, grouped.getOrElse(current)))
       }
     }
   } catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
+
+  def decorrelateLookup(query: LogicalPlan): LogicalPlan = {
+    val hasNotExists = query.exists {
+      case filter: Filter =>
+        filter.condition.exists {
+          case Not(_: Exists) => true
+          case _              => false
+        }
+      case _ => false
+    }
+    if (hasNotExists) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
+  }
+
+  def antiJoinEquality(join: Join): Option[(Expression, Expression)] =
+    join.condition.collect { case EqualTo(a, b) => a -> b }.flatMap { case (a, b) =>
+      def leftRight(x: Expression, y: Expression): Boolean =
+        x.references.nonEmpty && x.references.subsetOf(join.left.outputSet) &&
+          y.references.nonEmpty && y.references.subsetOf(join.right.outputSet) && x.dataType == y.dataType
+      if (leftRight(a, b)) Some(a -> b)
+      else if (leftRight(b, a)) Some(b -> a)
+      else None
+    }
 
   /** Derive repair keys from signed inputs when each window partition determines the key.
     * The key can be a deterministic normalization of a partition. Equality on a preserved
@@ -172,14 +193,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     // Map the signed lookup keys through current left rows. The separate left-delta arm
     // also covers partitions of deleted left rows that no longer appear in this join.
     def antiJoinKeys(join: Join, key: Expression): Option[LogicalPlan] = {
-      val operands = join.condition.collect { case EqualTo(a, b) => a -> b }.flatMap { case (a, b) =>
-        def leftRight(x: Expression, y: Expression): Boolean =
-          x.references.nonEmpty && x.references.subsetOf(join.left.outputSet) &&
-            y.references.nonEmpty && y.references.subsetOf(join.right.outputSet) && x.dataType == y.dataType
-        if (leftRight(a, b)) Some(a -> b)
-        else if (leftRight(b, a)) Some(b -> a)
-        else None
-      }
+      val operands = antiJoinEquality(join)
       if (!key.references.subsetOf(join.left.outputSet)) return None
       operands.flatMap { case (leftKey, rightKey) =>
         for {
@@ -199,7 +213,21 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       }
     }
 
+    // An input built only from literal rows reads no source, so it holds the same rows before
+    // and after the refresh and moves no partition.
+    def constant(plan: LogicalPlan): Boolean = plan match {
+      case _: OneRowRelation             => true
+      case local: LocalRelation          => !local.isStreaming
+      case _: View                       => false
+      case leaf if leaf.children.isEmpty => false
+      case node =>
+        node.expressions.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e)) &&
+        node.children.forall(constant)
+    }
+
     def projectKey(plan: LogicalPlan, key: Expression): Option[LogicalPlan] = plan match {
+      case fixed if constant(fixed) && key.deterministic && !SubqueryExpression.hasSubquery(key) =>
+        Some(LocalRelation(AttributeReference(keyName, key.dataType)()))
       case project: Project =>
         val inputs = AttributeMap(project.projectList.zip(project.output).map {
           case (alias: Alias, output) => output -> alias.child
@@ -278,15 +306,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       case _ => None
     }
 
-    val hasNotExists = query.exists {
-      case filter: Filter =>
-        filter.condition.exists {
-          case Not(_: Exists) => true
-          case _              => false
-        }
-      case _ => false
-    }
-    val decorrelated = if (hasNotExists) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
+    val decorrelated = decorrelateLookup(query)
     projectKey(decorrelated, keys.head).map(plan => StreamingDatasetAccess.ofRows(spark, plan).distinct())
   } catch { case NonFatal(_) => None }
 
@@ -615,7 +635,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
   }
 
   /** The window-input attribute an output attribute passes through unchanged, if any. */
-  private def toWindow(window: Window, node: LogicalPlan, id: ExprId): Option[ExprId] =
+  private[commands] def toWindow(window: Window, node: LogicalPlan, id: ExprId): Option[ExprId] =
     if (node eq window) Some(id).filter(i => window.child.output.exists(_.exprId == i)).map { i =>
       // `SELECT k AS k, ... OVER (PARTITION BY k)` aliases the key beside the partition column
       // in the projection under the window; both carry the same value on every row.
@@ -891,6 +911,41 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
       val columns = candidates.collect { case (plan, input, name) if plan eq source => Alias(input, name)() }
       val input   = StreamingDatasetAccess.ofRows(spark, Project(columns, source))
       disjointTimestampRanges(input, stored, columns.map(_.name))
+    }
+  }
+
+  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame, clock: Option[(String, Long)] = None): Unit = {
+    val spark    = rows.sparkSession
+    val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
+    val affected = s"openivm_keys_$suffix"
+    val current  = s"openivm_rows_$suffix"
+    try {
+      keys.createOrReplaceTempView(affected)
+      rows.createOrReplaceTempView(current)
+      val retained = clock.fold("") { case (column, micros) =>
+        s"\nWHEN NOT MATCHED BY SOURCE THEN UPDATE SET ${quote(column)} = timestamp_micros($micros)"
+      }
+      val merge = keyedReplaceMerge(
+        target,
+        rows.schema,
+        keys.schema,
+        s"SELECT * FROM ${quote(current)}",
+        affected,
+        keys.columns.toSeq
+      ) + retained
+      // With deletion vectors Delta re-tests the null-safe ON condition
+      // on null-padded outer rows. An unmatched all-NULL delete marker
+      // can then appear matched and fail its insert-clause check.
+      val overrides =
+        if (keys.schema.forall(_.nullable))
+          Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
+        else Map.empty[String, String]
+      MvCommandHelper.withSessionConf(spark, overrides) {
+        spark.sql(merge).collect()
+      }
+    } finally {
+      spark.catalog.dropTempView(current)
+      spark.catalog.dropTempView(affected)
     }
   }
 

@@ -48,6 +48,27 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     } finally spark.stop()
   }
 
+  it should "keep a guarded numeric CASE typed and distinguish error arms with different messages" in {
+    val spark = SparkSession.builder().master("local[1]").appName("CaseGuardSpec").getOrCreate()
+    try {
+      val query =
+        """SELECT CASE WHEN k < 0 THEN raise_error('low') ELSE v END AS lo,
+          |       CASE WHEN k < 9 THEN v ELSE raise_error('high') END AS hi
+          |FROM VALUES (2, CAST(4 AS DOUBLE)), (3, NULL) AS t(k, v)""".stripMargin
+      val plan     = spark.sql(query).queryExecution.analyzed
+      val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false, analyzedPlan = Some(plan))
+      markerId.findAllIn(prepared.sql).toSet.size shouldBe 2
+      prepared.sql should not include "__openivm_row_local_expr"
+      prepared.sql should not include "raise_error"
+      prepared.sql should include("CAST(NULL AS DOUBLE)")
+      val restored = prepared.markers.restore(prepared.sql)
+      prepared.markers.requireAllSeen()
+      restored should include("raise_error('low')")
+      restored should include("raise_error('high')")
+      spark.sql(restored).collect().toSeq shouldBe spark.sql(query).collect().toSeq
+    } finally spark.stop()
+  }
+
   "Spark expression prepass" should "produce Spark-parseable SQL with pinned sources" in {
     val query    = "SELECT lower(d.label) FROM dim VERSION AS OF 1 d JOIN fact f ON d.id = f.id"
     val prepared = SparkExpressionPrepass.prepare(query, caseSensitive = false)
@@ -211,6 +232,26 @@ class SparkExpressionPrepassSpec extends AnyFlatSpec with Matchers {
     val prepared = SparkExpressionPrepass.prepare(sql, caseSensitive = false)
     "__openivm_row_local_expr_".r.findAllIn(prepared.sql).length shouldBe 3
     "__openivm_expr_".r.findAllIn(prepared.sql).length shouldBe 1
+  }
+
+  it should "share equivalent zoned timestamp markers while keeping HAVING markers in their own scope" in {
+    val cutoff    = "TIMESTAMP '2026-01-08T00:03:00Z'"
+    val commented = "TIMESTAMP /* UTC /* nested */ */ -- cutoff\n '2026-01-08T01:03:00+01:00'"
+    val grouped = SparkExpressionPrepass.prepare(
+      s"SELECT ts < $cutoff AS early, COUNT(*) FROM events GROUP BY ts < $commented",
+      caseSensitive = false
+    )
+    val ids = markerId.findAllMatchIn(grouped.sql).map(_.group(1)).toVector
+    ids.size shouldBe 2
+    ids.distinct.size shouldBe 1
+
+    val publication = SparkExpressionPrepass.prepare(
+      s"SELECT k, MAX(ts) FROM events GROUP BY k HAVING MAX(ts) < $cutoff",
+      caseSensitive = false
+    )
+    markerId.findAllIn(publication.sql).size shouldBe 1
+    intercept[IllegalStateException](publication.markers.requireAllSeen())
+    publication.markers.requireAllSeen(excludePublicationHaving = true)
   }
 
   "Spark expression prepass" should "reject nondeterministic and unsupported marker expressions" in {

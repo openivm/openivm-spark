@@ -40,6 +40,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Like,
   Literal,
   NamePlaceholder,
+  RaiseError,
   RLike,
   RegExpReplace,
   Sequence,
@@ -73,6 +74,7 @@ import org.apache.spark.sql.types.{
   CalendarIntervalType,
   DateType,
   DayTimeIntervalType,
+  DoubleType,
   IntegerType,
   LongType,
   NullType,
@@ -118,6 +120,9 @@ private[spark] object SparkExpressionPrepass {
     "raise_error"     -> Text,
     "date_format"     -> Text
   )
+
+  private val timestampLiteralType = """(?i)TIMESTAMP(?:_LTZ)?\b""".r
+  private val offsetTimestampText  = """(?is)(['"])[^'"]*[ T]\d{2}:\d{2}[^'"]*(?:Z|[+-]\d{2}(?::?\d{2})?)\s*\1""".r
 
   private val constantRegexFunctions = Set("regexp_replace", "trim", "lower", "concat", "coalesce", "nullif")
 
@@ -280,20 +285,24 @@ private[spark] object SparkExpressionPrepass {
           case subquery: SubqueryExpression => analyzedPlans(subquery.plan)
           case branch: CaseWhen =>
             val values = branch.branches.map(_._2) ++ branch.elseValue.toSeq
-            val inputTypes = values.map {
-              case cast: Cast => cast.child.dataType
-              case value      => value.dataType
-            }.toSet
+            val inputs = values.map {
+              case cast: Cast => cast.child
+              case value      => value
+            }
+            val inputTypes       = inputs.map(_.dataType).toSet
+            val timestampAndText = inputTypes.contains(StringType) && inputTypes.contains(TimestampType)
             val result = branch.dataType match {
-              case StringType    => Some(Text)
-              case TimestampType => Some(Timestamp)
-              case _             => None
+              case StringType if timestampAndText    => Some(Text)
+              case TimestampType if timestampAndText => Some(Timestamp)
+              // RAISE_ERROR has no value type. Let Spark keep the complete CASE and
+              // its short-circuit semantics instead of giving the error arm a text seed.
+              case DoubleType if inputs.exists(_.isInstanceOf[RaiseError]) => Some(Float64)
+              case _                                                       => None
             }
             for {
               start <- branch.origin.startIndex
               stop  <- branch.origin.stopIndex
               kind  <- result
-              if inputTypes.contains(StringType) && inputTypes.contains(TimestampType)
             } {
               val span = (start, stop)
               cases.get(span).foreach { existing =>
@@ -466,6 +475,16 @@ private[spark] object SparkExpressionPrepass {
           allowedNodes.contains(other.getClass.getSimpleName) && other.children.forall(eligible(_, inLambda))
       }
       eligible(expr, inLambda = false)
+    }
+
+    def coercedCaseCandidate(branch: CaseWhen): Boolean = {
+      def operand(value: Expression): Boolean = value match {
+        case _: UnresolvedAttribute => true
+        case f: UnresolvedFunction if f.nameParts.size == 1 && f.nameParts.head.equalsIgnoreCase("raise_error") =>
+          canTemplate(branch)
+        case _ => false
+      }
+      branch.branches.size == 1 && operand(branch.branches.head._2) && branch.elseValue.exists(operand)
     }
 
     def textArrayAccess(expr: Expression, array: Expression): Boolean = {
@@ -818,7 +837,21 @@ private[spark] object SparkExpressionPrepass {
     val publicationHaving      = topLevelHaving(parsed)
     var publicationHavingScope = Option.empty[Int]
 
+    def hasExplicitOffset(literal: Literal): Boolean =
+      literal.dataType == TimestampType && literal.value != null && (for {
+        start <- literal.origin.startIndex
+        end   <- literal.origin.stopIndex
+      } yield {
+        val kind = timestampLiteralType.pattern.matcher(sql).region(start, end + 1)
+        kind.lookingAt() && {
+          val text = SparkFunctionShimSql.skipTriviaForward(sql, kind.end(), end + 1)
+          offsetTimestampText.pattern.matcher(sql).region(text, end + 1).matches()
+        }
+      }).contains(true)
+
     def expressions(expr: Expression, scope: Int): Unit = expr match {
+      case literal: Literal if hasExplicitOffset(literal) =>
+        targets += ((literal, Timestamp, scope))
       case alias: Alias if safeKeyAliases.contains(normalized(alias.name)) && canTemplate(alias.child) =>
         val span = expressionSpan(sql, alias.child)
         SparkFunctionShimSql.namedStructTypeSeed(sql.substring(span.start, span.end)) match {
@@ -843,8 +876,7 @@ private[spark] object SparkExpressionPrepass {
           case _            => explode.children.foreach(child => expressions(child, scope))
         }
       case branch: CaseWhen
-          if branch.branches.size == 1 && branch.branches.head._2.isInstanceOf[UnresolvedAttribute] &&
-            branch.elseValue.exists(_.isInstanceOf[UnresolvedAttribute]) &&
+          if coercedCaseCandidate(branch) &&
             branch.origin.startIndex.isDefined && branch.origin.stopIndex.isDefined &&
             coercedCases.contains((branch.origin.startIndex.get, branch.origin.stopIndex.get)) =>
         targets += ((branch, coercedCases((branch.origin.startIndex.get, branch.origin.stopIndex.get)), scope))
@@ -1152,6 +1184,26 @@ private[spark] object SparkExpressionPrepass {
       seedLiterals.getOrElse(span, encodeMarker(span, expr, result, scope))
 
     def encodeMarker(span: Span, expr: Expression, result: ResultType, scope: Int): String = {
+      def share(spelling: String, inputs: Seq[String], rowLocal: => Boolean)(render: Seq[String] => String): String = {
+        val key = (scope, spelling, result, inputs.toVector)
+        encodedExpressions.get(key) match {
+          case Some((previous, existing)) if expr.semanticEquals(previous) => existing
+          case _ =>
+            val created = markers.encode(inputs, result, publicationHavingScope.contains(scope), rowLocal)(render)
+            encodedExpressions.update(key, expr -> created)
+            created
+        }
+      }
+
+      expr match {
+        case Literal(micros: Long, TimestampType) if result == Timestamp =>
+          // DuckDB serializes its TIMESTAMP without a zone. Keep the Spark-parsed instant
+          // so the restored comparison does not interpret it again in the session zone.
+          return share(s"timestamp_micros($micros)", Seq(s"CAST($micros AS BIGINT)"), rowLocal = true)(args =>
+            s"timestamp_micros(${args.head})"
+          )
+        case _ =>
+      }
       if (result == DateValue) {
         literalDateArithmetic(expr) match {
           case Some(literal) => return literal.sql
@@ -1169,25 +1221,13 @@ private[spark] object SparkExpressionPrepass {
         case trim: String2TrimExpression => trim.sql
         case _                           => sql.substring(span.start, span.end)
       }
-      val key = (scope, spelling, result, inputs.toVector)
-      encodedExpressions.get(key) match {
-        case Some((previous, existing)) if expr.semanticEquals(previous) => existing
-        case _ =>
-          val rowLocal = canTemplate(expr) && !expr.exists {
-            case function: UnresolvedFunction =>
-              val name = function.nameParts.head.toLowerCase(Locale.ROOT)
-              name == "unix_timestamp" || name == "raise_error"
-            case _ => false
-          }
-          val created = markers.encode(
-            inputs,
-            result,
-            publicationHaving = publicationHavingScope.contains(scope),
-            rowLocal = rowLocal
-          )(args => body(args))
-          encodedExpressions.update(key, expr -> created)
-          created
+      def rowLocal = canTemplate(expr) && !expr.exists {
+        case function: UnresolvedFunction =>
+          val name = function.nameParts.head.toLowerCase(Locale.ROOT)
+          name == "unix_timestamp" || name == "raise_error"
+        case _ => false
       }
+      share(spelling, inputs, rowLocal)(body)
     }
 
     // Native inputs retain their scalar/aggregate structure; only their Spark-specific descendants are opaque.

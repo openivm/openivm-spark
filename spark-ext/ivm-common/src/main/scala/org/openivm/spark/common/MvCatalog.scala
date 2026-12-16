@@ -258,6 +258,9 @@ object MvMetadata {
   val DefinitionIdentityKey: String = "_ivm_definition_identity"
   val TargetDeltaTableIdKey: String = "_ivm_target_delta_table_id"
 
+  /** Refresh-profile id of the CREATE that published this incarnation of the view. */
+  val CreateRefreshIdKey: String = "_ivm_create_refresh_id"
+
   /** Crash-recovery journal for an in-flight source-version advancement. The
     * user query/pin/watermark fields remain unchanged while these keys exist.
     */

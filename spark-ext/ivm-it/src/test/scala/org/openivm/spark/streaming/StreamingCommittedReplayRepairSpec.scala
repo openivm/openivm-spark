@@ -9,6 +9,81 @@ import scala.concurrent.duration._
 class StreamingCommittedReplayRepairSpec extends AnyFunSpec with StreamingSqlTestSupport {
   private val repairKey = FeatureGate.StreamingRepairExpiredCommittedBatchReplayKey
 
+  describe("committed initial Delta replay") {
+    val runtime = StreamingRuntimeOptions.parse(Map("trigger" -> "availableNow"))
+
+    it("replays the creation log only for the first completed snapshot and reads later appends exactly once") {
+      val source = "strreplay_initial_source"
+      val target = "strreplay_initial_target"
+      spark
+        .sql(
+          s"CREATE TABLE $source USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT * FROM VALUES (1), (1), (NULL) t(id)"
+        )
+        .collect()
+      val ddl = s"CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow') AS SELECT id FROM STREAM $source"
+      val checkpoint = createStreamingSqlToCompletion(ddl).status.checkpointLocation
+      val before     = checkpointText(checkpoint, "offsets/0")
+      val input      = spark.readStream.format("delta").table(source)
+      def resume(df: org.apache.spark.sql.DataFrame) =
+        StreamingCommittedReplayRepair.resumeFrame(df, runtime, checkpoint)
+      assert(resume(input) eq input)
+      insertRows(source, "(2), (NULL), (1)")
+      insertRows(source, "(3), (3)")
+      val other = "strreplay_other"
+      spark.sql(s"CREATE TABLE $other USING DELTA AS SELECT 1 id").collect()
+      insertRows(other, "(12)")
+      val differentTable = spark.readStream.format("delta").table(other)
+      assert(resume(differentTable) eq differentTable)
+      val plan = resume(input).queryExecution.analyzed
+      StreamingPlanCompatibility
+        .extract(plan.collectLeaves().head)
+        .collect { case r: CompatibleV1StreamingRelation =>
+          r.dataSource.options.get("startingVersion")
+        }
+        .flatten shouldBe Some("0")
+      val explicit = spark.readStream.format("delta").option("startingVersion", 1L).table(source)
+      val limited  = spark.readStream.format("delta").option("maxFilesPerTrigger", 1L).table(source)
+      assert(resume(limited) eq limited)
+      val stateful = input.dropDuplicates("id")
+      assert(resume(explicit) eq explicit)
+      assert(resume(stateful) eq stateful)
+      checkpointText(checkpoint, "offsets/0") shouldBe before
+      createStreamingSqlToCompletion(ddl)
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+      insertRows(source, "(1), (3)")
+      assert(resume(input) eq input)
+      createStreamingSqlToCompletion(ddl)
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
+    it("keeps an uncommitted first batch on the original source") {
+      val source = "strreplay_missing_commit"
+      spark.sql(s"CREATE TABLE $source USING DELTA AS SELECT 1 id").collect()
+      val ddl =
+        s"CREATE STREAMING TABLE strreplay_missing_target OPTIONS ('trigger' = 'availableNow') AS SELECT id FROM STREAM $source"
+      val checkpoint = createStreamingSqlToCompletion(ddl).status.checkpointLocation
+      val commit     = new Path(checkpoint, "commits/0")
+      val fs         = commit.getFileSystem(spark.sessionState.newHadoopConf())
+      insertRows(source, "(2)")
+      assert(fs.delete(commit, false))
+      val frame = spark.readStream.format("delta").table(source)
+      assert(StreamingCommittedReplayRepair.resumeFrame(frame, runtime, checkpoint) eq frame)
+      createStreamingSqlToCompletion(ddl)
+      assertFramesBagEqual(spark.table("strreplay_missing_target"), spark.table(source))
+    }
+
+    it("rejects partial, initial-snapshot and non-creation offsets") {
+      def id(version: Long, index: Long, initial: Boolean) = StreamingCommittedReplayRepair.firstSnapshotId(
+        s"""{"sourceVersion":1,"reservoirId":"tbl","reservoirVersion":$version,"index":$index,"isStartingVersion":$initial}"""
+      )
+      id(1L, -1L, false) shouldBe Some("tbl")
+      id(1L, 0L, false) shouldBe None
+      id(1L, -20L, false) shouldBe None
+      id(1L, -1L, true) shouldBe None
+      id(2L, -1L, false) shouldBe None
+    }
+  }
+
   describe("expired committed-batch replay") {
     it("recovers a three-source UNION ALL without duplicates and consumes retained new data") {
       val sources     = Seq("strreplay_union_a", "strreplay_union_b", "strreplay_union_c")

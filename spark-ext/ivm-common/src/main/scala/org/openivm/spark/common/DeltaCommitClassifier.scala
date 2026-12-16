@@ -42,8 +42,10 @@ object DeltaCommitClassifier {
     version
   }
 
-  def classify(spark: SparkSession, tableNameOrPath: String, lastConsumedVersion: Long): BatchVerdict = {
-    val deltaLog = deltaLogFor(spark, tableNameOrPath)
+  def classify(spark: SparkSession, tableNameOrPath: String, lastConsumedVersion: Long): BatchVerdict =
+    classify(deltaLogFor(spark, tableNameOrPath), lastConsumedVersion)
+
+  private[spark] def classify(deltaLog: DeltaLog, lastConsumedVersion: Long): BatchVerdict = {
     val snapshot = deltaLog.update()
     val latest   = snapshot.version
     if (lastConsumedVersion >= latest) Noop

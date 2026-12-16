@@ -18,6 +18,15 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
   val StoredWinnersEnabledKey  = "spark.openivm.refresh.maxByStoredWinners.enabled"
   val KeyedRecomputeEnabledKey = "spark.openivm.refresh.maxByKeyedRecompute.enabled"
 
+  sealed trait WinnerWrite
+  case object Unchanged                               extends WinnerWrite
+  case object Append                                  extends WinnerWrite
+  case object Merge                                   extends WinnerWrite
+  final case class Replace(writers: Int, files: Long) extends WinnerWrite
+
+  final case class CheckedWinners(rows: DataFrame, write: WinnerWrite, release: () => Unit)
+  final case class WinnerCheck(replacement: Option[Replace], keep: CheckedWinners => Unit)
+
   def keyedRecompute(
       spark: SparkSession,
       sql: String,
@@ -26,7 +35,8 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       report: String => Unit = _ => (),
       saved: => Option[DataFrame] = None,
       onStoredWinners: Boolean => Unit = _ => (),
-      allowKeyedRecompute: Boolean = true
+      allowKeyedRecompute: Boolean = true,
+      checkWinners: => Option[WinnerCheck] = None
   ): Option[(DataFrame, DataFrame)] = try {
     new SharedMaxByAggregateRule(spark).keyedRecompute(
       spark.sql(sql),
@@ -34,7 +44,8 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       delta,
       saved,
       onStoredWinners,
-      allowKeyedRecompute
+      allowKeyedRecompute,
+      checkWinners
     ) match {
       case scala.util.Right(plan) =>
         report("applied")
@@ -48,6 +59,29 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
       logDebug("Retaining current-result diff for an unsupported keyed MAX_BY plan", error)
       report("analysis_error")
       None
+  }
+
+  /** Share the initial scan only when all optional winner branches read
+    * the same candidate set as the driving aggregate, or a subset of it.
+    */
+  def initial(rows: DataFrame): DataFrame = {
+    val spark = rows.sparkSession
+    val plan  = rows.queryExecution.analyzed
+    if (
+      !spark.sparkContext.getConf.getBoolean(KeyedRecomputeEnabledKey, false) ||
+      !plan.exists(_.expressions.exists(_.exists(_.isInstanceOf[MaxBy]))) || !stableQuery(plan)
+    ) rows
+    else
+      try {
+        new SharedMaxByAggregateRule(spark)
+          .initial(rows.queryExecution.optimizedPlan)
+          .map(StreamingDatasetAccess.ofRows(spark, _))
+          .getOrElse(rows)
+      } catch {
+        case NonFatal(e) =>
+          logDebug("Retaining independent aggregates on the initial load", e)
+          rows
+      }
   }
 
   private def stableQuery(plan: LogicalPlan): Boolean = {
@@ -173,13 +207,43 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
     }
   }
 
+  private def initial(plan: LogicalPlan): Option[LogicalPlan] = plan match {
+    case project: Project =>
+      val (base, others) = chain(project.child).getOrElse(return None)
+      if (others.isEmpty || !preservesScanFilters(base.input)) return None
+      val scan   = base.input.scan
+      val key    = base.input.expand(base.group)
+      val source = base.input.filters.reduceLeftOption(And).map(Filter(_, scan)).getOrElse(scan)
+      val group  = Alias(key, base.group.name)()
+      val values = (base +: others).map { branch =>
+        if (!preservesScanFilters(branch.input)) return None
+        val columns = partitionRebinding(base, branch, allowPrunedScans = true).toOption.getOrElse(return None)
+        def bound(e: Expression): Expression = rebindKey(branch.input.expand(e), columns)
+        val filters                          = branch.input.filters.map(rebindKey(_, columns))
+        if (!base.input.filters.forall(f => filters.exists(_.semanticEquals(f)))) return None
+        val predicates = filters.filterNot(f => base.input.filters.exists(_.semanticEquals(f))) ++
+          branch.value.filter.map(bound) ++
+          (if (branch eq base) Nil else Seq(IsNotNull(group.toAttribute)))
+        val agg = branch.value.copy(
+          aggregateFunction = bound(branch.value.aggregateFunction).asInstanceOf[MaxBy],
+          filter = predicates.reduceLeftOption(And)
+        )
+        branch.result.withNewChildren(Seq(agg)).asInstanceOf[Alias]
+      }
+      val left    = Alias(group.toAttribute, base.key.name)(exprId = base.key.exprId, qualifier = base.key.qualifier)
+      val grouped = Aggregate(Seq(group.toAttribute), left +: values, Project(scan.output :+ group, source))
+      Option(project.copy(child = grouped)).filter(p => p.references.subsetOf(grouped.outputSet) && p.resolved)
+    case _ => None
+  }
+
   private def keyedRecompute(
       query: DataFrame,
       source: DataFrame,
       delta: DataFrame,
       saved: => Option[DataFrame],
       onStoredWinners: Boolean => Unit,
-      allowKeyedRecompute: Boolean
+      allowKeyedRecompute: Boolean,
+      checkWinners: => Option[SharedMaxByAggregateRule.WinnerCheck]
   ): Either[String, (DataFrame, DataFrame)] = {
     if (!SharedMaxByAggregateRule.stableQuery(query.queryExecution.analyzed)) return scala.util.Left("unstable_query")
 
@@ -219,7 +283,16 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
             val append =
               try {
                 saved.flatMap(
-                  storedRecompute(project, branches, exposedKey.toAttribute, deltaPlan, affected, _, restrict)
+                  storedRecompute(
+                    project,
+                    branches,
+                    exposedKey.toAttribute,
+                    deltaPlan,
+                    affected,
+                    _,
+                    restrict,
+                    checkWinners
+                  )
                 )
               } catch {
                 case NonFatal(error) =>
@@ -268,7 +341,8 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       delta: LogicalPlan,
       affected: LogicalPlan,
       saved: DataFrame,
-      restrict: LogicalPlan => LogicalPlan
+      restrict: LogicalPlan => LogicalPlan,
+      checkWinners: => Option[SharedMaxByAggregateRule.WinnerCheck]
   ): Option[(DataFrame, DataFrame, Boolean)] = {
     val outputs = AttributeSet(branches.head.key.toAttribute +: branches.map(_.result.toAttribute))
     if (!project.references.subsetOf(outputs)) return None
@@ -325,6 +399,11 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
     val key      = Alias(group, base.key.name)(exprId = base.key.exprId, qualifier = base.key.qualifier)
     val grouped  = Aggregate(Seq(group), key +: definitions.map(_._1), delta)
     val incoming = project.copy(projectList = project.projectList ++ definitions.map(_._2), child = grouped)
+    // If optional rows can predate their first base row, absence from the
+    // stored result does not imply absence from every aggregate's history.
+    val mandatory = definitions.head._3
+    val verifyMissing = mandatory.incomingRank.nullable || base.value.filter.nonEmpty ||
+      !definitions.tail.forall(d => mandatory.covers(d._3))
     StoredMaxByAppend.repair(
       spark,
       StreamingDatasetAccess.ofRows(spark, incoming),
@@ -334,7 +413,9 @@ private[spark] class SharedMaxByAggregateRule(spark: SparkSession) extends Predi
       affected,
       delta,
       definitions.map(_._3),
-      restrict
+      verifyMissing,
+      restrict,
+      checkWinners
     )
   }
 
