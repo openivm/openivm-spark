@@ -635,18 +635,18 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       // the entire current group even if none of its lookups changed.
       // Keep indirect lookups distributed unless their semi joins and all
       // changed inputs fit in Spark's budget for one small scan.
-      val alternateKey = hasHiddenKey && !hidden.contains(targetKey)
+      val directAppend = appendFact && directLookup && !indirectLookup
       val snapshot =
         if (
           hasHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty &&
-          (alternateKey || (appendFact && directLookup && (!indirectLookup || boundedLookups)))
+          (directAppend || (boundedLookups && observed.tail.exists(active)))
         ) {
           val probed = StreamingDatasetAccess.ofRows(spark, rows)
           val all = (if (appendFact) {
                        val added = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
                        probed.union(added)
                      } else probed).toDF(targetKey.name)
-          val compact = if (indirectLookup) CompactCdfWrite.forLookupKeys(all) else Some(all)
+          val compact = if (directAppend) Some(all) else CompactCdfWrite.forLookupKeys(all)
           compact.map(_ -> StreamingDatasetAccess.ofRows(spark, plan))
         } else None
       Some(

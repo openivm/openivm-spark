@@ -206,6 +206,13 @@ class TypedLeftJoinCdfSpec extends IvmParitySpecBase("typed-left-join-cdf") with
       // Older Delta builds can omit the checksum. Never infer a small scan from missing statistics.
       repair should contain(if (measured) "left_join_group_replace" else "left_join_typed_keyed_replace")
 
+      // A fact update supplies both images directly. Do not append the
+      // positive rows a second time when a lookup also changes.
+      sql("UPDATE mixed_entries_src SET k='e' WHERE k='b'")
+      sql("DELETE FROM mixed_prices_src WHERE k='a'")
+      val moved = check()
+      moved should contain(if (measured) "left_join_group_replace" else "left_join_typed_keyed_replace")
+
       spark.conf.set(cost, "1")
       sql("INSERT INTO mixed_entries_src VALUES ('d',3), ('e',5)")
       sql("INSERT INTO mixed_prices_src VALUES ('c',0)")
