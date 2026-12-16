@@ -6,9 +6,103 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projection-affected-keys") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                               -> "true",
-    "spark.openivm.refresh.terminalCurrentDiffMerge.enabled"    -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+
+  it("joins just one UNION ALL arm when every other arm has a disqualifying literal") {
+    sql("CREATE TABLE inputs(id INT, v STRING) USING DELTA")
+    sql("CREATE TABLE matches(id INT, w STRING) USING DELTA")
+    sql("INSERT INTO inputs VALUES (1,'a'),(1,'a'),(2,'b'),(NULL,'c')")
+    sql("INSERT INTO matches VALUES (1,'x'),(1,NULL),(NULL,'z')")
+    val q = """SELECT a.*, b.w FROM (
+             | SELECT 'x' AS product, 'A' AS kind, id, v FROM inputs
+             | UNION ALL SELECT 'x', 'B', id, v FROM inputs
+             | UNION ALL SELECT CAST(NULL AS STRING), 'B', id, v FROM inputs
+             | UNION ALL SELECT 'y', 'B', id, v FROM inputs
+             |) a LEFT JOIN matches b ON a.id=b.id AND a.product=CAST('x' AS STRING) AND a.kind='B'""".stripMargin
+    def plan(query: String) = UnionKeyLookups.singleArm(spark.sql(query).queryExecution.analyzed)
+    val rewritten           = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan(q).get)
+    rewritten.collect().toSeq should contain theSameElementsAs spark.sql(q).collect().toSeq
+    plan(q.replace(" AND a.kind='B'", "")) shouldBe empty
+    plan(q.replace(" AND a.kind='B'", " OR a.kind='B'")) shouldBe empty
+    plan(q.replace("SELECT 'y'", "SELECT 'x'")) shouldBe empty
+  }
+
+  it("shares the ranked inputs of a grouped key union only when each lookup returns at most one row") {
+    sql("CREATE TABLE scores(id INT, region INT, ts INT, v STRING) USING DELTA")
+    sql("CREATE TABLE tiers(id INT, region INT, ts INT, v STRING) USING DELTA")
+    sql("INSERT INTO scores VALUES (1,1,1,'first'), (1,1,2,NULL), (2,1,1,'only'), (NULL,1,1,'hidden')")
+    sql("INSERT INTO tiers VALUES (1,1,1,'a'), (1,2,2,'b'), (NULL,1,2,'ignored')")
+    def ranked(table: String): String =
+      s"""SELECT id AS k, region AS r, v AS value FROM (
+         | SELECT id,region,v,ROW_NUMBER() OVER (PARTITION BY id,region ORDER BY ts DESC) AS rn FROM $table
+         |) ranked WHERE rn = 1""".stripMargin
+    val q = s"""WITH a AS (${ranked("scores")}), b AS (${ranked("tiers")}),
+        | labels AS (SELECT k,r FROM a UNION ALL SELECT k,r FROM b),
+        | keys AS (SELECT k AS x,r AS y FROM labels GROUP BY k,r)
+        | SELECT k.x, k.y, a.value AS score, b.value AS tier
+        | FROM keys k LEFT JOIN a ON a.k=k.x AND a.r=k.y LEFT JOIN b ON k.x=b.k AND k.y=b.r""".stripMargin
+    def plan(query: String) = UnionKeyLookups.ranked(spark.sql(query).queryExecution.analyzed)
+    def check(): Unit = {
+      val fused = org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan(q).get)
+      fused.collect().toSeq should contain theSameElementsAs spark.sql(q).collect().toSeq
+    }
+    check()
+    sql("UPDATE scores SET id=3 WHERE ts=2")
+    sql("DELETE FROM tiers WHERE region=1")
+    check()
+    plan(q.replace("rn = 1", "rn <= 2")) shouldBe None
+    plan(q.replace("PARTITION BY id,region", "PARTITION BY id,id")) shouldBe None
+    plan(q.replace("k.x=b.k", "k.x <=> b.k")) shouldBe None
+    plan(q.replace("k.y=b.r", "k.y=1")) shouldBe None
+    plan(q.replace("SELECT k,r FROM b", "SELECT k,r FROM a")) shouldBe None
+  }
+
+  it("joins a distinct key union to each locked input once and preserves its bag of matches") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE offers(k INT, tag STRING, v INT) USING DELTA")
+    sql("CREATE TABLE charges(k INT, amount INT) USING DELTA")
+    sql("INSERT INTO offers VALUES (1,'sale',1),(1,'sale',1),(NULL,'sale',2),(2,'regular',NULL)")
+    sql("INSERT INTO charges VALUES (1,9),(1,9),(NULL,4),(3,NULL)")
+    sql(s"CREATE MATERIALIZED VIEW offer_mv $policy AS SELECT * FROM offers")
+    sql(s"CREATE MATERIALIZED VIEW charge_mv $policy AS SELECT * FROM charges")
+    val keys = "SELECT k,tag FROM offer_mv UNION SELECT k,'sale' tag FROM charge_mv"
+    val q = s"""WITH ks AS ($keys), delivered AS (
+       | SELECT a.k, a.tag, COALESCE(o.v,0) v FROM ks a LEFT JOIN offer_mv o ON a.k=o.k AND a.tag=o.tag)
+       |SELECT a.*,b.amount FROM delivered a LEFT JOIN charge_mv b ON a.k=b.k AND a.tag='sale'""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW delivery $policy AS $q")
+    val downstream = "SELECT k, COUNT(*) n FROM delivery GROUP BY k"
+    sql(s"CREATE MATERIALIZED VIEW delivery_counts $policy AS $downstream")
+    def check(): Unit = {
+      refreshMv("offer_mv")
+      refreshMv("charge_mv")
+      refreshMv("delivery")
+      assertMvCorrect("delivery", q)
+      refreshMv("delivery_counts")
+      assertMvCorrect("delivery_counts", downstream)
+    }
+    sql("INSERT INTO offers VALUES (1,'sale',NULL),(1,'discount',7),(NULL,'sale',3)")
+    sql("INSERT INTO charges VALUES (1,NULL),(NULL,1),(3,NULL)")
+    check()
+    sql("DELETE FROM charges WHERE k=1")
+    sql("UPDATE offers SET k=4 WHERE k IS NULL")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("delivery") && r.stepName == "group_projection_lookup_union") shouldBe 2
+
+    val source = WindowRefreshSources.resolve(spark, Seq("default.offer_mv", "default.charge_mv")).get
+    def eligible(query: String): Boolean = {
+      val parsed =
+        org.apache.spark.sql.catalyst.optimizer.InlineCTE(alwaysInline = true)(spark.sql(query).queryExecution.analyzed)
+      UnionKeyLookups.rewrite(parsed, source).isDefined
+    }
+    eligible(q) shouldBe true
+    eligible(q.replace("a.k=b.k", "a.k <=> b.k")) shouldBe false
+    eligible(q.replace("a.tag='sale'", "a.tag='other'")) shouldBe false
+    eligible(q.replace(" AND a.tag=o.tag", "")) shouldBe false
+    eligible(q.replace(" UNION ", " UNION ALL ")) shouldBe false
+  }
 
   it("preserves duplicate rows and NULL keys when both fact and lookup rows change") {
     sql("CREATE TABLE repair_inventory(k INT, subscription INT, item STRING) USING DELTA")
@@ -45,6 +139,21 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     sql("UPDATE repair_subscription SET name = 'renamed' WHERE subscription = 10")
     refreshMv("repair_resources")
     RefreshProfileCatalog.scanAll(spark).exists(_.stepName == "group_projection_affected_keys") shouldBe true
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.stepName == "group_projection_key_count" && r.detail == "columns=1") shouldBe true
+    assertMvCorrect("repair_resources", query)
+    refreshMv("repair_counts")
+    assertMvCorrect("repair_counts", downstream)
+
+    // The lookup stays fixed. Repair both images of a key move without rewriting
+    // unrelated rows from the same subscription or losing duplicate inventory.
+    sql("UPDATE repair_billing SET k = 6 WHERE k = 1")
+    sql("INSERT INTO repair_inventory VALUES (NULL, 30, 'another'), (6, 10, 'new')")
+    refreshMv("repair_resources")
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("repair_resources"))
+    steps.exists(r => r.stepName == "group_projection_key_count" && r.detail == "columns=2") shouldBe true
+    steps.exists(_.stepName == "generate_refresh_sql.compile") shouldBe false
     assertMvCorrect("repair_resources", query)
     refreshMv("repair_counts")
     assertMvCorrect("repair_counts", downstream)

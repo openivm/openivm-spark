@@ -45,3 +45,7 @@ node_modules/
 .nx/
 .devcontainer/.container-id
 .devcontainer/.image-tag
+
+# Python bytecode.
+__pycache__/
+*.py[cod]

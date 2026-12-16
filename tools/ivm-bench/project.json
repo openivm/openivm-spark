@@ -1,0 +1,170 @@
+{
+  "name": "ivm-bench",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "projectType": "application",
+  "targets": {
+    "install": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": [
+        "{projectRoot}/requirements.txt"
+      ],
+      "outputs": [
+        "{workspaceRoot}/target/ivm-bench/python"
+      ],
+      "options": {
+        "command": "python3 -m pip install --quiet --disable-pip-version-check --no-deps --require-hashes --only-binary=:all: --upgrade --target target/ivm-bench/python -r tools/ivm-bench/requirements.txt"
+      }
+    },
+    "resolve": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench resolve",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
+    "measure": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench measure",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
+    "cleanup": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench cleanup",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
+    "report": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench report",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
+    "render": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench render",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
+    "publish-snapshot": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench publish-snapshot",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
+    "publish-images": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench publish-images",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
+    "comment": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench comment",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
+    "retention": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench retention",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
+    "run": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": [
+        "install"
+      ],
+      "options": {
+        "command": "python3 -m ivm_bench run",
+        "forwardAllArgs": true,
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    }
+  }
+}

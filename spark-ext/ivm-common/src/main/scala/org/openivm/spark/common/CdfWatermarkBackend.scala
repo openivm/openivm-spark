@@ -14,6 +14,7 @@ private[common] trait CdfWatermarkBackend {
   def putAll(spark: SparkSession, viewName: String, versionsBySource: Map[String, Long]): Unit
   def removeForBaseTable(spark: SparkSession, baseTable: String): Unit
   def removeForView(spark: SparkSession, viewName: String): Unit
+  def removeSources(spark: SparkSession, viewName: String, sources: Seq[String]): Unit
 }
 
 private[common] object CdfWatermarkBackend {
@@ -125,4 +126,7 @@ private[common] object GroupCommitDeltaCdfWatermarkBackend extends CdfWatermarkB
     Delegate.removeForBaseTable(spark, baseTable)
 
   override def removeForView(spark: SparkSession, viewName: String): Unit = Delegate.removeForView(spark, viewName)
+
+  override def removeSources(spark: SparkSession, viewName: String, sources: Seq[String]): Unit =
+    Delegate.removeSources(spark, viewName, sources)
 }

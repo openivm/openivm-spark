@@ -52,13 +52,17 @@ private[commands] object MvDeterminism {
     s"${expression.prettyName} ($sql)"
   }
 
+  /** Whether `expression` reads the clock or the session time zone. */
+  def isTimeDependent(expression: Expression): Boolean =
+    TimeDependentExpressions.contains(expression.getClass.getSimpleName)
+
   private def introducesVariance(expression: Expression): Boolean =
     expression match {
       case _: SubqueryExpression                                                                          => false
       case _: WindowFunction                                                                              => false
       case aggregate: AggregateFunction if aggregate.getClass.getName.startsWith(BuiltInAggregatePackage) => false
       case _: Nondeterministic                                                                            => true
-      case other if TimeDependentExpressions.contains(other.getClass.getSimpleName)                       => true
+      case other if isTimeDependent(other)                                                                => true
       case other => !other.deterministic && other.children.forall(_.deterministic)
     }
 }

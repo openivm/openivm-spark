@@ -166,6 +166,19 @@ private[common] object RocksDbCdfWatermarkBackend extends CdfWatermarkBackend {
     }
   }
 
+  def removeSources(spark: SparkSession, viewName: String, sources: Seq[String]): Unit =
+    if (sources.nonEmpty) {
+      if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.perMvDbPath(spark, viewName))) {
+        val db = openMvDb(spark, viewName)
+        db.withBatch(batch => sources.foreach(s => OpenIvmRocksDBBatchOps.delete(db, batch, Cf, sourceKey(s))))
+      }
+      openLegacyIndexDb(spark).foreach { db =>
+        db.withBatch { batch =>
+          sources.foreach(s => OpenIvmRocksDBBatchOps.delete(db, batch, LegacyCf, legacyKey(viewName, s)))
+        }
+      }
+    }
+
   def removeForView(spark: SparkSession, viewName: String): Unit = {
     val path = OpenIvmStatePaths.perMvDbPath(spark, viewName)
     if (OpenIvmStatePaths.isExistingDb(path)) {
@@ -212,4 +225,8 @@ object CdfWatermarkCatalog {
 
   def removeForView(spark: SparkSession, viewName: String): Unit =
     backend(spark).removeForView(spark, viewName)
+
+  /** Forget the consumed versions of `sources` for one view, so its metadata versions apply. */
+  def removeSources(spark: SparkSession, viewName: String, sources: Seq[String]): Unit =
+    backend(spark).removeSources(spark, viewName, sources)
 }
