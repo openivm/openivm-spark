@@ -139,6 +139,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         def groupedWindow(a: LogicalPlan): Boolean =
           a.exists(_.isInstanceOf[Join]) && a.exists(_.isInstanceOf[Window]) && a.exists(_.isInstanceOf[Aggregate])
         Try(InlineCTE(alwaysInline = true)(plan)).toOption.flatMap {
+          case p if p.exists {
+                case Join(_, _, Inner, Some(_: RLike), _) => true
+                case _                                    => false
+              } =>
+            build(spark, p, sources, now, staticKeys = true)
           case u: Union if u.children.forall(groupedWindow) =>
             build(spark, u, sources, now, staticKeys = true)
           case _ => None

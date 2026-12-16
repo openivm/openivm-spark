@@ -82,6 +82,39 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     }
   }
 
+  it("finds old and new pattern matches and hash-key exclusions before ranking") {
+    sql("CREATE TABLE listed(k BIGINT, uri STRING) USING DELTA")
+    sql("CREATE TABLE paths(uri STRING) USING DELTA")
+    sql("CREATE TABLE patterns(pattern STRING, priority INT) USING DELTA")
+    sql("INSERT INTO listed SELECT xxhash64('a'), 'manual'")
+    sql("INSERT INTO paths VALUES ('a'),('b'),('c')")
+    sql("INSERT INTO patterns VALUES ('^a',1), ('^b', 2), ('^manual',3)")
+    val query = """WITH items AS (
+        | SELECT k,uri FROM listed
+        | UNION ALL
+        | SELECT xxhash64(uri) AS k, uri FROM paths p
+        | WHERE NOT EXISTS (SELECT 1 FROM listed l WHERE l.k=xxhash64(p.uri))
+        |), ranked AS (
+        | SELECT i.k,i.uri,p.priority,row_number() OVER (PARTITION BY i.k ORDER BY p.priority) AS rn
+        | FROM items i JOIN patterns p ON i.uri RLIKE p.pattern
+        |)
+        | SELECT k, uri, priority FROM ranked WHERE rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW matched_paths REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val name = spark.sessionState.sqlParser.parseTableIdentifier("matched_paths")
+    MvCatalog.lookup(spark, name).get.properties.contains(ClockedCdf.Property) shouldBe true
+    def check(): Unit = {
+      refreshMv("matched_paths")
+      assertMvCorrect("matched_paths", query)
+    }
+    sql("UPDATE patterns SET pattern='^c' WHERE priority=2")
+    check()
+    sql("DELETE FROM listed WHERE uri='manual'")
+    check()
+    sql("INSERT INTO patterns VALUES ('^a',0)")
+    sql("UPDATE paths SET uri='x' WHERE uri='c'")
+    check()
+  }
+
   it("reranks the full partition of a projected freshness flag across date boundaries") {
     sql("CREATE TABLE offers(region STRING, item INT, observed DATE, score INT) USING DELTA")
     sql("""INSERT INTO offers VALUES

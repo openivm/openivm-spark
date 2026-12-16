@@ -15,6 +15,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Expression,
   GetStructField,
   Literal,
+  RLike,
   Md5,
   Sha2,
   Stack,
@@ -93,7 +94,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         joinKey: Expression,
         output: Expression,
         includeImages: Boolean = false,
-        nullSafe: Boolean = true,
+        matches: (Expression, Expression) => Expression = EqualNullSafe.apply,
         previous: Option[Lookup] = None
     )
     final case class Arm(
@@ -323,13 +324,28 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           require(j.left.outputSet.contains(l) && j.right.outputSet.contains(r))
           require(equiKeys(j, j.right).exists { case (x, y, _) => x.semanticEquals(l) && y.semanticEquals(r) })
           trace(j.left, l) ++ trace(j.right, r)
+        case Join(left, right, Inner, Some(RLike(text: Attribute, pattern: Attribute)), _)
+            if bindCalendar.nonEmpty && left.outputSet.contains(text) && right.outputSet.contains(pattern) &&
+              sourceOf(right).nonEmpty && key.references.nonEmpty && key.references.subsetOf(left.outputSet) =>
+          // A changed pattern affects all matching owners, including losers
+          // below a rank filter. Missing old owners are covered by their own trace.
+          val byPattern = Lookup(left, text, key, matches = RLike.apply)
+          trace(left, key) ++ trace(right, pattern).map(_.copy(lookup = Some(byPattern)))
         case j: Join if j.joinType == LeftAnti && bindCalendar.nonEmpty =>
           // Every candidate match of a conjunctive anti join shares the
           // preserved equality key, even when other predicates reject it.
           val pairs    = equiKeys(j, j.right).filter(pair => j.left.outputSet.contains(pair._1))
           val bindings = AttributeMap(pairs.map { case (a, b, _) => a -> b })
-          require(key.references.nonEmpty && key.references.forall(bindings.contains))
-          trace(j.left, key) ++ trace(j.right, key.transformUp { case a: Attribute => bindings(a) })
+          require(key.references.nonEmpty)
+          val foreign = equalities(j, j.right)
+            .collectFirst {
+              case (e, right, _) if key.semanticEquals(e) => right
+            }
+            .getOrElse {
+              require(key.references.forall(bindings.contains))
+              key.transformUp { case a: Attribute => bindings(a) }
+            }
+          trace(j.left, key) ++ trace(j.right, foreign)
         case j: Join if j.joinType == LeftAnti && upstream.keySet == sources.toSet =>
           val own           = trace(j.left, key)
           val (id, foreign) = WindowActiveKeys.antiJoinEquality(j).get
@@ -394,7 +410,9 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
                 }
               trace(other, foreign).map { arm =>
                 require(windowSlice || arm.lookup.isEmpty)
-                arm.copy(lookup = Some(lookup.copy(nullSafe = nullSafe, previous = arm.lookup)))
+                val matches: (Expression, Expression) => Expression =
+                  if (nullSafe) EqualNullSafe.apply else EqualTo.apply
+                arm.copy(lookup = Some(lookup.copy(matches = matches, previous = arm.lookup)))
               }
             }
             if (reverse) opposite ++ own else own ++ opposite
@@ -528,10 +546,10 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       val projected = Project(keys, delta)
       def owners(step: Option[Lookup]): LogicalPlan = step match {
         case None => projected
-        case Some(Lookup(owner, id, key, includeImages, nullSafe, previous)) =>
+        case Some(Lookup(owner, id, key, includeImages, matches, previous)) =>
           val foreignKeys = owners(previous)
           val changed     = foreignKeys.output.head
-          val condition   = if (nullSafe) EqualNullSafe(id, changed) else EqualTo(id, changed)
+          val condition   = matches(id, changed)
           val matched     = Join(pin(owner), foreignKeys, LeftSemi, Some(condition), JoinHint.NONE)
           val name        = proofs.head._1.name
           val currentKeys = Project(Seq(Alias(key, name)()), matched)
