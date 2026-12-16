@@ -52,6 +52,26 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
   }
 
+  it("groups a small nested pivot through a view only when every level is exact") {
+    sql("CREATE TABLE offers(k INT, tier STRING, v INT) USING DELTA")
+    sql("INSERT INTO offers VALUES (1,'a',1),(1,'a',2),(1,'b',4),(NULL,'b',NULL)")
+    sql("CREATE VIEW offer_input AS SELECT * FROM offers")
+    val measured = DeltaTableVersion.deltaLogOption(spark, "offers").get.update().checksumOpt.isDefined
+    def pivot(inner: String, outer: String) =
+      s"SELECT k, $outer AS result FROM (SELECT k, tier, $inner AS x FROM offer_input GROUP BY k,tier) g GROUP BY k"
+    val query             = pivot("max(v)", "min(x)")
+    var labels            = List.empty[String]
+    def hinted(q: String) = CompactCdfWrite(sql(q), Some((label, _) => labels = label :: labels))(_ => ())
+    val output            = hinted(query)
+    labels shouldBe (if (measured) List("coalesced_group_extrema") else Nil)
+    output.collect().toSeq should contain theSameElementsAs sql(query).collect().toSeq
+    labels = Nil
+    hinted(pivot("first(v)", "max(x)"))
+    hinted(pivot("min(v)", "sum(x)"))
+    hinted(pivot("max(cast(v as double))", "count(x)"))
+    labels shouldBe empty
+  }
+
   it("coalesces small owner probes while preserving NULL keys and both change images") {
     sql("CREATE TABLE probe_owners(k INT, v INT) USING DELTA")
     sql("INSERT INTO probe_owners VALUES (1,9),(1,3),(2,5),(NULL,4),(3,7)")

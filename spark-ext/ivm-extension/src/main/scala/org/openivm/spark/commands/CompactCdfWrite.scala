@@ -34,6 +34,20 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     case _ => None
   }
 
+  // Regroup only exact, order-independent functions. A group can neither
+  // multiply its inputs nor introduce a global row for an empty input.
+  private def exactGroup(a: Aggregate): Boolean =
+    a.groupingExpressions.nonEmpty && bounded(a) &&
+      a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
+      !a.aggregateExpressions.exists(_.exists {
+        case e: AggregateExpression =>
+          e.aggregateFunction match {
+            case _: Count | _: Min | _: Max => !CdfNetChangeGrouping.lossless(e.dataType)
+            case _                          => true
+          }
+        case _ => false
+      })
+
   // Count every occurrence in a UNION ALL, including repeated feeds.
   private def compactBytes(rows: DataFrame, keyProbe: Boolean): Option[Long] = {
     val spark = rows.sparkSession
@@ -44,19 +58,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       input.exists {
         case v: View if v.isTempView || keyProbe => false
         case _: Distinct if keyProbe             => false
-        case a: Aggregate if keyProbe            =>
-          // A grouped owner lookup cannot expand its input. Only regroup
-          // order-independent values with an exact Spark representation.
-          a.groupingExpressions.isEmpty || !bounded(a) ||
-          !a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) ||
-          a.aggregateExpressions.exists(_.exists {
-            case e: AggregateExpression =>
-              e.aggregateFunction match {
-                case _: Count | _: Min | _: Max => !CdfNetChangeGrouping.lossless(e.dataType)
-                case _                          => true
-              }
-            case _ => false
-          })
+        case a: Aggregate if keyProbe            => !exactGroup(a)
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
@@ -159,19 +161,19 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
       .save(path)
 
-  // A grouped UNION can implement DISTINCT over the physical columns before
-  // a lossy public projection. Keep every comparison on those same columns.
-  // Never reorder an aggregate function, a window or a join here.
-  private def compactDistinct(plan: LogicalPlan): Option[LogicalPlan] = {
+  // Keep the entire grouping tree local only when the byte budget covers
+  // all inputs and every level is exact. A projected DISTINCT still groups
+  // by the original physical columns, before any lossy public projection.
+  private def compactGroups(plan: LogicalPlan): Option[(String, LogicalPlan)] = {
     if (plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join])) return None
-    plan.collect { case a: Aggregate => a } match {
-      case Seq(group)
-          if group.groupingExpressions.nonEmpty && group.child.exists(_.isInstanceOf[Union]) &&
-            group.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
-            !group.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression])) =>
-        Some(plan.transformUp { case a: Aggregate => a.copy(child = Repartition(1, shuffle = false, a.child)) })
-      case _ => None
-    }
+    val groups = plan.collect { case a: Aggregate => a }
+    if (groups.isEmpty || !groups.forall(exactGroup)) return None
+    val label =
+      if (groups.exists(_.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression]))))
+        "coalesced_group_extrema"
+      else if (groups.size == 1 && groups.head.child.exists(_.isInstanceOf[Union])) "coalesced_union_distinct"
+      else return None
+    Some(label -> plan.transformUp { case a: Aggregate => a.copy(child = Repartition(1, shuffle = false, a.child)) })
   }
 
   // ROW_NUMBER predicates in LEFT JOIN ... ON restrict only the lookup.
@@ -286,11 +288,13 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       val grouped = compact.filter(_ => writers == 1).flatMap { record =>
         val local =
           if (ranked)
-            Some(root.transformUp { case w: Window => w.copy(child = Repartition(1, shuffle = false, w.child)) })
-          else compactDistinct(root)
-        local.map { input =>
+            Some("coalesced_window_rank" -> root.transformUp { case w: Window =>
+              w.copy(child = Repartition(1, shuffle = false, w.child))
+            })
+          else compactGroups(root)
+        local.map { case (label, input) =>
           val result = StreamingDatasetAccess.ofRows(spark, input)
-          record(if (ranked) "coalesced_window_rank" else "coalesced_union_distinct", bytes.toLong)
+          record(label, bytes.toLong)
           result
         }
       }
@@ -314,7 +318,8 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   }
 
   private def bounded(n: LogicalPlan): Boolean = n match {
-    case _: Project | _: Filter | _: Window | _: Aggregate | _: SubqueryAlias | _: Union | _: LogicalRelation =>
+    case _: Project | _: Filter | _: Window | _: Aggregate | _: SubqueryAlias | _: Union | _: LogicalRelation |
+        _: View =>
       n.expressions.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e))
     // Only join two ranked sides on all of their partition keys. General
     // many-to-many joins can expand even when both inputs are tiny.
