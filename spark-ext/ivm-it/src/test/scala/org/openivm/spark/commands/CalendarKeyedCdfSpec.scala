@@ -740,4 +740,63 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     check()
     checkNextDay("daily_cells", query, "ranked_aggregate_spine")
   }
+
+  it("limits clock repairs to the changed reporting periods and follows cross-period candidates") {
+    val mv = "timeline_result"
+    sql("CREATE TABLE moments(subject STRING, day INT, stamp TIMESTAMP, metric INT, code INT) USING DELTA")
+    sql("CREATE TABLE timeline_tags(category INT, bonus INT) USING DELTA")
+    sql(
+      "INSERT INTO moments VALUES ('a',20200101,TIMESTAMP '2020-01-01',2,1),('b',20200102,TIMESTAMP '2020-01-02',4,2),('a',20200103,TIMESTAMP '2020-01-03',40,1),(NULL,20200101,TIMESTAMP '2020-01-01',4,1)"
+    )
+    sql("INSERT INTO timeline_tags VALUES(1,1),(2,2)")
+    val q = """WITH ticks AS (
+     | SELECT day, MAX(stamp) stamp FROM moments GROUP BY day
+     |), reading AS (SELECT current_timestamp() AS ts), bounds AS (
+     | SELECT t.day AS ref, to_date(cast(t.day as string),'yyyyMMdd') AS d, t.stamp,
+     | CASE WHEN t.day=MAX(t.day) OVER () THEN r.ts ELSE t.stamp END AS checked
+     | FROM ticks t CROSS JOIN reading r
+     |), observed AS (
+     | SELECT m.subject, b.ref, max(m.metric) value, max(v.bonus) bonus
+     | FROM moments m CROSS JOIN bounds b LEFT JOIN timeline_tags v ON m.code=v.category
+     | WHERE m.day<=b.ref GROUP BY m.subject,b.ref
+     |), candidates AS (
+     | SELECT DISTINCT subject,value + ref AS label FROM observed WHERE value>=3
+     |), support AS (
+     | SELECT subject, count(*) cnt FROM candidates GROUP BY subject
+     |), detail AS (
+     | SELECT subject,ref,bonus,value,rank() OVER (PARTITION BY subject,ref ORDER BY value DESC) r
+     | FROM observed
+     |)
+     |SELECT o.subject,b.d,o.value,o.bonus,s.cnt,year(b.checked) y,o.r
+     |FROM detail o JOIN bounds b ON o.ref=b.ref
+     |LEFT JOIN support s ON o.subject <=> s.subject""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    def recognized(query: String) = CalendarHistory
+      .plan(spark, sql(query).queryExecution.analyzed, meta.sourceTables, java.time.Instant.now())
+      .isDefined
+    recognized(q) shouldBe true
+    recognized(q.replace("PARTITION BY subject,ref", "PARTITION BY subject")) shouldBe false
+    recognized(q.replace("o.ref=b.ref", "o.ref>=b.ref")) shouldBe false
+    recognized(q.replace("year(b.checked)", "year(current_timestamp())")) shouldBe false
+
+    def check(dml: String): Unit = {
+      sql(dml)
+      refreshMv(mv)
+      assertMvCorrect(mv, q)
+    }
+    // A new period changes the number of candidates even for unchanged subjects.
+    check("INSERT INTO moments VALUES ('a',20200104,TIMESTAMP '2020-01-04',50,1)")
+    check("DELETE FROM moments WHERE day=20200104")
+    check("UPDATE timeline_tags SET bonus=51 WHERE category=1")
+    check("UPDATE moments SET subject='a' WHERE subject='b'")
+    val before = mvDataVersion(mv)
+    checkNextDay(mv, q, "clocked_group_period", days = 370)
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1)
+      .load(mvDataLocation(mv))
+    feed.select("d").distinct().collect().map(_.getDate(0).toString).toSeq shouldBe Seq("2020-01-03")
+  }
 }
