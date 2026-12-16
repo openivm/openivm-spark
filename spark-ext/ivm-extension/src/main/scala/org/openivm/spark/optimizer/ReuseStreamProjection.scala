@@ -1,9 +1,21 @@
 package org.openivm.spark.optimizer
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.catalyst.expressions.{Alias, Expression, Literal, Lower, RegExpReplace, SubqueryExpression}
+import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  CaseWhen,
+  Expression,
+  IsNull,
+  Literal,
+  Lower,
+  NamedExpression,
+  RegExpReplace,
+  SubqueryExpression,
+  XxHash64
+}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StringType
 import org.openivm.spark.common.FeatureGate
 
@@ -18,7 +30,9 @@ final class ReuseStreamProjection(session: SparkSession) extends Rule[LogicalPla
       plan
         .transformDown {
           case p: Project if p.isStreaming =>
-            p.transformExpressionsDown { case outer @ RegExpReplace(inner: RegExpReplace, _, _, _) =>
+            val shared =
+              if (session.sessionState.conf.getConf(SQLConf.COLLAPSE_PROJECT_ALWAYS_INLINE)) p else shareGuard(p)
+            shared.transformExpressionsDown { case outer @ RegExpReplace(inner: RegExpReplace, _, _, _) =>
               foldDelimiter(inner, outer)
             }
         }
@@ -35,6 +49,31 @@ final class ReuseStreamProjection(session: SparkSession) extends Rule[LogicalPla
               case e @ (_: RegExpReplace | _: Lower) if available.contains(e) => available(e)
             }
         }
+
+  // CASE tests its first condition for every row. Share only a value already
+  // needed by that null test, never a computation local to just one branch.
+  private def shareGuard(p: Project): Project = {
+    def guarded(e: Expression): Option[CaseWhen] = e match {
+      case XxHash64(Seq(child), _) => guarded(child)
+      case CaseWhen(Seq((IsNull(value: CaseWhen), _)), Some(other))
+          if value.dataType == StringType && value.deterministic && value.references.nonEmpty &&
+            value.references.subsetOf(p.child.outputSet) && value.exists(_.isInstanceOf[RegExpReplace]) &&
+            !value.exists(_.isInstanceOf[SubqueryExpression]) && other.exists(_ == value) =>
+        Some(value)
+      case _ => None
+    }
+
+    val inputs = p.projectList.collect { case Alias(e, _) => e }.flatMap(guarded).distinct
+    if (inputs.isEmpty) p
+    else {
+      val aliases = inputs.zipWithIndex.map { case (e, i) => Alias(e, s"_normalized_$i")() }
+      val refs    = inputs.zip(aliases.map(_.toAttribute)).toMap
+      val columns = p.projectList.map(_.transformDown {
+        case e: CaseWhen if refs.contains(e) => refs(e)
+      }.asInstanceOf[NamedExpression])
+      p.copy(projectList = columns, child = Project(p.child.output ++ aliases, p.child))
+    }
+  }
 
   // Collapsing runs of a literal and then dropping the final delimiter
   // removes exactly the characters followed by another copy or the end.
