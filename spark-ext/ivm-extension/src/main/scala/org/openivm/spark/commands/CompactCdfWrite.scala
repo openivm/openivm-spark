@@ -25,6 +25,8 @@ import org.apache.spark.sql.internal.SQLConf
 
 import org.openivm.spark.common.{ChangeFeedStatistics, DeltaCommitClassifier, DeltaTableVersion, MvMetadata}
 
+import org.openivm.spark.optimizer.SharedMaxByAggregateRule.Replace
+
 import scala.util.control.NonFatal
 
 /** Keep small, shuffled MV writes from creating a file per reducer. Budget
@@ -53,7 +55,12 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       })
 
   // Count every occurrence in a UNION ALL, including repeated feeds.
-  private def compactBytes(rows: DataFrame, keyProbe: Boolean, membership: Boolean = false): Option[Long] = {
+  private def compactBytes(
+      rows: DataFrame,
+      keyProbe: Boolean,
+      membership: Boolean = false,
+      budget: Option[Long] = None
+  ): Option[Long] = {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return None
@@ -76,7 +83,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val bytes = leaves.foldLeft(BigInt(0)) { (sum, leaf) =>
       sum + feedBytes(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return None)
     }
-    if (bytes > math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)) None
+    if (bytes > math.min(budget.getOrElse(conf.filesOpenCostInBytes), conf.filesMaxPartitionBytes)) None
     else Some(bytes.toLong)
   }
 
@@ -114,40 +121,55 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   } catch { case NonFatal(_) => None }
 
-  private def smallTarget(
-      input: DataFrame,
-      meta: MvMetadata,
-      inputBytes: Long,
-      eligible: => Boolean,
-      winners: Boolean = false
-  ): Option[DataFrame] = {
-    val spark = input.sparkSession
-    val conf  = spark.sessionState.conf
-    // One row per key on each side bounds the size of the winner join.
-    val limit  = if (winners) conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES) else conf.filesOpenCostInBytes
-    val budget = math.min(limit, conf.filesMaxPartitionBytes)
+  private def targetSize(input: DataFrame, meta: MvMetadata): Option[(Long, Long)] =
     for {
-      log <- DeltaTableVersion.deltaLogOption(spark, meta.location)
+      log <- DeltaTableVersion.deltaLogOption(input.sparkSession, meta.location)
       head = log.update()
       if head.version == meta.lastVersion && meta.properties
         .get(MvMetadata.TargetDeltaTableIdKey)
         .contains(head.metadata.id)
       crc <- head.checksumOpt
-      if crc.tableSizeBytes >= 0L && crc.tableSizeBytes <= budget - inputBytes && eligible
-    } yield StatementClockProjection.previousRows(spark, meta)
+      if crc.tableSizeBytes >= 0L && crc.numFiles >= 0L
+    } yield (crc.tableSizeBytes, crc.numFiles)
+
+  private def smallTarget(
+      input: DataFrame,
+      meta: MvMetadata,
+      inputBytes: Long,
+      eligible: => Boolean
+  ): Option[DataFrame] = {
+    val conf   = input.sparkSession.sessionState.conf
+    val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+    targetSize(input, meta)
+      .filter { case (bytes, _) => bytes <= budget - inputBytes && eligible }
+      .map(_ => StatementClockProjection.previousRows(input.sparkSession, meta))
   }
 
   // Whole-result folds require a terminal view and bound both the old
   // snapshot and the change scans. Bucket repairs may have consumers.
-  def priorState(
-      delta: DataFrame,
-      meta: MvMetadata,
-      eligible: => Boolean,
-      winners: Boolean = false
-  ): Option[DataFrame] = try {
+  def priorState(delta: DataFrame, meta: MvMetadata, eligible: => Boolean): Option[DataFrame] = try {
     compactBytes(delta, keyProbe = false)
-      .flatMap(bytes => smallTarget(delta, meta, bytes, eligible, winners))
+      .flatMap(bytes => smallTarget(delta, meta, bytes, eligible))
       .map(old => LockedDeltaScan.pinned(old, meta.lastVersion))
+  } catch { case NonFatal(_) => None }
+
+  /** One winner per key bounds this join. Keep at most one wave of writers
+    * at Spark's advisory size, and retain the shuffle above one partition.
+    * Only terminal results can carry unchanged keys into the next snapshot.
+    */
+  def winnerState(delta: DataFrame, meta: MvMetadata, terminal: => Boolean): Option[(DataFrame, Replace)] = try {
+    val spark  = delta.sparkSession
+    val conf   = spark.sessionState.conf
+    val budget = math.min(conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES), conf.filesMaxPartitionBytes)
+    val slots  = math.min(conf.numShufflePartitions, spark.sparkContext.defaultParallelism)
+    for {
+      changes        <- compactBytes(delta, keyProbe = false, budget = Some(budget)) if budget > 0L
+      (bytes, files) <- targetSize(delta, meta)
+      total = BigInt(bytes) + changes
+      if total <= BigInt(budget) * slots && terminal
+      writers = ((total + budget - 1) / budget).max(1).toInt
+      old     = StatementClockProjection.previousRows(spark, meta)
+    } yield LockedDeltaScan.pinned(old, meta.lastVersion) -> Replace(writers, files)
   } catch { case NonFatal(_) => None }
 
   // An insert-only feed can still replace a ranked winner. Only omit the
@@ -164,9 +186,9 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   } catch { case NonFatal(_) => false }
 
-  def publish(rows: DataFrame, path: String, filter: String = "true"): Unit =
+  def publish(rows: DataFrame, path: String, filter: String = "true", writers: Int = 1): Unit =
     rows
-      .coalesce(1)
+      .coalesce(writers)
       .write
       .format("delta")
       .mode("overwrite")

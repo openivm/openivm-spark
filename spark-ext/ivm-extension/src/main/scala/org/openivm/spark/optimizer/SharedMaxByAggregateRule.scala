@@ -19,13 +19,13 @@ private[spark] object SharedMaxByAggregateRule extends Logging {
   val KeyedRecomputeEnabledKey = "spark.openivm.refresh.maxByKeyedRecompute.enabled"
 
   sealed trait WinnerWrite
-  case object Unchanged extends WinnerWrite
-  case object Append    extends WinnerWrite
-  case object Merge     extends WinnerWrite
-  case object Replace   extends WinnerWrite
+  case object Unchanged                               extends WinnerWrite
+  case object Append                                  extends WinnerWrite
+  case object Merge                                   extends WinnerWrite
+  final case class Replace(writers: Int, files: Long) extends WinnerWrite
 
   final case class CheckedWinners(rows: DataFrame, write: WinnerWrite, release: () => Unit)
-  final case class WinnerCheck(includeUntouched: Boolean, keep: CheckedWinners => Unit)
+  final case class WinnerCheck(replacement: Option[Replace], keep: CheckedWinners => Unit)
 
   def keyedRecompute(
       spark: SparkSession,

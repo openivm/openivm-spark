@@ -105,14 +105,16 @@ private[optimizer] object StoredMaxByAppend {
     def checkedWrite(check: SharedMaxByAggregateRule.WinnerCheck): Boolean = {
       val marker       = Alias(Literal.TrueLiteral, "__openivm_incoming_row")()
       val incomingRows = Project(additions.output :+ marker, additions)
-      val outer =
-        if (check.includeUntouched)
+      val outer = check.replacement match {
+        case Some(layout) if layout.writers == 1 =>
           joined.copy(
             left = Repartition(1, shuffle = false, incomingRows),
             right = Repartition(1, shuffle = false, joined.right),
             joinType = FullOuter
           )
-        else joined.copy(left = incomingRows)
+        case Some(_) => joined.copy(left = incomingRows, joinType = FullOuter)
+        case None    => joined.copy(left = incomingRows)
+      }
       val nullable = AttributeMap(outer.output.map(a => a -> a))
       val row = originalOutput.zip(replacement).map { case (a, change) =>
         val value = change match {
@@ -155,18 +157,36 @@ private[optimizer] object StoredMaxByAppend {
           Project(Seq(staged.output.last), staged) +:
             duplicateIncomingRanks.map(p => Project(Seq(Alias(Literal(Repair), "conflict")()), p))
         )
-        val max =
-          StreamingDatasetAccess.ofRows(spark, flags).queryExecution.toRdd.map(_.getInt(0)).fold(Unchanged)(math.max)
+        // Count replacements in the existing ambiguity check. For a distributed
+        // target, a sparse batch cannot touch more files than keys it replaces.
+        val (max, changedKeys) = StreamingDatasetAccess
+          .ofRows(spark, flags)
+          .queryExecution
+          .toRdd
+          .mapPartitions { rows =>
+            var priority = Unchanged
+            var count    = 0L
+            rows.foreach { r =>
+              val action = r.getInt(0)
+              priority = math.max(priority, action)
+              if (action == Replaced) count += 1
+            }
+            Iterator.single(priority -> count)
+          }
+          .fold(Unchanged -> 0L) { case ((a, n), (b, m)) => math.max(a, b) -> (n + m) }
         if (max < Repair) {
           val mode = max match {
-            case Unchanged                   => SharedMaxByAggregateRule.Unchanged
-            case Inserted                    => SharedMaxByAggregateRule.Append
-            case _ if check.includeUntouched => SharedMaxByAggregateRule.Replace
-            case _                           => SharedMaxByAggregateRule.Merge
+            case Unchanged => SharedMaxByAggregateRule.Unchanged
+            case Inserted  => SharedMaxByAggregateRule.Append
+            case _ =>
+              check.replacement
+                .filter(r => r.writers == 1 || changedKeys >= r.files)
+                .getOrElse(SharedMaxByAggregateRule.Merge)
           }
-          val keep =
-            if (mode == SharedMaxByAggregateRule.Replace) staged.output(row.size)
-            else GreaterThan(staged.output.last, Literal(Unchanged))
+          val keep = mode match {
+            case _: SharedMaxByAggregateRule.Replace => staged.output(row.size)
+            case _                                   => GreaterThan(staged.output.last, Literal(Unchanged))
+          }
           val result = Project(staged.output.take(row.size), Filter(keep, staged))
           check.keep(
             SharedMaxByAggregateRule.CheckedWinners(

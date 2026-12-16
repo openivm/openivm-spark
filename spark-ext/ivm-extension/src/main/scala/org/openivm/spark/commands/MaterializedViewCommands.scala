@@ -10783,19 +10783,21 @@ case class RefreshMaterializedViewCommand(
                           val delta = spark.table(s"openivm_delta_${source.split("\\.").last}")
                           val checkWrites = allowStoredMaxBy && batchInsertOnly && cdfSingleSourceBatch &&
                             cdfCurrentDiffMerge && spark.sparkContext.isLocal
-                          lazy val smallState =
+                          lazy val winnerState =
                             if (checkWrites)
-                              CompactCdfWrite.priorState(delta, meta, provenTerminal, winners = true)
+                              CompactCdfWrite.winnerState(delta, meta, provenTerminal)
                             else None
                           def saved =
                             if (allowStoredMaxBy && batchInsertOnly)
                               Some(
-                                smallState.getOrElse(
-                                  spark.read
-                                    .format("delta")
-                                    .option("versionAsOf", meta.lastVersion.toString)
-                                    .load(meta.location)
-                                )
+                                winnerState
+                                  .map(_._1)
+                                  .getOrElse(
+                                    spark.read
+                                      .format("delta")
+                                      .option("versionAsOf", meta.lastVersion.toString)
+                                      .load(meta.location)
+                                  )
                               )
                             else None
                           val grouped =
@@ -10820,7 +10822,7 @@ case class RefreshMaterializedViewCommand(
                               if (checkWrites)
                                 Some(
                                   SharedMaxByAggregateRule
-                                    .WinnerCheck(smallState.isDefined, result => checkedWinners = Some(result))
+                                    .WinnerCheck(winnerState.map(_._2), result => checkedWinners = Some(result))
                                 )
                               else None
                             )
@@ -11677,9 +11679,9 @@ case class RefreshMaterializedViewCommand(
                       checked.rows.write.format("delta").mode("append").save(meta.location)
                     }
                     true
-                  case SharedMaxByAggregateRule.Replace =>
-                    profile.timeStep("max_by_checked_winners") {
-                      CompactCdfWrite.publish(checked.rows, meta.location)
+                  case SharedMaxByAggregateRule.Replace(writers, _) =>
+                    profile.timeStep("max_by_checked_winners", s"writers=$writers") {
+                      CompactCdfWrite.publish(checked.rows, meta.location, writers = writers)
                     }
                     true
                   case SharedMaxByAggregateRule.Merge =>
