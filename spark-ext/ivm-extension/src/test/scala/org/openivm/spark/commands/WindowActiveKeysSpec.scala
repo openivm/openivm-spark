@@ -505,6 +505,81 @@ class WindowActiveKeysSpec extends AnyFunSpec with Matchers {
       WindowActiveKeys.literalPredicate(keys.limit(0), Seq("d", "s"), 2, 1 << 20) shouldBe Some("false")
     }
   }
+
+  it("derives keys from every changed source of a ranked UNION ALL with a literal arm") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE wu_profile(account_id STRING, effective_start INT, offer STRING) USING DELTA")
+      spark.sql("CREATE TABLE wu_registry(registry_key STRING, account_id STRING) USING DELTA")
+      spark.sql("""CREATE TEMP VIEW openivm_delta_wu_profile AS
+        |SELECT * FROM VALUES ('a', 1, 'old', -1), ('a', 2, 'new', 1), ('b', 5, 'x', 1)
+        |AS staged(account_id, effective_start, offer, openivm_multiplicity)""".stripMargin)
+      spark.sql("""CREATE TEMP VIEW openivm_delta_wu_registry AS
+        |SELECT * FROM VALUES ('r1', 'c', 1), ('r2', NULL, 1), ('r3', 'b', -1)
+        |AS staged(registry_key, account_id, openivm_multiplicity)""".stripMargin)
+      // IVM-DS int_account: latest profile, registry-only accounts and a default row, ranked by source.
+      val query =
+        """WITH cust AS (
+          |  SELECT account_id, offer, 1 AS src_priority FROM (
+          |    SELECT account_id, offer,
+          |      ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY effective_start DESC) AS rn
+          |    FROM wu_profile
+          |  ) WHERE rn = 1
+          |), arm AS (
+          |  SELECT DISTINCT account_id, TRY_CAST(NULL AS STRING) AS offer, 2 AS src_priority
+          |  FROM wu_registry WHERE account_id IS NOT NULL
+          |), default_row AS (
+          |  SELECT '00000000' AS account_id, TRY_CAST(NULL AS STRING) AS offer, 3 AS src_priority
+          |), picked AS (
+          |  SELECT account_id, offer,
+          |    ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY src_priority) AS rn
+          |  FROM (SELECT * FROM cust UNION ALL SELECT * FROM arm UNION ALL SELECT * FROM default_row)
+          |)
+          |SELECT account_id, COALESCE(offer, 'Unknown') AS offer FROM picked WHERE rn = 1""".stripMargin
+      val sources = Seq("default.wu_profile", "default.wu_registry")
+      WindowActiveKeys.deriveFromStagedRows(spark, query, sources, "account_id").get.collect().toSet shouldBe
+        Set(Row("a"), Row("b"), Row("c"), Row(null))
+      // A literal arm that reads a source is no longer fixed.
+      val scalar = query.replace("'00000000' AS account_id", "(SELECT MAX(account_id) FROM wu_registry) AS account_id")
+      WindowActiveKeys.deriveFromStagedRows(spark, scalar, sources, "account_id") shouldBe None
+      val unkeyed = query.replace("PARTITION BY account_id ORDER BY src_priority", "ORDER BY src_priority")
+      WindowActiveKeys.deriveFromStagedRows(spark, unkeyed, sources, "account_id") shouldBe None
+    }
+  }
+
+  it("lets every read of a pinned CTE temp view use its cache") {
+    withSpark { spark =>
+      spark.sql("CREATE TABLE wp_rows(k STRING, v INT) USING DELTA")
+      spark.sql("INSERT INTO wp_rows VALUES ('a', 1), ('b', 2)")
+      def cached(view: String): Boolean =
+        spark
+          .sql(s"SELECT k FROM $view")
+          .queryExecution
+          .withCachedData
+          .collectFirst { case _: org.apache.spark.sql.execution.columnar.InMemoryRelation =>
+            true
+          }
+          .isDefined
+      val body = "WITH c AS (SELECT k FROM wp_rows) SELECT k FROM c EXCEPT ALL SELECT k FROM c WHERE k = 'b'"
+      spark.sql(s"CREATE OR REPLACE TEMPORARY VIEW wp_sql AS $body")
+      spark.sql("CACHE TABLE wp_sql")
+      // Spark gives each analysis of the CTE fresh ids, so a SQL view never meets its cache.
+      cached("wp_sql") shouldBe false
+      spark.sql("UNCACHE TABLE wp_sql")
+
+      spark.sql(s"CREATE OR REPLACE TEMPORARY VIEW wp_pinned AS $body")
+      MvCommandHelper.pinTempViewPlan(spark, "wp_pinned")
+      spark.sql("CACHE TABLE wp_pinned")
+      cached("wp_pinned") shouldBe true
+      spark.sql(
+        "CREATE OR REPLACE TEMPORARY VIEW wp_reader AS SELECT * FROM wp_rows r " +
+          "WHERE EXISTS (SELECT 1 FROM wp_pinned p WHERE p.k <=> r.k)"
+      )
+      spark.sql("SELECT * FROM wp_reader").queryExecution.withCachedData.collectWithSubqueries {
+        case _: org.apache.spark.sql.execution.columnar.InMemoryRelation => true
+      } should not be empty
+      spark.table("wp_pinned").collect().toSet shouldBe Set(Row("a"))
+    }
+  }
 }
 
 object WindowActiveKeysSpec {

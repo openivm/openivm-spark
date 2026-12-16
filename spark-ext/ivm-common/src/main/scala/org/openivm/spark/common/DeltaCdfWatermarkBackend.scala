@@ -95,4 +95,14 @@ private[common] object DeltaCdfWatermarkBackend extends CdfWatermarkBackend with
       DeltaTable.forPath(spark, path(spark)).delete(col(ViewName) === lit(viewName))
     }
   }
+
+  override def removeSources(spark: SparkSession, viewName: String, sources: Seq[String]): Unit =
+    if (sources.nonEmpty) OpenIvmMetrics.time("catalog.cdf_watermark.remove_sources") {
+      withDeltaRetry {
+        ensureTables(spark)
+        DeltaTable
+          .forPath(spark, path(spark))
+          .delete(col(ViewName) === lit(viewName) && col(Source).isin(sources: _*))
+      }
+    }
 }

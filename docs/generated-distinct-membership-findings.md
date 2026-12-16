@@ -1,10 +1,26 @@
 # Backing-count reads in generated DISTINCT refresh
 
-This note records the CDF baseline at
-`899d03101d30bda09b91710bc172538a67f0553a` and how to verify the direct-count merge.
-The synthetic counters are not an end-to-end Batch 2 speedup.
+**GAIN: NO. SF100 Batch 2: N/A (not measured).** This evidence-only draft makes
+no product or test changes over `e1aa5dcda9b87dd8b8528063511cdad0c0acc534`.
+No additional gain over that revision has been established.
 
-## What the baseline does
+## What pinned main already does
+
+The eligible direct CDF writer groups signed changes by the full projected
+tuple and uses the count on the matched Delta target row. It matches NULL keys
+safely, checks count bounds and deletes the final copy at zero. A separate route
+repairs bounded count buckets when the input qualifies. The shipped profile
+labels are `cdf_distinct_count_merge` and `cdf_distinct_count_repair`, respectively.
+The generated case in
+[`DirectCdfDistinctSpec`](../spark-ext/ivm-it/src/test/scala/org/openivm/spark/commands/DirectCdfDistinctSpec.scala)
+exercises the direct merge and checks downstream output. The older prototype
+below is not needed for this behavior.
+
+## Historical fixture: separate backing-count read
+
+The following observations and SQL belong to the historical comparison of
+`899d03101d30bda09b91710bc172538a67f0553a` with prototype
+`9d7596e828397954ef7c9bb749f8abdf7244d4e8`, not a new change over pinned main.
 
 For a supported deterministic `EXPLODE` followed by `DISTINCT`, the opt-in
 `counted_distinct_projection` builds signed changes from the feed. It already keeps
@@ -21,7 +37,7 @@ including the scan that projects the old count. The refresh read 72,085 task inp
 records for a backing cardinality of about 24,000. Task input includes merge and
 other refresh work; it is not a count of sources rescanned or an estimate of savings.
 
-## Reproduce
+### Reproduce the historical comparison
 
 Use the pinned devcontainer and a fresh Spark session with both the Delta and
 OpenIVM extensions, a clean warehouse and a `local[2]` master. Create the
@@ -86,13 +102,20 @@ The synthetic parity check passed on Spark 3.5 and Spark 4.1, including a separa
 outer-join case where either side changed. The 4.1 run used a second fixture size
 (106,000 rows and 35,003 generated keys).
 
-The direct-count CDF merge aggregates signed changes before the merge and
+The historical prototype aggregates signed changes before the merge and
 applies them against the matched target row. It retains null-safe key matching,
 validates count bounds before adding, and deletes the target row when its count
 reaches zero. The merge commit continues to supply Delta CDF for downstream
 views. Interception retains its staged counts and membership signs.
 
-In the refresh profile, `counted_distinct_projection_direct_merge` identifies
-the new path. Both it and the existing counted-projection step should be present
-on the generated CDF fixture. Compare task records read and written on the same
-fixture and apply the same parity checks before interpreting the counters.
+In the historical prototype, `counted_distinct_projection_direct_merge`
+identifies that implementation. It is not the profile label for the writer
+now on main. Across three refreshes per historical Spark target:
+
+| Spark | Old baseline task input | Prototype task input | Task output (each) | Read plus write reduction |
+| --- | ---: | ---: | ---: | ---: |
+| 3.5 | 315,355 | 210,247 | 25 | 33.3274% |
+| 4.1 | 315,271 | 210,163 | 25 | 33.3363% |
+
+Delta write counts were unchanged. These are task work counters, not an
+end-to-end elapsed-time gain or a comparison against pinned main.

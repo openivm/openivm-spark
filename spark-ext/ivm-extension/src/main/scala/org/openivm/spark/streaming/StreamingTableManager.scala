@@ -398,7 +398,7 @@ object StreamingTableManager {
           )
           val manifest = StreamingTableMetadata.writeManifest(spark, target, definition)
           publishDependencyTarget(spark, target, definition, verifiedDependencySources)
-          val status = startNative(spark, frame, runtime, target, manifest, "initializing", insight.operationId)
+          val status = startNative(spark, frame, spec, runtime, target, manifest, "initializing", insight.operationId)
           insight.observe(status)
           StreamingInsightEvents.action(
             spark,
@@ -1113,6 +1113,7 @@ object StreamingTableManager {
         val status = startNative(
           spark,
           frame,
+          spec,
           runtime,
           target,
           effectiveManifest,
@@ -1346,7 +1347,7 @@ object StreamingTableManager {
       val replacementManifest = StreamingTableMetadata.writeManifest(spark, replacement, definition)
       publishDependencyTarget(spark, replacement, definition)
       val status =
-        startNative(spark, frame, runtime, replacement, replacementManifest, "rebuilding", insight.operationId)
+        startNative(spark, frame, spec, runtime, replacement, replacementManifest, "rebuilding", insight.operationId)
       insight.observe(status)
       StreamingInsightEvents.action(
         spark,
@@ -2073,6 +2074,7 @@ object StreamingTableManager {
   private def startNative(
       spark: SparkSession,
       frame: DataFrame,
+      spec: StreamingTableSpec,
       runtime: StreamingRuntimeOptions,
       target: StreamingTableTarget,
       manifest: StreamingTableManifest,
@@ -2082,7 +2084,10 @@ object StreamingTableManager {
     val key       = StreamingTableRegistry.targetKey(target)
     val queryName = target.queryName(runtime.displayName)
     StreamingCommittedReplayRepair.beforeStart(spark, frame, target, Some(operationId))
-    var writer = frame.writeStream
+    val output =
+      if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths) else frame
+    val resumed = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
+    var writer = resumed.writeStream
       .format("delta")
       .outputMode(runtime.outputMode)
       .options(runtime.sinkOptions)

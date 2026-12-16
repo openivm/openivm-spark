@@ -1,0 +1,302 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.sql.shuffle.partitions"                      -> "8",
+    "spark.databricks.delta.snapshotPartitions"         -> "8",
+    FeatureGate.ProfileRefreshKey                       -> "true",
+    "spark.openivm.refresh.windowSnapshotCache.enabled" -> "true"
+  )
+  it("limits a tagged union only when its files would trigger compaction") {
+    sql("CREATE TABLE metric_inputs(tag STRING, n INT) USING DELTA")
+    sql("INSERT INTO metric_inputs VALUES ('a',1),('a',1),('b',NULL)")
+    val q = Seq.fill(6)("SELECT * FROM metric_inputs").mkString(" UNION ALL ")
+    sql(s"CREATE MATERIALIZED VIEW metric_tags AS $q")
+    val meta    = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("metric_tags")).get
+    val session = spark.newSession()
+    val enabled = "spark.databricks.delta.autoCompact.enabled"
+    val files   = "spark.databricks.delta.autoCompact.minNumFiles"
+    session.conf.set("spark.sql.shuffle.partitions", "8")
+    val union = session.sql(q)
+    def budget(): Int = {
+      var cap    = 0
+      val output = CompactCdfWrite.forTaggedUnion(union, meta)(n => cap = n)
+      if (cap > 0) output.collect().toSeq should contain theSameElementsAs union.collect().toSeq
+      cap
+    }
+    session.conf.set(files, "6")
+    session.conf.set(enabled, "false")
+    budget() shouldBe 0
+    session.conf.set(enabled, "true")
+    val measured = DeltaTableVersion.deltaLogOption(spark, "metric_inputs").get.update().checksumOpt.isDefined
+    budget() shouldBe (if (measured) 4 else 0)
+    session.conf.set(files, "100")
+    budget() shouldBe 0
+    session.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
+
+  it("coalesces a bounded UNION before exact duplicate elimination on key repairs only") {
+    sql("CREATE TABLE dup_a(k INT, tag STRING) USING DELTA")
+    sql("CREATE TABLE dup_b(k INT, tag STRING) USING DELTA")
+    sql("INSERT INTO dup_a VALUES (1,'a'),(2,'b'),(NULL,'c'),(2,'b')")
+    sql("INSERT INTO dup_b VALUES (1,'a'),(3,NULL),(NULL,'c')")
+    val union = "(SELECT * FROM dup_a UNION ALL SELECT * FROM dup_b) u"
+    val q     = s"SELECT k,tag FROM $union GROUP BY k,tag"
+    var bytes = Option.empty[Long]
+    def hinted(query: String) = {
+      bytes = None
+      CompactCdfWrite(sql(query), Some((_, n) => bytes = Some(n)))(_ => ())
+    }
+    val actual = hinted(q)
+    val measured = Seq("dup_a", "dup_b").forall(name =>
+      DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined
+    )
+    bytes.isDefined shouldBe measured
+    val hasLocalGroup = actual.queryExecution.analyzed.exists {
+      case a: org.apache.spark.sql.catalyst.plans.logical.Aggregate =>
+        a.child.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Repartition]
+      case _ => false
+    }
+    hasLocalGroup shouldBe measured
+    actual.collect().toSeq should contain theSameElementsAs sql(q).collect().toSeq
+    Seq(
+      s"SELECT k, sum(k) FROM $union GROUP BY k",
+      s"SELECT CAST(k AS DOUBLE) v FROM $union GROUP BY CAST(k AS DOUBLE)",
+      "SELECT k FROM dup_a GROUP BY k"
+    ).foreach { negative =>
+      hinted(negative)
+      bytes shouldBe None
+    }
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      spark.conf.set(option, "1")
+      hinted(q)
+      bytes shouldBe None
+    } finally spark.conf.set(option, saved)
+    spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
+
+  it("groups a small nested pivot through a view only when every level is exact") {
+    sql("CREATE TABLE offers(k INT, tier STRING, v INT) USING DELTA")
+    sql("INSERT INTO offers VALUES (1,'a',1),(1,'a',2),(1,'b',4),(NULL,'b',NULL)")
+    sql("CREATE VIEW offer_input AS SELECT * FROM offers")
+    val measured = DeltaTableVersion.deltaLogOption(spark, "offers").get.update().checksumOpt.isDefined
+    def pivot(inner: String, outer: String) =
+      s"SELECT k, $outer AS result FROM (SELECT k, tier, $inner AS x FROM offer_input GROUP BY k,tier) g GROUP BY k"
+    val query             = pivot("max(v)", "min(x)")
+    var labels            = List.empty[String]
+    def hinted(q: String) = CompactCdfWrite(sql(q), Some((label, _) => labels = label :: labels))(_ => ())
+    val output            = hinted(query)
+    labels shouldBe (if (measured) List("coalesced_group_extrema") else Nil)
+    output.collect().toSeq should contain theSameElementsAs sql(query).collect().toSeq
+    labels = Nil
+    hinted(pivot("first(v)", "max(x)"))
+    hinted(pivot("min(v)", "sum(x)"))
+    hinted(pivot("max(cast(v as double))", "count(x)"))
+    labels shouldBe empty
+  }
+
+  it("uses a single match per key for bounded EXISTS chains including null-safe checks") {
+    import org.apache.spark.sql.catalyst.optimizer.{PullupCorrelatedPredicates, RewritePredicateSubquery}
+    import org.apache.spark.sql.openivm.StreamingDatasetAccess
+    sql("CREATE TABLE membership_input(id INT, a INT, b INT) USING DELTA")
+    sql("INSERT INTO membership_input VALUES (1,1,NULL),(1,1,NULL),(2,NULL,3),(3,4,9)")
+    sql("CREATE TABLE membership_keys(k INT) USING DELTA")
+    sql("INSERT INTO membership_keys VALUES (1),(1),(NULL),(NULL),(3)")
+    val q = """SELECT id, EXISTS (SELECT 1 FROM membership_keys l WHERE l.k = f.a) a,
+      | EXISTS (SELECT 1 FROM membership_keys r WHERE r.k <=> f.b) b FROM membership_input f""".stripMargin
+    var labels = List.empty[String]
+    def hinted(query: String) = {
+      labels = Nil
+      val plan = RewritePredicateSubquery(PullupCorrelatedPredicates(sql(query).queryExecution.analyzed))
+      CompactCdfWrite(StreamingDatasetAccess.ofRows(spark, plan), Some((step, _) => labels = step :: labels))(_ => ())
+    }
+    val actual = hinted(q)
+    actual.collect().toSeq should contain theSameElementsAs sql(q).collect().toSeq
+    val tables = Seq("membership_input", "membership_keys")
+    val measured =
+      tables.forall(name => DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined)
+    labels shouldBe (if (measured) List("coalesced_membership") else Nil)
+    hinted(q.replace("l.k = f.a", "l.k = f.a AND l.k < f.id"))
+    labels shouldBe empty
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      spark.conf.set(option, "1")
+      hinted(q)
+      labels shouldBe empty
+    } finally spark.conf.set(option, saved)
+  }
+
+  it("coalesces small owner probes while preserving NULL keys and both change images") {
+    sql("CREATE TABLE probe_owners(k INT, v INT) USING DELTA")
+    sql("INSERT INTO probe_owners VALUES (1,9),(1,3),(2,5),(NULL,4),(3,7)")
+    sql("CREATE TABLE probe_changes(k INT) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    sql("INSERT INTO probe_changes VALUES (1),(NULL),(NULL)")
+    sql("UPDATE probe_changes SET k=2 WHERE k=1")
+    val query = """SELECT DISTINCT k,v FROM (
+      | SELECT k,MIN(v) AS v FROM probe_owners GROUP BY k
+      |) owners LEFT SEMI JOIN table_changes('probe_changes', 1, 2) d ON owners.k <=> d.k""".stripMargin
+    val keys   = sql(query)
+    val packed = CompactCdfWrite.forLookupKeys(keys)
+    if (spark.version.startsWith("4.")) assert(packed.isDefined)
+    packed.foreach { frame =>
+      frame.collect().toSeq should contain theSameElementsAs keys.collect().toSeq
+      assert(frame.queryExecution.analyzed.exists {
+        case a: org.apache.spark.sql.catalyst.plans.logical.Aggregate =>
+          a.child.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Repartition]
+        case _ => false
+      })
+    }
+    CompactCdfWrite.forLookupKeys(sql(query.replace("MIN(v)", "SUM(CAST(v AS DOUBLE))"))) shouldBe None
+    CompactCdfWrite.forLookupKeys(
+      sql(query.replace("LEFT SEMI JOIN", "INNER JOIN").replace("DISTINCT k", "DISTINCT owners.k"))
+    ) shouldBe None
+    val lookup = """SELECT owners.k FROM probe_owners owners
+      | LEFT SEMI JOIN table_changes('probe_changes', 1, 2) d ON owners.k <=> d.k""".stripMargin
+    val owners = sql(lookup + " UNION ALL " + lookup.replace("<=>", "="))
+    val union  = CompactCdfWrite.forUnionLookupKeys(owners)
+    if (spark.version.startsWith("4.")) assert(union.isDefined)
+    union.foreach { frame =>
+      frame.collect().toSeq should contain theSameElementsAs owners.collect().toSeq
+      assert(frame.queryExecution.analyzed.collect {
+        case j: org.apache.spark.sql.catalyst.plans.logical.Join
+            if j.joinType == org.apache.spark.sql.catalyst.plans.Inner =>
+          j
+      }.size == 2)
+    }
+    CompactCdfWrite.forUnionLookupKeys(sql(lookup.replace("<=>", ">="))) shouldBe None
+    val advisory = "spark.sql.adaptive.advisoryPartitionSizeInBytes"
+    val previous = spark.conf.getOption(advisory)
+    try {
+      spark.conf.set(advisory, "1")
+      CompactCdfWrite.forUnionLookupKeys(owners) shouldBe None
+    } finally previous.fold(spark.conf.unset(advisory))(spark.conf.set(advisory, _))
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      spark.conf.set(option, "1")
+      CompactCdfWrite.forLookupKeys(keys) shouldBe None
+    } finally spark.conf.set(option, saved)
+    spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
+
+  it("limits final writers only for a complete window with one non-null matching lookup") {
+    sql("CREATE TABLE owners_by_day(day INT, k INT) USING DELTA")
+    sql("CREATE TABLE lookup_values(k INT, id INT) USING DELTA")
+    sql("INSERT INTO owners_by_day VALUES (1,1),(2,2),(3,3),(4,NULL)")
+    sql("INSERT INTO lookup_values VALUES (1,8),(1,NULL),(2,9),(2,10),(NULL,11)")
+    val q = """WITH hits AS (
+      |  SELECT o.day, l.id AS entity, COUNT(l.id) OVER (PARTITION BY o.day) AS n
+      |  FROM owners_by_day o LEFT JOIN lookup_values l ON o.k <=> l.k
+      |) SELECT day,entity,COUNT(*) AS rows FROM hits
+      |WHERE entity IS NOT NULL AND n = 1 GROUP BY day,entity""".stripMargin
+    def compact(query: String) = {
+      val input  = sql(query)
+      var count  = Option.empty[Int]
+      val output = CompactCdfWrite(input)(n => count = Some(n))
+      if (query == q) output.collect().toSeq should contain theSameElementsAs input.collect().toSeq
+      count
+    }
+    val measured = Seq("owners_by_day", "lookup_values").forall { name =>
+      DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined
+    }
+    compact(q) shouldBe (if (measured) Some(1) else None)
+    compact(q.replace("entity IS NOT NULL AND ", "")) shouldBe None
+    compact(q.replace("entity IS NOT NULL", "day IS NOT NULL")) shouldBe None
+    compact(q.replace("n = 1", "n >= 1")) shouldBe None
+    compact(q.replace("o.day)", "o.day ORDER BY l.id)")) shouldBe None
+    compact(q.replace("BY o.day)", "BY o.day, l.id)")) shouldBe None
+    compact(q.replace("COUNT(l.id)", "COUNT(l.k)")) shouldBe None
+  }
+
+  it("shrinks joined ranks only when every right side has at most one match") {
+    sql("CREATE TABLE deliveries(k INT, t INT, v STRING) USING DELTA")
+    sql("INSERT INTO deliveries VALUES (1,1,'a'),(1,2,'b'),(2,2,'b'),(NULL,2,'c')")
+    val rank = "(SELECT *,row_number() OVER (PARTITION BY k ORDER BY t DESC) rn FROM deliveries)"
+    val pair = s"""SELECT a.k,a.t,b.v FROM $rank a
+      | LEFT JOIN $rank b ON a.k <=> b.k AND b.rn = 1 WHERE a.rn=1""".stripMargin
+    def planned(q: String) = {
+      var hint   = Option.empty[(String, Long)]
+      val result = CompactCdfWrite(sql(q), Some((label, n) => hint = Some(label -> n)))(_ => ())
+      (hint, result)
+    }
+    val (hit, result) = planned(pair)
+    val size = DeltaTableVersion.deltaLogOption(spark, "deliveries").get.update().checksumOpt.map(_.tableSizeBytes)
+    hit shouldBe size.map(n => "coalesced_window_rank" -> (2L * n))
+    val order = org.apache.spark.sql.functions.col("k").asc_nulls_last
+    result.orderBy(order).collect().toSeq shouldBe sql(pair).orderBy(order).collect().toSeq
+    planned(pair.replace("b.rn = 1", "b.rn <= 2"))._1 shouldBe None
+    planned(pair.replace("a.k <=> b.k", "a.t = b.t"))._1 shouldBe None
+    planned(pair.replace("b.rn = 1", "a.rn = 1"))._1 shouldBe None
+    planned(pair.replace("row_number()", "rank()"))._1 shouldBe None
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      size.foreach { n =>
+        spark.conf.set(option, n.toString)
+        planned(pair)._1 shouldBe None
+      }
+    } finally spark.conf.set(option, saved)
+  }
+
+  it("budgets small grouped and ranked writes without changing shuffle or partition columns") {
+    sql("CREATE TABLE recent(k INT, t INT, region STRING) USING DELTA")
+    sql("CREATE TABLE terminal(k INT, t INT, region STRING) USING DELTA")
+    sql("INSERT INTO recent VALUES (1,1,'west'), (1,2,'east'), (NULL,2,'west')")
+    sql("INSERT INTO terminal VALUES (1,2,'west'),(2,1,'north'),(NULL,2,'east')")
+    def ranked(table: String): String =
+      s"(SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) rn FROM $table) WHERE rn=1)"
+    val pair = s"""SELECT COALESCE(a.k,b.k) k, COALESCE(a.region,b.region) region, a.t ta, b.t tb
+      |FROM ${ranked("recent")} a FULL OUTER JOIN ${ranked("terminal")} b ON a.k=b.k""".stripMargin
+    def planned(q: String): Option[Int] = {
+      var writers = Option.empty[Int]
+      CompactCdfWrite(sql(q))(n => writers = Some(n))
+      writers
+    }
+    val grouped = "SELECT k, count(*) n FROM recent GROUP BY k"
+    val checked = DeltaTableVersion.deltaLogOption(spark, "recent").get.update().checksumOpt
+    if (spark.version.startsWith("4.")) checked.isDefined shouldBe true
+    if (checked.isDefined) {
+      planned(pair) shouldBe Some(1)
+      planned(grouped) shouldBe Some(1)
+    }
+    planned("SELECT * FROM recent") shouldBe None
+    planned(pair.replace("a.k=b.k", "a.t=b.t")) shouldBe None
+    planned(pair.replace("a.k=b.k", "a.k=a.t AND b.k=b.t")) shouldBe None
+    planned(grouped + " ORDER BY k") shouldBe None
+    planned("SELECT id,count(*) n FROM range(2) GROUP BY id") shouldBe None
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      checked.foreach { crc =>
+        spark.conf.set(option, (crc.tableSizeBytes - 1L).toString)
+        planned(grouped) shouldBe Some(2)
+      }
+      spark.conf.set(option, "1")
+      planned(grouped) shouldBe None
+    } finally spark.conf.set(option, saved)
+    val view = "compact_winners"
+    sql(
+      s"""CREATE MATERIALIZED VIEW $view USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')
+         |PARTITIONED BY (region) REFRESH POLICY INCREMENTAL STRICT AS $pair""".stripMargin
+    )
+    assertMvCorrect(view, pair)
+    sql("INSERT INTO terminal VALUES (2,3,'south'),(3,4,'north')")
+    sql("DELETE FROM recent WHERE t=2")
+    refreshMv(view)
+    assertMvCorrect(view, pair)
+    spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+    spark.conf.get("spark.databricks.delta.snapshotPartitions") shouldBe "8"
+    val log = DeltaTableVersion.deltaLogFromPlan(spark.table(view).queryExecution.analyzed)
+    log.get.update().metadata.partitionColumns.toList shouldBe List("region")
+    if (checked.isDefined) {
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
+      steps.exists(_.stepName == "create_compact_writers") shouldBe true
+    }
+  }
+}

@@ -183,6 +183,26 @@ final class RefreshProfile private (
     * is computed by an outer scope (e.g. lock-acquisition time measured
     * outside the lock body).
     */
+  /** Persist one step row now, ahead of the buffered rows, so state the command publishes before
+    * its profile is flushed already contains it.
+    */
+  private[commands] def recordNow(stepName: String, detail: String): Unit =
+    if (active)
+      RefreshProfileCatalog.record(
+        spark,
+        Seq(
+          RefreshProfileRow(
+            refreshId,
+            viewName,
+            new Timestamp(System.currentTimeMillis()),
+            stepOrder.getAndIncrement(),
+            stepName,
+            0L,
+            detail
+          )
+        )
+      )
+
   def appendStep(stepName: String, detail: String, durationMs: Long): Unit = {
     appendStepInternal(stepName, detail, durationMs, succeeded = true)
   }
