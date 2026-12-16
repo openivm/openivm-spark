@@ -305,6 +305,47 @@ private[commands] object CalendarHistory extends PredicateHelper {
     sources.toMap
   }
 
+  // Each calendar reference would otherwise expand the same aggregate and
+  // global window. The clock and table versions have already been frozen.
+  // Never reuse a calendar across the two sides of the comparison.
+  private[commands] def shareCalendar(
+      spark: SparkSession,
+      tree: WithCTE,
+      id: Long
+  )(calendar: => DataFrame): WithCTE = {
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Max, Min}
+
+    val anchor = tree.cteDefs.find(_.id == id).get
+    if (!spark.sparkContext.isLocal || !anchor.output.forall(a => UnsafeRow.isFixedLength(a.dataType))) return tree
+    val windows = anchor.child.collect { case w: Window => w }
+    if (
+      windows.isEmpty || !windows.forall(w =>
+        w.partitionSpec.isEmpty && w.orderSpec.isEmpty && w.windowExpressions.forall {
+          case Alias(WindowExpression(a: AggregateExpression, _), _) =>
+            a.aggregateFunction.isInstanceOf[Max] || a.aggregateFunction.isInstanceOf[Min]
+          case _ => false
+        }
+      )
+    ) return tree
+
+    val uses = tree.collect { case r: CTERelationRef if r.cteId == id => r }.size
+    if (uses <= 1) return tree
+    // Charge each direct consumer a copy, including the null bitmap.
+    val width  = 8L * anchor.output.size + UnsafeRow.calculateBitSetWidthInBytes(anchor.output.size)
+    val conf   = spark.sessionState.conf
+    val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+    val limit  = math.min(Int.MaxValue - 1L, budget / width / uses).toInt
+    if (limit <= 0) return tree
+
+    val rows = calendar.queryExecution.toRdd.map(_.copy()).take(limit + 1)
+    if (rows.length > limit) tree
+    else
+      tree.copy(cteDefs = tree.cteDefs.map {
+        case c if c.id == id => c.copy(child = LocalRelation(c.output, rows.toIndexedSeq))
+        case c               => c
+      })
+  }
+
   private case class Timeline(root: WithCTE, frozen: WithCTE, proof: Proof) extends ClockedCdf.Plan {
     val refreshType     = RefreshTypeCode.GroupRecompute
     val refreshTypeName = "GROUP_RECOMPUTE"
@@ -372,10 +413,12 @@ private[commands] object CalendarHistory extends PredicateHelper {
       val spec                            = proof.slice
       def rows(p: LogicalPlan): DataFrame = StreamingDatasetAccess.ofRows(spark, p)
       class Snapshot(sources: CdfCreateSnapshots.Captured, plan: WithCTE) {
-        val raw  = mutable.Map.empty[String, LogicalPlan]
-        val tree = sources.bind(spark, plan, (p, s) => raw.update(s.name, p)).asInstanceOf[WithCTE]
+        val raw           = mutable.Map.empty[String, LogicalPlan]
+        private val bound = sources.bind(spark, plan, (p, s) => raw.update(s.name, p)).asInstanceOf[WithCTE]
+        lazy val tree     = shareCalendar(spark, bound, proof.anchor)(from(bound, proof.anchor))
         def source(name: String): DataFrame = rows(raw(name))
-        def relation(id: Long): DataFrame = {
+        def relation(id: Long): DataFrame   = from(tree, id)
+        private def from(tree: WithCTE, id: Long): DataFrame = {
           val body    = tree.cteDefs.find(_.id == id).get.child
           val depends = closure(tree, refs(body))
           // The two pinned copies share CTE ids. Inline each side before

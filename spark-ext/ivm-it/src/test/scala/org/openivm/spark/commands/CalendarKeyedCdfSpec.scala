@@ -801,6 +801,44 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     skips shouldBe before
   }
 
+  it("shares only a bounded fixed-width calendar with a repeated global extremum") {
+    import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, WithCTE}
+    import org.apache.spark.sql.openivm.StreamingDatasetAccess
+
+    val calendar = "SELECT day, max(day) OVER () AS last FROM VALUES (1), (2), (2), (NULL) AS dates(day)"
+    def shape(body: String): WithCTE =
+      sql(s"WITH periods AS ($body) SELECT * FROM periods UNION ALL SELECT * FROM periods").queryExecution.analyzed
+        .asInstanceOf[WithCTE]
+
+    val tree    = shape(calendar)
+    val anchor  = tree.cteDefs.head
+    def planned = CalendarHistory.shareCalendar(spark, tree, anchor.id)(sql(calendar))
+    val updated = planned
+    updated.cteDefs.head.child.isInstanceOf[LocalRelation] shouldBe true
+    updated.cteDefs.head.output shouldBe anchor.output
+    val expected = StreamingDatasetAccess.ofRows(spark, tree).collect().toSeq
+    StreamingDatasetAccess.ofRows(spark, updated).collect().toSeq should contain theSameElementsAs expected
+
+    val cost    = "spark.sql.files.openCostInBytes"
+    val initial = spark.conf.getOption(cost)
+    try {
+      // Two consumers, two columns plus the null bitmap. Only three of the four rows fit.
+      spark.conf.set(cost, "144")
+      (planned eq tree) shouldBe true
+    } finally initial.fold(spark.conf.unset(cost))(spark.conf.set(cost, _))
+
+    for (
+      query <- Seq(
+        calendar.replace("SELECT day", "SELECT cast(day as string)"),
+        calendar.replace("max(day) OVER ()", "row_number() OVER (ORDER BY day)")
+      )
+    ) {
+      val other = shape(query)
+      val kept  = CalendarHistory.shareCalendar(spark, other, other.cteDefs.head.id)(fail("unexpected calendar read"))
+      (kept eq other) shouldBe true
+    }
+  }
+
   it("limits clock repairs to the changed reporting periods and follows cross-period candidates") {
     val mv = "timeline_result"
     sql("CREATE TABLE moments(subject STRING, day INT, stamp TIMESTAMP, metric INT, code INT) USING DELTA")
