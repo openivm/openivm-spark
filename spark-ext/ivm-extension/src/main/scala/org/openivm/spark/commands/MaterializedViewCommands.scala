@@ -7466,7 +7466,8 @@ case class RefreshMaterializedViewCommand(
 
       def overwriteKeySlice(current: DataFrame, filter: String, grid: Boolean = false): Unit =
         if (filter != "false") {
-          val selected = current.where(filter)
+          val selected     = current.where(filter)
+          var singleWriter = false
           val rows =
             if (grid) CumulativeGridJoin.restrictInputs(selected)
             else
@@ -7474,19 +7475,23 @@ case class RefreshMaterializedViewCommand(
                 selected,
                 Some((label, bytes) => profile.appendStep(label, s"estimated_bytes=$bytes", 0L))
               ) { writers =>
+                singleWriter = writers == 1
                 profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
               }
-          val writer = rows.write.format("delta").option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-          val append = !clocked && !grid && filter != "true" && batchInsertOnly &&
-            profile.timeStep("slice_target_probe") { CompactCdfWrite.emptySlice(rows, meta, filter) }
-          if (append) profile.timeStep("slice_append") { writer.mode("append").save(meta.location) }
-          else {
+          val written = !clocked && !grid && filter != "true" && batchInsertOnly &&
+            CompactCdfWrite.trySlice(rows, meta, filter, singleWriter, profile)
+          if (!written) {
             // Dense cumulative grids can contain millions of repeated cells
             // even when the compressed target fits the copy-on-write budget.
             val overrides =
               if (grid) Map.empty[String, String] else smallTargetWriteConf(rows.sparkSession, meta.location, "delete")
             withSessionConf(rows.sparkSession, overrides) {
-              writer.mode("overwrite").option("replaceWhere", filter).save(meta.location)
+              rows.write
+                .format("delta")
+                .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+                .mode("overwrite")
+                .option("replaceWhere", filter)
+                .save(meta.location)
             }
           }
         }
