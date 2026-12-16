@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with CdfMode {
@@ -10,6 +10,34 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     FeatureGate.ProfileRefreshKey                       -> "true",
     "spark.openivm.refresh.windowSnapshotCache.enabled" -> "true"
   )
+  it("limits a tagged union only when its files would trigger compaction") {
+    sql("CREATE TABLE metric_inputs(tag STRING, n INT) USING DELTA")
+    sql("INSERT INTO metric_inputs VALUES ('a',1),('a',1),('b',NULL)")
+    val q = Seq.fill(6)("SELECT * FROM metric_inputs").mkString(" UNION ALL ")
+    sql(s"CREATE MATERIALIZED VIEW metric_tags AS $q")
+    val meta    = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("metric_tags")).get
+    val session = spark.newSession()
+    val enabled = "spark.databricks.delta.autoCompact.enabled"
+    val files   = "spark.databricks.delta.autoCompact.minNumFiles"
+    session.conf.set("spark.sql.shuffle.partitions", "8")
+    val union = session.sql(q)
+    def budget(): Int = {
+      var cap    = 0
+      val output = CompactCdfWrite.forTaggedUnion(union, meta)(n => cap = n)
+      if (cap > 0) output.collect().toSeq should contain theSameElementsAs union.collect().toSeq
+      cap
+    }
+    session.conf.set(files, "6")
+    session.conf.set(enabled, "false")
+    budget() shouldBe 0
+    session.conf.set(enabled, "true")
+    val measured = DeltaTableVersion.deltaLogOption(spark, "metric_inputs").get.update().checksumOpt.isDefined
+    budget() shouldBe (if (measured) 4 else 0)
+    session.conf.set(files, "100")
+    budget() shouldBe 0
+    session.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
+
   it("coalesces a bounded UNION before exact duplicate elimination on key repairs only") {
     sql("CREATE TABLE dup_a(k INT, tag STRING) USING DELTA")
     sql("CREATE TABLE dup_b(k INT, tag STRING) USING DELTA")

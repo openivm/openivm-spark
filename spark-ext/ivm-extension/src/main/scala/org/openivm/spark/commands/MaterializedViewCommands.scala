@@ -8026,7 +8026,10 @@ case class RefreshMaterializedViewCommand(
               profile.timeStep("clocked_slice_replace") {
                 if (clockedProgram.exists(p => ClockedUnionPartition.coversTarget(p.plan, spark, meta, filter))) {
                   profile.appendStep("clocked_tag_all_matched", "", 0L)
-                  overwriteKeySlice(slice.selected(filter).where(filter), "true")
+                  val rows = CompactCdfWrite.forTaggedUnion(slice.selected(filter).where(filter), meta) { writers =>
+                    profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
+                  }
+                  overwriteKeySlice(rows, "true")
                 } else overwriteKeySlice(slice.selected(filter), filter)
               }
               true

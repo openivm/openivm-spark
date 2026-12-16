@@ -18,6 +18,7 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
@@ -344,13 +345,43 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   } catch { case NonFatal(_) => rows }
 
-  private def sourceBytes(leaf: LogicalPlan): Option[Long] = leaf match {
+  // A row-local UNION can pass every input file through to a separate
+  // writer. For a small, unpartitioned replacement, keep the output below
+  // Delta's compaction threshold instead of writing and clustering twice.
+  def forTaggedUnion(rows: DataFrame, meta: MvMetadata)(observe: Int => Unit): DataFrame = try {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    if (!spark.sparkContext.isLocal || rows.isStreaming || conf.numShufflePartitions <= 1) return rows
+    val scans = rows.queryExecution.analyzed.collectLeaves().map(leaf => scanSize(leaf).getOrElse(return rows))
+    val files = scans.map(_._2).sum
+    if (
+      files <= 1 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
+      scans.map(s => BigInt(s._1)).sum > conf.filesMaxPartitionBytes
+    ) return rows
+    val writers = IntervalGridJoin.writerBudget(spark, files.toInt)
+    if (writers <= 1 || writers >= files) return rows
+    val target = DeltaTableVersion.deltaLogOption(spark, meta.location).getOrElse(return rows).update()
+    val compact = conf
+      .getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED)
+      .orElse(target.metadata.configuration.get("delta.autoOptimize.autoCompact"))
+    if (
+      target.version != meta.lastVersion || target.metadata.partitionColumns.nonEmpty ||
+      !compact.exists(_.equalsIgnoreCase("true"))
+    ) return rows
+    val result = rows.coalesce(writers)
+    observe(writers)
+    result
+  } catch { case NonFatal(_) => rows }
+
+  private def sourceBytes(leaf: LogicalPlan): Option[Long] = scanSize(leaf).map(_._1)
+
+  private def scanSize(leaf: LogicalPlan): Option[(Long, Long)] = leaf match {
     case r: LogicalRelation if !r.isStreaming =>
       r.relation match {
         case fs: HadoopFsRelation =>
           fs.location match {
-            case t: TahoeLogFileIndex   => t.getSnapshot.checksumOpt.map(_.tableSizeBytes)
-            case t: TahoeBatchFileIndex => Some(t.sizeInBytes)
+            case t: TahoeLogFileIndex   => t.getSnapshot.checksumOpt.map(c => c.tableSizeBytes -> c.numFiles)
+            case t: TahoeBatchFileIndex => Some(t.sizeInBytes -> t.addFiles.size.toLong)
             case _                      => None
           }
         case _ => None
