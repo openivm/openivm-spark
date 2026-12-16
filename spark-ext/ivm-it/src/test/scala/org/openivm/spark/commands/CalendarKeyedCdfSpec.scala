@@ -507,6 +507,16 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     val child = "SELECT k, v, refreshed FROM timed_view WHERE v > 3"
     sql(s"CREATE MATERIALIZED VIEW timed_child REFRESH POLICY INCREMENTAL STRICT AS $child")
     val id      = spark.sessionState.sqlParser.parseTableIdentifier("timed_view")
+    val initial = MvCatalog.lookup(spark, id).get
+    val program = ClockedCdf
+      .prepare(spark, initial.querySql, sql(initial.querySql).queryExecution.analyzed, initial.sourceTables)
+      .get
+    val schemas = initial.sourceTables.map(n => n -> spark.table(n).schema).toMap
+    val invalid = initial.copy(properties = initial.properties - CdfCreateSnapshots.Property)
+    val error = intercept[IllegalArgumentException] {
+      program.refresh(spark, invalid, schemas, Nil, Map.empty, insertOnly = false)
+    }
+    error.getMessage should include("recorded Delta identity")
     def carried = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "clocked_slice_carry")
     def check(clockOnly: Boolean): Unit = {
       val start  = mvDataVersion("timed_view")

@@ -2,7 +2,10 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
   Attribute,
+  IsNotNull,
+  Literal,
   EqualNullSafe,
   EqualTo,
   PredicateHelper,
@@ -12,14 +15,17 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Max, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
 
 import org.openivm.spark.common.{ChangeFeedStatistics, DeltaCommitClassifier, DeltaTableVersion, MvMetadata}
+
+import org.openivm.spark.optimizer.SharedMaxByAggregateRule.Replace
 
 import scala.util.control.NonFatal
 
@@ -34,29 +40,46 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     case _ => None
   }
 
+  // Regroup only exact, order-independent functions. A group can neither
+  // multiply its inputs nor introduce a global row for an empty input.
+  private def exactGroup(a: Aggregate): Boolean =
+    a.groupingExpressions.nonEmpty && bounded(a) &&
+      a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
+      !a.aggregateExpressions.exists(_.exists {
+        case e: AggregateExpression =>
+          e.aggregateFunction match {
+            case _: Count | _: Min | _: Max => !CdfNetChangeGrouping.lossless(e.dataType)
+            case _                          => true
+          }
+        case _ => false
+      })
+
   // Count every occurrence in a UNION ALL, including repeated feeds.
-  private def compactBytes(rows: DataFrame, keyProbe: Boolean): Option[Long] = {
+  private def compactBytes(
+      rows: DataFrame,
+      keyProbe: Boolean,
+      membership: Boolean = false,
+      budget: Option[Long] = None
+  ): Option[Long] = {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return None
-    val input = rows.queryExecution.analyzed
+    planBytes(
+      rows.queryExecution.analyzed,
+      keyProbe,
+      membership,
+      math.min(budget.getOrElse(conf.filesOpenCostInBytes), conf.filesMaxPartitionBytes)
+    )
+  }
+
+  private def planBytes(input: LogicalPlan, keyProbe: Boolean, membership: Boolean, budget: Long): Option[Long] = {
     if (
       input.exists {
-        case v: View if v.isTempView || keyProbe => false
-        case _: Distinct if keyProbe             => false
-        case a: Aggregate if keyProbe            =>
-          // A grouped owner lookup cannot expand its input. Only regroup
-          // order-independent values with an exact Spark representation.
-          a.groupingExpressions.isEmpty || !bounded(a) ||
-          !a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) ||
-          a.aggregateExpressions.exists(_.exists {
-            case e: AggregateExpression =>
-              e.aggregateFunction match {
-                case _: Count | _: Min | _: Max => !CdfNetChangeGrouping.lossless(e.dataType)
-                case _                          => true
-              }
-            case _ => false
-          })
+        case v: View if v.isTempView || keyProbe || membership => false
+        case _: Distinct if keyProbe                           => false
+        case a: Aggregate if keyProbe                          => !exactGroup(a)
+        case j: Join if membership && j.joinType.isInstanceOf[ExistenceJoin] =>
+          membershipKey(j).isEmpty
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
@@ -64,11 +87,11 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       }
     ) return None
     val leaves = input.collectLeaves()
-    if (!leaves.exists(feedBytes(_).isDefined)) return None
+    if (!membership && !leaves.exists(feedBytes(_).isDefined)) return None
     val bytes = leaves.foldLeft(BigInt(0)) { (sum, leaf) =>
       sum + feedBytes(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return None)
     }
-    if (bytes > math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)) None
+    if (bytes > budget) None
     else Some(bytes.toLong)
   }
 
@@ -84,12 +107,44 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       .getOrElse(rows)
   } catch { case NonFatal(_) => rows }
 
+  private def membershipKey(j: Join): Option[Attribute] = j.condition match {
+    case Some(_: EqualTo | _: EqualNullSafe) =>
+      joinKeys(j).find(a => j.right.outputSet.contains(a) && CdfNetChangeGrouping.lossless(a.dataType))
+    case _ => None
+  }
+
+  private def single(child: LogicalPlan): LogicalPlan = Repartition(1, shuffle = false, child)
+
+  private def distinctKeys(right: LogicalPlan, key: Attribute): LogicalPlan =
+    Distinct(Project(Seq(key), single(right)))
+
+  // Each lookup in a UNION can run independently. Spark pushes a semi
+  // join through COALESCE, so make the right key unique and project only
+  // the left columns. This preserves duplicates on the left and the exact
+  // null semantics of the original comparison.
+  def forUnionLookupKeys(rows: DataFrame): Option[DataFrame] = try {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    if (!spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || rows.isStreaming) return None
+    val budget = math.min(conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES), conf.filesMaxPartitionBytes)
+    val input  = ChangeFeedStatistics.sized(spark, rows).queryExecution.analyzed
+    val probes = input.transformUp { case j @ Join(left, right, LeftSemi, _, JoinHint.NONE) =>
+      membershipKey(j)
+        .filter(_ => planBytes(j, keyProbe = true, membership = false, budget = budget).nonEmpty)
+        .map { key =>
+          val matched = j.copy(left = single(left), right = distinctKeys(right, key), joinType = Inner)
+          Project(left.output, matched)
+        }
+        .getOrElse(j)
+    }
+    if (probes eq input) None else Some(StreamingDatasetAccess.ofRows(spark, probes))
+  } catch { case NonFatal(_) => None }
+
   // A semi join can only discard keys. Bound all of its scans, including
   // repeated inputs. Leave the actual payload joins distributed.
   def forLookupKeys(rows: DataFrame): Option[DataFrame] = try {
     val measured = ChangeFeedStatistics.sized(rows.sparkSession, rows)
     compactBytes(measured, keyProbe = true).map { _ =>
-      def single(child: LogicalPlan) = Repartition(1, shuffle = false, child)
       val probes = measured.queryExecution.analyzed.transformUp {
         case d: Distinct  => d.copy(child = single(d.child))
         case a: Aggregate => a.copy(child = single(a.child))
@@ -99,40 +154,55 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   } catch { case NonFatal(_) => None }
 
-  private def smallTarget(
-      input: DataFrame,
-      meta: MvMetadata,
-      inputBytes: Long,
-      eligible: => Boolean,
-      winners: Boolean = false
-  ): Option[DataFrame] = {
-    val spark = input.sparkSession
-    val conf  = spark.sessionState.conf
-    // One row per key on each side bounds the size of the winner join.
-    val limit  = if (winners) conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES) else conf.filesOpenCostInBytes
-    val budget = math.min(limit, conf.filesMaxPartitionBytes)
+  private def targetSize(input: DataFrame, meta: MvMetadata): Option[(Long, Long)] =
     for {
-      log <- DeltaTableVersion.deltaLogOption(spark, meta.location)
+      log <- DeltaTableVersion.deltaLogOption(input.sparkSession, meta.location)
       head = log.update()
       if head.version == meta.lastVersion && meta.properties
         .get(MvMetadata.TargetDeltaTableIdKey)
         .contains(head.metadata.id)
       crc <- head.checksumOpt
-      if crc.tableSizeBytes >= 0L && crc.tableSizeBytes <= budget - inputBytes && eligible
-    } yield StatementClockProjection.previousRows(spark, meta)
+      if crc.tableSizeBytes >= 0L && crc.numFiles >= 0L
+    } yield (crc.tableSizeBytes, crc.numFiles)
+
+  private def smallTarget(
+      input: DataFrame,
+      meta: MvMetadata,
+      inputBytes: Long,
+      eligible: => Boolean
+  ): Option[DataFrame] = {
+    val conf   = input.sparkSession.sessionState.conf
+    val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+    targetSize(input, meta)
+      .filter { case (bytes, _) => bytes <= budget - inputBytes && eligible }
+      .map(_ => StatementClockProjection.previousRows(input.sparkSession, meta))
   }
 
   // Whole-result folds require a terminal view and bound both the old
   // snapshot and the change scans. Bucket repairs may have consumers.
-  def priorState(
-      delta: DataFrame,
-      meta: MvMetadata,
-      eligible: => Boolean,
-      winners: Boolean = false
-  ): Option[DataFrame] = try {
+  def priorState(delta: DataFrame, meta: MvMetadata, eligible: => Boolean): Option[DataFrame] = try {
     compactBytes(delta, keyProbe = false)
-      .flatMap(bytes => smallTarget(delta, meta, bytes, eligible, winners))
+      .flatMap(bytes => smallTarget(delta, meta, bytes, eligible))
       .map(old => LockedDeltaScan.pinned(old, meta.lastVersion))
+  } catch { case NonFatal(_) => None }
+
+  /** One winner per key bounds this join. Keep at most one wave of writers
+    * at Spark's advisory size, and retain the shuffle above one partition.
+    * Only terminal results can carry unchanged keys into the next snapshot.
+    */
+  def winnerState(delta: DataFrame, meta: MvMetadata, terminal: => Boolean): Option[(DataFrame, Replace)] = try {
+    val spark  = delta.sparkSession
+    val conf   = spark.sessionState.conf
+    val budget = math.min(conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES), conf.filesMaxPartitionBytes)
+    val slots  = math.min(conf.numShufflePartitions, spark.sparkContext.defaultParallelism)
+    for {
+      changes        <- compactBytes(delta, keyProbe = false, budget = Some(budget)) if budget > 0L
+      (bytes, files) <- targetSize(delta, meta)
+      total = BigInt(bytes) + changes
+      if total <= BigInt(budget) * slots && terminal
+      writers = ((total + budget - 1) / budget).max(1).toInt
+      old     = StatementClockProjection.previousRows(spark, meta)
+    } yield LockedDeltaScan.pinned(old, meta.lastVersion) -> Replace(writers, files)
   } catch { case NonFatal(_) => None }
 
   // An insert-only feed can still replace a ranked winner. Only omit the
@@ -149,9 +219,9 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   } catch { case NonFatal(_) => false }
 
-  def publish(rows: DataFrame, path: String, filter: String = "true"): Unit =
+  def publish(rows: DataFrame, path: String, filter: String = "true", writers: Int = 1): Unit =
     rows
-      .coalesce(1)
+      .coalesce(writers)
       .write
       .format("delta")
       .mode("overwrite")
@@ -159,19 +229,19 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
       .save(path)
 
-  // A grouped UNION can implement DISTINCT over the physical columns before
-  // a lossy public projection. Keep every comparison on those same columns.
-  // Never reorder an aggregate function, a window or a join here.
-  private def compactDistinct(plan: LogicalPlan): Option[LogicalPlan] = {
+  // Keep the entire grouping tree local only when the byte budget covers
+  // all inputs and every level is exact. A projected DISTINCT still groups
+  // by the original physical columns, before any lossy public projection.
+  private def compactGroups(plan: LogicalPlan): Option[(String, LogicalPlan)] = {
     if (plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Join])) return None
-    plan.collect { case a: Aggregate => a } match {
-      case Seq(group)
-          if group.groupingExpressions.nonEmpty && group.child.exists(_.isInstanceOf[Union]) &&
-            group.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
-            !group.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression])) =>
-        Some(plan.transformUp { case a: Aggregate => a.copy(child = Repartition(1, shuffle = false, a.child)) })
-      case _ => None
-    }
+    val groups = plan.collect { case a: Aggregate => a }
+    if (groups.isEmpty || !groups.forall(exactGroup)) return None
+    val label =
+      if (groups.exists(_.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression]))))
+        "coalesced_group_extrema"
+      else if (groups.size == 1 && groups.head.child.exists(_.isInstanceOf[Union])) "coalesced_union_distinct"
+      else return None
+    Some(label -> plan.transformUp { case a: Aggregate => a.copy(child = Repartition(1, shuffle = false, a.child)) })
   }
 
   // ROW_NUMBER predicates in LEFT JOIN ... ON restrict only the lookup.
@@ -266,6 +336,35 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     val conf  = spark.sessionState.conf
     val cost  = conf.filesOpenCostInBytes
     val plan  = rows.queryExecution.analyzed
+    // Projected EXISTS produces exactly one boolean per left row. Count
+    // every input, including dimensions used in multiple subqueries.
+    if (
+      compact.nonEmpty && plan.exists {
+        case j: Join => j.joinType.isInstanceOf[ExistenceJoin]
+        case _       => false
+      }
+    ) {
+      return compactBytes(rows, keyProbe = false, membership = true)
+        .map { bytes =>
+          val joined = plan.transformUp {
+            // Spark multiplies the size estimates across successive existence joins.
+            // A distinct right key makes the cardinality bound visible to the planner.
+            // Test a separate marker so NULL <=> NULL is still a match.
+            case j @ Join(left, right, ExistenceJoin(found), _, _) =>
+              val key    = membershipKey(j).get
+              val keys   = distinctKeys(right, key)
+              val marker = Alias(Literal(true), "__openivm_match")()
+              val joined = j.copy(left = single(left), right = Project(Seq(key, marker), keys), joinType = LeftOuter)
+              val exists =
+                Alias(IsNotNull(joined.output.last), found.name)(exprId = found.exprId, qualifier = found.qualifier)
+              Project(left.output :+ exists, joined)
+          }
+          val result = StreamingDatasetAccess.ofRows(spark, joined)
+          compact.foreach(_("coalesced_membership", bytes))
+          result
+        }
+        .getOrElse(rows)
+    }
     if (
       !spark.sparkContext.isLocal || conf.numShufflePartitions <= 1 || cost <= 0 ||
       !plan.exists {
@@ -286,11 +385,13 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       val grouped = compact.filter(_ => writers == 1).flatMap { record =>
         val local =
           if (ranked)
-            Some(root.transformUp { case w: Window => w.copy(child = Repartition(1, shuffle = false, w.child)) })
-          else compactDistinct(root)
-        local.map { input =>
+            Some("coalesced_window_rank" -> root.transformUp { case w: Window =>
+              w.copy(child = Repartition(1, shuffle = false, w.child))
+            })
+          else compactGroups(root)
+        local.map { case (label, input) =>
           val result = StreamingDatasetAccess.ofRows(spark, input)
-          record(if (ranked) "coalesced_window_rank" else "coalesced_union_distinct", bytes.toLong)
+          record(label, bytes.toLong)
           result
         }
       }
@@ -299,13 +400,43 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     }
   } catch { case NonFatal(_) => rows }
 
-  private def sourceBytes(leaf: LogicalPlan): Option[Long] = leaf match {
+  // A row-local UNION can pass every input file through to a separate
+  // writer. For a small, unpartitioned replacement, keep the output below
+  // Delta's compaction threshold instead of writing and clustering twice.
+  def forTaggedUnion(rows: DataFrame, meta: MvMetadata)(observe: Int => Unit): DataFrame = try {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    if (!spark.sparkContext.isLocal || rows.isStreaming || conf.numShufflePartitions <= 1) return rows
+    val scans = rows.queryExecution.analyzed.collectLeaves().map(leaf => scanSize(leaf).getOrElse(return rows))
+    val files = scans.map(_._2).sum
+    if (
+      files <= 1 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
+      scans.map(s => BigInt(s._1)).sum > conf.filesMaxPartitionBytes
+    ) return rows
+    val writers = IntervalGridJoin.writerBudget(spark, files.toInt)
+    if (writers <= 1 || writers >= files) return rows
+    val target = DeltaTableVersion.deltaLogOption(spark, meta.location).getOrElse(return rows).update()
+    val compact = conf
+      .getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED)
+      .orElse(target.metadata.configuration.get("delta.autoOptimize.autoCompact"))
+    if (
+      target.version != meta.lastVersion || target.metadata.partitionColumns.nonEmpty ||
+      !compact.exists(_.equalsIgnoreCase("true"))
+    ) return rows
+    val result = rows.coalesce(writers)
+    observe(writers)
+    result
+  } catch { case NonFatal(_) => rows }
+
+  private def sourceBytes(leaf: LogicalPlan): Option[Long] = scanSize(leaf).map(_._1)
+
+  private def scanSize(leaf: LogicalPlan): Option[(Long, Long)] = leaf match {
     case r: LogicalRelation if !r.isStreaming =>
       r.relation match {
         case fs: HadoopFsRelation =>
           fs.location match {
-            case t: TahoeLogFileIndex   => t.getSnapshot.checksumOpt.map(_.tableSizeBytes)
-            case t: TahoeBatchFileIndex => Some(t.sizeInBytes)
+            case t: TahoeLogFileIndex   => t.getSnapshot.checksumOpt.map(c => c.tableSizeBytes -> c.numFiles)
+            case t: TahoeBatchFileIndex => Some(t.sizeInBytes -> t.addFiles.size.toLong)
             case _                      => None
           }
         case _ => None
@@ -314,7 +445,8 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   }
 
   private def bounded(n: LogicalPlan): Boolean = n match {
-    case _: Project | _: Filter | _: Window | _: Aggregate | _: SubqueryAlias | _: Union | _: LogicalRelation =>
+    case _: Project | _: Filter | _: Window | _: Aggregate | _: SubqueryAlias | _: Union | _: LogicalRelation |
+        _: View =>
       n.expressions.forall(e => e.deterministic && !SubqueryExpression.hasSubquery(e))
     // Only join two ranked sides on all of their partition keys. General
     // many-to-many joins can expand even when both inputs are tiny.

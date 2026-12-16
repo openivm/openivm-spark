@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with CdfMode {
@@ -10,6 +10,34 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     FeatureGate.ProfileRefreshKey                       -> "true",
     "spark.openivm.refresh.windowSnapshotCache.enabled" -> "true"
   )
+  it("limits a tagged union only when its files would trigger compaction") {
+    sql("CREATE TABLE metric_inputs(tag STRING, n INT) USING DELTA")
+    sql("INSERT INTO metric_inputs VALUES ('a',1),('a',1),('b',NULL)")
+    val q = Seq.fill(6)("SELECT * FROM metric_inputs").mkString(" UNION ALL ")
+    sql(s"CREATE MATERIALIZED VIEW metric_tags AS $q")
+    val meta    = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("metric_tags")).get
+    val session = spark.newSession()
+    val enabled = "spark.databricks.delta.autoCompact.enabled"
+    val files   = "spark.databricks.delta.autoCompact.minNumFiles"
+    session.conf.set("spark.sql.shuffle.partitions", "8")
+    val union = session.sql(q)
+    def budget(): Int = {
+      var cap    = 0
+      val output = CompactCdfWrite.forTaggedUnion(union, meta)(n => cap = n)
+      if (cap > 0) output.collect().toSeq should contain theSameElementsAs union.collect().toSeq
+      cap
+    }
+    session.conf.set(files, "6")
+    session.conf.set(enabled, "false")
+    budget() shouldBe 0
+    session.conf.set(enabled, "true")
+    val measured = DeltaTableVersion.deltaLogOption(spark, "metric_inputs").get.update().checksumOpt.isDefined
+    budget() shouldBe (if (measured) 4 else 0)
+    session.conf.set(files, "100")
+    budget() shouldBe 0
+    session.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
+
   it("coalesces a bounded UNION before exact duplicate elimination on key repairs only") {
     sql("CREATE TABLE dup_a(k INT, tag STRING) USING DELTA")
     sql("CREATE TABLE dup_b(k INT, tag STRING) USING DELTA")
@@ -52,6 +80,58 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
   }
 
+  it("groups a small nested pivot through a view only when every level is exact") {
+    sql("CREATE TABLE offers(k INT, tier STRING, v INT) USING DELTA")
+    sql("INSERT INTO offers VALUES (1,'a',1),(1,'a',2),(1,'b',4),(NULL,'b',NULL)")
+    sql("CREATE VIEW offer_input AS SELECT * FROM offers")
+    val measured = DeltaTableVersion.deltaLogOption(spark, "offers").get.update().checksumOpt.isDefined
+    def pivot(inner: String, outer: String) =
+      s"SELECT k, $outer AS result FROM (SELECT k, tier, $inner AS x FROM offer_input GROUP BY k,tier) g GROUP BY k"
+    val query             = pivot("max(v)", "min(x)")
+    var labels            = List.empty[String]
+    def hinted(q: String) = CompactCdfWrite(sql(q), Some((label, _) => labels = label :: labels))(_ => ())
+    val output            = hinted(query)
+    labels shouldBe (if (measured) List("coalesced_group_extrema") else Nil)
+    output.collect().toSeq should contain theSameElementsAs sql(query).collect().toSeq
+    labels = Nil
+    hinted(pivot("first(v)", "max(x)"))
+    hinted(pivot("min(v)", "sum(x)"))
+    hinted(pivot("max(cast(v as double))", "count(x)"))
+    labels shouldBe empty
+  }
+
+  it("uses a single match per key for bounded EXISTS chains including null-safe checks") {
+    import org.apache.spark.sql.catalyst.optimizer.{PullupCorrelatedPredicates, RewritePredicateSubquery}
+    import org.apache.spark.sql.openivm.StreamingDatasetAccess
+    sql("CREATE TABLE membership_input(id INT, a INT, b INT) USING DELTA")
+    sql("INSERT INTO membership_input VALUES (1,1,NULL),(1,1,NULL),(2,NULL,3),(3,4,9)")
+    sql("CREATE TABLE membership_keys(k INT) USING DELTA")
+    sql("INSERT INTO membership_keys VALUES (1),(1),(NULL),(NULL),(3)")
+    val q = """SELECT id, EXISTS (SELECT 1 FROM membership_keys l WHERE l.k = f.a) a,
+      | EXISTS (SELECT 1 FROM membership_keys r WHERE r.k <=> f.b) b FROM membership_input f""".stripMargin
+    var labels = List.empty[String]
+    def hinted(query: String) = {
+      labels = Nil
+      val plan = RewritePredicateSubquery(PullupCorrelatedPredicates(sql(query).queryExecution.analyzed))
+      CompactCdfWrite(StreamingDatasetAccess.ofRows(spark, plan), Some((step, _) => labels = step :: labels))(_ => ())
+    }
+    val actual = hinted(q)
+    actual.collect().toSeq should contain theSameElementsAs sql(q).collect().toSeq
+    val tables = Seq("membership_input", "membership_keys")
+    val measured =
+      tables.forall(name => DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined)
+    labels shouldBe (if (measured) List("coalesced_membership") else Nil)
+    hinted(q.replace("l.k = f.a", "l.k = f.a AND l.k < f.id"))
+    labels shouldBe empty
+    val option = "spark.sql.files.openCostInBytes"
+    val saved  = spark.conf.get(option)
+    try {
+      spark.conf.set(option, "1")
+      hinted(q)
+      labels shouldBe empty
+    } finally spark.conf.set(option, saved)
+  }
+
   it("coalesces small owner probes while preserving NULL keys and both change images") {
     sql("CREATE TABLE probe_owners(k INT, v INT) USING DELTA")
     sql("INSERT INTO probe_owners VALUES (1,9),(1,3),(2,5),(NULL,4),(3,7)")
@@ -76,6 +156,26 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     CompactCdfWrite.forLookupKeys(
       sql(query.replace("LEFT SEMI JOIN", "INNER JOIN").replace("DISTINCT k", "DISTINCT owners.k"))
     ) shouldBe None
+    val lookup = """SELECT owners.k FROM probe_owners owners
+      | LEFT SEMI JOIN table_changes('probe_changes', 1, 2) d ON owners.k <=> d.k""".stripMargin
+    val owners = sql(lookup + " UNION ALL " + lookup.replace("<=>", "="))
+    val union  = CompactCdfWrite.forUnionLookupKeys(owners)
+    if (spark.version.startsWith("4.")) assert(union.isDefined)
+    union.foreach { frame =>
+      frame.collect().toSeq should contain theSameElementsAs owners.collect().toSeq
+      assert(frame.queryExecution.analyzed.collect {
+        case j: org.apache.spark.sql.catalyst.plans.logical.Join
+            if j.joinType == org.apache.spark.sql.catalyst.plans.Inner =>
+          j
+      }.size == 2)
+    }
+    CompactCdfWrite.forUnionLookupKeys(sql(lookup.replace("<=>", ">="))) shouldBe None
+    val advisory = "spark.sql.adaptive.advisoryPartitionSizeInBytes"
+    val previous = spark.conf.getOption(advisory)
+    try {
+      spark.conf.set(advisory, "1")
+      CompactCdfWrite.forUnionLookupKeys(owners) shouldBe None
+    } finally previous.fold(spark.conf.unset(advisory))(spark.conf.set(advisory, _))
     val option = "spark.sql.files.openCostInBytes"
     val saved  = spark.conf.get(option)
     try {

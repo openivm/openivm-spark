@@ -190,6 +190,8 @@ private[commands] object InventorySnapshot extends PredicateHelper {
     val refreshType         = RefreshTypeCode.WindowPartition
     val refreshTypeName     = "WINDOW_PARTITION"
 
+    override def drivingTable: Option[String] = Some(source)
+
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = {
       val local = for {
         scalar <- scalars.headOption if scalars.size == 1

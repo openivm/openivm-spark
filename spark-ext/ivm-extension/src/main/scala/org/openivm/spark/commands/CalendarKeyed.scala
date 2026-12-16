@@ -373,7 +373,23 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       val sources   = input.meta.sourceTables
       val sourceOf  = WindowRefreshSources.resolve(spark, sources).get
       val snapshots = scala.collection.mutable.Map.empty[(String, Seq[ExprId]), LogicalPlan]
-      input.pinned.bind(spark, frozen, (rows, s) => snapshots.update((s.name, rows.output.map(_.exprId)), rows))
+      // Reuse the pinned file list when finding owners and again when resolving
+      // their EXISTS checks. A lookup can occur once per dimension in each job.
+      val membership = frozen.exists {
+        case j: Join => j.joinType.isInstanceOf[ExistenceJoin]
+        case _       => false
+      }
+      input.pinned.bind(
+        spark,
+        frozen,
+        (rows, s) => {
+          val scan =
+            if (membership)
+              LockedDeltaScan.pinned(StreamingDatasetAccess.ofRows(spark, rows), s.version).queryExecution.analyzed
+            else rows
+          snapshots.update((s.name, rows.output.map(_.exprId)), scan)
+        }
+      )
       def bind(plan: LogicalPlan): LogicalPlan = sourceOf(plan) match {
         case Some(name) => snapshots((name, plan.output.map(_.exprId)))
         case None       => plan.mapChildren(bind)
@@ -481,18 +497,24 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         }
         if UnionRepairKeys.matches(keys, rows, frozen.schema)
         if projected.forall(c => !keys.columns.exists(_.equalsIgnoreCase(c._1)))
+        // A lookup change can match many rows in each UNION arm. Collapse
+        // repeated keys before applying the driver's row budget. Direct
+        // images still take the cheaper bounded scan.
+        expanded = frozen.isInstanceOf[Union] && keys.queryExecution.analyzed.exists {
+          case j: Join => j.joinType == LeftSemi
+          case _       => false
+        }
+        packed = if (expanded && ranked && ordinal.isEmpty) CompactCdfWrite.forUnionLookupKeys(keys) else None
       } yield Update(
-        reason,
+        if (packed.isDefined) "union_compact_lookups" else reason,
         () =>
           ordinal.fold {
-            // A lookup change can match many rows in each UNION arm. Collapse
-            // repeated keys before applying the driver's row budget. Direct
-            // images still take the cheaper bounded scan.
-            val expanded = frozen.isInstanceOf[Union] && keys.queryExecution.analyzed.exists {
-              case j: Join => j.joinType == LeftSemi
-              case _       => false
+            val probe = packed.getOrElse {
+              if (membership && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
+                CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
+              else keys
             }
-            input.replaceKeys(keys, _ => rows, projected, keepDistinct = grid.isDefined || expanded) {
+            input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) {
               UnionRepairKeys.restrict(rows, keys)
             }
           }(_.write(input, keys, rows))
