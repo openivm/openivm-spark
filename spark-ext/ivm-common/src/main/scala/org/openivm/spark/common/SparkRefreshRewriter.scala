@@ -2169,8 +2169,11 @@ object SparkRefreshRewriter {
 
   /** Reuse the parsed join sites after collecting their bounded delta keys. */
   private[spark] def planRegularNtermPruning(sql: String): RegularNtermPruning = {
+    // A pinned source is read either with time travel or through the
+    // snapshot view registered for it.
     val ctes =
-      if ("(?is)\\bVERSION\\s+AS\\s+OF\\b".r.findFirstIn(sql).isDefined) parseLeadingCtes(sql)
+      if ("(?is)\\bVERSION\\s+AS\\s+OF\\b|\\bopenivm_source_snapshot_".r.findFirstIn(sql).isDefined)
+        parseLeadingCtes(sql)
       else Seq.empty
     new RegularNtermPruning(sql, ctes, regularNtermPruneSites(ctes))
   }

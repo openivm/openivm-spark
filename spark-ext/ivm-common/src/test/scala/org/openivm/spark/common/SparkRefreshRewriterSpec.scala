@@ -2847,6 +2847,12 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         rewritten should include("FROM t1_projection")
         rewritten should include("FROM `accounts` VERSION AS OF 17")
       }
+      val pinnedView = sql.replace("`accounts` VERSION AS OF 17", "`openivm_source_snapshot_accounts`")
+      SparkRefreshRewriter.regularNtermKeyRequests(pinnedView) shouldBe Seq(request)
+      SparkRefreshRewriter
+        .pruneRegularNtermWithLiteralKeys(pinnedView, Map(request -> Seq("10", "20"))) should include(
+        "WHERE t2_account_id IN (10, 20)"
+      )
       val disjunction = wrapped.replace("AND", "OR")
       SparkRefreshRewriter.regularNtermKeyRequests(disjunction) shouldBe empty
       SparkRefreshRewriter.pruneRegularNtermWithLiteralKeys(disjunction, Map(request -> Seq("10"))) shouldBe disjunction
