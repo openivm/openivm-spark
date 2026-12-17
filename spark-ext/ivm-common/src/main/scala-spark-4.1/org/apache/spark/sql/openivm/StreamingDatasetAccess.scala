@@ -11,6 +11,14 @@ import scala.jdk.CollectionConverters._
 
 /** Narrow bridge to Spark 4.1's classic Dataset factory. */
 object StreamingDatasetAccess {
+
+  /** The microbatch session is cloned before onQueryStarted. Never change the caller's session. */
+  def streamSession(query: org.apache.spark.sql.streaming.StreamingQuery): Option[SparkSession] = query match {
+    case wrapped: org.apache.spark.sql.execution.streaming.runtime.StreamingQueryWrapper =>
+      Some(wrapped.streamingQuery.sparkSessionForStream)
+    case _ => None
+  }
+
   def fromInternalRows(
       spark: SparkSession,
       rows: org.apache.spark.rdd.RDD[org.apache.spark.sql.catalyst.InternalRow],

@@ -23,10 +23,7 @@ private[commands] object ClockedUnionPartition {
   // Read only the key from the pinned target to prove no row would be lost
   // by skipping Delta's row-level delete. Keep the slice on incoming rows.
   def coversTarget(plan: ClockedCdf.Plan, spark: SparkSession, meta: MvMetadata, predicate: String): Boolean =
-    plan.isInstanceOf[Partitioned] && LockedDeltaScan
-      .pinned(StatementClockProjection.previousRows(spark, meta), meta.lastVersion)
-      .where(s"NOT coalesce(($predicate), false)")
-      .isEmpty
+    plan.isInstanceOf[Partitioned] && StatementClockProjection.coversTarget(spark, meta, predicate)
 
   def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[ClockedCdf.Plan] = Try {
     val root = InlineCTE(alwaysInline = true)(query)

@@ -10,7 +10,7 @@ import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, L
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{StringType, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
 import org.openivm.spark.optimizer.PrefixRangeMin
@@ -120,6 +120,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     Link(pairs.map(_._1), pairs.map(_._2), pairs.indices.filterNot(i => pairs(i)._3).toSet)
   }
 
+  private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean)
+
   private final class Planner(
       spark: SparkSession,
       query: LogicalPlan,
@@ -130,10 +132,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   ) {
     val kind: String    = WindowPartitionKeys.kind(refreshType)
     private val sources = new java.util.IdentityHashMap[LogicalPlan, String]()
-    private val root    = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name))
+    private val root    = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true)
     private lazy val previous = {
       val byId = mutable.Map.empty[(String, ExprId), LogicalPlan]
-      before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf)
+      before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
       byId
     }
     private val cached                  = mutable.ArrayBuffer.empty[RDD[InternalRow]]
@@ -143,13 +145,36 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // An SQL cache still embeds its producer in every physical plan and AQE event.
     // Stage the bounded data once, with its own observable SQL execution. Keep
     // recoverable RDD lineage, but never inline both copies at each lookup fork.
-    def stage(frame: DataFrame, name: String): (DataFrame, Long) = {
+    def stage(frame: DataFrame, name: String, forWrite: Boolean = false): Staged = {
       val execution = frame.queryExecution
       SQLExecution.withNewExecutionId(execution, Some(name)) {
         val data = execution.toRdd.map(_.copy()).setName(name).persist(StorageLevel.MEMORY_AND_DISK)
         cached += data
-        val size = data.count()
-        StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema) -> size
+        // Staging hides the scan estimates used by CompactCdfWrite. Measure the
+        // actual output during the existing count, before any further filtering.
+        val conf = spark.sessionState.conf
+        val budget =
+          if (forWrite && spark.sparkContext.isLocal && conf.numShufflePartitions > 1)
+            math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes).min(Int.MaxValue.toLong)
+          else 0L
+        val (size, bytes) =
+          if (budget <= 0) data.count() -> 0L
+          else
+            data
+              .mapPartitions { rows =>
+                var n     = 0L
+                var total = 0L
+                rows.foreach { row =>
+                  n += 1
+                  if (total < budget) row match {
+                    case r: UnsafeRow => total += r.getSizeInBytes
+                    case _            => total = budget
+                  }
+                }
+                Iterator.single(n -> total)
+              }
+              .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> math.min(budget, a._2 + b._2))
+        Staged(StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema), size, bytes < budget)
       }
     }
 
@@ -158,7 +183,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (plan.maxRows.contains(0L)) return LocalRelation(plan.output)
       val reused = shared.getOrElseUpdate(
         plan.canonicalized, {
-          val (frame, size) = stage(rows(plan), s"${kind}_domain")
+          val Staged(frame, size, _) = stage(rows(plan), s"${kind}_domain")
           if (size == 0L) LocalRelation(plan.output) else frame.queryExecution.analyzed
         }
       )
@@ -549,7 +574,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       batches: Map[String, CdfChangeBatch],
       feeds: Map[String, DataFrame],
       profile: RefreshProfile
-  )(replace: (DataFrame, DataFrame) => Unit): Unit = {
+  )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val query   = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed))
     val capture = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query, locked)
     prove(capture.sources.forall(_.tracked) && batches.keySet == feeds.keySet, "Incomplete window input coverage")
@@ -594,16 +619,25 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     )
     val window  = meta.refreshType == RefreshTypeCode.WindowPartition
     val ordinal = if (window) OrdinalSuffix.analyze(query, composite = true, scopedInputs = true) else None
-    val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, before, feeds, meta.refreshType)
+    val signed =
+      if (ordinal.exists(_.order.exists(k => query.schema(k).dataType == StringType)))
+        cut.sources.flatMap { source =>
+          batches.get(source.name).map { batch =>
+            source.name -> ClockedCdf.readChanges(spark, source, batch, locked, byteExactOrder = true)
+          }
+        }.toMap
+      else feeds
+    val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, before, signed, meta.refreshType)
     val kind    = planner.kind
     try {
       val (keys, scoped) = planner.scoped(table.schema, ordinal.map(_.order.head))
-      val stored = spark.read
+      val previous = spark.read
         .format("delta")
         .option("ignoreMissingFiles", "false")
         .option("ignoreCorruptFiles", "false")
         .option("versionAsOf", head.version)
         .load(meta.location)
+      val stored = if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(previous, head.version) else previous
       prove(
         WindowActiveKeys.comparable(stored.schema, keys.columns.toSeq) && !stored.columns.exists(n =>
           n.equalsIgnoreCase("openivm_active_sign") || n.equalsIgnoreCase("openivm_active_net")
@@ -616,30 +650,35 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           rows
         }
         else None
-      val (fresh, selected) = planner.stage(optimized.getOrElse(scoped), s"${kind}_selected_rows")
-      val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh, stored)) match {
+      val fresh = planner.stage(optimized.getOrElse(scoped), s"${kind}_selected_rows", forWrite = ordinal.isEmpty)
+      val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
-          val (rows, size) = planner.stage(numbered, "window_ordinal_suffix")
-          profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=$size", 0L)
-          rows -> tail
+          val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
+          profile.appendStep("window_ordinal_suffix", s"prefix=$offset;rows=${staged.size}", 0L)
+          staged -> tail
         case None => fresh -> UnionRepairKeys.restrict(stored, keys)
       }
-      // The new stage gives the keys independent attributes for the final semi-join.
-      val diff            = WindowActiveKeys.changedKeys(current, prior, keys.columns.toSeq)
-      val (changed, size) = planner.stage(diff, s"${kind}_changed_keys")
+      // A fixed UNION member may share the leading key, but never the positive rank.
+      val fields                   = ordinal.filter(_.hasConstant).fold(keys.columns.toSeq)(o => Seq(o.rank))
+      val diff                     = WindowActiveKeys.changedKeys(current.rows, prior, fields)
+      val Staged(changed, size, _) = planner.stage(diff, s"${kind}_changed_keys")
       cut.verify(spark)
       require(
         MvCommandHelper.deltaPhysicalIdentity(spark, target).contains(identity) &&
           log.update().version == head.version,
         "Window target changed before write"
       )
-      if (size != 0) replace(changed, UnionRepairKeys.restrict(current, changed))
+      if (size != 0) replace(changed, UnionRepairKeys.restrict(current.rows, changed), current.singleWriter)
       val scope = meta.refreshType match {
         case RefreshTypeCode.GroupRecompute   => "affected_groups"
         case RefreshTypeCode.SimpleProjection => "affected_keys"
         case _                                => "affected_partitions"
       }
-      profile.appendStep(s"${kind}_execution_scope", s"scope=$scope;changed_keys=$size;selected_rows=$selected", 0L)
+      profile.appendStep(
+        s"${kind}_execution_scope",
+        s"scope=$scope;changed_keys=$size;selected_rows=${fresh.size}",
+        0L
+      )
     } finally planner.release()
   }
 }

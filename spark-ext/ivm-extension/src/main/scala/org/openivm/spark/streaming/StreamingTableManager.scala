@@ -2893,7 +2893,7 @@ private[streaming] object StreamingTableRegistry {
         true
       }
     }
-    if (install) spark.streams.addListener(new RegistryListener(registry))
+    if (install) spark.streams.addListener(new RegistryListener(registry, Some(new java.lang.ref.WeakReference(spark))))
   }
 
   def register(
@@ -3015,13 +3015,19 @@ private[streaming] object StreamingTableRegistry {
       }
     }
 
-  private[streaming] final class RegistryListener(registry: ContextRegistry) extends StreamingQueryListener {
+  private[streaming] final class RegistryListener(
+      registry: ContextRegistry,
+      session: Option[java.lang.ref.WeakReference[SparkSession]] = None
+  ) extends StreamingQueryListener {
     override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit =
       Option(registry.preparedNames.remove(event.name)).foreach { key =>
         Option(registry.entries.get(key)).foreach { entry =>
           val deadline = entry.started(event.id.toString, event.runId.toString)
           registry.queryToTarget.put(event.id.toString, key)
           deadline.foreach(registry.watch(entry, event.runId.toString, _))
+          session.flatMap(ref => Option(ref.get())).foreach { spark =>
+            StreamingCheckpointFileManager.onStart(spark, event, entry.target)
+          }
         }
       }
 
