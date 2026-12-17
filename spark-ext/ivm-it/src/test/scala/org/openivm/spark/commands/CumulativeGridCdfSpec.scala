@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.expressions.XxHash64
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Window}
-import org.openivm.spark.common.RefreshProfileCatalog
+import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with CdfMode {
@@ -161,6 +161,13 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
       .toSeq
     images("delete") should contain theSameElementsAs before
     images("insert") should contain theSameElementsAs spark.table("curve").collect().toSeq
+
+    // OPTIMIZE preserves the rows but VACUUM may remove the recorded files.
+    // The following refresh must use the live target and its ordinary filter.
+    val recorded = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("curve")).get
+    spark.sql(s"OPTIMIZE delta.`${recorded.location}` ZORDER BY (k)").collect()
+    mvDataVersion("curve") should be > recorded.lastVersion
+    StatementClockProjection.coversTarget(spark, recorded, "tag IS NOT NULL") shouldBe false
   }
 
   private def profiles = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "window_cumulative_grid")
