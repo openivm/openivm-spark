@@ -42,6 +42,9 @@ incremental program. When the compiler selects either, Spark traces both change
 images to stored keys, including owners reached through lookup joins. It reads
 complete affected partitions **before** evaluating each window, then compares
 only the selected output bags. Composite and large key sets stay distributed.
+Replacement preserves every copy in a changed output key. Its Delta feed can
+contain cancelling delete/insert pairs within that key; consumers apply the
+signed change, not a distinct set of values.
 An unprovable scope fails before the target or its consumption cursors change.
 This does not change `AUTO`, `FULL`, or native delta-derived scopes.
 
@@ -106,7 +109,10 @@ plans and unproved state lag fail instead of advancing the cursor.
 
 ### Opt-in STRICT correctness repair
 
-This legacy option does not apply to relation-local subscriptions.
+This legacy option does not apply to relation-local subscriptions. For an
+ordinary partitioned `INCREMENTAL STRICT` window it permits only a verified
+whole-source overwrite, not a missing watermark or feed, a changed identity,
+or a predicate or dynamic overwrite.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.

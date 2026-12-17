@@ -74,7 +74,8 @@ class WindowResultDiffDisjointCdfSpec extends IvmParitySpecBase("window-result-d
       "CREATE MATERIALIZED VIEW locked_ranked_child REFRESH POLICY INCREMENTAL STRICT AS SELECT * FROM locked_ranked_mv WHERE k = 10"
     )
 
-    def profileSteps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split('.').last == "locked_ranked_mv_auto")
+    def profileSteps =
+      RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split('.').last == "locked_ranked_mv_auto")
 
     sql("UPDATE lookup_base SET published = TIMESTAMP '2026-01-02'")
     refreshMv("lookup_mv")
