@@ -13325,6 +13325,12 @@ case class RefreshMaterializedViewCommand(
           names.exists(name => names.count(_.equalsIgnoreCase(name)) != 1) ||
           signed.schema.fields.map(field => field.name -> field.dataType).toSeq != projection
         ) true
+        else if ({
+          // Rows can only cancel when as many are retracted as inserted. One global
+          // sum settles most batches without shuffling the rows by every column.
+          val signs = signed.agg(sum(col(quoteCol(SignColumn)).cast("long"))).head()
+          !signs.isNullAt(0) && signs.getLong(0) != 0L
+        }) true
         else {
           val key = rowFields.map(field => col(quoteCol(field.name)))
           val net = Iterator
