@@ -37,6 +37,27 @@ import scala.util.control.NonFatal
 private[commands] object UnionRepairKeys extends PredicateHelper {
   final case class Slice(keys: DataFrame, rows: DataFrame, restrict: String => DataFrame)
 
+  private def strip(e: Expression): Expression = e match {
+    case a: Alias => a.child
+    case _        => e
+  }
+
+  def through(key: Expression, from: Seq[Attribute], to: Seq[Expression]): Expression = {
+    val mapping = AttributeMap(from.zip(to.map(strip)))
+    key.transformUp { case a: Attribute => mapping(a) }
+  }
+
+  def functionOf(term: Expression, parts: Seq[Expression]): Boolean = {
+    if (term.exists(_.isInstanceOf[AggregateExpression])) return false
+    val known = parts.filter(e => CdfNetChangeGrouping.lossless(e.dataType))
+    term
+      .transformDown {
+        case e if known.exists(_.semanticEquals(e)) => Literal.create(null, e.dataType)
+      }
+      .references
+      .isEmpty
+  }
+
   def windowSlices(
       spark: SparkSession,
       query: LogicalPlan,
@@ -82,14 +103,6 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     )
       return Left("query_shape")
     val sourceOf = WindowRefreshSources.resolve(spark, sources).get
-    def strip(e: Expression): Expression = e match {
-      case a: Alias => a.child
-      case _        => e
-    }
-    def through(key: Expression, from: Seq[Attribute], to: Seq[Expression]): Expression = {
-      val mapping = AttributeMap(from.zip(to.map(strip)))
-      key.transformUp { case a: Attribute => mapping(a) }
-    }
     final case class Lookup(
         owner: LogicalPlan,
         joinKey: Expression,
@@ -129,16 +142,6 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
     // window. The SELECT can independently apply the same expression (e.g.
     // lower(trim(id))). Prove that the output is a function of the partition,
     // never that the unnormalized source column is itself a key.
-    def functionOf(term: Expression, parts: Seq[Expression]): Boolean = {
-      if (term.exists(_.isInstanceOf[AggregateExpression])) return false
-      val known = parts.filter(e => CdfNetChangeGrouping.lossless(e.dataType))
-      term
-        .transformDown {
-          case e if known.exists(_.semanticEquals(e)) => Literal.create(null, e.dataType)
-        }
-        .references
-        .isEmpty
-    }
     def partitionLocal(w: Window, key: Expression): Boolean = {
       val (term, parts) = w.child match {
         case p: Project if windowSlice =>

@@ -1,0 +1,373 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, Min}
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.{FullOuter, Inner, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.StructType
+import org.openivm.spark.common._
+
+import scala.collection.mutable
+
+/** Trace signed changes up to a stored key, then push that domain back down the defining query.
+  * A lookup can use a different key from its owner. In that case first find the matching
+  * partitions, then read *all* their peers before applying the original window and filters.
+  */
+private[commands] object WindowPartitionKeys extends PredicateHelper {
+  import UnionRepairKeys.{functionOf, through}
+
+  val Step = "window_partition_keys"
+
+  private type Terms = Seq[Expression]
+
+  private def project(plan: LogicalPlan, terms: Terms): LogicalPlan = {
+    require(
+      terms.nonEmpty && terms.forall(e => e.references.nonEmpty && e.references.subsetOf(plan.outputSet)),
+      "Missing window domain input"
+    )
+    Project(terms.zipWithIndex.map { case (e, i) => Alias(e, s"openivm_domain_$i")() }, plan)
+  }
+
+  private final case class Domain(terms: Terms, keys: LogicalPlan, nonNull: Set[Int] = Set.empty) {
+    require(
+      terms.nonEmpty && terms.map(_.dataType) == keys.output.map(_.dataType) &&
+        terms.forall(e => e.references.nonEmpty && CdfNetChangeGrouping.lossless(e.dataType)),
+      "Unsafe window key"
+    )
+
+    def restrict(plan: LogicalPlan): LogicalPlan = {
+      val tests = terms.indices.map { i =>
+        if (nonNull(i)) EqualTo(terms(i), keys.output(i)): Expression
+        else EqualNullSafe(terms(i), keys.output(i)): Expression
+      }
+      Join(plan, keys, LeftSemi, Some(tests.reduce(And(_, _))), JoinHint.NONE)
+    }
+
+    def subset(indices: Seq[Int]): Domain =
+      Domain(
+        indices.map(terms),
+        project(keys, indices.map(keys.output)),
+        indices.indices.filter(i => nonNull(indices(i))).toSet
+      )
+  }
+
+  private final case class Link(left: Terms, right: Terms, ordinary: Set[Int]) {
+    def coalesced(e: Expression): Option[Int] = e match {
+      case Coalesce(Seq(a, b)) =>
+        left.indices.find { i =>
+          (a.semanticEquals(left(i)) && b.semanticEquals(right(i))) ||
+          (b.semanticEquals(left(i)) && a.semanticEquals(right(i)))
+        }
+      case _ => None
+    }
+  }
+
+  private def link(j: Join): Link = {
+    val pairs = j.condition.toSeq
+      .flatMap(splitConjunctivePredicates)
+      .flatMap {
+        case EqualTo(a, b)       => Seq((a, b, true), (b, a, true))
+        case EqualNullSafe(a, b) => Seq((a, b, false), (b, a, false))
+        case _                   => Nil
+      }
+      .filter { case (a, b, _) =>
+        a.references.nonEmpty && a.references.subsetOf(j.left.outputSet) &&
+        b.references.nonEmpty && b.references.subsetOf(j.right.outputSet) &&
+        a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType)
+      }
+    require(pairs.nonEmpty, "Joined window requires an equality anchor")
+    Link(pairs.map(_._1), pairs.map(_._2), pairs.indices.filter(i => pairs(i)._3).toSet)
+  }
+
+  private def local(w: Window, e: Expression): Boolean = w.child match {
+    case p: Project if e.references.subsetOf(p.outputSet) =>
+      def expand(term: Expression) = through(term, p.output, p.projectList)
+      functionOf(expand(e), w.partitionSpec.map(expand))
+    case _ => functionOf(e, w.partitionSpec)
+  }
+
+  private def owner(node: LogicalPlan, key: Expression): Boolean = {
+    if (key.references.isEmpty || !key.references.subsetOf(node.outputSet)) return false
+    node match {
+      case p: Project   => owner(p.child, through(key, p.output, p.projectList))
+      case a: Aggregate => functionOf(through(key, a.output, a.aggregateExpressions), a.groupingExpressions)
+      case w: Window    => local(w, key)
+      case j: Join if j.joinType == FullOuter         => link(j).coalesced(key).nonEmpty
+      case j: Join                                    => owner(j.left, key)
+      case _: Filter | _: SubqueryAlias | _: Distinct => owner(node.children.head, key)
+      case _                                          => false
+    }
+  }
+
+  private final class Planner(
+      spark: SparkSession,
+      query: LogicalPlan,
+      cut: CdfCreateSnapshots.Captured,
+      before: CdfCreateSnapshots.Captured,
+      feeds: Map[String, DataFrame]
+  ) {
+    private val sources = new java.util.IdentityHashMap[LogicalPlan, String]()
+    private val root    = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name))
+    private lazy val previous = {
+      val byId = mutable.Map.empty[ExprId, LogicalPlan]
+      before.bind(spark, query, (leaf, _) => byId(leaf.output.head.exprId) = leaf)
+      byId
+    }
+    private val cached                  = mutable.ArrayBuffer.empty[DataFrame]
+    private def rows(plan: LogicalPlan) = StreamingDatasetAccess.ofRows(spark, plan)
+
+    // Truncate the logical plan at forks: each selected input supplies both the join
+    // and the domain for the next lookup. Inlining both copies doubles each level.
+    private def share(plan: LogicalPlan): LogicalPlan = {
+      cached += rows(plan).persist()
+      val reused = rows(plan).queryExecution.withCachedData
+      require(reused.output.map(_.dataType) == plan.output.map(_.dataType), "Window domain schema changed")
+      // Analysis may deduplicate the attributes of a repeated source on a reverse lookup.
+      Project(
+        plan.output.zip(reused.output).map { case (original, actual) =>
+          Alias(actual, original.name)(
+            exprId = original.exprId,
+            qualifier = original.qualifier,
+            explicitMetadata = Some(original.metadata)
+          )
+        },
+        reused
+      )
+    }
+
+    def release(): Unit = cached.reverseIterator.foreach(_.unpersist())
+
+    private def validate(node: LogicalPlan): Unit = if (!sources.containsKey(node)) {
+      require(
+        node.expressions.forall(e =>
+          AppendOnlyProjection.rowLocal(e) &&
+            !e.exists(FullSourceSnapshot.changesWithoutCommit)
+        ),
+        "Unstable window input"
+      )
+      node match {
+        case _: Project | _: SubqueryAlias | _: Filter | _: Distinct => ()
+        case a: Aggregate if a.groupingExpressions.nonEmpty          => ()
+        case w: Window if w.partitionSpec.nonEmpty                   => ()
+        case j: Join if Set[org.apache.spark.sql.catalyst.plans.JoinType](Inner, LeftOuter, FullOuter)(j.joinType) =>
+          link(j)
+        case _ => throw new IllegalArgumentException(s"Unsupported window input: ${node.nodeName}")
+      }
+      node.children.foreach(validate)
+    }
+
+    private def grouped(a: Aggregate, terms: Terms): Terms =
+      terms.map(through(_, a.output, a.aggregateExpressions))
+
+    private def fullKeys(j: Join, terms: Terms): (Terms, Terms) = {
+      val pair = link(j)
+      val indices = terms.map(e =>
+        pair.coalesced(e).getOrElse(throw new IllegalArgumentException("Missing coalesced full join key"))
+      )
+      indices.map(pair.left) -> indices.map(pair.right)
+    }
+
+    /** Every returned key is a candidate, not necessarily a change. A missing old
+      * owner in a reverse lookup is covered by the owner's own preimage.
+      */
+    private def affected(node: LogicalPlan, terms: Terms): Option[LogicalPlan] = {
+      def both(child: LogicalPlan, parts: Terms, apply: LogicalPlan => LogicalPlan): Option[LogicalPlan] =
+        affected(child, parts).map { keys =>
+          val domain = Domain(parts, share(keys))
+          Union(Seq(true, false).map(old => project(apply(read(child, domain, old)), terms)))
+        }
+      if (sources.containsKey(node)) feeds.get(sources.get(node)).map { feed =>
+        val delta = feed.queryExecution.analyzed
+        val matched = node.output.map { a =>
+          val columns = delta.output.filter(b => b.name == a.name && b.dataType == a.dataType)
+          require(columns.size == 1, "Signed window input schema changed")
+          columns.head
+        }
+        project(delta, terms.map(through(_, node.output, matched)))
+      }
+      else
+        node match {
+          case p: Project => affected(p.child, terms.map(through(_, p.output, p.projectList)))
+          case _: Filter | _: SubqueryAlias | _: Distinct => affected(node.children.head, terms)
+          case a: Aggregate =>
+            val mapped = grouped(a, terms)
+            if (mapped.forall(functionOf(_, a.groupingExpressions))) affected(a.child, mapped)
+            else both(a.child, a.groupingExpressions, child => a.copy(child = child))
+          case w: Window if terms.forall(local(w, _)) => affected(w.child, terms)
+          case w: Window                              =>
+            // A partition can lose its old winner or acquire another owner. Include
+            // every candidate in both images, without assuming a digest is unique.
+            both(w.child, w.partitionSpec, identity)
+          case j: Join if j.joinType == FullOuter =>
+            val (left, right) = fullKeys(j, terms)
+            union(affected(j.left, left), affected(j.right, right))
+          case j: Join =>
+            require(terms.forall(_.references.subsetOf(j.left.outputSet)), "Missing preserved window owner")
+            val pair = link(j)
+            val reverse = affected(j.right, pair.right).map { keys =>
+              val owners = read(j.left, Domain(pair.left, keys, pair.ordinary), old = false)
+              project(owners, terms)
+            }
+            union(affected(j.left, terms), reverse)
+          case _ => throw new IllegalArgumentException(s"Untracked window input: ${node.nodeName}")
+        }
+    }
+
+    private def union(a: Option[LogicalPlan], b: Option[LogicalPlan]): Option[LogicalPlan] =
+      (a.toList ++ b).reduceOption((x, y) => Union(Seq(x, y)))
+
+    // A non-null equality on an optionally exposed extremum can only match
+    // one of the original values. Re-evaluate the complete groups afterwards.
+    private def candidate(term: Expression): Expression = term match {
+      case CaseWhen(Seq((_, value)), otherwise) if otherwise.forall {
+            case Literal(null, _) => true
+            case _                => false
+          } =>
+        candidate(value)
+      case AggregateExpression(Min(arg), Complete, false, None, _) => arg
+      case AggregateExpression(Max(arg), Complete, false, None, _) => arg
+      case _ => throw new IllegalArgumentException("Cannot bound the aggregate lookup key")
+    }
+
+    private def read(node: LogicalPlan, d: Domain, old: Boolean): LogicalPlan = {
+      require(d.terms.forall(_.references.subsetOf(node.outputSet)), "Window key crosses a computed boundary")
+      if (sources.containsKey(node)) d.restrict(if (old) previous(node.output.head.exprId) else node)
+      else
+        node match {
+          case p: Project =>
+            p.copy(child = read(p.child, d.copy(terms = d.terms.map(through(_, p.output, p.projectList))), old))
+          case f: Filter =>
+            val present  = splitConjunctivePredicates(f.condition).collect { case IsNotNull(e) => e }
+            val required = d.terms.indices.filter(i => present.exists(_.semanticEquals(d.terms(i))))
+            f.copy(child = read(f.child, d.copy(nonNull = d.nonNull ++ required), old))
+          case _: SubqueryAlias | _: Distinct           => node.withNewChildren(Seq(read(node.children.head, d, old)))
+          case w: Window if d.terms.forall(local(w, _)) => w.copy(child = read(w.child, d, old))
+          case w: Window =>
+            val matches    = read(w.child, d, old)
+            val partitions = Domain(w.partitionSpec, share(project(matches, w.partitionSpec)))
+            d.restrict(w.copy(child = read(w.child, partitions, old)))
+          case a: Aggregate =>
+            val mapped = grouped(a, d.terms)
+            if (mapped.forall(functionOf(_, a.groupingExpressions)))
+              a.copy(child = read(a.child, d.copy(terms = mapped), old))
+            else {
+              val possible = mapped.indices.map { i =>
+                if (functionOf(mapped(i), a.groupingExpressions)) mapped(i)
+                else {
+                  require(d.nonNull(i), "Nullable aggregate lookup")
+                  candidate(mapped(i))
+                }
+              }
+              val matches = read(a.child, d.copy(terms = possible), old)
+              val groups  = Domain(a.groupingExpressions, share(project(matches, a.groupingExpressions)))
+              d.restrict(a.copy(child = read(a.child, groups, old)))
+            }
+          case j: Join if j.joinType == FullOuter =>
+            val (left, right) = fullKeys(j, d.terms)
+            j.copy(left = read(j.left, d.copy(terms = left), old), right = read(j.right, d.copy(terms = right), old))
+          case j: Join =>
+            val pair  = link(j)
+            val left  = d.terms.indices.filter(i => d.terms(i).references.subsetOf(j.left.outputSet))
+            val right = d.terms.indices.filter(i => d.terms(i).references.subsetOf(j.right.outputSet))
+            // Restricting a nullable side first is safe only when the domain cannot
+            // admit a null-extended row. Retain every residual ON predicate.
+            if (
+              right.nonEmpty && (j.joinType == Inner || right
+                .exists(i => d.nonNull(i) && d.terms(i).isInstanceOf[Attribute]))
+            ) {
+              val r    = share(read(j.right, d.subset(right), old))
+              val keys = Domain(pair.left, project(r, pair.right), pair.ordinary)
+              d.restrict(j.copy(left = read(j.left, keys, old), right = r))
+            } else {
+              require(left.nonEmpty, "Cannot restrict the preserved window input")
+              val complete = left.size == d.terms.size
+              val l        = share(read(j.left, if (complete) d else d.subset(left), old))
+              val keys     = Domain(pair.right, project(l, pair.left), pair.ordinary)
+              val joined   = j.copy(left = l, right = read(j.right, keys, old))
+              if (complete) joined else d.restrict(joined)
+            }
+          case _ => throw new IllegalArgumentException(s"Untracked window input: ${node.nodeName}")
+        }
+    }
+
+    def scoped(target: StructType): (DataFrame, DataFrame) = {
+      validate(root)
+      val fields = root.output.filter(a => CdfNetChangeGrouping.lossless(a.dataType) && owner(root, a))
+      require(fields.nonEmpty, "No stored window owner")
+      val affectedKeys =
+        affected(root, fields).getOrElse(throw new IllegalArgumentException("No tracked window changes"))
+      val names   = fields.map(_.name)
+      val keys    = share(rows(affectedKeys).toDF(names: _*).distinct().queryExecution.analyzed)
+      val current = rows(read(root, Domain(fields, keys), old = false))
+      require(UnionRepairKeys.matches(rows(keys), current, target), "Window output schema changed")
+      rows(keys) -> current
+    }
+  }
+
+  def refresh(
+      spark: SparkSession,
+      meta: MvMetadata,
+      view: String,
+      target: String,
+      analyzed: LogicalPlan,
+      schemas: Map[String, StructType],
+      locked: Map[String, CdfChangePropagation.ResolvedSource],
+      batches: Map[String, CdfChangeBatch],
+      feeds: Map[String, DataFrame],
+      profile: RefreshProfile
+  )(replace: (DataFrame, DataFrame) => Unit): Unit = {
+    val query   = InlineCTE(alwaysInline = true)(analyzed)
+    val capture = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query, locked)
+    require(capture.sources.forall(_.tracked) && batches.keySet == feeds.keySet, "Incomplete window input coverage")
+    val starts = capture.sources.map { s =>
+      val saved = meta.changeWatermarks.get(s.name).collect { case ChangeWatermark.DeltaVersion(v) => v }
+      val start = (saved.toSeq ++ CdfWatermarkCatalog.get(spark, view, s.name)).max
+      val end   = batches.get(s.name).fold(start)(_.endVersionInclusive)
+      require(
+        start >= 0 && end <= s.version && batches.get(s.name).forall(_.startVersionExclusive == start) &&
+          CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, start),
+        "Window input does not match its recorded cut"
+      )
+      val log   = locked.get(s.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, s.name)).get
+      val prior = CdfCreateSnapshots.verifyChanges(log, s.tableId, start, end, allowMaintenance = true)
+      s.name -> (prior, end)
+    }.toMap
+    val cut    = capture.atVersions(starts.map { case (s, (_, end)) => s -> end })
+    val before = capture.atVersions(starts.map { case (s, (start, _)) => s -> start })
+    val table  = spark.table(target)
+    val log    = DeltaTableVersion.deltaLogFromPlan(table.queryExecution.analyzed).get
+    val head   = log.update()
+    require(
+      meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id) &&
+        CdfCreateSnapshots.verifyChanges(
+          log,
+          head.metadata.id,
+          meta.lastVersion,
+          head.version,
+          allowMaintenance = true
+        ) == head.version,
+      "Window target changed"
+    )
+    val planner = new Planner(spark, query, cut, before, feeds)
+    try {
+      val (keys, scoped) = planner.scoped(table.schema)
+      val stored         = spark.read.format("delta").option("versionAsOf", head.version).load(meta.location)
+      require(WindowActiveKeys.comparable(stored.schema, keys.columns.toSeq), "Unsupported window result type")
+      val current = scoped.persist()
+      try {
+        val changed =
+          WindowActiveKeys.changedKeys(current, UnionRepairKeys.restrict(stored, keys), keys.columns.toSeq).persist()
+        try {
+          val size = changed.count()
+          cut.verify(spark)
+          require(log.update().version == head.version, "Window target advanced")
+          if (size != 0) replace(changed, UnionRepairKeys.restrict(current, changed))
+          profile.appendStep("window_execution_scope", s"scope=affected_partitions;changed_keys=$size", 0L)
+        } finally changed.unpersist()
+      } finally current.unpersist()
+    } finally planner.release()
+  }
+}

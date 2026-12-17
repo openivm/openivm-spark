@@ -9526,6 +9526,79 @@ case class RefreshMaterializedViewCommand(
                 rewrittenBase.copy(statements = pruning.map(_.withLiteralKeys(literals)))
               } else rewrittenBase
             } else rewrittenBase
+          // A bare DELETE and a result diff both read the entire defining query. Decide before
+          // staging either program, independently of single-pass replacement and snapshot reuse.
+          if (
+            partitionedWindow && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+            propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
+            meta.sourceTables.size > 1 && !rewrittenLiteral.hasRunningWindowProgram &&
+            signedPlan.exists(_.isInstanceOf[Join]) && !signedPlan.exists(
+              _.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Union]
+            ) && signedPlan.exists {
+              case w: org.apache.spark.sql.catalyst.plans.logical.Window => w.partitionSpec.nonEmpty
+              case _                                                     => false
+            }
+          ) {
+            val statements = rewrittenLiteral.statements.map(SparkRefreshRewriter.stripExecutionMarker)
+            val target     = sqlIdent(mergeTargetId)
+            if (
+              statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
+              WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty
+            ) {
+              if (
+                !cdfAppendAllowed || filteredBackingCascade || wrapperResets.nonEmpty || staticSettingsChanged ||
+                replaceBatch || meta.lastVersion < 0L || changedInputs.isEmpty || changedInputs.size != changeBatches.size ||
+                !cdfChangeBatches.forall(b =>
+                  b.hasBaseline && meta.sourceTables.contains(b.baseTable) &&
+                    registeredCdfDeltaViews
+                      .get(b)
+                      .exists(v => tempViewShortNames.count(s => v.name.equalsIgnoreCase(s"openivm_delta_$s")) == 1)
+                )
+              ) {
+                emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+                throw new IllegalStateException("INCREMENTAL STRICT requires a complete signed window input cut")
+              }
+              val feeds = changedInputs.map { case (s, b) =>
+                s -> spark.table(quoteCol(registeredCdfDeltaViews(b).name))
+              }
+              val query =
+                if (meta.usesBackingDataTable)
+                  meta.properties
+                    .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+                    .map(analyzeForRepair)
+                    .getOrElse(signedPlan)
+                else signedPlan
+              return applyBoundedCdf(cdfChangeBatches, WindowPartitionKeys.Step) {
+                WindowPartitionKeys.refresh(
+                  spark,
+                  meta,
+                  viewNameStr,
+                  target,
+                  query,
+                  freshSchemas,
+                  resolvedCdf,
+                  changedInputs,
+                  feeds,
+                  profile
+                ) { (keys, rows) =>
+                  val fields = keys.schema.fields
+                  val predicate =
+                    if (
+                      fields.length == 1 &&
+                      (fields.head.dataType == StringType || fields.head.dataType == DateType ||
+                        fields.head.dataType == IntegerType || fields.head.dataType == LongType)
+                    )
+                      boundedKeyPredicate(keys, fields, "")
+                    else None
+                  predicate match {
+                    case Some(filter) => profile.timeStep("window_slice_replace") { overwriteKeySlice(rows, filter) }
+                    case None =>
+                      profile.timeStep("window_slice_merge") { WindowActiveKeys.replaceKeys(target, keys, rows) }
+                  }
+                }
+              }
+            }
+          }
           // A native result-diff window scope re-evaluates the whole query in each statement and
           // diffs the whole target; on Spark the whole-target program is strictly cheaper.
           val rewritten =
