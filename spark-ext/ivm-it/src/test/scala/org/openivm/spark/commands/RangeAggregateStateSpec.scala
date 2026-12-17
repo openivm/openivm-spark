@@ -112,21 +112,28 @@ class RangeAggregateStateSpec extends IvmParitySpecBase("signed-interval-groups"
       assertMvCorrect(view, input.replace("CURRENT_TIMESTAMP()", s"timestamp_micros($micros)"))
     }
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $input")
-    val created = meta.properties(RangeAggregateState.Property)
+    val created = meta
     check()
+    sql("ALTER TABLE strict_segments SET TBLPROPERTIES ('owner.note'='checked')")
+    refreshMv(view)
+    check()
+    val maintained = meta
+    assert(maintained.changeWatermarks != created.changeWatermarks)
+    assert(ClockedCdf.recordedInstant(maintained).get.isAfter(ClockedCdf.recordedInstant(created).get))
+    sql("ALTER TABLE strict_segments UNSET TBLPROPERTIES ('owner.note')")
     sql("UPDATE strict_segments SET a=0 WHERE k='a'")
     sql("DELETE FROM strict_entries WHERE k='b'")
     refreshMv(view)
     check()
     val updated = meta
-    assert(updated.properties(RangeAggregateState.Property) != created)
+    assert(updated.properties(RangeAggregateState.Property) != maintained.properties(RangeAggregateState.Property))
     refreshMv(view)
     check()
     assert(ClockedCdf.recordedInstant(meta).get.isAfter(ClockedCdf.recordedInstant(updated).get))
     assert(meta.properties(RangeAggregateState.Property) == updated.properties(RangeAggregateState.Property))
     val current = meta
     sql("INSERT INTO strict_segments VALUES ('a',7,8)")
-    for (state <- Seq(None, Some(created))) {
+    for (state <- Seq(None, Some(created.properties(RangeAggregateState.Property)))) {
       val props = (current.properties - RangeAggregateState.Property) ++ state.map(RangeAggregateState.Property -> _)
       MvCatalog.upsert(spark, current.copy(properties = props))
       val ex = intercept[IllegalStateException](refreshMv(view))

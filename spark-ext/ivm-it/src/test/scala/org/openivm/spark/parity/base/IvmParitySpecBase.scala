@@ -164,6 +164,16 @@ abstract class IvmParitySpecBase(val specSlug: String) extends AnyFunSpec with M
   protected def mvDataVersion(name: String): Long =
     DeltaCommitClassifier.latestVersion(spark, mvDataLocation(name))
 
+  protected def compactAndVacuum(table: String): Unit = {
+    val files = spark.table(table).inputFiles
+    files.length should be > 1
+    sql(s"OPTIMIZE $table").collect()
+    val maintenance = spark.newSession()
+    maintenance.conf.set("spark.databricks.delta.retentionDurationCheck.enabled", "false")
+    maintenance.sql(s"VACUUM $table RETAIN 0 HOURS").collect()
+    files.foreach(path => new File(new java.net.URI(path)).exists() shouldBe false)
+  }
+
   /** Register a test case that only makes sense under intercept mode (e.g.
     * one that asserts directly on `StagingCatalog` contents or simulates a
     * staging-row corruption).  Under CDF mode the test is registered as

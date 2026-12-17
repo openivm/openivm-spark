@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.time.{Instant, LocalDate, ZoneOffset}
@@ -37,6 +37,67 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     |SELECT coalesce(sha2(lower(trim(x.id)),256),'-') AS k, days.day, x.n, o.tag
     |FROM expanded x JOIN days ON x.d=days.day LEFT JOIN inventory_owners o ON x.owner=o.id
     |WHERE NOT x.deleted""".stripMargin
+
+  private def inventory(prefix: String): String = {
+    val body = query.replace("inventory_", prefix)
+    sql(s"CREATE TABLE ${prefix}events(id STRING,n INT,occurred TIMESTAMP,deleted BOOLEAN,owner STRING) USING DELTA")
+    sql(s"CREATE TABLE ${prefix}owners(id STRING,tag STRING) USING DELTA")
+    sql(s"INSERT INTO ${prefix}events VALUES ('a',1,TIMESTAMP '2024-02-01',false,'one')")
+    sql(s"INSERT INTO ${prefix}owners VALUES ('one','first')")
+    sql(s"INSERT INTO ${prefix}owners VALUES ('two','stable')")
+    sql(s"CREATE MATERIALIZED VIEW ${prefix}days REFRESH POLICY INCREMENTAL STRICT AS $body")
+    body
+  }
+
+  it("keeps the clock and the next event incremental across property and target maintenance") {
+    val body    = inventory("invmaint_")
+    val mv      = "invmaint_days"
+    val initial = mvDataVersion(mv)
+    sql("ALTER TABLE invmaint_events SET TBLPROPERTIES ('owner.note'='checked')")
+    refreshMv(mv)
+    mvDataVersion(mv) shouldBe initial
+    sql("INSERT INTO invmaint_events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'two')")
+    refreshMv(mv)
+    compactAndVacuum(s"delta.`${mvDataLocation(mv)}`")
+    val compacted = mvDataVersion(mv)
+    refreshMv(mv)
+    mvDataVersion(mv) shouldBe compacted
+    sql("INSERT INTO invmaint_events VALUES ('a',3,TIMESTAMP '2024-02-02',true,'one')")
+    refreshMv(mv)
+    assertMvCorrect(mv, body)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", compacted + 1)
+      .load(mvDataLocation(mv))
+    changes.where("n=2").count() shouldBe 0L
+  }
+
+  it("uses the maintenance prefix, not the latest lookup, as the before image after vacuum") {
+    val body = inventory("invcuts_")
+    val mv   = "invcuts_days"
+    compactAndVacuum("invcuts_owners")
+    sql("INSERT INTO invcuts_owners VALUES ('one','second')")
+    sql("ALTER TABLE invcuts_owners SET TBLPROPERTIES ('owner.note'='checked')")
+    refreshMv(mv)
+    assertMvCorrect(mv, body)
+    val id       = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    val previous = MvCatalog.lookup(spark, id).get
+    val log      = DeltaTableVersion.deltaLogOption(spark, "invcuts_owners").get
+    val start    = log.update()
+    sql("ALTER TABLE invcuts_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+    sql("ALTER TABLE invcuts_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    val end = log.update().version
+    val error = intercept[IllegalArgumentException] {
+      CdfCreateSnapshots.verifyChanges(log, start.metadata.id, start.version, end, allowMaintenance = true)
+    }
+    error.getMessage should include(s"Unverified Delta metadata or protocol change at version ${start.version + 1}")
+    intercept[IllegalStateException](refreshMv(mv)).getMessage should include("INCREMENTAL STRICT")
+    val rejected = MvCatalog.lookup(spark, id).get
+    rejected.changeWatermarks shouldBe previous.changeWatermarks
+    ClockedCdf.recordedInstant(rejected) shouldBe ClockedCdf.recordedInstant(previous)
+    mvDataVersion(mv) shouldBe previous.lastVersion
+  }
 
   it("skips a clocked lookup only when both the driving input and the stored result are empty") {
     sql("CREATE TABLE events0(id STRING, n INT, occurred TIMESTAMP, deleted BOOLEAN, owner STRING) USING DELTA")

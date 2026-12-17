@@ -69,6 +69,7 @@ class ClockedUnionPartitionCdfSpec extends IvmParitySpecBase("union-clock") with
       assertMvCorrect("timed_union", sqlText.replace("current_timestamp()", s"timestamp_micros($micros)"))
       meta.properties.contains(ForwardedClock.Property) shouldBe false
     }
+    compactAndVacuum(s"delta.`${mvDataLocation("timed_union")}`")
     val start = mvDataVersion("timed_union")
     check()
     spark.read

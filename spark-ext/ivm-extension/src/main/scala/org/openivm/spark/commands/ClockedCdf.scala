@@ -121,7 +121,8 @@ private[commands] object ClockedCdf {
         frozen,
         input.pinned,
         Some(previous),
-        input.batches
+        input.batches,
+        verifiedRead = Some(input.read)
       )
     } yield RangeUpdate(input.pinned, update)
   }
@@ -176,7 +177,7 @@ private[commands] object ClockedCdf {
         batches: Seq[CdfChangeBatch],
         appends: Map[String, CdfChangeAvailability.ProvenAppend],
         insertOnly: => Boolean,
-        writeSlice: SliceWriter = _ => false,
+        writeSlice: (MvMetadata, KeySlice) => Boolean = (_, _) => false,
         locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
     ): Option[Result] = {
       val last    = previous(meta.properties)
@@ -187,15 +188,7 @@ private[commands] object ClockedCdf {
       require(appends.isEmpty || appends.keySet == changed.keySet)
       val watermarks = meta.changeWatermarks
       inputs.foreach { case (name, s) =>
-        val start = changed.get(name).fold(s.version) { batch =>
-          require(batch.hasBaseline && batch.endVersionInclusive == s.version)
-          if (appends.nonEmpty) require(appends(name) == CdfChangeAvailability.ProvenAppend(s.dataPath, s.tableId))
-          else {
-            val log = locked.get(name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).get
-            CdfCreateSnapshots.verifyChanges(log, s.tableId, batch.startVersionExclusive, s.version)
-          }
-          batch.startVersionExclusive
-        }
+        val start = changed.get(name).fold(s.version)(_.startVersionExclusive)
         require(
           s.tracked && watermarks.get(name).contains(ChangeWatermark.DeltaVersion(start)),
           s"Clocked CDF source '$name' has no matching watermark at version $start"
@@ -205,12 +198,42 @@ private[commands] object ClockedCdf {
           s"Clocked CDF source '$name' does not match the recorded Delta identity at version $start"
         )
       }
-      val head = DeltaTableVersion.deltaLogOption(spark, meta.location).get.update()
-      require(
-        head.version == meta.lastVersion && meta.properties
-          .get(MvMetadata.TargetDeltaTableIdKey)
-          .contains(head.metadata.id)
-      )
+      val before = batches.map { batch =>
+        val name = batch.baseTable
+        val s    = inputs(name)
+        require(batch.hasBaseline && batch.endVersionInclusive == s.version)
+        if (appends.nonEmpty) {
+          require(appends(name) == CdfChangeAvailability.ProvenAppend(s.dataPath, s.tableId))
+          batch
+        } else {
+          val log = locked.get(name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, name)).get
+          val start = CdfCreateSnapshots.verifyChanges(
+            log,
+            s.tableId,
+            batch.startVersionExclusive,
+            s.version,
+            allowMaintenance = true
+          )
+          batch.copy(startVersionExclusive = start)
+        }
+      }
+      // Rebind only the before-image files. The signed feed and the published
+      // watermark still describe the entire interval collected by the caller.
+      val snapshots = if (before == batches) pinned else pinned.withInputs(Map.empty, Some(pinned.before(before)))
+      val target    = DeltaTableVersion.deltaLogOption(spark, meta.location).get
+      val head      = target.update()
+      require(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id))
+      if (head.version != meta.lastVersion)
+        require(
+          CdfCreateSnapshots.verifyChanges(
+            target,
+            head.metadata.id,
+            meta.lastVersion,
+            head.version,
+            allowMaintenance = true
+          ) == head.version
+        )
+      val current = meta.copy(lastVersion = head.version)
       require(
         head.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq == plan.frozen.output.map(a =>
           a.name -> a.dataType
@@ -237,7 +260,19 @@ private[commands] object ClockedCdf {
             )
         )
       }
-      changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly, writeSlice), head)
+      changes(
+        Inputs(
+          spark,
+          current,
+          last,
+          snapshots,
+          batches,
+          read,
+          appends.nonEmpty || insertOnly,
+          slice => writeSlice(current, slice)
+        ),
+        head
+      )
     }
   }
 
