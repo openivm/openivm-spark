@@ -6510,8 +6510,8 @@ case class RefreshMaterializedViewCommand(
           .exists(_.isInstanceOf[Project])
       lazy val nullableInputs =
         if (meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin)
-          LeftJoinAffectedKeys.nullableSources(spark, scopeQuery, meta.sourceTables)
-        else Set.empty[String]
+          LeftJoinAffectedKeys.nullableKeyWidths(spark, scopeQuery, meta.sourceTables)
+        else Map.empty[String, Int]
       val requireCommittedCut = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty &&
         executionSnapshotPinsByQualified.isEmpty &&
@@ -8620,11 +8620,13 @@ case class RefreshMaterializedViewCommand(
       lazy val strictGroup         = strictCdf && joinedGroup
       lazy val strictDistinctUnion = requireCommittedCut && distinctUnion
       lazy val batchTouchesOuterNullableSource = nullableInputs.nonEmpty && changeBatches.exists { batch =>
-        nullableInputs(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
+        nullableInputs.contains(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
       }
-      lazy val leftJoinKeysEnabled = spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false)
-      lazy val strictLookup =
-        strictCdf && requireCommittedCut && batchTouchesOuterNullableSource && !leftJoinKeysEnabled
+      lazy val leftJoinKeysEnabled = spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
+        (!requireCommittedCut || changeBatches.forall { batch =>
+          meta.sourceTables.contains(batch.baseTable) && nullableInputs.get(batch.baseTable).forall(_ == 1)
+        })
+      lazy val strictLookup = requireCommittedCut && batchTouchesOuterNullableSource && !leftJoinKeysEnabled
 
       def applyScopedKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
         val kind = WindowPartitionKeys.kind(meta.refreshType)
@@ -10173,9 +10175,14 @@ case class RefreshMaterializedViewCommand(
                           )
                           .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                       repair(publicRepair, physicalProjection = false).orElse {
+                        // The compiler can normalize RIGHT to LEFT and expose its repair key
+                        // only in the physical projection. Staged consumers still need both signs.
                         if (
-                          isCdf && source.lineage.nonEmpty &&
-                          spark.sparkContext.getConf.getBoolean(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled, false)
+                          source.lineage.nonEmpty && (signedLookupCascade ||
+                            (isCdf && spark.sparkContext.getConf.getBoolean(
+                              NestedLeftJoinAffectedKeys.PhysicalKeysEnabled,
+                              false
+                            )))
                         )
                           meta.properties
                             .get(SparkExpressionPrepass.RestoredInitialLoadProperty)

@@ -45,6 +45,13 @@ only the selected output bags. Composite and large key sets stay distributed.
 Replacement preserves every copy in a changed output key. Its Delta feed can
 contain cancelling delete/insert pairs within that key; consumers apply the
 signed change, not a distinct set of values.
+
+Only a clock-independent, constant calendar is fixed. For a generated calendar
+with changing bounds, Spark compares the referenced endpoints or generated
+dates at both source cuts. A projected global `ROW_NUMBER` above scoped groups
+can also shift later rows. Spark numbers that suffix using retained rows and
+the repaired groups, without reevaluating the earlier partitions.
+
 An unprovable scope fails before the target or its consumption cursors change.
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
@@ -73,7 +80,9 @@ withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
 qualified names, aliases and CTEs. The default STRICT CDF repair follows both
 change images to the preserved keys, compares the affected bags and replaces
-only changed keys. Losing the last match restores the NULL-extended copies.
+only changed keys. A lookup joined only on composite keys keeps its tuple
+scope even with `spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
+Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table

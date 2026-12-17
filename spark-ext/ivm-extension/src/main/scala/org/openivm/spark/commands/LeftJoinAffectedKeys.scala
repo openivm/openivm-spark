@@ -16,24 +16,30 @@ import scala.util.control.NonFatal
 private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Logging {
   val EnabledKey = "spark.openivm.refresh.leftJoinAffectedKeys.enabled"
 
-  /** A positive key probe need not include the retracted NULL row. Resolve optional
-    * inputs through aliases and CTEs; an unknown lookup rules out the append shortcut.
+  /** A positive probe can omit the withdrawn NULL row. Resolve each optional input
+    * and the fewest preserved equality terms among its roles: a single-key role
+    * can affect all siblings, but a composite-only lookup must not be widened.
     */
-  def nullableSources(spark: SparkSession, analyzed: LogicalPlan, sources: Seq[String]): Set[String] = {
+  def nullableKeyWidths(spark: SparkSession, analyzed: LogicalPlan, sources: Seq[String]): Map[String, Int] = {
     val all      = sources.toSet
-    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return all)
-    def visit(node: LogicalPlan, nullable: Boolean): Set[String] = sourceOf(node) match {
-      case Some(source)                                                    => if (nullable) Set(source) else Set.empty
-      case None if node.expressions.exists(SubqueryExpression.hasSubquery) => all
-      case None =>
-        node match {
-          case Join(left, right, LeftOuter, _, _)          => visit(left, nullable) ++ visit(right, nullable = true)
-          case Join(_, _, RightOuter | FullOuter, _, _)    => all
-          case other if nullable && other.children.isEmpty => all
-          case other                                       => other.children.iterator.flatMap(visit(_, nullable)).toSet
-        }
+    val sourceOf = WindowRefreshSources.resolve(spark, sources)
+    def inputs(node: LogicalPlan): Set[String] = sourceOf.flatMap(_(node)) match {
+      case Some(source)                                                                             => Set(source)
+      case None if node.children.isEmpty || node.expressions.exists(SubqueryExpression.hasSubquery) => all
+      case None => node.children.iterator.flatMap(inputs).toSet
     }
-    visit(InlineCTE(alwaysInline = true)(analyzed), nullable = false)
+    InlineCTE(alwaysInline = true)(analyzed)
+      .collectWithSubqueries {
+        case join @ Join(left, right, LeftOuter, _, _) =>
+          val width = UnionRepairKeys.equalities(join, right).count { case (key, _, _) =>
+            key.references.nonEmpty && key.references.subsetOf(left.outputSet)
+          }
+          inputs(right).map(_ -> width)
+        case Join(_, _, RightOuter | FullOuter, _, _) => all.map(_ -> 0)
+      }
+      .flatten
+      .groupBy(_._1)
+      .map { case (source, uses) => source -> uses.map(_._2).min }
   }
 
   /** A left-deep chain of lookups independent of one another can change only

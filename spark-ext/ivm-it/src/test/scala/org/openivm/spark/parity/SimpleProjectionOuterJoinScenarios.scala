@@ -147,14 +147,19 @@ abstract class SimpleProjectionOuterJoinScenarios extends IvmParitySpecBase("sim
       assertMvCorrect("spoj_r_mv", viewBody)
       assertSimpleProjection("spoj_r_mv")
 
+      sql("CREATE MATERIALIZED VIEW spoj_r_copy AS SELECT pid, qty FROM spoj_r_mv")
       sql("INSERT INTO spoj_r_sales VALUES (20, 3, 7)")
       refreshMv("spoj_r_mv")
+      refreshMv("spoj_r_copy")
       assertMvCorrect("spoj_r_mv", viewBody)
+      assertMvCorrect("spoj_r_copy", s"SELECT pid, qty FROM ($viewBody) q")
       assertSimpleProjection("spoj_r_mv")
 
       sql("DELETE FROM spoj_r_sales WHERE id = 20")
       refreshMv("spoj_r_mv")
+      refreshMv("spoj_r_copy")
       assertMvCorrect("spoj_r_mv", viewBody)
+      assertMvCorrect("spoj_r_copy", s"SELECT pid, qty FROM ($viewBody) q")
       assertSimpleProjection("spoj_r_mv")
 
       sql("DELETE FROM spoj_r_products WHERE id = 3")
