@@ -2,9 +2,11 @@ package org.openivm.spark.streaming
 
 import java.io.{File, IOException}
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import org.apache.hadoop.fs.Path
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.streaming.StreamingQueryException
 import org.apache.spark.sql.types.StructType
@@ -33,6 +35,35 @@ class StreamingDeltaLookupSpec extends AnyFunSpec with StreamingSqlTestSupport {
       case Seq(single) => single
       case _           => fail("Expected one retained lookup cut")
     }
+  }
+
+  it("drains a skewed retained lookup without rereading each prefix") {
+    val owner    = RetainedDeltaRows.streamOwner("strlookup_skew")
+    val identity = StreamingTableDefinition.sha256("strlookup_skew")
+    val sc       = spark.sparkContext
+    val total    = 46L
+    // One encoded block per row, with a partial last page and three short partitions.
+    val rows =
+      spark.range(0, 37, 1, 1).union(spark.range(37, total, 1, 3)).selectExpr("id", "repeat('x', 1048576) AS pad")
+    val reads = new AtomicLong()
+    val listener = new SparkListener {
+      override def onTaskEnd(event: SparkListenerTaskEnd): Unit =
+        reads.addAndGet(event.taskMetrics.inputMetrics.recordsRead)
+    }
+    OpenIvmCostCountBus.drain(sc)
+    sc.addSparkListener(listener)
+    val head =
+      try RetainedDeltaRows.append(rows, owner, identity, 0L, None)
+      finally {
+        OpenIvmCostCountBus.drain(sc)
+        sc.removeSparkListener(listener)
+      }
+    reads.get() should (be >= total and be <= (2 * total))
+    val restored = RetainedDeltaRows.read(spark, owner, head, identity, "skew", rows.schema)
+    val expected = rows.selectExpr("id", "sha2(pad, 256)")
+    val actual   = restored.selectExpr("id", "sha2(pad, 256)")
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
   }
 
   it("binds top-level lookup fields by name but rejects reordered nested fields before emitting a stale row") {

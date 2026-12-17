@@ -5,7 +5,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.zip.{DeflaterOutputStream, InflaterInputStream}
 
-import org.apache.spark.{Partition, TaskContext}
+import org.apache.spark.{HashPartitioner, Partition, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
@@ -235,6 +235,60 @@ private[spark] object RetainedDeltaRows {
     } finally stream.close()
   }
 
+  private def transfer(blocks: RDD[Array[Byte]])(write: Iterator[Array[Byte]] => Unit): Unit = {
+    val pageSize    = 4
+    val parallelism = 8
+    val large       = new Array[Int](blocks.getNumPartitions)
+    // A short partition goes straight to the shard. For a longer one, count blocks
+    // while staging it rather than restarting its iterator for every page.
+    blocks.partitions.indices.grouped(parallelism).foreach { group =>
+      val results = blocks.context.runJob(
+        blocks,
+        (it: Iterator[Array[Byte]]) => {
+          val page = it.take(pageSize).toArray
+          if (it.hasNext) Array.empty[Array[Byte]] -> Math.addExact(page.length, it.size)
+          else page                                -> 0
+        },
+        group
+      )
+      group.zip(results).foreach { case (index, (_, size)) => large(index) = size }
+      write(results.iterator.flatMap(_._1.iterator))
+    }
+
+    // Give each page a unique shuffle partition. Only oversized inputs need
+    // a second linear pass, and each job still returns at most 8 x 4 blocks.
+    val starts = large.scanLeft(0)((start, n) => Math.addExact(start, ((n.toLong + pageSize - 1) / pageSize).toInt))
+    if (starts.last > 0) {
+      val pages = blocks
+        .mapPartitionsWithIndex { (part, it) =>
+          if (large(part) == 0) Iterator.empty
+          else
+            it.grouped(pageSize).zipWithIndex.map { case (page, index) =>
+              require(
+                page.size == math.min(pageSize, large(part) - index * pageSize),
+                "Retained partition size changed"
+              )
+              (starts(part) + index) -> page.toArray
+            }
+        }
+        .partitionBy(new HashPartitioner(starts.last))
+        .values
+      pages.partitions.indices.grouped(parallelism).foreach { group =>
+        val results = pages.context.runJob(
+          pages,
+          (it: Iterator[Array[Array[Byte]]]) => {
+            require(it.hasNext, "Missing retained page")
+            val page = it.next()
+            require(!it.hasNext, "Duplicate retained page")
+            page
+          },
+          group
+        )
+        write(results.iterator.flatMap(_.iterator))
+      }
+    }
+  }
+
   def append(
       rows: DataFrame,
       view: String,
@@ -253,36 +307,16 @@ private[spark] object RetainedDeltaRows {
     var count  = 0L
     try {
       db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, Family, marker, RocksDBCodec.utf8(id)))
-      // Bound each result independently of the size of an input file or Spark partition.
       // Run the jobs outside the shard lock. Only the final seal makes these writes addressable.
-      blocks.partitions.indices.grouped(8).foreach { group =>
-        var remaining = group.toVector
-        var offset    = 0
-        while (remaining.nonEmpty) {
-          val start = offset
-          val results = blocks.context.runJob(
-            blocks,
-            (it: Iterator[Array[Byte]]) => {
-              val rest  = it.drop(start)
-              val bytes = scala.collection.mutable.ArrayBuffer.empty[Array[Byte]]
-              while (bytes.size < 4 && rest.hasNext) bytes += rest.next()
-              bytes.toArray -> rest.hasNext
-            },
-            remaining
-          )
-          db.withBatch { batch =>
-            results.foreach { case (chunk, _) =>
-              chunk.foreach { block =>
-                val checksum = MessageDigest.getInstance("SHA-256").digest(block)
-                hash.update(checksum)
-                OpenIvmRocksDBBatchOps.put(db, batch, Family, key(id, count), block)
-                OpenIvmRocksDBBatchOps.put(db, batch, Family, key(id, -2L - count), checksum)
-                count += 1L
-              }
-            }
+      transfer(blocks) { chunk =>
+        if (chunk.hasNext) db.withBatch { batch =>
+          chunk.foreach { block =>
+            val checksum = MessageDigest.getInstance("SHA-256").digest(block)
+            hash.update(checksum)
+            OpenIvmRocksDBBatchOps.put(db, batch, Family, key(id, count), block)
+            OpenIvmRocksDBBatchOps.put(db, batch, Family, key(id, -2L - count), checksum)
+            count += 1L
           }
-          remaining = remaining.zip(results).collect { case (partition, (_, true)) => partition }
-          offset = Math.addExact(offset, 4)
         }
       }
       val link       = parent.fold("")(p => s"${p.id}\n${p.version}\n${p.digest}")
