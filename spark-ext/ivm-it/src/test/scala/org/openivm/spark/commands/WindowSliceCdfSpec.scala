@@ -8,6 +8,7 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
 
   override protected def extraSparkConf: Map[String, String] = Map(
     deleteVectors                                               -> "true",
+    "spark.sql.shuffle.partitions"                              -> "8",
     FeatureGate.ProfileRefreshKey                               -> "true",
     FeatureGate.WindowSnapshotCacheEnabledKey                   -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
@@ -76,7 +77,7 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
       |SELECT COALESCE(r.id,l.g) AS k,l.ts AS began,r.ts AS finished
       |FROM (SELECT * FROM l WHERE rn=1) l FULL OUTER JOIN (SELECT * FROM r WHERE rn=1) r ON l.g=r.id""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW ranked_process $policy AS $q")
-    def check(): Unit = {
+    def check(replacing: Boolean = false): Unit = {
       val start = mvDataVersion("ranked_process")
       Seq("start_feed", "end_feed", "ranked_process").foreach(refreshMv)
       spark.conf.get(deleteVectors) shouldBe "true"
@@ -87,6 +88,14 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
         .option("startingVersion", start + 1)
         .load(mvDataLocation("ranked_process"))
       cdf.where("k='stable'").count() shouldBe 0L
+      if (replacing) {
+        mvDataVersion("ranked_process") shouldBe start + 1
+        val changes = cdf.select("k", "finished", "_change_type").collect().toSeq
+        changes should contain theSameElementsAs Seq(
+          org.apache.spark.sql.Row("fresh", 7, "delete"),
+          org.apache.spark.sql.Row("fresh", 8, "insert")
+        )
+      }
     }
     sql("INSERT INTO slice_ends VALUES ('b',4),('x',3),(NULL,10)")
     check()
@@ -94,7 +103,7 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     sql("INSERT INTO slice_ends VALUES ('fresh',7)")
     check()
     sql("INSERT INTO slice_ends VALUES ('fresh',8)")
-    check()
+    check(replacing = true)
     sql("UPDATE starts SET g='x' WHERE ts=1")
     sql("DELETE FROM slice_ends WHERE id='b' OR id IS NULL")
     check()
@@ -102,7 +111,10 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     check()
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("ranked_process")).map(_.stepName)
     steps.count(_ == "window_slice_replace") shouldBe 5
-    if (spark.version.startsWith("4.")) steps.count(_ == "slice_append") shouldBe 1
+    if (spark.version.startsWith("4.")) {
+      steps.count(_ == "slice_append") shouldBe 1
+      steps.count(_ == "slice_file_replacement") shouldBe 2
+    }
   }
 
   it("uses a repeated normalized partition expression without narrowing to the original string") {

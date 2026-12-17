@@ -5,15 +5,14 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.streaming.{CommitLog, OffsetSeqLog}
 
 private[streaming] object StreamingReplayCheckpointLog {
-  def committedFirstOffset(spark: SparkSession, checkpoint: String): Option[String] = {
+  def committedFirstOffsets(spark: SparkSession, checkpoint: String): Option[Seq[String]] = {
     val offsets = new OffsetSeqLog(spark, new Path(checkpoint, "offsets").toString)
     val commits = new CommitLog(spark, new Path(checkpoint, "commits").toString)
     for {
       (0L, first) <- offsets.getLatest()
-      if first.offsets.size == 1
-      offset <- first.offsets.head
+      if first.offsets.nonEmpty && first.offsets.forall(_.isDefined)
       if commits.getLatest().exists(_._1 == 0L)
-    } yield offset.json
+    } yield first.offsets.flatten.map(_.json)
   }
 
   def latestCommitted(spark: SparkSession, checkpoint: String): Option[CommittedReplayBatch] = {

@@ -26,8 +26,8 @@ private[streaming] object StreamingPlanCompatibility {
       override def configuredStart: Option[Long] = getStartingVersion
     }
 
-  def replayFromCreation(plan: LogicalPlan): LogicalPlan = plan.transformUp { case r: StreamingRelation =>
-    r.copy(dataSource = r.dataSource.copy(options = r.dataSource.options + ("startingVersion" -> "0")))
+  def replayFromCommit(plan: LogicalPlan, version: Long): LogicalPlan = plan.transformUp { case r: StreamingRelation =>
+    r.copy(dataSource = r.dataSource.copy(options = r.dataSource.options + ("startingVersion" -> version.toString)))
   }
 
   def enableReset(plan: LogicalPlan, owner: String): LogicalPlan = plan.transformUp {
