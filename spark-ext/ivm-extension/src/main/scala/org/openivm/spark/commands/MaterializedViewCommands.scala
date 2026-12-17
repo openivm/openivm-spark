@@ -13479,6 +13479,8 @@ case class RefreshMaterializedViewCommand(
     val schemasByShort = sourceSchemas.map { case (table, schema) =>
       table.split("\\.").last.toLowerCase(java.util.Locale.ROOT) -> schema
     }
+    // Several join sites can ask for the same source column under different CTE column names.
+    val collected = scala.collection.mutable.Map.empty[(String, String), Option[Seq[String]]]
     requests.flatMap { request =>
       val sourceSchema = schemasByShort.get(request.sourceShortName.toLowerCase(java.util.Locale.ROOT))
       val outputColumn = request.outputColumn.toLowerCase(java.util.Locale.ROOT)
@@ -13502,24 +13504,27 @@ case class RefreshMaterializedViewCommand(
             .map(dataType => s"CAST($quotedColumn AS $dataType)")
             .getOrElse(quotedColumn)
           val deltaView = quoteCol(s"openivm_delta_${request.sourceShortName}")
-          try {
-            val keys = spark.sql(
-              s"SELECT DISTINCT $keyExpression AS openivm_nterm_key FROM $deltaView " +
-                s"WHERE $quotedColumn IS NOT NULL LIMIT ${RegularNtermMaxLiteralKeys + 1}"
+          collected
+            .getOrElseUpdate(
+              (deltaView, keyExpression),
+              try {
+                val keys = spark.sql(
+                  s"SELECT DISTINCT $keyExpression AS openivm_nterm_key FROM $deltaView " +
+                    s"WHERE $quotedColumn IS NOT NULL LIMIT ${RegularNtermMaxLiteralKeys + 1}"
+                )
+                keys.persist()
+                try collectWindowReplaceKeySet(keys, "openivm_nterm_key", RegularNtermMaxLiteralKeys).map(_.literals)
+                finally keys.unpersist()
+              } catch {
+                case NonFatal(e) =>
+                  logWarning(
+                    s"[openivm-mv] regular N-term key collection skipped for " +
+                      s"${request.sourceShortName}.${request.outputColumn}: ${e.getMessage}"
+                  )
+                  None
+              }
             )
-            keys.persist()
-            try
-              collectWindowReplaceKeySet(keys, "openivm_nterm_key", RegularNtermMaxLiteralKeys)
-                .map(keySet => request -> keySet.literals)
-            finally keys.unpersist()
-          } catch {
-            case NonFatal(e) =>
-              logWarning(
-                s"[openivm-mv] regular N-term key collection skipped for " +
-                  s"${request.sourceShortName}.${request.outputColumn}: ${e.getMessage}"
-              )
-              None
-          }
+            .map(request -> _)
         }
       }
     }.toMap

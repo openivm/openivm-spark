@@ -2230,28 +2230,35 @@ object SparkRefreshRewriter {
     val byName = ctes.map(cte => cte.name.toLowerCase -> cte).toMap
     if (byName.isEmpty) return Seq.empty
 
-    val origins = scala.collection.mutable.Map.empty[String, Option[RegularNtermSource]]
-    def origin(cteName: String, seen: Set[String] = Set.empty): Option[RegularNtermSource] = {
+    // Every relation a CTE reads, directly or through the CTEs it references.
+    val leaves = scala.collection.mutable.Map.empty[String, Set[RegularNtermSource]]
+    def sources(cteName: String, seen: Set[String] = Set.empty): Set[RegularNtermSource] = {
       val normalized = cteName.toLowerCase
-      if (seen(normalized)) None
+      if (seen(normalized)) Set.empty
       else
-        origins.getOrElseUpdate(
+        leaves.getOrElseUpdate(
           normalized,
-          byName.get(normalized).flatMap { cte =>
-            val refs = collectScd2RelationRefs(cte.body)
-            val resolved = refs.flatMap { ref =>
+          byName.get(normalized).fold(Set.empty[RegularNtermSource]) { cte =>
+            collectScd2RelationRefs(cte.body).flatMap { ref =>
               byName.get(ref.shortName.toLowerCase) match {
-                case Some(_) => origin(ref.shortName, seen + normalized)
+                case Some(_) => sources(ref.shortName, seen + normalized)
                 case None =>
-                  ref.deltaSourceShortName
-                    .map(short => RegularNtermSource(short.toLowerCase, isDelta = true))
-                    .orElse(Some(RegularNtermSource(ref.shortName.toLowerCase, isDelta = false)))
+                  Set(
+                    ref.deltaSourceShortName
+                      .map(short => RegularNtermSource(short.toLowerCase, isDelta = true))
+                      .getOrElse(RegularNtermSource(ref.shortName.toLowerCase, isDelta = false))
+                  )
               }
-            }.distinct
-            if (resolved.size == 1) resolved.headOption else None
+            }.toSet
           }
         )
     }
+    // The one change feed a CTE is derived from, when it reads nothing else.
+    def onlyDelta(cteName: String): Option[RegularNtermSource] = {
+      val read = sources(cteName)
+      if (read.size == 1) read.headOption.filter(_.isDelta) else None
+    }
+    def readsStoredRows(cteName: String): Boolean = sources(cteName).exists(!_.isDelta)
 
     // Only inner joins of direct relations can safely constrain the entire CTE.
     def innerJoinConditions(plan: LogicalPlan): Option[Seq[Expression]] = plan match {
@@ -2322,10 +2329,12 @@ object SparkRefreshRewriter {
               (rightAlias, rightCol, rightCast) <- columnRef(equality.right)
               left                              <- relationFor(leftAlias, leftCol)
               right                             <- relationFor(rightAlias, rightCol)
-              leftOrigin                        <- origin(left.shortName)
-              rightOrigin                       <- origin(right.shortName)
-              site <- (leftOrigin, rightOrigin) match {
-                case (base, delta) if !base.isDelta && delta.isDelta =>
+              // The equality bounds the other side's column by the change
+              // feed's keys whatever that side is: a stored relation, or a
+              // join of stored relations whose own join then starts from
+              // the few rows that can match.
+              site <- (onlyDelta(left.shortName), onlyDelta(right.shortName)) match {
+                case (None, Some(delta)) if readsStoredRows(left.shortName) =>
                   Some(
                     RegularNtermPruneSite(
                       cte.name,
@@ -2333,7 +2342,7 @@ object SparkRefreshRewriter {
                       RegularNtermKeyRequest(delta.shortName, rightCol, rightCast)
                     )
                   )
-                case (delta, base) if delta.isDelta && !base.isDelta =>
+                case (Some(delta), None) if readsStoredRows(right.shortName) =>
                   Some(
                     RegularNtermPruneSite(
                       cte.name,
