@@ -6,6 +6,7 @@ import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{AddFile, RemoveFile}
 import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.openivm.spark.common.CdfChangePropagation.ResolvedSource
 
@@ -18,7 +19,12 @@ private[commands] object LockedDeltaScan {
   def bind(source: ResolvedSource): DataFrame           = scan(source.rows, source.version, Some(source.log))
   def pinned(rows: DataFrame, version: Long): DataFrame = scan(rows, version, None)
 
-  private def scan(rows: DataFrame, version: Long, lock: Option[DeltaLog]): DataFrame = try {
+  // A full clock rewrite reads every file regardless of its data size. The
+  // log budget still bounds the descriptor list and the scan keeps its splits.
+  def wholeTarget(rows: DataFrame, version: Long): DataFrame =
+    scan(rows, version, None, whole = rows.sparkSession.sparkContext.isLocal)
+
+  private def scan(rows: DataFrame, version: Long, lock: Option[DeltaLog], whole: Boolean = false): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     val plan  = rows.queryExecution.analyzed
@@ -34,7 +40,7 @@ private[commands] object LockedDeltaScan {
             )
           snap = index.getSnapshot
           if snap.version == version && index.metadata.id == snap.metadata.id
-          files <- committedFiles(snap, conf.filesMaxPartitionBytes, conf.filesOpenCostInBytes)
+          files <- committedFiles(snap, conf, whole)
         } yield {
           val local = new TahoeBatchFileIndex(spark, "openivm_locked_source", files, index.deltaLog, index.path, snap) {
             override def matchingFiles(partitionFilters: Seq[Expression], dataFilters: Seq[Expression]): Seq[AddFile] =
@@ -49,12 +55,15 @@ private[commands] object LockedDeltaScan {
 
   // A checksum may omit its file list. Replay only small, contiguous logs
   // starting at version zero, and cross-check the result against the CRC.
-  private def committedFiles(snapshot: Snapshot, maxBytes: Long, logBudget: Long): Option[Seq[AddFile]] = {
+  private[commands] def committedFiles(snapshot: Snapshot, conf: SQLConf, whole: Boolean): Option[Seq[AddFile]] = {
     val log = snapshot.deltaLog
     if (snapshot.version < 0 || snapshot.version >= log.checkpointInterval(snapshot.metadata)) return None
-    val crc    = snapshot.checksumOpt.filter(_.tableSizeBytes <= maxBytes).getOrElse(return None)
+    val crc = snapshot.checksumOpt
+      .filter(crc => whole || crc.tableSizeBytes <= conf.filesMaxPartitionBytes)
+      .getOrElse(return None)
     val deltas = snapshot.logSegment.deltas
-    if (deltas.size != snapshot.version + 1L || deltas.iterator.map(_.getLen).sum > logBudget) return None
+    if (deltas.size != snapshot.version + 1L || deltas.iterator.map(_.getLen).sum > conf.filesOpenCostInBytes)
+      return None
     val active   = scala.collection.mutable.LinkedHashMap.empty[String, AddFile]
     var expected = 0L
     log.getChanges(0L, failOnDataLoss = true).takeWhile(_._1 <= snapshot.version).foreach { case (version, actions) =>

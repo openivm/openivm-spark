@@ -6,8 +6,8 @@ import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredi
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, JoinType, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, TimestampType}
-import org.openivm.spark.common.{DeltaCommitClassifier, RefreshTypeCode}
+import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, StringType, TimestampType}
+import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.{Instant, ZoneId}
 import scala.util.Try
@@ -101,6 +101,130 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     )
   }
 
+  // A range join can move every window for a changed owner, including the
+  // unmatched row of a left join. Only admit it when the group proof below
+  // can trace a stable output key through every occurrence of both inputs.
+  private def groupedInterval(plan: LogicalPlan): Boolean = plan.exists(_.isInstanceOf[Aggregate]) && plan.exists {
+    case Join(left, right, Inner | LeftOuter, Some(condition), _) =>
+      val terms = splitConjunctivePredicates(condition)
+      terms.exists(_.isInstanceOf[EqualTo]) && terms.exists {
+        case GreaterThanOrEqual(hi: Attribute, at: Attribute)
+            if (at.dataType == TimestampType || at.dataType == DateType) &&
+              left.outputSet.contains(hi) && right.outputSet.contains(at) =>
+          terms.exists {
+            case LessThanOrEqual(lo: Attribute, t: Attribute) =>
+              left.outputSet.contains(lo) && at.semanticEquals(t)
+            case _ => false
+          }
+        case _ => false
+      }
+    case _ => false
+  }
+
+  // A changed boundary also changes its predecessor's range. The key
+  // proof checks all input occurrences, including the partition of LEAD.
+  def historyJoin(plan: LogicalPlan): Boolean = plan.exists {
+    case w: Window if w.partitionSpec.nonEmpty => w.windowExpressions.exists(_.exists(_.isInstanceOf[Lead]))
+    case _                                     => false
+  } && plan.exists {
+    case Join(_, _, LeftOuter, Some(_), _) => true
+    case _                                 => false
+  }
+
+  // Numbering a history can change every later position in a partition.
+  // Leave filtered winners to the dedicated rank-one path. The key proof
+  // below must cover the old and new partitions of every changed input.
+  private def orderedRows(plan: LogicalPlan): Boolean = plan match {
+    case p: Project => orderedRows(p.child)
+    case w: Window =>
+      w.partitionSpec.nonEmpty && w.windowExpressions.forall(_.exists(_.isInstanceOf[RowNumber])) &&
+      !w.child.exists {
+        case _: Aggregate | _: Join | _: Window | _: Filter | _: Union => true
+        case _                                                         => false
+      }
+    case _ => false
+  }
+
+  def groupProjectionEnabled(spark: SparkSession): Boolean =
+    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
+
+  // Lookups after a grouped fact may multiply rows. Trace every lookup back
+  // to the preserved group, then replace the entire group including duplicates.
+  private def projectedGroups(plan: LogicalPlan): Boolean = {
+    @scala.annotation.tailrec
+    def fact(node: LogicalPlan): Boolean = node match {
+      case p: Project       => fact(p.child)
+      case f: Filter        => fact(f.child)
+      case a: SubqueryAlias => fact(a.child)
+      // A lookup aggregated on its join columns can gain or lose its
+      // last match. Trace the left key through both sides before admitting it.
+      case Join(_, right, LeftOuter, Some(_), _) if !right.exists(_.isInstanceOf[Join]) && right.exists {
+            case a: Aggregate => a.groupingExpressions.nonEmpty
+            case _            => false
+          } =>
+        true
+      case Join(l, r, LeftOuter | Inner, Some(_: EqualTo), _) if !r.exists(_.isInstanceOf[Join]) => fact(l)
+      case a: Aggregate => a.groupingExpressions.nonEmpty && !a.child.exists(_.isInstanceOf[Join])
+      case _            => false
+    }
+    plan match {
+      case _ if pairedLookups(plan) || UnionRepairKeys.distinctCounts(plan) => true
+      // Events from different UNION arms can affect the same running
+      // balance. The key must survive grouping and be constant over the
+      // whole window partition, including rows after the changed event.
+      case p: Project if p.exists {
+            case w: Window if w.partitionSpec.nonEmpty =>
+              w.child.exists {
+                case a: Aggregate if a.groupingExpressions.nonEmpty =>
+                  a.child.exists(_.isInstanceOf[Union]) && a.child.exists(_.isInstanceOf[Join])
+                case _ => false
+              }
+            case _ => false
+          } =>
+        true
+      // A repeated fact can carry its windowed history on the lookup
+      // side. Only keys constant in every group and partition pass trace.
+      case _ if plan.exists {
+            case Join(left, right, LeftOuter, Some(_), _) =>
+              left.exists(_.isInstanceOf[Aggregate]) && right.exists(_.isInstanceOf[Window]) &&
+              right.exists(_.isInstanceOf[Aggregate])
+            case _ => false
+          } =>
+        true
+      // A grouped join and an ungrouped projection can share an owner key.
+      // Trace it through every arm so a row may move from one to the other.
+      case u: Union if !u.byName && !u.allowMissingCol && !u.exists(_.isInstanceOf[Window]) =>
+        u.children.exists { a =>
+          a.exists(_.isInstanceOf[Aggregate]) && a.exists(_.isInstanceOf[Join])
+        } && u.children.exists(a => !a.exists(n => n.isInstanceOf[Aggregate] || n.isInstanceOf[Join]))
+      case _ =>
+        // A UNION below the aggregate can supply the same group through
+        // several columns. The key proof must still cover every occurrence.
+        plan.exists(_.isInstanceOf[Join]) && !plan.exists(_.isInstanceOf[Window]) && fact(plan)
+    }
+  }
+
+  // A pair of dimension lookups can expose both raw bridge keys. Replacing
+  // a complete key group also handles the loss of its last matching pair.
+  private def pairedLookups(plan: LogicalPlan): Boolean = plan match {
+    case Project(cols, Join(Join(base, _, Inner, Some(a: EqualTo), _), _, Inner, Some(b: EqualTo), _)) =>
+      val direct = AttributeSet(cols.collect {
+        case k: Attribute           => k
+        case Alias(k: Attribute, _) => k
+      })
+      val keys = Seq(a, b).map(_.references.intersect(base.outputSet))
+      keys.forall(k => k.size == 1 && k.subsetOf(direct)) && keys.head != keys.last &&
+      !plan.exists {
+        case _: Aggregate | _: Window | _: Union => true
+        case _                                   => false
+      }
+    case _ => false
+  }
+
+  // A date transition includes departing rows, even though today's filter rejects them.
+  private def filterDistinctImages(plan: LogicalPlan, boundaries: Seq[Boundary]): Boolean =
+    boundaries.isEmpty && UnionRepairKeys.distinctCounts(plan)
+
   // Strict plans can share the same source pinning and partition repair
   // without a clock when their keys cover all input occurrences.
   def static(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
@@ -131,7 +255,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       // tracer must prove every branch after inlining CTEs. For a window
       // it requires a key constant over each partition, so inserting or
       // removing a row also repairs neighbors that read it with LEAD.
-      case plan if sources.size >= 2 && joinedGroups(plan) =>
+      case plan if (sources.size >= 2 && joinedGroups(plan)) || groupedInterval(plan) =>
         build(spark, plan, sources, now, staticKeys = true)
       case plan if plan.exists(_.isInstanceOf[Window]) && plan.exists(_.isInstanceOf[Union]) =>
         // A grouped window over joined UNION ALL arms can reuse the same
@@ -144,10 +268,27 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                 case _                                    => false
               } =>
             build(spark, p, sources, now, staticKeys = true)
+          case p: Project if groupProjectionEnabled(spark) && projectedGroups(p) =>
+            build(spark, p, sources, now, staticKeys = true)
           case u: Union if u.children.forall(groupedWindow) =>
             build(spark, u, sources, now, staticKeys = true)
           case _ => None
         }
+      case plan if groupProjectionEnabled(spark) && ((sources.size == 1 && orderedRows(plan)) || historyJoin(plan)) =>
+        build(spark, plan, sources, now, staticKeys = true)
+      case plan if sources.size == 1 && groupProjectionEnabled(spark) && plan.exists(UnionRepairKeys.distinctCounts) =>
+        Try(InlineCTE(alwaysInline = true)(plan)).toOption
+          .filter(UnionRepairKeys.distinctCounts)
+          .flatMap(p => build(spark, p, sources, now, staticKeys = true))
+      case plan
+          if sources.size > 1 && groupProjectionEnabled(spark) && plan.exists(_.isInstanceOf[Join]) &&
+            (plan.exists(_.isInstanceOf[Aggregate]) || plan.exists {
+              case Join(_: Join, _, Inner, _, _) => true
+              case _                             => false
+            }) =>
+        Try(InlineCTE(alwaysInline = true)(plan)).toOption
+          .filter(projectedGroups)
+          .flatMap(p => build(spark, p, sources, now, staticKeys = true))
       case _ => None
     }
 
@@ -305,7 +446,22 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         sourceOf(leaf).get -> StreamingDatasetAccess.ofRows(spark, LocalRelation(leaf.output.map(_.newInstance())))
     }.toMap
     require(empty.keySet == sources.toSet)
-    val ordinal = if (globalRank || clockRank.nonEmpty) Some(OrdinalSuffix.analyze(frozen, clockRank).get) else None
+    val ordinal =
+      if (globalRank || clockRank.nonEmpty) {
+        val rolling = frozen.exists {
+          case w: Window => w.partitionSpec.nonEmpty
+          case _         => false
+        }
+        val projectedRank =
+          globalRank && groupProjectionEnabled(spark) && (sources.size == 1 || frozen.exists(n =>
+            n.isInstanceOf[Join] || n.isInstanceOf[Union]
+          )) &&
+            !frozen.exists {
+              case j: Join => j.joinType != LeftOuter && !(rolling && j.joinType == Inner)
+              case _       => false
+            }
+        Some(OrdinalSuffix.analyze(frozen, clockRank, composite = projectedRank).get)
+      } else None
     val (keys, rows) = UnionRepairKeys
       .repair(
         spark,
@@ -320,6 +476,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         calendarDomain = grid,
         eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)).orElse(extrema.map(_.keys)),
         allowTaggedOwners = extrema.nonEmpty,
+        filterDistinctImages = filterDistinctImages(frozen, boundaries),
         useCurrentOwner = ordinal.exists(_.clock.isDefined)
       )
       .toOption
@@ -332,6 +489,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     Keyed(frozen, timeZone, today, boundaries, projected, grid, flag, ordinal, extrema)
   }.toOption
 
+  def dateLookups(plan: Plan): Boolean = plan match {
+    case p: Keyed => p.dateLookups
+    case _        => false
+  }
+
   private final case class Keyed(
       frozen: LogicalPlan,
       zone: ZoneId,
@@ -343,6 +505,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       extrema: Option[ClockComparison.Proof]
   ) extends Plan {
+    override val byteExactOrder: Boolean = ordinal.exists(_.order.exists(k => frozen.schema(k).dataType == StringType))
+    private val numberedHistory          = orderedRows(frozen) || historyJoin(frozen)
+    private val groupedLookup            = groupedInterval(frozen) || projectedGroups(frozen)
     val reason =
       if (extrema.nonEmpty) "timestamp_boundary_repair"
       else if (ordinal.nonEmpty) "ordinal_suffix_repair"
@@ -350,7 +515,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       else if (flag.nonEmpty) "calendar_flag_repair"
       else if (projected.isDefined) "keyed_clock_repair"
       else if (boundaries.nonEmpty) "calendar_keyed_repair"
-      else if (joinedGroups(frozen)) "scoped_group_repair"
+      else if (numberedHistory) "ordered_partition_repair"
+      else if (joinedGroups(frozen) || groupedLookup) "scoped_group_repair"
       else if (frozen.isInstanceOf[Union]) "union_partition_repair"
       else if (
         frozen.exists {
@@ -359,7 +525,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         }
       ) "digest_key_repair"
       else "membership_key_repair"
-    private val ranked               = frozen.exists(_.isInstanceOf[Window])
+    private val ranked = frozen.exists(_.isInstanceOf[Window])
+    lazy val dateLookups: Boolean =
+      (boundaries.nonEmpty || flag.nonEmpty) && projected.isEmpty && !ranked &&
+        frozen.collect { case j: Join if j.joinType == LeftOuter => j }.size > 1
     val refreshType                  = if (ranked) RefreshTypeCode.WindowPartition else RefreshTypeCode.GroupRecompute
     val refreshTypeName              = if (ranked) "WINDOW_PARTITION" else "GROUP_RECOMPUTE"
     private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt
@@ -373,18 +542,21 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       val sources   = input.meta.sourceTables
       val sourceOf  = WindowRefreshSources.resolve(spark, sources).get
       val snapshots = scala.collection.mutable.Map.empty[(String, Seq[ExprId]), LogicalPlan]
-      // Reuse the pinned file list when finding owners and again when resolving
-      // their EXISTS checks. A lookup can occur once per dimension in each job.
-      val membership = frozen.exists {
-        case j: Join => j.joinType.isInstanceOf[ExistenceJoin]
-        case _       => false
-      }
+      // Owner discovery and payload repair read the same lookup snapshots.
+      // Bound the key probe separately so payload joins keep their parallelism.
+      val localLookup =
+        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup || dateLookups)
+      val reuseLookups =
+        (spark.sparkContext.isLocal && (numberedHistory || ordinal.exists(_.clock.isEmpty))) || frozen.exists {
+          case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
+          case _       => false
+        }
       input.pinned.bind(
         spark,
         frozen,
         (rows, s) => {
           val scan =
-            if (membership)
+            if (reuseLookups)
               LockedDeltaScan.pinned(StreamingDatasetAccess.ofRows(spark, rows), s.version).queryExecution.analyzed
             else rows
           snapshots.update((s.name, rows.output.map(_.exprId)), scan)
@@ -426,10 +598,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       }
       val updates =
         (cdf ++ clock ++ events).groupBy(_._1).map { case (n, parts) => n -> parts.map(_._2).reduce(_ unionByName _) }
-      // On a date transition use the same all-source key proof as CREATE.
-      // Empty relations provide the schema without reading unchanged sources.
+      // A grouped UNION may change only on its literal-key arm. Preserve
+      // the CREATE proof using empty feeds for the other arms, as on a date tick.
+      val groupedUnion = groupedLookup && frozen.isInstanceOf[Union] && updates.nonEmpty
       val feeds =
-        if (dayChange.isEmpty && extrema.isEmpty) updates
+        if (dayChange.isEmpty && extrema.isEmpty && !groupedUnion) updates
         else
           current.map { case (name, rows) =>
             name -> updates.getOrElse(
@@ -456,15 +629,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             // Every row gets the same new timestamp. Reuse the pinned values
             // and let Delta report removed and added files through CDF instead
             // of producing separate UPDATE images for every row.
-            forwarded
-              .getOrElse(StatementClockProjection.previousRows(spark, input.meta))
+            val old = forwarded.getOrElse(StatementClockProjection.previousRows(spark, input.meta))
+            val rows = LockedDeltaScan
+              .wholeTarget(old, input.meta.lastVersion)
               .withColumn(column, org.apache.spark.sql.functions.expr(s"timestamp_micros($micros)"))
-              .write
-              .format("delta")
-              .mode("overwrite")
-              .option("replaceWhere", "true")
-              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-              .save(input.meta.location)
+            CompactCdfWrite.publishClock(rows, input.meta)
           },
           // A propagated input stamp can change another output column.
           uniformClock = if (forwarded.isDefined) None else Some(column)
@@ -485,7 +654,12 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             calendarDomain = grid,
             eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)).orElse(extrema.map(_.keys)),
             allowTaggedOwners = extrema.nonEmpty,
-            useCurrentOwner = ordinal.exists(_.clock.isDefined)
+            filterDistinctImages = filterDistinctImages(frozen, boundaries),
+            useCurrentOwner = ordinal.exists(_.clock.isDefined),
+            priorOwner = if (previous == today && spark.sparkContext.isLocal) {
+              val old = StatementClockProjection.previousRows(spark, input.meta)
+              Some(LockedDeltaScan.pinned(old, input.meta.lastVersion).queryExecution.analyzed)
+            } else None
           )
           .toOption
         (changes, rows) = pair
@@ -510,7 +684,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         () =>
           ordinal.fold {
             val probe = packed.getOrElse {
-              if (membership && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
+              if (reuseLookups && keys.queryExecution.analyzed.exists(_.isInstanceOf[Join]))
                 CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
               else keys
             }

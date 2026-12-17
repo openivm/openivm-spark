@@ -1,7 +1,8 @@
 package org.openivm.spark.streaming
 
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.sql.{AnalysisException, SparkSession}
+import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
@@ -52,13 +53,40 @@ private[streaming] object StreamingViewResolver {
     }
   }
 
+  // Spark resolves the last committed batch again on restart. On a local
+  // inbox it can launch one task per old file just to list paths. Batch the
+  // listings across the available slots without changing the reader, archive
+  // or shuffle settings. The source retains this session after analysis.
+  private def textStream(spark: SparkSession, path: String, options: Map[String, String]): LogicalPlan = {
+    def read(session: SparkSession) =
+      session.readStream.format("text").options(options).load(path).queryExecution.analyzed
+    val key   = "spark.sql.sources.parallelPartitionDiscovery.parallelism"
+    val conf  = spark.sessionState.conf
+    val slots = spark.sparkContext.defaultParallelism
+    val uri   = new Path(path).toUri
+    def local = Option(uri.getScheme).getOrElse(
+      FileSystem.getDefaultUri(spark.sessionState.newHadoopConf()).getScheme
+    ) == "file" && uri.getAuthority == null
+    if (
+      !spark.sparkContext.isLocal || conf.getAllConfs.contains(
+        key
+      ) || slots >= conf.parallelPartitionDiscoveryParallelism || !local
+    )
+      read(spark)
+    else
+      SparkSessionAccess.withIsolatedSession(spark) { session =>
+        session.conf.set(key, slots.toString)
+        read(session)
+      }
+  }
+
   private def resolveBoundary(spark: SparkSession, relation: UnresolvedRelation): LogicalPlan = {
     val options = relation.options.asCaseSensitiveMap().asScala.toMap
     val policy  = StreamingRawDelta.parse(options, relation.isStreaming)
     relation.multipartIdentifier match {
       case Seq(format, path) if format.equalsIgnoreCase("text") && new Path(path).isAbsolute =>
         if (policy.nonEmpty) StreamingTableErrors.invalid("changeFeedMode requires a raw Delta source")
-        return spark.readStream.format("text").options(options).load(path).queryExecution.analyzed
+        return textStream(spark, path, options)
       case _ =>
     }
     if (policy.isEmpty && isSessionCatalogTable(spark, relation.multipartIdentifier)) return relation

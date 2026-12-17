@@ -18,6 +18,7 @@ import org.apache.spark.sql.catalyst.expressions.{
 }
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{
+  Distinct,
   Filter,
   Generate,
   LeafNode,
@@ -27,9 +28,11 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union,
   View
 }
+import org.apache.spark.sql.delta.actions.CommitInfo
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.IntegerType
+import org.openivm.spark.common.{CdfChangeBatch, CdfChangePropagation, DeltaCommitClassifier}
 
 import scala.util.control.NonFatal
 
@@ -66,6 +69,63 @@ private[commands] object SharedProjectionUnion {
     if (!plan.deterministic || !plan.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType))) None
     else compact(plan).map(StreamingDatasetAccess.ofRows(rows.sparkSession, _)).filter(_.schema == rows.schema)
   } catch { case NonFatal(_) => None }
+
+  /** After a parent replaces a group, the change feed can have too many distinct
+    * row keys for a predicate. Use the parent's grouping columns as a hint only.
+    * Values still come from both CDF images. Projecting a proven key onto fewer
+    * columns is safe because the same complete groups are replaced on both sides.
+    */
+  def replacementGroups(
+      keys: DataFrame,
+      batch: CdfChangeBatch,
+      source: CdfChangePropagation.ResolvedSource
+  ): Option[DataFrame] = {
+    if (
+      !batch.hasBaseline || batch.startVersionExclusive >= source.version || batch.endVersionInclusive != source.version
+    )
+      return None
+    val input = keys.queryExecution.analyzed match {
+      case Distinct(child) if child.output.size > 1 => child
+      case _                                        => return None
+    }
+    // UnionRepairKeys names each projection after the child output. A child
+    // can reuse a parent's column name for a different expression.
+    val branches = input match {
+      case u: Union => u.children
+      case other    => Seq(other)
+    }
+    def directInEveryArm(index: Int, name: String): Boolean = branches.forall {
+      case Project(columns, _) =>
+        columns(index) match {
+          case Alias(a: Attribute, _) => a.name == name
+          case _                      => false
+        }
+      case _ => false
+    }
+    // Delta can compact the files in the next commit. Use the first write
+    // only to choose columns. The key relation still contains the entire
+    // version range, even if a later commit actually changed other groups.
+    val first = batch.startVersionExclusive + 1
+    val commit = source.log.getChanges(first, failOnDataLoss = true).take(1).collectFirst {
+      case (version, actions) if version == first => actions
+    }
+    for {
+      actions <- commit
+      info <- actions.collectFirst {
+        case write: CommitInfo
+            if write.operation == "WRITE" &&
+              write.userMetadata.contains(DeltaCommitClassifier.WindowCdfCommit) =>
+          write
+      }
+      predicate <- info.operationParameters.get("predicate")
+      // Only select attributes already proved safe by UnionRepairKeys. Never
+      // execute expressions from the log or assume the parent key is unique.
+      group = input.output.zipWithIndex.collect {
+        case (a, i) if predicate.contains(s"`${a.name.replace("`", "``")}`") && directInEveryArm(i, a.name) => a
+      }
+      if group.nonEmpty && group.size < input.output.size
+    } yield StreamingDatasetAccess.ofRows(keys.sparkSession, Distinct(Project(group, input)))
+  }
 
   /** Emit each matching projection from one scan of an identical signed input.
     * Nullable structs represent branches with a false or NULL filter. A
