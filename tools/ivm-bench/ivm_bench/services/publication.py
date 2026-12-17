@@ -5,8 +5,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from ivm_bench.adapters.storage import (PARQUET_MAGIC, PNG_MAGIC, PRODUCER, Blob, StorageSettings, anonymous,
-                                        container_client, public_url, strong)
+from ivm_bench.adapters.storage import (PARQUET_LIMIT, PARQUET_MAGIC, PNG_MAGIC, PRODUCER, Blob, StorageSettings,
+                                        anonymous, container_client, public_url, strong)
 from ivm_bench.domain.comparison import Comparison, is_digest
 from ivm_bench.domain.documents import decode_json, file_sha256
 from ivm_bench.domain.errors import IvmBenchError, require
@@ -20,7 +20,7 @@ REFUSALS = {3: "a newer measurement is already published", 4: "the existing blob
 def snapshot_blob(comparison: Comparison, sha256: str, size: int, etag: str | None) -> Blob:
     """The canonical public snapshot; later stages identify it by the analysed digest and size alone."""
     require(etag is None or strong(etag), "Invalid snapshot ETag")
-    require(is_digest(sha256) and type(size) is int and size > 0, "Invalid snapshot digest")
+    require(is_digest(sha256) and type(size) is int and 0 < size <= PARQUET_LIMIT, "Invalid snapshot digest or size")
     return Blob(comparison.parquet_name, sha256, PARQUET_MAGIC, size, etag,
                 {"producer": PRODUCER, "run_id": comparison.run_id, "run_attempt": str(comparison.attempt)})
 
@@ -32,8 +32,8 @@ class SnapshotPublisher:
         self.bench = bench
         self.settings = settings
 
-    def publish(self, comparison: Comparison, parquet: Path) -> Blob:
-        blob = snapshot_blob(comparison, *file_sha256(parquet), None)
+    def publish(self, comparison: Comparison, parquet: Path, blob: Blob) -> Blob:
+        require((blob.sha256, blob.size) == file_sha256(parquet), "Paired snapshot changed during publication")
         # The previous upload may have succeeded even if the job never received its receipt.
         with anonymous("HEAD", blob.name) as response:
             require(response.status in (200, 404), "Could not inspect existing paired snapshot")

@@ -75,6 +75,7 @@ class HistoryTests(unittest.TestCase):
         self.assertIn(f"&history={digest}#openivm/diff?", body)
         self.assertIn("[!WARNING]", body)
         self.assertIn("B1: PR exceeds", body)
+        self.assertIn("PR 16.0001 s", body)
         self.assertIn("both main and PR above", body)
         self.assertNotIn("B2: PR exceeds", body)
         for invalid in (samples[0], dict(samples[0], execution_id=PAIR.execution_id("main")),
@@ -124,6 +125,12 @@ class StorageTests(unittest.TestCase):
             freeze.side_effect = [IvmBenchError("history failed"), None]
             upload.side_effect = [IvmBenchError("Parquet interrupted"), MagicMock(sha256=digest, etag='"0xABC"')]
             command = publication.PublishSnapshot()
+            with patch.object(publication, "file_sha256", return_value=(digest, 257 << 20)), \
+                    patch.dict(workspace.load_report.return_value, parquet_bytes=257 << 20):
+                with self.assertRaisesRegex(IvmBenchError, "size"):
+                    command.execute(args, workspace)
+            freeze.assert_not_called()
+            upload.assert_not_called()
             with self.assertRaisesRegex(IvmBenchError, "history failed"):
                 command.execute(args, workspace)
             upload.assert_not_called()

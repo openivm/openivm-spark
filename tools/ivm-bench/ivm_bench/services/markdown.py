@@ -37,11 +37,16 @@ def history_lines(batches: list[dict[str, Any]], history: dict[str, Any]) -> lis
     for batch in batches:
         label = f"B{batch['batch']}"
         main, pr = batch["main_s"], batch["pr_s"]
-        text = f"- **{label}**: main {seconds_text(main)} s → PR {seconds_text(pr)} s"
         limits = history["bounds"][label.lower()]
+        display = seconds_text
         if limits is not None:
             low, high = limits["lower_s"], limits["upper_s"]
-            text += (f" · mean {seconds_text(limits['mean_s'])} s · range {seconds_text(low)}–{seconds_text(high)} s")
+            if any((v < low and seconds_text(v) == seconds_text(low))
+                   or (v > high and seconds_text(v) == seconds_text(high)) for v in (main, pr)):
+                display = str
+        text = f"- **{label}**: main {display(main)} s → PR {display(pr)} s"
+        if limits is not None:
+            text += f" · mean {display(limits['mean_s'])} s · range {display(low)}–{display(high)} s"
             if main > high and pr > high:
                 text += " · **both main and PR above range**"
             else:

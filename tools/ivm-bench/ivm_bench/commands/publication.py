@@ -46,6 +46,7 @@ class PublishSnapshot:
         digest, size = file_sha256(parquet)
         require((report["comparison_id"], report["parquet_sha256"], report["parquet_bytes"])
                 == (comparison.id, digest, size), "Only the analysed snapshot may be published")
+        snapshot = snapshot_blob(comparison, digest, size, None)
         require_current(workspace)
         bench = workspace.checkout(comparison.benchmark)
         history_sha = history.existing_digest(comparison)
@@ -60,8 +61,7 @@ class PublishSnapshot:
         else:
             history.verified_history(comparison, report, history_sha)
         require_current(workspace)
-        blob = SnapshotPublisher(bench, settings).publish(comparison, parquet)
-        require(blob.sha256 == digest, "Paired snapshot changed during publication")
+        blob = SnapshotPublisher(bench, settings).publish(comparison, parquet, snapshot)
         require_current(workspace)
         blob.require_current()
         assert blob.etag is not None

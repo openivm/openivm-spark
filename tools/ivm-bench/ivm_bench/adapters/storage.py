@@ -31,6 +31,7 @@ HISTORY = re.compile(rf"({SHA})\.({NUM})\.({NUM})\.history\.json")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PARQUET_MAGIC = b"PAR1"
 JSON_MAGIC = b"{"
+PARQUET_LIMIT = 256 << 20  # The paired Node publisher's upload limit.
 HISTORY_LIMIT = 8 << 20
 
 
@@ -165,7 +166,7 @@ class Blob:
             etag = response.getheader("ETag")
             size = int(response.getheader("Content-Length", "-1"))
             require(strong(etag) and (self.etag is None or etag == self.etag), "Public ETag mismatch")
-            limit = HISTORY_LIMIT if self.magic == JSON_MAGIC else 8 << 30
+            limit = {JSON_MAGIC: HISTORY_LIMIT, PARQUET_MAGIC: PARQUET_LIMIT, PNG_MAGIC: 32 << 20}[self.magic]
             require(len(self.magic) <= size <= limit and (self.size is None or size == self.size),
                     "Public size mismatch")
             require(all(response.getheader("x-ms-meta-" + k) == v for k, v in self.meta.items()),

@@ -7,8 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from ivm_bench.adapters.storage import (HISTORY_LIMIT, JSON_MAGIC, PARQUET, PRODUCER, Blob, anonymous,
-                                        canonical_etag, strong)
+from ivm_bench.adapters.storage import (HISTORY_LIMIT, JSON_MAGIC, PARQUET, PARQUET_LIMIT, PRODUCER, Blob,
+                                        anonymous, canonical_etag, strong)
 from ivm_bench.domain.comparison import Comparison, Pin, is_digest, is_sha, parse_comparison_id
 from ivm_bench.domain.documents import canonical_json, file_sha256, json_object
 from ivm_bench.domain.errors import IvmBenchError, require
@@ -86,7 +86,7 @@ def collect(container: Any, comparison: Comparison, report: dict[str, Any], inve
             if (meta["run_id"], meta["run_attempt"]) == (comparison.run_id, str(comparison.attempt)):
                 continue
             etag = canonical_etag(item.etag)
-            require(strong(etag) and 0 < item.size <= 256 << 20, "Invalid listed historical snapshot")
+            require(strong(etag) and 0 < item.size <= PARQUET_LIMIT, "Invalid listed historical snapshot")
             download = container.download_blob(item.name, etag=etag, match_condition=MatchConditions.IfNotModified)
             require(canonical_etag(download.properties.etag) == etag and download.properties.metadata == meta,
                     "Historical snapshot changed during collection")
