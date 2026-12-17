@@ -170,7 +170,7 @@ jobs:
           name: ivm-bench-report-${{ needs.measure.outputs.comparison }}
           path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report
       - id: publish
-        name: Conditionally publish the analysed Parquet with the storage account key
+        name: Conditionally publish the analysed Parquet with the scoped container SAS
         env:
           BASE64_ENV: ${{ secrets.BASE64_ENV }}
           GITHUB_TOKEN: ${{ github.token }}

@@ -30,7 +30,7 @@ Every stage is one command of the Python CLI in [`tools/ivm-bench`](../../tools/
 | `measure` / `cleanup` | Paired measurement on one machine; release its containers and state |
 | `report` | Validate the Parquet; write `report.json` and the review comment |
 | `render` | Download one native diff PNG through the pinned website's Export button |
-| `publish-snapshot` / `publish-images` | CI only: publish the Parquet and PNGs with the storage key |
+| `publish-snapshot` / `publish-images` | CI only: publish the Parquet and PNGs with the [scoped container SAS](../benchmark-storage/README.md) |
 | `comment` | CI only: re-verify public artifacts, then append a new bot report; identical-attempt retries only verify |
 | `retention` | List, or with `--apply` delete, this producer's blobs older than 30 days |
 | `run` | Local: `measure`, `report` and `render` in one go |
@@ -52,7 +52,7 @@ Each delivered run/attempt/head gets a **new** bot comment. Historical comments 
 
 Local replay binds `comparison.json` to the requested run directory and requires its benchmark, renderer and image pins to match the executing checkout's `pins.json`. Use an independently trusted tooling checkout with matching pins, never a revision selected solely by the archive. Replay serves archived Parquet from disk, even when the measurement originated in CI; local reports use relative artifact links. Local `render` rejects `--etag` and `IVM_BENCH_SNAPSHOT_ETAG` rather than pretending to verify a public version. CI still requires the published blob and its exact strong ETag; replay never relaxes publication checks.
 
-Each stage is a separate job. Measurement, report and rendering hold no storage key and no PR-write token; measurement re-checks the live PR with a read-only token before it starts (re-running failed jobs skips resolve) and every two minutes while it runs; only the publish and retention jobs receive `BASE64_ENV`, and only delivery can write to the PR. Every job checks out the exact PR head and the CLI refuses to run from any other commit. Downloaded artifacts are data: each stage rebuilds the comparison identity from the Actions context and checks it. Credentialed jobs never run renderer or candidate output, and the pinned ivm-bench publisher installs without lifecycle scripts. Python dependencies come from hash-locked wheels (`requirements.txt`; regenerate it from `requirements.in`). PRs use `pull_request`, never `pull_request_target`, so forks get no benchmark and no secrets.
+Each stage is a separate job. Measurement, report, rendering and comment delivery receive no storage credentials. Only the publish and retention steps receive `BASE64_ENV`; see [container SAS and renewal](../benchmark-storage/README.md). Only delivery can write to the PR. Measurement re-checks the live PR with a read-only token before it starts (re-running failed jobs skips resolve) and every two minutes while it runs. Every job checks out the exact PR head and the CLI refuses to run from any other commit. Downloaded artifacts are data: each stage rebuilds the comparison identity from the Actions context and checks it. Storage jobs never run renderer or candidate output, and the pinned ivm-bench publisher installs without lifecycle scripts or credentials. Python dependencies come from hash-locked wheels (`requirements.txt`; regenerate it from `requirements.in`). PRs use `pull_request`, never `pull_request_target`, so forks get no benchmark and no secrets.
 
 Advance the `benchmark` and `renderer` pins only to reviewed commits whose interfaces were tested.
 

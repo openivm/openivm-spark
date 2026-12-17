@@ -36,6 +36,7 @@ class PublishSnapshot:
 
     def execute(self, args: argparse.Namespace, workspace: Workspace) -> int:
         actions = workspace.ci(self.name)
+        settings = StorageSettings.from_environment()
         comparison, layout = workspace.load_comparison(args.comparison, args.main)
         report = read_json_object(layout.report)
         parquet = layout.parquet(comparison)
@@ -44,7 +45,7 @@ class PublishSnapshot:
                 == (comparison.id, digest, size), "Only the analysed snapshot may be published")
         require_current(workspace)
         bench = workspace.checkout(comparison.benchmark)
-        blob = SnapshotPublisher(bench, StorageSettings.from_environment()).publish(comparison, parquet)
+        blob = SnapshotPublisher(bench, settings).publish(comparison, parquet)
         assert blob.etag is not None
         actions.output("etag", blob.etag)
         log(f"published {blob.url} ({blob.etag})")
@@ -62,9 +63,10 @@ class PublishImages:
 
     def execute(self, args: argparse.Namespace, workspace: Workspace) -> int:
         workspace.ci(self.name)
+        settings = StorageSettings.from_environment()
         _, _, images = published_images(args, workspace)
         require_current(workspace)
-        images.publish(StorageSettings.from_environment())
+        images.publish(settings)
         for role, url in images.describe().items():
             log(f"{role}: {url}")
         return 0
