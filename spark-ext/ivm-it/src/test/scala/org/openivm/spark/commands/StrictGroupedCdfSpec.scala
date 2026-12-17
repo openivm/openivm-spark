@@ -4,7 +4,7 @@ import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageCompleted}
 import org.apache.spark.sql.execution.SparkPlanInfo
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -15,12 +15,12 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
   private val hash = "0123456789abcdef0123456789abcdef"
   private val strict =
     s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT"
-  private val query = """WITH codes AS (
-    | SELECT DISTINCT NULLIF(LOWER(TRIM(label)), '') AS k FROM sg_codes WHERE NULLIF(TRIM(label), '') IS NOT NULL
+  private def query(items: String): String = s"""WITH codes AS (
+    | SELECT DISTINCT NULLIF(LOWER(TRIM(label)), '') AS k FROM ${items}_codes WHERE NULLIF(TRIM(label), '') IS NOT NULL
     |), enriched AS (
     | SELECT CAST(f.stamp AS DATE) AS d,f.area,f.kind,f.code,c.k IS NOT NULL AS matched,
     | COALESCE(f.active,false) AS active,CONCAT(IF(f.active,'a','b'),IF(c.k IS NULL,'0','1')) AS bucket,
-    | f.stamp,f.score,f.note FROM sg_items f LEFT JOIN codes c ON f.code=c.k
+    | f.stamp,f.score,f.note FROM $items f LEFT JOIN codes c ON f.code=c.k
     |), totals AS (
     | SELECT d,area,kind,code,matched,active,bucket,COUNT(*) AS n,
     | SUM(CASE WHEN active THEN 1 ELSE 0 END) AS enabled,
@@ -32,15 +32,31 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     | d,area,kind,code,matched,active,bucket,YEAR(d) AS yr,n,n-enabled AS inactive,
     | CAST(total AS DOUBLE) AS total,first_note,latest FROM totals""".stripMargin
 
-  private def refresh(view: String, expectedGroups: Long, stable: String): Unit = {
+  private def seed(items: String, source: String): Unit = {
+    sql(s"""CREATE TABLE $source (stamp TIMESTAMP,area STRING,kind STRING,code STRING,
+       | active BOOLEAN,score DOUBLE,note STRING) USING DELTA""".stripMargin)
+    sql(s"""INSERT INTO $source SELECT TIMESTAMP '2026-01-01','east','order',IF(id=5,NULL,CONCAT('k',id)),
+      | IF(id=5,NULL,true),id,'sample' FROM range(6)""".stripMargin)
+    sql(s"CREATE TABLE ${items}_codes (label STRING) USING DELTA TBLPROPERTIES ('delta.enableDeletionVectors'='true')")
+    sql(s"INSERT INTO ${items}_codes SELECT IF(id=4,'other',CONCAT(' K',id,' ')) FROM range(6)")
+  }
+
+  private def guarded(view: String) =
+    sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  // Count the actual grouped result before any final key filter, not the rows written by MERGE.
+  private def refresh(view: String, body: String, expectedGroups: Long, stable: String): Unit = {
     val version = mvDataVersion(view)
-    val groups  = mutable.Map.empty[Long, String]
+    val groups  = mutable.Set.empty[Long]
     val counts  = mutable.Map.empty[Long, Long]
     val listener = new SparkListener {
       def visit(n: SparkPlanInfo): Unit = {
         val text = n.simpleString.toLowerCase(java.util.Locale.ROOT)
-        if (n.nodeName.endsWith("Aggregate") && text.contains("min(") && text.contains("sum("))
-          n.metrics.find(_.name == "number of output rows").foreach(m => groups(m.accumulatorId) = text)
+        if (
+          n.nodeName.endsWith("Aggregate") && text.contains("min(") && text
+            .contains("sum(") && !text.contains("partial_")
+        )
+          n.metrics.find(_.name == "number of output rows").foreach(m => groups += m.accumulatorId)
         n.children.foreach(visit)
       }
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
@@ -58,13 +74,13 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     sc.addSparkListener(listener)
     val receipt =
       try {
-        val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        val row = guarded(view)
         OpenIvmCostCountBus.drain(sc)
         row
       } finally sc.removeSparkListener(listener)
-    assertMvCorrect(view, query)
+    assertMvCorrect(view, body)
     val refreshId = receipt.getAs[String]("refresh_id")
-    val steps     = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId).map(_.stepName)
+    val steps     = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId)
     val cdf = spark.read
       .format("delta")
       .option("readChangeFeed", "true")
@@ -72,26 +88,32 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
       .load(mvDataLocation(view))
       .where(stable)
       .count()
-    withClue(s"groups=$counts stable=$cdf $receipt $steps $groups") {
+    withClue(s"groups=$counts stable=$cdf") {
       cdf shouldBe 0L
+      counts should not be empty
       counts.values.max shouldBe expectedGroups
       mvDataVersion(view) shouldBe version + 1
-      receipt.length shouldBe 7
+      receipt.schema.fieldNames.toSeq shouldBe Seq(
+        "status",
+        "query_hash",
+        "target",
+        "target_table_id",
+        "refresh_id",
+        "outcome",
+        "reason"
+      )
       receipt.getAs[String]("outcome") shouldBe "incremental_executed"
       receipt.getAs[String]("reason") shouldBe "group_recompute_keys"
-      steps should contain("group_recompute_keys")
+      steps.map(_.stepName) should contain("group_recompute_keys")
+      steps.exists(s =>
+        s.stepName == "group_execution_scope" && s.detail.startsWith("scope=affected_groups;")
+      ) shouldBe true
       RefreshEvidence.evidence(spark, view, refreshId) should include("\"reason\":\"group_recompute_keys\"")
     }
   }
 
-  it("aggregates only the touched group after a stream append with an unchanged distinct lookup") {
-    sql(
-      "CREATE TABLE sg_input (stamp TIMESTAMP,area STRING,kind STRING,code STRING,active BOOLEAN,score DOUBLE,note STRING) USING DELTA"
-    )
-    sql("""INSERT INTO sg_input SELECT TIMESTAMP '2026-01-01','east','order',IF(id=5,NULL,CONCAT('k',id)),
-      | IF(id=5,NULL,true),id,'sample' FROM range(6)""".stripMargin)
-    sql("CREATE TABLE sg_codes (label STRING) USING DELTA")
-    sql("INSERT INTO sg_codes SELECT IF(id=4,'other',CONCAT(' K',id,' ')) FROM range(6)")
+  it("bounds stream appends and both sides of a lookup-only remap, preserving unrelated groups") {
+    seed("sg_items", "sg_input")
     def ingest(): Unit = {
       val status = sql("""CREATE STREAMING TABLE sg_items TBLPROPERTIES ('delta.enableChangeDataFeed'='true')
         |OPTIONS ('trigger'='availableNow') AS SELECT * FROM STREAM sg_input""".stripMargin).head()
@@ -99,13 +121,52 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     }
     ingest()
     val view = "sg_summary"
-    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    val body = query("sg_items")
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-    withClue(s"${meta.refreshTypeName} backing=${meta.usesBackingDataTable}") {
-      meta.refreshTypeName shouldBe "GROUP_RECOMPUTE"
-    }
+    meta.refreshTypeName shouldBe "GROUP_RECOMPUTE"
+    meta.usesBackingDataTable shouldBe true
+    spark.table(view).columns.toSeq shouldBe spark.sql(body).columns.toSeq
     sql("INSERT INTO sg_input VALUES ('2026-01-01','east','order','k1',true,1,'sample')")
     ingest()
-    refresh(view, 1L, "NOT(code <=> 'k1')")
+    refresh(view, body, 1L, "NOT(code <=> 'k1')")
+    sql("UPDATE sg_items_codes SET label=' k4 ' WHERE label=' K1 '")
+    refresh(view, body, 2L, "code IS NULL OR code NOT IN ('k1','k4')")
+    sql("DELETE FROM sg_items_codes WHERE label=' k4 '")
+    refresh(view, body, 1L, "NOT(code <=> 'k4')")
+    sql("INSERT INTO sg_items_codes VALUES ('k1'), (NULL), (' ')")
+    refresh(view, body, 1L, "NOT(code <=> 'k1')")
+
+    val before = mvDataVersion(view)
+    sql("INSERT INTO sg_items_codes VALUES (' K1 '),('k2')")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+    mvDataVersion(view) shouldBe before
+  }
+
+  it("includes preimages, postimages and unchanged peers for a mixed move, deletion and NULL insertion") {
+    seed("sg_facts", "sg_facts")
+    val body = query("sg_facts")
+    sql(s"CREATE MATERIALIZED VIEW sg_mixed $strict AS $body")
+    sql("UPDATE sg_facts SET code='k1',active=true WHERE code IS NULL")
+    sql("DELETE FROM sg_facts WHERE code='k2'")
+    sql("INSERT INTO sg_facts VALUES ('2026-01-01','west','order',NULL,NULL,NULL,NULL)")
+    sql("UPDATE sg_facts_codes SET label='k4' WHERE label=' K1 '")
+    refresh("sg_mixed", body, 3L, "code IS NOT NULL AND code NOT IN ('k1','k2','k4')")
+  }
+
+  it("refuses a missing source identity proof without writing or advancing either cursor") {
+    seed("sg_lost", "sg_lost")
+    val view = "sg_incomplete"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS ${query("sg_lost")}")
+    def meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    MvCatalog.upsert(spark, meta.copy(properties = meta.properties - CdfCreateSnapshots.Property))
+    def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+    val before = state
+    sql("DELETE FROM sg_lost_codes WHERE label=' K1 '")
+    val error = intercept[IllegalArgumentException](guarded(view))
+    error.getMessage should include("recorded cut")
+    state shouldBe before
   }
 }
