@@ -36,6 +36,15 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+For partitioned windows in CDF mode, `INCREMENTAL STRICT` does not treat a
+whole-target replacement or a diff of the entire new and old results as an
+incremental program. When the compiler selects either, Spark traces both change
+images to stored keys, including owners reached through lookup joins. It reads
+complete affected partitions **before** evaluating each window, then compares
+only the selected output bags. Composite and large key sets stay distributed.
+An unprovable scope fails before the target or its consumption cursors change.
+This does not change `AUTO`, `FULL`, or native delta-derived scopes.
+
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
 this for every commit up to a newer snapshot, refresh can read that
