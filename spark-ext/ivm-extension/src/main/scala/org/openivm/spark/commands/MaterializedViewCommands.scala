@@ -7492,12 +7492,19 @@ case class RefreshMaterializedViewCommand(
             // even when the compressed target fits the copy-on-write budget.
             val overrides =
               if (grid) Map.empty[String, String] else smallTargetWriteConf(rows.sparkSession, meta.location, "delete")
+            // Keep the affected-key filter on both grid inputs. When every old
+            // row is covered, Delta can derive the feed from file actions
+            // without materializing another copy of each cell in CDC files.
+            val covered = grid && profile.timeStep("grid_check_coverage") {
+              StatementClockProjection.coversTarget(rows.sparkSession, meta, filter)
+            }
+            if (covered) profile.appendStep("grid_target_covered", "", 0L)
             withSessionConf(rows.sparkSession, overrides) {
               rows.write
                 .format("delta")
                 .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
                 .mode("overwrite")
-                .option("replaceWhere", filter)
+                .option("replaceWhere", if (covered) "true" else filter)
                 .save(meta.location)
             }
           }

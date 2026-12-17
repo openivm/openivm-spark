@@ -39,6 +39,14 @@ private[commands] object StatementClockProjection {
     old
   }
 
+  // Only a scope containing every pinned row can retire whole files.
+  // The replacement query still reads just the affected groups.
+  def coversTarget(spark: SparkSession, meta: MvMetadata, predicate: String): Boolean =
+    LockedDeltaScan
+      .pinned(previousRows(spark, meta), meta.lastVersion)
+      .where(s"NOT coalesce(($predicate), false)")
+      .isEmpty
+
   final case class Proof(
       column: String,
       snapshot: FullSourceSnapshot.Snapshot,

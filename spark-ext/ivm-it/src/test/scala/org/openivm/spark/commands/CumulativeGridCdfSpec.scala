@@ -129,6 +129,27 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     refreshMv("grid_edges")
     refreshMv("grid_hours")
     check()
+    def covered = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "grid_target_covered")
+    covered shouldBe 0
+    val before = spark.table("curve").collect().toSeq
+    val start  = mvDataVersion("curve")
+    sql("UPDATE grid_f SET tag=concat(tag,'!')")
+    refreshMv("grid_hours")
+    refreshMv("curve")
+    covered shouldBe 1
+    assertMvCorrect("curve", query)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .load(mvDataLocation("curve"))
+    def images(kind: String) = changes
+      .where(s"_change_type='$kind'")
+      .drop("_change_type", "_commit_version", "_commit_timestamp")
+      .collect()
+      .toSeq
+    images("delete") should contain theSameElementsAs before
+    images("insert") should contain theSameElementsAs spark.table("curve").collect().toSeq
   }
 
   private def profiles = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "window_cumulative_grid")
