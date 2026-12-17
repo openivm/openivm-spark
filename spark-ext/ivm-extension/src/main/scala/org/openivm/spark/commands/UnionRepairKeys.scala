@@ -58,6 +58,31 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       .isEmpty
   }
 
+  // Catalyst can project a computed partition expression under the window
+  // and apply the same expression independently in the outer SELECT.
+  def partitionLocal(w: Window, key: Expression, expandProject: Boolean): Boolean = w.child match {
+    case p: Project if expandProject && key.references.subsetOf(p.outputSet) =>
+      def expand(e: Expression) = through(e, p.output, p.projectList)
+      functionOf(expand(key), w.partitionSpec.map(expand))
+    case _ => functionOf(key, w.partitionSpec)
+  }
+
+  def equalities(join: Join, side: LogicalPlan): Seq[(Expression, Expression, Boolean)] = {
+    val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
+    terms
+      .flatMap {
+        case EqualTo(a, b)       => Seq((a, b, false), (b, a, false))
+        case EqualNullSafe(a, b) => Seq((a, b, true), (b, a, true))
+        case _                   => Nil
+      }
+      .collect {
+        case (a, b, nullSafe)
+            if a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) &&
+              b.references.nonEmpty && b.references.subsetOf(side.outputSet) =>
+          (a, b, nullSafe)
+      }
+  }
+
   def windowSlices(
       spark: SparkSession,
       query: LogicalPlan,
@@ -119,38 +144,10 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         expanded: Option[Generate] = None
     )
 
-    def equalities(join: Join, side: LogicalPlan): Seq[(Expression, Expression, Boolean)] = {
-      val terms = join.condition.toSeq.flatMap(splitConjunctivePredicates)
-      terms
-        .flatMap {
-          case EqualTo(a, b)       => Seq((a, b, false), (b, a, false))
-          case EqualNullSafe(a, b) => Seq((a, b, true), (b, a, true))
-          case _                   => Nil
-        }
-        .collect {
-          case (a, b, nullSafe)
-              if a.dataType == b.dataType && CdfNetChangeGrouping.lossless(a.dataType) &&
-                b.references.nonEmpty && b.references.subsetOf(side.outputSet) =>
-            (a, b, nullSafe)
-        }
-    }
     def equiKeys(join: Join, side: LogicalPlan): Seq[(Attribute, Expression, Boolean)] =
       equalities(join, side).collect { case (a: Attribute, b, safe) => (a, b, safe) }
     val joins   = root.collect { case j: Join => j }
     val windows = root.collect { case w: Window => w }
-    // Catalyst puts a computed partition expression in a Project under the
-    // window. The SELECT can independently apply the same expression (e.g.
-    // lower(trim(id))). Prove that the output is a function of the partition,
-    // never that the unnormalized source column is itself a key.
-    def partitionLocal(w: Window, key: Expression): Boolean = {
-      val (term, parts) = w.child match {
-        case p: Project if windowSlice =>
-          def expand(e: Expression) = through(e, p.output, p.projectList)
-          expand(key) -> w.partitionSpec.map(expand)
-        case _ => key -> w.partitionSpec
-      }
-      functionOf(term, parts)
-    }
     // A changed direct fact can be bounded by its groups only if the
     // other inputs cannot change an owner outside those groups.
     val rankedFact = !windowSlice && upstream.nonEmpty && (sources.toSet -- upstream.keySet).size == 1 &&
@@ -297,7 +294,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
               require(functionOf(childKey, a.groupingExpressions))
               trace(a.child, childKey)
           }
-        case w: Window if partitionLocal(w, key) =>
+        case w: Window if partitionLocal(w, key, windowSlice) =>
           trace(w.child, key)
         case _: Window if bindCalendar.nonEmpty => throw new IllegalArgumentException("key crosses partitions")
         case w: Window if windowSlice && w.child.exists(_.isInstanceOf[Aggregate]) =>

@@ -7394,7 +7394,12 @@ case class RefreshMaterializedViewCommand(
           policyChange.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh &&
           meta.refreshType != RefreshTypeCode.Static && cdfChangeBatches.size == changeBatches.size &&
-          replaced.nonEmpty && typed.forall(_.nonEmpty)
+          replaced.nonEmpty && typed.forall(_.nonEmpty) &&
+          (meta.refreshType != RefreshTypeCode.WindowPartition || clocked || !WindowPartitionKeys.partitioned(
+            originalAnalyzed
+          ) ||
+            (typed.forall(_.contains("source_replaced")) &&
+              replaced.forall(WindowPartitionKeys.overwritten(spark, meta, cdfChangeBatches, _))))
         ) Some(typed.flatten.distinct.sorted)
         else None
       }
@@ -8583,6 +8588,7 @@ case class RefreshMaterializedViewCommand(
         val kind = if (strictGroup) "group" else "window"
         if (
           !cdfAppendAllowed || filteredBackingCascade || wrapperResets.nonEmpty || staticSettingsChanged ||
+          spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles ||
           replaceBatch || meta.lastVersion < 0L || changedInputs.isEmpty || changedInputs.size != changeBatches.size ||
           feeds.keySet != changedInputs.keySet ||
           !cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable))
@@ -8592,29 +8598,50 @@ case class RefreshMaterializedViewCommand(
         }
         val query =
           if (meta.usesBackingDataTable)
-            meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).map(analyzeForRepair).getOrElse(signedPlan)
+            meta.properties
+              .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
+              .map(analyzeForRepair)
+              .getOrElse(signedPlan)
           else signedPlan
         val reason = if (strictGroup) "group_recompute_keys" else WindowPartitionKeys.Step
-        applyBoundedCdf(cdfChangeBatches, reason) {
-          WindowPartitionKeys.refresh(
-            spark, meta, viewNameStr, target, query, freshSchemas, resolvedCdf, changedInputs, feeds, profile
-          ) { (keys, rows) =>
-            // A tuple of independent IN lists is a Cartesian superset, not the exact
-            // keys used to select these rows. Keep composite or wide sets relational.
-            val fields = keys.schema.fields
-            val predicate =
-              if (fields.length == 1 && (fields.head.dataType == StringType || fields.head.dataType == DateType ||
-                fields.head.dataType == IntegerType || fields.head.dataType == LongType))
-                boundedKeyPredicate(keys, fields, "")
-              else None
-            predicate match {
-              case Some(filter) =>
-                profile.timeStep(strategy.getOrElse(s"${kind}_slice_replace")) { overwriteKeySlice(rows, filter) }
-              case None =>
-                val step = strategy.fold(s"${kind}_slice_merge")(s => if (s == "union_rank_keys") s + "_merge" else s)
-                profile.timeStep(step) { WindowActiveKeys.replaceKeys(target, keys, rows) }
+        try
+          applyBoundedCdf(cdfChangeBatches, reason) {
+            WindowPartitionKeys.refresh(
+              spark,
+              meta,
+              viewNameStr,
+              target,
+              query,
+              freshSchemas,
+              resolvedCdf,
+              changedInputs,
+              feeds,
+              profile
+            ) { (keys, rows) =>
+              // A tuple of independent IN lists is a Cartesian superset, not the exact
+              // keys used to select these rows. Keep composite or wide sets relational.
+              val fields = keys.schema.fields
+              val predicate =
+                if (
+                  fields.length == 1 && (fields.head.dataType == StringType || fields.head.dataType == DateType ||
+                    fields.head.dataType == IntegerType || fields.head.dataType == LongType)
+                )
+                  boundedKeyPredicate(keys, fields, "")
+                else None
+              predicate match {
+                case Some(filter) =>
+                  profile.timeStep(strategy.getOrElse(s"${kind}_slice_replace")) { overwriteKeySlice(rows, filter) }
+                case None =>
+                  val step = strategy.fold(s"${kind}_slice_merge")(s => if (s == "union_rank_keys") s + "_merge" else s)
+                  profile.timeStep(step) { WindowActiveKeys.replaceKeys(target, keys, rows) }
+              }
             }
           }
+        catch {
+          case e: WindowPartitionKeys.Unproven =>
+            decisionReason = Some(s"${kind}_scope_unproven")
+            emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+            throw e
         }
       }
 
@@ -9574,23 +9601,35 @@ case class RefreshMaterializedViewCommand(
                 rewrittenBase.copy(statements = pruning.map(_.withLiteralKeys(literals)))
               } else rewrittenBase
             } else rewrittenBase
+          lazy val groupedWindowRefresh =
+            if (
+              FeatureGate.groupedWindowStateEnabled(spark) && meta.refreshType == RefreshTypeCode.WindowPartition &&
+              propagation.requiresMvCdf && !propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
+              refreshResolvedPins.isEmpty && layoutBatches.isEmpty && cdfChangeBatches.size == changeBatches.size
+            )
+              profile.timeStep("window_grouped_prepare") {
+                GroupedWindowStatePlan.load(spark, viewNameStr, meta, freshSchemas).flatMap { plan =>
+                  val deltas = meta.sourceTables.map { source =>
+                    source -> spark.table(quoteCol(StagingDeltaView.deltaViewName(source)))
+                  }.toMap
+                  plan.refresh(meta, cdfChangeBatches, deltas)
+                }
+              }
+            else None
           // A bare DELETE and a result diff both read the entire defining query. Decide before
           // staging either program, independently of single-pass replacement and snapshot reuse.
           if ((strictWindow || strictGroup) && !rewrittenLiteral.hasRunningWindowProgram) {
             val statements = rewrittenLiteral.statements.map(SparkRefreshRewriter.stripExecutionMarker)
             val target     = sqlIdent(mergeTargetId)
             val needsScope =
-              if (strictGroup)
-                SparkRefreshRewriter
-                  .currentDiffStages(
-                    statements,
-                    name.table,
-                    SparkRefreshRewriter.nativeRefreshSnapshots(statements)
-                  )
-                  .nonEmpty && WindowPartitionKeys.joinedGroup(signedPlan)
-              else
-                statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
-                WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty
+              if (strictGroup) {
+                val stages = SparkRefreshRewriter.nativeRefreshSnapshots(statements)
+                SparkRefreshRewriter.currentDiffStages(statements, name.table, stages).nonEmpty &&
+                  WindowPartitionKeys.joinedGroup(signedPlan)
+              } else
+                (statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
+                  WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty) &&
+                groupedWindowRefresh.isEmpty
             if (needsScope) {
               val feeds = changedInputs.flatMap { case (s, b) =>
                 registeredCdfDeltaViews
@@ -10177,21 +10216,6 @@ case class RefreshMaterializedViewCommand(
                 }
               } else None
 
-            val groupedWindowRefresh =
-              if (
-                FeatureGate.groupedWindowStateEnabled(spark) && meta.refreshType == RefreshTypeCode.WindowPartition &&
-                propagation.requiresMvCdf && !propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
-                refreshResolvedPins.isEmpty && layoutBatches.isEmpty && cdfChangeBatches.size == changeBatches.size
-              )
-                profile.timeStep("window_grouped_prepare") {
-                  GroupedWindowStatePlan.load(spark, viewNameStr, meta, freshSchemas).flatMap { plan =>
-                    val deltas = meta.sourceTables.map { source =>
-                      source -> spark.table(s"`${StagingDeltaView.deltaViewName(source).replace("`", "``")}`")
-                    }.toMap
-                    plan.refresh(meta, cdfChangeBatches, deltas)
-                  }
-                }
-              else None
             if (distinctPresence) {
               require(
                 preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty && layoutBatches.isEmpty,

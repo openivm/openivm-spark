@@ -18,20 +18,21 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
 
   // A filter on the result can keep CDF sparse while still ranking every input group.
   private def refresh(view: String, query: String, stable: String, limit: Long = 5L, windows: Int = 1): Unit = {
-    val version = mvDataVersion(view)
-    val inputs  = mutable.Set.empty[Long]
-    val counts  = mutable.Map.empty[Long, Long]
+    val version     = mvDataVersion(view)
+    val inputs      = mutable.Set.empty[Vector[Long]]
+    val observed    = mutable.Map.empty[Long, Long]
+    val rowMetrics  = Set("number of output rows", "shuffle records written")
     var largestPlan = 0
     val listener = new SparkListener {
-      def input(n: SparkPlanInfo): Unit = {
-        n.metrics.find(_.name == "number of output rows") match {
-          case Some(metric)                 => inputs += metric.accumulatorId
-          case None if n.children.size == 1 => input(n.children.head)
-          case _                            => ()
+      def input(n: SparkPlanInfo): Vector[Long] = {
+        n.metrics.find(m => rowMetrics(m.name)) match {
+          case Some(metric)                                          => Vector(metric.accumulatorId)
+          case None if n.children.size == 1 || n.nodeName == "Union" => n.children.toVector.flatMap(input)
+          case _                                                     => Vector.empty
         }
       }
       def visit(n: SparkPlanInfo): Unit = {
-        if (n.nodeName == "Window") n.children.foreach(input)
+        if (n.nodeName == "Window") inputs += n.children.toVector.flatMap(input)
         n.children.foreach(visit)
       }
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
@@ -41,11 +42,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
         case s: SparkListenerSQLAdaptiveExecutionUpdate =>
           largestPlan = math.max(largestPlan, s.physicalPlanDescription.length)
           visit(s.sparkPlanInfo)
-        case _                                          => ()
+        case _ => ()
       }
       override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
         event.stageInfo.accumulables.foreach { case (id, info) =>
-          if (inputs(id)) info.value.foreach(n => counts(id) = n.toString.toLong)
+          if (info.name.exists(rowMetrics)) info.value.foreach(n => observed(id) = n.toString.toLong)
         }
     }
     val sc = spark.sparkContext
@@ -58,6 +59,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
         row
       } finally sc.removeSparkListener(listener)
     assertMvCorrect(view, query)
+    val counts    = inputs.toVector.map(_.flatMap(observed.get).sum)
     val refreshId = result.getAs[String]("refresh_id")
     val steps =
       RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId).filter(_.stepName.startsWith("window"))
@@ -69,8 +71,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       .where(stable)
       .count()
     withClue(s"window inputs=$counts, stable CDF=$cdf, ${steps.map(s => s.stepName -> s.detail)}") {
-      counts.values.count(_ > 0) should be >= windows
-      counts.values.max should be <= limit
+      counts.count(_ > 0) should be >= windows
+      counts.max should be <= limit
       largestPlan should be < 1024 * 1024
       cdf shouldBe 0L
       result.getAs[String]("outcome") shouldBe "incremental_executed"
@@ -87,6 +89,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("CREATE TABLE sw_teams (team INT, label STRING, rev INT) USING DELTA")
     sql("CREATE TABLE sw_names (item INT, label STRING, rev INT) USING DELTA")
     sql("INSERT INTO sw_bids SELECT id,id,10 FROM range(16)")
+    sql("INSERT INTO sw_bids VALUES (NULL,40,10),(-1,41,10)")
     sql("INSERT INTO sw_rates SELECT id,0,NULL,id FROM range(16)")
     sql("INSERT INTO sw_tags SELECT id,id,1 FROM range(16)")
     sql("INSERT INTO sw_teams SELECT id,concat('T',id),1 FROM range(16)")
@@ -104,7 +107,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |), names AS (
       | SELECT *,ROW_NUMBER() OVER(PARTITION BY item ORDER BY rev DESC,label) rn FROM sw_names
       |)
-      |SELECT COALESCE(CAST(m.slot AS STRING),'-') AS id,t.label AS team,n.label AS item_name
+      |SELECT COALESCE(CAST(m.slot AS STRING),'-1') AS id,t.label AS team,n.label AS item_name
       |FROM matches m LEFT JOIN tags g ON g.category=m.category AND g.rn=1
       |LEFT JOIN teams t ON t.team=g.team AND t.rn=1
       |LEFT JOIN names n ON n.item=m.item AND n.rn=1 WHERE m.rn=1""".stripMargin
@@ -128,6 +131,22 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_prices", query, "id NOT IN ('1','3','17')")
     refreshMv("sw_price_copy")
     assertMvCorrect("sw_price_copy", child)
+
+    // Two partitions share the same projected key and identical old rows. The
+    // signed CDF must cancel exactly one copy when only one gets a match.
+    val start = mvDataVersion("sw_prices")
+    sql("INSERT INTO sw_rates VALUES (40,0,NULL,4)")
+    refresh("sw_prices", query, "id <> '-1'")
+    val path     = mvDataLocation("sw_prices")
+    val previous = spark.read.format("delta").option("versionAsOf", start).load(path)
+    val current  = spark.read.format("delta").load(path)
+    val feed =
+      spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", start + 1).load(path)
+    def images(kinds: String) = feed.where(s"_change_type IN ($kinds)").selectExpr(current.columns.toSeq: _*)
+    val added                 = previous.union(images("'insert','update_postimage'"))
+    val removed               = current.union(images("'delete','update_preimage'"))
+    added.exceptAll(removed).count() shouldBe 0L
+    removed.exceptAll(added).count() shouldBe 0L
   }
 
   it("expands a hidden partition to both old and new rollups, including unchanged contributors") {
@@ -210,7 +229,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
     val before = state
     sql("UPDATE sw_text SET v='new' WHERE id=2")
-    val failure = intercept[IllegalArgumentException](refreshMv(view))
+    val failure = intercept[WindowPartitionKeys.Unproven](refreshMv(view))
     failure.getMessage should include("equality anchor")
     state shouldBe before
   }
@@ -259,14 +278,27 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_routed", q, "k <> 'p1'", windows = 2)
     sql("UPDATE sw_routes SET lane=3 WHERE NOT shown")
     refresh("sw_routed", q, "k NOT IN ('p1','p3')")
+
+    spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
+    try {
+      sql("INSERT OVERWRITE sw_spares VALUES ('new',6,1)")
+      val reset = sql(s"REFRESH MATERIALIZED VIEW sw_routed EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      reset.getAs[String]("reason") shouldBe "strict_repair:source_replaced"
+      assertMvCorrect("sw_routed", q)
+      sql("DROP TABLE sw_spares")
+      sql("CREATE TABLE sw_spares (code STRING, lane INT, ts INT) USING DELTA")
+      val start = mvDataVersion("sw_routed")
+      intercept[IllegalStateException](refreshMv("sw_routed")).getMessage should include("INCREMENTAL STRICT")
+      mvDataVersion("sw_routed") shouldBe start
+    } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
   }
 
   it("restricts all repeated union arms beyond the literal limit after restart without losing null keys or copies") {
     val conf = extraSparkConf ++ Map(
-      "spark.sql.catalogImplementation" -> "hive",
+      "spark.sql.catalogImplementation"             -> "hive",
       "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true",
       "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true",
-      FeatureGate.WindowSinglePassReplaceEnabledKey -> "false"
+      FeatureGate.WindowSinglePassReplaceEnabledKey               -> "false"
     )
     restartSpark(conf)
     Seq("sw_red", "sw_blue").foreach { table =>
@@ -278,12 +310,16 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       s"""SELECT k,ts FROM (
          | SELECT *, ROW_NUMBER() OVER(PARTITION BY k ORDER BY ts $order) AS rn FROM $feed
          |) r WHERE rn=1""".stripMargin
-    val q = Seq(arm("sw_red_feed","ASC"),arm("sw_red_feed","DESC"),arm("sw_blue_feed","DESC")).mkString(" UNION ALL ")
+    val q =
+      Seq(arm("sw_red_feed", "ASC"), arm("sw_red_feed", "DESC"), arm("sw_blue_feed", "DESC")).mkString(" UNION ALL ")
     sql(s"CREATE MATERIALIZED VIEW sw_colors $strict AS $q")
     sql("INSERT INTO sw_red SELECT IF(id=0,NULL,CAST(id AS STRING)),2 FROM range(1001)")
     refreshMv("sw_red_feed")
     restartSpark(conf)
     refresh("sw_colors", q, "CAST(k AS INT) >= 1001", limit = 2002L, windows = 3)
-    RefreshProfileCatalog.scanAll(spark).exists(s => s.viewName.endsWith("sw_colors") && s.stepName == "union_rank_keys_merge") shouldBe true
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("sw_colors"))
+    steps.map(_.stepName) should contain("union_rank_keys_merge")
+    steps.filter(_.stepName == "window_execution_scope").map(_.detail) shouldBe
+      Seq("scope=affected_partitions;changed_keys=1001;selected_rows=3003")
   }
 }
