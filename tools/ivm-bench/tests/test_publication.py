@@ -4,15 +4,18 @@ import base64
 import hashlib
 import os
 import unittest
+from argparse import Namespace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
 
 from PIL import Image
 
 from ivm_bench.adapters.storage import ACCOUNT, BASE_URL, CONTAINER, DEST, NAME, SAS, StorageSettings
+from ivm_bench.commands import publication
+from ivm_bench.context import RunLayout
 from ivm_bench.domain.comparison import Comparison, Pin
 from ivm_bench.domain.documents import canonical_json, evidence_id, write_json
 from ivm_bench.domain.errors import IvmBenchError
@@ -101,6 +104,37 @@ class HistoryTests(unittest.TestCase):
 
 
 class StorageTests(unittest.TestCase):
+    def test_retry_recovers_frozen_history_after_interrupted_parquet_upload(self):
+        workspace = MagicMock()
+        args = Namespace(comparison=PAIR.id, main=PAIR.main_sha)
+        with TemporaryDirectory() as directory, patch.object(StorageSettings, "from_environment"), \
+                patch.object(publication, "require_current"), patch.object(publication, "container_client"), \
+                patch.object(publication.ModelInventory, "load"), patch.object(publication, "history") as history, \
+                patch.object(publication, "publish_immutable") as freeze, \
+                patch.object(publication.SnapshotPublisher, "publish") as upload:
+            layout = RunLayout(Path(directory))
+            layout.measurement.mkdir()
+            layout.parquet(PAIR).write_bytes(b"pair")
+            workspace.load_comparison.return_value = PAIR, layout
+            digest = hashlib.sha256(b"pair").hexdigest()
+            workspace.load_report.return_value = dict(REPORT, parquet_sha256=digest, parquet_bytes=4)
+            history.collect.return_value = b"prior main"
+            frozen = hashlib.sha256(history.collect.return_value).hexdigest()
+            history.existing_digest.side_effect = [None, None, frozen]
+            freeze.side_effect = [IvmBenchError("history failed"), None]
+            upload.side_effect = [IvmBenchError("Parquet interrupted"), MagicMock(sha256=digest, etag='"0xABC"')]
+            command = publication.PublishSnapshot()
+            with self.assertRaisesRegex(IvmBenchError, "history failed"):
+                command.execute(args, workspace)
+            upload.assert_not_called()
+            with self.assertRaisesRegex(IvmBenchError, "Parquet interrupted"):
+                command.execute(args, workspace)
+            with patch.object(publication, "log"):
+                command.execute(args, workspace)
+            history.verified_history.assert_called_once_with(PAIR, workspace.load_report.return_value, frozen)
+            self.assertEqual(history.collect.call_count, 2)
+            workspace.ci.return_value.output.assert_any_call("history_sha256", frozen)
+
     def test_only_quoted_container_service_sas_and_no_secret_in_diagnostics(self):
         now = datetime.now(timezone.utc)
         expiry = (now + timedelta(days=365)).strftime("%Y-%m-%dT%H:%MZ")

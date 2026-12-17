@@ -34,7 +34,7 @@ class SnapshotPublisher:
 
     def publish(self, comparison: Comparison, parquet: Path) -> Blob:
         blob = snapshot_blob(comparison, *file_sha256(parquet), None)
-        # A failed history upload may leave the exact pair in place. Do not change its ETag on retry.
+        # The previous upload may have succeeded even if the job never received its receipt.
         with anonymous("HEAD", blob.name) as response:
             require(response.status in (200, 404), "Could not inspect existing paired snapshot")
             if response.status == 200 and all(response.getheader("x-ms-meta-" + k) == v for k, v in blob.meta.items()):

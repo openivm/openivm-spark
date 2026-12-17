@@ -47,24 +47,21 @@ class PublishSnapshot:
         require((report["comparison_id"], report["parquet_sha256"], report["parquet_bytes"])
                 == (comparison.id, digest, size), "Only the analysed snapshot may be published")
         require_current(workspace)
+        bench = workspace.checkout(comparison.benchmark)
         history_sha = history.existing_digest(comparison)
         if history_sha is None:
-            bench = workspace.checkout(comparison.benchmark)
             inventory = ModelInventory.load(bench / INVENTORY)
-            # Collect before replacing the SHA-named blob: it may still hold a different earlier execution.
+            # Freeze before replacing the SHA-named blob: it may be the only copy of an earlier execution.
             with container_client(settings) as container:
                 data = history.collect(container, comparison, report, inventory)
             history_sha = hashlib.sha256(data).hexdigest()
             require_current(workspace)
-            blob = SnapshotPublisher(bench, settings).publish(comparison, parquet)
-            require(blob.sha256 == digest, "Paired snapshot changed during publication")
-            require_current(workspace)
-            blob.require_current()
             publish_immutable([history.history_blob(comparison, report, history_sha, data)], settings)
         else:
-            blob = snapshot_blob(comparison, digest, size, None)
-            blob.verify_public()
             history.verified_history(comparison, report, history_sha)
+        require_current(workspace)
+        blob = SnapshotPublisher(bench, settings).publish(comparison, parquet)
+        require(blob.sha256 == digest, "Paired snapshot changed during publication")
         require_current(workspace)
         blob.require_current()
         assert blob.etag is not None
