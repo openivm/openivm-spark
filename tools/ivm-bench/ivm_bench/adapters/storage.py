@@ -27,8 +27,11 @@ SAS = "BENCHMARK_STORAGE_CONTAINER_SAS_URL"
 SHA, NUM = r"[a-f0-9]{40}", r"[1-9][0-9]{0,19}"
 PARQUET = re.compile(rf"{SHA}\.parquet")
 IMAGE = re.compile(rf"({SHA})\.({NUM})\.({NUM})\.(main|pr|diff)\.png")
+HISTORY = re.compile(rf"({SHA})\.({NUM})\.({NUM})\.history\.json")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PARQUET_MAGIC = b"PAR1"
+JSON_MAGIC = b"{"
+HISTORY_LIMIT = 8 << 20
 
 
 def validate_sas(url: str) -> None:
@@ -118,7 +121,7 @@ def container_client(settings: StorageSettings) -> Iterator[Any]:
 
 @contextmanager
 def anonymous(method: str, name: str, headers: dict[str, str] | None = None) -> Iterator[http.client.HTTPResponse]:
-    require(PARQUET.fullmatch(name) or IMAGE.fullmatch(name), "Noncanonical blob path")
+    require(PARQUET.fullmatch(name) or IMAGE.fullmatch(name) or HISTORY.fullmatch(name), "Noncanonical blob path")
     connection = http.client.HTTPSConnection(HOST, timeout=60)
     try:
         connection.request(method, f"/{CONTAINER}/{name}", headers={"x-ms-version": "2023-11-03", **(headers or {})})
@@ -144,6 +147,11 @@ class Blob:
     def url(self) -> str:
         return public_url(self.name)
 
+    @property
+    def content_type(self) -> str:
+        return {PARQUET_MAGIC: "application/vnd.apache.parquet", PNG_MAGIC: "image/png",
+                JSON_MAGIC: "application/json"}[self.magic]
+
     def verify_public(self, *, allow_missing: bool = False) -> bool:
         """Anonymous HEAD, conditional range and full conditional read must all agree with this blob."""
         with anonymous("HEAD", self.name) as response:
@@ -153,12 +161,12 @@ class Blob:
             etag = response.getheader("ETag")
             size = int(response.getheader("Content-Length", "-1"))
             require(strong(etag) and (self.etag is None or etag == self.etag), "Public ETag mismatch")
-            require(len(self.magic) <= size <= 8 << 30 and (self.size is None or size == self.size),
+            limit = HISTORY_LIMIT if self.magic == JSON_MAGIC else 8 << 30
+            require(len(self.magic) <= size <= limit and (self.size is None or size == self.size),
                     "Public size mismatch")
             require(all(response.getheader("x-ms-meta-" + k) == v for k, v in self.meta.items()),
                     "Blob metadata mismatch")
-            mime = "image/png" if self.magic == PNG_MAGIC else "application/vnd.apache.parquet"
-            require(response.getheader("Content-Type") == mime, "Unexpected public content type")
+            require(response.getheader("Content-Type") == self.content_type, "Unexpected public content type")
         assert etag is not None
         end = len(self.magic) - 1
         with anonymous("GET", self.name, {"If-Match": etag, "Range": f"bytes=0-{end}"}) as response:
@@ -169,11 +177,16 @@ class Blob:
             require(response.status == 200 and response.getheader("ETag") == etag
                     and int(response.getheader("Content-Length", "-1")) == size, "Anonymous conditional read failed")
             digest, read = hashlib.sha256(), 0
+            document = bytearray() if self.magic == JSON_MAGIC else None
             while chunk := response.read(1 << 20):
                 read += len(chunk)
                 require(read <= size, "Oversize public response")
                 digest.update(chunk)
+                if document is not None:
+                    document.extend(chunk)
             require(read == size and digest.hexdigest() == self.sha256, "Public SHA-256 mismatch")
+            if document is not None:
+                self.data = bytes(document)
         self.etag = etag
         return True
 

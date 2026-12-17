@@ -1,0 +1,129 @@
+"""Offline checks for the history and storage boundary of the SF100 report."""
+
+import base64
+import hashlib
+import os
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from PIL import Image
+
+from ivm_bench.adapters.storage import ACCOUNT, BASE_URL, CONTAINER, DEST, NAME, SAS, StorageSettings
+from ivm_bench.domain.comparison import Comparison, Pin
+from ivm_bench.domain.documents import canonical_json, evidence_id, write_json
+from ivm_bench.domain.errors import IvmBenchError
+from ivm_bench.domain.timing import difference
+from ivm_bench.services.analysis import cohort
+from ivm_bench.services.export import verified_exports
+from ivm_bench.services.history import bounds, document, history_blob
+from ivm_bench.services.markdown import CommentRenderer, ReportLinks
+from ivm_bench.services.retention import owned
+
+PAIR = Comparison("github", "100", 1, 100, "a" * 40, "b" * 40, Pin("openivm/ivm-bench", "c" * 40),
+                  Pin("openivm/openivm-site", "d" * 40), "browser@sha256:" + "e" * 64, "b" * 40, 10)
+REPORT = dict(comparison_id=PAIR.id, main={"sha": PAIR.main_sha}, pr={"sha": PAIR.head_sha},
+              main_started_at="2026-01-10T00:00:00.000Z", parquet_sha256="f" * 64, scale_factor=100,
+              run_id=PAIR.run_id, run_attempt=PAIR.attempt, validation_status="not_run",
+              bench_sha=PAIR.benchmark.commit, site_sha=PAIR.renderer.commit, tooling_sha=PAIR.tooling_sha,
+              batches=[dict(batch=1, **difference(16, 16.0001)), dict(batch=2, **difference(10, 1))],
+              e2e=difference(26, 17.0001))
+
+
+def runs(run: int, threads: int = 1) -> dict:
+    inputs = canonical_json(dict(generator="digen", manifest_sha256=evidence_id(str(run))))
+    config = canonical_json(dict(dbt_threads=threads, batches=[1, 2]))
+    row = dict(workflow="ivm-bench", workflow_job="measure", runner=f"runner-{run}", runner_os="Linux",
+               runner_arch="X64", vm_size="Standard_E48as_v5", cpu_model="EPYC", cpu_logical_count=48,
+               host_memory_bytes=405528395776 + run * 4096, input_manifest_json=inputs, input_id=evidence_id(inputs),
+               engine_config_json=config, config_id=evidence_id(config), mode="paired", workload=PAIR.workload,
+               scale_factor=100, batch_insert_pct_json='{"1":100,"2":1}', validation_mode="disabled",
+               validation_status="not_run", protocol_json=canonical_json({"warmup": {"duration_s": run}}),
+               engine_versions_json='{"spark":"4.1.0","scala":"2.13.17","delta":"4.2.0","java":"21"}')
+    return {"main": dict(row, branch="main"), "pr": dict(row, pr_number=run)}
+
+
+class HistoryTests(unittest.TestCase):
+    def test_logical_cohort_across_runs_but_exact_inputs_within_a_pair(self):
+        first, second = runs(1), runs(2)
+        self.assertEqual(cohort(first), cohort(second))
+        self.assertNotEqual(cohort(first), cohort(runs(2, threads=4)))
+        for row in second.values():
+            row["vm_size"] = "Standard_E16as_v5"
+        self.assertNotEqual(cohort(first), cohort(second))
+        second["pr"]["input_id"] = first["pr"]["input_id"]
+        with self.assertRaises(IvmBenchError):
+            cohort(second)
+
+    def test_strict_batch_limits_even_when_e2e_improves(self):
+        samples = [dict(execution_id=f"{i}.1.main", commit_sha=PAIR.main_sha, b1_s=s, b2_s=0,
+                        started_at=f"2026-01-0{i}T00:00:00.000Z") for i, s in enumerate([10, 10, 12, 14, 14], 1)]
+        short = document(PAIR, REPORT, samples[:4])
+        self.assertEqual(short["bounds"], {"b1": None, "b2": None})
+        history = document(PAIR, REPORT, samples[::-1])
+        self.assertEqual(history["samples"], samples)
+        self.assertEqual(history["bounds"]["b1"], dict(mean_s=12, lower_s=8, upper_s=16))
+        self.assertEqual(bounds([0, 0, 0, 0, 10])["lower_s"], 0)
+        digest = hashlib.sha256(canonical_json(history).encode()).hexdigest()
+        body = CommentRenderer(ReportLinks.public(PAIR, digest)).render(REPORT, history)
+        self.assertIn(f"&history={digest}#openivm/diff?", body)
+        self.assertIn("[!WARNING]", body)
+        self.assertIn("B1: PR exceeds", body)
+        self.assertIn("both main and PR above", body)
+        self.assertNotIn("B2: PR exceeds", body)
+        for invalid in (samples[0], dict(samples[0], execution_id=PAIR.execution_id("main")),
+                        dict(samples[0], execution_id="99.1.main", started_at=REPORT["main_started_at"])):
+            with self.assertRaises(IvmBenchError):
+                document(PAIR, REPORT, [*samples, invalid])
+
+    def test_receipt_must_match_presence_and_exact_digest_of_history(self):
+        with TemporaryDirectory() as directory:
+            out = Path(directory)
+            Image.new("RGB", (2, 2)).save(out / "diff.png")
+            receipt = dict(view="diff", layout="compact", main_execution_id=PAIR.execution_id("main"),
+                           main_sha=PAIR.main_sha, pr_execution_id=PAIR.execution_id("pr"), pr_sha=PAIR.head_sha,
+                           comparison_id=PAIR.id, parquet_etag="0xABC", parquet_sha256=REPORT["parquet_sha256"],
+                           png_sha256=hashlib.sha256((out / "diff.png").read_bytes()).hexdigest(),
+                           width=2, height=2, renderer_commit_sha=PAIR.renderer.commit)
+            args = (out, PAIR, REPORT["parquet_sha256"], '"0xABC"')
+            write_json(out / "diff.json", receipt)
+            verified_exports(*args)
+            with self.assertRaises(IvmBenchError):
+                verified_exports(*args, "1" * 64)
+            write_json(out / "diff.json", dict(receipt, history_sha256="1" * 64))
+            verified_exports(*args, "1" * 64)
+            for digest in (None, "2" * 64):
+                with self.assertRaises(IvmBenchError):
+                    verified_exports(*args, digest)
+
+
+class StorageTests(unittest.TestCase):
+    def test_only_quoted_container_service_sas_and_no_secret_in_diagnostics(self):
+        expiry = (datetime.now(timezone.utc) + timedelta(days=365)).strftime("%Y-%m-%dT%H:%MZ")
+        url = BASE_URL + "?" + urlencode(dict(sr="c", spr="https", sp="rwdl", sv="2023-11-03", se=expiry,
+                                              sig=base64.b64encode(bytes(range(32))).decode()))
+        raw = f'{NAME}={ACCOUNT}\n{DEST}={CONTAINER}\n{SAS}="{url}"\n'
+
+        def parse(text):
+            with patch.dict(os.environ, BASE64_ENV=base64.b64encode(text.encode()).decode()):
+                return StorageSettings.from_environment()
+
+        settings = parse(raw)
+        self.assertNotIn("sig=", repr(settings))
+        self.assertEqual(settings.environment(), {NAME: ACCOUNT, DEST: CONTAINER, SAS: url})
+        for bad in (raw.replace('"', ""), raw.replace("rwdl", "racwdl"), raw.replace("spr=https", "spr=http"),
+                    raw.replace("sr=c", "sr=b"), raw.replace(BASE_URL, BASE_URL + "/other"), raw.replace("se=20", "se=19"),
+                    raw.replace("?", "?ss=b&"), raw.replace("?", "?sp=rwdl&"), raw.replace(SAS, "BENCHMARK_STORAGE_ACCOUNT_KEY")):
+            with self.assertRaises(IvmBenchError) as failure:
+                parse(bad)
+            self.assertNotIn("sig=", str(failure.exception))
+
+    def test_retention_requires_exact_history_ownership(self):
+        blob = history_blob(PAIR, REPORT, "1" * 64)
+        self.assertTrue(owned(blob.name, blob.meta))
+        for field in ("producer", "pr_sha", "run_id", "run_attempt", "role", "sha256", "parquet_sha256"):
+            self.assertFalse(owned(blob.name, {**blob.meta, field: "wrong"}))
+        self.assertFalse(owned("archive/" + blob.name, blob.meta))
