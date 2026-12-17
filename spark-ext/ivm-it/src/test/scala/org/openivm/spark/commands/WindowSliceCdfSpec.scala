@@ -57,7 +57,8 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     refreshMv(view)
     assertMvCorrect(view, q)
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
-    steps.count(_.stepName == "window_slice_replace") shouldBe 3
+    steps.count(_.stepName == "window_slice_replace") shouldBe 2
+    steps.count(s => s.stepName == "window_execution_scope" && s.detail.contains("changed_keys=0")) shouldBe 1
   }
 
   it("restricts whole-target windows on either side of a full outer join to the coalesced partition") {

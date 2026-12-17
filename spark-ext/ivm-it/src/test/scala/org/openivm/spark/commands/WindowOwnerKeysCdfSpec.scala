@@ -10,13 +10,13 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
   )
   private val policy = "REFRESH POLICY INCREMENTAL STRICT"
 
-  private def check(name: String, query: String): Unit = {
+  private def check(name: String, query: String, step: String = "window_slice_replace"): Unit = {
     val start = mvDataVersion(name)
     refreshMv(name)
     assertMvCorrect(name, query)
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(name))
     withClue(steps.filter(s => s.stepName.startsWith("window_")).map(s => s.stepName + " " + s.detail.take(68))) {
-      steps.exists(_.stepName == "window_slice_replace") shouldBe true
+      steps.exists(_.stepName == step) shouldBe true
     }
     val cdf = spark.read
       .format("delta")
@@ -100,7 +100,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     def update(change: String): Unit = {
       sql(change)
       refreshMv("action_feed")
-      check("journey", q)
+      check("journey", q, "window_slice_merge")
     }
     update("INSERT INTO action_events VALUES ('e','B','end',3)")
     update("DELETE FROM action_events WHERE t=3")

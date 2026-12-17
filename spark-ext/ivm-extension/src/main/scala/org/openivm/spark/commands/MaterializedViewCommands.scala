@@ -8574,6 +8574,46 @@ case class RefreshMaterializedViewCommand(
         resolvedCdf.keySet == meta.sourceTables.toSet
       lazy val hasUnion     = AppendOnlyProjection.hasUnionAll(meta.querySql)
       val partitionedWindow = meta.refreshType == RefreshTypeCode.WindowPartition
+      lazy val strictWindow = partitionedWindow && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+        propagation.requiresMvCdf && !propagation.requiresDmlInterception && WindowPartitionKeys.partitioned(signedPlan)
+
+      def applyWindowKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
+        if (
+          !cdfAppendAllowed || filteredBackingCascade || wrapperResets.nonEmpty || staticSettingsChanged ||
+          replaceBatch || meta.lastVersion < 0L || changedInputs.isEmpty || changedInputs.size != changeBatches.size ||
+          feeds.keySet != changedInputs.keySet ||
+          !cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable))
+        ) {
+          emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+          throw new IllegalStateException("INCREMENTAL STRICT requires a complete signed window input cut")
+        }
+        val query =
+          if (meta.usesBackingDataTable)
+            meta.properties.get(SparkExpressionPrepass.RestoredInitialLoadProperty).map(analyzeForRepair).getOrElse(signedPlan)
+          else signedPlan
+        applyBoundedCdf(cdfChangeBatches, WindowPartitionKeys.Step) {
+          WindowPartitionKeys.refresh(
+            spark, meta, viewNameStr, target, query, freshSchemas, resolvedCdf, changedInputs, feeds, profile
+          ) { (keys, rows) =>
+            // A tuple of independent IN lists is a Cartesian superset, not the exact
+            // keys used to select these rows. Keep composite or wide sets relational.
+            val fields = keys.schema.fields
+            val predicate =
+              if (fields.length == 1 && (fields.head.dataType == StringType || fields.head.dataType == DateType ||
+                fields.head.dataType == IntegerType || fields.head.dataType == LongType))
+                boundedKeyPredicate(keys, fields, "")
+              else None
+            predicate match {
+              case Some(filter) =>
+                profile.timeStep(strategy.getOrElse("window_slice_replace")) { overwriteKeySlice(rows, filter) }
+              case None =>
+                val step = strategy.fold("window_slice_merge")(s => if (s == "union_rank_keys") s + "_merge" else s)
+                profile.timeStep(step) { WindowActiveKeys.replaceKeys(target, keys, rows) }
+            }
+          }
+        }
+      }
+
       // A rank or grouped lookup may read a direct fact alongside locked MVs.
       // Pin the fact and derive both the current rows and CDF at the same end version.
       lazy val singleDirectInput = groupRepairEnabled && wrapperResets.isEmpty && resolvedCdf.nonEmpty &&
@@ -8693,6 +8733,10 @@ case class RefreshMaterializedViewCommand(
         }
         repair match {
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
+          // A final-output key alone does not constrain an independently ranked arm.
+          case Right(_) if strictWindow && grid.isEmpty =>
+            val feeds = changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
+            return applyWindowKeys(groupTarget, feeds, Some(strategy))
           case Right((keys, candidate)) =>
             val oneArm = if (unionLookup) UnionKeyLookups.singleArm(candidate.queryExecution.analyzed) else None
             val shared =
@@ -9528,75 +9572,19 @@ case class RefreshMaterializedViewCommand(
             } else rewrittenBase
           // A bare DELETE and a result diff both read the entire defining query. Decide before
           // staging either program, independently of single-pass replacement and snapshot reuse.
-          if (
-            partitionedWindow && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
-            propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
-            meta.sourceTables.size > 1 && !rewrittenLiteral.hasRunningWindowProgram &&
-            signedPlan.exists(_.isInstanceOf[Join]) && !signedPlan.exists(
-              _.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Union]
-            ) && signedPlan.exists {
-              case w: org.apache.spark.sql.catalyst.plans.logical.Window => w.partitionSpec.nonEmpty
-              case _                                                     => false
-            }
-          ) {
+          if (strictWindow && !rewrittenLiteral.hasRunningWindowProgram) {
             val statements = rewrittenLiteral.statements.map(SparkRefreshRewriter.stripExecutionMarker)
             val target     = sqlIdent(mergeTargetId)
             if (
               statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
               WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty
             ) {
-              if (
-                !cdfAppendAllowed || filteredBackingCascade || wrapperResets.nonEmpty || staticSettingsChanged ||
-                replaceBatch || meta.lastVersion < 0L || changedInputs.isEmpty || changedInputs.size != changeBatches.size ||
-                !cdfChangeBatches.forall(b =>
-                  b.hasBaseline && meta.sourceTables.contains(b.baseTable) &&
-                    registeredCdfDeltaViews
-                      .get(b)
-                      .exists(v => tempViewShortNames.count(s => v.name.equalsIgnoreCase(s"openivm_delta_$s")) == 1)
-                )
-              ) {
-                emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
-                throw new IllegalStateException("INCREMENTAL STRICT requires a complete signed window input cut")
+              val feeds = changedInputs.flatMap { case (s, b) =>
+                registeredCdfDeltaViews.get(b)
+                  .filter(v => tempViewShortNames.count(short => v.name.equalsIgnoreCase(s"openivm_delta_$short")) == 1)
+                  .map(v => s -> spark.table(quoteCol(v.name)))
               }
-              val feeds = changedInputs.map { case (s, b) =>
-                s -> spark.table(quoteCol(registeredCdfDeltaViews(b).name))
-              }
-              val query =
-                if (meta.usesBackingDataTable)
-                  meta.properties
-                    .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
-                    .map(analyzeForRepair)
-                    .getOrElse(signedPlan)
-                else signedPlan
-              return applyBoundedCdf(cdfChangeBatches, WindowPartitionKeys.Step) {
-                WindowPartitionKeys.refresh(
-                  spark,
-                  meta,
-                  viewNameStr,
-                  target,
-                  query,
-                  freshSchemas,
-                  resolvedCdf,
-                  changedInputs,
-                  feeds,
-                  profile
-                ) { (keys, rows) =>
-                  val fields = keys.schema.fields
-                  val predicate =
-                    if (
-                      fields.length == 1 &&
-                      (fields.head.dataType == StringType || fields.head.dataType == DateType ||
-                        fields.head.dataType == IntegerType || fields.head.dataType == LongType)
-                    )
-                      boundedKeyPredicate(keys, fields, "")
-                    else None
-                  predicate match {
-                    case Some(filter) => profile.timeStep("window_slice_replace") { overwriteKeySlice(rows, filter) }
-                    case None =>
-                      profile.timeStep("window_slice_merge") { WindowActiveKeys.replaceKeys(target, keys, rows) }
-                  }
-                }
-              }
+              return applyWindowKeys(target, feeds)
             }
           }
           // A native result-diff window scope re-evaluates the whole query in each statement and
