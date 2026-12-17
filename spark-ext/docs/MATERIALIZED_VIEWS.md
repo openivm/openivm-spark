@@ -65,7 +65,9 @@ withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
 qualified names, aliases and CTEs. The default STRICT CDF repair follows both
 change images to the preserved keys, compares the affected bags and replaces
-only changed keys. Losing the last match restores the NULL-extended copies.
+only changed keys. A lookup joined only on composite keys keeps its tuple
+scope even with `spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
+Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table

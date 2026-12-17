@@ -6502,8 +6502,8 @@ case class RefreshMaterializedViewCommand(
         WindowPartitionKeys.joinedGroup(joinQuery)
       lazy val nullableInputs =
         if (meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin)
-          LeftJoinAffectedKeys.nullableSources(spark, joinQuery, meta.sourceTables)
-        else Set.empty[String]
+          LeftJoinAffectedKeys.nullableKeyWidths(spark, joinQuery, meta.sourceTables)
+        else Map.empty[String, Int]
       val requireCommittedCut = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty &&
         executionSnapshotPinsByQualified.isEmpty &&
@@ -8611,12 +8611,13 @@ case class RefreshMaterializedViewCommand(
       lazy val strictWindow = partitionedWindow && strictCdf && WindowPartitionKeys.partitioned(signedPlan)
       lazy val strictGroup  = strictCdf && joinedGroup
       lazy val batchTouchesOuterNullableSource = nullableInputs.nonEmpty && changeBatches.exists { batch =>
-        nullableInputs(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
+        nullableInputs.contains(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
       }
-      lazy val leftJoinKeysEnabled = spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false)
-      // Explicit key planners already rebuild affected bags instead of appending the probe.
-      lazy val strictLookup =
-        requireCommittedCut && batchTouchesOuterNullableSource && !leftJoinKeysEnabled
+      lazy val leftJoinKeysEnabled = spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
+        (!requireCommittedCut || changeBatches.forall { batch =>
+          meta.sourceTables.contains(batch.baseTable) && nullableInputs.get(batch.baseTable).forall(_ == 1)
+        })
+      lazy val strictLookup = requireCommittedCut && batchTouchesOuterNullableSource && !leftJoinKeysEnabled
 
       def applyScopedKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
         val kind = WindowPartitionKeys.kind(meta.refreshType)
