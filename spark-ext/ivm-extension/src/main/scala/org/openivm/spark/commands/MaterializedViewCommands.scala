@@ -7324,7 +7324,7 @@ case class RefreshMaterializedViewCommand(
           provenTerminal
       lazy val groupSnapshotMergeEnabled =
         meta.refreshType == RefreshTypeCode.GroupRecompute &&
-          spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.terminalCurrentDiffMerge.enabled", true) &&
+          spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.terminalCurrentDiffMerge.enabled", false) &&
           preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
           executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
       lazy val cdfCurrentDiffMerge =
