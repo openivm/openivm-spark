@@ -45,6 +45,12 @@ only the selected output bags. Composite and large key sets stay distributed.
 An unprovable scope fails before the target or its consumption cursors change.
 This does not change `AUTO`, `FULL`, or native delta-derived scopes.
 
+The same rule applies to `GROUP_RECOMPUTE` over a join without windows or
+unions. When the compiler would compare two complete results, Spark follows
+signed fact and lookup changes to the old and new group keys, then restricts
+the input **before** aggregating. Only changed groups are replaced. A lookup
+change can move facts between groups even when no fact changed.
+
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
 this for every commit up to a newer snapshot, refresh can read that

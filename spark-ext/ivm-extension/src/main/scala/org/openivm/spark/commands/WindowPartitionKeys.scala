@@ -31,6 +31,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _         => false
     }
 
+  def joinedGroup(query: LogicalPlan): Boolean = {
+    val plan = InlineCTE(alwaysInline = true)(query)
+    !plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union]) && plan.exists {
+      case a: Aggregate => a.groupingExpressions.nonEmpty && a.child.exists(_.isInstanceOf[Join])
+      case _            => false
+    }
+  }
+
   private type Terms = Seq[Expression]
 
   private def project(plan: LogicalPlan, terms: Terms): LogicalPlan = {
@@ -104,8 +112,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       query: LogicalPlan,
       cut: CdfCreateSnapshots.Captured,
       before: CdfCreateSnapshots.Captured,
-      feeds: Map[String, DataFrame]
+      feeds: Map[String, DataFrame],
+      groupRefresh: Boolean
   ) {
+    val kind: String    = if (groupRefresh) "group" else "window"
     private val sources = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val root    = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name))
     private lazy val previous = {
@@ -131,7 +141,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     private def share(plan: LogicalPlan): LogicalPlan = {
-      val reused = shared.getOrElseUpdate(plan.canonicalized, stage(rows(plan), "window_domain")._1.queryExecution.analyzed)
+      val reused =
+        shared.getOrElseUpdate(plan.canonicalized, stage(rows(plan), s"${kind}_domain")._1.queryExecution.analyzed)
       require(reused.output.map(_.dataType) == plan.output.map(_.dataType), "Window domain schema changed")
       // Preserve this occurrence's attributes when sharing a repeated branch.
       Project(
@@ -240,6 +251,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               project(owners, terms)
             }
             union(affected(j.left, terms), reverse)
+          case j: Join if groupRefresh =>
+            // A lookup ID may span many fact groups. Trace the preserved group terms
+            // first, then obtain the complete mixed key from both images of those owners.
+            val anchor = link(j).left
+            val preserved = terms.filter { e =>
+              e.references.nonEmpty && e.references.subsetOf(j.left.outputSet) &&
+              !anchor.exists(_.semanticEquals(e))
+            }
+            both(j, anchor ++ preserved, identity)
           case j: Join =>
             // A grouping key computed from both sides can change on a match
             // transition, including from or to a null-extended left row.
@@ -399,19 +419,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         ) == head.version,
       "Window target changed"
     )
-    val planner = new Planner(spark, query, cut, before, feeds)
+    val grouped = meta.refreshType == RefreshTypeCode.GroupRecompute
+    val planner = new Planner(spark, query, cut, before, feeds, grouped)
+    val kind    = planner.kind
     try {
       val (keys, scoped) = planner.scoped(table.schema)
       val stored         = spark.read.format("delta").option("versionAsOf", head.version).load(meta.location)
       require(WindowActiveKeys.comparable(stored.schema, keys.columns.toSeq), "Unsupported window result type")
-      val (current, selected) = planner.stage(scoped, "window_selected_rows")
+      val (current, selected) = planner.stage(scoped, s"${kind}_selected_rows")
       // The new stage gives the keys independent attributes for the final semi-join.
       val diff = WindowActiveKeys.changedKeys(current, UnionRepairKeys.restrict(stored, keys), keys.columns.toSeq)
-      val (changed, size) = planner.stage(diff, "window_changed_keys")
+      val (changed, size) = planner.stage(diff, s"${kind}_changed_keys")
       cut.verify(spark)
       require(log.update().version == head.version, "Window target advanced")
       if (size != 0) replace(changed, UnionRepairKeys.restrict(current, changed))
-      profile.appendStep("window_execution_scope", s"scope=affected_partitions;changed_keys=$size;selected_rows=$selected", 0L)
+      val scope = if (grouped) "affected_groups" else "affected_partitions"
+      profile.appendStep(s"${kind}_execution_scope", s"scope=$scope;changed_keys=$size;selected_rows=$selected", 0L)
     } finally planner.release()
   }
 }

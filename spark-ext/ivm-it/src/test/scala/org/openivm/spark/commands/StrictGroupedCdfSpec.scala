@@ -51,11 +51,9 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     val counts  = mutable.Map.empty[Long, Long]
     val listener = new SparkListener {
       def visit(n: SparkPlanInfo): Unit = {
-        val text = n.simpleString.toLowerCase(java.util.Locale.ROOT)
-        if (
-          n.nodeName.endsWith("Aggregate") && text.contains("min(") && text
-            .contains("sum(") && !text.contains("partial_")
-        )
+        val text        = n.simpleString.toLowerCase(java.util.Locale.ROOT)
+        val finalTotals = text.contains("min(") && text.contains("sum(") && !text.contains("partial_")
+        if (n.nodeName.endsWith("Aggregate") && finalTotals)
           n.metrics.find(_.name == "number of output rows").foreach(m => groups += m.accumulatorId)
         n.children.foreach(visit)
       }
@@ -105,9 +103,9 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
       receipt.getAs[String]("outcome") shouldBe "incremental_executed"
       receipt.getAs[String]("reason") shouldBe "group_recompute_keys"
       steps.map(_.stepName) should contain("group_recompute_keys")
-      steps.exists(s =>
-        s.stepName == "group_execution_scope" && s.detail.startsWith("scope=affected_groups;")
-      ) shouldBe true
+      val scope = steps.find(_.stepName == "group_execution_scope").get.detail
+      scope should startWith("scope=affected_groups;")
+      scope should endWith(s";selected_rows=$expectedGroups")
       RefreshEvidence.evidence(spark, view, refreshId) should include("\"reason\":\"group_recompute_keys\"")
     }
   }
@@ -147,13 +145,14 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
 
   it("includes preimages, postimages and unchanged peers for a mixed move, deletion and NULL insertion") {
     seed("sg_facts", "sg_facts")
+    sql("INSERT INTO sg_facts VALUES ('2026-01-01','north','order','k2',true,7,'stable')")
     val body = query("sg_facts")
     sql(s"CREATE MATERIALIZED VIEW sg_mixed $strict AS $body")
     sql("UPDATE sg_facts SET code='k1',active=true WHERE code IS NULL")
-    sql("DELETE FROM sg_facts WHERE code='k2'")
+    sql("DELETE FROM sg_facts WHERE code='k2' AND area='east'")
     sql("INSERT INTO sg_facts VALUES ('2026-01-01','west','order',NULL,NULL,NULL,NULL)")
     sql("UPDATE sg_facts_codes SET label='k4' WHERE label=' K1 '")
-    refresh("sg_mixed", body, 3L, "code IS NOT NULL AND code NOT IN ('k1','k2','k4')")
+    refresh("sg_mixed", body, 3L, "area='north' OR (code IS NOT NULL AND code NOT IN ('k1','k2','k4'))")
   }
 
   it("refuses a missing source identity proof without writing or advancing either cursor") {
