@@ -73,8 +73,8 @@ refreshes recorded no classifier reopens. In the Spark 4.1.0 fixture:
 
 The neutral fixtures verified direct routing, duplicate-sensitive parity, later mutation handling,
 and independent missing-file detection. The filesystem meter counts covered opens, not physical
-disk or cloud reads. This draft contains evidence only; it changes no Spark behavior. **SF100: N/A.**
-No candidate qualified for a timed comparison; this is not a measured SF100 loss.
+disk or cloud reads. That follow-up was evidence only and changed no Spark behavior. No candidate
+from that follow-up qualified for a timed SF100 comparison; this is not a measured loss.
 
 ### Separate synthetic control: exact repeated CDF arms
 
