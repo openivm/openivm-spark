@@ -13,7 +13,7 @@ from ivm_bench.domain.comparison import Comparison, Pin, is_digest, is_sha, pars
 from ivm_bench.domain.documents import canonical_json, file_sha256, json_object
 from ivm_bench.domain.errors import IvmBenchError, require
 from ivm_bench.domain.timing import seconds
-from ivm_bench.services.analysis import ModelInventory, SnapshotAnalyzer, cohort, paired_runs, utc_start
+from ivm_bench.services.analysis import ModelInventory, SnapshotAnalyzer, cohort, is_pr_measurement, paired_runs, utc_start
 from ivm_bench.services.retention import RETENTION, owned
 
 MIN_SAMPLES = 5
@@ -56,6 +56,8 @@ def _observation(db: Any, path: Path, metadata: dict[str, str], comparison: Comp
     cid = f'{metadata["run_id"]}.{metadata["run_attempt"]}'
     require(meta["ivmbench.comparison_id"] == main["comparison_id"] == pr["comparison_id"] == cid
             and pr["commit_sha"] + ".parquet" == path.name, "Historical blob identity mismatch")
+    if not is_pr_measurement(runs):
+        return None
     started = utc_start(main)
     if started >= report["main_started_at"] or cohort(runs) != report["history_cohort"]:
         return None
@@ -97,6 +99,8 @@ def collect(container: Any, comparison: Comparison, report: dict[str, Any], inve
                 require(meta["sha256"] == file_sha256(path)[0], "Historical snapshot digest mismatch")
             try:
                 sample = _observation(db, path, meta, comparison, report, inventory)
+            except IvmBenchError as error:
+                raise IvmBenchError(f"Historical pair {item.name}: {error}") from None
             except (duckdb.Error, KeyError, TypeError, ValueError) as error:
                 raise IvmBenchError(f"Malformed historical pair {item.name} ({type(error).__name__})") from None
             path.unlink()

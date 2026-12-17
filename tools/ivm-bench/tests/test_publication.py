@@ -20,9 +20,9 @@ from ivm_bench.domain.comparison import Comparison, Pin
 from ivm_bench.domain.documents import canonical_json, evidence_id, write_json
 from ivm_bench.domain.errors import IvmBenchError
 from ivm_bench.domain.timing import difference
-from ivm_bench.services.analysis import cohort
+from ivm_bench.services.analysis import ModelInventory, cohort
 from ivm_bench.services.export import verified_exports
-from ivm_bench.services.history import bounds, document, history_blob
+from ivm_bench.services.history import _observation, bounds, document, history_blob
 from ivm_bench.services.markdown import CommentRenderer, ReportLinks
 from ivm_bench.services.retention import owned
 
@@ -50,6 +50,24 @@ def runs(run: int, threads: int = 1) -> dict:
 
 
 class HistoryTests(unittest.TestCase):
+    def test_skip_non_pr_history_but_reject_inconsistent_identity(self):
+        rows = runs(1)
+        for row in rows.values():
+            row.update(comparison_id="1.1", workflow=None, workflow_job=None)
+        rows["main"]["started_at"] = datetime(2026, 1, 1)
+        rows["pr"].update(commit_sha=PAIR.head_sha, pr_number=None)
+        meta = {"ivmbench.comparison_id": "1.1"}
+        identity = dict(run_id="1", run_attempt="1")
+        args = (None, Path(PAIR.parquet_name), identity, PAIR, REPORT, ModelInventory({}))
+        with patch("ivm_bench.services.history.paired_runs", return_value=(meta, rows)):
+            self.assertIsNone(_observation(*args))
+            rows["pr"].update(workflow="ivm-bench", workflow_job="measure")
+            with self.assertRaisesRegex(IvmBenchError, "workflow identity"):
+                _observation(*args)
+            identity["run_attempt"] = "2"
+            with self.assertRaisesRegex(IvmBenchError, "blob identity"):
+                _observation(*args)
+
     def test_logical_cohort_across_runs_but_exact_inputs_within_a_pair(self):
         first, second = runs(1), runs(2)
         self.assertEqual(cohort(first), cohort(second))

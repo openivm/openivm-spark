@@ -96,12 +96,18 @@ def utc_start(row: dict[str, Any]) -> str:
     return start.replace(tzinfo=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def is_pr_measurement(runs: dict[str, dict[str, Any]]) -> bool:
+    """The paired harness also produces CI-shaped qualification snapshots outside the PR workflow."""
+    main, pr = runs["main"], runs["pr"]
+    workflow = main["workflow"], main["workflow_job"]
+    require(workflow == (pr["workflow"], pr["workflow_job"]), "Inconsistent paired workflow identity")
+    return (workflow == ("ivm-bench", "measure") and main["branch"] == "main"
+            and type(pr["pr_number"]) is int and pr["pr_number"] > 0)
+
+
 def cohort(runs: dict[str, dict[str, Any]]) -> str:
     """Logical equivalence across CI pairs, not the physical identity required inside each pair."""
     main, pr = runs["main"], runs["pr"]
-    require(main["branch"] == "main" and type(pr["pr_number"]) is int and pr["pr_number"] > 0
-            and all((r["workflow"], r["workflow_job"]) == ("ivm-bench", "measure") for r in runs.values()),
-            "Not a paired main/PR workflow measurement")
     for field, identifier in (("input_manifest_json", "input_id"), ("engine_config_json", "config_id")):
         require(main[identifier] == pr[identifier] == evidence_id(main[field]) == evidence_id(pr[field]),
                 "Inconsistent paired input or configuration identity")
@@ -323,7 +329,8 @@ class SnapshotAnalyzer:
             pair, batches = self.measurements(db, meta, runs)
             report.update(pair)
             if ci:
-                require(runs["pr"]["pr_number"] == c.pr_number, "Wrong PR number")
+                require(is_pr_measurement(runs) and runs["pr"]["pr_number"] == c.pr_number,
+                        "Not the expected main/PR workflow measurement")
                 report.update(main_started_at=utc_start(runs["main"]), history_cohort=cohort(runs))
             for key in ("input_id", "config_id", "validation_mode", "validation_status"):
                 require(manifest[key] == report[key], f"Manifest {key} mismatch")
