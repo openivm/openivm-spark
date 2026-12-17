@@ -102,9 +102,11 @@ class HistoryTests(unittest.TestCase):
 
 class StorageTests(unittest.TestCase):
     def test_only_quoted_container_service_sas_and_no_secret_in_diagnostics(self):
-        expiry = (datetime.now(timezone.utc) + timedelta(days=365)).strftime("%Y-%m-%dT%H:%MZ")
-        url = BASE_URL + "?" + urlencode(dict(sr="c", spr="https", sp="rwdl", sv="2023-11-03", se=expiry,
-                                              sig=base64.b64encode(bytes(range(32))).decode()))
+        now = datetime.now(timezone.utc)
+        expiry = (now + timedelta(days=365)).strftime("%Y-%m-%dT%H:%MZ")
+        scope = dict(sr="c", spr="https", sp="rwdl", sv="2023-11-03",
+                     sig=base64.b64encode(bytes([251]) * 32).decode())
+        url = BASE_URL + "?" + urlencode(dict(scope, se=expiry))
         raw = f'{NAME}={ACCOUNT}\n{DEST}={CONTAINER}\n{SAS}="{url}"\n'
 
         def parse(text):
@@ -114,9 +116,15 @@ class StorageTests(unittest.TestCase):
         settings = parse(raw)
         self.assertNotIn("sig=", repr(settings))
         self.assertEqual(settings.environment(), {NAME: ACCOUNT, DEST: CONTAINER, SAS: url})
+        start = now - timedelta(minutes=5)
+        grant = BASE_URL + "?" + urlencode(dict(scope, st=start.strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                                               se=(start + timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")))
+        self.assertEqual(parse(raw.replace(url, grant).replace('"', "'")).sas_url, grant)
         for bad in (raw.replace('"', ""), raw.replace("rwdl", "racwdl"), raw.replace("spr=https", "spr=http"),
-                    raw.replace("sr=c", "sr=b"), raw.replace(BASE_URL, BASE_URL + "/other"), raw.replace("se=20", "se=19"),
-                    raw.replace("?", "?ss=b&"), raw.replace("?", "?sp=rwdl&"), raw.replace(SAS, "BENCHMARK_STORAGE_ACCOUNT_KEY")):
+                    raw.replace("sr=c", "sr=b"), raw.replace(BASE_URL, BASE_URL + "/other"),
+                    raw.replace("se=20", "se=19"), raw.replace("?", "?ss=b&"), raw.replace("?", "?sp=rwdl&"),
+                    raw.replace("?", "?st=" + (now - timedelta(days=2)).strftime("%Y-%m-%dT%H:%MZ") + "&"),
+                    raw.replace(SAS, "BENCHMARK_STORAGE_ACCOUNT_KEY")):
             with self.assertRaises(IvmBenchError) as failure:
                 parse(bad)
             self.assertNotIn("sig=", str(failure.exception))

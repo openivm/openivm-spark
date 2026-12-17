@@ -47,12 +47,16 @@ def validate_sas(url: str) -> None:
             and len(base64.b64decode(params["sig"], validate=True)) == 32, "Malformed service SAS")
 
     def utc(value: str) -> datetime:
-        require(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?Z", value), "Invalid UTC timestamp")
+        require(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,7})?)?Z", value),
+                "Invalid UTC timestamp")
         return datetime.fromisoformat(value[:-1] + "+00:00")
 
     now = datetime.now(timezone.utc)
     start, expiry = utc(params["st"]) if "st" in params else now, utc(params["se"])
-    require(start <= now < expiry <= start + timedelta(days=366), "Invalid SAS lifetime")
+    require(start <= now < expiry, "Inactive container SAS")
+    # Match the publisher's UTC calendar year, including Feb 29 rolling forward to Mar 1.
+    latest = start.replace(year=start.year + 1, day=1) + timedelta(days=start.day - 1)
+    require(expiry <= latest, "Invalid SAS lifetime")
 
 
 @dataclass(frozen=True)
