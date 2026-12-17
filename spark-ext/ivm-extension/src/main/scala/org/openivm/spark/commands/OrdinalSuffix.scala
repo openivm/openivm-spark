@@ -36,30 +36,37 @@ private[commands] final case class OrdinalSuffix(
   }
 
   def write(input: ClockedCdf.Inputs, keys: DataFrame, rows: DataFrame): Unit = {
+    keys.persist()
+    try {
+      suffix(keys, rows, StatementClockProjection.previousRows(input.spark, input.meta)).foreach {
+        case (_, numbered, offset) => publish(numbered, input, s"${quote(rank)} > $offset")
+      }
+    } finally keys.unpersist()
+  }
+
+  def suffix(keys: DataFrame, rows: DataFrame, previous: => DataFrame): Option[(DataFrame, DataFrame, Long)] = {
     val sort = order.map(k => col(quote(k)).asc_nulls_first)
     val key  = col(quote(order.head))
     require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
-    keys.persist()
-    try {
-      // The earliest changed leading key bounds the untouched prefix,
-      // including when the affected cells have a composite key. A clock
-      // tick may also change the labels in the prefix.
-      val prefix = if (clock.isEmpty && keys.columns.contains(order.head)) {
-        keys.select(key).orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
-      } else Some(None)
-      prefix.foreach { first =>
-        val old      = StatementClockProjection.previousRows(input.spark, input.meta)
-        val before   = first.fold(lit(false))(v => key.isNull || key < lit(v))
-        val offset   = if (first.isEmpty) 0L else old.where(before).count()
-        val saved    = UnionRepairKeys.restrict(old.where(!before), keys, exclude = true)
-        val retained = clock.fold(saved)(_.update(saved))
-        val changed  = UnionRepairKeys.restrict(rows, keys)
-        val numbered = retained
-          .unionByName(changed)
-          .withColumn(rank, (row_number().over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType))
-        publish(numbered, input, s"${quote(rank)} > $offset")
-      }
-    } finally keys.unpersist()
+    // The earliest changed leading key bounds the untouched prefix,
+    // including when the affected cells have a composite key. A clock
+    // tick may also change the labels in the prefix.
+    val prefix = if (clock.isEmpty && keys.columns.contains(order.head)) {
+      keys.select(key).orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
+    } else Some(None)
+    prefix.map { first =>
+      val old      = previous
+      val before   = first.fold(lit(false))(v => key.isNull || key < lit(v))
+      val offset   = if (first.isEmpty) 0L else old.where(before).count()
+      val tail     = old.where(!before)
+      val saved    = UnionRepairKeys.restrict(tail, keys, exclude = true)
+      val retained = clock.fold(saved)(_.update(saved))
+      val changed  = UnionRepairKeys.restrict(rows, keys)
+      val numbered = retained
+        .unionByName(changed)
+        .withColumn(rank, (row_number().over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType))
+      (tail, numbered, offset)
+    }
   }
 }
 
@@ -69,7 +76,8 @@ private[commands] object OrdinalSuffix {
   def analyze(
       root: LogicalPlan,
       clock: Option[RetainedClock] = None,
-      composite: Boolean = false
+      composite: Boolean = false,
+      scopedInputs: Boolean = false
   ): Option[OrdinalSuffix] = scala.util.Try {
     val win = root.collect { case w: Window if w.partitionSpec.isEmpty => w } match {
       case Seq(w) => w
@@ -111,7 +119,7 @@ private[commands] object OrdinalSuffix {
     val unnumbered = root.transformDown {
       case w if w eq win => Project(win.child.output :+ Alias(Literal(0), rank.name)(exprId = rank.exprId), win.child)
     }
-    require(clock.nonEmpty || !unnumbered.exists(_.isInstanceOf[Window]))
+    require(scopedInputs || clock.nonEmpty || !unnumbered.exists(_.isInstanceOf[Window]))
     OrdinalSuffix(visibleKey.map(_.name), visibleRank.head.name, unnumbered, clock)
   }.toOption
 }

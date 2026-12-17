@@ -54,7 +54,7 @@ private[commands] object CalendarDomain {
     case _                 => false
   }
 
-  private def singleton(node: LogicalPlan): Boolean = node match {
+  def singleton(node: LogicalPlan): Boolean = node match {
     case a: SubqueryAlias                                      => singleton(a.child)
     case p: Project                                            => singleton(p.child)
     case _: OneRowRelation                                     => true
