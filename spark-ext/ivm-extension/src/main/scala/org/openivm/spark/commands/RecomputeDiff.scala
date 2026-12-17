@@ -125,35 +125,49 @@ private[commands] object RecomputeDiff {
     } else equal
   }
 
-  /** Removes every stored copy of a row that now occurs fewer times, then appends
+  private val Delete = "openivm_diff_delete"
+
+  /** Removes every stored copy of a row that now occurs fewer times and appends
     * the missing copies: all of them for such a row, the surplus for one that
-    * occurs more often. Returns the rows deleted and the rows appended.
+    * occurs more often. Both go into one MERGE, so the view gets one commit and
+    * the counts come from one pass over `changed`. Returns the rows deleted and
+    * the rows appended.
     */
   def write(spark: SparkSession, location: String, changed: DataFrame, schema: StructType): (Long, Long) = {
-    val shrunk  = changed.where(col(NewRows) < col(OldRows))
-    val view    = "openivm_diff_shrunk_" + java.util.UUID.randomUUID().toString.replace("-", "")
-    val deleted = shrunk.count()
+    val shrinks = col(NewRows) < col(OldRows)
+    val copies: Column =
+      when(shrinks, col(NewRows)).otherwise(col(NewRows) - col(OldRows))
+    val stats = changed
+      .agg(sum(when(shrinks, 1L).otherwise(0L)), sum(when(copies > 0, copies.cast("long")).otherwise(0L)))
+      .head()
+    def total(i: Int): Long = if (stats.isNullAt(i)) 0L else stats.getLong(i)
+    val (deleted, count)    = (total(0), total(1))
+    val columns             = schema.fieldNames.toSeq.map(n => col(quote(n)))
+    val appended = changed
+      .where(copies > 0)
+      .select(columns :+ copies.as("openivm_diff_copies"): _*)
+      .withColumn("openivm_diff_copy", explode(sequence(lit(1L), col("openivm_diff_copies"))))
+      .select(columns: _*)
     if (deleted > 0L) {
-      shrunk.select(schema.fieldNames.toSeq.map(n => col(quote(n))): _*).createOrReplaceTempView(view)
+      val shrunk = changed.where(shrinks).select(columns :+ lit(true).as(Delete): _*)
+      val source = if (count > 0L) shrunk.unionByName(appended.withColumn(Delete, lit(false))) else shrunk
+      val view   = "openivm_diff_rows_" + java.util.UUID.randomUUID().toString.replace("-", "")
+      val names  = schema.fieldNames.toSeq.map(quote)
+      val insert =
+        if (count > 0L)
+          s" WHEN NOT MATCHED AND NOT d.${quote(Delete)} THEN INSERT (${names.mkString(", ")}) " +
+            s"VALUES (${names.map("d." + _).mkString(", ")})"
+        else ""
+      source.createOrReplaceTempView(view)
       try
         spark
           .sql(
-            s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON " +
-              schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE"
+            s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
+              schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
           )
           .collect()
       finally spark.catalog.dropTempView(view)
-    }
-    val copies: Column =
-      when(col(NewRows) < col(OldRows), col(NewRows)).otherwise(col(NewRows) - col(OldRows))
-    val appended = changed
-      .where(copies > 0)
-      .select(schema.fieldNames.toSeq.map(n => col(quote(n))) :+ copies.as("openivm_diff_copies"): _*)
-      .withColumn("openivm_diff_copy", explode(sequence(lit(1L), col("openivm_diff_copies"))))
-      .select(schema.fieldNames.toSeq.map(n => col(quote(n))): _*)
-    val rows  = changed.where(copies > 0).agg(sum(copies)).head()
-    val count = if (rows.isNullAt(0)) 0L else rows.getLong(0)
-    if (count > 0L) appended.write.format("delta").mode("append").save(location)
+    } else if (count > 0L) appended.write.format("delta").mode("append").save(location)
     (deleted, count)
   }
 }
