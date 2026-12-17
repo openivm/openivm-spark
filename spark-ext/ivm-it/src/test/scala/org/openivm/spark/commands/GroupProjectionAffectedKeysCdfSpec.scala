@@ -656,22 +656,22 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
   }
 
   it("reranks events at microsecond precision and follows an identity cast below the window") {
-    sql("CREATE TABLE rank_events(id INT, event_time TIMESTAMP, group_id INT) USING DELTA")
-    sql("""INSERT INTO rank_events VALUES (1,timestamp_micros(1234567),1),
+    sql("CREATE TABLE microsecond_events(id INT, event_time TIMESTAMP, group_id INT) USING DELTA")
+    sql("""INSERT INTO microsecond_events VALUES (1,timestamp_micros(1234567),1),
           |(2,timestamp_micros(1234569),1),(3,NULL,2)""".stripMargin)
     val q = """SELECT ROW_NUMBER() OVER (ORDER BY event_time, e.id) AS seq, event_time,
-              |       CAST(e.id AS INT) AS id, group_id FROM rank_events e""".stripMargin
+              |       CAST(e.id AS INT) AS id, group_id FROM microsecond_events e""".stripMargin
     val mv = "microsecond_order"
     sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $q")
     def check(): Unit = {
       refreshMv(mv)
       assertMvCorrect(mv, q)
     }
-    sql("INSERT INTO rank_events VALUES (4,timestamp_micros(1234568),3)")
+    sql("INSERT INTO microsecond_events VALUES (4,timestamp_micros(1234568),3)")
     check()
-    sql("UPDATE rank_events SET event_time=NULL WHERE id=2")
+    sql("UPDATE microsecond_events SET event_time=NULL WHERE id=2")
     check()
-    sql("DELETE FROM rank_events WHERE id=3")
+    sql("DELETE FROM microsecond_events WHERE id=3")
     check()
     RefreshProfileCatalog
       .scanAll(spark)
