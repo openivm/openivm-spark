@@ -6496,9 +6496,13 @@ case class RefreshMaterializedViewCommand(
         spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
         AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
+      lazy val joinedGroup = meta.refreshType == RefreshTypeCode.GroupRecompute && meta.queryHasJoin &&
+        WindowPartitionKeys.joinedGroup(
+          evidenceQuery.orElse(lockedDefinition).getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
+        )
       val requireCommittedCut = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
-        meta.refreshType == RefreshTypeCode.WindowPartition && propagation.mode == ChangeFeedMode.Cdf &&
-        !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty
+        propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty &&
+        executionSnapshotPinsByQualified.isEmpty && (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup)
       val unionLogs = Map.newBuilder[String, DeltaLog]
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
@@ -7394,8 +7398,6 @@ case class RefreshMaterializedViewCommand(
       // FULL_REFRESH at CREATE.
       lazy val replaceBatch: Boolean =
         hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
-      def joinedGroup(plan: => LogicalPlan): Boolean =
-        meta.refreshType == RefreshTypeCode.GroupRecompute && meta.queryHasJoin && WindowPartitionKeys.joinedGroup(plan)
 
       // The typed reasons that let an INCREMENTAL STRICT view recompute from captured snapshots
       // (`spark.openivm.refresh.strictRepair.enabled`): every replaced source has one, and nothing
@@ -7407,7 +7409,7 @@ case class RefreshMaterializedViewCommand(
             if (classifierFailedSources.contains(source)) None else Some("source_replaced")
           }
         }
-        lazy val needsOverwrite = !clocked && (joinedGroup(originalAnalyzed) ||
+        lazy val needsOverwrite = !clocked && (joinedGroup ||
           (meta.refreshType == RefreshTypeCode.WindowPartition && WindowPartitionKeys.partitioned(originalAnalyzed)))
 
         if (
@@ -8602,7 +8604,7 @@ case class RefreshMaterializedViewCommand(
       val strictCdf = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         propagation.requiresMvCdf && !propagation.requiresDmlInterception
       lazy val strictWindow = partitionedWindow && strictCdf && WindowPartitionKeys.partitioned(signedPlan)
-      lazy val strictGroup  = strictCdf && joinedGroup(signedPlan)
+      lazy val strictGroup  = strictCdf && joinedGroup
 
       def applyScopedKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
         val kind = if (strictGroup) "group" else "window"

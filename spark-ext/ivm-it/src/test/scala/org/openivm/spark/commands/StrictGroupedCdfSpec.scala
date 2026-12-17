@@ -226,7 +226,7 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     CdfWatermarkCatalog.put(spark, view, source, DeltaTableVersion.requireLatest(spark, source))
     val before = state(view)
     def reject(): Unit = {
-      intercept[IllegalArgumentException](guarded(view)).getMessage should include("watermark")
+      intercept[IllegalStateException](guarded(view)).getMessage should include("watermark")
       state(view) shouldBe before
     }
     reject()

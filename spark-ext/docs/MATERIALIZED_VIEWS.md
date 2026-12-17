@@ -55,8 +55,10 @@ delta-derived window scopes are unchanged.
 The same rule applies to `GROUP_RECOMPUTE` over a join without windows or
 unions. When the compiler would compare two complete results, Spark follows
 signed fact and lookup changes to the old and new group keys, then restricts
-the input **before** aggregating. Only changed groups are replaced. A lookup
-change can move facts between groups even when no fact changed.
+the input **before** aggregating. A lookup change can move unchanged facts
+between groups. This bounds aggregation by the affected keys, not the number
+of rows Delta may scan or copy when it rewrites a file. A change-feed cursor
+ahead of the view's committed cut is rejected even on a quiet refresh.
 
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
