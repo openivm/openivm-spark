@@ -50,6 +50,48 @@ class CalendarRankingCdfSpec extends IvmParitySpecBase("calendar-ranking") with 
     }
   }
 
+  it("publishes only the repaired calendar lookup groups, including duplicates and NULL keys") {
+    sql("CREATE TABLE alerts(id INT, image INT, d DATE) USING DELTA")
+    sql("CREATE TABLE owners(image INT, team INT) USING DELTA")
+    sql("CREATE TABLE oncall(team INT, name STRING) USING DELTA")
+    sql("INSERT INTO alerts VALUES (1,7,current_date()),(2,8,current_date()),(NULL,7,current_date())")
+    sql("INSERT INTO owners VALUES (7,4),(8,5)")
+    sql("INSERT INTO oncall VALUES (4,'old'),(4,'old'),(5,'fixed')")
+    val q = """SELECT a.id, c.name FROM alerts a
+              |LEFT JOIN owners o ON a.image=o.image
+              |LEFT JOIN oncall c ON o.team=c.team
+              |WHERE a.d >= date_sub(current_date(), 7)""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW live_alerts REFRESH POLICY INCREMENTAL STRICT AS $q")
+    // A verified maintenance commit must not disqualify the lookup write.
+    sql(s"ALTER TABLE delta.`${mvDataLocation("live_alerts")}` SET TBLPROPERTIES ('owner.note'='checked')")
+    val start = mvDataVersion("live_alerts")
+    sql("DELETE FROM oncall WHERE team=4")
+    sql("INSERT INTO alerts VALUES (3,8,current_date())")
+    refreshMv("live_alerts")
+    assertMvCorrect("live_alerts", q)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .load(mvDataLocation("live_alerts"))
+      .select("id", "name", "_change_type")
+      .collect()
+      .toSeq
+    changes should contain theSameElementsAs Seq(
+      Row(1, "old", "delete"),
+      Row(1, "old", "delete"),
+      Row(1, null, "insert"),
+      Row(null, "old", "delete"),
+      Row(null, "old", "delete"),
+      Row(null, null, "insert"),
+      Row(3, "fixed", "insert")
+    )
+    if (spark.version.startsWith("4.")) {
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("live_alerts")).map(_.stepName)
+      steps should contain("clocked_lookup_replacement")
+    }
+  }
+
   it("uses both images and repairs sibling partitions when only part of the window key is visible") {
     sql("CREATE TABLE deliveries(id INT, k STRING, segment INT, received DATE, completed DATE) USING DELTA")
     sql("""INSERT INTO deliveries VALUES

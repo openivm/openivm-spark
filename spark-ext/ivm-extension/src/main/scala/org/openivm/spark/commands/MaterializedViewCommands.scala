@@ -8198,7 +8198,17 @@ case class RefreshMaterializedViewCommand(
                     profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
                   }
                   overwriteKeySlice(rows, "true")
-                } else overwriteKeySlice(slice.selected(filter), filter)
+                } else {
+                  val rows = slice.selected(filter)
+                  val written = clockedProgram.exists(p => CalendarKeyed.dateLookups(p.plan)) &&
+                    CompactCdfWrite.tryLookupSlice(
+                      rows,
+                      current,
+                      filter,
+                      files => profile.appendStep("clocked_lookup_replacement", s"files=$files", 0L)
+                    )
+                  if (!written) overwriteKeySlice(rows, filter)
+                }
               }
               true
             case None =>

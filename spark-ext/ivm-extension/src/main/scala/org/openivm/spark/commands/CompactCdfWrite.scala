@@ -224,12 +224,61 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     } yield LockedDeltaScan.pinned(old, meta.lastVersion) -> Replace(writers, files)
   } catch { case NonFatal(_) => None }
 
+  // Calendar projections can have several lookup changes in one refresh.
+  // Charge all inputs (including repeated lookups) and the old target before
+  // folding its unchanged rows into the same write as the repaired groups.
+  private def lookupWriters(rows: DataFrame, meta: MvMetadata): Option[Int] = try {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    val cost  = conf.filesOpenCostInBytes
+    if (!spark.sparkContext.isLocal || rows.isStreaming || conf.numShufflePartitions <= 1 || cost <= 0) return None
+    val plan = rows.queryExecution.analyzed
+    if (
+      plan.exists {
+        case j: Join =>
+          j.joinType != LeftOuter || j.hint != JoinHint.NONE || ExtractEquiJoinKeys.unapply(j).isEmpty ||
+          j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
+        case n @ (_: Project | _: Filter | _: SubqueryAlias | _: LogicalRelation | _: View) => !bounded(n)
+        case _                                                                              => true
+      }
+    ) return None
+    val budget = math.min(conf.getConf(SQLConf.ADVISORY_PARTITION_SIZE_IN_BYTES), conf.filesMaxPartitionBytes)
+    for {
+      (stored, _) <- targetSize(rows, meta) if stored <= budget
+      inputs      <- scanBytes(plan)
+      total = inputs + stored
+      if total <= budget
+      writers = ((total + cost - 1) / cost).max(1)
+      if writers < conf.numShufflePartitions
+    } yield writers.toInt
+  } catch { case NonFatal(_) => None }
+
+  def tryLookupSlice(rows: DataFrame, meta: MvMetadata, filter: String, onReplacement: Int => Unit): Boolean =
+    lookupWriters(rows, meta).exists { writers =>
+      val current =
+        if (writers != 1) rows
+        else {
+          val packed = rows.queryExecution.analyzed.transformUp { case j: Join =>
+            j.copy(left = single(j.left), right = single(j.right))
+          }
+          StreamingDatasetAccess.ofRows(rows.sparkSession, packed)
+        }
+      writeSlice(current.where(filter), meta, filter, Some(writers), onReplacement) {
+        Some(StatementClockProjection.previousRows(rows.sparkSession, meta))
+      }
+    }
+
   // An insert-only feed can still replace a ranked winner. Only omit the
   // delete if the exact replacement predicate misses the entire old target.
   // Require a file list so the probe cannot start a Delta snapshot shuffle.
-  private def inspectSlice(rows: DataFrame, meta: MvMetadata, filter: String): Option[(DataFrame, Boolean)] = try {
+  private def inspectSlice(
+      rows: DataFrame,
+      meta: MvMetadata,
+      filter: String,
+      previous: => Option[DataFrame]
+  ): Option[(DataFrame, Boolean)] = try {
     if (!rows.sparkSession.sparkContext.isLocal) return None
-    smallTarget(rows, meta, 0L, eligible = true).flatMap { old =>
+    previous.flatMap { old =>
       val pinned = LockedDeltaScan.pinned(old, meta.lastVersion)
       val sameSchema = old.schema.fields
         .map(f => f.name -> f.dataType)
@@ -246,7 +295,18 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       singleWriter: Boolean,
       onReplacement: Int => Unit = _ => ()
   ): Boolean =
-    RefreshProfile.timeActiveStep("slice_target_probe") { inspectSlice(rows, meta, filter) }.exists {
+    writeSlice(rows, meta, filter, if (singleWriter) Some(1) else None, onReplacement) {
+      smallTarget(rows, meta, 0L, eligible = true)
+    }
+
+  private def writeSlice(
+      rows: DataFrame,
+      meta: MvMetadata,
+      filter: String,
+      writers: Option[Int],
+      onReplacement: Int => Unit
+  )(previous: => Option[DataFrame]): Boolean =
+    RefreshProfile.timeActiveStep("slice_target_probe") { inspectSlice(rows, meta, filter, previous) }.exists {
       case (_, true) =>
         RefreshProfile.timeActiveStep("slice_append") {
           rows.write
@@ -257,7 +317,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         }
         true
       case (prior, false) =>
-        singleWriter && replaceFromFileList(rows, meta, Some(1), Some(prior -> filter)).exists { files =>
+        writers.nonEmpty && replaceFromFileList(rows, meta, writers, Some(prior -> filter)).exists { files =>
           onReplacement(files)
           true
         }
@@ -333,7 +393,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
               val previous = prior.withColumn(kind, when(expr(filter), CDCReader.CDC_TYPE_DELETE_STRING))
               val next =
                 rows.withColumn(kind, explode(array(lit(null).cast("string"), lit(CDCReader.CDC_TYPE_INSERT))))
-              val files = txn.writeFiles(previous.unionByName(next).coalesce(1))
+              val files = txn.writeFiles(previous.unionByName(next).coalesce(writers.getOrElse(1)))
               require(files.exists(_.isInstanceOf[AddCDCFile]), "Missing changes for a nonempty key slice")
               txn.commitIfNeeded(files ++ removed, operation)
           }

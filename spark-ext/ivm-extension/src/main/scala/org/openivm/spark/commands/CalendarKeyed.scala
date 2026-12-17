@@ -484,6 +484,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     Keyed(frozen, timeZone, today, boundaries, projected, grid, flag, ordinal, extrema)
   }.toOption
 
+  def dateLookups(plan: Plan): Boolean = plan match {
+    case p: Keyed => p.dateLookups
+    case _        => false
+  }
+
   private final case class Keyed(
       frozen: LogicalPlan,
       zone: ZoneId,
@@ -514,7 +519,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         }
       ) "digest_key_repair"
       else "membership_key_repair"
-    private val ranked               = frozen.exists(_.isInstanceOf[Window])
+    private val ranked = frozen.exists(_.isInstanceOf[Window])
+    lazy val dateLookups: Boolean =
+      (boundaries.nonEmpty || flag.nonEmpty) && projected.isEmpty && !ranked &&
+        frozen.collect { case j: Join if j.joinType == LeftOuter => j }.size > 1
     val refreshType                  = if (ranked) RefreshTypeCode.WindowPartition else RefreshTypeCode.GroupRecompute
     val refreshTypeName              = if (ranked) "WINDOW_PARTITION" else "GROUP_RECOMPUTE"
     private def day(t: Instant): Int = t.atZone(zone).toLocalDate.toEpochDay.toInt
@@ -531,7 +539,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       // Owner discovery and payload repair read the same lookup snapshots.
       // Bound the key probe separately so payload joins keep their parallelism.
       val localLookup =
-        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup)
+        spark.sparkContext.isLocal && (flag.nonEmpty || ordinal.nonEmpty || groupedLookup || dateLookups)
       val reuseLookups =
         (spark.sparkContext.isLocal && (numberedHistory || ordinal.exists(_.clock.isEmpty))) || frozen.exists {
           case j: Join => j.joinType.isInstanceOf[ExistenceJoin] || localLookup
