@@ -20,6 +20,7 @@ package org.openivm.spark.parser
 import java.util.Locale
 
 import org.apache.spark.sql.catalyst.analysis.{
+  CTESubstitution,
   MultiAlias,
   UnresolvedAlias,
   UnresolvedRelation,
@@ -31,6 +32,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, 
 import org.apache.spark.sql.catalyst.util.IntervalUtils
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.unsafe.types.CalendarInterval
+import org.openivm.spark.common.DeltaSourcePolicy
 
 import scala.jdk.CollectionConverters._
 import scala.collection.mutable
@@ -66,7 +68,12 @@ private[parser] object StreamingQuerySql {
 
   private final case class TextEdit(start: Int, end: Int, replacement: String)
 
-  private final case class SourceBinding(marker: String, name: Seq[String], options: Map[String, String])
+  private final case class SourceBinding(
+      marker: String,
+      name: Seq[String],
+      options: Map[String, String],
+      streaming: Boolean = true
+  )
 
   private final case class AliasSpec(name: String, columns: Seq[String])
 
@@ -140,6 +147,7 @@ private[parser] object StreamingQuerySql {
   )
 
   private val RelationContextStarts = Set("FROM", "JOIN", "LATERAL")
+  private val SourceMarker          = "openivm.source.occurrence"
   private val RelationContextStops = Set(
     "EXCEPT",
     "GROUP",
@@ -155,6 +163,44 @@ private[parser] object StreamingQuerySql {
     "WINDOW"
   )
 
+  /** Remove only relation options. The original identifier and alias stay in the SQL seen by both compilers. */
+  def batch(queryText: String, delegate: ParserInterface): (String, Seq[DeltaSourcePolicy.Declaration]) = {
+    if (!queryText.toLowerCase(Locale.ROOT).contains("with")) return queryText -> Nil
+    val tokens      = tokenize(queryText)
+    val tokenDepths = depths(tokens)
+    val options     = staticOptions(queryText, tokens, tokenDepths, delegate)
+    val declarations = options.map { case (_, _, name, values) =>
+      val policy =
+        try DeltaSourcePolicy.parse(values)
+        catch { case e: IllegalArgumentException => parseError(queryText, e.getMessage) }
+      DeltaSourcePolicy.Declaration(name, policy)
+    }
+    if (declarations.exists(_.identifier.size == 1) && tokens.count(_.keyword("WITH")) > options.size)
+      parse(queryText, delegate)
+    val edits = options.map { case (_, clause, _, _) => clause }
+    applyEdits(queryText, edits) -> declarations
+  }
+
+  private def staticOptions(
+      text: String,
+      tokens: IndexedSeq[SqlToken],
+      tokenDepths: Array[Int],
+      delegate: ParserInterface
+  ): Seq[(Int, TextEdit, Seq[String], Map[String, String])] =
+    tokens.indices.flatMap { index =>
+      val token = tokens(index)
+      if (!token.identifier || token.keyword("STREAM") || !isStreamRelationPosition(tokens, tokenDepths, index)) None
+      else {
+        val (_, next) = parseMultipartIdentifier(text, tokens, index)
+        if (next + 1 >= tokens.length || !tokens(next).keyword("WITH") || !tokens(next + 1).symbol("(")) None
+        else {
+          val parsed = parseProperties(text, tokens, next + 1, "Delta source WITH")
+          val name   = delegate.parseMultipartIdentifier(text.substring(token.start, tokens(next - 1).end))
+          Some((token.start, TextEdit(tokens(next).start, tokens(parsed.nextToken - 1).end, ""), name, parsed.values))
+        }
+      }
+    }
+
   def parse(queryText: String, delegate: ParserInterface): LogicalPlan = {
     val tokens            = tokenize(queryText)
     val tokenDepths       = depths(tokens)
@@ -163,6 +209,12 @@ private[parser] object StreamingQuerySql {
     val sourceBindings    = mutable.ArrayBuffer.empty[SourceBinding]
     val watermarkBindings = mutable.ArrayBuffer.empty[WatermarkBinding]
     val edits             = mutable.ArrayBuffer.empty[TextEdit]
+
+    staticOptions(queryText, tokens, tokenDepths, delegate).foreach { case (start, clause, name, options) =>
+      val marker = freshMarker("s", existingNames, allocatedNames)
+      sourceBindings += SourceBinding(marker, name, options, streaming = false)
+      edits += TextEdit(start, clause.end, quoted(marker))
+    }
 
     tokens.indices.foreach { index =>
       val token = tokens(index)
@@ -189,9 +241,25 @@ private[parser] object StreamingQuerySql {
     }
 
     ensureNonOverlapping(queryText, edits.toSeq)
-    val rewritten = applyEdits(queryText, edits.toSeq)
-    val parsed    = delegate.parseQuery(rewritten)
-    bindMarkers(queryText, parsed, sourceBindings.toSeq, watermarkBindings.toSeq)
+    val rewritten  = applyEdits(queryText, edits.toSeq)
+    val parsed     = delegate.parseQuery(rewritten)
+    val sources    = sourceBindings.toSeq
+    val watermarks = watermarkBindings.toSeq
+    val annotated = sources.collect {
+      case s if s.name.size == 1 && (!s.streaming || s.options.keys.exists(_.equalsIgnoreCase("changeFeedMode"))) =>
+        s.marker
+    }.toSet
+    if (annotated.nonEmpty && parsed.collectWithSubqueries { case _: UnresolvedWith => () }.nonEmpty) {
+      // Check each occurrence in Spark's lexical CTE scope before any standalone table/view expansion.
+      val marked = sources.map(s => s.copy(options = Map(SourceMarker -> s.marker), streaming = false))
+      val scoped = CTESubstitution(bindMarkers(queryText, parsed, marked, watermarks))
+      val physical = scoped.collectWithSubqueries {
+        case r: UnresolvedRelation if r.options.containsKey(SourceMarker) => r.options.get(SourceMarker)
+      }.toSet
+      if (!annotated.subsetOf(physical))
+        parseError(queryText, "Delta source options cannot be attached to a CTE reference")
+    }
+    bindMarkers(queryText, parsed, sources, watermarks)
   }
 
   private[parser] def isStreamingStatement(sqlText: String): Boolean =
@@ -609,7 +677,7 @@ private[parser] object StreamingQuerySql {
         val replacement = UnresolvedRelation(
           binding.name,
           new CaseInsensitiveStringMap(binding.options.asJava),
-          isStreaming = true
+          isStreaming = binding.streaming
         )
         replacement.copyTagsFrom(relation)
         replacement

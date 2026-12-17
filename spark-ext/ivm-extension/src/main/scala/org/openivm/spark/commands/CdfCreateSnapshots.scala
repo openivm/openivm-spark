@@ -38,12 +38,23 @@ private[spark] object CdfCreateSnapshots {
   final class Captured private[CdfCreateSnapshots] (
       val sources: Seq[Source],
       locked: Map[String, CdfChangePropagation.ResolvedSource],
-      val emptySources: Set[String] = Set.empty
+      val emptySources: Set[String] = Set.empty,
+      retained: Map[String, () => DataFrame] = Map.empty,
+      previous: Option[Captured] = None
   ) {
     def versions: Map[String, Long] = sources.filter(_.tracked).map(s => s.name -> s.version).toMap
 
+    private[commands] def withInputs(
+        rows: Map[String, () => DataFrame],
+        prior: Option[Captured] = None
+    ): Captured =
+      // A skipped delete can empty the Delta table while its retained rows still drive a future clock tick.
+      new Captured(sources, locked, emptySources -- rows.keySet, rows, prior)
+
+    private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
+
     def before(batches: Seq[CdfChangeBatch]): Captured =
-      atVersions(batches.map(b => b.baseTable -> b.startVersionExclusive).toMap)
+      previous.getOrElse(atVersions(batches.map(b => b.baseTable -> b.startVersionExclusive).toMap))
 
     def atVersions(versions: Map[String, Long]): Captured =
       new Captured(sources.map(s => s.copy(version = versions.getOrElse(s.name, s.version))), locked)
@@ -90,10 +101,10 @@ private[spark] object CdfCreateSnapshots {
       val bindFiles = resolved.nonEmpty && FeatureGate.windowSnapshotCacheEnabled(spark) &&
         plan.exists(_.isInstanceOf[Window])
       val raws = sources.map { source =>
-        val reader = spark.read.format("delta").option("versionAsOf", source.version).load(source.dataPath)
-        verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
-        val raw =
+        val raw = retained.get(source.name).map(_()).getOrElse {
+          val reader = readSnapshot(spark, source)
           if (bindFiles && resolved.contains(source.name)) LockedDeltaScan.pinned(reader, source.version) else reader
+        }
         source.name -> raw
       }.toMap
       val frames = sources.map { source =>
@@ -221,6 +232,17 @@ private[spark] object CdfCreateSnapshots {
         })
       }
     }
+  }
+
+  private[commands] def readSnapshot(spark: SparkSession, source: Source): DataFrame = {
+    val reader = spark.read
+      .format("delta")
+      .option("ignoreMissingFiles", "false")
+      .option("ignoreCorruptFiles", "false")
+      .option("versionAsOf", source.version)
+      .load(source.dataPath)
+    verifyRead(reader, source.name, source.dataPath, source.tableId, source.version)
+    reader
   }
 
   def verifyRead(raw: DataFrame, name: String, location: String, id: String, version: Long): Unit = {

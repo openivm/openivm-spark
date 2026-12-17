@@ -91,7 +91,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
       location = row.getAs[String](Location),
       createdAt = row.getAs[java.sql.Timestamp](CreatedAt),
       properties = row.getJavaMap[String, String](row.fieldIndex(Properties)).asScala.toMap
-    )
+    ).restoreInputCatalog
 
   override def ensureTables(spark: SparkSession): Unit = OpenIvmMetrics.time("catalog.mv_catalog.ensure_tables") {
     withDeltaRetry {

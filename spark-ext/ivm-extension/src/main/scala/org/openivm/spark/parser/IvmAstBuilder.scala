@@ -24,7 +24,7 @@ import org.openivm.spark.commands.AnnotateOpenIvmMvQueryHashCommand
 import org.openivm.spark.commands.EndOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ReleaseOpenIvmInsightsRequestCommand
 import org.openivm.spark.commands.ShowOpenIvmInsightsCommand
-import org.openivm.spark.common.RefreshPolicy
+import org.openivm.spark.common.{RefreshPolicy, RewriteLineage}
 import org.openivm.spark.parser.gen.IvmSqlBaseBaseVisitor
 import org.openivm.spark.parser.gen.IvmSqlBaseParser
 import org.openivm.spark.streaming.{StreamingRuntimeOptions, StreamingTableSpec}
@@ -104,7 +104,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     RefreshMaterializedViewCommand(
       toTableIdentifier(ctx.multipartIdentifier()),
       expectedQueryHash = expectedQueryHash,
-      expectedTableId = Option(ctx.expectedTableId).map(token => parseExpectedTableId(token.getText))
+      expectedTableId = Option(ctx.expectedTableId).map(token => parseExpectedTableId(token.getText)),
+      statementHash = RewriteLineage.sha256Utf8(sqlText)
     )
   }
 
@@ -287,7 +288,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
         options = mergedOptions,
         ifNotExists = ctx.IF() != null,
         clusterColumns = clusterColumns
-      )
+      ),
+      statementHash = RewriteLineage.sha256Utf8(sqlText)
     )
   }
 
@@ -332,8 +334,8 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
     val properties =
       if (ctx.tableProperties() != null) buildProperties(ctx.tableProperties())
       else Map.empty[String, String]
-    val queryText = extractQueryBody(ctx.queryBody())
-    val queryPlan = session.sessionState.sqlParser.parsePlan(queryText)
+    val (queryText, sourceOptions) = StreamingQuerySql.batch(extractQueryBody(ctx.queryBody()), delegate)
+    val queryPlan                  = session.sessionState.sqlParser.parsePlan(queryText)
     CreateMaterializedViewCommand(
       name,
       queryPlan,
@@ -345,7 +347,9 @@ private[parser] class IvmAstBuilder(session: SparkSession, delegate: ParserInter
       partitionColumns =
         Option(ctx.partitionedClause()).toSeq.flatMap(_.multipartIdentifier().asScala.map(multipartColumnName)),
       refreshPolicy = Option(ctx.refreshPolicyClause()).map(refreshPolicy).getOrElse(RefreshPolicy.Auto),
-      orReplace = ctx.REPLACE() != null
+      orReplace = ctx.REPLACE() != null,
+      sourceOptions = sourceOptions,
+      statementHash = RewriteLineage.sha256Utf8(sqlText)
     )
   }
 

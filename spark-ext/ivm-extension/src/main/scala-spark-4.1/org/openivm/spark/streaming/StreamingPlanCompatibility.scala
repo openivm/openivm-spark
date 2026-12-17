@@ -1,7 +1,10 @@
 package org.openivm.spark.streaming
 
+import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions, Snapshot}
+import org.apache.spark.sql.delta.sources.DeltaSource
 import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.execution.streaming.operators.stateful.{StateStoreRestoreExec, StateStoreSaveExec}
 import org.apache.spark.sql.streaming.OutputMode
@@ -12,8 +15,24 @@ import org.apache.spark.sql.execution.streaming.runtime.StreamingRelation
 import scala.jdk.CollectionConverters._
 
 private[streaming] object StreamingPlanCompatibility {
+  def policyReader(
+      spark: SparkSession,
+      log: DeltaLog,
+      options: DeltaOptions,
+      snapshot: Snapshot,
+      metadataPath: String
+  ): DeltaSource with StreamingDeltaStart =
+    new DeltaSource(spark, log, None, options, snapshot, metadataPath) with StreamingDeltaStart {
+      override def configuredStart: Option[Long] = getStartingVersion
+    }
+
   def replayFromCreation(plan: LogicalPlan): LogicalPlan = plan.transformUp { case r: StreamingRelation =>
     r.copy(dataSource = r.dataSource.copy(options = r.dataSource.options + ("startingVersion" -> "0")))
+  }
+
+  def enableReset(plan: LogicalPlan, owner: String): LogicalPlan = plan.transformUp {
+    case r: StreamingRelation if r.dataSource.className == StreamingRawDelta.Provider =>
+      r.copy(dataSource = r.dataSource.copy(options = r.dataSource.options.updated(StreamingDeltaReset.Owner, owner)))
   }
 
   def initialRestore(plan: SparkPlan, keys: Seq[Attribute]): Option[SparkPlan] = plan match {

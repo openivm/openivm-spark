@@ -10,6 +10,7 @@ import scala.util.control.NonFatal
 import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Sample, View}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.openivm.spark.common.{
@@ -17,11 +18,13 @@ import org.openivm.spark.common.{
   ChangeFeedMode,
   ChangePropagationFactory,
   ChangeWatermark,
+  DeltaSourcePolicy,
   DeltaTableVersion,
   MvCatalog,
   MvMetadata,
   PublicOutputNames,
-  RefreshProfileCatalog
+  RefreshProfileCatalog,
+  RetainedDeltaRows
 }
 
 /** One durable row per successful CREATE or REFRESH naming what a parity check must evaluate to
@@ -93,7 +96,8 @@ object RefreshEvidence extends Logging {
       capture: Option[CdfCreateSnapshots.Captured],
       clock: EvaluationClock,
       liveRead: Boolean,
-      query: Option[LogicalPlan]
+      query: Option[LogicalPlan],
+      reason: Option[String] = None
   ): Unit = safely(profile) {
     meta.foreach { m =>
       val (basis, sources) = capture match {
@@ -101,7 +105,7 @@ object RefreshEvidence extends Logging {
         case None if liveRead => LiveRead          -> unbound(spark, m)
         case None             => ConsumedWatermark -> consumed(spark, profile.viewName, m)
       }
-      write(spark, profile, "refresh", outcome, refreshType, m, basis, sources, clock, query)
+      write(spark, profile, "refresh", outcome, refreshType, m, basis, sources, clock, query, reason)
     }
   }
 
@@ -118,7 +122,7 @@ object RefreshEvidence extends Logging {
       val (basis, sources) =
         if (m.properties.contains(CdfCreateSnapshots.Property)) SnapshotBound -> recorded
         else LiveRead                                                         -> unbound(spark, m)
-      write(spark, profile, "create", "create_executed", refreshType, m, basis, sources, clock, Some(query))
+      write(spark, profile, "create", "create_executed", refreshType, m, basis, sources, clock, Some(query), None)
     }
   }
 
@@ -157,7 +161,9 @@ object RefreshEvidence extends Logging {
     val row  = json.readTree(evidence(spark, view, refreshId))
     requireReplayable(spark, meta, row)
     val sources        = row.get("sources").elements().asScala.toSeq
-    val unboundSources = sources.filterNot(source => text(source, "binding").exists(Set("exact", "consumed")))
+    val local          = meta.properties.contains(DeltaSourcePolicy.Property)
+    val bindings       = if (local) Set("exact", "logical") else Set("exact", "consumed")
+    val unboundSources = sources.filterNot(source => text(source, "binding").exists(bindings))
     require(
       unboundSources.isEmpty,
       s"Refresh $refreshId did not record a snapshot of ${unboundSources.flatMap(text(_, "name")).mkString(", ")}"
@@ -188,7 +194,9 @@ object RefreshEvidence extends Logging {
         source.get("tracked").asBoolean()
       )
     }
-    val rows = CdfCreateSnapshots.recorded(spark, recorded, meta.sourceTables, schemas, plan).initialRows(spark, plan)
+    val cut    = CdfCreateSnapshots.recorded(spark, recorded, meta.sourceTables, schemas, plan)
+    val inputs = if (!local) cut else DeltaInputs.replay(spark, meta, plan, cut, sources)
+    val rows   = inputs.initialRows(spark, plan)
     val replayed =
       if (clock == null || clock.isNull) rows
       else {
@@ -198,6 +206,27 @@ object RefreshEvidence extends Logging {
       }
     val names = PublicOutputNames.of(meta.properties)
     if (names.isEmpty) replayed else replayed.toDF(replayed.columns.toSeq.map(names.publicName): _*)
+  }
+
+  /** A caller inspecting a reference scan must check the actual RDD, not a user-settable name. */
+  def verifyRetainedInput(
+      spark: SparkSession,
+      view: String,
+      refreshId: String,
+      source: String,
+      rdd: org.apache.spark.rdd.RDD[_]
+  ): Boolean = {
+    val meta = lookup(spark, view)
+    val row  = json.readTree(evidence(spark, view, refreshId))
+    requireReplayable(spark, meta, row)
+    val entries = row.get("sources").elements().asScala.filter(n => text(n, "name").contains(source)).toVector
+    rdd match {
+      case input: RetainedDeltaRows.InputRDD if entries.size == 1 =>
+        val entry = entries.head
+        text(entry, "binding").contains("logical") && text(entry, "retained_scan").contains(input.proof) &&
+        input.name == input.proof
+      case _ => false
+    }
   }
 
   /** The public rows of `view` that `refreshId` committed. */
@@ -218,7 +247,7 @@ object RefreshEvidence extends Logging {
     RefreshPolicyTransition.publicSnapshot(
       spark,
       meta,
-      spark.table(view).schema,
+      spark.table(if (meta.name.catalog.isDefined) MvCommandHelper.sqlIdent(meta.name) else view).schema,
       PublicOutputNames.of(meta.properties),
       row.get("mv_version").asLong()
     )
@@ -227,6 +256,11 @@ object RefreshEvidence extends Logging {
   private def requireReplayable(spark: SparkSession, meta: MvMetadata, row: JsonNode): Unit = {
     require(row.get("v").asInt() == Format, s"Unsupported refresh evidence format ${row.get("v")}")
     require(text(row, "query_sha256").contains(sha256(meta.querySql)), "The defining query changed since that refresh")
+    if (meta.properties.contains(DeltaSourcePolicy.Property) || row.has("source_policy_sha256"))
+      require(
+        text(row, "source_policy_sha256").exists(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains),
+        "The Delta source policy changed since that refresh"
+      )
     require(
       text(row, "settings_digest").contains(sha256(FullSourceSnapshot.settings(spark))),
       "The Spark version or SQL settings differ from that refresh"
@@ -245,10 +279,16 @@ object RefreshEvidence extends Logging {
     value.asBoolean()
   }
 
-  private def lookup(spark: SparkSession, view: String): MvMetadata =
+  private def lookup(spark: SparkSession, view: String): MvMetadata = {
+    val parser = spark.sessionState.sqlParser
+    val id = parser.parseMultipartIdentifier(view) match {
+      case Seq(catalog, database, table) => TableIdentifier(table, Some(database), Some(catalog))
+      case _                             => parser.parseTableIdentifier(view)
+    }
     MvCatalog
-      .lookupReadOnly(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
+      .lookupReadOnly(spark, id)
       .getOrElse(throw new IllegalArgumentException(s"$view is not a materialized view"))
+  }
 
   private def exact(capture: CdfCreateSnapshots.Captured): Seq[Source] =
     capture.sources.map(s => Source(s.name, Some(s.dataPath), Some(s.tableId), Some(s.version), s.tracked, "exact"))
@@ -310,7 +350,8 @@ object RefreshEvidence extends Logging {
       basis: String,
       sources: Seq[Source],
       clock: EvaluationClock,
-      analyzed: Option[LogicalPlan]
+      analyzed: Option[LogicalPlan],
+      reason: Option[String]
   ): Unit = {
     val varying   = analyzed.toSeq.flatMap(MvDeterminism.varyingExpressions)
     val dependent = clock.dependent || analyzed.exists(EvaluationClock.dependsOn)
@@ -330,6 +371,7 @@ object RefreshEvidence extends Logging {
     node.put("view", MvCommandHelper.metaName(meta.name))
     node.put("refresh_id", profile.refreshId)
     node.put("outcome", outcome)
+    reason.fold(node.putNull("reason"))(node.put("reason", _))
     node.put("refresh_type", refreshType)
     node.put("policy", meta.refreshPolicy.sql)
     node.put("basis", basis)
@@ -358,15 +400,24 @@ object RefreshEvidence extends Logging {
       case None => node.putNull("evaluation_clock")
     }
     node.put("clock_binding", binding)
-    val array = node.putArray("sources")
-    sources.sortBy(source => (!source.tracked, source.name)).foreach { source =>
-      val entry = array.addObject()
-      entry.put("name", source.name)
-      source.path.fold(entry.putNull("path"))(entry.put("path", _))
-      source.tableId.fold(entry.putNull("table_id"))(entry.put("table_id", _))
-      source.version.fold(entry.putNull("version"))(entry.put("version", _))
-      entry.put("tracked", source.tracked)
-      entry.put("binding", source.binding)
+    meta.properties.get(DeltaSourcePolicy.Property) match {
+      case Some(encoded) =>
+        val cut = json.readTree(encoded)
+        node.put("basis", SnapshotBound)
+        node.put("source_policy_sha256", cut.get("definition").asText())
+        node.set[JsonNode]("previous_clock_micros", cut.get("previous_clock_micros"))
+        node.set[JsonNode]("sources", cut.get("sources"))
+      case None =>
+        val array = node.putArray("sources")
+        sources.sortBy(source => (!source.tracked, source.name)).foreach { source =>
+          val entry = array.addObject()
+          entry.put("name", source.name)
+          source.path.fold(entry.putNull("path"))(entry.put("path", _))
+          source.tableId.fold(entry.putNull("table_id"))(entry.put("table_id", _))
+          source.version.fold(entry.putNull("version"))(entry.put("version", _))
+          entry.put("tracked", source.tracked)
+          entry.put("binding", source.binding)
+        }
     }
     profile.recordNow(StepName, json.writeValueAsString(node))
   }
@@ -405,7 +456,7 @@ object RefreshEvidence extends Logging {
   }
 
   /** Digest of the definitions of the views `plan` reads, or None when one has no SQL text. */
-  private def viewDefinitions(plan: LogicalPlan): Option[String] =
+  private[commands] def viewDefinitions(plan: LogicalPlan): Option[String] =
     viewEntries(plan).map { entries =>
       val array = json.createArrayNode()
       entries.foreach { entry =>

@@ -86,4 +86,34 @@ class LegacyInterceptWitnessSpec extends IvmParitySpecBase("legacy-intercept-wit
     val failure = intercept[Exception](refreshMv(mv))
     failure.getMessage should include("Cannot identify legacy materialized view")
   }
+
+  it("retains a subscription witness across a no-op but rejects a stale witness after a real append") {
+    val src = "liw_subscription_source"
+    val mv  = "liw_subscription"
+    val id  = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    sql(s"CREATE TABLE $src (id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS " +
+        s"SELECT id FROM $src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    )
+    val original = StagingCatalog.completedRefreshWitness(spark, mv).get
+    def restoreWitness(): Unit = {
+      StagingCatalog.recordCompletedRefresh(spark, mv, original.token, original.dataVersion, original.tableId)
+      OpenIvmRocksDBRegistry.closeAll()
+    }
+    refreshMv(mv)
+    mvDataVersion(mv) shouldBe original.dataVersion
+    // The Delta catalog is current, but the driver stopped before a separate witness write.
+    restoreWitness()
+    sql(s"INSERT INTO $src VALUES (2)")
+    refreshMv(mv)
+    assertMvCorrect(mv, s"SELECT id FROM $src")
+    val advanced = MvCatalog.lookup(spark, id).get
+    advanced.lastVersion should be > original.dataVersion
+    restoreWitness()
+    intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("Delta subscription")
+    mvDataVersion(mv) shouldBe advanced.lastVersion
+    MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe advanced.changeWatermarks
+  }
 }

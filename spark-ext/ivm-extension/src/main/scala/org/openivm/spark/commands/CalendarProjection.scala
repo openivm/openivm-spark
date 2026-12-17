@@ -28,7 +28,13 @@ private[commands] object CalendarProjection {
   private def onDay(condition: Expression, day: Int): Expression =
     condition.transform { case _: CurrentDate => Literal(day, DateType) }
 
-  def plan(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Projection] = {
+  def plan(
+      spark: SparkSession,
+      query: LogicalPlan,
+      sources: Seq[String],
+      now: Instant,
+      static: Boolean = false
+  ): Option[Projection] = {
     val zone     = spark.sessionState.conf.sessionLocalTimeZone
     val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
     val inlined  = InlineCTE(alwaysInline = true)(query)
@@ -59,19 +65,25 @@ private[commands] object CalendarProjection {
       }
     if (
       names.isEmpty || names.distinct != names || names.exists(_.startsWith("openivm_")) ||
-      !inlined.output.forall(a => canProject(a.dataType)) || !valid(inlined, false)
+      !inlined.output.forall(a => canProject(a.dataType)) || !valid(inlined, static)
     ) None
-    else Some(Projection(inlined, ZoneId.of(zone, ZoneId.SHORT_IDS), now, slice))
+    else Some(Projection(inlined, ZoneId.of(zone, ZoneId.SHORT_IDS), now, slice, static))
   }
 
-  final case class Projection(query: LogicalPlan, zone: ZoneId, now: Instant, slice: Option[String]) extends Plan {
-    val reason          = "calendar_projection_cdf"
+  final case class Projection(
+      query: LogicalPlan,
+      zone: ZoneId,
+      now: Instant,
+      slice: Option[String],
+      static: Boolean = false
+  ) extends Plan {
+    val reason          = if (static) "signed_source_projection" else "calendar_projection_cdf"
     val refreshType     = RefreshTypeCode.SimpleProjection
     val refreshTypeName = "SIMPLE_PROJECTION"
 
     private def day(t: Instant): Int                   = t.atZone(zone).toLocalDate.toEpochDay.toInt
     private val today                                  = day(now)
-    override def unchanged(previous: Instant): Boolean = day(previous) == today
+    override def unchanged(previous: Instant): Boolean = static || day(previous) == today
 
     private def at(date: Int, excluding: Option[Int] = None): LogicalPlan = query.transformDown {
       case f: Filter if dated(f.condition) =>
@@ -85,7 +97,7 @@ private[commands] object CalendarProjection {
     def freeze(e: Expression): Expression = onDay(e, today)
 
     def signedChanges(input: Inputs): Option[DataFrame] = {
-      val old     = day(input.previous)
+      val old     = if (static) today else day(input.previous)
       val changes = input.batches.map(b => b.baseTable -> input.read(b)).toMap
       def feed(source: String): DataFrame = changes.getOrElse(
         source, {

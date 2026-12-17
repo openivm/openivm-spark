@@ -3,6 +3,7 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
@@ -160,6 +161,14 @@ private[commands] object ClockedCdf {
       instant
     }
 
+    def changes(input: Inputs, head: Snapshot): Option[Result] =
+      if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
+      else if (
+        plan.drivingTable.exists(input.pinned.emptySources.contains) && head.checksumOpt.exists(_.numFiles == 0L)
+      )
+        Some(Update("clocked_empty_driver", () => ()))
+      else plan.changes(input)
+
     def refresh(
         spark: SparkSession,
         meta: MvMetadata,
@@ -228,10 +237,7 @@ private[commands] object ClockedCdf {
             )
         )
       }
-      if (batches.isEmpty && plan.unchanged(last)) Some(Unchanged)
-      else if (plan.drivingTable.exists(pinned.emptySources.contains) && head.checksumOpt.exists(_.numFiles == 0L))
-        Some(Update("clocked_empty_driver", () => ()))
-      else plan.changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly, writeSlice))
+      changes(Inputs(spark, meta, last, pinned, batches, read, appends.nonEmpty || insertOnly, writeSlice), head)
     }
   }
 
@@ -255,7 +261,8 @@ private[commands] object ClockedCdf {
       analyzed: LogicalPlan,
       sources: Seq[String],
       instant: Instant = Instant.now(),
-      staticKeys: Boolean = true
+      staticKeys: Boolean = true,
+      sourceLocal: Boolean = false
   ): Option[Program] = {
     if (sources.isEmpty) return None
     val timed = analyzed.exists(_.expressions.exists(_.exists {
@@ -264,15 +271,23 @@ private[commands] object ClockedCdf {
     }))
     // A strict keyed plan can reuse the same pinned source and target checks.
     // These plans need no work on a clock tick without a source commit.
+    val now = instant.truncatedTo(ChronoUnit.MICROS)
     val keyed =
       if (!timed && staticKeys)
         KeyedMembership
           .plan(spark, analyzed, sources)
           .orElse(LatestDistinctSnapshot.plan(spark, analyzed, sources))
           .orElse(CalendarKeyed.static(spark, analyzed, sources, instant))
+          .orElse {
+            if (!sourceLocal) None
+            else
+              CalendarProjection
+                .plan(spark, analyzed, sources, now, static = true)
+                .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now, direct = true))
+                .orElse(CalendarKeyed.sourceKeys(spark, analyzed, sources, now))
+          }
       else None
     if ((!timed && keyed.isEmpty) || SparkTimeTravelSql.hasSnapshotPin(sql)) return None
-    val now = instant.truncatedTo(ChronoUnit.MICROS)
     // Test the history proof on the shared CTE graph before other recognizers
     // inline it once per consumer. A time axis may feed every step in the query.
     keyed
@@ -287,7 +302,8 @@ private[commands] object ClockedCdf {
       .orElse(ClockedLookupWindows.plan(spark, analyzed, sources, now))
       .orElse(CalendarSpan.plan(spark, analyzed, now))
       .orElse(ScalarCountProduct.plan(spark, analyzed, sources, now))
-      .orElse(ranges(spark, analyzed, sources, now))
+      // Range groups open their own physical CDF instead of using the subscription's accepted input.
+      .orElse(if (sourceLocal) None else ranges(spark, analyzed, sources, now))
       .filter { p =>
         p.frozen.output.map(a => a.name -> a.dataType) == analyzed.output.map(a => a.name -> a.dataType) &&
         MvDeterminism.varyingExpressions(p.frozen).isEmpty &&

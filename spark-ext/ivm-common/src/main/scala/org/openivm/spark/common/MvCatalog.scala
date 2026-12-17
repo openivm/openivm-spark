@@ -53,6 +53,15 @@ final case class MvMetadata(
   def refreshPolicy: RefreshPolicy =
     properties.get(MvMetadata.RefreshPolicyKey).map(RefreshPolicy.fromSql).getOrElse(RefreshPolicy.Auto)
 
+  // Both catalog backends key rows and state shards by db.table. The approved target also includes its catalog.
+  private[common] def restoreInputCatalog: MvMetadata =
+    properties.get(MvMetadata.InputCatalogKey) match {
+      case Some(catalog) if properties.contains(DeltaSourcePolicy.Property) =>
+        require(catalog.nonEmpty && name.database.nonEmpty, "Invalid Delta subscription target catalog")
+        copy(name = name.copy(catalog = Some(catalog)))
+      case _ => this
+    }
+
   /** Decode `_ivm_watermark:<src>=<ts>` properties into a per-source low
     * water-mark map. Used by `StagingCatalog.collectFor` at REFRESH time to
     * skip staging rows that pre-date this MV's CREATE (otherwise a newly
@@ -255,8 +264,9 @@ object MvMetadata {
     * immutable VERSION pin does not masquerade as a DROP/CREATE definition
     * change to downstream materialized views.
     */
-  val DefinitionIdentityKey: String = "_ivm_definition_identity"
-  val TargetDeltaTableIdKey: String = "_ivm_target_delta_table_id"
+  val DefinitionIdentityKey: String   = "_ivm_definition_identity"
+  val TargetDeltaTableIdKey: String   = "_ivm_target_delta_table_id"
+  private[common] val InputCatalogKey = "_ivm_delta_input_target_catalog"
 
   /** Refresh-profile id of the CREATE that published this incarnation of the view. */
   val CreateRefreshIdKey: String = "_ivm_create_refresh_id"
@@ -574,7 +584,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
         location = location,
         createdAt = new Timestamp(createdAtMillis),
         properties = readProperties(db)
-      )
+      ).restoreInputCatalog
     }
 
   private def readMetadataAtPath(spark: SparkSession, path: String): Option[MvMetadata] = {
@@ -722,6 +732,11 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       perMvDb.withBatch { batch =>
         writeMetadata(perMvDb, batch, meta)
         rewriteProperties(perMvDb, batch, meta.properties)
+        if (meta.properties.contains(DeltaSourcePolicy.Property)) {
+          val versions = meta.changeWatermarks.collect { case (name, ChangeWatermark.DeltaVersion(v)) => name -> v }
+          RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, versions)
+          RetainedDeltaRows.committed(perMvDb, batch)
+        }
       }
     }
 
@@ -994,12 +1009,15 @@ object MvCatalog {
       allowUnresolvedLegacy: Boolean
   ): Option[MvMetadata] = {
     val qualified = qualifiedName(spark, name)
-    read(qualified).orElse {
+    val found = read(qualified).orElse {
       val legacy = TableIdentifier(name.table)
       read(legacy).filter { meta =>
         legacyMatches(spark, qualified, meta).getOrElse(allowUnresolvedLegacy && name.database.isEmpty)
       }
     }
+    for (meta <- found; registered <- meta.name.catalog; requested <- name.catalog)
+      require(spark.sessionState.conf.resolver(registered, requested), "Delta subscription target catalog changed")
+    found
   }
 
   /** The rows of one committed Delta catalog version. A Delta version is immutable, so the rows stay exact for the
@@ -1035,7 +1053,7 @@ object MvCatalog {
       location = row.getAs[String]("location"),
       createdAt = row.getAs[Timestamp]("created_at"),
       properties = row.getJavaMap[String, String](row.fieldIndex("properties")).asScala.toMap
-    )
+    ).restoreInputCatalog
   }
 
   /** The shared Delta catalog at its latest committed version. Every call lists the Delta log, so a commit by any
@@ -1160,7 +1178,15 @@ object MvCatalog {
   }
 
   def upsert(spark: SparkSession, meta: MvMetadata): Unit =
-    OpenIvmStateBarrier.withMutation(spark) { backend(spark).upsert(spark, meta) }
+    OpenIvmStateBarrier.withMutation(spark) {
+      val stored =
+        if (!meta.properties.contains(DeltaSourcePolicy.Property)) meta
+        else {
+          val key = MvMetadata.InputCatalogKey
+          meta.copy(properties = (meta.properties - key) ++ meta.name.catalog.map(key -> _))
+        }
+      backend(spark).upsert(spark, stored)
+    }
 
   def lookup(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
     resolveLookup(spark, name, storedReader(spark), allowUnresolvedLegacy = true)

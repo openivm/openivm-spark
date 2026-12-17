@@ -36,7 +36,60 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+### Relation-local Delta inputs
+
+Attach options to a raw Delta table or stored view **before** its alias:
+
+```sql
+CREATE MATERIALIZED VIEW sales_by_region REFRESH POLICY INCREMENTAL STRICT AS
+SELECT s.region_id, r.label, SUM(s.amount) AS total
+FROM sales WITH ('changeFeedMode'='log', 'skipChangeCommits'='true') AS s
+LEFT JOIN regions WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false') AS r
+  ON s.region_id = r.id
+GROUP BY s.region_id, r.label;
+```
+
+`log` reads affected Delta files, including deletion vectors. `cdf` requires
+an enabled change feed and reads bounded ranges. Neither adds feed columns
+to the query. When cancelling copied rows in a file rewrite, both modes
+preserve floating-point signs (including `-0.0`) before evaluating the view.
+The default `skipChangeCommits=false` applies signed corrections.
+With `true`, an ordinary update, delete or mutating MERGE contributes **no**
+rows, including inserts in the same commit. Appended business events (even
+ones called deletes) and proven insert-only MERGEs still count. Maintenance
+with `dataChange=false` only advances the source position.
+
+Options belong to this definition, not to the table, session or downstream
+consumers. Every occurrence of a given input must agree. An annotation on a
+stored view applies to its physical inputs. For a CTE, annotate the table
+inside its definition, not the CTE reference. If any input is annotated,
+all inputs must be live: `VERSION AS OF` and `TIMESTAMP AS OF` are rejected
+even inside a stored view or on an unannotated branch. Never annotate managed
+MVs, streaming tables or their aliases: these remain exact. A definition
+without annotations retains the existing session behavior. See also
+[streaming input options](STREAMING_TABLES.md).
+
+For a skipping input, the MV's synchronized RocksDB shard retains projected
+rows from the initial snapshot and accepted appends. Lookup changes, clock
+advances and historical evidence can use those rows after a source delete
+and VACUUM. The published result remains in Delta. Keep state sync enabled
+when moving between drivers. Changing the input policy requires a new
+definition, not an offset edit.
+
+The only full recomputation allowed for these subscriptions is a proved
+whole-source overwrite (including an empty one). The operation, scope and
+removed file set must agree. After validating every commit through the
+captured end version, exact inputs use that pinned snapshot, not the latest
+table. Skipping inputs retain their own history, restarting at their last
+proved overwrite and adding only accepted rows through the cut.
+Predicate and dynamic overwrites, removing the last partition with DELETE,
+and internal MV writes are not reset proofs. Missing history or required
+files, ambiguous resets, identity or incompatible schema changes, unsupported
+plans and unproved state lag fail instead of advancing the cursor.
+
 ### Opt-in STRICT correctness repair
+
+This legacy option does not apply to relation-local subscriptions.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.

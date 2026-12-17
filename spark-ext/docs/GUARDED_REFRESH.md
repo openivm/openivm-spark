@@ -31,6 +31,42 @@ and fails before writing otherwise. When a state-sync URI is configured, a
 refreshes do not imply remote publication has completed. Older JARs do not advertise
 the capability and clients must retain their normal fallback.
 
+For a [relation-local Delta input](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
+the seven columns stay unchanged. A whole-source reset has exactly
+`outcome=correctness_repair_executed` and `reason=whole_source_overwrite`,
+not a `strict_repair:*` reason. A skip-only cut reports `noop_fast_exit`
+and `skip_change_commits`; an unchanged cut reports `no_pending_deltas`.
+Signed changes can cancel (`cdf_net_zero_skip`) without a target write.
+When a proven reset replaces a partitioned MV, the replacement removes
+absent partitions too, even if the session uses dynamic partition overwrite.
+
+When Delta automatically compacts an MV after its write, `mv_version`
+includes the compaction. Both normal completion and interrupted publication
+require a contiguous target log with exactly one transaction for the staged
+refresh. Only row-preserving `OPTIMIZE` commits and `VACUUM` log entries
+without file actions can accompany it. A missing or duplicate transaction,
+another logical write, or a metadata or protocol change fails the refresh
+without advancing the input cursors.
+
+With the Delta catalog, the MV metadata commits the source vector before
+the separate CDF watermark table. A retry can restore a lagging watermark
+from that verified cut, never advance the cut from an ahead watermark.
+An intercept-mode child receives only the signed changes not already staged,
+even when compaction advances the parent between attempts.
+
+With `spark.openivm.profile.refresh=true`, `RefreshEvidence.evidence` records
+the previous clock in `previous_clock_micros` when applicable, the evaluated
+clock, and a `snapshot_bound` source vector. For each source the inclusive
+`accepted_ranges`, `skipped_ranges`, `maintenance_ranges` and individual
+`overwrites[].version` values cover `(start_version, version]`. Each reset
+records its operation, scope, previous active files, removals and additions.
+`baseline_version` identifies the initial or most recent reset snapshot.
+Use `RefreshEvidence.expected` for comparison: a `logical` input reads the
+recorded retained history, **not** the raw snapshot at the end version.
+`RefreshEvidence.verifyRetainedInput(spark, view, refreshId, source, rdd)`
+checks a replay scan against its evidence. A plan that only names an RDD
+like the recorded `retained_scan` does not pass this check.
+
 The loaded engine also advertises `ensure_refresh_eligibility_v1`. Before a
 strict guard, clients may run:
 
@@ -85,3 +121,60 @@ or `resolution=catalog`. Eligibility does not write profile rows.
 
 See [materialized views](MATERIALIZED_VIEWS.md) for ordinary DDL and
 [state synchronization](STATE_SYNCHRONIZATION.md) for publication and restore semantics.
+
+## Pre-write approval of Delta input state
+
+Set `spark.openivm.retention.requireScope=true` to require approval of a
+relation-local MV CREATE (including `IF NOT EXISTS`), REFRESH, or streaming
+table declaration. Use the **same SparkSession and exact SQL**, including
+comments, that the SQL client will dispatch. For example, in a Python client:
+
+```python
+import json
+
+api = spark._jvm.org.openivm.spark.commands.DeltaInputPlan
+session = spark._jsparkSession
+plan = json.loads(api.explain(session, sql))
+ticket = None
+if plan["requires_scope"]:
+    authorize_against_independent_policy(plan)  # client check; raise on mismatch
+    ticket = api.approve(session, sql, plan["approval_sha256"])
+try:
+    result = spark.sql(sql).collect()
+finally:
+    if ticket is not None:
+        api.release(session, ticket)
+```
+
+In an observer, approve before dispatch and release in the completion or
+failure callback, **not** by issuing SQL a second time. Keep the same ticket
+across the client's internal retries. Parallel dispatches to a reserved target,
+different statement bytes, stale plans, and reuse after success are rejected.
+Concurrent approvals for distinct targets need no session warm-up. Each
+inspection and execution reads the session's current SQL settings, including
+defaults. Changing a setting covered by the scope invalidates the approval.
+A proposal or inactive ticket expires after 15 minutes. An unannotated
+statement reports only `v` and `requires_scope=false`.
+
+Check the target, physical table IDs, paths, schema, modes, `retained_columns`,
+`static_filter_sql`, checkpoint and state roots before approving. Column
+selection includes filter and join dependencies. Source-local predicates are
+derived before clock folding; repeated occurrences share their union. A null
+predicate on a retained input means **unfiltered**. A stream driving the native
+checkpoint does not retain rows in input state. Only a skipping MV input or
+static lookup has a non-null per-input RocksDB `state_path`. The local
+`state_root` is the canonical `_openivm` tree; the active sync destination is
+`state_sync_uri` or `guarded_state_sync_uri` when configured. Checkpoint archive
+storage is not the live stream `checkpoint_root`.
+
+For a three-part MV, the approved target retains its explicit catalog.
+The `db.table` owner still addresses the same state shard and can be used
+for `RefreshEvidence` without changing the session catalog. Naming a
+different catalog explicitly is not a way to reuse the approval.
+
+The binding includes the exact owner, input identities, schema and projected
+scope. At execution a fresh version is allowed only after proving every commit
+since inspection was an append or maintenance. The digest persisted at CREATE
+is checked on refresh, checkpoint reuse and evidence replay. The plan's
+predicate text may contain SQL literals; do not publish it or treat a plan as
+its own authorization.

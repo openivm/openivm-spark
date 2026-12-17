@@ -11,7 +11,7 @@ import org.apache.spark.sql.{AnalysisException, Row, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{MvCatalog, MvMetadata, PublicOutputNames}
+import org.openivm.spark.common.{DeltaSourcePolicy, MvCatalog, MvMetadata, PublicOutputNames}
 import org.openivm.spark.streaming.StreamingTableManager
 
 /** Thrown by a test hook to simulate a driver crash in the middle of a
@@ -71,6 +71,10 @@ private[spark] object MaterializedViewReplacement {
         val next = RefreshMutex.withLocks(upstream, mvLockKeys(spark, cmd.name, Some(meta))) {
           MvCatalog.lookupForRelation(spark, cmd.name).map(recoverHeld(spark, _)) match {
             case None => Some(cmd.copy(orReplace = false))
+            case Some(live) if cmd.sourceOptions.nonEmpty || live.properties.contains(DeltaSourcePolicy.Property) =>
+              if (cmd.refreshPolicy != live.refreshPolicy || !sameDefinition(spark, cmd, live))
+                reject(cmd.name, "a Delta subscription requires an explicit lifecycle change")
+              Some(cmd.copy(orReplace = false, ifNotExists = true))
             case Some(live) if sameDefinition(spark, cmd, live) =>
               AlterMaterializedViewSetRefreshPolicyCommand(cmd.name, cmd.refreshPolicy).run(spark)
               None

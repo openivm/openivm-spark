@@ -30,6 +30,75 @@ streaming source can carry its own case-insensitive `WITH (...)` reader options;
 duplicate keys and simultaneous `startingVersion` / `startingTimestamp` are
 rejected before Spark receives the native options.
 
+## Raw Delta input policies
+
+```sql
+CREATE STREAMING TABLE enriched_events AS
+SELECT e.id, d.label
+FROM STREAM(events) WITH ('changeFeedMode'='log', 'maxFilesPerTrigger'='50') AS e
+JOIN labels WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='true') AS d
+ON e.id = d.id;
+```
+
+`log` reads Delta log changes without enabling CDF. `cdf` requires CDF on
+the source. Both expose only the table columns, including through `SELECT *`
+and catalog views. A policy applies to each raw Delta leaf of that occurrence,
+not to other references. Managed streaming tables, MVs and their physical
+aliases cannot take these policies. Only streaming inputs accept starting
+offsets (`startingVersion` or `startingTimestamp`) and rate limits.
+
+With no starting offset the stream starts from Delta's current snapshot.
+`skipChangeCommits` defaults to `false`: stream corrections fail instead of
+silently changing prior append output. With `true`, the entire mutating commit is omitted, including
+inserts in a mixed MERGE. Insert-only MERGEs and business tombstone rows
+written as appends still flow.
+Mode and skip are semantic checkpoint settings. Without `changeFeedMode`,
+legacy `STREAM` options, including native `skipChangeCommits`, are unchanged.
+Even with an annotated static lookup, changing only a native driver's
+`skipChangeCommits` reuses its checkpoint. The approval report still shows
+the actual setting for each dispatch.
+
+Attach reader options to physical inputs or stored views, not to CTE
+references. For a lookup CTE, put the options inside its definition.
+
+Static lookups default to the current snapshot for new events. They resolve
+top-level columns by name and reject incompatible nested changes, including
+reordered struct fields, before emitting rows. With skipping enabled,
+OpenIVM retains only the required lookup columns and safely filtered
+rows from the creation snapshot and accepted appends in RocksDB. The checkpoint
+pins the approved scope and the selected history for each native batch.
+Skipped updates and maintenance advance the checkpoint's consumed Delta
+version without adding an empty RocksDB segment. Older checkpoints use
+the retained head's version as the cursor. A proved whole-source overwrite
+starts a new chain even if the replacement is empty.
+On retry, OpenIVM uses that checkpoint to reclaim unpublished segments
+without removing the lookup's published history or other subscriptions.
+After an interrupted lookup reset, the checkpoint determines which chain
+to keep, even when restoring a backup taken before the checkpoint changed.
+Vacuuming already retained files cannot bring back a skipped update. Retain
+the RocksDB state, the checkpoint and any not-yet-consumed Delta history.
+
+Set `spark.openivm.retention.requireScope=true` to require a single-use
+`DeltaInputPlan` approval before writing a raw declaration. `explain` describes
+the sources, retained columns, filters, state location and checkpoint without
+writing the target. Approve the exact SQL and release its ticket after dispatch.
+Admission rechecks the target generation (including absence) under the
+lifecycle locks. Intervening source commits must be appends or maintenance;
+an overwrite or correction during the wait requires fresh inspection.
+
+A proven whole-source overwrite replaces a stateless, single-driver
+`AvailableNow` result in one native Delta transaction. It uses the reset
+snapshot and subsequent accepted rows, keeping the table, children, query ID
+and checkpoint. The replacement verifies ownership against the transaction's
+snapshot and requires Serializable isolation. An unrelated output write
+before or during that transaction fails the reset without advancing the
+committed checkpoint. Replaying an already committed batch does not write
+its output twice. A lookup-only reset replaces that lookup's retained history
+for new events, not prior output. A predicate-scoped overwrite is not a reset.
+Continuous, stateful and multi-driver outputs reject driver resets.
+
+## TEXT file sources
+
 For a catalog-free TEXT file source, use `STREAM(text.` followed by a
 backtick-quoted absolute Hadoop path or URI:
 
@@ -142,6 +211,8 @@ Lifecycle commands use the same caller session.
 
 When invoked from a worker thread, CREATE, SHOW, STOP, and DROP temporarily
 bind that caller session as the thread-active session for Delta metadata work.
+`DeltaInputPlan.explain` also binds it before parsing, so casts and arithmetic
+use the same SQL settings during inspection and execution.
 The previous thread binding is restored on success or failure; the process-wide
 default session is not changed and no session is cloned.
 
@@ -296,7 +367,8 @@ replacement of the extension-owned target. The previous checkpoint remains in
 the archive for diagnosis and audit.
 
 Operational source options are not part of the semantic definition: the rate
-limits `maxFilesPerTrigger` / `maxBytesPerTrigger` and the Delta change-commit
+limits `maxFilesPerTrigger` / `maxBytesPerTrigger` and, **without an explicit
+`changeFeedMode`**, the native Delta change-commit
 tolerances `ignoreDeletes`, `ignoreChanges` and `skipChangeCommits` (keys are
 case-insensitive). Reissuing a declaration that changes only these options
 restarts the same checkpoint and table with the new values and records them in

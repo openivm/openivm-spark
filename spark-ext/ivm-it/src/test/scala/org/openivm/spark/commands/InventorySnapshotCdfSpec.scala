@@ -1,5 +1,7 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -63,6 +65,53 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     skips shouldBe before
     check()
     if (spark.version.startsWith("4.")) skips shouldBe before + 1
+  }
+
+  it("keeps a future clock contribution when a skipped delete empties the physical driver") {
+    val day = LocalDate.now(ZoneOffset.UTC).plusDays(3)
+    val mv  = "inventory_kept_days"
+    spark.sql(
+      "CREATE TABLE inventory_kept_events(id STRING, n INT, occurred TIMESTAMP, deleted BOOLEAN, owner STRING) USING DELTA"
+    )
+    sql("CREATE TABLE inventory_kept_owners(id STRING, tag STRING) USING DELTA")
+    sql(s"INSERT INTO inventory_kept_events VALUES ('A',1,TIMESTAMP '$day 09:00:00',false,'alpha')")
+    sql("INSERT INTO inventory_kept_owners VALUES ('alpha','kept')")
+    val text = query
+      .replace("inventory_events", "inventory_kept_events WITH ('changeFeedMode'='log','skipChangeCommits'='true')")
+      .replace("inventory_owners", "inventory_kept_owners")
+    sql(s"CREATE MATERIALIZED VIEW $mv PARTITIONED BY (k) REFRESH POLICY INCREMENTAL STRICT AS $text")
+    sql("DELETE FROM inventory_kept_events")
+    refreshMv(mv)
+
+    // Move only the evaluation clock. The accepted event should enter the window without another commit.
+    val meta     = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    val analyzed = sql(meta.querySql).queryExecution.analyzed
+    val at       = day.atTime(10, 0).toInstant(ZoneOffset.UTC)
+    val program  = ClockedCdf.prepare(spark, meta.querySql, analyzed, meta.sourceTables, at, sourceLocal = true).get
+    val previous = program.previous(meta.properties)
+    val schemas  = MvCommandHelper.collectSourceSchemas(analyzed)._2
+    val physical = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, program.plan.frozen)
+    val cut      = DeltaInputs.collect(spark, meta, analyzed, physical, Some(DateTimeUtils.instantToMicros(previous)))
+    cut.intervals shouldBe empty
+    val target = DeltaLog.forTable(spark, meta.location).update()
+    target.numOfFiles shouldBe 0L
+    val inputs = ClockedCdf.Inputs(
+      spark,
+      meta,
+      previous,
+      cut.pinned,
+      cut.active,
+      b => cut.feeds(b.baseTable),
+      cut.insertOnly,
+      _ => false
+    )
+    def update(input: ClockedCdf.Inputs) =
+      program.changes(input, target).collect { case change: ClockedCdf.Update => change }.get
+    if (spark.version.startsWith("4.")) update(inputs.copy(pinned = physical)).step shouldBe "clocked_empty_driver"
+    val change = update(inputs)
+    CommandLocalState.withDmlBypass(change.write())
+    assertMvCorrect(mv, s"SELECT sha2('a',256) AS k, DATE '$day' AS day, 1 AS n, 'kept' AS tag")
+    change.step should not be "clocked_empty_driver"
   }
 
   it("replaces only affected event partitions across inserts, retractions, lookup duplicates and clock boundaries") {
