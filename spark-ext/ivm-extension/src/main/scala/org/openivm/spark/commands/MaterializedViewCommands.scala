@@ -6496,7 +6496,10 @@ case class RefreshMaterializedViewCommand(
         spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
         AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
-      val unionLogs         = Map.newBuilder[String, DeltaLog]
+      val requireCommittedCut = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+        meta.refreshType == RefreshTypeCode.WindowPartition && propagation.mode == ChangeFeedMode.Cdf &&
+        !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty
+      val unionLogs = Map.newBuilder[String, DeltaLog]
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
           if (distinctPresence && !forcedFull && propagation.requiresDmlInterception) {
@@ -6530,7 +6533,7 @@ case class RefreshMaterializedViewCommand(
                 advance.changeBatches
               case None =>
                 propagation match {
-                  case cdf: CdfChangePropagation if resolvedCdf.nonEmpty || collectUnion =>
+                  case cdf: CdfChangePropagation if resolvedCdf.nonEmpty || collectUnion || requireCommittedCut =>
                     if (resolvedCdf.nonEmpty)
                       profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
                     cdf.collectChangesAt(
@@ -6539,7 +6542,8 @@ case class RefreshMaterializedViewCommand(
                       changeFeedSources,
                       sourceWatermarks,
                       resolvedCdf,
-                      (source, log) => if (collectUnion) { unionLogs += source -> log; () }
+                      (source, log) => if (collectUnion) { unionLogs += source -> log; () },
+                      requireCommittedCut = requireCommittedCut
                     )
                   case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
                 }
@@ -6977,10 +6981,20 @@ case class RefreshMaterializedViewCommand(
         ) Some("cdf_net_zero_skip")
         else None
 
+      // A skipped cut is still committed progress. Publish it before the secondary
+      // ledger, even when no Delta target version was created.
+      lazy val consumedCut = MvMetadata.changeWatermarkProperties(
+        CdfChangePropagation.consumedVersions(changeBatches).map { case (s, v) => s -> ChangeWatermark.DeltaVersion(v) }
+      )
+      def publishSkippedCut(properties: Map[String, String]): Unit =
+        if (requireCommittedCut && consumedCut.nonEmpty)
+          MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
+
       if (noWriteOutcome.nonEmpty) {
         val outcome = noWriteOutcome.get
         enforcePinnedSourceIdentityGate(meta)
         consumeFrozenSourceDeltas()
+        publishSkippedCut(meta.properties)
         propagation.markConsumed(spark, viewNameStr, changeBatches)
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
@@ -7033,6 +7047,8 @@ case class RefreshMaterializedViewCommand(
         groupedWindowStateUpdate.foreach { update =>
           profile.timeStep("window_grouped_state_commit", s"version=$dataVersion") { update.commit(dataVersion) }
         }
+        if (requireCommittedCut && dataVersion == cleanupMeta.lastVersion && policyBaselineProperties.isEmpty)
+          policyBaselineProperties = consumedCut
         if (policyChange.nonEmpty)
           policyBaselineProperties += RefreshPolicyTransition.LayoutVersionKey -> dataVersion.toString
         if (
@@ -9348,6 +9364,7 @@ case class RefreshMaterializedViewCommand(
                   consumeRefreshChangesWithoutMvWrite(spark, viewNameStr, advance.consumedBatches)
                   advance.markCommitted()
                 case None =>
+                  publishSkippedCut(refreshProperties)
                   consumeRefreshChangesWithoutMvWrite(spark, viewNameStr, changeBatches)
               }
               profile.appendObservedSkip(

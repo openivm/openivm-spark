@@ -68,23 +68,38 @@ final class CdfChangePropagation extends ChangePropagation {
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark],
       resolved: Map[String, CdfChangePropagation.ResolvedSource],
-      onRead: (String, DeltaLog) => Unit = (_, _) => ()
+      onRead: (String, DeltaLog) => Unit = (_, _) => (),
+      requireCommittedCut: Boolean = false
   ): Seq[ChangeBatch] = {
-    val effective = effectivePersistedVersions(spark, viewName, sources, persisted)
-    val logs      = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
-    sources.distinct.flatMap { src =>
+    val live  = CdfWatermarkCatalog.getAll(spark, viewName, sources)
+    val saved = persisted.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
+    // Check the whole vector before repairing a lagging entry or returning an
+    // empty batch. A secondary cursor cannot certify a later target state.
+    if (
+      requireCommittedCut && !sources
+        .forall(s => saved.get(s).exists(v => v >= 0L && live.get(s).forall(offset => offset >= 0L && offset <= v)))
+    )
+      throw new IllegalStateException("INCREMENTAL STRICT CDF watermark disagrees with the committed source cut")
+    val logs = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
+    val pending = sources.distinct.flatMap { src =>
       val currentOpt = resolved.get(src).map(_.version).orElse {
         DeltaTableVersion.currentOption(spark, src, logs.get(src)).map { case (log, version) =>
           onRead(src, log)
           version
         }
       }
+      val from = (live.get(src).toSeq ++ saved.get(src)).reduceOption(_ max _).getOrElse(CdfChangeBatch.NoBaseline)
+      if (requireCommittedCut && currentOpt.forall(_ < from))
+        throw new IllegalStateException("INCREMENTAL STRICT cannot verify the committed CDF watermark")
       currentOpt.flatMap { cur =>
-        val from = effective.getOrElse(src, CdfChangeBatch.NoBaseline)
         if (cur > from) Some(CdfChangeBatch(src, startVersionExclusive = from, endVersionInclusive = cur))
         else None
       }
     }
+    // An absent entry may be an untouched CREATE baseline. Only repair existing entries.
+    val lagging = saved.filter { case (source, v) => live.get(source).exists(_ < v) }
+    if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
+    pending
   }
 
   override def buildSourceDeltaViewSql(
@@ -193,40 +208,6 @@ final class CdfChangePropagation extends ChangePropagation {
   override def removeForBaseTable(spark: SparkSession, baseTable: String): Unit =
     CdfWatermarkCatalog.removeForBaseTable(spark, baseTable)
 
-  /**
-   * Per-(view, source) last-consumed Delta version: take the greater of the
-   * separate watermark catalog and the version committed with MV metadata.
-   * Repair an existing lagging watermark from durable metadata before collecting
-   * changes. Missing catalog entries can be untouched baselines; use metadata
-   * without creating an entry for those sources. A source with neither (e.g. a
-   * view created under intercept mode) is absent; [[collectChanges]] reports it as a batch without a
-   * baseline, which REFRESH recomputes and re-baselines rather than
-   * replaying the whole change feed onto the view's rows.
-   */
-  private def effectivePersistedVersions(
-      spark: SparkSession,
-      viewName: String,
-      sources: Seq[String],
-      persisted: Map[String, ChangeWatermark]
-  ): Map[String, Long] = {
-    val liveBySource = CdfWatermarkCatalog.getAll(spark, viewName, sources)
-    val lagging = sources.distinct.flatMap { src =>
-      persisted.get(src).collect {
-        case ChangeWatermark.DeltaVersion(version) if liveBySource.get(src).exists(_ < version) => src -> version
-      }
-    }.toMap
-    if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
-    sources.distinct.flatMap { src =>
-      val live = liveBySource.get(src)
-      val seed = persisted.get(src).collect { case ChangeWatermark.DeltaVersion(v) => v }
-      (live, seed) match {
-        case (Some(l), Some(s)) => Some(src -> math.max(l, s))
-        case (Some(l), None)    => Some(src -> l)
-        case (None, Some(s))    => Some(src -> s)
-        case (None, None)       => None
-      }
-    }.toMap
-  }
 }
 
 object CdfChangePropagation {

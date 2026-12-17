@@ -46,7 +46,11 @@ Replacement preserves every copy in a changed output key. Its Delta feed can
 contain cancelling delete/insert pairs within that key; consumers apply the
 signed change, not a distinct set of values.
 An unprovable scope fails before the target or its consumption cursors change.
-This does not change `AUTO`, `FULL`, or native delta-derived scopes.
+An ordinary STRICT CDF window records consumed versions in the view metadata
+even when no target write is needed. A missing or lagging secondary watermark
+uses that committed cut. An offset ahead of it fails before even a no-change
+exit, since it could skip a winning row. `AUTO`, `FULL`, and native
+delta-derived window scopes are unchanged.
 
 The same rule applies to `GROUP_RECOMPUTE` over a join without windows or
 unions. When the compiler would compare two complete results, Spark follows
