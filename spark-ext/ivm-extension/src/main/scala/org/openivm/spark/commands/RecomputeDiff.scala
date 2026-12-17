@@ -43,6 +43,44 @@ private[commands] object RecomputeDiff {
   def worthwhile(analysisMs: Long, loadMs: Long): Boolean =
     loadMs >= 0L && analysisMs * PlanningPerAnalysis * ProgramPerPlanning > loadMs
 
+  /** The estimate when the choice was the program's analysis, or the measured
+    * compile and run of the program, with the number of changed sources it covered:
+    * `<ms>@<sources>`. One delta term per changed source reads the other sources whole.
+    */
+  val ProgramMsProperty = "openivm.refresh.programMs"
+
+  /** Milliseconds of the last recompute and diff write. */
+  val RecomputeMsProperty = "openivm.refresh.recomputeDiffMs"
+
+  /** Before anything is measured a recompute and diff writes the view's rows and
+    * reads them back: twice the load (14.7 s against a 6.5 s load for
+    * int_engagement_status_transaction in run 50031293788).
+    */
+  val RecomputePerLoad = 2L
+
+  def programCost(ms: Long, sources: Int): String = s"$ms@$sources"
+
+  private def long(properties: Map[String, String], key: String): Option[Long] =
+    properties.get(key).flatMap(v => scala.util.Try(v.toLong).toOption).filter(_ >= 0L)
+
+  /** Whether the recorded costs make the recompute cheaper than the program for
+    * `changedSources` changed sources, without compiling the program. Each choice
+    * records its own cost, so a recompute that turns out dearer hands the next
+    * refresh back to the program.
+    */
+  def measuredChoice(properties: Map[String, String], changedSources: Int): Option[(Long, Long)] =
+    for {
+      recorded <- properties.get(ProgramMsProperty)
+      parts = recorded.split('@')
+      if parts.length == 2
+      programMs     <- scala.util.Try(parts(0).toLong).toOption
+      programInputs <- scala.util.Try(parts(1).toInt).toOption.filter(_ > 0)
+      recompute <- long(properties, RecomputeMsProperty)
+        .orElse(long(properties, LoadMsProperty).map(_ * RecomputePerLoad))
+      program = programMs * changedSources / programInputs
+      if program > recompute
+    } yield program -> recompute
+
   /** Columns the diff can group exactly. Floating-point values group by their bits. */
   def supports(schema: StructType): Boolean = schema.fields.forall(f => CdfNetChangeGrouping.supports(f.dataType))
 

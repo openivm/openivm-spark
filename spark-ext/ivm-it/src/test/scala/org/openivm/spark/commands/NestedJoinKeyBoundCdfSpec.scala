@@ -11,6 +11,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
   */
 class NestedJoinKeyBoundCdfSpec extends IvmParitySpecBase("nested-join-key-bound") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map("spark.openivm.queryLog.enabled" -> "true")
+  override protected def keepCompiledProgram: Boolean        = true
 
   // The fact and the dimension are views themselves, so the refresh reads their earlier versions.
   private def query(holdings: String, trades: String): String =

@@ -7459,7 +7459,8 @@ case class RefreshMaterializedViewCommand(
           )
         }
 
-      def applyBoundedCdf(batches: Seq[CdfChangeBatch], step: String, state: Map[String, String] = Map.empty)(
+      // `state` is read after the write, which may measure it.
+      def applyBoundedCdf(batches: Seq[CdfChangeBatch], step: String, state: => Map[String, String] = Map.empty)(
           write: => Unit
       ): Seq[Row] = {
         beginPinnedGuardBeforeMutation()
@@ -8987,6 +8988,66 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
+      // A join projection may recompute its rows and write only those that differ
+      // from the stored ones (RecomputeDiff) instead of running its program.
+      lazy val recomputeDiffEligible =
+        meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin && canBindCdf &&
+          !filteredBackingCascade && policyChange.isEmpty && propagation.requiresMvCdf &&
+          !propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
+          executionSnapshotPinsByQualified.isEmpty && layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty &&
+          !clocked && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && cdfChangeBatches.nonEmpty &&
+          cdfChangeBatches.size == changeBatches.size && meta.lastVersion >= 0L && targetHasCdf
+      def recomputeDiffPlan(detail: String): Option[(DataFrame, StructType)] = {
+        val target = spark.read.format("delta").load(meta.location).schema
+        val physical =
+          if (target.fieldNames.contains("openivm_left_key"))
+            meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
+          else meta.querySql
+        profile
+          .timeStep("recompute_diff_analysis", detail) {
+            Try(InlineCTE(alwaysInline = true)(analyzeForRepair(physical))).toOption
+          }
+          .filter { plan =>
+            plan.output.map(a => a.name -> a.dataType) == target.fields.toSeq.map(f => f.name -> f.dataType) &&
+            RecomputeDiff.supports(target) && MvDeterminism.varyingExpressions(plan).isEmpty &&
+            !plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+          }
+          .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
+      }
+      def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
+        val prior   = spark.read.format("delta").option("versionAsOf", meta.lastVersion).load(meta.location)
+        val changed = RecomputeDiff.changes(current, prior, target).persist()
+        try {
+          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target)
+          profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
+        } finally changed.unpersist()
+      }
+      // Each choice records its cost: the program's compile and run (or the estimate
+      // that ruled it out), and the recompute's write. With both recorded, the next
+      // refresh takes the cheaper one before compiling anything.
+      val changedSourceCount = cdfChangeBatches.map(_.baseTable).distinct.size
+      val programStartNs     = System.nanoTime()
+      var programEstimateMs  = Option.empty[Long]
+      var recomputeDiffMs    = Option.empty[Long]
+      val measuredRecompute =
+        if (recomputeDiffEligible)
+          RecomputeDiff.measuredChoice(meta.properties, changedSourceCount).flatMap { case (program, recompute) =>
+            recomputeDiffPlan(s"program_ms=$program;recompute_ms=$recompute;sources=$changedSourceCount")
+          }
+        else None
+      if (measuredRecompute.isDefined) {
+        val (current, target) = measuredRecompute.get
+        return applyBoundedCdf(
+          cdfChangeBatches,
+          "recompute_diff_measured",
+          recomputeDiffMs.map(ms => RecomputeDiff.RecomputeMsProperty -> ms.toString).toMap
+        ) {
+          val t0 = System.nanoTime()
+          writeRecomputeDiff(current, target)
+          recomputeDiffMs = Some((System.nanoTime() - t0) / 1000000L)
+        }
+      }
+
       // -----------------------------------------------------------------------
       // Incremental path — recompile, register source temp views, rewrite the
       // openivm-emitted multi-statement program, execute it.
@@ -9662,30 +9723,18 @@ case class RefreshMaterializedViewCommand(
             }
             else None
           lazy val recomputeDiff: Option[(DataFrame, StructType)] =
-            if (
-              meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin && canBindCdf &&
-              !filteredBackingCascade && policyChange.isEmpty && propagation.requiresMvCdf &&
-              !propagation.requiresDmlInterception && executionSnapshotPinsByQualified.isEmpty &&
-              layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && !clocked &&
-              !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && cdfChangeBatches.nonEmpty &&
-              cdfChangeBatches.size == changeBatches.size && meta.lastVersion >= 0L && targetHasCdf
-            )
+            if (recomputeDiffEligible)
               for {
                 loadMs     <- meta.properties.get(RecomputeDiff.LoadMsProperty).flatMap(ms => Try(ms.toLong).toOption)
                 analysisMs <- analyzedDelta.map(_._2)
                 if RecomputeDiff.worthwhile(analysisMs, loadMs)
-                target = spark.read.format("delta").load(meta.location).schema
-                physical =
-                  if (target.fieldNames.contains("openivm_left_key"))
-                    meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
-                  else meta.querySql
-                plan <- profile.timeStep("recompute_diff_analysis", s"analysis_ms=$analysisMs;load_ms=$loadMs") {
-                  Try(InlineCTE(alwaysInline = true)(analyzeForRepair(physical))).toOption
-                }
-                if plan.output.map(a => a.name -> a.dataType) == target.fields.toSeq.map(f => f.name -> f.dataType)
-                if RecomputeDiff.supports(target) && MvDeterminism.varyingExpressions(plan).isEmpty &&
-                  !plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
-              } yield org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target
+                planned <- recomputeDiffPlan(s"analysis_ms=$analysisMs;load_ms=$loadMs")
+              } yield {
+                programEstimateMs = Some(
+                  analysisMs * RecomputeDiff.PlanningPerAnalysis * RecomputeDiff.ProgramPerPlanning
+                )
+                planned
+              }
             else None
 
           try {
@@ -10419,14 +10468,9 @@ case class RefreshMaterializedViewCommand(
               if (atomic.isDefined) profile.appendStep("left_join_keyed_replace", "cascade=cdf", 0L)
             } else if (recomputeDiff.isDefined) {
               val (current, target) = recomputeDiff.get
-              val prior   = spark.read.format("delta").option("versionAsOf", meta.lastVersion).load(meta.location)
-              val changed = RecomputeDiff.changes(current, prior, target).persist()
-              try {
-                val (shrunk, appended) = profile.timeStep("recompute_diff_write") {
-                  RecomputeDiff.write(spark, meta.location, changed, target)
-                }
-                profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
-              } finally changed.unpersist()
+              val t0                = System.nanoTime()
+              profile.timeStep("recompute_diff_write")(writeRecomputeDiff(current, target))
+              recomputeDiffMs = Some((System.nanoTime() - t0) / 1000000L)
               // Downstream views read this view's change feed.
               cascadeProducedChanges = false
             } else if (leadingProjectionDelta.isDefined) {
@@ -12893,6 +12937,23 @@ case class RefreshMaterializedViewCommand(
 
           if (preparedSourceAdvance.nonEmpty)
             RefreshFailureInjection.maybeFailSourceVersionAdvanceBeforeCommit(spark)
+
+          if (recomputeDiffEligible) {
+            val programMs = programEstimateMs.getOrElse((System.nanoTime() - programStartNs) / 1000000L)
+            val updated = refreshProperties +
+              (RecomputeDiff.ProgramMsProperty -> RecomputeDiff.programCost(programMs, changedSourceCount)) ++
+              recomputeDiffMs.map(ms => RecomputeDiff.RecomputeMsProperty -> ms.toString)
+            try {
+              MvCatalog.updateProperties(spark, name, updated)
+              refreshProperties = updated
+            } catch {
+              case NonFatal(t) =>
+                logWarning(
+                  s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_cost_property_update_failed: " +
+                    s"${t.getClass.getName}: ${t.getMessage}"
+                )
+            }
+          }
 
           profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
             RefreshPerf.timePhase(refreshId, viewLabel, "post_cleanup") {

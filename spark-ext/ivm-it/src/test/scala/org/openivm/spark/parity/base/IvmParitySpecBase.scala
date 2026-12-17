@@ -159,8 +159,17 @@ abstract class IvmParitySpecBase(val specSlug: String) extends AnyFunSpec with M
     }
   }
 
-  protected def refreshMv(name: String): Unit =
+  /** Suites that assert which program a join projection runs keep its compiled
+    * program: [[refreshMv]] records the view's initial load as too costly to
+    * ever recompute instead (see `RecomputeDiff`). Tiny test tables load in
+    * milliseconds, so the program's fixed cost would otherwise trade it away.
+    */
+  protected def keepCompiledProgram: Boolean = compiledProgramOnly
+
+  protected def refreshMv(name: String): Unit = {
+    if (keepCompiledProgram) IvmParitySpecBase.keepCompiledProgram(spark, name)
     spark.sql(s"REFRESH MATERIALIZED VIEW $name").collect()
+  }
 
   protected def mvDataLocation(name: String): String = {
     val id   = spark.sessionState.sqlParser.parseTableIdentifier(name)
@@ -248,6 +257,18 @@ object IvmParitySpecBase {
     "maxByStoredWinners",
     "reusePositiveProjection"
   ).map(name => s"spark.openivm.refresh.$name.enabled" -> "false").toMap
+
+  /** `RecomputeDiff.LoadMsProperty`: a load this long never makes a recompute cheaper. */
+  private val LoadMsProperty = "openivm.create.loadMs"
+  private val PinnedLoadMs   = (Long.MaxValue / 8).toString
+
+  def keepCompiledProgram(spark: SparkSession, view: String): Unit =
+    MvCatalog
+      .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view))
+      .filterNot(_.properties.get(LoadMsProperty).contains(PinnedLoadMs))
+      .foreach(meta =>
+        MvCatalog.upsert(spark, meta.copy(properties = meta.properties + (LoadMsProperty -> PinnedLoadMs)))
+      )
 
   /** Inject `delta.enableChangeDataFeed = true` into every
     * `CREATE TABLE … USING DELTA` statement when `cdfTblProps` is

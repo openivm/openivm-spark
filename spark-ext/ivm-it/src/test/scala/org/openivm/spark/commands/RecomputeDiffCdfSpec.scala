@@ -116,6 +116,47 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     RecomputeDiff.worthwhile(analysisMs = 1500L, loadMs = -1L) shouldBe false
   }
 
+  it("takes the path whose recorded cost is lower, without compiling the program for the recompute") {
+    setUp("m", "star_measured")
+    setLoadMs("star_measured", Long.MaxValue / 8)
+    def properties = MvCatalog.lookup(spark, id("star_measured")).get.properties
+    def setProperties(values: (String, String)*): Unit = {
+      val stored = MvCatalog.lookup(spark, id("star_measured")).get
+      MvCatalog.upsert(spark, stored.copy(properties = stored.properties ++ values))
+    }
+    def count(step: String) = steps("star_measured").count(_ == step)
+
+    // The program runs and records its cost with the number of changed sources.
+    change("m")
+    refreshMv("star_measured")
+    assertMvCorrect("star_measured", query("m", "_raw"))
+    properties(RecomputeDiff.ProgramMsProperty) should fullyMatch regex "\\d+@5"
+    count("generate_refresh_sql.compile") shouldBe 1
+
+    // A program that cost more than twice the load: recompute without compiling.
+    setProperties(RecomputeDiff.ProgramMsProperty -> "50000@5", RecomputeDiff.LoadMsProperty -> "1000")
+    sql("INSERT INTO m_events_raw VALUES (3, 2, 4D), (3, 2, 4D)")
+    sql("UPDATE m_accounts_raw SET offer = 'o9' WHERE account_id = 1")
+    sources.foreach { case (name, _) => refreshMv(s"m_$name") }
+    refreshMv("star_measured")
+    assertMvCorrect("star_measured", query("m", "_raw"))
+    count("recompute_diff_measured") shouldBe 1
+    count("generate_refresh_sql.compile") shouldBe 1
+    properties.get(RecomputeDiff.RecomputeMsProperty).map(_.toLong) should not be empty
+    properties(RecomputeDiff.ProgramMsProperty) shouldBe "50000@5"
+
+    // Only the events changed this time: a fifth of the recorded program.
+    // A recompute that cost more hands the refresh back to the program.
+    setProperties(RecomputeDiff.RecomputeMsProperty -> "20000")
+    sql("DELETE FROM m_events_raw WHERE units = 4D")
+    refreshMv("m_events")
+    refreshMv("star_measured")
+    assertMvCorrect("star_measured", query("m", "_raw"))
+    count("recompute_diff_measured") shouldBe 1
+    count("generate_refresh_sql.compile") shouldBe 2
+    properties(RecomputeDiff.ProgramMsProperty) should fullyMatch regex "\\d+@1"
+  }
+
   it("keeps the compiled program when the load costs more than planning it") {
     setUp("k", "star_kept")
     setLoadMs("star_kept", Long.MaxValue / 8)
