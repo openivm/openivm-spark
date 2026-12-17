@@ -8727,8 +8727,18 @@ case class RefreshMaterializedViewCommand(
               // The lineage proof admits only lossless key types. The same hash on
               // both sides also bounds a mixed tuple. Prefer an existing date slice.
               if (grid.isDefined) hashedKeyPredicate(keys, keepDistinct = true)
-              else if (keyedFeed && !unionRank && !fields.exists(_.dataType == DateType))
-                hashedKeyPredicate(keys).orElse {
+              else if (keyedFeed && !unionRank && !fields.exists(_.dataType == DateType)) {
+                val parent = for {
+                  _      <- shared
+                  batch  <- cdfChangeBatches.headOption
+                  source <- resolvedCdf.get(batch.baseTable)
+                  groups <- SharedProjectionUnion.replacementGroups(keys, batch, source)
+                  filter <- hashedKeyPredicate(groups, keepDistinct = true)
+                } yield {
+                  profile.appendStep("union_projection_parent_groups", s"columns=${groups.columns.length}", 0L)
+                  filter
+                }
+                parent.orElse(hashedKeyPredicate(keys)).orElse {
                   // If the row keys exceed the local budget, a projection onto
                   // all physical partition columns can still be small. Replace
                   // that same superset on both sides, including unchanged siblings.
@@ -8743,7 +8753,7 @@ case class RefreshMaterializedViewCommand(
                     }
                   }
                 }
-              else if (unionRank && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
+              } else if (unionRank && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
               else
                 fields.find(_.dataType == DateType).flatMap { day =>
                   // Projecting a proved repair key onto the date gives a superset.
