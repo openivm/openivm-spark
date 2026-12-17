@@ -4,7 +4,7 @@ import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageCompleted}
 import org.apache.spark.sql.execution.SparkPlanInfo
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -43,6 +43,14 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
 
   private def guarded(view: String) =
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  private def metadata(view: String) =
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+
+  private def state(view: String) = {
+    val meta = metadata(view)
+    (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+  }
 
   // Count the actual grouped result before any final key filter, not the rows written by MERGE.
   private def refresh(view: String, body: String, expectedGroups: Long, stable: String): Unit = {
@@ -121,7 +129,7 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     val view = "sg_summary"
     val body = query("sg_items")
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
-    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    val meta = metadata(view)
     meta.refreshTypeName shouldBe "GROUP_RECOMPUTE"
     meta.usesBackingDataTable shouldBe true
     spark.table(view).columns.toSeq shouldBe spark.sql(body).columns.toSeq
@@ -159,14 +167,24 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     seed("sg_lost", "sg_lost")
     val view = "sg_incomplete"
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS ${query("sg_lost")}")
-    def meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    val meta = metadata(view)
     MvCatalog.upsert(spark, meta.copy(properties = meta.properties - CdfCreateSnapshots.Property))
-    def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
-    val before = state
+    val before = state(view)
     sql("DELETE FROM sg_lost_codes WHERE label=' K1 '")
     val error = intercept[IllegalArgumentException](guarded(view))
     error.getMessage should include("recorded cut")
-    state shouldBe before
+    state(view) shouldBe before
+  }
+
+  it("refuses an unanchored lookup rather than rediscovering groups by a whole-result diff") {
+    seed("sg_unbound", "sg_unbound")
+    val view = "sg_unanchored"
+    val body = query("sg_unbound").replace("f.code=c.k", "f.code>c.k")
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    val before = state(view)
+    sql("INSERT INTO sg_unbound_codes VALUES ('k0a')")
+    intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("equality anchor")
+    state(view) shouldBe before
   }
 
   it("allows opt-in repair for a verified overwrite but not for a change feed gap") {
@@ -181,13 +199,48 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
       reset.getAs[String]("outcome") shouldBe "correctness_repair_executed"
       reset.getAs[String]("reason") shouldBe "strict_repair:source_replaced"
       assertMvCorrect(view, body)
-      val before = mvDataVersion(view)
+      val before = state(view)
       sql("ALTER TABLE sg_gap_codes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
       sql("UPDATE sg_gap_codes SET label='k2'")
       sql("ALTER TABLE sg_gap_codes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
       intercept[IllegalStateException](guarded(view)).getMessage should include("INCREMENTAL STRICT")
-      mvDataVersion(view) shouldBe before
+      state(view) shouldBe before
     } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
+  }
+
+  it("rejects an ahead watermark before either a quiet exit or an opt-in grouped repair") {
+    restartSpark(
+      extraSparkConf ++ Map(
+        FeatureGate.CatalogBackendKey                               -> "delta",
+        "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true",
+        FeatureGate.NoopFastExitEnabledKey                          -> "true"
+      )
+    )
+    seed("sg_lookup", "sg_offsets")
+    sql(s"CREATE MATERIALIZED VIEW sg_offsets_codes $strict AS SELECT label FROM sg_lookup_codes")
+    val body = query("sg_offsets")
+    val view = "sg_cursor"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    val source = metadata(view).sourceTables.find(_.endsWith(".sg_offsets")).get
+    sql("INSERT INTO sg_offsets VALUES ('2026-01-01','east','order','k1',true,2,'a')")
+    CdfWatermarkCatalog.put(spark, view, source, DeltaTableVersion.requireLatest(spark, source))
+    val before = state(view)
+    def reject(): Unit = {
+      intercept[IllegalArgumentException](guarded(view)).getMessage should include("watermark")
+      state(view) shouldBe before
+    }
+    reject()
+    sql("INSERT INTO sg_offsets VALUES ('2026-01-01','east','order','k2',true,3,'b')")
+    reject()
+    CdfWatermarkCatalog.removeSources(spark, view, Seq(source))
+    refresh(view, body, 2L, "code IS NULL OR code NOT IN ('k1','k2')")
+    val version = mvDataVersion(view)
+    sql("ALTER TABLE sg_offsets SET TBLPROPERTIES ('sg.marker'='valid')")
+    guarded(view).getAs[String]("outcome") shouldBe "noop_fast_exit"
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+    mvDataVersion(view) shouldBe version
+    sql("INSERT INTO sg_offsets VALUES ('2026-01-01','east','order','k1',true,4,'c')")
+    refresh(view, body, 1L, "NOT(code <=> 'k1')")
   }
 
   it("scopes the opt-in joined repair before aggregation even beyond the date literal limit") {
