@@ -83,7 +83,7 @@ private[commands] object CalendarRanking extends PredicateHelper {
       // An update can replace a winner without changing the multiplicity
       // of its key. Keep both images until after extracting the key set.
       val affected = changes.flatten.reduce(_ union _).drop(DistinctPresence.SignColumn).distinct()
-      val current  = input.pinned.bind(input.spark, frozen, (_, _) => ())
+      val current  = input.pinned.bind(input.spark, frozen, (_, _) => (), pinSmallInputs = true)
       WindowActiveKeys.scopedPlan(current, affected.queryExecution.analyzed, names).map { scoped =>
         Update(
           reason,

@@ -97,14 +97,17 @@ private[spark] object CdfCreateSnapshots {
         spark: SparkSession,
         plan: LogicalPlan,
         onSource: (LogicalPlan, Source) => Unit,
-        resolved: Map[String, DataFrame] = Map.empty
+        resolved: Map[String, DataFrame] = Map.empty,
+        pinSmallInputs: Boolean = false
     ): LogicalPlan = {
+      val local = pinSmallInputs && spark.sparkContext.isLocal
       val bindFiles = resolved.nonEmpty && FeatureGate.windowSnapshotCacheEnabled(spark) &&
         plan.exists(_.isInstanceOf[Window])
       val raws = sources.map { source =>
         val raw = retained.get(source.name).map(_()).getOrElse {
           val reader = readSnapshot(spark, source)
-          if (bindFiles && resolved.contains(source.name)) LockedDeltaScan.pinned(reader, source.version) else reader
+          if (local || (bindFiles && resolved.contains(source.name))) LockedDeltaScan.pinned(reader, source.version)
+          else reader
         }
         source.name -> raw
       }.toMap
