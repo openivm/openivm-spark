@@ -8,6 +8,36 @@ abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("pro
 
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
 
+  it("publishes both signs when a lookup behind a CTE acquires and loses its first match") {
+    sql("CREATE TABLE psc_lines (id INT, rev INT, dept INT) USING DELTA")
+    sql("CREATE TABLE psc_depts (dept INT, tag STRING) USING DELTA")
+    sql("CREATE TABLE psc_ratings (id INT, rev INT, score INT) USING DELTA")
+    sql("CREATE TABLE psc_notes (id INT, rev INT, note STRING) USING DELTA")
+    sql("INSERT INTO psc_lines VALUES (1,1,9),(1,1,9),(2,1,9),(3,NULL,8)")
+    sql("INSERT INTO psc_depts VALUES (9,'n'),(9,'n'),(8,NULL)")
+    sql("INSERT INTO psc_ratings VALUES (1,1,3),(2,1,4)")
+    sql("INSERT INTO psc_notes VALUES (2,1,'stable'),(3,NULL,'no')")
+    val body = """WITH tags AS (SELECT DISTINCT dept, tag FROM psc_depts WHERE tag IS NOT NULL),
+                 |notes AS (SELECT id, rev, note FROM psc_notes)
+                 |SELECT f.id, f.rev, d.tag, CASE WHEN r.score > 3 THEN 1 ELSE 0 END AS rated, n.note
+                 |FROM psc_lines f LEFT JOIN tags d ON f.dept=d.dept
+                 |LEFT JOIN psc_ratings r ON f.id=r.id AND f.rev=r.rev
+                 |LEFT JOIN notes n ON f.id=n.id AND f.rev=n.rev""".stripMargin
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW psc_enriched $policy AS $body")
+    sql(s"CREATE MATERIALIZED VIEW psc_copy $policy AS SELECT id, note FROM psc_enriched")
+    def check(): Unit = {
+      refreshMv("psc_enriched")
+      refreshMv("psc_copy")
+      assertMvCorrect("psc_enriched", body)
+      assertMvCorrect("psc_copy", s"SELECT id, note FROM ($body) q")
+    }
+    sql("INSERT INTO psc_notes VALUES (1,1,'late')")
+    check()
+    sql("DELETE FROM psc_notes WHERE id=1")
+    check()
+  }
+
   it("replaces affected projection rows before publishing the signed cascade") {
     sql("CREATE DATABASE psc_views")
     sql("CREATE TABLE psc_facts (id INT, dim_id INT, amount INT) USING DELTA")

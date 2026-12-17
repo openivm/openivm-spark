@@ -8614,8 +8614,9 @@ case class RefreshMaterializedViewCommand(
         nullableInputs(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
       }
       lazy val leftJoinKeysEnabled = spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false)
+      // Explicit key planners already rebuild affected bags instead of appending the probe.
       lazy val strictLookup =
-        strictCdf && requireCommittedCut && batchTouchesOuterNullableSource && !leftJoinKeysEnabled
+        requireCommittedCut && batchTouchesOuterNullableSource && !leftJoinKeysEnabled
 
       def applyScopedKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
         val kind = WindowPartitionKeys.kind(meta.refreshType)
@@ -10159,9 +10160,14 @@ case class RefreshMaterializedViewCommand(
                           )
                           .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                       repair(publicRepair, physicalProjection = false).orElse {
+                        // The compiler can normalize RIGHT to LEFT and expose its repair key
+                        // only in the physical projection. Staged consumers still need both signs.
                         if (
-                          isCdf && source.lineage.nonEmpty &&
-                          spark.sparkContext.getConf.getBoolean(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled, false)
+                          source.lineage.nonEmpty && (signedLookupCascade ||
+                            (isCdf && spark.sparkContext.getConf.getBoolean(
+                              NestedLeftJoinAffectedKeys.PhysicalKeysEnabled,
+                              false
+                            )))
                         )
                           meta.properties
                             .get(SparkExpressionPrepass.RestoredInitialLoadProperty)

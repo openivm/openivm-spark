@@ -21,19 +21,19 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
     */
   def nullableSources(spark: SparkSession, analyzed: LogicalPlan, sources: Seq[String]): Set[String] = {
     val all      = sources.toSet
-    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return all)
-    def visit(node: LogicalPlan, nullable: Boolean): Set[String] = sourceOf(node) match {
-      case Some(source)                                                    => if (nullable) Set(source) else Set.empty
-      case None if node.expressions.exists(SubqueryExpression.hasSubquery) => all
-      case None =>
-        node match {
-          case Join(left, right, LeftOuter, _, _)          => visit(left, nullable) ++ visit(right, nullable = true)
-          case Join(_, _, RightOuter | FullOuter, _, _)    => all
-          case other if nullable && other.children.isEmpty => all
-          case other                                       => other.children.iterator.flatMap(visit(_, nullable)).toSet
-        }
+    val sourceOf = WindowRefreshSources.resolve(spark, sources)
+    def inputs(node: LogicalPlan): Set[String] = sourceOf.flatMap(_(node)) match {
+      case Some(source)                                                                             => Set(source)
+      case None if node.children.isEmpty || node.expressions.exists(SubqueryExpression.hasSubquery) => all
+      case None => node.children.iterator.flatMap(inputs).toSet
     }
-    visit(InlineCTE(alwaysInline = true)(analyzed), nullable = false)
+    InlineCTE(alwaysInline = true)(analyzed)
+      .collectWithSubqueries {
+        case Join(_, right, LeftOuter, _, _)          => inputs(right)
+        case Join(_, _, RightOuter | FullOuter, _, _) => all
+      }
+      .flatten
+      .toSet
   }
 
   /** A left-deep chain of lookups independent of one another can change only
