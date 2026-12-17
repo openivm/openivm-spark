@@ -108,6 +108,14 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     appended should (be > 0L and be < sql("SELECT count(*) FROM star_rows").head().getLong(0))
   }
 
+  it("counts running the program as well as planning it") {
+    // int_customer_status_transaction on SF100: analysis under 2.5 s, a 10.2 s load, an 87 s program.
+    RecomputeDiff.worthwhile(analysisMs = 1500L, loadMs = 10153L) shouldBe true
+    // TPC-DI gold.fact_market_history: 42 ms of analysis against a 214 s load.
+    RecomputeDiff.worthwhile(analysisMs = 42L, loadMs = 214000L) shouldBe false
+    RecomputeDiff.worthwhile(analysisMs = 1500L, loadMs = -1L) shouldBe false
+  }
+
   it("keeps the compiled program when the load costs more than planning it") {
     setUp("k", "star_kept")
     setLoadMs("star_kept", Long.MaxValue / 8)

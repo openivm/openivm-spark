@@ -17,8 +17,9 @@ import org.apache.spark.sql.types.{DoubleType, FloatType, StructType}
   * The choice is measured. CREATE records how long the initial load took
   * (the whole query, written in full). A refresh first analyzes the compiled
   * delta SQL; Spark's optimizer and physical planning of that SQL take several
-  * times its analysis. When that planning alone already exceeds the initial
-  * load, the recomputation is cheaper and the program is not run.
+  * times its analysis, and running the planned delta terms and their merges
+  * takes at least as long again. When that estimate exceeds the initial load,
+  * the recomputation is cheaper and the program is not run.
   */
 private[commands] object RecomputeDiff {
 
@@ -26,12 +27,21 @@ private[commands] object RecomputeDiff {
   val LoadMsProperty = "openivm.create.loadMs"
 
   /** Optimizer and physical planning of the compiled delta SQL relative to its analysis:
-    * 4.0-5.1 times on the IVM-DS SF100 star views (ivm-bench run 49993776405).
+    * 4.0-5.1 times on the IVM-DS SF100 star views (ivm-bench run 49993776405), 6 times
+    * for int_customer_status_transaction (run 50031293788: analysis at most 2.5 s,
+    * caching the planned delta 15.3 s).
     */
   val PlanningPerAnalysis = 4L
 
+  /** The whole program relative to planning it: running it takes at least as long
+    * again. In run 50031293788 int_customer_status_transaction planned its delta in
+    * 15.3 s, then spent 18.7 s computing it and 47 s in its two MERGEs: 87 s
+    * against a 10 s load.
+    */
+  val ProgramPerPlanning = 2L
+
   def worthwhile(analysisMs: Long, loadMs: Long): Boolean =
-    loadMs >= 0L && analysisMs * PlanningPerAnalysis > loadMs
+    loadMs >= 0L && analysisMs * PlanningPerAnalysis * ProgramPerPlanning > loadMs
 
   /** Columns the diff can group exactly. Floating-point values group by their bits. */
   def supports(schema: StructType): Boolean = schema.fields.forall(f => CdfNetChangeGrouping.supports(f.dataType))
