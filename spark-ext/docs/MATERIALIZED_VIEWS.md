@@ -45,6 +45,13 @@ only the selected output bags. Composite and large key sets stay distributed.
 Replacement preserves every copy in a changed output key. Its Delta feed can
 contain cancelling delete/insert pairs within that key; consumers apply the
 signed change, not a distinct set of values.
+
+Only a clock-independent, constant calendar is fixed. For a generated calendar
+with changing bounds, Spark compares the referenced endpoints or generated
+dates at both source cuts. A projected global `ROW_NUMBER` above scoped groups
+can also shift later rows. Spark numbers that suffix using retained rows and
+the repaired groups, without reevaluating the earlier partitions.
+
 An unprovable scope fails before the target or its consumption cursors change.
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
