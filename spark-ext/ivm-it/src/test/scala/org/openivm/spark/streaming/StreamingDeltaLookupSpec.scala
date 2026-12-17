@@ -120,6 +120,69 @@ class StreamingDeltaLookupSpec extends AnyFunSpec with StreamingSqlTestSupport {
     stopStreamingSql(target)
   }
 
+  it("advances the lookup cursor without empty segments and replays the same native batch before a late append") {
+    val events = "strlookup_cursor_events"
+    val labels = "strlookup_cursor_labels"
+    val target = "strlookup_cursor_out"
+    val owner  = RetainedDeltaRows.streamOwner(StreamingTableMetadata.canonicalIdentity(spark, Seq(target)))
+    createDeltaSource(events, "n INT, id INT")
+    createDeltaSource(labels, "id INT, label STRING")
+    insertRows(labels, "(1, 'base')")
+    insertRows(events, "(0, 1)")
+    val sql =
+      s"""CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS
+         |SELECT e.n, d.label FROM STREAM($events) e LEFT JOIN $labels $retained d ON e.id=d.id""".stripMargin
+    val first   = createStreamingSqlToCompletion(sql).status
+    val file    = lookupCut(target)
+    val fs      = file.getFileSystem(spark.sessionState.newHadoopConf())
+    def pointer = StreamingTableMetadata.readText(fs, file).split("\n", -1).toVector
+    def batch(values: String): Unit = {
+      insertRows(events, values)
+      createStreamingSqlToCompletion(sql).status.queryId shouldBe first.queryId
+    }
+    val initial = pointer
+    initial.length shouldBe 7
+    val original = segments(owner)
+    Seq(
+      s"UPDATE $labels SET label='skipped' WHERE id=1",
+      s"ALTER TABLE $labels SET TBLPROPERTIES ('description'='maintenance')"
+    ).zipWithIndex.foreach { case (change, i) =>
+      spark.sql(change).collect()
+      batch(s"(${i + 1}, 1)")
+      segments(owner) shouldBe original
+      val cut = pointer
+      cut.slice(3, 6) shouldBe initial.slice(3, 6)
+      cut(6).toLong shouldBe sourceVersion(labels)
+      cut.last shouldBe StreamingTableDefinition.sha256(cut.init.mkString("\n"))
+    }
+
+    // Model interruption after the next lookup cut was published, before the sink committed.
+    val cut = pointer
+    def replace(body: String): String = {
+      val text = s"$body\n${StreamingTableDefinition.sha256(body)}"
+      StreamingTableMetadata.writeReplacingAtomically(spark, file, text.getBytes(StandardCharsets.UTF_8))
+      text
+    }
+    replace(cut.init.updated(6, (sourceVersion(labels) + 1L).toString).mkString("\n"))
+    intercept[Exception](createStreamingSql(sql)).getMessage should include("Invalid retained lookup version")
+    val body  = cut.init.updated(2, (cut(2).toLong + 1L).toString).mkString("\n")
+    val saved = replace(body)
+    OpenIvmRocksDBRegistry.close(RetainedDeltaRows.statePath(spark, owner))
+    insertRows(labels, "(2, 'late')")
+    batch("(3, 2)")
+    StreamingTableMetadata.readText(fs, file) shouldBe saved
+    batch("(4, 2)")
+    segments(owner).size shouldBe 2
+    pointer(4).toLong shouldBe sourceVersion(labels)
+    spark.sql(s"INSERT OVERWRITE TABLE $labels SELECT 0, 'empty' WHERE false").collect()
+    batch("(5, 1), (6, 2)")
+    (segments(owner) intersect original) shouldBe empty
+    assertBagEqual(
+      target,
+      "SELECT * FROM VALUES (0,'base'), (1,'base'), (2,'base'), (3,NULL), (4,'late'), (5,NULL), (6,NULL)"
+    )
+  }
+
   it("reclaims failed lookup backups on retry without losing the prior chain or a sibling lookup") {
     val events     = "strlookup_fault_events"
     val left       = "strlookup_fault_left"

@@ -87,7 +87,7 @@ private[streaming] object StreamingDeltaLookup {
     }
   }
 
-  private final case class Cut(query: String, batch: Long, head: Head)
+  private final case class Cut(query: String, batch: Long, head: Head, consumed: Long)
 
   /** Publish an immutable RocksDB chain before the batch can write its sink. A retry of the
     * same native query/batch must read the same head even when more lookup rows have arrived.
@@ -118,7 +118,7 @@ private[streaming] object StreamingDeltaLookup {
       approved.verifyRetention(spark, target)
       OpenIvmStateSync.maybeRestore(spark)
       recover(lookup.initialVersion, allowMissing = true).getOrElse {
-        val cut = Cut("", -1L, append(lookup.snapshotAt(base), base, None))
+        val cut = Cut("", -1L, append(lookup.snapshotAt(base), base, None), base)
         publish(None, cut)
         cut
       }
@@ -137,7 +137,7 @@ private[streaming] object StreamingDeltaLookup {
             )
         }
       durable.foreach { cut =>
-        if (cut.head.version < base || cut.head.version > through)
+        if (cut.head.version < base || cut.head.version > cut.consumed || cut.consumed > through)
           StreamingTableErrors.invalid(s"Invalid retained lookup version for ${lookup.path}")
         RetainedDeltaRows.verify(spark, view, cut.head, identity)
       }
@@ -177,15 +177,21 @@ private[streaming] object StreamingDeltaLookup {
     }
 
     private def encode(cut: Cut): Array[Byte] = {
-      val body = s"$identity\n${cut.query}\n${cut.batch}\n${cut.head.id}\n${cut.head.version}\n${cut.head.digest}"
+      // Preserve the original checkpoint when the retained head is also the consumed version.
+      val head = s"$identity\n${cut.query}\n${cut.batch}\n${cut.head.id}\n${cut.head.version}\n${cut.head.digest}"
+      val body = if (cut.consumed == cut.head.version) head else s"$head\n${cut.consumed}"
       s"$body\n${sha256(body)}".getBytes(StandardCharsets.UTF_8)
     }
 
     private def decode(text: String): Cut = text.split("\n", -1) match {
-      case Array(`identity`, query, batch, id, version, digest, hash)
-          if hash == sha256(text.take(text.lastIndexOf('\n'))) && digest.matches("[0-9a-f]{64}") =>
-        val cut = Cut(query, batch.toLong, Head(id, version.toLong, digest))
+      case Array(`identity`, query, batch, id, version, digest, tail @ _*)
+          if (tail.size == 1 || tail.size == 2) && tail.last == sha256(text.take(text.lastIndexOf('\n'))) &&
+            digest.matches("[0-9a-f]{64}") =>
+        val head     = Head(id, version.toLong, digest)
+        val consumed = if (tail.size == 1) head.version else tail.head.toLong
+        val cut      = Cut(query, batch.toLong, head, consumed)
         require(cut.batch >= -1L && (cut.query.isEmpty == (cut.batch == -1L)), "Invalid retained lookup batch")
+        require(tail.size == 1 || (cut.batch >= 0L && consumed > head.version), "Invalid retained lookup cursor")
         cut
       case _ => StreamingTableErrors.invalid(s"Invalid retained lookup checkpoint for ${lookup.path}")
     }
@@ -202,23 +208,26 @@ private[streaming] object StreamingDeltaLookup {
       val batch = Option(context.getLocalProperty("streaming.sql.batchId"))
         .map(_.toLong)
         .getOrElse(StreamingTableErrors.invalid("Missing native lookup batch ID"))
-      if ((current.query.nonEmpty && query != current.query) || batch < current.batch || end < current.head.version)
+      if ((current.query.nonEmpty && query != current.query) || batch < current.batch || end < current.consumed)
         StreamingTableErrors.invalid(s"Cannot rewind a retained Delta lookup for ${lookup.path}")
       if (batch > current.batch) {
         var superseded = Option.empty[Head]
         val head =
-          if (end == current.head.version) current.head
+          if (end == current.consumed) current.head
           else {
             val changes = StreamingRawDelta.changes(
               log,
               lookup.tableId,
-              current.head.version,
+              current.consumed,
               end,
               lookup.policy,
               allowReset = true
             )
-            val accepted = StreamingRawDelta.inserts(changes.read(spark)).select(lookup.fields: _*)
+            lazy val accepted = StreamingRawDelta.inserts(changes.read(spark)).select(lookup.fields: _*)
             changes.overwrites.lastOption match {
+              case None if changes.accepted.isEmpty =>
+                approved.verifyRetention(spark, target)
+                current.head
               case None => append(accepted, end, Some(current.head))
               case Some(reset) =>
                 val baseline = lookup.snapshotAt(reset.version)
@@ -226,7 +235,7 @@ private[streaming] object StreamingDeltaLookup {
                 append(baseline.unionByName(accepted), end, None)
             }
           }
-        val next = Cut(query, batch, head)
+        val next = Cut(query, batch, head, end)
         publish(Some(current), next, superseded)
         current = next
       }
