@@ -1,5 +1,10 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.expressions.{Alias, Literal}
+import org.apache.spark.sql.catalyst.plans.logical.Project
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.types.DoubleType
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projection-append") with CdfMode {
@@ -126,6 +131,81 @@ class DirectCdfProjectionAppendSpec extends IvmParitySpecBase("direct-cdf-projec
     val checkedId    = checked.head.getAs[String]("refresh_id")
     val checkedSteps = steps.filter(_.getAs[String]("refresh_id") == checkedId).map(_.getAs[String]("step_name"))
     checkedSteps should not contain "cdf_commit_classify"
+  }
+
+  it("shares only identical checked UNION copies and preserves nullable bag rows") {
+    val source    = "union_shared_source"
+    val other     = "union_shared_other"
+    val unchanged = "union_shared_unchanged"
+    val target    = "union_shared_target"
+    val consumer  = "union_shared_consumer"
+    for (name <- Seq(source, other, unchanged)) {
+      sql(s"CREATE TABLE $name (`Quoted_Payload` STRING, id BIGINT) USING DELTA")
+      sql(s"INSERT INTO $name VALUES ('initial', 0), (NULL, NULL)")
+    }
+    val first = s"SELECT id, `Quoted_Payload` AS payload FROM $source WHERE id IS NULL OR id >= 0"
+    val query = s"""$first
+      |UNION ALL SELECT id, `Quoted_Payload` AS payload FROM $other
+      |UNION ALL $first
+      |UNION ALL SELECT id, `Quoted_Payload` AS payload FROM $source WHERE id > 7
+      |UNION ALL SELECT id, `Quoted_Payload` AS payload FROM $unchanged""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $target REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"CREATE MATERIALIZED VIEW $consumer REFRESH POLICY INCREMENTAL STRICT AS SELECT payload, id FROM $target")
+    sql(s"INSERT INTO $source VALUES (NULL, NULL), ('new', 8), ('new', 8)")
+    sql(s"INSERT INTO $other VALUES ('other', 3)")
+
+    def refreshBoth(): Unit = {
+      refreshMv(target)
+      refreshMv(consumer)
+      assertMvCorrect(target, query)
+      assertMvCorrect(consumer, s"SELECT payload, id FROM ($query)")
+    }
+    refreshBoth()
+    sql(s"DELETE FROM $source WHERE id = 8")
+    refreshBoth()
+
+    val steps  = sql("SHOW OPENIVM REFRESH PROFILE").collect().filter(_.getAs[String]("view_name").endsWith(target))
+    val shared = steps.filter(_.getAs[String]("step_name") == "direct_cdf_union_shared_scans")
+    shared should have size 1
+    steps
+      .filter(_.getAs[String]("refresh_id") == shared.head.getAs[String]("refresh_id"))
+      .map(_.getAs[String]("step_name")) should contain("direct_cdf_union_append")
+  }
+
+  it("does not collapse native projections with floating literals that may encode different bits") {
+    val table = "union_shared_bits"
+    sql(s"CREATE TABLE $table (id BIGINT) USING DELTA")
+    sql(s"INSERT INTO $table VALUES (1), (1)")
+    val path = sql(s"DESCRIBE DETAIL $table").head().getAs[String]("location")
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", 1)
+      .option("endingVersion", 1)
+      .load(path)
+      .select("id")
+
+    def projected(bits: Long): DataFrame = {
+      val child = feed.queryExecution.analyzed
+      val value = Alias(Literal.create(java.lang.Double.longBitsToDouble(bits), DoubleType), "value")()
+      StreamingDatasetAccess.ofRows(spark, Project(child.output :+ value, child))
+    }
+    def payloads(rows: DataFrame): Seq[Long] =
+      rows.queryExecution.executedPlan
+        .executeCollect()
+        .map(row => java.lang.Double.doubleToRawLongBits(row.getDouble(1)))
+        .toSeq
+        .sorted
+
+    val pairs = Seq(0L -> Long.MinValue, 0x7ff8000000000001L -> 0x7ff8000000000002L)
+    for ((a, b) <- pairs) {
+      val left  = projected(a)
+      val right = projected(b)
+      val rows  = left.union(right)
+      SharedProjectionUnion.shareCheckedCdfCopies(rows, Seq(feed)) shouldBe None
+      payloads(rows) shouldBe (payloads(left) ++ payloads(right)).sorted
+      if (a == 0L) payloads(rows) shouldBe Seq(b, b, a, a)
+    }
   }
 
 }

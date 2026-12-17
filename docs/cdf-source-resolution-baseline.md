@@ -75,3 +75,7 @@ The neutral fixtures verified direct routing, duplicate-sensitive parity, later 
 and independent missing-file detection. The filesystem meter counts covered opens, not physical
 disk or cloud reads. This draft contains evidence only; it changes no Spark behavior. **SF100: N/A.**
 No candidate qualified for a timed comparison; this is not a measured SF100 loss.
+
+### Separate synthetic control: exact repeated CDF arms
+
+Sharing a native Delta scan between identical, checked, bounded `UNION ALL` arms preserves row multiplicity while avoiding redundant opens. With the existing checked CDF UNION option enabled on generated Delta inputs, the median paired refresh-time reductions across the two independent JVM orderings were 22.5% and 26.8% on Spark 3.5.1, and 28.2% and 26.4% on Spark 4.1.0. The repeated shape halved covered native commit and data opens; the distinct-source and unequal-filter controls left those counts unchanged. These results apply to the synthetic repeated-arm shape only; SF100 performance remains unmeasured.
