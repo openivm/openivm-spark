@@ -60,6 +60,14 @@ between groups. This bounds aggregation by the affected keys, not the number
 of rows Delta may scan or copy when it rewrites a file. A change-feed cursor
 ahead of the view's committed cut is rejected even on a quiet refresh.
 
+For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
+withdraws a NULL-extended row even if the compiler's key probe contains only
+inserts. Spark resolves the optional inputs from the analyzed query, including
+qualified names, aliases and CTEs. The default STRICT CDF repair follows both
+change images to the preserved keys, compares the affected bags and replaces
+only changed keys. Losing the last match restores the NULL-extended copies.
+An unprovable input cut is rejected, not reported as an append or a quiet exit.
+
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
 this for every commit up to a newer snapshot, refresh can read that
@@ -122,8 +130,8 @@ plans and unproved state lag fail instead of advancing the cursor.
 ### Opt-in STRICT correctness repair
 
 This legacy option does not apply to relation-local subscriptions. For
-ordinary `INCREMENTAL STRICT` partitioned windows and the joined
-`GROUP_RECOMPUTE` views described above, it permits only a verified whole-source
+ordinary `INCREMENTAL STRICT` partitioned windows, joined `GROUP_RECOMPUTE`
+and outer-join projections described above, it permits only a verified whole-source
 overwrite, not a missing watermark or feed, a changed identity, or a predicate
 or dynamic overwrite.
 

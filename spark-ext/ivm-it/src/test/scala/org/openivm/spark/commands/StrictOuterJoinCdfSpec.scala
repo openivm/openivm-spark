@@ -1,9 +1,11 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+
   it("retracts null-extended copies on the first match of a later composite lookup") {
     val hash = "0123456789abcdef0123456789abcdef"
     val strict =

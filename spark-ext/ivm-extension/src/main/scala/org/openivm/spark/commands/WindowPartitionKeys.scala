@@ -25,6 +25,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   val Step = "window_partition_keys"
 
+  def kind(refreshType: Int): String = refreshType match {
+    case RefreshTypeCode.GroupRecompute   => "group"
+    case RefreshTypeCode.SimpleProjection => "left_join"
+    case _                                => "window"
+  }
+
   final class Unproven(reason: String) extends IllegalArgumentException(s"INCREMENTAL STRICT: $reason")
 
   private def prove(condition: Boolean, reason: String): Unit =
@@ -119,9 +125,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       cut: CdfCreateSnapshots.Captured,
       before: CdfCreateSnapshots.Captured,
       feeds: Map[String, DataFrame],
-      groupRefresh: Boolean
+      refreshType: Int
   ) {
-    val kind: String    = if (groupRefresh) "group" else "window"
+    val kind: String    = WindowPartitionKeys.kind(refreshType)
     private val sources = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val root    = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name))
     private lazy val previous = {
@@ -266,7 +272,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             union(affected(j.left, terms), reverse)
           case j: Join if j.joinType == Inner && terms.forall(_.references.subsetOf(j.right.outputSet)) =>
             affected(j.copy(left = j.right, right = j.left), terms)
-          case j: Join if groupRefresh =>
+          case j: Join if refreshType == RefreshTypeCode.GroupRecompute =>
             // A lookup ID may span many fact groups. Trace the preserved group terms
             // first, then obtain the complete mixed key from both images of those owners.
             val anchor = link(j).left
@@ -464,8 +470,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         ) == head.version,
       "Window target changed"
     )
-    val grouped = meta.refreshType == RefreshTypeCode.GroupRecompute
-    val planner = new Planner(spark, query, cut, before, feeds, grouped)
+    val planner = new Planner(spark, query, cut, before, feeds, meta.refreshType)
     val kind    = planner.kind
     try {
       val (keys, scoped) = planner.scoped(table.schema)
@@ -492,7 +497,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         "Window target changed before write"
       )
       if (size != 0) replace(changed, UnionRepairKeys.restrict(current, changed))
-      val scope = if (grouped) "affected_groups" else "affected_partitions"
+      val scope = meta.refreshType match {
+        case RefreshTypeCode.GroupRecompute   => "affected_groups"
+        case RefreshTypeCode.SimpleProjection => "affected_keys"
+        case _                                => "affected_partitions"
+      }
       profile.appendStep(s"${kind}_execution_scope", s"scope=$scope;changed_keys=$size;selected_rows=$selected", 0L)
     } finally planner.release()
   }

@@ -5,7 +5,8 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.openivm.spark.common.{MvProjectionSource, SparkRefreshRewriter, StagingDeltaView}
@@ -14,6 +15,26 @@ import scala.util.control.NonFatal
 
 private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Logging {
   val EnabledKey = "spark.openivm.refresh.leftJoinAffectedKeys.enabled"
+
+  /** A positive key probe need not include the retracted NULL row. Resolve optional
+    * inputs through aliases and CTEs; an unknown lookup rules out the append shortcut.
+    */
+  def nullableSources(spark: SparkSession, analyzed: LogicalPlan, sources: Seq[String]): Set[String] = {
+    val all      = sources.toSet
+    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return all)
+    def visit(node: LogicalPlan, nullable: Boolean): Set[String] = sourceOf(node) match {
+      case Some(source)                                                    => if (nullable) Set(source) else Set.empty
+      case None if node.expressions.exists(SubqueryExpression.hasSubquery) => all
+      case None =>
+        node match {
+          case Join(left, right, LeftOuter, _, _)          => visit(left, nullable) ++ visit(right, nullable = true)
+          case Join(_, _, RightOuter | FullOuter, _, _)    => all
+          case other if nullable && other.children.isEmpty => all
+          case other                                       => other.children.iterator.flatMap(visit(_, nullable)).toSet
+        }
+    }
+    visit(InlineCTE(alwaysInline = true)(analyzed), nullable = false)
+  }
 
   /** A left-deep chain of lookups independent of one another can change only
     * when the preserved row changes or a signed lookup row joins it.
