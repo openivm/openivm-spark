@@ -400,8 +400,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
     }
 
+    // The key is the entire projected tuple, including constants that differ by arm.
+    // Project both CDF images, then test membership against every pinned owner before DISTINCT.
+    private def distinctUnion(target: StructType): (DataFrame, DataFrame) = {
+      def input(plan: LogicalPlan) =
+        AppendOnlyProjection.distinctInput(plan).getOrElse(throw new Unproven("Missing DISTINCT projection"))
+      val images = AppendOnlyProjection
+        .projectCdfUnionAppends(spark, input(query), cut.sources.map(_.name), feeds, Nil)
+        .getOrElse(throw new Unproven("Incomplete DISTINCT UNION input coverage"))
+      val current  = rows(input(root))
+      val complete = images.schema.size == current.schema.size && UnionRepairKeys.matches(images, current, target)
+      prove(
+        complete && images.schema.forall(f => CdfNetChangeGrouping.lossless(f.dataType)),
+        "Unsafe DISTINCT UNION key"
+      )
+      val (keys, size) = stage(images.distinct(), s"${kind}_domain")
+      keys -> (if (size == 0L) keys else UnionRepairKeys.restrict(current, keys).distinct())
+    }
+
     def scoped(target: StructType): (DataFrame, DataFrame) = {
       validate(root)
+      if (refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union]))
+        return distinctUnion(target)
       val candidates = root.output.filter(a => CdfNetChangeGrouping.lossless(a.dataType))
       val localKeys  = candidates.filter(owner(root, _, allowPeer = false))
       val fields     = if (localKeys.nonEmpty) localKeys else candidates.filter(owner(root, _, allowPeer = true))

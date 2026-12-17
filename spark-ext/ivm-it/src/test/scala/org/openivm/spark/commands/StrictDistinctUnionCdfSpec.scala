@@ -4,7 +4,7 @@ import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerTaskEnd}
 import org.apache.spark.sql.execution.SparkPlanInfo
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
-import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
@@ -88,7 +88,7 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     }
   }
 
-  it("bounds the DISTINCT input to old and new keys when only the independent arm changes") {
+  it("scopes derived DISTINCT tuples to changes in the independent arm, the reused input or both") {
     Seq("sdu_parcels", "sdu_crates").foreach { t =>
       sql(s"CREATE TABLE ${t}_raw (i INT,code STRING,alt STRING,units BIGINT,title STRING,shade STRING) USING DELTA")
       sql(s"""INSERT INTO ${t}_raw SELECT i,CONCAT('p',i),CONCAT('q',i),i*10,CONCAT('t',i),
@@ -115,8 +115,88 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
     meta.refreshTypeName shouldBe "GROUP_RECOMPUTE"
     assertMvCorrect(view, query)
+    val copy = """SELECT lane,item,title,qty,caption FROM sdu_labels WHERE lane='side'
+                 |UNION ALL SELECT lane,item,title,qty,caption FROM sdu_labels WHERE lane<>'side'""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sdu_copy $strict AS $copy")
+
     sql("UPDATE sdu_crates_raw SET title='edited' WHERE i=3")
     refreshMv("sdu_crates")
     check(view, query, keys = 2, owners = 1, deletes = 1, inserts = 1)
+    refreshMv("sdu_copy")
+    assertMvCorrect("sdu_copy", copy)
+
+    sql("UPDATE sdu_parcels_raw SET units=units+1 WHERE i=2")
+    refreshMv("sdu_parcels")
+    check(view, query, keys = 4, owners = 2, deletes = 2, inserts = 2)
+
+    sql("UPDATE sdu_parcels_raw SET units=units+10,code=NULL WHERE i=1")
+    sql("UPDATE sdu_crates_raw SET title=NULL WHERE i=4")
+    refreshMv("sdu_parcels")
+    refreshMv("sdu_crates")
+    check(view, query, keys = 5, owners = 2, deletes = 3, inserts = 2)
+    refreshMv("sdu_copy")
+    assertMvCorrect("sdu_copy", copy)
+
+    sql("UPDATE sdu_crates_raw SET i=33 WHERE i=3")
+    refreshMv("sdu_crates")
+    check(view, query, keys = 1, owners = 1, deletes = 0, inserts = 0)
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+  }
+
+  it("keeps a nullable tuple owned by an unchanged arm until its last copy disappears") {
+    sql("CREATE TABLE sdu_first (code STRING,qty INT) USING DELTA")
+    sql("CREATE TABLE sdu_second (code STRING,qty BIGINT) USING DELTA")
+    sql("INSERT INTO sdu_first VALUES ('blue',1)")
+    sql("INSERT INTO sdu_second VALUES ('BLUE',NULL),('red',2)")
+    val query = """WITH u AS (SELECT * FROM sdu_first UNION ALL SELECT * FROM sdu_second),
+                  |d AS (SELECT DISTINCT LOWER(code) AS item,qty FROM u) SELECT * FROM d""".stripMargin
+    val view = "sdu_shared"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    sql("INSERT INTO sdu_first VALUES ('blue',NULL)")
+    check(view, query, keys = 1, owners = 2, deletes = 0, inserts = 0)
+    sql("DELETE FROM sdu_first WHERE qty IS NULL")
+    check(view, query, keys = 1, owners = 1, deletes = 0, inserts = 0)
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+    sql("DELETE FROM sdu_second WHERE qty IS NULL")
+    check(view, query, keys = 1, owners = 0, deletes = 1, inserts = 0)
+  }
+
+  it("does not mistake an advanced secondary cursor for an unchanged arm") {
+    sql("CREATE TABLE sdu_offset (k STRING) USING DELTA")
+    sql("INSERT INTO sdu_offset VALUES ('red')")
+    val query = """WITH u AS (SELECT k FROM sdu_offset UNION ALL SELECT UPPER(k) AS k FROM sdu_offset),
+                  |d AS (SELECT DISTINCT TRIM(k) AS item FROM u) SELECT * FROM d""".stripMargin
+    val view = "sdu_guard"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    val id     = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val meta   = MvCatalog.lookup(spark, id).get
+    val source = meta.sourceTables.head
+    sql("INSERT INTO sdu_offset VALUES ('green')")
+    CdfWatermarkCatalog.put(spark, view, source, DeltaTableVersion.requireLatest(spark, source))
+    val version = mvDataVersion(view)
+    intercept[IllegalStateException](guarded(view)).getMessage should include("watermark")
+    mvDataVersion(view) shouldBe version
+    MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe meta.changeWatermarks
+  }
+
+  it("permits opt-in repair only after a proved overwrite, not a gap in a UNION feed") {
+    sql("CREATE TABLE sdu_changes (k STRING) USING DELTA")
+    sql("INSERT INTO sdu_changes VALUES ('blue')")
+    val query = """WITH u AS (SELECT k FROM sdu_changes UNION ALL SELECT UPPER(k) AS k FROM sdu_changes),
+                  |d AS (SELECT DISTINCT TRIM(k) AS item FROM u) SELECT * FROM d""".stripMargin
+    val view = "sdu_repair"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
+    try {
+      sql("INSERT OVERWRITE TABLE sdu_changes VALUES ('yellow')")
+      guarded(view).getAs[String]("reason") shouldBe "strict_repair:source_replaced"
+      assertMvCorrect(view, query)
+      val version = mvDataVersion(view)
+      sql("ALTER TABLE sdu_changes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+      sql("UPDATE sdu_changes SET k='red'")
+      sql("ALTER TABLE sdu_changes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      intercept[IllegalStateException](guarded(view)).getMessage should include("INCREMENTAL STRICT")
+      mvDataVersion(view) shouldBe version
+    } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
   }
 }

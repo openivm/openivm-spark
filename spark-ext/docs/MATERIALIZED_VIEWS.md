@@ -60,6 +60,14 @@ between groups. This bounds aggregation by the affected keys, not the number
 of rows Delta may scan or copy when it rewrites a file. A change-feed cursor
 ahead of the view's committed cut is rejected even on a quiet refresh.
 
+For a `GROUP_RECOMPUTE` view with `SELECT DISTINCT` over row-local
+`UNION ALL` projections and filters, STRICT CDF projects both change images
+through every occurrence of the changed sources. The entire output tuple,
+including derived and nullable fields, identifies a candidate. Spark matches
+those tuples against all current arms **before** `DISTINCT`. Only changes
+in membership reach the downstream feed: deleting one copy of a tuple
+still present in another arm does not retract it.
+
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
@@ -130,10 +138,10 @@ plans and unproved state lag fail instead of advancing the cursor.
 ### Opt-in STRICT correctness repair
 
 This legacy option does not apply to relation-local subscriptions. For
-ordinary `INCREMENTAL STRICT` partitioned windows, joined `GROUP_RECOMPUTE`
-and outer-join projections described above, it permits only a verified whole-source
-overwrite, not a missing watermark or feed, a changed identity, or a predicate
-or dynamic overwrite.
+the ordinary `INCREMENTAL STRICT` partitioned windows, joined `GROUP_RECOMPUTE`,
+DISTINCT-over-UNION and outer-join projections described above, it permits only
+a verified whole-source overwrite, not a missing watermark or feed, a changed
+identity, or a predicate or dynamic overwrite.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.
