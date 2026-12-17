@@ -135,8 +135,19 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     val start  = mvDataVersion("curve")
     sql("UPDATE grid_f SET tag=concat(tag,'!')")
     refreshMv("grid_hours")
-    refreshMv("curve")
+    val settings = Map(
+      "spark.sql.shuffle.partitions"                   -> "8",
+      "spark.databricks.delta.autoCompact.enabled"     -> "true",
+      "spark.databricks.delta.autoCompact.minNumFiles" -> "6"
+    )
+    val previous = settings.keys.map(k => k -> spark.conf.getOption(k)).toMap
+    try {
+      settings.foreach { case (k, v) => spark.conf.set(k, v) }
+      refreshMv("curve")
+      spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+    } finally previous.foreach { case (k, v) => v.fold(spark.conf.unset(k))(x => spark.conf.set(k, x)) }
     covered shouldBe 1
+    RefreshProfileCatalog.scanAll(spark).count(_.stepName == "grid_compact_writers") shouldBe 1
     assertMvCorrect("curve", query)
     val changes = spark.read
       .format("delta")

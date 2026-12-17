@@ -621,15 +621,32 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       files <= 1 || files > Int.MaxValue || scans.exists(_._1 < 0L) ||
       scans.map(s => BigInt(s._1)).sum > conf.filesMaxPartitionBytes
     ) return rows
-    val writers = IntervalGridJoin.writerBudget(spark, files.toInt)
-    if (writers <= 1 || writers >= files) return rows
+    belowCompactionThreshold(rows, meta, files.toInt, checkTargetSize = false)(observe)
+  } catch { case NonFatal(_) => rows }
+
+  // A covered grid expands *after* the shuffle. Keep all reducers and cap
+  // only the final writers, using the previous grid's stored size as a hint.
+  def forCoveredGrid(rows: DataFrame, meta: MvMetadata)(observe: Int => Unit): DataFrame = {
+    val reducers = rows.sparkSession.sessionState.conf.numShufflePartitions
+    belowCompactionThreshold(rows, meta, reducers, checkTargetSize = true)(observe)
+  }
+
+  private def belowCompactionThreshold(rows: DataFrame, meta: MvMetadata, partitions: Int, checkTargetSize: Boolean)(
+      observe: Int => Unit
+  ): DataFrame = try {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    if (!spark.sparkContext.isLocal || rows.isStreaming || partitions <= 1) return rows
+    val writers = IntervalGridJoin.writerBudget(spark, partitions)
+    if (writers <= 1 || writers >= partitions) return rows
     val target = DeltaTableVersion.deltaLogOption(spark, meta.location).getOrElse(return rows).update()
     val compact = conf
       .getConf(DeltaSQLConf.DELTA_AUTO_COMPACT_ENABLED)
       .orElse(target.metadata.configuration.get("delta.autoOptimize.autoCompact"))
     if (
       target.version != meta.lastVersion || target.metadata.partitionColumns.nonEmpty ||
-      !compact.exists(_.equalsIgnoreCase("true"))
+      !compact.exists(_.equalsIgnoreCase("true")) ||
+      (checkTargetSize && target.sizeInBytes > conf.filesMaxPartitionBytes)
     ) return rows
     val result = rows.coalesce(writers)
     observe(writers)

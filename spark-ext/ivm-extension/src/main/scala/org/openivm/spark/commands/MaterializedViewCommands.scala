@@ -7498,9 +7498,16 @@ case class RefreshMaterializedViewCommand(
             val covered = grid && profile.timeStep("grid_check_coverage") {
               StatementClockProjection.coversTarget(rows.sparkSession, meta, filter)
             }
-            if (covered) profile.appendStep("grid_target_covered", "", 0L)
+            val output =
+              if (!covered) rows
+              else {
+                profile.appendStep("grid_target_covered", "", 0L)
+                CompactCdfWrite.forCoveredGrid(rows, meta) { writers =>
+                  profile.appendStep("grid_compact_writers", s"writers=$writers", 0L)
+                }
+              }
             withSessionConf(rows.sparkSession, overrides) {
-              rows.write
+              output.write
                 .format("delta")
                 .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
                 .mode("overwrite")
