@@ -2,11 +2,11 @@ package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, Row, SQLContext}
+import org.apache.spark.sql.{Column, DataFrame, Row, SQLContext}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.col
-import org.apache.spark.sql.sources.{BaseRelation, TableScan}
+import org.apache.spark.sql.sources.{BaseRelation, PrunedScan, TableScan}
 import org.apache.spark.sql.types.StructType
 import org.openivm.spark.commands.RetainedProjection
 import org.openivm.spark.common.{DeltaSourceChanges, DeltaSourcePolicy, RetainedDeltaRows}
@@ -36,32 +36,37 @@ private[streaming] final class StreamingDeltaLookup(
     val policy: DeltaSourcePolicy,
     val initialVersion: Long
 ) extends BaseRelation
-    with TableScan {
+    with PrunedScan {
   val identity: String = s"delta-path:$path|delta:$path#$tableId"
   val subscription: String = StreamingTableDefinition.sha256(
     s"$identity\n${policy.mode}\n${policy.skip}\n${StreamingTableDefinition.schemaSignature(schema)}"
   )
   @volatile private var retained: Option[StreamingDeltaLookup.Retained] = None
-  private val fields = schema.fieldNames.toSeq.map(name => col(s"`${name.replace("`", "``")}`"))
+
+  private val fields = schema.fieldNames.toSeq.map(column)
+
+  private def column(name: String): Column = col(StreamingTableMetadata.quoteMultipart(Seq(name)))
 
   private def snapshotAt(version: Long): DataFrame =
     StreamingRawDelta.snapshotAt(sqlContext.sparkSession, path, tableId, version).select(fields: _*)
 
-  override def buildScan(): RDD[Row] = {
+  override def buildScan(requiredColumns: Array[String]): RDD[Row] = {
     val log      = DeltaLog.forTable(sqlContext.sparkSession, new Path(path))
     val snapshot = log.update()
     StreamingRawDelta.validate(snapshot, tableId, policy)
-    if (!policy.skip) {
-      val rows = snapshotAt(snapshot.version)
-      // The projection resolves top-level names. TableScan decodes every nested Row by position.
-      if (rows.schema.fields.toSeq.map(_.dataType) != schema.fields.toSeq.map(_.dataType))
+    val rows = if (!policy.skip) {
+      val exact = snapshotAt(snapshot.version)
+      // The projection resolves top-level names. Spark decodes nested Rows by position.
+      if (exact.schema.fields.toSeq.map(_.dataType) != schema.fields.toSeq.map(_.dataType))
         StreamingTableErrors.invalid("Delta lookup schema changed after analysis; cannot decode its rows safely")
-      rows.rdd
+      exact
     } else
       retained
         .getOrElse(StreamingTableErrors.invalid(s"Missing retained lookup for $path"))
-        .rows(log, snapshot.version)
-        .rdd
+        .rows(log, snapshot.version, requiredColumns)
+
+    // Spark encodes the scan before any parent projection. Omitted NOT NULL fields must never be padded.
+    rows.select(requiredColumns.toSeq.map(column): _*).rdd
   }
 }
 
@@ -103,8 +108,9 @@ private[streaming] object StreamingDeltaLookup {
     private val generation = sha256(
       s"${target.identity}\n${target.tableId}\n${target.deltaTableId}\n${target.dataPath}"
     )
-    private val view         = RetainedDeltaRows.streamOwner(target.identity)
-    private val storedSchema = projection.schema(lookup.schema)
+    private val view            = RetainedDeltaRows.streamOwner(target.identity)
+    private val storedSchema    = projection.schema(lookup.schema)
+    private val approvedColumns = projection.columns.toSet
     private val shape = sha256(
       StreamingTableDefinition.schemaSignature(storedSchema) + "\n" + projection.filterSql.getOrElse("")
     )
@@ -196,7 +202,9 @@ private[streaming] object StreamingDeltaLookup {
       case _ => StreamingTableErrors.invalid(s"Invalid retained lookup checkpoint for ${lookup.path}")
     }
 
-    def rows(log: DeltaLog, end: Long): DataFrame = synchronized {
+    def rows(log: DeltaLog, end: Long, requiredColumns: Array[String]): DataFrame = synchronized {
+      if (!requiredColumns.forall(approvedColumns))
+        StreamingTableErrors.invalid("Requested Delta lookup columns outside the approved retained projection")
       approved.verifyRetention(spark, target)
       if (reload) {
         current = recover(end, allowMissing = false).get
@@ -239,9 +247,8 @@ private[streaming] object StreamingDeltaLookup {
         publish(Some(current), next, superseded)
         current = next
       }
-      val proof   = "openivm_stream_lookup_v1:" + sha256(s"$identity:$query:$batch:${current.head.digest}")
-      val clipped = RetainedDeltaRows.read(spark, view, current.head, identity, proof, storedSchema)
-      projection.restore(clipped, lookup.schema)
+      val proof = "openivm_stream_lookup_v1:" + sha256(s"$identity:$query:$batch:${current.head.digest}")
+      RetainedDeltaRows.read(spark, view, current.head, identity, proof, storedSchema)
     }
   }
 }

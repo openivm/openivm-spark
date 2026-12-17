@@ -7,9 +7,12 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.streaming.StreamingQueryException
 import org.apache.spark.sql.types.StructType
+import org.openivm.spark.commands.CreateStreamingTableCommand
 import org.openivm.spark.common.RetainedDeltaRows
 import org.openivm.spark.common.RetainedDeltaRows.Head
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, OpenIvmStateSync, RocksDBCodec}
@@ -146,6 +149,27 @@ class StreamingDeltaLookupSpec extends AnyFunSpec with StreamingSqlTestSupport {
     insertRows(events, "(4, 'a'), (5, 'b')")
     createStreamingSqlToCompletion(sql).status.queryId shouldBe first.queryId
     assertBagEqual(target, "SELECT * FROM VALUES (1, 'first'), (2, NULL), (3, 'first'), (4, 'first'), (5, 'next')")
+  }
+
+  it("scans a shared lookup in requested order or with no columns and rejects unapproved fields") {
+    val events = "strlookup_shared_events"
+    val labels = "strlookup_shared_labels"
+    val target = "strlookup_shared_out"
+    createDeltaSource(events, "id INT")
+    createDeltaSource(labels, "id INT NOT NULL, unused STRING, `label.text` STRING NOT NULL")
+    insertRows(labels, "(1, 'x', 'first'), (2, 'y', 'second'), (2, 'z', 'second')")
+    insertRows(events, "(2)")
+    val sql =
+      s"""CREATE STREAMING TABLE $target AS SELECT d.`label.text` AS label, d.id, c.total
+         |FROM STREAM($events) e JOIN $labels $retained d ON e.id = d.id
+         |CROSS JOIN (SELECT count(*) AS total FROM $labels $retained) c""".stripMargin
+    val spec   = spark.sessionState.sqlParser.parsePlan(sql).asInstanceOf[CreateStreamingTableCommand].spec
+    val frame  = StreamingDatasetAccess.ofRows(spark, StreamingViewResolver.expand(spark, spec.query))
+    val lookup = StreamingTableDefinition.lookups(frame.queryExecution.analyzed).head
+    process(createStreaming(target, frame, spec.queryText))
+    stopStreamingSql(target)
+    assertBagEqual(target, "SELECT * FROM VALUES ('second', 2, 3L), ('second', 2, 3L)")
+    intercept[AnalysisException](lookup.buildScan(Array("unused"))).getMessage should include("approved retained")
   }
 
   it("advances the lookup cursor without empty segments and replays the same native batch before a late append") {
