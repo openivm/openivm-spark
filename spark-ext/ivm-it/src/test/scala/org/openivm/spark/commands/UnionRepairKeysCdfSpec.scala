@@ -80,7 +80,10 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
               |SELECT owner,id,n FROM u WHERE n>0""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW top_positions $policy AS $q")
     val version = mvDataVersion("top_positions")
-    sql("UPDATE trail SET owner=NULL WHERE id IN (1,2)")
+    // The first write is a hint. The second commit changes a different owner.
+    sql("UPDATE trail SET owner=NULL WHERE id=1")
+    refreshMv("positions_by_owner")
+    sql("UPDATE trail SET owner=NULL WHERE id=2")
     refreshMv("positions_by_owner")
     refreshMv("top_positions")
     assertMvCorrect("top_positions", q)

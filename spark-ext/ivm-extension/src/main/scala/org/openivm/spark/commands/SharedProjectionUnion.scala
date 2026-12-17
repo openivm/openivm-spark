@@ -80,13 +80,20 @@ private[commands] object SharedProjectionUnion {
       batch: CdfChangeBatch,
       source: CdfChangePropagation.ResolvedSource
   ): Option[DataFrame] = {
-    if (batch.startVersionExclusive + 1 != source.version || batch.endVersionInclusive != source.version) return None
+    if (
+      !batch.hasBaseline || batch.startVersionExclusive >= source.version || batch.endVersionInclusive != source.version
+    )
+      return None
     val input = keys.queryExecution.analyzed match {
       case Distinct(child) if child.output.size > 1 => child
       case _                                        => return None
     }
-    val commit = source.log.getChanges(source.version, failOnDataLoss = true).take(1).collectFirst {
-      case (version, actions) if version == source.version => actions
+    // Delta can compact the files in the next commit. Use the first write
+    // only to choose columns. The key relation still contains the entire
+    // version range, even if a later commit actually changed other groups.
+    val first = batch.startVersionExclusive + 1
+    val commit = source.log.getChanges(first, failOnDataLoss = true).take(1).collectFirst {
+      case (version, actions) if version == first => actions
     }
     for {
       actions <- commit
