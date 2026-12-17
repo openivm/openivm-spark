@@ -14,6 +14,7 @@ class LeftJoinKeyedRepairGuardCdfSpec extends IvmParitySpecBase("left-join-keyed
     NestedLeftJoinAffectedKeys.PhysicalKeysEnabled      -> "true",
     NestedLeftJoinAffectedKeys.BoundedLookupKeysEnabled -> "true"
   )
+  override protected def keepCompiledProgram: Boolean = true
 
   private val policy  = "REFRESH POLICY INCREMENTAL STRICT"
   private val sources = Seq("visit", "registry", "owner", "platform", "plan", "tier")
