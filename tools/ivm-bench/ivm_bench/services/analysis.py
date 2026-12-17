@@ -97,11 +97,11 @@ def utc_start(row: dict[str, Any]) -> str:
 
 
 def is_pr_measurement(runs: dict[str, dict[str, Any]]) -> bool:
-    """The paired harness also produces CI-shaped qualification snapshots outside the PR workflow."""
+    """A workflow rename is not a protocol change, but both legs must describe the same job."""
     main, pr = runs["main"], runs["pr"]
-    workflow = main["workflow"], main["workflow_job"]
-    require(workflow == (pr["workflow"], pr["workflow_job"]), "Inconsistent paired workflow identity")
-    return (workflow == ("ivm-bench", "measure") and main["branch"] == "main"
+    require((main["workflow"], main["workflow_job"]) == (pr["workflow"], pr["workflow_job"]),
+            "Inconsistent paired workflow identity")
+    return (bool(main["workflow"]) and main["workflow_job"] == "measure" and main["branch"] == "main"
             and type(pr["pr_number"]) is int and pr["pr_number"] > 0)
 
 
@@ -329,7 +329,8 @@ class SnapshotAnalyzer:
             pair, batches = self.measurements(db, meta, runs)
             report.update(pair)
             if ci:
-                require(is_pr_measurement(runs) and runs["pr"]["pr_number"] == c.pr_number,
+                require(is_pr_measurement(runs) and runs["main"]["workflow"] == "ivm-bench"
+                        and runs["pr"]["pr_number"] == c.pr_number,
                         "Not the expected main/PR workflow measurement")
                 report.update(main_started_at=utc_start(runs["main"]), history_cohort=cohort(runs))
             for key in ("input_id", "config_id", "validation_mode", "validation_status"):

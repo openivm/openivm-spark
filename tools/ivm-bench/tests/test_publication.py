@@ -50,18 +50,24 @@ def runs(run: int, threads: int = 1) -> dict:
 
 
 class HistoryTests(unittest.TestCase):
-    def test_skip_non_pr_history_but_reject_inconsistent_identity(self):
-        rows = runs(1)
+    def test_legacy_pr_uses_measured_plan_not_workflow_name_and_still_checks_inputs(self):
+        rows = runs(1, threads=4)
+        config = canonical_json(dict(dbt_threads=4))
         for row in rows.values():
-            row.update(comparison_id="1.1", workflow=None, workflow_job=None)
+            row.update(comparison_id="1.1", workflow="SF100 performance report", engine_config_json=config,
+                       config_id=evidence_id(config), batch_insert_pct_json='{"1":100,"2":1,"3":2}')
         rows["main"]["started_at"] = datetime(2026, 1, 1)
-        rows["pr"].update(commit_sha=PAIR.head_sha, pr_number=None)
+        rows["pr"]["commit_sha"] = PAIR.head_sha
         meta = {"ivmbench.comparison_id": "1.1"}
         identity = dict(run_id="1", run_attempt="1")
-        args = (None, Path(PAIR.parquet_name), identity, PAIR, REPORT, ModelInventory({}))
+        report = dict(REPORT, history_cohort=cohort(runs(2)))
+        args = (None, Path(PAIR.parquet_name), identity, PAIR, report, ModelInventory({}))
         with patch("ivm_bench.services.history.paired_runs", return_value=(meta, rows)):
             self.assertIsNone(_observation(*args))
-            rows["pr"].update(workflow="ivm-bench", workflow_job="measure")
+            with patch.dict(rows["pr"], input_id="mismatched"):
+                with self.assertRaisesRegex(IvmBenchError, "input or configuration identity"):
+                    _observation(*args)
+            rows["pr"]["workflow"] = "ivm-bench"
             with self.assertRaisesRegex(IvmBenchError, "workflow identity"):
                 _observation(*args)
             identity["run_attempt"] = "2"
