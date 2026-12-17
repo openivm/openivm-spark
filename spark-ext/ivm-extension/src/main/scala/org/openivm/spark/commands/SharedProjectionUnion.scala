@@ -88,6 +88,20 @@ private[commands] object SharedProjectionUnion {
       case Distinct(child) if child.output.size > 1 => child
       case _                                        => return None
     }
+    // UnionRepairKeys names each projection after the child output. A child
+    // can reuse a parent's column name for a different expression.
+    val branches = input match {
+      case u: Union => u.children
+      case other    => Seq(other)
+    }
+    def directInEveryArm(index: Int, name: String): Boolean = branches.forall {
+      case Project(columns, _) =>
+        columns(index) match {
+          case Alias(a: Attribute, _) => a.name == name
+          case _                      => false
+        }
+      case _ => false
+    }
     // Delta can compact the files in the next commit. Use the first write
     // only to choose columns. The key relation still contains the entire
     // version range, even if a later commit actually changed other groups.
@@ -106,7 +120,9 @@ private[commands] object SharedProjectionUnion {
       predicate <- info.operationParameters.get("predicate")
       // Only select attributes already proved safe by UnionRepairKeys. Never
       // execute expressions from the log or assume the parent key is unique.
-      group = input.output.filter(a => predicate.contains(s"`${a.name.replace("`", "``")}`"))
+      group = input.output.zipWithIndex.collect {
+        case (a, i) if predicate.contains(s"`${a.name.replace("`", "``")}`") && directInEveryArm(i, a.name) => a
+      }
       if group.nonEmpty && group.size < input.output.size
     } yield StreamingDatasetAccess.ofRows(keys.sparkSession, Distinct(Project(group, input)))
   }

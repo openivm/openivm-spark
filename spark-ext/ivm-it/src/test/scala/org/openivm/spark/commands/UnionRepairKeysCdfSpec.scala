@@ -8,6 +8,13 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+  private def changesSince(view: String, version: Long) =
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+
   it("replaces signed UNION ALL hash buckets including duplicates and unchanged siblings") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     for (name <- List("first", "second")) {
@@ -90,13 +97,33 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     RefreshProfileCatalog
       .scanAll(spark)
       .count(r => r.viewName.endsWith("top_positions") && r.stepName == "union_projection_parent_groups") shouldBe 1
-    spark.read
-      .format("delta")
-      .option("readChangeFeed", "true")
-      .option("startingVersion", version + 1)
-      .load(mvDataLocation("top_positions"))
-      .where("owner=2")
-      .count() shouldBe 0L
+    changesSince("top_positions", version).where("owner=2").count() shouldBe 0L
+  }
+
+  it("keeps a UNION ALL alias from choosing an unrelated parent group") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE alias_source(owner INT, id INT) USING DELTA")
+    sql("INSERT INTO alias_source VALUES (1, 10), (2, 20)")
+    sql(
+      s"""CREATE MATERIALIZED VIEW alias_parent $policy AS
+           |SELECT owner, id, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY id) AS pos FROM alias_source""".stripMargin
+    )
+    val arms = (1 to 3)
+      .map { i =>
+        s"SELECT owner AS account, pos AS owner, id FROM alias_parent WHERE pos <= $i"
+      }
+      .mkString(" UNION ALL ")
+    val q = s"WITH u AS ($arms) SELECT account, owner, id FROM u WHERE id>=0"
+    sql(s"CREATE MATERIALIZED VIEW alias_child $policy AS $q")
+    val version = mvDataVersion("alias_child")
+    sql("UPDATE alias_source SET id=11 WHERE owner=1")
+    refreshMv("alias_parent")
+    refreshMv("alias_child")
+    assertMvCorrect("alias_child", q)
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("alias_child") && r.stepName == "union_projection_single_scan") shouldBe 1
+    changesSince("alias_child", version).where("account=2").count() shouldBe 0L
   }
 
   it("limits a grouped fact to its keys only when a ranked lookup preserves every winning payload") {
