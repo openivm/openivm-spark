@@ -4555,6 +4555,10 @@ case class CreateMaterializedViewCommand(
     var groupedInitial                          = Option.empty[GroupedWindowStatePlan.Initial]
     var groupedInitialView                      = Option.empty[String]
     var cdfInitialView                          = Option.empty[String]
+    // An interval or cumulative grid is written by many tasks and relies on
+    // Delta compacting it straight after the load.
+    var gridInitialLoad         = false
+    var deferredCompactionFiles = Option.empty[Long]
     // CREATE PRE: re-verify each pinned source's physical identity at its
     // verified path immediately before the initial CTAS. A drop/recreate between
     // pin resolution and the write is a rebind and hard-fails before any owned
@@ -4651,6 +4655,7 @@ case class CreateMaterializedViewCommand(
                     else None
                   if (grouped ne initial) profile.appendStep("create_grouped_integer_count", "", 0L)
                   val prepared = interval.map(_.rows).getOrElse(grouped)
+                  gridInitialLoad = interval.isDefined
                   val input =
                     if (effectiveRefreshType == RefreshTypeCode.FullRefresh) FixedDurationAdd(prepared)
                     else prepared
@@ -4697,20 +4702,29 @@ case class CreateMaterializedViewCommand(
                     groupedInitial.foreach(_.verifySources(spark))
                     val dataWriteT0 = System.nanoTime()
                     val observer    = CreateLoadShape.observe(spark, profile.isActive)
+                    val deferCompaction =
+                      !gridInitialLoad && CreateLoadCompaction.applies(spark, dataTableProps, layoutClause)
+                    def writeData(): DataFrame = {
+                      declareSchema.foreach { ddl =>
+                        spark.sql(ddl)
+                        sqlLog.recordExecutedStatement(ddl)
+                        writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
+                      }
+                      val load = spark.sql(loadSql)
+                      sqlLog.recordExecutedStatement(loadSql)
+                      sealLoad.foreach { ddl =>
+                        spark.sql(ddl)
+                        sqlLog.recordExecutedStatement(ddl)
+                      }
+                      load
+                    }
                     val dataWriteOutcome =
                       try {
-                        declareSchema.foreach { ddl =>
-                          spark.sql(ddl)
-                          sqlLog.recordExecutedStatement(ddl)
-                          writtenDataTableId = deltaIdentityAt(spark, dataLocation).flatMap(_._1)
-                        }
-                        val load = spark.sql(loadSql)
-                        sqlLog.recordExecutedStatement(loadSql)
-                        sealLoad.foreach { ddl =>
-                          spark.sql(ddl)
-                          sqlLog.recordExecutedStatement(ddl)
-                        }
-                        Right(load)
+                        if (deferCompaction) {
+                          val load = CreateLoadCompaction.deferred(spark)(writeData())
+                          deferredCompactionFiles = CreateLoadCompaction.seed(spark, dataLocation)
+                          Right(load)
+                        } else Right(writeData())
                       } catch { case t: Throwable => Left(t) }
                       finally {
                         dataWriteMs = (System.nanoTime() - dataWriteT0) / 1000000L
@@ -4723,6 +4737,9 @@ case class CreateMaterializedViewCommand(
                         if (profile.isActive) {
                           val layout = CreateLoadShape.outputLayout(spark, dataLocation)
                           if (layout.nonEmpty) dataWriteDetail += ";" + layout
+                          deferredCompactionFiles.foreach(n =>
+                            dataWriteDetail += s";compaction_deferred_small_files=$n"
+                          )
                         }
                         recordPlanMetrics(df, ctasStmtKind)
                         attemptSucceeded = true

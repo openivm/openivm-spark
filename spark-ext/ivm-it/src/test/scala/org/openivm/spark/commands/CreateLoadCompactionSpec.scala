@@ -1,0 +1,74 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+/** The test build turns `spark.openivm.delta.autoCompact` off and pins Delta's
+  * session switch to false. This suite restores the shipped behaviour: the
+  * view's table carries the property and the session leaves the decision to it.
+  */
+class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction") with CdfMode {
+  private val Property = "delta.autoOptimize.autoCompact"
+  private val Enabled  = "spark.databricks.delta.autoCompact.enabled"
+  private val Trigger  = "spark.databricks.delta.autoCompact.minNumFiles"
+
+  override protected def extraSparkConf: Map[String, String] = Map("spark.openivm.delta.autoCompact" -> "true")
+
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    spark.conf.unset(Enabled)
+  }
+
+  private def operations(table: String): Seq[String] =
+    sql(s"DESCRIBE HISTORY $table").select("operation").collect().map(_.getString(0)).toSeq
+
+  private def files(table: String): Long =
+    sql(s"DESCRIBE DETAIL $table").select("numFiles").head().getLong(0)
+
+  it("writes the initial load once and compacts later under the table's own threshold") {
+    sql("CREATE TABLE load_inputs(tag STRING, n INT) USING DELTA")
+    sql("INSERT INTO load_inputs VALUES ('a',1),('b',2),('c',3)")
+    val query = Seq.fill(6)("SELECT tag, n FROM load_inputs").mkString(" UNION ALL ")
+
+    // Delta compacts whatever the first commit to a new table wrote.
+    sql(s"CREATE TABLE load_plain USING DELTA TBLPROPERTIES ('$Property' = 'true') AS $query")
+    operations("load_plain") should contain("OPTIMIZE")
+    files("load_plain") shouldBe 1L
+
+    sql(s"CREATE MATERIALIZED VIEW load_view AS $query")
+    val data = s"delta.`${mvDataLocation("load_view")}`"
+    sql(s"SHOW TBLPROPERTIES $data").collect().map(r => r.getString(0) -> r.getString(1)).toMap.get(Property) shouldBe
+      Some("true")
+    operations(data) should not contain "OPTIMIZE"
+    files(data) shouldBe 6L
+    spark.conf.getOption(Enabled) shouldBe None
+    assertMvCorrect("load_view", query)
+
+    // The next commit does not compact the load either.
+    sql("INSERT INTO load_inputs VALUES ('d',4)")
+    refreshMv("load_view")
+    operations(data) should not contain "OPTIMIZE"
+    assertMvCorrect("load_view", query)
+
+    // The load's six files count towards the threshold with later ones.
+    spark.conf.set(Trigger, "8")
+    try {
+      sql("INSERT INTO load_inputs VALUES ('e',5)")
+      refreshMv("load_view")
+    } finally spark.conf.unset(Trigger)
+    operations(data) should contain("OPTIMIZE")
+    assertMvCorrect("load_view", query)
+  }
+
+  it("leaves the session's own compaction setting alone") {
+    sql("CREATE TABLE pinned_inputs(tag STRING, n INT) USING DELTA")
+    sql("INSERT INTO pinned_inputs VALUES ('a',1),('b',2),('c',3)")
+    val query = Seq.fill(6)("SELECT tag, n FROM pinned_inputs").mkString(" UNION ALL ")
+    spark.conf.set(Enabled, "true")
+    try {
+      sql(s"CREATE MATERIALIZED VIEW pinned_view AS $query")
+      spark.conf.getOption(Enabled) shouldBe Some("true")
+    } finally spark.conf.unset(Enabled)
+    operations(s"delta.`${mvDataLocation("pinned_view")}`") should contain("OPTIMIZE")
+    assertMvCorrect("pinned_view", query)
+  }
+}
