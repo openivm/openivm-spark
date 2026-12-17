@@ -2,7 +2,7 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.expressions.XxHash64
 import org.apache.spark.sql.catalyst.plans.logical.{Filter, Window}
-import org.openivm.spark.common.RefreshProfileCatalog
+import org.openivm.spark.common.{MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with CdfMode {
@@ -129,6 +129,45 @@ class CumulativeGridCdfSpec extends IvmParitySpecBase("cumulative-grid") with Cd
     refreshMv("grid_edges")
     refreshMv("grid_hours")
     check()
+    def covered = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "grid_target_covered")
+    covered shouldBe 0
+    val before = spark.table("curve").collect().toSeq
+    val start  = mvDataVersion("curve")
+    sql("UPDATE grid_f SET tag=concat(tag,'!')")
+    refreshMv("grid_hours")
+    val settings = Map(
+      "spark.sql.shuffle.partitions"                   -> "8",
+      "spark.databricks.delta.autoCompact.enabled"     -> "true",
+      "spark.databricks.delta.autoCompact.minNumFiles" -> "6"
+    )
+    val previous = settings.keys.map(k => k -> spark.conf.getOption(k)).toMap
+    try {
+      settings.foreach { case (k, v) => spark.conf.set(k, v) }
+      refreshMv("curve")
+      spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+    } finally previous.foreach { case (k, v) => v.fold(spark.conf.unset(k))(x => spark.conf.set(k, x)) }
+    covered shouldBe 1
+    RefreshProfileCatalog.scanAll(spark).count(_.stepName == "grid_compact_writers") shouldBe 1
+    assertMvCorrect("curve", query)
+    val changes = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .load(mvDataLocation("curve"))
+    def images(kind: String) = changes
+      .where(s"_change_type='$kind'")
+      .drop("_change_type", "_commit_version", "_commit_timestamp")
+      .collect()
+      .toSeq
+    images("delete") should contain theSameElementsAs before
+    images("insert") should contain theSameElementsAs spark.table("curve").collect().toSeq
+
+    // OPTIMIZE preserves the rows but VACUUM may remove the recorded files.
+    // The following refresh must use the live target and its ordinary filter.
+    val recorded = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier("curve")).get
+    spark.sql(s"OPTIMIZE delta.`${recorded.location}` ZORDER BY (k)").collect()
+    mvDataVersion("curve") should be > recorded.lastVersion
+    StatementClockProjection.coversTarget(spark, recorded, "tag IS NOT NULL") shouldBe false
   }
 
   private def profiles = RefreshProfileCatalog.scanAll(spark).count(_.stepName == "window_cumulative_grid")

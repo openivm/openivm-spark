@@ -39,6 +39,16 @@ private[commands] object StatementClockProjection {
     old
   }
 
+  // Only a scope containing every pinned row can retire whole files.
+  // The replacement query still reads just the affected groups.
+  // A later layout-only commit can leave the recorded files eligible for VACUUM.
+  def coversTarget(spark: SparkSession, meta: MvMetadata, predicate: String): Boolean =
+    DeltaTableVersion.requireLatest(spark, meta.location) == meta.lastVersion &&
+      LockedDeltaScan
+        .pinned(previousRows(spark, meta), meta.lastVersion)
+        .where(s"NOT coalesce(($predicate), false)")
+        .isEmpty
+
   final case class Proof(
       column: String,
       snapshot: FullSourceSnapshot.Snapshot,

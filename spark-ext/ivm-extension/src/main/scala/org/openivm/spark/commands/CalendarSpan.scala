@@ -87,6 +87,48 @@ private[commands] object CalendarSpan {
     Some(RangePlan(plan, g, seq, endpoints, day.name, today))
   }.toOption.flatten
 
+  // Several date columns often come from the same snapshot. Emit every
+  // arm, including NULLs, while scanning that snapshot just once. Rebind
+  // the projections by position only after the Delta versions are pinned.
+  private def shareDateReads(plan: LogicalPlan): LogicalPlan = {
+    def flatten(p: LogicalPlan): Seq[LogicalPlan] = p match {
+      case u: Union if !u.byName && !u.allowMissingCol => u.children.flatMap(flatten)
+      case _                                           => Seq(p)
+    }
+    plan.transformDown {
+      case u: Union if !u.byName && !u.allowMissingCol && u.output.map(_.dataType) == Seq(IntegerType) =>
+        val arms = flatten(u)
+        val projects = arms.collect {
+          case p: Project if p.deterministic && p.projectList.forall(AppendOnlyProjection.rowLocal) => p
+        }
+        if (projects.size != arms.size) u
+        else {
+          val groups = projects.zipWithIndex.groupBy(_._1.child.canonicalized).values.toSeq.sortBy(_.head._2)
+          val scans = groups.map { members =>
+            val first = members.head._1
+            if (members.size == 1) first
+            else {
+              val values = members.map { case (p, _) =>
+                val bindings = AttributeMap(p.child.output.zip(first.child.output))
+                val value = p.projectList.head match {
+                  case Alias(e, _) => e
+                  case other       => other
+                }
+                Seq(value.transformUp { case a: Attribute => bindings(a) })
+              }
+              val out = first.output.head
+              val day = out.newInstance().withNullability(values.exists(_.head.nullable))
+              Project(
+                Seq(Alias(day, out.name)(exprId = out.exprId, qualifier = out.qualifier)),
+                Expand(values, Seq(day), first.child)
+              )
+            }
+          }
+          if (scans.size == 1) scans.head else u.copy(children = scans)
+        }
+    }
+  }
+
   private final case class RangePlan(
       frozen: LogicalPlan,
       g: Generate,
@@ -106,8 +148,13 @@ private[commands] object CalendarSpan {
           val spark  = in.spark
           val quoted = DistinctPresence.quote(day)
           val oldDay = unix_date(col(quoted))
-          val old    = read(StatementClockProjection.previousRows(spark, in.meta).agg(min(oldDay), max(oldDay)).head())
-          val next   = read(in.pinned.initialRows(spark, bounds).head())
+          // Read each verified small file list once, even when several UNION
+          // arms select different date columns from the same pinned source.
+          val previous = StatementClockProjection.previousRows(spark, in.meta)
+          val days = if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(previous, in.meta.lastVersion) else previous
+          val old  = read(days.agg(min(oldDay), max(oldDay)).head())
+          val query = in.pinned.bind(spark, bounds, (_, _) => (), pinSmallInputs = true)
+          val next  = read(StreamingDatasetAccess.ofRows(spark, shareDateReads(query)).head())
           // The target identity and version were checked by ClockedCdf.
           // Its overlap with the new interval consists of identical day rows.
           if (old != next) {

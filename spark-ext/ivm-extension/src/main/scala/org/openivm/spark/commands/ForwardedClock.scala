@@ -187,7 +187,7 @@ private[commands] object ForwardedClock {
         .load(s.path)
       CdfCreateSnapshots.verifyRead(rows, name, s.path, s.tableId, s.version)
       val field = rows.col("`" + columns(name).replace("`", "``") + "`")
-      val row   = rows.select(field).head()
+      val row   = LockedDeltaScan.pinned(rows, s.version).select(field).head()
       require(!row.isNullAt(0))
       name -> lit(row.get(0))
     }.toMap

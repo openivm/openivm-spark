@@ -12,7 +12,8 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       name: String,
       query: String,
       reason: String = "calendar_keyed_repair",
-      days: Int = 1
+      days: Int = 1,
+      keyPredicate: org.apache.spark.sql.DataFrame => Option[String] = _ => None
   ): Unit = {
     val table   = spark.sessionState.sqlParser.parseTableIdentifier(name)
     val meta    = MvCatalog.lookup(spark, table).get
@@ -22,7 +23,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .get
     program.plan.reason shouldBe reason
     val schemas = meta.sourceTables.map(n => n -> spark.table(n).schema).toMap
-    val update  = program.refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false)
+    val update  = program.refresh(spark, meta, schemas, Nil, Map.empty, insertOnly = false, keyPredicate = keyPredicate)
     CommandLocalState.withDmlBypass(update.collect { case u: ClockedCdf.Update => u }.get.write())
     val next = query.replace("current_date()", s"date_add(current_date(),$days)")
     assertMvCorrect(
@@ -312,6 +313,37 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       .count() shouldBe 0L
   }
 
+  it("repairs grouped time intervals when a match moves or disappears") {
+    sql("CREATE TABLE anchors(k STRING, d DATE) USING DELTA")
+    sql("CREATE TABLE hits(k STRING, d DATE) USING DELTA")
+    sql("INSERT INTO anchors VALUES ('a',DATE'2026-01-03'),('a',DATE'2026-01-05'),('b',DATE'2026-01-04'),(NULL,NULL)")
+    sql("INSERT INTO hits VALUES ('a',DATE'2026-01-03'),('a',DATE'2026-01-03')")
+    val q = """WITH spans AS (SELECT k, d AS hi, date_sub(d,2) AS lo FROM anchors),
+      | counts AS (SELECT s.k, s.hi, count(h.d) AS n FROM spans s
+      | LEFT JOIN hits h ON s.k=h.k AND s.hi>=h.d AND s.lo<=h.d GROUP BY s.k,s.hi)
+      | SELECT k, hi, n FROM counts""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW interval_counts REFRESH POLICY INCREMENTAL STRICT AS $q")
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier("interval_counts")
+    val meta = MvCatalog.lookup(spark, id).get
+    meta.properties.contains(ClockedCdf.Property) shouldBe true
+    def check(): Unit = {
+      refreshMv("interval_counts")
+      assertMvCorrect("interval_counts", q)
+    }
+    sql("UPDATE hits SET k='b' WHERE k='a'")
+    check()
+    sql("DELETE FROM anchors WHERE k='a'")
+    sql("DELETE FROM hits")
+    check()
+    val unkeyed = q.replace("s.k=h.k AND ", "")
+    CalendarKeyed.static(
+      spark,
+      sql(unkeyed).queryExecution.analyzed,
+      meta.sourceTables,
+      java.time.Instant.now()
+    ) shouldBe None
+  }
+
   it("repairs neighboring grouped intervals and rejects keys that split a window partition") {
     sql("CREATE TABLE ticks(k STRING, t INT) USING DELTA")
     sql("CREATE TABLE frontiers(k STRING, t INT) USING DELTA")
@@ -395,6 +427,27 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       sql(unsafe).queryExecution.analyzed,
       MvCatalog.lookup(spark, id).get.sourceTables
     ) shouldBe None
+  }
+
+  it("keeps duplicate and missing lookup rows when repairing conditional ages") {
+    sql("CREATE TABLE findings(id INT, image INT, active BOOLEAN, started DATE) USING DELTA")
+    sql("CREATE TABLE images(k INT, owner STRING) USING DELTA")
+    sql("INSERT INTO findings VALUES (1,7,true,current_date()-3),(2,8,false,NULL),(3,NULL,true,current_date())")
+    sql("INSERT INTO images VALUES (7,'a'),(7,'a')")
+    val query = """SELECT f.id, f.active, i.owner,
+                  | CASE WHEN f.active THEN datediff(current_date(), f.started) END AS age
+                  | FROM findings f LEFT JOIN images i ON f.image=i.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW finding_age REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def check(): Unit = {
+      refreshMv("finding_age")
+      assertMvCorrect("finding_age", query)
+    }
+    sql("INSERT INTO images VALUES (8,'b'),(7,'c')")
+    check()
+    sql("DELETE FROM images WHERE k=7")
+    sql("UPDATE findings SET active=true,started=current_date()-2 WHERE id=2")
+    check()
+    checkNextDay("finding_age", query, "calendar_flag_repair")
   }
 
   it("repairs conditional ages on the same day, across midnight, and when rows open or close") {
@@ -621,10 +674,10 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
   it("writes only new or expired days and skips changes inside the same calendar") {
     val source = "span_events"
     val mv     = "span_dates"
-    sql(s"CREATE TABLE $source (k INT) USING DELTA")
-    sql(s"INSERT INTO $source VALUES (NULL),(-1),(0)")
-    val q = s"""WITH days AS (SELECT k FROM $source UNION SELECT k FROM $source),
-      | bounds AS (SELECT min(k) lo, max(k) hi FROM days),
+    sql(s"CREATE TABLE $source (k INT, alternate INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (NULL,NULL),(-1,NULL),(NULL,0)")
+    val q = s"""WITH days AS (SELECT k FROM $source UNION SELECT alternate FROM $source),
+      | bounds AS (SELECT min(k) lo, max(k) hi FROM days WHERE k IS NOT NULL),
       | calendar AS (SELECT explode(sequence(
       |   date_add(current_date(),least(-2,lo)),
       |   date_add(current_date(),greatest(0,hi)), INTERVAL 1 DAY)) d FROM bounds)
@@ -635,10 +688,10 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       refreshMv(mv)
       assertMvCorrect(mv, q)
     }
-    sql(s"INSERT INTO $source VALUES (0),(-2)")
+    sql(s"INSERT INTO $source VALUES (0,NULL),(-2,-2)")
     refresh()
     mvDataVersion(mv) shouldBe first
-    sql(s"INSERT INTO $source VALUES (-4),(2)")
+    sql(s"INSERT INTO $source VALUES (-4,NULL),(NULL,2)")
     refresh()
     def changes(version: Long, change: String): Unit = {
       val feed = spark.read
@@ -653,7 +706,7 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     }
     changes(first, "insert")
     val grown = mvDataVersion(mv)
-    sql(s"DELETE FROM $source WHERE k < -2 OR k > 0")
+    sql(s"DELETE FROM $source WHERE k < -2 OR alternate > 0")
     refresh()
     changes(grown, "delete")
     checkNextDay(mv, q, "calendar_span_repair")
@@ -700,6 +753,9 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     check()
     sql("DELETE FROM released WHERE team IS NULL OR at_ts > timestamp '2024-05-01 00:00:00'")
     check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(r => r.viewName.endsWith("last_release") && r.stepName == "ordinal_scope_keys") shouldBe true
     checkNextDay("last_release", q, "ordinal_suffix_repair")
 
     Seq(
@@ -710,6 +766,43 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
       val plan = sql(unsafe).queryExecution.analyzed
       CalendarKeyed.plan(spark, plan, Seq("default.released"), java.time.Instant.now()) shouldBe None
     }
+  }
+
+  it("uses visible lookup keys from ranked groups without losing new or moved owners") {
+    sql("CREATE TABLE release_history(team STRING, region INT, revision INT) USING DELTA")
+    sql("CREATE TABLE release_labels(region INT, label STRING) USING DELTA")
+    sql("INSERT INTO release_history VALUES ('a',1,1),('a',1,2),('b',2,1),('c',NULL,2)")
+    sql("INSERT INTO release_labels VALUES (1,'west'), (NULL,'unassigned')")
+    val q = """WITH history AS (
+      | SELECT team,region,revision,lag(revision) OVER (PARTITION BY team ORDER BY revision) AS prior_revision
+      | FROM release_history), grouped AS (
+      | SELECT team,region,max(revision) AS latest, min(prior_revision) AS first_seen
+      | FROM history GROUP BY team,region)
+      | SELECT row_number() OVER (ORDER BY team, g.region) AS pos, g.team, g.region AS zone,
+      |        g.latest,g.first_seen,l.label,current_timestamp() AS checked
+      | FROM grouped g LEFT JOIN release_labels l ON g.region <=> l.region""".stripMargin
+    val view = "ranked_release_labels"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $q")
+    def check(): Unit = {
+      refreshMv(view)
+      val id    = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      val state = MvCatalog.lookup(spark, id).get.properties(ClockedCdf.Property)
+      val us = org.apache.spark.sql.catalyst.util.DateTimeUtils
+        .instantToMicros(java.time.Instant.parse(state.takeWhile(_ != '|')))
+      assertMvCorrect(view, q.replace("current_timestamp()", s"timestamp_micros($us)"))
+    }
+    sql("INSERT INTO release_labels VALUES (2,'east')")
+    check()
+    sql("UPDATE release_history SET region=2 WHERE team='a' AND revision=2")
+    sql("INSERT INTO release_history VALUES ('d',2,1)")
+    sql("UPDATE release_labels SET label='new' WHERE region=2 OR region IS NULL")
+    check()
+    sql("DELETE FROM release_labels WHERE region=2")
+    sql("DELETE FROM release_history WHERE team='b'")
+    check()
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith(view) && r.stepName == "ordinal_retained_lookup") shouldBe 3
   }
 
   it("repairs a ranked calendar spine after changes to grouped facts, lookup rows and the day") {
@@ -754,7 +847,91 @@ class CalendarKeyedCdfSpec extends IvmParitySpecBase("calendar-keyed") with CdfM
     check()
     sql("DELETE FROM codes WHERE state=1")
     check()
-    checkNextDay("daily_cells", query, "ranked_aggregate_spine")
+    // Force a collision with every cell. An unchanged day's measures must
+    // survive widening the repair beyond the expired day.
+    checkNextDay("daily_cells", query, "ranked_aggregate_spine", keyPredicate = _ => Some("true"))
+  }
+
+  it("uses only a necessary entity input to skip an empty history across clock ticks") {
+    sql("CREATE TABLE policy_dates(day INT) USING DELTA")
+    sql("CREATE TABLE policies(subject STRING) USING DELTA")
+    sql("CREATE TABLE overrides(subject STRING) USING DELTA")
+    val q = """WITH ticks AS (
+      | SELECT day, to_date(cast(day AS STRING),'yyyyMMdd') AS d,
+      |  CASE WHEN day=MAX(day) OVER () THEN current_timestamp() ELSE timestamp '2020-01-01' END AS checked
+      | FROM policy_dates
+      |), subjects AS (SELECT * FROM policies)
+      |SELECT subject,d,year(checked) AS y,
+      | rank() OVER (PARTITION BY subject,day ORDER BY d) AS r
+      |FROM subjects CROSS JOIN ticks""".stripMargin
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW history0 $policy AS $q")
+    val union = q.replace("FROM policies)", "FROM policies UNION ALL SELECT * FROM overrides)")
+    val multi = CalendarHistory
+      .plan(
+        spark,
+        sql(union).queryExecution.analyzed,
+        Seq("default.policy_dates", "default.policies", "default.overrides"),
+        java.time.Instant.now()
+      )
+      .get
+    multi.drivingTable shouldBe None
+    def check(change: String): Unit = {
+      sql(change)
+      refreshMv("history0")
+      assertMvCorrect("history0", q)
+    }
+    def skips = RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("history0") && r.stepName == "clocked_empty_driver")
+    val initial = mvDataVersion("history0")
+    check("INSERT INTO policy_dates VALUES (20200101)")
+    if (spark.version.startsWith("4.")) {
+      skips shouldBe 1
+      mvDataVersion("history0") shouldBe initial
+    }
+    val before = skips
+    check("INSERT INTO policies VALUES ('one'),(NULL)")
+    check("DELETE FROM policies")
+    skips shouldBe before
+  }
+
+  it("shares only a bounded fixed-width calendar with a repeated global extremum") {
+    import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, WithCTE}
+    import org.apache.spark.sql.openivm.StreamingDatasetAccess
+
+    val calendar = "SELECT day, max(day) OVER () AS last FROM VALUES (1), (2), (2), (NULL) AS dates(day)"
+    def shape(body: String): WithCTE =
+      sql(s"WITH periods AS ($body) SELECT * FROM periods UNION ALL SELECT * FROM periods").queryExecution.analyzed
+        .asInstanceOf[WithCTE]
+
+    val tree    = shape(calendar)
+    val anchor  = tree.cteDefs.head
+    def planned = CalendarHistory.shareCalendar(spark, tree, anchor.id)(sql(calendar))
+    val updated = planned
+    updated.cteDefs.head.child.isInstanceOf[LocalRelation] shouldBe true
+    updated.cteDefs.head.output shouldBe anchor.output
+    val expected = StreamingDatasetAccess.ofRows(spark, tree).collect().toSeq
+    StreamingDatasetAccess.ofRows(spark, updated).collect().toSeq should contain theSameElementsAs expected
+
+    val cost    = "spark.sql.files.openCostInBytes"
+    val initial = spark.conf.getOption(cost)
+    try {
+      // Two consumers, two columns plus the null bitmap. Only three of the four rows fit.
+      spark.conf.set(cost, "144")
+      (planned eq tree) shouldBe true
+    } finally initial.fold(spark.conf.unset(cost))(spark.conf.set(cost, _))
+
+    for (
+      query <- Seq(
+        calendar.replace("SELECT day", "SELECT cast(day as string)"),
+        calendar.replace("max(day) OVER ()", "row_number() OVER (ORDER BY day)")
+      )
+    ) {
+      val other = shape(query)
+      val kept  = CalendarHistory.shareCalendar(spark, other, other.cteDefs.head.id)(fail("unexpected calendar read"))
+      (kept eq other) shouldBe true
+    }
   }
 
   it("limits clock repairs to the changed reporting periods and follows cross-period candidates") {
