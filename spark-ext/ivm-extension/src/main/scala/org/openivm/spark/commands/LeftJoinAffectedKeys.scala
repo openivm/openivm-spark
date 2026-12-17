@@ -28,9 +28,15 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       case None if node.children.isEmpty || node.expressions.exists(SubqueryExpression.hasSubquery) => all
       case None => node.children.iterator.flatMap(inputs).toSet
     }
+    // Prove the entire lookup constant, not just a leaf beneath a varying expression.
+    def fixed(plan: LogicalPlan): Boolean =
+      !plan.isStreaming && FullSourceSnapshot.isConstant(plan) && !plan.exists {
+        case _: CTERelationRef | _: Window => true
+        case node                          => !node.expressions.forall(AppendOnlyProjection.rowLocal)
+      }
     InlineCTE(alwaysInline = true)(analyzed)
       .collectWithSubqueries {
-        case join @ Join(left, right, LeftOuter, _, _) =>
+        case join @ Join(left, right, LeftOuter, _, _) if !fixed(right) =>
           val width = UnionRepairKeys.equalities(join, right).count { case (key, _, _) =>
             key.references.nonEmpty && key.references.subsetOf(left.outputSet)
           }
