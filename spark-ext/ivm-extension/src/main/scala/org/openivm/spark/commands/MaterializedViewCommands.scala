@@ -8902,43 +8902,65 @@ case class RefreshMaterializedViewCommand(
                 overwriteKeySlice(current, filter)
               }
             }
-            if (plan.targetKey != "openivm_left_key") profile.appendStep("left_join_projected_fact_key", "", 0L)
-            if (plan.appendedFacts) profile.appendStep("left_join_typed_append_facts", "", 0L)
-            if (plan.membershipJoins > 0)
-              profile.appendStep("left_join_distinct_membership", s"count=${plan.membershipJoins}", 0L)
-            val rows     = plan.scopedRows.get
-            val suffix   = UUID.randomUUID().toString.replace("-", "")
-            val keysView = s"openivm_typed_left_keys_$suffix"
-            val rowsView = s"openivm_typed_left_rows_$suffix"
-            views ++= Seq(keysView, rowsView)
-            // The DELETE markers and the scoped replacement read the same key bag.
-            // Reuse it when deriving the keys involves more than one changed input.
-            if (cdfChangeBatches.size > 1 && plan.keys.storageLevel == org.apache.spark.storage.StorageLevel.NONE) {
-              cachedKeys = Some(plan.keys.persist())
-              profile.appendStep("left_join_typed_cache_keys", "", 0L)
-            }
-            plan.keys.createOrReplaceTempView(keysView)
-            rows.createOrReplaceTempView(rowsView)
-            val marker    = quoteCol(s"openivm_insert_$suffix")
-            val target    = s"delta.${quoteCol(meta.location)}"
-            val columns   = rows.columns.toSeq.map(quoteCol)
-            val select    = columns.mkString(", ")
-            val targetKey = quoteCol(plan.targetKey)
-            val tombstones = columns
-              .map { column =>
-                if (column == targetKey) s"openivm_left_key AS $column" else s"NULL AS $column"
+            // The MERGE below compares all stored and replacement rows of a key.
+            // Run it only when the measured key groups bound that work.
+            def cacheKeys(): Unit =
+              if (plan.keys.storageLevel == org.apache.spark.storage.StorageLevel.NONE) {
+                cachedKeys = Some(plan.keys.persist())
+                profile.appendStep("left_join_typed_cache_keys", "", 0L)
               }
-              .mkString(", ")
-            val values = columns.map(c => s"d.$c").mkString(", ")
-            return applyBoundedCdf(cdfChangeBatches, "left_join_typed_keyed_replace") {
-              spark
-                .sql(s"""MERGE INTO $target AS v USING (
+            val guardStart = System.nanoTime()
+            val guard = Try {
+              LeftJoinKeyedRepairGuard.evaluate(
+                spark.read.format("delta").load(meta.location),
+                plan.targetKey,
+                plan.keys
+              )(cacheKeys())
+            }.recover { case NonFatal(error) =>
+              logDebug("Retaining native SQL after the keyed left-join guard failed", error)
+              LeftJoinKeyedRepairGuard.Decision(keyed = false, "unmeasured", -1L)
+            }.get
+            profile.appendStep(
+              LeftJoinKeyedRepairGuard.StepName,
+              guard.detail,
+              (System.nanoTime() - guardStart) / 1000000L
+            )
+            if (guard.keyed) {
+              if (plan.targetKey != "openivm_left_key") profile.appendStep("left_join_projected_fact_key", "", 0L)
+              if (plan.appendedFacts) profile.appendStep("left_join_typed_append_facts", "", 0L)
+              if (plan.membershipJoins > 0)
+                profile.appendStep("left_join_distinct_membership", s"count=${plan.membershipJoins}", 0L)
+              val rows     = plan.scopedRows.get
+              val suffix   = UUID.randomUUID().toString.replace("-", "")
+              val keysView = s"openivm_typed_left_keys_$suffix"
+              val rowsView = s"openivm_typed_left_rows_$suffix"
+              views ++= Seq(keysView, rowsView)
+              // The DELETE markers and the scoped replacement read the same key bag.
+              // Reuse it when deriving the keys involves more than one changed input.
+              if (cdfChangeBatches.size > 1) cacheKeys()
+              plan.keys.createOrReplaceTempView(keysView)
+              rows.createOrReplaceTempView(rowsView)
+              val marker    = quoteCol(s"openivm_insert_$suffix")
+              val target    = s"delta.${quoteCol(meta.location)}"
+              val columns   = rows.columns.toSeq.map(quoteCol)
+              val select    = columns.mkString(", ")
+              val targetKey = quoteCol(plan.targetKey)
+              val tombstones = columns
+                .map { column =>
+                  if (column == targetKey) s"openivm_left_key AS $column" else s"NULL AS $column"
+                }
+                .mkString(", ")
+              val values = columns.map(c => s"d.$c").mkString(", ")
+              return applyBoundedCdf(cdfChangeBatches, "left_join_typed_keyed_replace") {
+                spark
+                  .sql(s"""MERGE INTO $target AS v USING (
                  |SELECT $tombstones, FALSE AS $marker FROM ${quoteCol(keysView)}
                  |UNION ALL SELECT $select, TRUE AS $marker FROM ${quoteCol(rowsView)}
                  |) AS d ON v.$targetKey <=> d.$targetKey AND NOT d.$marker
                  |WHEN MATCHED THEN DELETE
                  |WHEN NOT MATCHED AND d.$marker THEN INSERT ($select) VALUES ($values)""".stripMargin)
-                .collect()
+                  .collect()
+              }
             }
           }
         } finally {
