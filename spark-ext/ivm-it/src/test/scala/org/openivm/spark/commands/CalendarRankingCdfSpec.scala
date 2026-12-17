@@ -24,11 +24,14 @@ class CalendarRankingCdfSpec extends IvmParitySpecBase("calendar-ranking") with 
               |) SELECT k,id FROM eligible WHERE position=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW recent_top REFRESH POLICY INCREMENTAL STRICT AS $q")
     val version = mvDataVersion("recent_top")
-    for (n <- 3 to 4) {
-      sql(s"INSERT INTO recent VALUES (2,$n,current_date())")
-      refreshMv("recent_top")
-      assertMvCorrect("recent_top", q)
-    }
+    sql("CACHE TABLE recent_top")
+    try {
+      for (n <- 3 to 4) {
+        sql(s"INSERT INTO recent VALUES (2,$n,current_date())")
+        refreshMv("recent_top")
+        assertMvCorrect("recent_top", q)
+      }
+    } finally sql("UNCACHE TABLE IF EXISTS recent_top")
     mvDataVersion("recent_top") shouldBe version + 2
     val changes = spark.read
       .format("delta")

@@ -15,7 +15,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
 }
 import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, row_number}
-import org.apache.spark.sql.types.{DateType, IntegerType, LongType, NullType, StringType, TimestampType}
+import org.apache.spark.sql.types.{BinaryType, DateType, IntegerType, LongType, NullType, StringType, TimestampType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
 /** A projected global ROW_NUMBER can shift following rows, even when the
@@ -89,15 +89,18 @@ private[commands] final case class OrdinalSuffix(
       // The earliest changed leading key bounds the untouched prefix,
       // including when the affected cells have a composite key. A clock
       // tick may also change the labels in the prefix.
+      // Keep binary-collated strings byte-exact on both sides of the comparison.
+      // A JVM String round-trip can change invalid UTF-8 bytes and move the boundary.
+      val leading = if (rows.schema(order.head).dataType == StringType) key.cast(BinaryType) else key
       val prefix = if (clock.isEmpty && keys.columns.contains(order.head)) {
-        probe.select(key).orderBy(sort.head).take(1).headOption.map(first => Option(first.get(0)))
+        probe.orderBy(sort.head).select(leading).take(1).headOption.map(first => Option(first.get(0)))
       } else Some(None)
       prefix.foreach { first =>
         val prior  = StatementClockProjection.previousRows(input.spark, input.meta)
         val local  = input.spark.sparkContext.isLocal && (clock.isEmpty || repairGroups.nonEmpty)
         val target = if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
         val old    = if (hasConstant) target.where(col(quote(rank)) > 0) else target
-        val before = first.fold(lit(false))(v => key.isNull || key < lit(v))
+        val before = first.fold(lit(false))(v => key.isNull || leading < lit(v))
         val offset = if (first.isEmpty) 0L else old.where(before).count()
         // A hash collision can widen the suffix repair, but cannot pull a row
         // out of the untouched prefix. A scoped aggregate must be widened too.

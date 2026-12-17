@@ -79,6 +79,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       eligibleKeys: Option[Set[String]] = None,
       useCurrentOwner: Boolean = false,
       allowTaggedOwners: Boolean = false,
+      filterDistinctImages: Boolean = false,
       priorOwner: => Option[LogicalPlan] = None
   ): Either[String, (DataFrame, DataFrame)] = try {
     val inlined = InlineCTE(alwaysInline = true)(analyzed)
@@ -115,7 +116,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         key: Expression,
         attributes: Seq[Attribute],
         lookup: Option[Lookup] = None,
-        expanded: Option[Generate] = None
+        replay: Option[LogicalPlan] = None
     )
 
     def equalities(join: Join, side: LogicalPlan): Seq[(Expression, Expression, Boolean)] = {
@@ -254,10 +255,14 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
         case leaf if sourceOf(leaf).nonEmpty =>
           val name = sourceOf(leaf).get
           if (changed(name)) Seq(Arm(name, key, leaf.output)) else Nil
-        case a: SubqueryAlias                              => trace(a.child, key)
-        case p: Project                                    => trace(p.child, through(key, p.output, p.projectList))
-        case f: Filter                                     => trace(f.child, key)
-        case s: Sort if bindCalendar.nonEmpty && !s.global => trace(s.child, key)
+        case a: SubqueryAlias => trace(a.child, key)
+        case p: Project       => trace(p.child, through(key, p.output, p.projectList))
+        // Apply the original row-local guard to both CDF images before evaluating
+        // a grouping expression such as an ANSI cast that is partial outside the filter.
+        case f: Filter if filterDistinctImages && sources.size == 1 =>
+          Seq(Arm(sources.head, key, f.output, replay = Some(f)))
+        case f: Filter                                                               => trace(f.child, key)
+        case s: Sort if bindCalendar.nonEmpty && !s.global                           => trace(s.child, key)
         case g: Generate if bindCalendar.nonEmpty && g.generator.isInstanceOf[Stack] =>
           // STACK expands a single row. An inherited owner still covers every
           // output, including a change to the number of unpivoted rows.
@@ -269,7 +274,7 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
           val names = g.collect { case n if sourceOf(n).nonEmpty => sourceOf(n).get }.distinct
           require(names.size == 1)
           val source = names.head
-          if (changed(source)) Seq(Arm(source, key, g.output, expanded = Some(g))) else Nil
+          if (changed(source)) Seq(Arm(source, key, g.output, replay = Some(g))) else Nil
         case g: Generate if grid && g.generator.isInstanceOf[org.apache.spark.sql.catalyst.expressions.Explode] =>
           // Only inherited key columns survive the child output check.
           trace(g.child, key)
@@ -628,10 +633,10 @@ private[commands] object UnionRepairKeys extends PredicateHelper {
       source -> direct.get(source).flatMap(_.changes).getOrElse(cdf(source)).queryExecution.analyzed
     }.toMap
     val scans = proofs.head._2.indices.map { index =>
-      val Arm(source, _, attrs, lookup, expansion) = proofs.head._2(index)
-      val delta = expansion.fold(feeds(source)) { g =>
+      val Arm(source, _, attrs, lookup, replay) = proofs.head._2(index)
+      val delta = replay.fold(feeds(source)) { plan =>
         AppendOnlyProjection
-          .rewriteInputs(g, allowUnion = false, allowExplode = true) { leaf =>
+          .rewriteInputs(plan, allowUnion = false, allowExplode = true) { leaf =>
             if (!sourceOf(leaf).contains(source)) None
             else {
               val feed = feeds(source)

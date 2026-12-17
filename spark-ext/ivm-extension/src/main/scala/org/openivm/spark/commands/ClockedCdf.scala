@@ -4,6 +4,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
@@ -28,6 +29,7 @@ private[commands] object ClockedCdf {
     def reason: String
     def refreshType: Int
     def refreshTypeName: String
+    def byteExactOrder: Boolean               = false
     def unchanged(previous: Instant): Boolean = false
     // Only plans that cannot emit a row without this input can name a driver.
     def drivingTable: Option[String] = None
@@ -250,14 +252,31 @@ private[commands] object ClockedCdf {
       )
       def read(batch: CdfChangeBatch): DataFrame = {
         val source = inputs(batch.baseTable)
-        val raw = spark.read
-          .format("delta")
-          .option("ignoreMissingFiles", "false")
-          .option("ignoreCorruptFiles", "false")
-          .option("readChangeFeed", "true")
-          .option("startingVersion", batch.startVersionExclusive + 1L)
-          .option("endingVersion", source.version)
-          .load(source.dataPath)
+        val raw = if (plan.byteExactOrder) {
+          // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
+          // change DataFrame directly so malformed UTF-8 cannot move a rank key.
+          val conf = spark.sessionState.conf
+          require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Ordinal repair requires strict file reads")
+          val log =
+            locked.get(source.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source.dataPath)).get
+          val end = log.getSnapshotAt(source.version)
+          require(end.version == source.version && end.metadata.id == source.tableId)
+          CDCReader.changesToBatchDF(
+            log,
+            batch.startVersionExclusive + 1L,
+            source.version,
+            spark,
+            readSchemaSnapshot = Some(end)
+          )
+        } else
+          spark.read
+            .format("delta")
+            .option("ignoreMissingFiles", "false")
+            .option("ignoreCorruptFiles", "false")
+            .option("readChangeFeed", "true")
+            .option("startingVersion", batch.startVersionExclusive + 1L)
+            .option("endingVersion", source.version)
+            .load(source.dataPath)
         MvProjectionSource.project(
           raw,
           source.schema,

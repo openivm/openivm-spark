@@ -209,7 +209,9 @@ class NetProjectionTerminalCdfSpec extends IvmParitySpecBase("terminal-projectio
     }
     val snapshot = log.update()
     val checksum = snapshot.checksumOpt.isDefined
-    check("DELETE FROM deliveries WHERE id=2")
+    sql("CACHE TABLE labels")
+    try check("DELETE FROM deliveries WHERE id=2")
+    finally sql("UNCACHE TABLE IF EXISTS labels")
     if (checksum) {
       val committed = log.update()
       committed.version shouldBe snapshot.version + 1L

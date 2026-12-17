@@ -56,6 +56,26 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
       .count(r => r.viewName.endsWith("measured") && r.stepName == "scoped_group_repair") shouldBe 2
   }
 
+  it("filters both images before deriving a distinct group's ANSI cast key") {
+    val ansi    = "spark.sql.ansi.enabled"
+    val initial = spark.conf.get(ansi)
+    spark.conf.set(ansi, "true")
+    try {
+      sql("CREATE TABLE readings(s STRING, x INT, y INT) USING DELTA")
+      sql("INSERT INTO readings VALUES ('1',1,1)")
+      val q = """SELECT CAST(s AS INT) k, COUNT(DISTINCT x) nx, COUNT(DISTINCT y) ny
+                |FROM readings WHERE s RLIKE '^[0-9]+$' GROUP BY CAST(s AS INT)""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW counted_readings REFRESH POLICY INCREMENTAL STRICT AS $q")
+      def check(dml: String): Unit = {
+        sql(dml)
+        refreshMv("counted_readings")
+        assertMvCorrect("counted_readings", q)
+      }
+      check("INSERT INTO readings VALUES ('bad',2,3)")
+      check("UPDATE readings SET s=CASE WHEN s='bad' THEN '2' ELSE 'bad' END")
+    } finally spark.conf.set(ansi, initial)
+  }
+
   it("restores later balances across both arms of a grouped event stream") {
     sql("CREATE TABLE periods(id INT, team INT, started INT, ended INT) USING DELTA")
     sql("CREATE TABLE teams(team INT, owner STRING) USING DELTA")
@@ -236,6 +256,22 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     RefreshProfileCatalog
       .scanAll(spark)
       .exists(r => r.viewName.endsWith("run_scores") && r.stepName == "scoped_group_repair") shouldBe true
+  }
+
+  it("repairs a grouped union when only its literal-key arm changes") {
+    sql("CREATE TABLE owners_by_name(k STRING) USING DELTA")
+    sql("CREATE TABLE owner_hits(k STRING) USING DELTA")
+    sql("CREATE TABLE unassigned(n BIGINT) USING DELTA")
+    sql("INSERT INTO owners_by_name VALUES ('other'),('fixed')")
+    sql("INSERT INTO owner_hits VALUES ('other'),('fixed')")
+    val q = """SELECT a.k, COUNT(*) n FROM owners_by_name a JOIN owner_hits b ON a.k=b.k GROUP BY a.k
+              |UNION ALL SELECT 'other', n FROM unassigned""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW hit_totals REFRESH POLICY INCREMENTAL STRICT AS $q")
+    for (dml <- Seq("INSERT INTO unassigned VALUES (1),(2)", "DELETE FROM unassigned")) {
+      sql(dml)
+      refreshMv("hit_totals")
+      assertMvCorrect("hit_totals", q)
+    }
   }
 
   it("joins just one UNION ALL arm when every other arm has a disqualifying literal") {
@@ -653,6 +689,19 @@ class GroupProjectionAffectedKeysCdfSpec extends IvmParitySpecBase("group-projec
     OrdinalSuffix.analyze(unsafe.queryExecution.analyzed, composite = true) shouldBe None
     val moving = spark.sql(q.replace("'Unknown' AS k", "CAST(current_date() AS STRING) AS k"))
     OrdinalSuffix.analyze(moving.queryExecution.analyzed, composite = true) shouldBe None
+  }
+
+  it("keeps malformed UTF-8 rank keys distinct from the replacement character") {
+    sql("CREATE TABLE byte_keys(k STRING) USING DELTA")
+    sql("INSERT INTO byte_keys VALUES (NULL),('a'),(CAST(X'EFBFBD' AS STRING))")
+    val q = "SELECT k, ROW_NUMBER() OVER (ORDER BY k) AS rn FROM byte_keys"
+    sql(s"CREATE MATERIALIZED VIEW byte_ranks REFRESH POLICY INCREMENTAL STRICT AS $q")
+    sql("INSERT INTO byte_keys SELECT CAST(X'80' AS STRING)")
+    refreshMv("byte_ranks")
+    assertMvCorrect("byte_ranks", q)
+    sql("DELETE FROM byte_keys WHERE hex(k)='80'")
+    refreshMv("byte_ranks")
+    assertMvCorrect("byte_ranks", q)
   }
 
   it("reranks events at microsecond precision and follows an identity cast below the window") {

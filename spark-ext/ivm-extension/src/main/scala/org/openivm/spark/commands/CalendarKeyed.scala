@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.optimizer.{InlineCTE, PullupCorrelatedPredi
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, JoinType, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, TimestampType}
+import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, StringType, TimestampType}
 import org.openivm.spark.common.RefreshTypeCode
 
 import java.time.{Instant, ZoneId}
@@ -220,6 +220,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       }
     case _ => false
   }
+
+  // A date transition includes departing rows, even though today's filter rejects them.
+  private def filterDistinctImages(plan: LogicalPlan, boundaries: Seq[Boundary]): Boolean =
+    boundaries.isEmpty && UnionRepairKeys.distinctCounts(plan)
 
   // Strict plans can share the same source pinning and partition repair
   // without a clock when their keys cover all input occurrences.
@@ -472,6 +476,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         calendarDomain = grid,
         eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)).orElse(extrema.map(_.keys)),
         allowTaggedOwners = extrema.nonEmpty,
+        filterDistinctImages = filterDistinctImages(frozen, boundaries),
         useCurrentOwner = ordinal.exists(_.clock.isDefined)
       )
       .toOption
@@ -500,8 +505,9 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       ordinal: Option[OrdinalSuffix],
       extrema: Option[ClockComparison.Proof]
   ) extends Plan {
-    private val numberedHistory = orderedRows(frozen) || historyJoin(frozen)
-    private val groupedLookup   = groupedInterval(frozen) || projectedGroups(frozen)
+    override val byteExactOrder: Boolean = ordinal.exists(_.order.exists(k => frozen.schema(k).dataType == StringType))
+    private val numberedHistory          = orderedRows(frozen) || historyJoin(frozen)
+    private val groupedLookup            = groupedInterval(frozen) || projectedGroups(frozen)
     val reason =
       if (extrema.nonEmpty) "timestamp_boundary_repair"
       else if (ordinal.nonEmpty) "ordinal_suffix_repair"
@@ -592,10 +598,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       }
       val updates =
         (cdf ++ clock ++ events).groupBy(_._1).map { case (n, parts) => n -> parts.map(_._2).reduce(_ unionByName _) }
-      // On a date transition use the same all-source key proof as CREATE.
-      // Empty relations provide the schema without reading unchanged sources.
+      // A grouped UNION may change only on its literal-key arm. Preserve
+      // the CREATE proof using empty feeds for the other arms, as on a date tick.
+      val groupedUnion = groupedLookup && frozen.isInstanceOf[Union] && updates.nonEmpty
       val feeds =
-        if (dayChange.isEmpty && extrema.isEmpty) updates
+        if (dayChange.isEmpty && extrema.isEmpty && !groupedUnion) updates
         else
           current.map { case (name, rows) =>
             name -> updates.getOrElse(
@@ -647,6 +654,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
             calendarDomain = grid,
             eligibleKeys = ordinal.map(_.order.toSet).orElse(flag.map(_.stable)).orElse(extrema.map(_.keys)),
             allowTaggedOwners = extrema.nonEmpty,
+            filterDistinctImages = filterDistinctImages(frozen, boundaries),
             useCurrentOwner = ordinal.exists(_.clock.isDefined),
             priorOwner = if (previous == today && spark.sparkContext.isLocal) {
               val old = StatementClockProjection.previousRows(spark, input.meta)

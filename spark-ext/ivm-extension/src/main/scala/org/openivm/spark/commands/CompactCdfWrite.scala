@@ -352,7 +352,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
       conf.getConf(DeltaSQLConf.DELTA_IDEMPOTENT_DML_TXN_VERSION).isEmpty
     if (!canStage) return None
     DeltaTableVersion.deltaLogOption(spark, meta.location).flatMap { log =>
-      log.withNewTransaction(None) { txn =>
+      val written = log.withNewTransaction(None) { txn =>
         val head = txn.snapshot
         require(
           head.version == meta.lastVersion && id.contains(head.metadata.id),
@@ -400,6 +400,9 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           old.size
         }
       }
+      // Direct commits bypass Delta's normal cache refresh after a write.
+      written.foreach(_ => spark.catalog.refreshByPath(meta.location))
+      written
     }
   }
 
