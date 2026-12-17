@@ -11938,7 +11938,38 @@ case class RefreshMaterializedViewCommand(
                   }
               }
               val terminalMerge = if (keyedMaxBy.isEmpty) terminalCurrentDiffMerge() else winnerMerge
-              val checkedWrite  = winnerMerge.flatMap(_ => checkedWinners)
+              // The stepwise program writes the complete grouped snapshot and the changed
+              // keys to Delta, then deletes and reinserts those keys. Comparing the snapshot
+              // with the stored rows directly writes only the rows that differ.
+              val groupDiff =
+                if (
+                  keyedMaxBy.isEmpty && terminalMerge.isEmpty && meta.refreshType == RefreshTypeCode.GroupRecompute &&
+                  preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
+                  executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L &&
+                  !propagation.requiresDmlInterception && propagation.requiresMvCdf && cdfChangeBatches.nonEmpty &&
+                  cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
+                  !filteredBackingCascade && targetHasCdf
+                )
+                  SparkRefreshRewriter
+                    .terminalCurrentDiff(
+                      rewritten.statements,
+                      mergeTargetId,
+                      name.table,
+                      meta.location,
+                      meta.lastVersion
+                    )
+                    .flatMap { case (snapshot, _, _) =>
+                      val target  = spark.read.format("delta").load(meta.location).schema
+                      val current = spark.sql(snapshot.body)
+                      if (
+                        current.schema.map(f => f.name -> f.dataType) == target.map(f => f.name -> f.dataType) &&
+                        RecomputeDiff.supports(target) &&
+                        DeltaTableVersion.requireLatest(spark, meta.location) == meta.lastVersion
+                      ) Some(current -> target)
+                      else None
+                    }
+                else None
+              val checkedWrite = winnerMerge.flatMap(_ => checkedWinners)
               val written = checkedWrite.exists { checked =>
                 checked.write match {
                   case SharedMaxByAggregateRule.Unchanged =>
@@ -11960,6 +11991,17 @@ case class RefreshMaterializedViewCommand(
                 }
               }
               if (written) {
+                cascadeProducedChanges = false
+              } else if (groupDiff.isDefined) {
+                val (current, target) = groupDiff.get
+                val prior   = spark.read.format("delta").option("versionAsOf", meta.lastVersion).load(meta.location)
+                val changed = RecomputeDiff.changes(current, prior, target).persist()
+                try {
+                  val (shrunk, appended) = profile.timeStep("recompute_diff_write") {
+                    RecomputeDiff.write(spark, meta.location, changed, target)
+                  }
+                  profile.appendStep("group_recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
+                } finally changed.unpersist()
                 cascadeProducedChanges = false
               } else if (terminalMerge.isDefined) {
                 val (merge, stages, reduced) = terminalMerge.get

@@ -3,10 +3,10 @@ package org.openivm.spark.parity
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** IVM-DS `fact_*_hist_12m`: counts over a history, LEFT JOINed to sums over its distinct
-  * members on null-safe keys. The default refresh writes the current snapshot and the
-  * changed keys once each and then replaces those keys. On IVM-DS SF100 the single
-  * keyed-replace MERGE of `terminalCurrentDiffMerge` recomputed both inside the MERGE
-  * and took 22 to 200 s per view against 4 to 8 s, so it stays opt-in.
+  * members on null-safe keys. The refresh compares the recomputed grouped snapshot with the
+  * stored rows and writes only the rows that differ. On IVM-DS SF100 the single keyed-replace
+  * MERGE of `terminalCurrentDiffMerge` recomputed the snapshot inside the MERGE and took 22 to
+  * 200 s per view against 4 to 8 s for the stepwise program, so it stays opt-in.
   */
 class GroupRecomputeHistoryCdfSpec extends IvmParitySpecBase("group-recompute-history") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map("spark.openivm.profile.refresh" -> "true")
@@ -33,7 +33,7 @@ class GroupRecomputeHistoryCdfSpec extends IvmParitySpecBase("group-recompute-hi
          |FROM range($from, $to)""".stripMargin
     )
 
-  it("replaces the changed keys of a history count stepwise and matches a full recompute") {
+  it("writes only the differing rows of a history count and matches a full recompute") {
     sql(
       """CREATE TABLE history (day DATE, household BIGINT, channel STRING, role STRING, member BIGINT,
         |  units DOUBLE, path STRING, capacity BIGINT) USING DELTA""".stripMargin
@@ -59,9 +59,9 @@ class GroupRecomputeHistoryCdfSpec extends IvmParitySpecBase("group-recompute-hi
       detail should include("refresh_type=GROUP_RECOMPUTE")
     }
     profile.count(_.getAs[String]("step_name") == "terminal_current_diff_merge") shouldBe 0
-    val kinds = profile
+    profile.count(_.getAs[String]("step_name") == "group_recompute_diff") shouldBe 2
+    profile
       .filter(_.getAs[String]("step_name") == "execute_refresh_sql_stmt")
-      .map(_.getAs[String]("detail"))
-    kinds.count(_.contains("stmt_kind=view_delta_ctas")) shouldBe 4
+      .count(_.getAs[String]("detail").contains("stmt_kind=view_delta_ctas")) shouldBe 0
   }
 }
