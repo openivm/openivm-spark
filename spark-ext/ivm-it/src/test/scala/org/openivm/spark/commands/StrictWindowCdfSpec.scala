@@ -4,26 +4,29 @@ import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageCompleted}
 import org.apache.spark.sql.execution.SparkPlanInfo
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import scala.collection.mutable
 
 class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
-  private val strict = "REFRESH POLICY INCREMENTAL STRICT"
+  override protected def extraSparkConf: Map[String, String] =
+    Map(FeatureGate.ProfileRefreshKey -> "true", FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  private val hash = "0123456789abcdef0123456789abcdef"
+  private val strict =
+    s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') REFRESH POLICY INCREMENTAL STRICT"
 
   // A filter on the result can keep CDF sparse while still ranking every input group.
   private def refresh(view: String, query: String, stable: String): Unit = {
     val version = mvDataVersion(view)
-    val inputs = mutable.Set.empty[Long]
-    val counts = mutable.Map.empty[Long, Long]
+    val inputs  = mutable.Set.empty[Long]
+    val counts  = mutable.Map.empty[Long, Long]
     val listener = new SparkListener {
       def input(n: SparkPlanInfo): Unit = {
         n.metrics.find(_.name == "number of output rows") match {
-          case Some(metric) => inputs += metric.accumulatorId
+          case Some(metric)                 => inputs += metric.accumulatorId
           case None if n.children.size == 1 => input(n.children.head)
-          case _ => ()
+          case _                            => ()
         }
       }
       def visit(n: SparkPlanInfo): Unit = {
@@ -31,9 +34,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
         n.children.foreach(visit)
       }
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
-        case s: SparkListenerSQLExecutionStart => visit(s.sparkPlanInfo)
+        case s: SparkListenerSQLExecutionStart          => visit(s.sparkPlanInfo)
         case s: SparkListenerSQLAdaptiveExecutionUpdate => visit(s.sparkPlanInfo)
-        case _ => ()
+        case _                                          => ()
       }
       override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
         event.stageInfo.accumulables.foreach { case (id, info) =>
@@ -43,18 +46,31 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     val sc = spark.sparkContext
     OpenIvmCostCountBus.drain(sc)
     sc.addSparkListener(listener)
-    try {
-      refreshMv(view)
-      OpenIvmCostCountBus.drain(sc)
-    } finally sc.removeSparkListener(listener)
+    val result =
+      try {
+        val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        OpenIvmCostCountBus.drain(sc)
+        row
+      } finally sc.removeSparkListener(listener)
     assertMvCorrect(view, query)
-    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view)).filter(_.stepName.startsWith("window"))
-    val cdf = spark.read.format("delta").option("readChangeFeed","true").option("startingVersion",version + 1)
-      .load(mvDataLocation(view)).where(stable).count()
+    val refreshId = result.getAs[String]("refresh_id")
+    val steps =
+      RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId).filter(_.stepName.startsWith("window"))
+    val cdf = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+      .where(stable)
+      .count()
     withClue(s"window inputs=$counts, stable CDF=$cdf, ${steps.map(s => s.stepName -> s.detail)}") {
       counts.values.exists(_ > 0) shouldBe true
       counts.values.max should be < 16L
       cdf shouldBe 0L
+      result.getAs[String]("outcome") shouldBe "incremental_executed"
+      result.getAs[String]("reason") shouldBe "window_partition_keys"
+      steps.exists(_.stepName == "window_partition_keys") shouldBe true
+      RefreshEvidence.evidence(spark, view, refreshId) should include("\"reason\":\"window_partition_keys\"")
     }
   }
 
@@ -87,12 +103,109 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |LEFT JOIN teams t ON t.team=g.team AND t.rn=1
       |LEFT JOIN names n ON n.item=m.item AND n.rn=1 WHERE m.rn=1""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW sw_prices $strict AS $query")
+    val child = "SELECT id,team FROM sw_prices WHERE item_name IS NOT NULL"
+    sql(s"CREATE MATERIALIZED VIEW sw_price_copy $strict AS $child")
     sql("UPDATE sw_rates SET category=3 WHERE item=1")
     refresh("sw_prices", query, "id <> '1'")
+    refreshMv("sw_price_copy")
+    assertMvCorrect("sw_price_copy", child)
+    val version = mvDataVersion("sw_prices")
+    sql("INSERT INTO sw_bids VALUES (1,9,5)")
+    refreshMv("sw_prices")
+    mvDataVersion("sw_prices") shouldBe version
+    refreshMv("sw_prices")
+    mvDataVersion("sw_prices") shouldBe version
     sql("UPDATE sw_teams SET label='changed' WHERE team=3")
     refresh("sw_prices", query, "id NOT IN ('1','3')")
     sql("UPDATE sw_bids SET slot=17 WHERE slot=1")
     sql("DELETE FROM sw_tags WHERE category=3")
     refresh("sw_prices", query, "id NOT IN ('1','3','17')")
+    refreshMv("sw_price_copy")
+    assertMvCorrect("sw_price_copy", child)
+  }
+
+  it("expands a hidden partition to both old and new rollups, including unchanged contributors") {
+    sql("CREATE TABLE sw_measures (meter INT, site INT, zone STRING, ts TIMESTAMP, n INT) USING DELTA")
+    sql("CREATE TABLE sw_periods (site INT, zone STRING, owner INT, start_at DATE, end_at DATE) USING DELTA")
+    sql("INSERT INTO sw_measures SELECT id,id,'west',TIMESTAMP '2026-01-01',1 FROM range(16)")
+    sql("INSERT INTO sw_measures VALUES (20,20,'west','2026-01-01',2)")
+    sql("INSERT INTO sw_periods SELECT id,'west',id,DATE '2025-10-01',NULL FROM range(16)")
+    sql("INSERT INTO sw_periods VALUES (20,'west',1,'2025-10-01',NULL)")
+    sql(s"CREATE MATERIALIZED VIEW sw_observed $strict AS SELECT * FROM sw_measures")
+    val query = """WITH daily AS (
+      | SELECT meter,site,zone,CAST(ts AS DATE) AS d,SUM(n) AS units
+      | FROM sw_observed GROUP BY meter,site,zone,CAST(ts AS DATE)
+      |), candidates AS (
+      | SELECT a.*,b.owner,COUNT(b.owner) OVER(PARTITION BY SHA2(CONCAT_WS('|',a.meter,a.d),256)) AS matches
+      | FROM daily a LEFT JOIN sw_periods b ON a.site=b.site AND a.zone=b.zone
+      | AND a.d>=b.start_at AND (b.end_at IS NULL OR a.d<b.end_at)
+      |)
+      |SELECT owner,zone,d,SUM(units) AS total FROM candidates
+      |WHERE matches=1 AND owner IS NOT NULL GROUP BY owner,zone,d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_rollup $strict AS $query")
+    sql("INSERT INTO sw_measures VALUES (1,2,'west','2026-01-01',4)")
+    refreshMv("sw_observed")
+    refresh("sw_rollup", query, "owner <> 1")
+    sql("DELETE FROM sw_measures WHERE meter=1 AND site=2")
+    sql("UPDATE sw_periods SET owner=4 WHERE site=1")
+    refreshMv("sw_observed")
+    refresh("sw_rollup", query, "owner NOT IN (1,4)")
+    sql("UPDATE sw_periods SET end_at='2025-12-31' WHERE site=1")
+    refresh("sw_rollup", query, "owner <> 4")
+  }
+
+  it("restricts both ordered interval histories before LAG and LEAD, including lookup-only changes") {
+    sql("CREATE TABLE sw_events (entity INT, region STRING, moment INT, ref STRING) USING DELTA")
+    sql("CREATE TABLE sw_codes (code STRING, moment INT, amount INT) USING DELTA")
+    sql("INSERT INTO sw_events SELECT id,'e',1,concat('k',id) FROM range(16)")
+    sql("INSERT INTO sw_codes SELECT concat(' K',id),1,5 FROM range(16)")
+    val query = """WITH grouped AS (
+      | SELECT entity,region,moment,COUNT(DISTINCT ref) AS n,MIN(ref) AS v
+      | FROM sw_events GROUP BY entity,region,moment
+      |), ordered AS (
+      | SELECT *,CASE WHEN n=1 THEN v END AS ref,LAG(v) OVER(PARTITION BY entity,region ORDER BY moment) AS prev
+      | FROM grouped
+      |), spans AS (
+      | SELECT *,LEAD(moment) OVER(PARTITION BY entity,region ORDER BY moment) AS finish
+      | FROM ordered WHERE NOT (v <=> prev) OR n<>1
+      |), prices AS (
+      | SELECT LOWER(TRIM(code)) AS k,moment,amount FROM sw_codes
+      |), transitions AS (
+      | SELECT *,LAG(amount) OVER(PARTITION BY k ORDER BY moment) AS prev FROM prices
+      |), periods AS (
+      | SELECT *,LEAD(moment) OVER(PARTITION BY k ORDER BY moment) AS finish
+      | FROM transitions WHERE NOT (amount <=> prev)
+      |)
+      |SELECT s.entity,s.region,s.moment,COALESCE(p.k,s.ref) AS k,p.moment AS started,p.amount
+      |FROM spans s LEFT JOIN periods p ON s.n=1 AND s.ref=p.k AND s.moment<COALESCE(p.finish,99)
+      |AND p.moment<COALESCE(s.finish,99)""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_intervals $strict AS $query")
+    sql("INSERT INTO sw_events VALUES (1,'e',5,'k2'),(1,'e',5,'k2')")
+    refresh("sw_intervals", query, "entity <> 1")
+    sql("INSERT INTO sw_codes VALUES ('k2 ',6,8)")
+    refresh("sw_intervals", query, "entity NOT IN (1,2)")
+    sql("INSERT INTO sw_events VALUES (1,'e',5,'k3')")
+    sql("UPDATE sw_codes SET code=' K4' WHERE moment=6")
+    refresh("sw_intervals", query, "entity NOT IN (1,2,4)")
+    sql("DELETE FROM sw_events WHERE ref='k3' AND entity=1")
+    refresh("sw_intervals", query, "entity <> 1")
+  }
+
+  it("refuses a broad program without a stored partition owner before changing target or cursors") {
+    sql("CREATE TABLE sw_input_rows (k INT, fk INT, t INT) USING DELTA")
+    sql("CREATE TABLE sw_text (id INT, v STRING) USING DELTA")
+    sql("INSERT INTO sw_input_rows VALUES (1,1,2),(2,2,3)")
+    sql("INSERT INTO sw_text VALUES (1,'old'),(2,'same')")
+    val q = """WITH a AS (SELECT fk,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) r FROM sw_input_rows)
+      |SELECT v FROM a LEFT JOIN sw_text b ON a.fk=b.id WHERE a.r=1""".stripMargin
+    val view = "sw_no_owner"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $q")
+    def meta  = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+    val before = state
+    sql("UPDATE sw_text SET v='new' WHERE id=1")
+    val failure = intercept[IllegalArgumentException](refreshMv(view))
+    failure.getMessage should include("No stored window owner")
+    state shouldBe before
   }
 }

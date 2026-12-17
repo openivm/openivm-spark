@@ -358,8 +358,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       require(WindowActiveKeys.comparable(stored.schema, keys.columns.toSeq), "Unsupported window result type")
       val current = scoped.persist()
       try {
-        val changed =
-          WindowActiveKeys.changedKeys(current, UnionRepairKeys.restrict(stored, keys), keys.columns.toSeq).persist()
+        // The grouping in changedKeys can retain the current row's expression IDs.
+        // Give the semi-join its own attributes so its comparisons are not self-equalities.
+        val names = keys.columns.toSeq
+        val changed = WindowActiveKeys
+          .changedKeys(current, UnionRepairKeys.restrict(stored, keys), names)
+          .toDF(names: _*)
+          .persist()
         try {
           val size = changed.count()
           cut.verify(spark)
