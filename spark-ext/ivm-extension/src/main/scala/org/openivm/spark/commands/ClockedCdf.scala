@@ -4,6 +4,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
@@ -28,6 +29,7 @@ private[commands] object ClockedCdf {
     def reason: String
     def refreshType: Int
     def refreshTypeName: String
+    def byteExactOrder: Boolean               = false
     def unchanged(previous: Instant): Boolean = false
     // Only plans that cannot emit a row without this input can name a driver.
     def drivingTable: Option[String] = None
@@ -42,7 +44,8 @@ private[commands] object ClockedCdf {
       batches: Seq[CdfChangeBatch],
       read: CdfChangeBatch => DataFrame,
       insertOnly: Boolean,
-      writeSlice: SliceWriter
+      writeSlice: SliceWriter,
+      keyPredicate: DataFrame => Option[String] = _ => None
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -162,13 +165,20 @@ private[commands] object ClockedCdf {
       instant
     }
 
-    def changes(input: Inputs, head: Snapshot): Option[Result] =
+    def changes(input: Inputs, head: Snapshot): Option[Result] = {
+      // A zero-row CTAS may publish an empty Parquet file. Check the
+      // stored version rather than treating small file sizes as empty.
+      def emptyTarget: Boolean = head.checksumOpt.exists { checksum =>
+        checksum.numFiles == 0L || (checksum.tableSizeBytes <= input.spark.sessionState.conf.filesOpenCostInBytes &&
+          LockedDeltaScan
+            .pinned(StatementClockProjection.previousRows(input.spark, input.meta), input.meta.lastVersion)
+            .isEmpty)
+      }
       if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
-      else if (
-        plan.drivingTable.exists(input.pinned.emptySources.contains) && head.checksumOpt.exists(_.numFiles == 0L)
-      )
+      else if (plan.drivingTable.exists(input.pinned.emptySources.contains) && emptyTarget)
         Some(Update("clocked_empty_driver", () => ()))
       else plan.changes(input)
+    }
 
     def refresh(
         spark: SparkSession,
@@ -178,7 +188,8 @@ private[commands] object ClockedCdf {
         appends: Map[String, CdfChangeAvailability.ProvenAppend],
         insertOnly: => Boolean,
         writeSlice: (MvMetadata, KeySlice) => Boolean = (_, _) => false,
-        locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty
+        locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
+        keyPredicate: DataFrame => Option[String] = _ => None
     ): Option[Result] = {
       val last    = previous(meta.properties)
       val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked)
@@ -241,14 +252,31 @@ private[commands] object ClockedCdf {
       )
       def read(batch: CdfChangeBatch): DataFrame = {
         val source = inputs(batch.baseTable)
-        val raw = spark.read
-          .format("delta")
-          .option("ignoreMissingFiles", "false")
-          .option("ignoreCorruptFiles", "false")
-          .option("readChangeFeed", "true")
-          .option("startingVersion", batch.startVersionExclusive + 1L)
-          .option("endingVersion", source.version)
-          .load(source.dataPath)
+        val raw = if (plan.byteExactOrder) {
+          // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
+          // change DataFrame directly so malformed UTF-8 cannot move a rank key.
+          val conf = spark.sessionState.conf
+          require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Ordinal repair requires strict file reads")
+          val log =
+            locked.get(source.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source.dataPath)).get
+          val end = log.getSnapshotAt(source.version)
+          require(end.version == source.version && end.metadata.id == source.tableId)
+          CDCReader.changesToBatchDF(
+            log,
+            batch.startVersionExclusive + 1L,
+            source.version,
+            spark,
+            readSchemaSnapshot = Some(end)
+          )
+        } else
+          spark.read
+            .format("delta")
+            .option("ignoreMissingFiles", "false")
+            .option("ignoreCorruptFiles", "false")
+            .option("readChangeFeed", "true")
+            .option("startingVersion", batch.startVersionExclusive + 1L)
+            .option("endingVersion", source.version)
+            .load(source.dataPath)
         MvProjectionSource.project(
           raw,
           source.schema,
@@ -269,7 +297,8 @@ private[commands] object ClockedCdf {
           batches,
           read,
           appends.nonEmpty || insertOnly,
-          slice => writeSlice(current, slice)
+          slice => writeSlice(current, slice),
+          keyPredicate
         ),
         head
       )

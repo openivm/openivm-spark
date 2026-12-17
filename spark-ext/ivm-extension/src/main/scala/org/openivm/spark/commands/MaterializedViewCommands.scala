@@ -6913,8 +6913,7 @@ case class RefreshMaterializedViewCommand(
             source -> verdict
           }
 
-      lazy val groupRepairEnabled =
-        spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
+      lazy val groupRepairEnabled = CalendarKeyed.groupProjectionEnabled(spark)
       lazy val bindSnapshotFiles =
         (meta.refreshType == RefreshTypeCode.WindowPartition && FeatureGate.windowSnapshotCacheEnabled(spark)) ||
           (groupRepairEnabled && (meta.refreshType == RefreshTypeCode.GroupRecompute ||
@@ -7466,7 +7465,8 @@ case class RefreshMaterializedViewCommand(
 
       def overwriteKeySlice(current: DataFrame, filter: String, grid: Boolean = false): Unit =
         if (filter != "false") {
-          val selected = current.where(filter)
+          val selected     = current.where(filter)
+          var singleWriter = false
           val rows =
             if (grid) CumulativeGridJoin.restrictInputs(selected)
             else
@@ -7474,19 +7474,45 @@ case class RefreshMaterializedViewCommand(
                 selected,
                 Some((label, bytes) => profile.appendStep(label, s"estimated_bytes=$bytes", 0L))
               ) { writers =>
+                singleWriter = writers == 1
                 profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
               }
-          val writer = rows.write.format("delta").option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-          val append = !clocked && !grid && filter != "true" && batchInsertOnly &&
-            profile.timeStep("slice_target_probe") { CompactCdfWrite.emptySlice(rows, meta, filter) }
-          if (append) profile.timeStep("slice_append") { writer.mode("append").save(meta.location) }
-          else {
+          // A clocked slice includes expired keys too. Only use the small
+          // write after bounding the result and probing that exact slice.
+          val written = (!clocked || singleWriter) && !grid && filter != "true" && batchInsertOnly &&
+            CompactCdfWrite.trySlice(
+              rows,
+              meta,
+              filter,
+              singleWriter,
+              files => profile.appendStep("slice_file_replacement", s"files=$files", 0L)
+            )
+          if (!written) {
             // Dense cumulative grids can contain millions of repeated cells
             // even when the compressed target fits the copy-on-write budget.
             val overrides =
               if (grid) Map.empty[String, String] else smallTargetWriteConf(rows.sparkSession, meta.location, "delete")
+            // Keep the affected-key filter on both grid inputs. When every old
+            // row is covered, Delta can derive the feed from file actions
+            // without materializing another copy of each cell in CDC files.
+            val covered = grid && profile.timeStep("grid_check_coverage") {
+              StatementClockProjection.coversTarget(rows.sparkSession, meta, filter)
+            }
+            val output =
+              if (!covered) rows
+              else {
+                profile.appendStep("grid_target_covered", "", 0L)
+                CompactCdfWrite.forCoveredGrid(rows, meta) { writers =>
+                  profile.appendStep("grid_compact_writers", s"writers=$writers", 0L)
+                }
+              }
             withSessionConf(rows.sparkSession, overrides) {
-              writer.mode("overwrite").option("replaceWhere", filter).save(meta.location)
+              output.write
+                .format("delta")
+                .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+                .mode("overwrite")
+                .option("replaceWhere", if (covered) "true" else filter)
+                .save(meta.location)
             }
           }
         }
@@ -8172,7 +8198,17 @@ case class RefreshMaterializedViewCommand(
                     profile.appendStep("slice_compact_writers", s"writers=$writers", 0L)
                   }
                   overwriteKeySlice(rows, "true")
-                } else overwriteKeySlice(slice.selected(filter), filter)
+                } else {
+                  val rows = slice.selected(filter)
+                  val written = clockedProgram.exists(p => CalendarKeyed.dateLookups(p.plan)) &&
+                    CompactCdfWrite.tryLookupSlice(
+                      rows,
+                      current,
+                      filter,
+                      files => profile.appendStep("clocked_lookup_replacement", s"files=$files", 0L)
+                    )
+                  if (!written) overwriteKeySlice(rows, filter)
+                }
               }
               true
             case None =>
@@ -8194,7 +8230,8 @@ case class RefreshMaterializedViewCommand(
                   checkedUnionAppends,
                   batchInsertOnly,
                   writeSlice,
-                  resolvedCdf
+                  resolvedCdf,
+                  keys => profile.timeStep("ordinal_scope_keys") { hashedKeyPredicate(keys) }
                 )
               )
             }
@@ -8377,7 +8414,8 @@ case class RefreshMaterializedViewCommand(
             CompactCdfWrite.priorState(signed.get, meta, provenTerminal) match {
               case Some(old) =>
                 profile.timeStep("terminal_projection_fold") {
-                  CompactCdfWrite.publish(NetProjection.replacement(old, signed.get, recordSmallGroup), meta.location)
+                  val next = NetProjection.replacement(old, signed.get, recordSmallGroup)
+                  CompactCdfWrite.publishTerminal(next, meta, profile)
                 }
               case None =>
                 NetProjection.write(
@@ -8713,8 +8751,18 @@ case class RefreshMaterializedViewCommand(
               // The lineage proof admits only lossless key types. The same hash on
               // both sides also bounds a mixed tuple. Prefer an existing date slice.
               if (grid.isDefined) hashedKeyPredicate(keys, keepDistinct = true)
-              else if (keyedFeed && !unionRank && !fields.exists(_.dataType == DateType))
-                hashedKeyPredicate(keys).orElse {
+              else if (keyedFeed && !unionRank && !fields.exists(_.dataType == DateType)) {
+                val parent = for {
+                  _      <- shared
+                  batch  <- cdfChangeBatches.headOption
+                  source <- resolvedCdf.get(batch.baseTable)
+                  groups <- SharedProjectionUnion.replacementGroups(keys, batch, source)
+                  filter <- hashedKeyPredicate(groups, keepDistinct = true)
+                } yield {
+                  profile.appendStep("union_projection_parent_groups", s"columns=${groups.columns.length}", 0L)
+                  filter
+                }
+                parent.orElse(hashedKeyPredicate(keys)).orElse {
                   // If the row keys exceed the local budget, a projection onto
                   // all physical partition columns can still be small. Replace
                   // that same superset on both sides, including unchanged siblings.
@@ -8729,7 +8777,7 @@ case class RefreshMaterializedViewCommand(
                     }
                   }
                 }
-              else if (unionRank && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
+              } else if (unionRank && fields.forall(_.dataType == StringType)) boundedKeyPredicate(keys, fields, "")
               else
                 fields.find(_.dataType == DateType).flatMap { day =>
                   // Projecting a proved repair key onto the date gives a superset.
@@ -11818,7 +11866,7 @@ case class RefreshMaterializedViewCommand(
                     true
                   case SharedMaxByAggregateRule.Replace(writers, _) =>
                     profile.timeStep("max_by_checked_winners", s"writers=$writers") {
-                      CompactCdfWrite.publish(checked.rows, meta.location, writers = writers)
+                      CompactCdfWrite.publishTerminal(checked.rows, meta, profile, writers)
                     }
                     true
                   case SharedMaxByAggregateRule.Merge =>
