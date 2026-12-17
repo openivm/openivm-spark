@@ -120,6 +120,34 @@ class StreamingDeltaLookupSpec extends AnyFunSpec with StreamingSqlTestSupport {
     stopStreamingSql(target)
   }
 
+  it("joins a retained aggregate with unused NOT NULL fields across skipped commits and restart") {
+    val events = "strlookup_pruned_events"
+    val labels = "strlookup_pruned_labels"
+    val target = "strlookup_pruned_out"
+    val stamp  = "TIMESTAMP '2025-01-01 00:00:00'"
+    createDeltaSource(events, "n INT, code STRING")
+    createDeltaSource(labels, "active STRING, seen TIMESTAMP NOT NULL, Label STRING, rev INT NOT NULL, code STRING")
+    insertRows(labels, s"('Y', $stamp, 'first', 1, 'a'), ('N', $stamp, 'wrong', 2, 'a')")
+    insertRows(events, "(1, 'a'), (2, 'b')")
+    val sql =
+      s"""CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS
+         |SELECT e.n, d.name FROM STREAM($events) $retained e
+         |LEFT JOIN (SELECT code, max(label) AS name FROM $labels $retained
+         |           WHERE active = 'Y' GROUP BY code) d ON e.code = d.code""".stripMargin
+    val first = createStreamingSqlToCompletion(sql).status
+    assertBagEqual(target, "SELECT * FROM VALUES (1, 'first'), (2, NULL)")
+
+    spark.sql(s"UPDATE $labels SET label = 'changed' WHERE code = 'a'").collect()
+    insertRows(events, "(3, 'a')")
+    createStreamingSqlToCompletion(sql).status.queryId shouldBe first.queryId
+    val owner = RetainedDeltaRows.streamOwner(StreamingTableMetadata.canonicalIdentity(spark, Seq(target)))
+    OpenIvmRocksDBRegistry.close(RetainedDeltaRows.statePath(spark, owner))
+    insertRows(labels, s"('Y', $stamp, 'next', 3, 'b')")
+    insertRows(events, "(4, 'a'), (5, 'b')")
+    createStreamingSqlToCompletion(sql).status.queryId shouldBe first.queryId
+    assertBagEqual(target, "SELECT * FROM VALUES (1, 'first'), (2, NULL), (3, 'first'), (4, 'first'), (5, 'next')")
+  }
+
   it("advances the lookup cursor without empty segments and replays the same native batch before a late append") {
     val events = "strlookup_cursor_events"
     val labels = "strlookup_cursor_labels"
