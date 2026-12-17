@@ -15,9 +15,9 @@ import scala.collection.mutable.ArrayBuffer
   * SIMPLE_PROJECTION refresh skips the delete MERGE.
   */
 abstract class InsertOnlyTelemetryScenarios extends IvmParitySpecBase("insert-only-telemetry") {
-  override protected def compiledProgramOnly: Boolean = true
-
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
 
   private final class BufferingAppender(name: String)
       extends AbstractAppender(

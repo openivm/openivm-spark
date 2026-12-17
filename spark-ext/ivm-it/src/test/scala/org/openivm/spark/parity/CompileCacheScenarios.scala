@@ -5,9 +5,9 @@ import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
 abstract class CompileCacheScenarios extends IvmParitySpecBase("compile-cache") {
-  override protected def compiledProgramOnly: Boolean = true
-
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
 
   override protected def extraSparkConf: Map[String, String] =
     Map(

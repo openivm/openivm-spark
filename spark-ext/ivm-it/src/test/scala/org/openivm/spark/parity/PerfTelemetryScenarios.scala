@@ -19,9 +19,9 @@ import scala.collection.mutable.ArrayBuffer
   * (add fields, change quoting), update the matching parser too.
   */
 abstract class PerfTelemetryScenarios extends IvmParitySpecBase("perf-telemetry") {
-  override protected def compiledProgramOnly: Boolean = true
-
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
 
   private final class BufferingAppender(name: String)
       extends AbstractAppender(

@@ -18,9 +18,9 @@ import scala.collection.mutable.ArrayBuffer
   * Every refresh follows a batch of conflicting DML and is checked with EXCEPT ALL both ways.
   */
 abstract class UnconsumedCascadeScenarios extends IvmParitySpecBase("unconsumed-cascade") {
-  override protected def compiledProgramOnly: Boolean = true
-
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
 
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.QueryLogEnabledKey -> "true")

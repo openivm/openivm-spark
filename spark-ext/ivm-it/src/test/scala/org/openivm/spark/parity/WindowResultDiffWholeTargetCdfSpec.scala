@@ -9,7 +9,6 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class WindowResultDiffWholeTargetCdfSpec extends IvmParitySpecBase("window-result-diff-whole-target") with CdfMode {
   override protected def compiledProgramOnly: Boolean = true
 
-
   override protected def extraSparkConf: Map[String, String] =
     Map(
       "spark.openivm.refresh.windowResultDiffWholeTarget.enabled" -> "true",

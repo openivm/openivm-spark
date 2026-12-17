@@ -11,9 +11,9 @@ import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshTypeCode}
   * openivm-spark always sets).
   */
 abstract class ChainedGroupRecomputeCascadeScenarios extends IvmParitySpecBase("chained-group-recompute-cascade") {
-  override protected def compiledProgramOnly: Boolean = true
-
   self: org.openivm.spark.parity.base.IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
 
   override protected def extraSparkConf: Map[String, String] =
     super.extraSparkConf ++ Map(
