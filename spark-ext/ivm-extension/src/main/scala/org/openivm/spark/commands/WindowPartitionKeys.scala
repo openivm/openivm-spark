@@ -137,8 +137,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     private def share(plan: LogicalPlan): LogicalPlan = {
-      val reused =
-        shared.getOrElseUpdate(plan.canonicalized, stage(rows(plan), "window_domain")._1.queryExecution.analyzed)
+      // A typed empty domain can stop dependent reads before AQE submits their scans.
+      if (plan.maxRows.contains(0L)) return LocalRelation(plan.output)
+      val reused = shared.getOrElseUpdate(
+        plan.canonicalized, {
+          val (frame, size) = stage(rows(plan), "window_domain")
+          if (size == 0L) LocalRelation(plan.output) else frame.queryExecution.analyzed
+        }
+      )
+      if (reused.maxRows.contains(0L)) return LocalRelation(plan.output)
       require(reused.output.map(_.dataType) == plan.output.map(_.dataType), "Window domain schema changed")
       // Preserve this occurrence's attributes when sharing a repeated branch.
       Project(
@@ -291,20 +298,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def input(node: LogicalPlan, old: Boolean): LogicalPlan =
       if (old) previous(sources.get(node) -> node.output.head.exprId) else node
 
-    // A join to a row-local lookup already restricts matches to the selected left
-    // rows. Only stateful lookup branches need a separate input domain.
-    private def direct(node: LogicalPlan, old: Boolean): Option[LogicalPlan] =
-      if (sources.containsKey(node)) Some(input(node, old))
-      else
-        node match {
-          case _: SubqueryAlias | _: Project | _: Filter =>
-            direct(node.children.head, old).map(c => node.withNewChildren(Seq(c)))
-          case _ => None
-        }
-
     private def read(node: LogicalPlan, d: Domain, old: Boolean): LogicalPlan = {
       prove(d.terms.forall(_.references.subsetOf(node.outputSet)), "Window key crosses a computed boundary")
-      if (sources.containsKey(node)) d.restrict(input(node, old))
+      if (d.keys.maxRows.contains(0L)) LocalRelation(node.output)
+      else if (sources.containsKey(node)) d.restrict(input(node, old))
       else
         node match {
           case p: Project =>
@@ -362,17 +359,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val bound    = if (complete) d else d.subset(left)
               val selected = read(j.left, bound, old)
               val linked   = pair.left.map(term => bound.terms.indexWhere(_.semanticEquals(term)))
-              val joined = direct(j.right, old) match {
-                case Some(lookup) => j.copy(left = selected, right = lookup)
-                case None if linked.forall(_ >= 0) =>
+              val joined =
+                if (linked.forall(_ >= 0)) {
                   val carried = bound.subset(linked)
                   val keys    = carried.copy(terms = pair.right, nonNull = carried.nonNull ++ pair.ordinary)
                   j.copy(left = selected, right = read(j.right, keys, old))
-                case None =>
+                } else {
                   val l    = share(selected)
                   val keys = Domain(pair.right, project(l, pair.left), pair.ordinary)
                   j.copy(left = l, right = read(j.right, keys, old))
-              }
+                }
               if (complete) joined else d.restrict(joined)
             }
           case _ => throw new Unproven(s"Untracked window input: ${node.nodeName}")
@@ -413,9 +409,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val offsets = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
     val starts = capture.sources.map { s =>
       val saved = meta.changeWatermarks.get(s.name).collect { case ChangeWatermark.DeltaVersion(v) => v }
-      val start = (saved.toSeq ++ offsets.get(s.name))
-        .reduceOption(_ max _)
-        .getOrElse(throw new Unproven("Missing window input watermark"))
+      val start = saved.getOrElse(throw new Unproven("Missing window input watermark"))
+      prove(offsets.get(s.name).forall(v => v >= 0 && v <= start), "Window watermark exceeds the committed cut")
       val end = batches.get(s.name).fold(start)(_.endVersionInclusive)
       require(
         start >= 0 && end <= s.version && batches.get(s.name).forall(_.startVersionExclusive == start) &&

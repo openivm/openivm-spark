@@ -46,7 +46,11 @@ Replacement preserves every copy in a changed output key. Its Delta feed can
 contain cancelling delete/insert pairs within that key; consumers apply the
 signed change, not a distinct set of values.
 An unprovable scope fails before the target or its consumption cursors change.
-This does not change `AUTO`, `FULL`, or native delta-derived scopes.
+An ordinary STRICT CDF window records consumed versions in the view metadata
+even when no target write is needed. A missing or lagging secondary watermark
+uses that committed cut. An offset ahead of it fails before even a no-change
+exit, since it could skip a winning row. `AUTO`, `FULL`, and native
+delta-derived window scopes are unchanged.
 
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
