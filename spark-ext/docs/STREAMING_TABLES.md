@@ -67,6 +67,10 @@ reordered struct fields, before emitting rows. With skipping enabled,
 OpenIVM retains only the required lookup columns and safely filtered
 rows from the creation snapshot and accepted appends in RocksDB. The checkpoint
 pins the approved scope and the selected history for each native batch.
+Skipped updates and maintenance advance the checkpoint's consumed Delta
+version without adding an empty RocksDB segment. Older checkpoints use
+the retained head's version as the cursor. A proved whole-source overwrite
+starts a new chain even if the replacement is empty.
 On retry, OpenIVM uses that checkpoint to reclaim unpublished segments
 without removing the lookup's published history or other subscriptions.
 After an interrupted lookup reset, the checkpoint determines which chain
