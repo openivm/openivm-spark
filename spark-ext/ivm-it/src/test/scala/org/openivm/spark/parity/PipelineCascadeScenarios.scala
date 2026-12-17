@@ -19,6 +19,8 @@ import scala.collection.mutable.ArrayBuffer
   * Includes sections: (G), (I), (L), (M).
   */
 abstract class PipelineCascadeScenarios extends IvmParitySpecBase("pipeline-cascade") {
+  override protected def compiledProgramOnly: Boolean = true
+
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =

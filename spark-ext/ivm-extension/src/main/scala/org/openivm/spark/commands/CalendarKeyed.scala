@@ -146,7 +146,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   }
 
   def groupProjectionEnabled(spark: SparkSession): Boolean =
-    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
+    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", true)
 
   // Lookups after a grouped fact may multiply rows. Trace every lookup back
   // to the preserved group, then replace the entire group including duplicates.

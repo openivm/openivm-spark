@@ -9,6 +9,8 @@ import org.openivm.spark.common.{DeltaTableVersion, MvCatalog, RefreshSqlLogCata
   * specs cannot collide on a Delta warehouse path.
   */
 abstract class AggregateScalarAvgMinMaxScenarios extends IvmParitySpecBase("aggregate-scalar-avg-min-max") {
+  override protected def compiledProgramOnly: Boolean = true
+
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =

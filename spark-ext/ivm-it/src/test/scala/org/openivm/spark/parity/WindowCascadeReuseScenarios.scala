@@ -17,6 +17,8 @@ abstract class WindowCascadeReuseScenarios(compileCacheEnabled: Boolean)
     extends IvmParitySpecBase(
       if (compileCacheEnabled) "window-cascade-reuse-compile-cache" else "window-cascade-reuse"
     ) {
+  override protected def compiledProgramOnly: Boolean = true
+
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =

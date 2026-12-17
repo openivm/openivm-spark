@@ -23,6 +23,8 @@ import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, RefreshSqlLogCatal
   * both retract and insert-only scenarios.
   */
 abstract class FuseScratchScenarios extends IvmParitySpecBase("fuse-scratch") {
+  override protected def compiledProgramOnly: Boolean = true
+
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =

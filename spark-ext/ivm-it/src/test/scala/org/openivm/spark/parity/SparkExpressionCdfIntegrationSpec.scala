@@ -7,6 +7,8 @@ import org.openivm.spark.compiler.{OpenIvmCompileException, SparkExpressionPrepa
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 abstract class SparkExpressionIntegrationScenarios extends IvmParitySpecBase("expression-bridge") {
+  override protected def compiledProgramOnly: Boolean = true
+
   self: IvmParityMode =>
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.CompileClassificationCacheEnabledKey -> "true",

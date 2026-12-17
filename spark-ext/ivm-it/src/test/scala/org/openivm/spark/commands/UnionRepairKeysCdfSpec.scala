@@ -4,6 +4,8 @@ import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with CdfMode {
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"

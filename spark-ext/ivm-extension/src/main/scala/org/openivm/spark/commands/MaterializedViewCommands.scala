@@ -4132,7 +4132,7 @@ case class CreateMaterializedViewCommand(
         propagation.requiresMvCdf && pinBinding.resolvedPins.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(
           viewBodySql
         ) &&
-        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false)
+        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, true)
       ) Try {
         val date = AppendOnlyProjection.dateSnapshot(spark, physicalInitialPlan)
         AppendOnlyProjection.dateFilteredPlan(spark, physicalInitialPlan, qualNames.head, date).map(_ => date)
@@ -6493,7 +6493,7 @@ case class RefreshMaterializedViewCommand(
       // The schema check resolves the name again. A proven append still
       // requires both the original path and the table identity to match.
       lazy val appendUnion = meta.refreshType == RefreshTypeCode.SimpleProjection &&
-        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
+        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, true) &&
         AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
       val unionLogs         = Map.newBuilder[String, DeltaLog]
@@ -7307,7 +7307,7 @@ case class RefreshMaterializedViewCommand(
           provenTerminal
       lazy val groupSnapshotMergeEnabled =
         meta.refreshType == RefreshTypeCode.GroupRecompute &&
-          spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.terminalCurrentDiffMerge.enabled", false) &&
+          spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.terminalCurrentDiffMerge.enabled", true) &&
           preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
           executionSnapshotPinsByQualified.isEmpty && meta.lastVersion >= 0L
       lazy val cdfCurrentDiffMerge =
@@ -7410,7 +7410,7 @@ case class RefreshMaterializedViewCommand(
 
       lazy val appendCdfBatch =
         if (
-          spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false) &&
+          spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, true) &&
           cdfChangeBatches.size == 1 && changeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
           cdfAppendEligible &&
           (meta.refreshType != RefreshTypeCode.FullRefresh ||
@@ -7647,7 +7647,7 @@ case class RefreshMaterializedViewCommand(
             cdfRebaselineReasons.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(
               meta.querySql
             ) && layoutBatches.isEmpty &&
-            spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false)
+            spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, true)
           )
             Try {
               val query = fullRefreshPlan
@@ -8383,7 +8383,7 @@ case class RefreshMaterializedViewCommand(
       if (
         meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
         !meta.usesBackingDataTable && !filteredBackingCascade && meta.sourceTables.size == 1 &&
-        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false) &&
+        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, true) &&
         cdfChangeBatches.size == 1 && changeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
         !batchInsertOnly && cdfAppendAllowed && wrapperResets.isEmpty && meta.lastVersion >= 0L
       ) {
@@ -8437,7 +8437,7 @@ case class RefreshMaterializedViewCommand(
       }
 
       val unionCdfAppend =
-        if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false)) {
+        if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, true)) {
           def refused(reason: String): Option[DataFrame] = {
             if (AppendOnlyProjection.hasUnionAll(meta.querySql))
               profile.appendStep(s"direct_cdf_union_refused_$reason", "", 0L)
@@ -8544,7 +8544,7 @@ case class RefreshMaterializedViewCommand(
         ((meta.refreshType == RefreshTypeCode.AggregateGroup && meta.usesBackingDataTable) ||
           (unionGroups && !meta.usesBackingDataTable && AppendOnlyProjection.hasUnionAll(meta.querySql))) &&
         !meta.queryHasJoin && !distinctPresence && !filteredBackingCascade && meta.lastVersion >= 0L &&
-        spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) &&
+        spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, true) &&
         meta.querySql.toLowerCase(java.util.Locale.ROOT).contains("distinct") &&
         wrapperResets.isEmpty && cdfAppendAllowed &&
         changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
@@ -8876,7 +8876,7 @@ case class RefreshMaterializedViewCommand(
                       }
                     },
                   appendOnlySources =
-                    if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false))
+                    if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, true))
                       cdfBatchVerdicts.collect { case (source, BatchVerdict.InsertOnly) => source }.toSet
                     else Set.empty
                 )
@@ -9882,7 +9882,7 @@ case class RefreshMaterializedViewCommand(
 
             val appendOnlyProjection =
               if (
-                spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, false) &&
+                spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, true) &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.usesBackingDataTable &&
                 meta.sourceTables.size == 1 && changeBatches.size == 1 && batchInsertOnly &&
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
@@ -9941,7 +9941,7 @@ case class RefreshMaterializedViewCommand(
               if (
                 !filteredBackingCascade && preparedSourceAdvance.isEmpty &&
                 stateLag.isEmpty && layoutBatches.isEmpty && executionSnapshotPinsByQualified.isEmpty &&
-                spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, false) && (
+                spark.sparkContext.getConf.getBoolean(DistinctPresence.SignedProjectionEnabledKey, true) && (
                   (propagation.requiresDmlInterception && changeBatches.forall(_.isInstanceOf[StagingChangeBatch])) ||
                     (propagation.requiresMvCdf &&
                       (meta.refreshType == RefreshTypeCode.GroupRecompute || cdfCountedAggregate) &&
@@ -10505,7 +10505,7 @@ case class RefreshMaterializedViewCommand(
               val bagProjection = rewritten.statements.exists(SparkRefreshRewriter.isSimpleProjectionDeleteMerge)
               val reusePositiveBag = bagProjection && spark.sparkContext.getConf.getBoolean(
                 "spark.openivm.refresh.reusePositiveProjection.enabled",
-                false
+                true
               )
               val insertOnlyInsertSql: Option[String] =
                 if (
@@ -10936,9 +10936,9 @@ case class RefreshMaterializedViewCommand(
               var atomicAggregateApplied = Option.empty[Int]
 
               val allowKeyedMaxBy = spark.sparkContext.getConf
-                .getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, false)
+                .getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, true)
               val allowStoredMaxBy = spark.sparkContext.getConf
-                .getBoolean(SharedMaxByAggregateRule.StoredWinnersEnabledKey, false)
+                .getBoolean(SharedMaxByAggregateRule.StoredWinnersEnabledKey, true)
               val keyedMaxBy =
                 if (allowKeyedMaxBy || allowStoredMaxBy) {
                   def report(reason: String): Unit = profile.appendStep("max_by_keyed_eligibility", reason, 0L)
@@ -11558,7 +11558,7 @@ case class RefreshMaterializedViewCommand(
                 if (
                   lockedUpstreams.isEmpty || stateLag.nonEmpty || layoutBatches.nonEmpty ||
                   cdfRebaselineReasons.nonEmpty || executionSnapshotPinsByQualified.nonEmpty ||
-                  !spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.windowUpstreamDisjoint.enabled", false)
+                  !spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.windowUpstreamDisjoint.enabled", true)
                 ) None
                 else
                   for {

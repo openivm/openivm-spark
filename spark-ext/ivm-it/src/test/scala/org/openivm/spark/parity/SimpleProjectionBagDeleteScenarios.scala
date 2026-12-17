@@ -33,6 +33,8 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
   * `.research/OPENIVM-BUG.md` §6.
   */
 abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("simple-projection-bag-delete") {
+  override protected def compiledProgramOnly: Boolean = true
+
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =

@@ -116,7 +116,7 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
   }
 
   describe("guarded refresh profile") {
-    it("uses a fresh direct Delta resolution only when enabled in the calling session") {
+    it("uses a fresh direct Delta resolution unless disabled in the calling session") {
       val hash = "0123456789abcdef0123456789abcdef"
       val flag = FeatureGate.GuardResolutionReuseEnabledKey
       sql("CREATE TABLE profile_guard_src (id INT) USING DELTA")
@@ -129,12 +129,12 @@ abstract class RefreshProfileScenarios extends IvmParitySpecBase("refresh-profil
           sql(s"REFRESH MATERIALIZED VIEW profile_guard_mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getString(4)
         detailsForStep(showProfile().filter(_.getString(0) == rid), "guard_query_hash")
       }
-      resolution().map(_.split(";").last) shouldBe Seq("resolution=catalog")
-      spark.conf.set(flag, "true")
+      resolution().map(_.split(";").last) shouldBe Seq("resolution=direct_delta")
+      spark.conf.set(flag, "false")
       try {
-        resolution().map(_.split(";").last) shouldBe Seq("resolution=direct_delta")
+        resolution().map(_.split(";").last) shouldBe Seq("resolution=catalog")
       } finally spark.conf.unset(flag)
-      resolution().map(_.split(";").last) shouldBe Seq("resolution=catalog")
+      resolution().map(_.split(";").last) shouldBe Seq("resolution=direct_delta")
       assertMvCorrect("profile_guard_mv", "SELECT id FROM profile_guard_src")
     }
   }

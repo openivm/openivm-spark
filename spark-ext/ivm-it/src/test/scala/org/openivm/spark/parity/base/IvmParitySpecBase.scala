@@ -48,6 +48,12 @@ abstract class IvmParitySpecBase(val specSlug: String) extends AnyFunSpec with M
     */
   protected def extraSparkConf: Map[String, String] = Map.empty
 
+  /** Suites that assert the statements of the compiled refresh program turn
+    * off the refresh paths that replace it. A suite's own `extraSparkConf`
+    * still wins for any of these settings.
+    */
+  protected def compiledProgramOnly: Boolean = false
+
   /** Test-local Spark master. Most specs are single-threaded and stay on
     * `local[1]`; concurrency-focused specs override this to admit parallel
     * driver work.
@@ -88,6 +94,7 @@ abstract class IvmParitySpecBase(val specSlug: String) extends AnyFunSpec with M
       .config("spark.sql.warehouse.dir", warehouseDir)
       .config("spark.ui.enabled", "false")
       .config("spark.sql.shuffle.partitions", "1")
+    if (compiledProgramOnly) IvmParitySpecBase.CompiledProgramOnly.foreach { case (k, v) => builder.config(k, v) }
     extraConf.foreach { case (k, v) => builder.config(k, v) }
     spark = builder.getOrCreate()
     MvCatalog.ensureTables(spark)
@@ -225,6 +232,22 @@ abstract class IvmParitySpecBase(val specSlug: String) extends AnyFunSpec with M
 }
 
 object IvmParitySpecBase {
+
+  val CompiledProgramOnly: Map[String, String] = Seq(
+    "noopFastExit",
+    "guardResolutionReuse",
+    "groupProjectionAffectedKeys",
+    "appendOnlyProjection",
+    "countedDistinctProjection",
+    "terminalCurrentDiffMerge",
+    "windowUpstreamDisjoint",
+    "windowSnapshotCache",
+    "appendOnlyUnionProjection",
+    "windowTopOneAppend",
+    "maxByKeyedRecompute",
+    "maxByStoredWinners",
+    "reusePositiveProjection"
+  ).map(name => s"spark.openivm.refresh.$name.enabled" -> "false").toMap
 
   /** Inject `delta.enableChangeDataFeed = true` into every
     * `CREATE TABLE … USING DELTA` statement when `cdfTblProps` is

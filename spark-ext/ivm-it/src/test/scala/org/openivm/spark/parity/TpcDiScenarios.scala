@@ -55,6 +55,8 @@ import scala.util.control.NonFatal
   *     not even the no-op fast path inside RefreshMaterializedViewCommand).
   */
 abstract class TpcDiScenarios extends IvmParitySpecBase("tpc-di") {
+  override protected def compiledProgramOnly: Boolean = true
+
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =

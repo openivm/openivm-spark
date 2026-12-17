@@ -10,6 +10,8 @@ import org.openivm.spark.parity.base.IvmParitySpecBase
   * addition to the usual full bag-equality checks.
   */
 abstract class AggregateInsertOnlyCompilationScenarios extends IvmParitySpecBase("aggregate-insert-only-compilation") {
+  override protected def compiledProgramOnly: Boolean = true
+
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] =
