@@ -86,7 +86,7 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
       .load(mvDataLocation(view))
       .where(stable)
       .count()
-    withClue(s"groups=$counts stable=$cdf") {
+    withClue(s"groups=$counts stable=$cdf reason=${receipt.getAs[String]("reason")}") {
       cdf shouldBe 0L
       counts should not be empty
       counts.values.max shouldBe expectedGroups
@@ -167,5 +167,39 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     val error = intercept[IllegalArgumentException](guarded(view))
     error.getMessage should include("recorded cut")
     state shouldBe before
+  }
+
+  it("allows opt-in repair for a verified overwrite but not for a change feed gap") {
+    seed("sg_gap", "sg_gap")
+    val body = query("sg_gap")
+    val view = "sg_guard"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
+    try {
+      sql("INSERT OVERWRITE TABLE sg_gap_codes VALUES ('k4')")
+      val reset = guarded(view)
+      reset.getAs[String]("outcome") shouldBe "correctness_repair_executed"
+      reset.getAs[String]("reason") shouldBe "strict_repair:source_replaced"
+      assertMvCorrect(view, body)
+      val before = mvDataVersion(view)
+      sql("ALTER TABLE sg_gap_codes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+      sql("UPDATE sg_gap_codes SET label='k2'")
+      sql("ALTER TABLE sg_gap_codes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      intercept[IllegalStateException](guarded(view)).getMessage should include("INCREMENTAL STRICT")
+      mvDataVersion(view) shouldBe before
+    } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
+  }
+
+  it("scopes the opt-in joined repair before aggregation even beyond the date literal limit") {
+    restartSpark(extraSparkConf + ("spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"))
+    seed("sg_ref", "sg_wide")
+    sql(s"CREATE MATERIALIZED VIEW sg_wide_codes $strict AS SELECT label FROM sg_ref_codes")
+    val body = query("sg_wide")
+    sql(s"CREATE MATERIALIZED VIEW sg_daily $strict AS $body")
+    sql("""INSERT INTO sg_wide SELECT date_add(DATE '2019-01-01', CAST(id AS INT)),
+      | 'east','order','k1',true,2,'other' FROM range(1001)""".stripMargin)
+    refresh("sg_daily", body, 1001L, "d = DATE '2026-01-01'")
+    sql("INSERT INTO sg_wide VALUES ('2026-01-01','east','order','k1',true,3,'fresh')")
+    refresh("sg_daily", body, 1L, "d <> DATE '2026-01-01' OR NOT(code <=> 'k1')")
   }
 }

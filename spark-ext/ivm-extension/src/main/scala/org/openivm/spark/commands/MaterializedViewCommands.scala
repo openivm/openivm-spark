@@ -7378,6 +7378,9 @@ case class RefreshMaterializedViewCommand(
       // FULL_REFRESH at CREATE.
       lazy val replaceBatch: Boolean =
         hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
+      def joinedGroup(plan: => LogicalPlan): Boolean =
+        meta.refreshType == RefreshTypeCode.GroupRecompute && meta.queryHasJoin && WindowPartitionKeys.joinedGroup(plan)
+
       // The typed reasons that let an INCREMENTAL STRICT view recompute from captured snapshots
       // (`spark.openivm.refresh.strictRepair.enabled`): every replaced source has one, and nothing
       // else in this refresh requires a recompute.
@@ -7388,6 +7391,9 @@ case class RefreshMaterializedViewCommand(
             if (classifierFailedSources.contains(source)) None else Some("source_replaced")
           }
         }
+        lazy val needsOverwrite = !clocked && (joinedGroup(originalAnalyzed) ||
+          (meta.refreshType == RefreshTypeCode.WindowPartition && WindowPartitionKeys.partitioned(originalAnalyzed)))
+
         if (
           FeatureGate.strictRepairEnabled(spark) && propagation.mode == ChangeFeedMode.Cdf && !forcedFull &&
           !initializingPolicy && stateLag.isEmpty && !staticSettingsChanged && preparedSourceAdvance.isEmpty &&
@@ -7395,9 +7401,7 @@ case class RefreshMaterializedViewCommand(
           meta.refreshType != RefreshTypeCode.FullRefresh &&
           meta.refreshType != RefreshTypeCode.Static && cdfChangeBatches.size == changeBatches.size &&
           replaced.nonEmpty && typed.forall(_.nonEmpty) &&
-          (meta.refreshType != RefreshTypeCode.WindowPartition || clocked || !WindowPartitionKeys.partitioned(
-            originalAnalyzed
-          ) ||
+          (!needsOverwrite ||
             (typed.forall(_.contains("source_replaced")) &&
               replaced.forall(WindowPartitionKeys.overwritten(spark, meta, cdfChangeBatches, _))))
         ) Some(typed.flatten.distinct.sorted)
@@ -8582,7 +8586,7 @@ case class RefreshMaterializedViewCommand(
       val strictCdf = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         propagation.requiresMvCdf && !propagation.requiresDmlInterception
       lazy val strictWindow = partitionedWindow && strictCdf && WindowPartitionKeys.partitioned(signedPlan)
-      val strictGroup       = meta.refreshType == RefreshTypeCode.GroupRecompute && strictCdf && meta.queryHasJoin
+      lazy val strictGroup  = strictCdf && joinedGroup(signedPlan)
 
       def applyScopedKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
         val kind = if (strictGroup) "group" else "window"
@@ -8764,8 +8768,8 @@ case class RefreshMaterializedViewCommand(
         }
         repair match {
           case Left(reason) => profile.appendStep(strategy + "_rejected", reason, 0L)
-          // A final-output key alone does not constrain an independently ranked arm.
-          case Right(_) if strictWindow && grid.isEmpty =>
+          // A filter on the result need not constrain the input to a window or aggregate.
+          case Right(_) if (strictWindow && grid.isEmpty) || (groupedLookup && strictGroup) =>
             val feeds = changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
             return applyScopedKeys(groupTarget, feeds, Some(strategy))
           case Right((keys, candidate)) =>
@@ -9624,8 +9628,7 @@ case class RefreshMaterializedViewCommand(
             val needsScope =
               if (strictGroup) {
                 val stages = SparkRefreshRewriter.nativeRefreshSnapshots(statements)
-                SparkRefreshRewriter.currentDiffStages(statements, name.table, stages).nonEmpty &&
-                  WindowPartitionKeys.joinedGroup(signedPlan)
+                SparkRefreshRewriter.currentDiffStages(statements, name.table, stages).nonEmpty
               } else
                 (statements.exists(isWholeWindowDeleteSql(_, mergeTargetId)) ||
                   WindowResultDiffProgram.affectedSnapshot(statements, name.table, target).nonEmpty) &&

@@ -115,10 +115,11 @@ plans and unproved state lag fail instead of advancing the cursor.
 
 ### Opt-in STRICT correctness repair
 
-This legacy option does not apply to relation-local subscriptions. For an
-ordinary partitioned `INCREMENTAL STRICT` window it permits only a verified
-whole-source overwrite, not a missing watermark or feed, a changed identity,
-or a predicate or dynamic overwrite.
+This legacy option does not apply to relation-local subscriptions. For
+ordinary `INCREMENTAL STRICT` partitioned windows and the joined
+`GROUP_RECOMPUTE` views described above, it permits only a verified whole-source
+overwrite, not a missing watermark or feed, a changed identity, or a predicate
+or dynamic overwrite.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.
