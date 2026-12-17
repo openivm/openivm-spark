@@ -1,0 +1,119 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+/** IVM-DS's wide LEFT JOIN star views: every source changes in every batch, so
+  * the compiled program has one delta term per source, each joined to all the
+  * others. When planning that program costs more than the view's initial load,
+  * the refresh recomputes the view and writes only the rows that differ.
+  */
+class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map("spark.openivm.profile.refresh" -> "true")
+
+  private def query(p: String, suffix: String): String =
+    s"""SELECT e.event_day, e.units, COALESCE(a.offer, 'Unknown') AS offer,
+       |  COALESCE(t.tier_key, 1) AS tier_key, COALESCE(h.household_key, -1) AS household_key, h.weight
+       |FROM ${p}_events$suffix e
+       |INNER JOIN ${p}_registry$suffix r ON e.registry_key = r.registry_key
+       |LEFT JOIN ${p}_accounts$suffix a ON r.account_id = a.account_id
+       |LEFT JOIN ${p}_tiers$suffix t ON COALESCE(a.tier, 'none') = t.tier
+       |LEFT JOIN ${p}_households$suffix h ON COALESCE(a.household_id, -2) = h.household_id""".stripMargin
+
+  private val sources = Seq(
+    "events"     -> "event_day INT, registry_key BIGINT, units DOUBLE",
+    "registry"   -> "registry_key BIGINT, account_id BIGINT",
+    "accounts"   -> "account_id BIGINT, offer STRING, tier STRING, household_id BIGINT",
+    "tiers"      -> "tier STRING, tier_key BIGINT",
+    "households" -> "household_id BIGINT, household_key BIGINT, weight DOUBLE"
+  )
+
+  private def id(name: String) = TableIdentifier(name, Some("default"))
+
+  private def setLoadMs(view: String, ms: Long): Unit = {
+    val stored = MvCatalog.lookup(spark, id(view)).getOrElse(fail(s"Missing MV $view"))
+    stored.properties.get(RecomputeDiff.LoadMsProperty).map(_.toLong).getOrElse(-1L) should be >= 0L
+    MvCatalog.upsert(spark, stored.copy(properties = stored.properties + (RecomputeDiff.LoadMsProperty -> ms.toString)))
+  }
+
+  private def steps(view: String): Seq[String] =
+    sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .toSeq
+      .filter(_.getAs[String]("view_name").endsWith(view))
+      .map(_.getAs[String]("step_name"))
+
+  private def setUp(p: String, view: String): Unit = {
+    sources.foreach { case (name, schema) => sql(s"CREATE TABLE ${p}_${name}_raw($schema) USING DELTA") }
+    sql(s"INSERT INTO ${p}_events_raw SELECT id % 7, id % 12, CAST(id % 3 AS DOUBLE) FROM range(60)")
+    sql(s"INSERT INTO ${p}_events_raw SELECT 1, 3, 2D FROM range(3)")
+    sql(s"INSERT INTO ${p}_registry_raw SELECT id, id % 5 FROM range(10)")
+    sql(
+      s"INSERT INTO ${p}_accounts_raw SELECT id, concat('o', id % 2), CASE WHEN id = 1 THEN NULL ELSE concat('t', id % 3) END, " +
+        "CASE WHEN id = 2 THEN NULL ELSE id % 4 END FROM range(4)"
+    )
+    sql(s"INSERT INTO ${p}_tiers_raw VALUES ('t0', 10), ('t1', 11), ('none', 9)")
+    sql(s"INSERT INTO ${p}_households_raw VALUES (0, 100, 0.5D), (1, 101, 0.0D), (3, 103, NULL), (-2, 99, 1.5D)")
+    sources.foreach { case (name, _) => sql(s"CREATE MATERIALIZED VIEW ${p}_$name AS SELECT * FROM ${p}_${name}_raw") }
+    sql(s"CREATE MATERIALIZED VIEW $view AS ${query(p, "")}")
+  }
+
+  private def change(p: String): Unit = {
+    sql(s"INSERT INTO ${p}_events_raw SELECT id % 7, id % 14, CAST(id % 4 AS DOUBLE) FROM range(60, 75)")
+    sql(s"DELETE FROM ${p}_events_raw WHERE registry_key = 3 AND units = 2D AND event_day = 1")
+    sql(s"INSERT INTO ${p}_registry_raw VALUES (10, 4), (11, 6), (12, 1)")
+    sql(s"UPDATE ${p}_accounts_raw SET tier = 't2' WHERE account_id = 0")
+    sql(s"INSERT INTO ${p}_accounts_raw VALUES (4, 'o4', 't1', 3), (6, NULL, NULL, NULL)")
+    sql(s"INSERT INTO ${p}_tiers_raw VALUES ('t2', 12)")
+    sql(s"DELETE FROM ${p}_tiers_raw WHERE tier = 'none'")
+    sql(s"UPDATE ${p}_households_raw SET weight = -0.0D WHERE household_id = 1")
+    sql(s"INSERT INTO ${p}_households_raw VALUES (2, 102, 2.5D)")
+    sources.foreach { case (name, _) => refreshMv(s"${p}_$name") }
+  }
+
+  it("recomputes and writes only the differing rows when planning the program costs more than the load") {
+    setUp("r", "star_rows")
+    setLoadMs("star_rows", 0L)
+    change("r")
+    refreshMv("star_rows")
+    assertMvCorrect("star_rows", query("r", "_raw"))
+    steps("star_rows") should contain("recompute_diff")
+    // Signed zeros stay apart: the stored rows carry the sign the query over the same sources gives.
+    def signedZeros(relation: String): Seq[String] =
+      // Filtered in Scala: Parquet's row-group statistics order -0.0 below 0.0 and skip it for `= 0`.
+      sql(s"SELECT CAST(weight AS STRING) FROM $relation")
+        .collect()
+        .toSeq
+        .flatMap(r => Option(r.getString(0)))
+        .filter(w => w == "0.0" || w == "-0.0")
+        .sorted
+    signedZeros("star_rows") shouldBe signedZeros(s"(${query("r", "")})")
+
+    sql("INSERT INTO r_events_raw VALUES (2, 11, 1D), (2, 11, 1D)")
+    sql("DELETE FROM r_households_raw WHERE household_id = 3")
+    sources.foreach { case (name, _) => refreshMv(s"r_$name") }
+    refreshMv("star_rows")
+    assertMvCorrect("star_rows", query("r", "_raw"))
+    // Only the differing rows are written.
+    val written = sql("SHOW OPENIVM REFRESH PROFILE")
+      .collect()
+      .toSeq
+      .filter(r =>
+        r.getAs[String]("view_name").endsWith("star_rows") && r.getAs[String]("step_name") == "recompute_diff"
+      )
+      .map(_.getAs[String]("detail"))
+    written should have size 2
+    val appended = "appended_rows=(\\d+)".r.findFirstMatchIn(written.last).map(_.group(1).toLong).get
+    appended should (be > 0L and be < sql("SELECT count(*) FROM star_rows").head().getLong(0))
+  }
+
+  it("keeps the compiled program when the load costs more than planning it") {
+    setUp("k", "star_kept")
+    setLoadMs("star_kept", Long.MaxValue / 8)
+    change("k")
+    refreshMv("star_kept")
+    assertMvCorrect("star_kept", query("k", "_raw"))
+    steps("star_kept") should not contain "recompute_diff"
+  }
+}

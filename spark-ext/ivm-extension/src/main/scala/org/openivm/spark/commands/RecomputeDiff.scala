@@ -1,0 +1,111 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.functions.{col, explode, first, lit, sequence, sum, when}
+import org.apache.spark.sql.types.{DoubleType, FloatType, StructType}
+
+/** Refreshes a projection by recomputing it and writing only the rows that differ.
+  *
+  * A join projection whose sources all change gets one delta term per changed
+  * source, each joined to the full other sources. On IVM-DS SF100 the wide
+  * LEFT JOIN star views compile to 570-800 KB of refresh SQL: Spark spends
+  * 20-35 s planning it and the refresh takes 60-145 s, while recomputing such a
+  * view takes 6-10 s. Recomputing it and comparing with the stored rows reads
+  * every source and the view once, and writes only the differing rows, so the
+  * view stays incremental: rows that did not change are never rewritten.
+  *
+  * The choice is measured. CREATE records how long the initial load took
+  * (the whole query, written in full). A refresh first analyzes the compiled
+  * delta SQL; Spark's optimizer and physical planning of that SQL take several
+  * times its analysis. When that planning alone already exceeds the initial
+  * load, the recomputation is cheaper and the program is not run.
+  */
+private[commands] object RecomputeDiff {
+
+  /** Milliseconds of the CREATE's data write, stored with the view's metadata. */
+  val LoadMsProperty = "openivm.create.loadMs"
+
+  /** Optimizer and physical planning of the compiled delta SQL relative to its analysis:
+    * 4.0-5.1 times on the IVM-DS SF100 star views (ivm-bench run 49993776405).
+    */
+  val PlanningPerAnalysis = 4L
+
+  def worthwhile(analysisMs: Long, loadMs: Long): Boolean =
+    loadMs >= 0L && analysisMs * PlanningPerAnalysis > loadMs
+
+  /** Columns the diff can group exactly. Floating-point values group by their bits. */
+  def supports(schema: StructType): Boolean = schema.fields.forall(f => CdfNetChangeGrouping.supports(f.dataType))
+
+  private val NewRows = "openivm_diff_new_rows"
+  private val OldRows = "openivm_diff_old_rows"
+  private val Weight  = "openivm_diff_weight"
+
+  private def quote(name: String): String = "`" + name.replace("`", "``") + "`"
+
+  /** One row per distinct stored or recomputed row whose count differs, with both counts. */
+  def changes(current: DataFrame, prior: DataFrame, schema: StructType): DataFrame = {
+    val columns = schema.fieldNames.toSeq.map(name => col(quote(name)))
+    val signed = current
+      .select(columns :+ lit(1).as(Weight): _*)
+      .unionByName(prior.select(columns :+ lit(-1).as(Weight): _*))
+    val floating = schema.fields.filter(f => f.dataType == DoubleType || f.dataType == FloatType)
+    val keys     = schema.fields.toSeq.map(f => CdfNetChangeGrouping.key(f).as(s"openivm_diff_key_${f.name}"))
+    val weight   = col(Weight)
+    val counts = Seq(
+      sum(when(weight > 0, 1L).otherwise(0L)).as(NewRows),
+      sum(when(weight < 0, 1L).otherwise(0L)).as(OldRows)
+    )
+    // A floating-point column groups by its bits and keeps its value alongside.
+    val values = floating.toSeq.map(f => first(col(quote(f.name))).as(f.name))
+    signed
+      .groupBy(keys: _*)
+      .agg(counts.head, counts.tail ++ values: _*)
+      .where(col(NewRows) =!= col(OldRows))
+      .select(schema.fields.toSeq.map { f =>
+        if (floating.contains(f)) col(quote(f.name))
+        else col(quote(s"openivm_diff_key_${f.name}")).as(f.name)
+      } ++ Seq(col(NewRows), col(OldRows)): _*)
+  }
+
+  /** Same value, telling signed zeros apart as the grouping did. */
+  private def same(field: org.apache.spark.sql.types.StructField, left: String, right: String): String = {
+    val name  = quote(field.name)
+    val equal = s"$left.$name <=> $right.$name"
+    if (field.dataType == DoubleType || field.dataType == FloatType) {
+      def negativeZero(side: String) = s"CASE WHEN $side.$name = 0 THEN CAST($side.$name AS STRING) LIKE '-%' END"
+      s"$equal AND ${negativeZero(left)} <=> ${negativeZero(right)}"
+    } else equal
+  }
+
+  /** Removes every stored copy of a row that now occurs fewer times, then appends
+    * the missing copies: all of them for such a row, the surplus for one that
+    * occurs more often. Returns the rows deleted and the rows appended.
+    */
+  def write(spark: SparkSession, location: String, changed: DataFrame, schema: StructType): (Long, Long) = {
+    val shrunk  = changed.where(col(NewRows) < col(OldRows))
+    val view    = "openivm_diff_shrunk_" + java.util.UUID.randomUUID().toString.replace("-", "")
+    val deleted = shrunk.count()
+    if (deleted > 0L) {
+      shrunk.select(schema.fieldNames.toSeq.map(n => col(quote(n))): _*).createOrReplaceTempView(view)
+      try
+        spark
+          .sql(
+            s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON " +
+              schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE"
+          )
+          .collect()
+      finally spark.catalog.dropTempView(view)
+    }
+    val copies: Column =
+      when(col(NewRows) < col(OldRows), col(NewRows)).otherwise(col(NewRows) - col(OldRows))
+    val appended = changed
+      .where(copies > 0)
+      .select(schema.fieldNames.toSeq.map(n => col(quote(n))) :+ copies.as("openivm_diff_copies"): _*)
+      .withColumn("openivm_diff_copy", explode(sequence(lit(1L), col("openivm_diff_copies"))))
+      .select(schema.fieldNames.toSeq.map(n => col(quote(n))): _*)
+    val rows  = changed.where(copies > 0).agg(sum(copies)).head()
+    val count = if (rows.isNullAt(0)) 0L else rows.getLong(0)
+    if (count > 0L) appended.write.format("delta").mode("append").save(location)
+    (deleted, count)
+  }
+}

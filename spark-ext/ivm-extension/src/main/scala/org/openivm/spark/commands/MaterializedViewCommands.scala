@@ -4970,6 +4970,7 @@ case class CreateMaterializedViewCommand(
               meta.copy(
                 lastVersion = version,
                 properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
+                  Some(RecomputeDiff.LoadMsProperty -> dataWriteMs.toString).filterNot(_ => reusedDeltaPath) ++
                   rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
                   initialSet
                     .filter(p => !reusedDeltaPath && p.day.stillToday)
@@ -9653,6 +9654,39 @@ case class RefreshMaterializedViewCommand(
           val fuseEligible =
             (FeatureGate.fuseScratchEnabled(spark) || !propagation.requiresDmlInterception) &&
               preparedSourceAdvance.isEmpty
+          // The fused path reads the analyzed delta SQL; analyzing it first also measures it.
+          lazy val analyzedDelta: Option[(DataFrame, Long)] =
+            if (fuseEligible) leadingProjectionDelta.flatMap { body =>
+              val t0 = System.nanoTime()
+              Try(spark.sql(body)).toOption.map(_ -> (System.nanoTime() - t0) / 1000000L)
+            }
+            else None
+          lazy val recomputeDiff: Option[(DataFrame, StructType)] =
+            if (
+              meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin && canBindCdf &&
+              !filteredBackingCascade && policyChange.isEmpty && propagation.requiresMvCdf &&
+              !propagation.requiresDmlInterception && executionSnapshotPinsByQualified.isEmpty &&
+              layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty && !clocked &&
+              !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) && cdfChangeBatches.nonEmpty &&
+              cdfChangeBatches.size == changeBatches.size && meta.lastVersion >= 0L && targetHasCdf
+            )
+              for {
+                loadMs     <- meta.properties.get(RecomputeDiff.LoadMsProperty).flatMap(ms => Try(ms.toLong).toOption)
+                analysisMs <- analyzedDelta.map(_._2)
+                if RecomputeDiff.worthwhile(analysisMs, loadMs)
+                target = spark.read.format("delta").load(meta.location).schema
+                physical =
+                  if (target.fieldNames.contains("openivm_left_key"))
+                    meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
+                  else meta.querySql
+                plan <- profile.timeStep("recompute_diff_analysis", s"analysis_ms=$analysisMs;load_ms=$loadMs") {
+                  Try(InlineCTE(alwaysInline = true)(analyzeForRepair(physical))).toOption
+                }
+                if plan.output.map(a => a.name -> a.dataType) == target.fields.toSeq.map(f => f.name -> f.dataType)
+                if RecomputeDiff.supports(target) && MvDeterminism.varyingExpressions(plan).isEmpty &&
+                  !plan.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
+              } yield org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target
+            else None
 
           try {
 
@@ -10383,6 +10417,18 @@ case class RefreshMaterializedViewCommand(
               finally probe.foreach { case (name, _) => spark.catalog.dropTempView(name) }
               profile.appendStep("left_join_affected_keys", if (probe.isDefined) "scope=nested" else "", 0L)
               if (atomic.isDefined) profile.appendStep("left_join_keyed_replace", "cascade=cdf", 0L)
+            } else if (recomputeDiff.isDefined) {
+              val (current, target) = recomputeDiff.get
+              val prior   = spark.read.format("delta").option("versionAsOf", meta.lastVersion).load(meta.location)
+              val changed = RecomputeDiff.changes(current, prior, target).persist()
+              try {
+                val (shrunk, appended) = profile.timeStep("recompute_diff_write") {
+                  RecomputeDiff.write(spark, meta.location, changed, target)
+                }
+                profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
+              } finally changed.unpersist()
+              // Downstream views read this view's change feed.
+              cascadeProducedChanges = false
             } else if (leadingProjectionDelta.isDefined) {
               // ── Scratch-CTAS fuse fast path ────────────────────────────────────
               //
@@ -10411,7 +10457,7 @@ case class RefreshMaterializedViewCommand(
                             "origin_class=executor_helper;credit_ns=0;credit_reason=analysis" +
                             lineageDetail(Some(0), selectBody, "extract-view-delta-ctas-body@1")
                         ) {
-                          val rows = spark.sql(selectBody)
+                          val rows = analyzedDelta.map(_._1).getOrElse(spark.sql(selectBody))
                           if (
                             propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
                             meta.sourceTables.size == 1 && cdfChangeBatches.size == 1 &&
