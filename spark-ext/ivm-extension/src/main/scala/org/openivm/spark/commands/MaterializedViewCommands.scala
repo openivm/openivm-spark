@@ -10458,16 +10458,16 @@ case class RefreshMaterializedViewCommand(
                               count(lit(1)),
                               count(when(weight.isNull || weight < lit(0), lit(1))),
                               count(when(weight === lit(0), lit(1))),
-                              count(when(weight =!= lit(1), lit(1)))
+                              sum(when(weight > lit(0), weight.cast("long")))
                             )
                           (action.collect().head, action.queryExecution.executedPlan)
                         } { case (_, executed) => PhysicalPlanSummary.describe(executed) }
                         val rows        = stats.getLong(0)
                         val hasRetracts = stats.getLong(1) != 0L
                         val allPositive = !hasRetracts && stats.getLong(2) == 0L
-                        val partitions =
-                          if (allPositive && stats.getLong(3) == 0L) compactAppendPartitions(d.schema, rows)
-                          else None
+                        // Rows the direct append writes: each positive weight expands to that many rows.
+                        val appended   = if (stats.isNullAt(3)) 0L else stats.getLong(3)
+                        val partitions = if (hasRetracts) None else compactAppendPartitions(d.schema, appended)
                         (rows, FusedProjectionScratch(scratchView, hasRetracts, allPositive, partitions))
                       }
                       val elapsedMs = (System.nanoTime() - t0) / 1000000L
@@ -13281,15 +13281,20 @@ case class RefreshMaterializedViewCommand(
       appendPartitions: Option[Int]
   )
 
-  /** Small fixed-width, unit-weight bags need few output files. Coalesce only
-    * their direct append, after the cached delta has been computed in parallel.
+  /** A small append needs few output files. The cached delta keeps the
+    * partitioning of the plan that computed it, so a few hundred rows would
+    * otherwise land in one file per non-empty partition, and those files
+    * bring the table to Delta's auto-compaction threshold within a refresh or
+    * two. Coalesce only the direct append, after the cached delta has been
+    * computed in parallel. Nested and binary columns have no useful row-size
+    * bound and keep the delta's partitioning.
     */
   private def compactAppendPartitions(schema: StructType, rows: Long): Option[Int] =
     if (
       rows <= 0 || rows > 32768 || schema.length > 64 || !schema.fields.forall { field =>
         field.dataType match {
           case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType | DateType |
-              TimestampType | TimestampNTZType | _: DecimalType =>
+              TimestampType | TimestampNTZType | _: DecimalType | _: StringType =>
             true
           case _ => false
         }

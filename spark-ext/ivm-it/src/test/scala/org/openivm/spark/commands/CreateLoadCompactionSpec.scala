@@ -59,6 +59,36 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
     assertMvCorrect("load_view", query)
   }
 
+  it("appends a small change as one file, so the load's files stay under the threshold") {
+    sql("CREATE TABLE append_facts(id BIGINT, code STRING) USING DELTA")
+    sql("CREATE TABLE append_codes(code STRING, label STRING) USING DELTA")
+    sql("INSERT INTO append_codes SELECT concat('c', id), concat('label ', id) FROM range(40)")
+    sql("INSERT INTO append_facts VALUES (0, 'c0')")
+    val query = "SELECT f.id, f.code, c.label FROM append_facts f JOIN append_codes c ON f.code = c.code"
+    sql(s"CREATE MATERIALIZED VIEW append_view AS $query")
+    val data   = s"delta.`${mvDataLocation("append_view")}`"
+    val loaded = files(data)
+
+    // A hundred rows, each twice, whose join leaves them in eight partitions.
+    sql("INSERT INTO append_facts SELECT id DIV 2, concat('c', (id DIV 2) % 40) FROM range(2, 202, 1, 20)")
+    val settings = Map(
+      "spark.sql.shuffle.partitions"                  -> "8",
+      "spark.sql.adaptive.coalescePartitions.enabled" -> "false",
+      Trigger                                         -> (loaded + 4L).toString
+    )
+    val previous = settings.keys.map(key => key -> spark.conf.getOption(key)).toList
+    settings.foreach { case (key, value) => spark.conf.set(key, value) }
+    try refreshMv("append_view")
+    finally
+      previous.foreach {
+        case (key, Some(value)) => spark.conf.set(key, value)
+        case (key, None)        => spark.conf.unset(key)
+      }
+    operations(data) should not contain "OPTIMIZE"
+    files(data) shouldBe loaded + 1L
+    assertMvCorrect("append_view", query)
+  }
+
   it("leaves the session's own compaction setting alone") {
     sql("CREATE TABLE pinned_inputs(tag STRING, n INT) USING DELTA")
     sql("INSERT INTO pinned_inputs VALUES ('a',1),('b',2),('c',3)")
