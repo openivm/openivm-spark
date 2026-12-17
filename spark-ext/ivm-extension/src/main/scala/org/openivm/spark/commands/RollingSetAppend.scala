@@ -64,6 +64,7 @@ private[commands] object RollingSetAppend {
           preserveDistinct = true
         )
         .get
+        .rows
       val target = spark.read
         .format("delta")
         .option("ignoreMissingFiles", "false")

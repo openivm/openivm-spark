@@ -508,6 +508,8 @@ private[commands] object AppendOnlyProjection {
     case NonFatal(_) => None
   }
 
+  final case class CdfUnionAppends(rows: DataFrame, repeatedCheckedInputs: Seq[DataFrame])
+
   /** UNION ALL, projections, filters and joins to unchanged right-hand lookups
     * preserve the multiplicity of each append. Unchanged driving arms contribute
     * an empty input rather than reading their stored rows.
@@ -518,13 +520,15 @@ private[commands] object AppendOnlyProjection {
       sources: Seq[String],
       rowsBySource: Map[String, DataFrame],
       lockedLookups: Seq[String],
-      preserveDistinct: Boolean = false
-  ): Option[DataFrame] = {
+      preserveDistinct: Boolean = false,
+      checkedSources: Set[String] = Set.empty
+  ): Option[CdfUnionAppends] = {
     val plan = InlineCTE(alwaysInline = true)(query)
     if (!plan.exists(_.isInstanceOf[Union])) return None
-    val sourceOf = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
-    val lookup   = fixedLookup(spark, lockedLookups).getOrElse(return None)
-    val rebound  = scala.collection.mutable.Set.empty[String]
+    val sourceOf        = WindowRefreshSources.resolve(spark, sources).getOrElse(return None)
+    val lookup          = fixedLookup(spark, lockedLookups).getOrElse(return None)
+    val rebound         = scala.collection.mutable.Set.empty[String]
+    var repeatedChecked = Set.empty[String]
     rewriteInputs(plan, allowUnion = true, fixedLookup = lookup, preserveDistinct = preserveDistinct) { leaf =>
       sourceOf(leaf).flatMap { source =>
         rowsBySource.get(source) match {
@@ -533,13 +537,16 @@ private[commands] object AppendOnlyProjection {
             val replacement = rows.select(columns: _*).queryExecution.analyzed
             if (replacement.output.map(_.dataType) != leaf.output.map(_.dataType)) None
             else {
-              rebound += source
+              if (!rebound.add(source) && checkedSources.contains(source)) repeatedChecked += source
               Some(replacement)
             }
           case None => Some(LocalRelation(leaf.output))
         }
       }
-    }.filter(_ => rebound.toSet == rowsBySource.keySet).map(StreamingDatasetAccess.ofRows(spark, _))
+    }.filter(_ => rebound.toSet == rowsBySource.keySet)
+      .map(bound =>
+        CdfUnionAppends(StreamingDatasetAccess.ofRows(spark, bound), repeatedChecked.toSeq.map(rowsBySource))
+      )
   }
 
   private def fixedLookup(

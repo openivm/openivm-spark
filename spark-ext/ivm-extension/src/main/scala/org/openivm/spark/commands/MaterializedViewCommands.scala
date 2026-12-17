@@ -8400,7 +8400,7 @@ case class RefreshMaterializedViewCommand(
 
       val unionCdfAppend =
         if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false)) {
-          def refused(reason: String): Option[DataFrame] = {
+          def refused(reason: String): Option[AppendOnlyProjection.CdfUnionAppends] = {
             if (AppendOnlyProjection.hasUnionAll(meta.querySql))
               profile.appendStep(s"direct_cdf_union_refused_$reason", "", 0L)
             None
@@ -8471,10 +8471,17 @@ case class RefreshMaterializedViewCommand(
                 if (inputs.size != cdfChangeBatches.size) refused("feed_read")
                 else
                   AppendOnlyProjection
-                    .projectCdfUnionAppends(spark, query, meta.sourceTables, inputs.toMap, lookups)
-                    .filter { rows =>
+                    .projectCdfUnionAppends(
+                      spark,
+                      query,
+                      meta.sourceTables,
+                      inputs.toMap,
+                      lookups,
+                      checkedSources = checkedUnionAppends.keySet
+                    )
+                    .filter { projected =>
                       val target = spark.read.format("delta").load(meta.location).schema
-                      rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
+                      projected.rows.schema.fields.map(f => f.name -> f.dataType).toSeq ==
                         target.fields.map(f => f.name -> f.dataType).toSeq
                     }
                     .orElse(refused("query_shape_or_schema"))
@@ -8490,8 +8497,13 @@ case class RefreshMaterializedViewCommand(
             0L
           )
         }
+        val projected = unionCdfAppend.get
+        val shared =
+          if (projected.repeatedCheckedInputs.isEmpty) None
+          else SharedProjectionUnion.shareCheckedCdfCopies(projected.rows, projected.repeatedCheckedInputs)
         return applyBoundedCdf(cdfChangeBatches, "direct_cdf_union_append") {
-          unionCdfAppend.get.write.format("delta").mode("append").save(meta.location)
+          shared.getOrElse(projected.rows).write.format("delta").mode("append").save(meta.location)
+          if (shared.nonEmpty) profile.appendStep("direct_cdf_union_shared_scans", "", 0L)
         }
       }
       // An unsupported UNION shape keeps the normal replacement and compiler decisions.

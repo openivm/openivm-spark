@@ -27,9 +27,33 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union,
   View
 }
+import org.apache.spark.sql.catalyst.expressions.{
+  And,
+  Cast,
+  EqualNullSafe,
+  EqualTo,
+  GreaterThan,
+  GreaterThanOrEqual,
+  IsNull,
+  LessThan,
+  LessThanOrEqual,
+  Or,
+  ReplicateRows
+}
+import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.types.{
+  BooleanType,
+  ByteType,
+  DataType,
+  IntegerType,
+  LongType,
+  Metadata,
+  ShortType,
+  StringType
+}
 
 import scala.util.control.NonFatal
 
@@ -65,6 +89,103 @@ private[commands] object SharedProjectionUnion {
     val plan = rows.queryExecution.analyzed
     if (!plan.deterministic || !plan.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType))) None
     else compact(plan).map(StreamingDatasetAccess.ofRows(rows.sparkSession, _)).filter(_.schema == rows.schema)
+  } catch { case NonFatal(_) => None }
+
+  /** Share only literal copies of an arm backed by the same already-bound native CDF relation. */
+  def shareCheckedCdfCopies(rows: DataFrame, checkedInputs: Seq[DataFrame]): Option[DataFrame] = try {
+    def safe(expression: Expression): Boolean = expression match {
+      case _: Attribute => true
+      case literal: Literal =>
+        literal.value == null || (literal.dataType match {
+          case BooleanType | ByteType | ShortType | IntegerType | LongType | StringType => true
+          case _                                                                        => false
+        })
+      case cast: Cast =>
+        cast.child.isInstanceOf[Literal] && cast.child.dataType == IntegerType && cast.dataType == LongType
+      case _: Alias | _: And | _: Or | _: EqualTo | _: EqualNullSafe | _: GreaterThan | _: GreaterThanOrEqual |
+          _: LessThan | _: LessThanOrEqual | _: IsNull | _: IsNotNull =>
+        expression.children.forall(safe)
+      case _ => false
+    }
+
+    @scala.annotation.tailrec
+    def feed(plan: LogicalPlan): Option[CDCReader.DeltaCDFRelation] = plan match {
+      case p: Project if p.projectList.forall(safe) => feed(p.child)
+      case f: Filter if safe(f.condition)           => feed(f.child)
+      case a: SubqueryAlias                         => feed(a.child)
+      case l: LogicalRelation =>
+        l.relation match {
+          case r: CDCReader.DeltaCDFRelation if r.startingVersion.nonEmpty && r.endingVersion.nonEmpty => Some(r)
+          case _                                                                                       => None
+        }
+      case _ => None
+    }
+
+    val plan = rows.queryExecution.analyzed
+    def share(node: LogicalPlan): Option[LogicalPlan] = node match {
+      case p: Project if p.projectList.forall(safe) => share(p.child).map(child => p.copy(child = child))
+      case a: SubqueryAlias                         => share(a.child).map(child => a.copy(child = child))
+      case union: Union if !union.byName && !union.allowMissingCol =>
+        def flatten(node: LogicalPlan): Seq[LogicalPlan] = node match {
+          case u: Union if !u.byName && !u.allowMissingCol => u.children.flatMap(flatten)
+          case other                                       => Seq(other)
+        }
+
+        val allowed = new java.util.IdentityHashMap[CDCReader.DeltaCDFRelation, java.lang.Boolean]()
+        checkedInputs.foreach(input => feed(input.queryExecution.analyzed).foreach(allowed.put(_, true)))
+        val arms = flatten(union)
+        if (!arms.forall(_.output.map(_.dataType) == union.output.map(_.dataType))) return None
+
+        type ArmKey = (LogicalPlan, Seq[(DataType, Boolean, Metadata)])
+        val groups =
+          new java.util.IdentityHashMap[CDCReader.DeltaCDFRelation, scala.collection.mutable.Map[ArmKey, Int]]()
+        val copies  = scala.collection.mutable.Map.empty[Int, Int]
+        val removed = scala.collection.mutable.Set.empty[Int]
+        arms.zipWithIndex.foreach { case (arm, i) =>
+          feed(arm).filter(allowed.containsKey).foreach { relation =>
+            val prior = Option(groups.get(relation)).getOrElse {
+              val first = scala.collection.mutable.Map.empty[ArmKey, Int]
+              groups.put(relation, first)
+              first
+            }
+            val key  = arm.canonicalized -> arm.output.map(a => (a.dataType, a.nullable, a.metadata))
+            val kept = prior.getOrElseUpdate(key, i)
+            if (kept != i) {
+              copies.update(kept, copies.getOrElse(kept, 1) + 1)
+              removed += i
+            }
+          }
+        }
+        if (copies.isEmpty) None
+        else {
+          val kept = arms.zipWithIndex.collect {
+            case (arm, i) if !removed(i) =>
+              copies.get(i).fold(arm) { n =>
+                val fields    = arm.output
+                val generated = fields.map(_.newInstance())
+                val repeated = Generate(
+                  ReplicateRows(Literal(n.toLong) +: fields),
+                  fields.indices,
+                  outer = false,
+                  None,
+                  generated,
+                  arm
+                )
+                val restored = generated.zip(fields).map { case (value, original) =>
+                  Alias(value, original.name)(
+                    exprId = original.exprId,
+                    qualifier = original.qualifier,
+                    explicitMetadata = Some(original.metadata)
+                  )
+                }
+                Project(restored, repeated)
+              }
+          }
+          Some(if (kept.size == 1) kept.head else union.copy(children = kept))
+        }
+      case _ => None
+    }
+    share(plan).map(StreamingDatasetAccess.ofRows(rows.sparkSession, _)).filter(_.schema == rows.schema)
   } catch { case NonFatal(_) => None }
 
   /** Emit each matching projection from one scan of an identical signed input.
