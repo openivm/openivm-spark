@@ -1,6 +1,6 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-generator") {
@@ -157,7 +157,11 @@ abstract class SparkArrayGeneratorScenarios extends IvmParitySpecBase("array-gen
     sql(s"INSERT INTO $source VALUES (2, DATE '2025-01-02', 1)")
     RefreshProfileCatalog.removeAll(spark)
     refreshMv(mv)
-    RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+    val steps = RefreshProfileCatalog.scanAll(spark)
+    steps.map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+    if (changeFeedMode == ChangeFeedMode.Cdf)
+      steps.filter(_.stepName == "window_execution_scope").map(_.detail) shouldBe
+        Seq("scope=affected_partitions;changed_keys=1;selected_rows=3")
     assertMvCorrect(mv, query)
   }
 

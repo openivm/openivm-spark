@@ -57,6 +57,13 @@ class PrefixRangeMinCdfSpec extends IvmParitySpecBase("prefix-range-min") with C
     val profile = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.split('.').last == "history_mv")
     withClue(profile.map(_.stepName).mkString(", ")) {
       profile.count(_.stepName == "window_prefix_range_min") shouldBe 1
+      profile.filter(_.stepName == "window_execution_scope").map(_.detail) shouldBe
+        Seq("scope=affected_partitions;changed_keys=2;selected_rows=3")
     }
+    sql("INSERT INTO observations VALUES ('a', 8, 2, TRUE, NULL, NULL)")
+    refreshMv("history_mv")
+    assertMvCorrect("history_mv", query)
+    refreshMv("history_child")
+    assertMvCorrect("history_child", s"SELECT * FROM ($query) WHERE k = 'a'")
   }
 }
