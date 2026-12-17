@@ -6,6 +6,27 @@ import org.scalatest.funspec.AnyFunSpec
 class StreamingSqlAggregationSpec extends AnyFunSpec with StreamingSqlTestSupport {
 
   describe("stateful streaming SQL") {
+    it("shares a normalized string in a null guard and hash without lifting a conditional branch") {
+      val source = "strsql_agg_guard"
+      createDeltaSource(source, "id INT, part STRING")
+      val base = "CASE WHEN part IS NULL THEN NULL WHEN part = '' THEN 'empty' ELSE regexp_replace(part, '/+', '/') END"
+      val path = s"CASE WHEN ($base) IS NULL THEN NULL ELSE concat('file:', $base) END"
+      val rule = new org.openivm.spark.optimizer.ReuseStreamProjection(spark)
+      val input  = spark.readStream.table(source)
+      val fields = Seq("id", s"$path AS uri", s"xxhash64($path) AS k")
+      val before = input.selectExpr(fields: _*).queryExecution.analyzed
+      val after  = rule(before)
+      assert(after.output == before.output)
+      assert(after != before && rule(after) == after)
+      val nested = input.selectExpr(s"CASE WHEN id > 0 THEN $path END AS guarded").queryExecution.analyzed
+      assert(rule(nested) == nested)
+      val target = "strsql_agg_guard_out"
+      insertRows(source, "(1, NULL),(2, ''),(3,'a////b'),(4,'a////b'),(5,'β//c')")
+      createStreamingSqlToCompletion(s"""CREATE STREAMING TABLE $target OPTIONS ('trigger' = 'availableNow') AS
+           |SELECT ${fields.mkString(", ")} FROM STREAM $source""".stripMargin)
+      assertFramesBagEqual(spark.table(target), spark.table(source).selectExpr(fields: _*))
+    }
+
     it("reuses deterministic normalization across stream projections without changing nulls or aliases") {
       val source = "strsql_agg_normalized"
       createDeltaSource(source, "id INT, part STRING")

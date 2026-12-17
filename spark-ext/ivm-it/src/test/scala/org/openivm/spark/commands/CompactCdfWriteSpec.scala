@@ -214,34 +214,55 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
     compact(q.replace("COUNT(l.id)", "COUNT(l.k)")) shouldBe None
   }
 
+  private def plannedWindow(q: String) = {
+    var hint   = Option.empty[(String, Long)]
+    val result = CompactCdfWrite(sql(q), Some((label, n) => hint = Some(label -> n)))(_ => ())
+    (hint, result)
+  }
+
   it("shrinks joined ranks only when every right side has at most one match") {
     sql("CREATE TABLE deliveries(k INT, t INT, v STRING) USING DELTA")
     sql("INSERT INTO deliveries VALUES (1,1,'a'),(1,2,'b'),(2,2,'b'),(NULL,2,'c')")
     val rank = "(SELECT *,row_number() OVER (PARTITION BY k ORDER BY t DESC) rn FROM deliveries)"
     val pair = s"""SELECT a.k,a.t,b.v FROM $rank a
       | LEFT JOIN $rank b ON a.k <=> b.k AND b.rn = 1 WHERE a.rn=1""".stripMargin
-    def planned(q: String) = {
-      var hint   = Option.empty[(String, Long)]
-      val result = CompactCdfWrite(sql(q), Some((label, n) => hint = Some(label -> n)))(_ => ())
-      (hint, result)
-    }
-    val (hit, result) = planned(pair)
+    val (hit, result) = plannedWindow(pair)
     val size = DeltaTableVersion.deltaLogOption(spark, "deliveries").get.update().checksumOpt.map(_.tableSizeBytes)
     hit shouldBe size.map(n => "coalesced_window_rank" -> (2L * n))
     val order = org.apache.spark.sql.functions.col("k").asc_nulls_last
     result.orderBy(order).collect().toSeq shouldBe sql(pair).orderBy(order).collect().toSeq
-    planned(pair.replace("b.rn = 1", "b.rn <= 2"))._1 shouldBe None
-    planned(pair.replace("a.k <=> b.k", "a.t = b.t"))._1 shouldBe None
-    planned(pair.replace("b.rn = 1", "a.rn = 1"))._1 shouldBe None
-    planned(pair.replace("row_number()", "rank()"))._1 shouldBe None
+    plannedWindow(pair.replace("b.rn = 1", "b.rn <= 2"))._1 shouldBe None
+    plannedWindow(pair.replace("a.k <=> b.k", "a.t = b.t"))._1 shouldBe None
+    plannedWindow(pair.replace("b.rn = 1", "a.rn = 1"))._1 shouldBe None
+    plannedWindow(pair.replace("row_number()", "rank()"))._1 shouldBe None
     val option = "spark.sql.files.openCostInBytes"
     val saved  = spark.conf.get(option)
     try {
       size.foreach { n =>
         spark.conf.set(option, n.toString)
-        planned(pair)._1 shouldBe None
+        plannedWindow(pair)._1 shouldBe None
       }
     } finally spark.conf.set(option, saved)
+  }
+
+  it("bounds interval lookups and preserves overlaps from leading NULL dates") {
+    sql("CREATE TABLE timeline(k INT,t INT) USING DELTA")
+    sql("INSERT INTO timeline VALUES (1,NULL),(1,NULL),(1,3),(1,7),(2,5)")
+    val q = """WITH spans AS (
+              | SELECT k, CASE WHEN ROW_NUMBER() OVER (PARTITION BY k ORDER BY t)=1 THEN 0 ELSE t END AS lo,
+              |        COALESCE(LEAD(t) OVER (PARTITION BY k ORDER BY t),100) AS hi FROM timeline
+              |)
+              |SELECT a.k,a.t,b.lo,b.hi FROM timeline a LEFT JOIN spans b
+              |ON a.k=b.k AND a.t>=b.lo AND a.t<b.hi""".stripMargin
+    val (hit, result) = plannedWindow(q)
+    val bytes = DeltaTableVersion.deltaLogOption(spark, "timeline").get.update().checksumOpt.map(_.tableSizeBytes)
+    hit shouldBe bytes.map(n => "coalesced_window_history" -> (2L * n))
+    val rows = result.collect().toSeq
+    rows should contain theSameElementsAs sql(q).collect().toSeq
+    rows.count(r => !r.isNullAt(1) && r.getInt(1) == 7) shouldBe 2
+    plannedWindow(q.replace("LEAD(t)", "LEAD(t, 2)"))._1 shouldBe None
+    plannedWindow(q.replace("a.t<b.hi", "a.t<=b.hi"))._1 shouldBe None
+    plannedWindow(q.replace("a.k=b.k", "a.k=b.hi"))._1 shouldBe None
   }
 
   it("budgets small grouped and ranked writes without changing shuffle or partition columns") {
@@ -298,5 +319,78 @@ class CompactCdfWriteSpec extends IvmParitySpecBase("compact-cdf-write") with Cd
       val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
       steps.exists(_.stepName == "create_compact_writers") shouldBe true
     }
+  }
+
+  it("packs a small left-join suffix before its global rank and preserves every copy") {
+    sql("CREATE TABLE rank_changes(k INT, v BIGINT) USING DELTA")
+    sql("INSERT INTO rank_changes VALUES (1,1),(2,2),(NULL,4)")
+    sql("CREATE TABLE rank_details(k INT, x STRING) USING DELTA")
+    sql("INSERT INTO rank_details VALUES (1,'a'),(1,'b'),(NULL,'c')")
+    val query = """SELECT k, v, CAST('old' AS STRING) AS x FROM rank_changes WHERE v=2
+                  |UNION ALL
+                  |SELECT c.k, c.v, d.x FROM rank_changes c LEFT JOIN rank_details d
+                  | ON c.k <=> d.k WHERE c.v<>2""".stripMargin
+    val plan   = sql(query)
+    val packed = CompactCdfWrite.forRankedSuffix(plan)
+    val measured = Seq("rank_changes", "rank_details").forall { name =>
+      DeltaTableVersion.deltaLogOption(spark, name).get.update().checksumOpt.isDefined
+    }
+    (packed eq plan) shouldBe !measured
+    val keys   = Seq("k", "v", "x").map(org.apache.spark.sql.functions.col)
+    val sorted = packed.orderBy(keys: _*).collect().toSeq
+    sorted should have size 4
+    sorted shouldBe plan.orderBy(keys: _*).collect().toSeq
+    for (q <- Seq(query.replace("LEFT JOIN", "INNER JOIN"), query.replace("c.k <=> d.k", "c.k > d.k"))) {
+      val other = sql(q)
+      (CompactCdfWrite.forRankedSuffix(other) eq other) shouldBe true
+    }
+    val key = "spark.sql.files.openCostInBytes"
+    val old = spark.conf.get(key)
+    try {
+      spark.conf.set(key, "1")
+      (CompactCdfWrite.forRankedSuffix(plan) eq plan) shouldBe true
+    } finally spark.conf.set(key, old)
+    spark.conf.get("spark.sql.shuffle.partitions") shouldBe "8"
+  }
+
+  it("packs a ranked count of flags but keeps floating-point sums distributed") {
+    sql("CREATE TABLE rank_flags(k INT, attempt INT, failed BOOLEAN) USING DELTA")
+    sql("INSERT INTO rank_flags VALUES (1,1,true),(1,2,false),(1,3,true),(NULL,1,true),(2,3,NULL)")
+    val flag = "CASE WHEN failed THEN 1 ELSE 0 END"
+    def query(value: String) = {
+      val grouped = s"SELECT k,attempt,SUM($value) AS n FROM rank_flags GROUP BY k,attempt"
+      sql(s"""SELECT k,attempt,n,0 AS pos FROM ($grouped) WHERE k=2
+             |UNION ALL
+             |SELECT f.k,f.attempt,f.n,history.pos FROM ($grouped) f
+             |LEFT JOIN (
+             | SELECT k,attempt,ROW_NUMBER() OVER (PARTITION BY k ORDER BY attempt) AS pos
+             | FROM ($grouped) WHERE n>0
+             |) history ON f.k <=> history.k AND f.attempt=history.attempt
+             |WHERE f.k IS NULL OR f.k<>2""".stripMargin)
+    }
+    val input    = query(flag)
+    val packed   = CompactCdfWrite.forRankedSuffix(input)
+    val measured = DeltaTableVersion.deltaLogOption(spark, "rank_flags").get.update().checksumOpt.isDefined
+    (packed eq input) shouldBe !measured
+    packed.collect().toSeq should contain theSameElementsAs input.collect().toSeq
+    val inexact = query(s"CAST(($flag) AS DOUBLE)")
+    (CompactCdfWrite.forRankedSuffix(inexact) eq inexact) shouldBe true
+  }
+
+  it("packs lookups after a grouped average while preserving how the input is reduced before ranking") {
+    import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Repartition}
+
+    sql("CREATE TABLE rank_means(k INT, v DOUBLE) USING DELTA")
+    sql("INSERT INTO rank_means VALUES (1,0.1),(1,0.2),(2,0.4),(NULL,0.8)")
+    val rows = sql("""SELECT k,v FROM rank_means WHERE k=2
+                     |UNION ALL
+                     |SELECT g.k,g.v FROM (SELECT k,AVG(v) AS v FROM rank_means GROUP BY k) g
+                     |LEFT JOIN rank_means d ON g.k <=> d.k""".stripMargin)
+    val packed   = CompactCdfWrite.forRankedSuffix(rows)
+    val measured = DeltaTableVersion.deltaLogOption(spark, "rank_means").get.update().checksumOpt.isDefined
+    (packed eq rows) shouldBe !measured
+    val plan = packed.queryExecution.analyzed
+    plan.collect { case a: Aggregate => a.child.exists(_.isInstanceOf[Repartition]) } shouldBe Seq(false)
+    packed.collect().toSeq should contain theSameElementsAs rows.collect().toSeq
   }
 }

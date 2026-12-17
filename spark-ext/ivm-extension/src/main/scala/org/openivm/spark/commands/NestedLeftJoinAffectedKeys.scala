@@ -5,7 +5,7 @@ import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.optimizer.ColumnPruning
-import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{col, first, lit, struct, sum}
 import org.apache.spark.sql.execution.datasources.LogicalRelation
@@ -274,17 +274,23 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     def lookup(node: LogicalPlan): Option[String] =
       sourceOf(node).orElse(if (unary(node)) lookup(node.children.head) else None)
 
-    def leftJoin(join: Join): Boolean = join.joinType == LeftOuter && join.hint == JoinHint.NONE &&
+    def equiJoin(join: Join): Boolean = join.hint == JoinHint.NONE &&
       rowLocal(join) && join.condition.exists { e =>
         splitConjunctivePredicates(e).forall {
           case _: EqualTo | _: EqualNullSafe => true
           case _                             => false
         }
       }
+    def leftJoin(join: Join): Boolean = join.joinType == LeftOuter && equiJoin(join)
+    // The preserved input can be the fact INNER JOINed with a single lookup.
+    // Each output row still comes from one row of each side, so a typed
+    // replacement can key its groups by a column of either one.
+    def innerBase(join: Join): Boolean = typedReplacement && isCdf && directFact.isEmpty &&
+      join.joinType == Inner && equiJoin(join) && lookup(join.left).isDefined
 
     def inputs(node: LogicalPlan): Option[Seq[String]] = sourceOf(node).map(Seq(_)).orElse {
       node match {
-        case join: Join if leftJoin(join) =>
+        case join: Join if leftJoin(join) || innerBase(join) =>
           for {
             left  <- inputs(join.left)
             right <- lookup(join.right)
@@ -305,8 +311,10 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
               case _                      => None
             }
           case join: Join if join.left.outputSet.contains(key) => baseAttribute(join.left, key)
-          case other if unary(other)                           => baseAttribute(other.children.head, key)
-          case _                                               => None
+          case join: Join if innerBase(join) && join.right.outputSet.contains(key) =>
+            baseAttribute(join.right, key)
+          case other if unary(other) => baseAttribute(other.children.head, key)
+          case _                     => None
         }
 
     def selectsGroupingKeys(a: Aggregate): Boolean = {
@@ -391,13 +399,20 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           }
         }
       else None
-    val useHiddenKey = typedReplacement && hidden.nonEmpty
-    val outputKeys   = if (useHiddenKey) hidden else plan.output
+    val boundedLookups = isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true")
+    val hasHiddenKey   = typedReplacement && hidden.nonEmpty
+    // A computed lookup key may have no direct lineage. With all parents locked
+    // we can instead replace each entire group of a projected fact column.
+    // Probe the original join predicates, even when that column is not unique.
+    val outputKeys =
+      if (!hasHiddenKey) plan.output
+      else if (boundedLookups && directFact.isEmpty && observed.tail.exists(active)) hidden ++ plan.output
+      else hidden
     val (targetKey, baseKey) = outputKeys.iterator
       .flatMap { output =>
         baseAttribute(plan, output)
           .filter { a =>
-            val isKey = useHiddenKey || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
+            val isKey = hasHiddenKey || compactBase || joinKeys(a.exprId) || physicalKey.exists(resolver(_, a.name))
             isKey && CdfNetChangeGrouping.lossless(a.dataType)
           }
           .map(output -> _)
@@ -406,6 +421,11 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       .toList
       .headOption
       .getOrElse(return None)
+    // With an INNER JOIN base the native key can be a column of its lookup.
+    val keySource = plan
+      .collectFirst { case node if sourceOf(node).isDefined && node.outputSet.contains(baseKey) => sourceOf(node).get }
+      .getOrElse(return None)
+    val lookupKey = keySource != observed.head
 
     def deltaRows(source: String): DataFrame =
       directFact
@@ -422,7 +442,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           case other if unary(other) => distributesOverFactAppends(other.children.head)
           case _                     => false
         }
-    val appendFact = typedReplacement && active.size > 1 && active(observed.head) &&
+    // Appended facts skip the group replacement only when the fact owns the key.
+    val appendFact = typedReplacement && !lookupKey && active.size > 1 && active(observed.head) &&
       appendOnlySources(observed.head) && distributesOverFactAppends(plan)
 
     prepareChangeViews()
@@ -566,10 +587,25 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       case None =>
         node match {
           case join: Join =>
-            val source  = lookup(join.right).get
-            val leftKey = join.left.output.find(_.exprId == key.exprId).get
-            val current = if (active(source)) Seq(lookupProbe(join, leftKey, source)) else Seq.empty
-            probes(join.left, leftKey) ++ current
+            val source = lookup(join.right).get
+            join.left.output.find(_.exprId == key.exprId) match {
+              case Some(leftKey) =>
+                val current = if (active(source)) Seq(lookupProbe(join, leftKey, source)) else Seq.empty
+                probes(join.left, leftKey) ++ current
+              case None =>
+                // The key belongs to the lookup of the INNER JOIN base. Both
+                // images of its changed rows carry the key. A changed fact
+                // reaches its key through the current lookup: if that lookup
+                // row also changed, its own images already cover the key.
+                val rightKey = join.right.output.find(_.exprId == key.exprId).get
+                val fact     = lookup(join.left).get
+                val lookupKeys =
+                  if (active(source)) Seq(Project(Seq(rightKey), replaceLookup(join.right, source))) else Seq.empty
+                val factKeys =
+                  if (active(fact)) Seq(Project(Seq(rightKey), join.copy(left = replaceLookup(join.left, fact))))
+                  else Seq.empty
+                lookupKeys ++ factKeys
+            }
           case Project(columns, child) =>
             val origin = columns.find(_.exprId == key.exprId).get match {
               case Alias(a: Attribute, _) => a
@@ -583,7 +619,6 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     val arms = probes(plan, targetKey)
     if (arms.isEmpty) None
     else {
-      val boundedLookups = isCdf && spark.conf.getOption(BoundedLookupKeysEnabled).contains("true")
       val combined =
         if (boundedLookups)
           try combineLookupProbes(spark, arms, node => sourceOf(node).contains(observed.head))
@@ -600,7 +635,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       // sharing the preserved key. Scope the leaf, not the join result.
       var membershipJoins = 0
       def scoped(node: LogicalPlan): LogicalPlan = {
-        if (sourceOf(node).contains(observed.head)) {
+        if (sourceOf(node).contains(keySource)) {
           val key      = node.output.find(_.exprId == baseKey.exprId).get
           val matches  = Some(EqualNullSafe(key, keys.output.head))
           val repaired = Join(atFactVersion(node), keys, LeftSemi, matches, JoinHint.NONE)
@@ -612,6 +647,8 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
           } else repaired
         } else
           node match {
+            // Restricting the key's lookup restricts the INNER JOIN base to the same groups.
+            case j: Join if lookupKey && innerBase(j) => j.copy(right = scoped(j.right))
             case j: Join =>
               val repaired = j.copy(left = scoped(j.left))
               membershipJoin(repaired) match {
@@ -629,13 +666,18 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       // the entire current group even if none of its lookups changed.
       // Keep indirect lookups distributed unless their semi joins and all
       // changed inputs fit in Spark's budget for one small scan.
+      val directAppend = appendFact && directLookup && !indirectLookup
       val snapshot =
         if (
-          appendFact && directLookup && (!indirectLookup || boundedLookups) && useHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty
+          hasHiddenKey && directFact.isEmpty && membershipJoins == 0 && compactedLookups.isEmpty &&
+          (directAppend || (boundedLookups && observed.tail.exists(active)))
         ) {
-          val added   = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
-          val all     = StreamingDatasetAccess.ofRows(spark, rows).union(added).toDF(targetKey.name)
-          val compact = if (indirectLookup) CompactCdfWrite.forLookupKeys(all) else Some(all)
+          val probed = StreamingDatasetAccess.ofRows(spark, rows)
+          val all = (if (appendFact) {
+                       val added = deltaRows(observed.head).select(col(s"`${baseKey.name.replace("`", "``")}`"))
+                       probed.union(added)
+                     } else probed).toDF(targetKey.name)
+          val compact = if (directAppend) Some(all) else CompactCdfWrite.forLookupKeys(all)
           compact.map(_ -> StreamingDatasetAccess.ofRows(spark, plan))
         } else None
       Some(

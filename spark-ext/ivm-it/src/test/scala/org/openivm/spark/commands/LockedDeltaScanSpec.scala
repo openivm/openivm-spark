@@ -49,6 +49,17 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
     val now   = sql(s"SELECT * FROM scan_items VERSION AS OF ${first + 2}")
     val fixed = LockedDeltaScan.pinned(now, first + 2)
     assert((fixed ne now) == hasChecksum)
+
+    // A clock advance still scans all the data in parallel. Only its
+    // file descriptors must fit in the driver's log budget.
+    val budget = new org.apache.spark.sql.internal.SQLConf
+    val head   = log.update()
+    budget.setConfString("spark.sql.files.maxPartitionBytes", "1")
+    LockedDeltaScan.committedFiles(head, budget, whole = false) shouldBe None
+    LockedDeltaScan.committedFiles(head, budget, whole = true).isDefined shouldBe hasChecksum
+    budget.setConfString("spark.sql.files.openCostInBytes", "1")
+    LockedDeltaScan.committedFiles(head, budget, whole = true) shouldBe None
+
     ids(fixed) shouldBe Seq(2, 3, 3, 4)
     sql("INSERT INTO scan_items VALUES (5,'a')")
     val later = spark.table("scan_items")

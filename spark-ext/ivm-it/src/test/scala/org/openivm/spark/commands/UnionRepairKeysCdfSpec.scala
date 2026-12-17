@@ -8,6 +8,13 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     FeatureGate.ProfileRefreshKey                               -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
+  private def changesSince(view: String, version: Long) =
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+
   it("replaces signed UNION ALL hash buckets including duplicates and unchanged siblings") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     for (name <- List("first", "second")) {
@@ -62,6 +69,61 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
     val profile = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("slices_mv"))
     profile.count(_.stepName == "union_projection_keys") shouldBe 2
     profile.count(_.stepName == "union_projection_single_scan") shouldBe 2
+  }
+
+  it("repairs wide UNION ALL changes by the parent groups and preserves untouched owners") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    // The full (owner, id) key exceeds the driver predicate budget. Include a NULL
+    // group, overlapping arms and an unchanged owner outside the replaced slice.
+    sql("""CREATE TABLE trail USING DELTA AS
+          |SELECT IF(id=0, 2, CAST(id%2 AS INT)) AS owner, id FROM range(140000)""".stripMargin)
+    sql(s"""CREATE MATERIALIZED VIEW positions_by_owner $policy AS
+           |SELECT owner, id, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY id) AS pos FROM trail""".stripMargin)
+    val q = """WITH u AS (
+              | SELECT owner,id,pos+1 AS n FROM positions_by_owner WHERE pos<=2
+              | UNION ALL SELECT owner,id,pos+1 AS n FROM positions_by_owner WHERE pos=1
+              | UNION ALL SELECT owner,id,pos-1 AS n FROM positions_by_owner WHERE pos=2
+              |)
+              |SELECT owner,id,n FROM u WHERE n>0""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW top_positions $policy AS $q")
+    val version = mvDataVersion("top_positions")
+    // The first write is a hint. The second commit changes a different owner.
+    sql("UPDATE trail SET owner=NULL WHERE id=1")
+    refreshMv("positions_by_owner")
+    sql("UPDATE trail SET owner=NULL WHERE id=2")
+    refreshMv("positions_by_owner")
+    refreshMv("top_positions")
+    assertMvCorrect("top_positions", q)
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("top_positions") && r.stepName == "union_projection_parent_groups") shouldBe 1
+    changesSince("top_positions", version).where("owner=2").count() shouldBe 0L
+  }
+
+  it("keeps a UNION ALL alias from choosing an unrelated parent group") {
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql("CREATE TABLE alias_source(owner INT, id INT) USING DELTA")
+    sql("INSERT INTO alias_source VALUES (1, 10), (2, 20)")
+    sql(
+      s"""CREATE MATERIALIZED VIEW alias_parent $policy AS
+           |SELECT owner, id, ROW_NUMBER() OVER (PARTITION BY owner ORDER BY id) AS pos FROM alias_source""".stripMargin
+    )
+    val arms = (1 to 3)
+      .map { i =>
+        s"SELECT owner AS account, pos AS owner, id FROM alias_parent WHERE pos <= $i"
+      }
+      .mkString(" UNION ALL ")
+    val q = s"WITH u AS ($arms) SELECT account, owner, id FROM u WHERE id>=0"
+    sql(s"CREATE MATERIALIZED VIEW alias_child $policy AS $q")
+    val version = mvDataVersion("alias_child")
+    sql("UPDATE alias_source SET id=11 WHERE owner=1")
+    refreshMv("alias_parent")
+    refreshMv("alias_child")
+    assertMvCorrect("alias_child", q)
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .count(r => r.viewName.endsWith("alias_child") && r.stepName == "union_projection_single_scan") shouldBe 1
+    changesSince("alias_child", version).where("account=2").count() shouldBe 0L
   }
 
   it("limits a grouped fact to its keys only when a ranked lookup preserves every winning payload") {

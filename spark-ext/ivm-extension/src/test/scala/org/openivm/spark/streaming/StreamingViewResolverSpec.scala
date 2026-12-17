@@ -1,10 +1,34 @@
 package org.openivm.spark.streaming
 
+import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
 import org.scalatest.funspec.AnyFunSpec
+
+import java.nio.file.Files
 
 class StreamingViewResolverSpec extends AnyFunSpec with StreamingTableTestFixture {
 
   describe("STREAM boundary table detection") {
+    it("scopes local text file listing to the source session and respects user settings") {
+      val inbox   = Files.createTempDirectory("stream-resolver-")
+      val key     = "spark.sql.sources.parallelPartitionDiscovery.parallelism"
+      val session = spark.newSession()
+      def listing = {
+        val text = UnresolvedRelation(Seq("text", inbox.toUri.toString), isStreaming = true)
+        val leaf = StreamingViewResolver.expand(session, text).collectLeaves().head
+        StreamingPlanCompatibility.extract(leaf).collect { case source: CompatibleV1StreamingRelation =>
+          source.dataSource.sparkSession.sessionState.conf.parallelPartitionDiscoveryParallelism
+        }
+      }
+      try {
+        session.conf.unset(key)
+        val original = session.conf.get(key)
+        listing shouldBe Some(session.sparkContext.defaultParallelism)
+        session.conf.get(key) shouldBe original
+        session.conf.set(key, "73")
+        listing shouldBe Some(73)
+      } finally Files.delete(inbox)
+    }
+
     it("recognizes catalog tables so their boundaries skip analysis") {
       val source = "svr_table_source"
       createSource(source)
