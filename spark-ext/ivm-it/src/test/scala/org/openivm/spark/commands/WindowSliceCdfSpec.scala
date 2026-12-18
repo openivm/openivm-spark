@@ -58,7 +58,17 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     refreshMv(view)
     assertMvCorrect(view, q)
     val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
-    steps.count(_.stepName == "window_slice_replace") shouldBe 3
+    steps.count(_.stepName == "window_slice_replace") shouldBe 2
+    steps.count(s => s.stepName == "window_execution_scope" && s.detail.contains("changed_keys=0")) shouldBe 1
+
+    // A single winner can still exceed the writer budget after staging.
+    sql("INSERT INTO slice_updates SELECT repeat('w',256),5")
+    RefreshProfileCatalog.removeAll(spark)
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.files.openCostInBytes" -> "128")) { refreshMv(view) }
+    assertMvCorrect(view, q)
+    val wide = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
+    wide.count(_.stepName == "window_slice_replace") shouldBe 1
+    wide.exists(_.stepName == "slice_compact_writers") shouldBe false
   }
 
   it("restricts whole-target windows on either side of a full outer join to the coalesced partition") {

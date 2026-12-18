@@ -76,6 +76,28 @@ class OrdinalSuffixCdfSpec extends IvmParitySpecBase("ordinal-suffix") with CdfM
     check()
   }
 
+  it("keeps a fixed member out of a byte-exact suffix over changed partition winners") {
+    sql("CREATE TABLE suffix_members(k STRING, revision INT) USING DELTA")
+    sql("INSERT INTO suffix_members VALUES ('a',1),('z',1),(CAST(X'EFBFBD' AS STRING),1)")
+    val query = """SELECT ROW_NUMBER() OVER (ORDER BY k) AS pos,k,revision FROM (
+                  | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY revision DESC) AS rn FROM suffix_members
+                  |) winners WHERE rn=1
+                  |UNION ALL SELECT -1 AS pos,'z' AS k,0 AS revision""".stripMargin
+    val mv = "suffix_winners"
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val start = mvDataVersion(mv)
+    sql("INSERT INTO suffix_members VALUES ('z',2),(CAST(X'80' AS STRING),1)")
+    refreshMv(mv)
+    assertMvCorrect(mv, query)
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1L)
+      .load(mvDataLocation(mv))
+      .where("pos = -1 OR k = 'a'")
+      .count() shouldBe 0L
+  }
+
   it("rejects consumed ranks and missing or transformed ordering keys") {
     val g                  = "(SELECT k,count(*) n FROM VALUES(1),(2) t(k) GROUP BY k) g"
     val rank               = "ROW_NUMBER() OVER (ORDER BY k)"

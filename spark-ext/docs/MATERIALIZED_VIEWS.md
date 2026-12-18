@@ -36,6 +36,29 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+For partitioned windows in CDF mode, `INCREMENTAL STRICT` does not treat a
+whole-target replacement or a diff of the entire new and old results as an
+incremental program. When the compiler selects either, Spark traces both change
+images to stored keys, including owners reached through lookup joins. It reads
+complete affected partitions **before** evaluating each window, then compares
+only the selected output bags. Composite and large key sets stay distributed.
+Replacement preserves every copy in a changed output key. Its Delta feed can
+contain cancelling delete/insert pairs within that key; consumers apply the
+signed change, not a distinct set of values.
+
+Only a clock-independent, constant calendar is fixed. For a generated calendar
+with changing bounds, Spark compares the referenced endpoints or generated
+dates at both source cuts. A projected global `ROW_NUMBER` above scoped groups
+can also shift later rows. Spark numbers that suffix using retained rows and
+the repaired groups, without reevaluating the earlier partitions.
+
+An unprovable scope fails before the target or its consumption cursors change.
+An ordinary STRICT CDF window records consumed versions in the view metadata
+even when no target write is needed. A missing or lagging secondary watermark
+uses that committed cut. An offset ahead of it fails before even a no-change
+exit, since it could skip a winning row. `AUTO`, `FULL`, and native
+delta-derived window scopes are unchanged.
+
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
 this for every commit up to a newer snapshot, refresh can read that
@@ -97,7 +120,10 @@ plans and unproved state lag fail instead of advancing the cursor.
 
 ### Opt-in STRICT correctness repair
 
-This legacy option does not apply to relation-local subscriptions.
+This legacy option does not apply to relation-local subscriptions. For an
+ordinary partitioned `INCREMENTAL STRICT` window it permits only a verified
+whole-source overwrite, not a missing watermark or feed, a changed identity,
+or a predicate or dynamic overwrite.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.
