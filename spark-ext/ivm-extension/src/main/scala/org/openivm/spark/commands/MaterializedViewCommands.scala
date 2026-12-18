@@ -10761,6 +10761,8 @@ case class RefreshMaterializedViewCommand(
                 )
               )
                 profile.appendStep("window_recompute_scope", "compiled_scope=composite_key", 0L)
+              // The enclosing batchInsertOnly guard excludes retractions; unchanged arms
+              // contribute typed empty deltas to the staged UNION ALL.
               lazy val cdfRankedWindowAppend =
                 !propagation.requiresDmlInterception && propagation.requiresMvCdf && meta.sourceTables.size > 1 &&
                   cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
@@ -10768,7 +10770,7 @@ case class RefreshMaterializedViewCommand(
                     .map(_.baseTable.toLowerCase(java.util.Locale.ROOT))
                     .distinct
                     .size == cdfChangeBatches.size &&
-                  sourceDeltaShape.values.forall(_ == DeltaShape.InsertOnly) && refreshResolvedPins.isEmpty &&
+                  refreshResolvedPins.isEmpty &&
                   CdfChangePropagation.tableHasCdf(spark, sqlIdent(mergeTargetId))
               val rankedWindowMerge =
                 if (
