@@ -56,11 +56,12 @@ private[commands] object ClockedCdf {
         selected: String => DataFrame,
         clock: Option[(String, Long)] = None,
         keepDistinct: Boolean = false,
-        alternatives: Seq[DataFrame] = Nil
+        alternatives: Seq[DataFrame] = Nil,
+        selective: Boolean = false
     )(joined: => DataFrame): Unit = {
       lazy val exact = keys
       val slices     = if (alternatives.nonEmpty) alternatives else Seq(exact)
-      if (!writeSlice(KeySlice(slices, selected, clock, keepDistinct))) {
+      if (!writeSlice(KeySlice(slices, selected, clock, keepDistinct, selective))) {
         exact.persist()
         try {
           if (clock.nonEmpty || !exact.isEmpty) WindowActiveKeys.replaceKeys(target, exact, joined, clock)
@@ -78,7 +79,8 @@ private[commands] object ClockedCdf {
       alternatives: Seq[DataFrame],
       selected: String => DataFrame,
       clock: Option[(String, Long)],
-      keepDistinct: Boolean
+      keepDistinct: Boolean,
+      selective: Boolean = false
   ) {
     def predicate(select: (DataFrame, Boolean) => Option[String]): Option[String] = {
       val tests = alternatives.map(select(_, keepDistinct))

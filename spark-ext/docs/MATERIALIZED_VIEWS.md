@@ -245,6 +245,20 @@ this setting with exact bag comparisons, including mixed fallback/append batches
 and downstream materialized views. Performance must be measured with the setting
 explicitly enabled; updating the compiler pin alone does not enable it.
 
+## Opt-in selective Delta reads
+
+In CDF mode, `spark.openivm.refresh.selectiveDeltaReads.enabled=true` lets
+keyed repairs expose one bounded integral, date or binary-collated string key
+to Delta's file statistics. The setting is off by default. It does not admit
+new queries: for example, ordered histories still require `INCREMENTAL STRICT`
+and `spark.openivm.refresh.groupProjectionAffectedKeys.enabled=true`.
+
+The same exact keys select replacement rows and their target slice. Only
+filters Spark can push to a pinned source can skip files. Missing statistics
+or overlapping ranges can leave every file in the scan. The refresh profile
+step `selective_delta_reads` reports the predicate choice, not a file count.
+Unsupported keys and over-budget probes retain the hash or relational repair.
+
 ## Opt-in grouped state before window evaluation
 
 In CDF mode, set `spark.openivm.refresh.groupedWindowState.enabled=true` to

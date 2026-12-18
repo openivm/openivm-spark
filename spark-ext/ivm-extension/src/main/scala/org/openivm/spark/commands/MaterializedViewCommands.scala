@@ -8180,7 +8180,10 @@ case class RefreshMaterializedViewCommand(
       if (clocked && !initializingPolicy) {
         def writeSlice(current: MvMetadata, slice: ClockedCdf.KeySlice): Boolean =
           profile.timeStep("clocked_slice_keys") {
-            slice.predicate(hashedKeyPredicate).filter(_.length <= WindowReplaceMaxPredicateBytes)
+            val selective = if (slice.selective) Some(profile) else None
+            slice
+              .predicate((keys, distinct) => repairKeyPredicate(keys, distinct, selective))
+              .filter(_.length <= WindowReplaceMaxPredicateBytes)
           } match {
             case Some(filter) if slice.clock.nonEmpty =>
               profile.timeStep("clocked_slice_carry") {
@@ -12918,7 +12921,14 @@ case class RefreshMaterializedViewCommand(
 
   // Apply the same predicate to both sides of a replacement. A collision
   // only widens the slice. Grouping still uses the original columns.
-  private def hashedKeyPredicate(keys: DataFrame, keepDistinct: Boolean = false): Option[String] = {
+  private def hashedKeyPredicate(keys: DataFrame, keepDistinct: Boolean = false): Option[String] =
+    repairKeyPredicate(keys, keepDistinct, None)
+
+  private def repairKeyPredicate(
+      keys: DataFrame,
+      keepDistinct: Boolean,
+      selective: Option[RefreshProfile]
+  ): Option[String] = {
     val bucket = keys.columns.map(quoteCol).mkString("xxhash64(", ",", ")")
     val limit  = MaxHashedRepairKeys
     // A duplicate cannot add a bucket. Avoid shuffling wide keys just to
@@ -12927,6 +12937,21 @@ case class RefreshMaterializedViewCommand(
       case org.apache.spark.sql.catalyst.plans.logical.Distinct(child) if !keepDistinct =>
         org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(keys.sparkSession, child)
       case _ => keys
+    }
+    // A hash hides the key from Delta's min/max index. Replace the entire
+    // predicate, not just the source side: a collision must never delete
+    // a group that the restricted payload would not restore.
+    if (selective.isDefined) {
+      val fields = input.schema.fields
+      val supported = fields.length == 1 &&
+        Set[DataType](ByteType, ShortType, IntegerType, LongType, StringType, DateType)(fields.head.dataType)
+      val exact = if (supported) boundedKeyPredicate(input, fields, "", disjoint = true) else None
+      val reason =
+        if (!supported) "fallback=key_shape"
+        else if (exact.isEmpty) "fallback=literal_budget_or_encoding"
+        else "predicate=exact"
+      selective.get.appendStep("selective_delta_reads", reason, 0L)
+      if (exact.nonEmpty) return exact
     }
     val buckets = input.selectExpr(bucket)
     val sample  = buckets.limit(limit + 1).collect()
@@ -12966,7 +12991,8 @@ case class RefreshMaterializedViewCommand(
   private def boundedKeyPredicate(
       keys: DataFrame,
       fields: Array[StructField],
-      qualifier: String
+      qualifier: String,
+      disjoint: Boolean = false
   ): Option[String] = {
     // Bound driver memory before collecting string keys, including a single
     // oversized value. Masked rows force the unpruned fallback, never a partial set.
@@ -13011,7 +13037,12 @@ case class RefreshMaterializedViewCommand(
           }
         }
         .distinct
-      val arms = (if (values.nonEmpty) Seq(s"$target IN (${values.mkString(", ")})") else Seq.empty) ++
+      // Delta bounds IN by its extrema. Short disjunctions retain the holes between keys.
+      val tests =
+        if (disjoint && values.length <= 32) values.toSeq.map(v => s"$target = $v")
+        else if (values.nonEmpty) Seq(s"$target IN (${values.mkString(", ")})")
+        else Seq.empty
+      val arms = tests ++
         (if (rows.exists(_.isNullAt(i))) Seq(s"$target IS NULL") else Seq.empty)
       arms.mkString("(", " OR ", ")")
     }

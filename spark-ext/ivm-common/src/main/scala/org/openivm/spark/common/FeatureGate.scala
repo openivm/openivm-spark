@@ -412,6 +412,8 @@ object FeatureGate {
     */
   val WindowSnapshotCacheEnabledKey: String = "spark.openivm.refresh.windowSnapshotCache.enabled"
 
+  val SelectiveDeltaReadsEnabledKey: String = "spark.openivm.refresh.selectiveDeltaReads.enabled"
+
   /** Emit the running-window suffix-extend refresh for cumulative
     * `SUM/MIN/MAX/COUNT/AVG OVER (PARTITION BY k ORDER BY d)` WINDOW MVs on a
     * proven insert-only batch: affected partitions whose new rows sort strictly
@@ -745,6 +747,12 @@ object FeatureGate {
 
   def windowSnapshotCacheEnabled(spark: SparkSession): Boolean =
     windowSnapshotCacheEnabled(spark.sparkContext.getConf)
+
+  def selectiveDeltaReadsEnabled(spark: SparkSession): Boolean =
+    spark.conf
+      .getOption(SelectiveDeltaReadsEnabledKey)
+      .map(_.toBoolean)
+      .getOrElse(boolConf(spark.sparkContext.getConf, SelectiveDeltaReadsEnabledKey, default = false))
 
   def windowRunningIncrementalEnabled(conf: SparkConf): Boolean =
     boolConf(conf, WindowRunningIncrementalEnabledKey, default = false)

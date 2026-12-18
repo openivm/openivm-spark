@@ -7,7 +7,7 @@ import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inn
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{BooleanType, DateType, IntegerType, StringType, TimestampType}
-import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.common.{FeatureGate, RefreshTypeCode}
 
 import java.time.{Instant, ZoneId}
 import scala.util.Try
@@ -144,6 +144,28 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       }
     case _ => false
   }
+
+  // Spark can leave a predicate on `k AS owner` above a window partitioned by k.
+  // Only cross the projections of an ordered history, never an outer join or a
+  // second window. The writer still applies its original output predicate.
+  private def orderedInput(rows: DataFrame, predicate: String): DataFrame =
+    rows.where(predicate).queryExecution.analyzed match {
+      case Filter(test, root) if test.references.size == 1 =>
+        val key = test.references.head
+        val scoped = for {
+          window <- root.collectFirst { case w: Window => w }
+          id     <- WindowActiveKeys.toWindow(window, root, key.exprId) if id != key.exprId
+          part   <- window.partitionSpec.collectFirst { case a: Attribute if a.exprId == id => a }
+        } yield {
+          val condition = test.transformUp { case a: Attribute if a.exprId == key.exprId => part }
+          val plan = root.transformDown {
+            case w: Window if w eq window => w.copy(child = Filter(condition, w.child))
+          }
+          StreamingDatasetAccess.ofRows(rows.sparkSession, plan)
+        }
+        scoped.getOrElse(rows)
+      case _ => rows
+    }
 
   def groupProjectionEnabled(spark: SparkSession): Boolean =
     spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.groupProjectionAffectedKeys.enabled", false)
@@ -542,6 +564,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
       val sources   = input.meta.sourceTables
       val sourceOf  = WindowRefreshSources.resolve(spark, sources).get
       val snapshots = scala.collection.mutable.Map.empty[(String, Seq[ExprId]), LogicalPlan]
+      val selective = FeatureGate.selectiveDeltaReadsEnabled(spark) && !input.pinned.hasLogicalInputs &&
+        ordinal.isEmpty && projected.isEmpty && grid.isEmpty
       // Owner discovery and payload repair read the same lookup snapshots.
       // Bound the key probe separately so payload joins keep their parallelism.
       val localLookup =
@@ -557,7 +581,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         (rows, s) => {
           val scan =
             if (reuseLookups)
-              LockedDeltaScan.pinned(StreamingDatasetAccess.ofRows(spark, rows), s.version).queryExecution.analyzed
+              LockedDeltaScan
+                .pinned(StreamingDatasetAccess.ofRows(spark, rows), s.version, selective)
+                .queryExecution
+                .analyzed
             else rows
           snapshots.update((s.name, rows.output.map(_.exprId)), scan)
         }
@@ -688,7 +715,13 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                 CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
               else keys
             }
-            input.replaceKeys(probe, _ => rows, projected, keepDistinct = grid.isDefined || expanded) {
+            input.replaceKeys(
+              probe,
+              predicate => if (selective && orderedRows(frozen)) orderedInput(rows, predicate) else rows,
+              projected,
+              keepDistinct = grid.isDefined || expanded,
+              selective = selective
+            ) {
               UnionRepairKeys.restrict(rows, keys)
             }
           }(_.write(input, keys, rows))

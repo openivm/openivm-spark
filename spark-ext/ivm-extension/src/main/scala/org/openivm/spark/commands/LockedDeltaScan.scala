@@ -16,15 +16,22 @@ import scala.util.control.NonFatal
   * the planning and execution file-listing jobs on each read. An unlocked source must be version-pinned.
   */
 private[commands] object LockedDeltaScan {
-  def bind(source: ResolvedSource): DataFrame           = scan(source.rows, source.version, Some(source.log))
-  def pinned(rows: DataFrame, version: Long): DataFrame = scan(rows, version, None)
+  def bind(source: ResolvedSource): DataFrame = scan(source.rows, source.version, Some(source.log))
+  def pinned(rows: DataFrame, version: Long, selective: Boolean = false): DataFrame =
+    scan(rows, version, None, selective = selective)
 
   // A full clock rewrite reads every file regardless of its data size. The
   // log budget still bounds the descriptor list and the scan keeps its splits.
   def wholeTarget(rows: DataFrame, version: Long): DataFrame =
     scan(rows, version, None, whole = rows.sparkSession.sparkContext.isLocal)
 
-  private def scan(rows: DataFrame, version: Long, lock: Option[DeltaLog], whole: Boolean = false): DataFrame = try {
+  private def scan(
+      rows: DataFrame,
+      version: Long,
+      lock: Option[DeltaLog],
+      whole: Boolean = false,
+      selective: Boolean = false
+  ): DataFrame = try {
     val spark = rows.sparkSession
     val conf  = spark.sessionState.conf
     val plan  = rows.queryExecution.analyzed
@@ -42,9 +49,14 @@ private[commands] object LockedDeltaScan {
           if snap.version == version && index.metadata.id == snap.metadata.id
           files <- committedFiles(snap, conf, whole)
         } yield {
+          val skip = selective && files.size > 1 && files.exists(_.stats != null)
           val local = new TahoeBatchFileIndex(spark, "openivm_locked_source", files, index.deltaLog, index.path, snap) {
             override def matchingFiles(partitionFilters: Seq[Expression], dataFilters: Seq[Expression]): Seq[AddFile] =
-              if (partitionFilters.isEmpty) addFiles else super.matchingFiles(partitionFilters, dataFilters)
+              // Only predicates Spark actually pushed to this leaf can skip files. Let Delta
+              // interpret missing stats, mapped columns and deletion vectors at the same cut.
+              if (skip && dataFilters.nonEmpty) snap.filesForScan(partitionFilters ++ dataFilters).files
+              else if (partitionFilters.isEmpty) addFiles
+              else super.matchingFiles(partitionFilters, dataFilters)
           }
           leaf.copy(relation = relation.copy(location = local)(spark))
         }

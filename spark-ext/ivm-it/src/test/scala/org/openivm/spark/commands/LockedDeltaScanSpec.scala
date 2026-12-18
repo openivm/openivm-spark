@@ -1,14 +1,112 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.{FSDataInputStream, LocalFileSystem, Path}
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.files.TahoeBatchFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.openivm.spark.common.CdfChangePropagation.ResolvedSource
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
+private[commands] object SliceReadFs {
+  private val opened = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+  def files(read: => Unit): Int = {
+    opened.clear()
+    read
+    opened.size()
+  }
+}
+
+private[commands] final class SliceReadFs extends LocalFileSystem {
+  override def open(path: Path, bufferSize: Int): FSDataInputStream = {
+    val stream = super.open(path, bufferSize)
+    if (path.getName.endsWith(".parquet") && path.getParent.getName == "scan_history")
+      SliceReadFs.opened.add(path.getName)
+    stream
+  }
+}
+
 class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.WindowSnapshotCacheEnabledKey -> "true")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.WindowSnapshotCacheEnabledKey                   -> "true",
+    "spark.databricks.delta.stats.collect"                      -> "true",
+    "spark.databricks.delta.dataSkipping.numIndexedCols"        -> "32",
+    "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true",
+    FeatureGate.ProfileRefreshKey                               -> "true",
+    "spark.hadoop.fs.file.impl"                                 -> classOf[SliceReadFs].getName,
+    "spark.hadoop.fs.file.impl.disable.cache"                   -> "true"
+  )
+
+  it("opens only the affected histories, keeping disjoint keys, NULLs and signed downstream changes") {
+    sql("""CREATE TABLE scan_history(k STRING, spread INT, unindexed INT, seq BIGINT) USING DELTA
+          |TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='2','delta.enableDeletionVectors'='true')""".stripMargin)
+    spark
+      .range(0L, 2048L, 1L, 8)
+      .selectExpr("CAST(id DIV 256 AS STRING)", "CAST(id % 8 AS INT)", "CAST(id DIV 256 AS INT)", "id")
+      .write
+      .mode("append")
+      .insertInto("scan_history")
+    val version = DeltaTableVersion.latestOption(spark, "scan_history").get
+    val raw     = sql(s"SELECT * FROM scan_history VERSION AS OF $version")
+    val pinned  = LockedDeltaScan.pinned(raw, version, selective = true)
+    if (spark.version.startsWith("4.")) assert(pinned ne raw)
+    def opens(test: String): Int = SliceReadFs.files { pinned.where(test).collect() }
+    opens("k = '1' OR k = '6'") shouldBe 2
+    opens("k IN ('0','1','2','3','4','5','6','7')") shouldBe 8
+    opens("spread = 1") shouldBe 8
+    opens("unindexed = 1") shouldBe 8
+
+    val query = """SELECT k AS owner, seq, ROW_NUMBER() OVER (PARTITION BY k ORDER BY seq) AS pos
+                  |FROM scan_history""".stripMargin
+    val policy     = "REFRESH POLICY INCREMENTAL STRICT"
+    val view       = "scan_positions"
+    val downstream = s"SELECT owner, COUNT(*) AS n, MAX(pos) AS hi FROM $view GROUP BY owner"
+    sql(s"CREATE MATERIALIZED VIEW scan_control $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW scan_totals AS $downstream")
+    val before = mvDataVersion(view)
+    sql("""INSERT INTO scan_history VALUES
+          |('1',1,1,-1),('6',6,6,-1),('6',6,6,-1),(NULL,0,0,-2)""".stripMargin)
+    SliceReadFs.files { refreshMv("scan_control") } shouldBe 9
+    val gate = FeatureGate.SelectiveDeltaReadsEnabledKey
+    spark.conf.set(gate, "true")
+    try {
+      // Two historical files plus the file shared by CDF discovery and replacement.
+      SliceReadFs.files { refreshMv(view) } shouldBe 3
+      assertMvCorrect(view, query)
+      val feed = spark.read
+        .format("delta")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", before + 1)
+        .load(mvDataLocation(view))
+      def changes(kind: String) = feed.where(s"_change_type = '$kind'").select("owner", "seq", "pos")
+      val previous = spark.read
+        .format("delta")
+        .option("versionAsOf", before)
+        .load(mvDataLocation(view))
+        .select("owner", "seq", "pos")
+      val added   = previous.unionByName(changes("insert"))
+      val removed = sql(query).unionByName(changes("delete"))
+      added.exceptAll(removed).count() shouldBe 0L
+      removed.exceptAll(added).count() shouldBe 0L
+      refreshMv("scan_totals")
+      assertMvCorrect("scan_totals", downstream)
+
+      sql("UPDATE scan_history SET k = NULL WHERE seq = 257")
+      sql("DELETE FROM scan_history WHERE k = '6' AND seq = 1540")
+      refreshMv(view)
+      assertMvCorrect(view, query)
+      refreshMv("scan_totals")
+      assertMvCorrect("scan_totals", downstream)
+      val old      = pinned.where("k = '1' OR k = '6'")
+      val expected = raw.where("k = '1' OR k = '6'")
+      old.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(old).count() shouldBe 0L
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
+      steps.count(_.stepName == "ordered_partition_repair") shouldBe 2
+      steps.count(_.stepName == "selective_delta_reads") shouldBe 2
+    } finally spark.conf.unset(gate)
+  }
 
   it("binds only the captured snapshot and preserves removals and partition filters") {
     sql("""CREATE TABLE scan_items(id INT, region STRING) USING DELTA PARTITIONED BY (region)
