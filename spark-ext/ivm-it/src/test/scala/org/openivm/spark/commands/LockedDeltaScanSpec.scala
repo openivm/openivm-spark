@@ -26,7 +26,9 @@ private[commands] final class SliceReadFs extends LocalFileSystem {
     val stream = super.open(path, bufferSize)
     if (
       path.getName
-        .endsWith(".parquet") && Set("scan_history", "scan_sparse", "scan_hints", "scan_labels")(path.getParent.getName)
+        .endsWith(".parquet") && Set("scan_history", "scan_probe", "scan_sparse", "scan_hints", "scan_labels")(
+        path.getParent.getName
+      )
     )
       SliceReadFs.opened.add(path.getName)
     stream
@@ -120,6 +122,45 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
       steps.count(_.stepName == "ordered_partition_repair") shouldBe 2
       steps.count(_.stepName == "selective_delta_reads") shouldBe 2
     } finally spark.conf.unset(gate)
+  }
+
+  it("reads the change file no more than a hash-only repair when exact history keys do not fit") {
+    sql("CREATE TABLE scan_probe(k STRING, seq BIGINT) USING DELTA")
+    sql("INSERT INTO scan_probe VALUES ('head', 1), ('tail', 2), (NULL, 3)")
+    val query = """SELECT k AS owner, seq, ROW_NUMBER() OVER (PARTITION BY k ORDER BY seq) AS pos
+                  |FROM scan_probe""".stripMargin
+    val view       = "scan_probed"
+    val totals     = "scan_probe_totals"
+    val downstream = s"SELECT owner, COUNT(*) AS n, MAX(pos) AS hi FROM $view GROUP BY owner"
+    Seq(view, "scan_hash").foreach(v => sql(s"CREATE MATERIALIZED VIEW $v REFRESH POLICY INCREMENTAL STRICT AS $query"))
+    sql(s"CREATE MATERIALIZED VIEW $totals AS $downstream")
+    val enabled =
+      Map(FeatureGate.SelectiveDeltaReadsEnabledKey -> "true", FeatureGate.FileMembershipEnabledKey -> "true")
+    def repair(): Unit = {
+      val before = mvDataVersion(view)
+      val stock  = SliceReadFs.counts { refreshMv("scan_hash") }
+      val reads = MvCommandHelper.withSessionConf(spark, enabled) {
+        SliceReadFs.counts { refreshMv(view) }
+      }
+      stock should not be empty
+      reads shouldBe stock
+      val steps = RefreshProfileCatalog
+        .scanAll(spark)
+        .filter(r => r.viewName.endsWith(view) && r.stepName == "selective_delta_reads")
+      steps.last.detail shouldBe "fallback=literal_budget_or_encoding"
+      assertMvCorrect(view, query)
+      assertSigned(view, before, query)
+      val prior = mvDataVersion(totals)
+      refreshMv(totals)
+      assertMvCorrect(totals, downstream)
+      assertSigned(totals, prior, downstream)
+    }
+
+    sql("""INSERT INTO scan_probe SELECT
+          |CASE WHEN id=1001 THEN 'tail' WHEN id=1000 THEN NULL ELSE 'head' END, -id FROM range(1002)""".stripMargin)
+    repair()
+    sql("INSERT INTO scan_probe VALUES (repeat('x',524),-1), ('head',-1), (NULL,-2)")
+    repair()
   }
 
   it("learns unindexed histories in one pass, reopens the shard and never prunes uncovered or dense files") {
