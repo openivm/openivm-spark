@@ -179,7 +179,10 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
       "openivm.refresh.programMs"       -> "50000@1",
       "openivm.refresh.recomputeDiffMs" -> "20"
     )
-    MvCatalog.upsert(spark, stored.copy(properties = stored.properties -- costs ++ interim))
+    MvCatalog.upsert(
+      spark,
+      stored.copy(properties = stored.properties -- costs - RecomputeDiff.InternalNames._1 ++ interim)
+    )
     RecomputeDiff.measuredChoice(stored.properties, changedSources = 1) shouldBe Some(50000L -> 20L)
 
     val before = stored
@@ -204,5 +207,33 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     sql("INSERT INTO interim_src VALUES (1, 5), (3, 2)")
     refreshMv("interim_costs")
     assertMvCorrect("interim_costs", body)
+  }
+
+  it("restates a view refreshed after its interim costs were recorded in place") {
+    setUp("x", "star_mixed")
+    def stored = MvCatalog.lookup(spark, id("star_mixed")).getOrElse(fail("Missing star_mixed"))
+    val costs  = Seq(RecomputeDiff.LoadMsProperty, RecomputeDiff.ProgramMsProperty, RecomputeDiff.RecomputeMsProperty)
+    val interim = Map(
+      "openivm.create.loadMs"           -> (Long.MaxValue / 8).toString,
+      "openivm.refresh.programMs"       -> "1@5",
+      "openivm.refresh.recomputeDiffMs" -> (Long.MaxValue / 8).toString
+    )
+    MvCatalog.upsert(
+      spark,
+      stored.copy(properties = stored.properties -- costs - RecomputeDiff.InternalNames._1 ++ interim)
+    )
+    change("x")
+    refreshMv("star_mixed")
+    assertMvCorrect("star_mixed", query("x", "_raw"))
+    stored.properties.keySet should contain(RecomputeDiff.ProgramMsProperty)
+
+    def create(clauses: String) = sql(s"CREATE OR REPLACE MATERIALIZED VIEW star_mixed $clauses AS ${query("x", "")}")
+    val before                  = stored.location
+    create("")
+    stored.location shouldBe before
+    create("REFRESH POLICY FULL")
+    (stored.location, stored.refreshPolicy) shouldBe (before -> RefreshPolicy.Full)
+    create("TBLPROPERTIES ('team' = 'b') REFRESH POLICY FULL")
+    stored.location should not be before
   }
 }

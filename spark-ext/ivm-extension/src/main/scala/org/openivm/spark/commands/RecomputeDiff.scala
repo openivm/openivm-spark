@@ -59,19 +59,21 @@ private[commands] object RecomputeDiff {
     RecomputeMsProperty -> "openivm.refresh.recomputeDiffMs"
   )
 
+  /** Recorded by every CREATE that stores its costs under the internal names. */
+  val InternalNames: (String, String) = "_ivm_cost_names" -> "internal"
+
   /** A recorded cost, read under its interim name for views created by earlier builds. */
   def recorded(properties: Map[String, String], key: String): Option[String] =
     properties.get(key).orElse(InterimNames.get(key).flatMap(properties.get))
 
-  /** Stored properties without interim cost records. Only a view that predates the internal
-    * names wrote them; once it records the internal name, an interim key is the user's own.
+  /** Stored properties without interim cost records. Earlier builds overwrote those
+    * keys with their measurements, so on a view they created the keys are build-owned
+    * unless the statement sets them; a view created since keeps them as the user's own.
+    * The decision is per view: later refreshes add internal names beside the interim ones.
     */
   def withoutInterimCosts(stored: Map[String, String], requested: Set[String]): Map[String, String] =
-    stored.filterNot { case (key, _) =>
-      !requested.contains(key) && InterimNames.exists { case (internal, interim) =>
-        key == interim && !stored.contains(internal)
-      }
-    }
+    if (stored.get(InternalNames._1).contains(InternalNames._2)) stored
+    else stored.filterNot { case (key, _) => !requested.contains(key) && InterimNames.valuesIterator.contains(key) }
 
   /** Before anything is measured a recompute and diff writes the view's rows and
     * reads them back: twice the load (14.7 s against a 6.5 s load for
