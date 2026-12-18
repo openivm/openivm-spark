@@ -6496,13 +6496,18 @@ case class RefreshMaterializedViewCommand(
         spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
         AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
+      lazy val joinQuery =
+        evidenceQuery.orElse(lockedDefinition).getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
       lazy val joinedGroup = meta.refreshType == RefreshTypeCode.GroupRecompute && meta.queryHasJoin &&
-        WindowPartitionKeys.joinedGroup(
-          evidenceQuery.orElse(lockedDefinition).getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
-        )
+        WindowPartitionKeys.joinedGroup(joinQuery)
+      lazy val nullableInputs =
+        if (meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin)
+          LeftJoinAffectedKeys.nullableKeyWidths(spark, joinQuery, meta.sourceTables)
+        else Map.empty[String, Int]
       val requireCommittedCut = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty &&
-        executionSnapshotPinsByQualified.isEmpty && (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup)
+        executionSnapshotPinsByQualified.isEmpty &&
+        (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || nullableInputs.nonEmpty)
       val unionLogs = Map.newBuilder[String, DeltaLog]
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
@@ -7408,7 +7413,7 @@ case class RefreshMaterializedViewCommand(
             if (classifierFailedSources.contains(source)) None else Some("source_replaced")
           }
         }
-        lazy val needsOverwrite = !clocked && (joinedGroup ||
+        lazy val needsOverwrite = !clocked && (joinedGroup || nullableInputs.nonEmpty ||
           (meta.refreshType == RefreshTypeCode.WindowPartition && WindowPartitionKeys.partitioned(originalAnalyzed)))
 
         if (
@@ -8651,9 +8656,17 @@ case class RefreshMaterializedViewCommand(
         propagation.requiresMvCdf && !propagation.requiresDmlInterception
       lazy val strictWindow = partitionedWindow && strictCdf && WindowPartitionKeys.partitioned(signedPlan)
       lazy val strictGroup  = strictCdf && joinedGroup
+      lazy val batchTouchesOuterNullableSource = nullableInputs.nonEmpty && changeBatches.exists { batch =>
+        nullableInputs.contains(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
+      }
+      lazy val leftJoinKeysEnabled = spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
+        (!requireCommittedCut || changeBatches.forall { batch =>
+          meta.sourceTables.contains(batch.baseTable) && nullableInputs.get(batch.baseTable).forall(_ == 1)
+        })
+      lazy val strictLookup = requireCommittedCut && batchTouchesOuterNullableSource && !leftJoinKeysEnabled
 
       def applyScopedKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
-        val kind = if (strictGroup) "group" else "window"
+        val kind = WindowPartitionKeys.kind(meta.refreshType)
         if (
           !cdfAppendAllowed || filteredBackingCascade || wrapperResets.nonEmpty || staticSettingsChanged ||
           spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles ||
@@ -8671,7 +8684,10 @@ case class RefreshMaterializedViewCommand(
               .map(analyzeForRepair)
               .getOrElse(signedPlan)
           else signedPlan
-        val reason = if (strictGroup) "group_recompute_keys" else WindowPartitionKeys.Step
+        val reason =
+          if (strictGroup) "group_recompute_keys"
+          else if (strictLookup) "left_join_affected_keys"
+          else WindowPartitionKeys.Step
         try
           applyBoundedCdf(cdfChangeBatches, reason) {
             WindowPartitionKeys.refresh(
@@ -8913,7 +8929,7 @@ case class RefreshMaterializedViewCommand(
       // in the public output. Prove its lineage before the one-commit repair.
       if (
         meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin && !filteredBackingCascade &&
-        spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
+        leftJoinKeysEnabled &&
         spark.conf
           .getOption(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled)
           .fold(spark.sparkContext.getConf.getBoolean(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled, false))(
@@ -9269,7 +9285,7 @@ case class RefreshMaterializedViewCommand(
                             tableBatches,
                             resolvedCdf.get(qualTable).map(_.rows)
                           )
-                          if (partitionedWindow || strictGroup)
+                          if (partitionedWindow || strictGroup || strictLookup)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
                         case _ => propagation.registerSourceDeltaView(spark, qualTable, schema, tableBatches)
                       }
@@ -9503,27 +9519,6 @@ case class RefreshMaterializedViewCommand(
           lazy val batchHasReplace: Boolean =
             hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
 
-          // True when a changed source is on the NULL-producing (optional) side of an
-          // outer join in the MV body. An INSERT there re-affects EXISTING MV rows
-          // (e.g. a previously NULL-extended left row gains a right match), which
-          // openivm handles via the DELETE + recompute and which a plain insert of
-          // the view-delta would get wrong. Conservative: any RIGHT/FULL join (whose
-          // nullable side is harder to pin down by name) disables the fast path.
-          lazy val batchTouchesOuterNullableSource: Boolean = {
-            val body = meta.querySql
-            if ("(?i)(RIGHT|FULL)\\s+(OUTER\\s+)?JOIN".r.findFirstIn(body).isDefined) true
-            else {
-              val nullable =
-                "(?i)LEFT\\s+(?:OUTER\\s+)?JOIN\\s+`?\"?([\\w.]+)`?\"?".r
-                  .findAllMatchIn(body)
-                  .map(_.group(1).split("\\.").last.toLowerCase)
-                  .toSet
-              nullable.nonEmpty && changeBatches.exists { b =>
-                nullable.contains(b.baseTable.split("\\.").last.toLowerCase)
-              }
-            }
-          }
-
           lazy val selectiveBroadcastTables: Seq[SparkRefreshRewriter.SelectiveBroadcastTable] =
             if (!FeatureGate.selectiveBroadcastEnabled(spark)) Seq.empty
             else {
@@ -9697,13 +9692,16 @@ case class RefreshMaterializedViewCommand(
                 }
               }
             else None
-          // A bare DELETE and a result diff both read the entire defining query. Decide before
-          // staging either program, independently of single-pass replacement and snapshot reuse.
-          if ((strictWindow || strictGroup) && !rewrittenLiteral.hasRunningWindowProgram) {
+          // The native probe can contain only matching additions. Scope the replacement
+          // by the complete preserved tuple before staging a coarser key or a full diff.
+          lazy val leftJoinSource =
+            SparkRefreshRewriter.leftJoinRepairSource(rewrittenLiteral.statements, viewDeltaPath)
+          if ((strictWindow || strictGroup || strictLookup) && !rewrittenLiteral.hasRunningWindowProgram) {
             val statements = rewrittenLiteral.statements.map(SparkRefreshRewriter.stripExecutionMarker)
             val target     = sqlIdent(mergeTargetId)
             val needsScope =
-              if (strictGroup) {
+              if (strictLookup) leftJoinSource.isDefined
+              else if (strictGroup) {
                 val stages = SparkRefreshRewriter.nativeRefreshSnapshots(statements)
                 SparkRefreshRewriter.currentDiffStages(statements, name.table, stages).nonEmpty
               } else
@@ -10185,11 +10183,13 @@ case class RefreshMaterializedViewCommand(
                   }
               } else None
 
+            val signedLookupCascade = propagation.requiresDmlInterception && batchTouchesOuterNullableSource &&
+              meta.emitsCascadeViewDelta && !provenTerminal && publicWrapperVersionBeforeRefresh.isEmpty && preparedSourceAdvance.isEmpty
             val leftJoinRepair =
               if (
                 appendOnlyProjection.isEmpty &&
                 meta.refreshType == RefreshTypeCode.SimpleProjection &&
-                spark.sparkContext.getConf.getBoolean(LeftJoinAffectedKeys.EnabledKey, false) &&
+                (leftJoinKeysEnabled || signedLookupCascade) &&
                 (propagation.requiresDmlInterception ||
                   (propagation.requiresMvCdf && cdfChangeBatches.size == changeBatches.size)) &&
                 preparedSourceAdvance.isEmpty && stateLag.isEmpty && layoutBatches.isEmpty &&
@@ -10199,7 +10199,7 @@ case class RefreshMaterializedViewCommand(
                   InlineCTE(alwaysInline = true)(originalAnalyzed)
                 }
                 for {
-                  source <- SparkRefreshRewriter.leftJoinRepairSource(rewritten.statements, viewDeltaPath)
+                  source <- leftJoinSource
                   simple = LeftJoinAffectedKeys.query(spark, publicRepair, meta.sourceTables, byTable.keySet, source)
                   nested =
                     if (simple.isEmpty) {
@@ -10219,9 +10219,14 @@ case class RefreshMaterializedViewCommand(
                           )
                           .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                       repair(publicRepair, physicalProjection = false).orElse {
+                        // The compiler can normalize RIGHT to LEFT and expose its repair key
+                        // only in the physical projection. Staged consumers still need both signs.
                         if (
-                          isCdf && source.lineage.nonEmpty &&
-                          spark.sparkContext.getConf.getBoolean(NestedLeftJoinAffectedKeys.PhysicalKeysEnabled, false)
+                          source.lineage.nonEmpty && (signedLookupCascade ||
+                            (isCdf && spark.sparkContext.getConf.getBoolean(
+                              NestedLeftJoinAffectedKeys.PhysicalKeysEnabled,
+                              false
+                            )))
                         )
                           meta.properties
                             .get(SparkExpressionPrepass.RestoredInitialLoadProperty)
@@ -10295,6 +10300,10 @@ case class RefreshMaterializedViewCommand(
                   (stage, delete, insert, nested.map { case (r, _) => probeViewName -> r.keys }, atomic)
                 }
               } else None
+            require(
+              !signedLookupCascade || leftJoinSource.isEmpty || leftJoinRepair.nonEmpty,
+              "Cannot prove a signed outer join cascade from the affected-key probe"
+            )
 
             if (distinctPresence) {
               require(

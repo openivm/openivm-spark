@@ -26,6 +26,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
   val Step = "window_partition_keys"
 
+  def kind(refreshType: Int): String = refreshType match {
+    case RefreshTypeCode.GroupRecompute   => "group"
+    case RefreshTypeCode.SimpleProjection => "left_join"
+    case _                                => "window"
+  }
+
   final class Unproven(reason: String) extends IllegalArgumentException(s"INCREMENTAL STRICT: $reason")
 
   private def prove(condition: Boolean, reason: String): Unit =
@@ -122,9 +128,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       cut: CdfCreateSnapshots.Captured,
       before: CdfCreateSnapshots.Captured,
       feeds: Map[String, DataFrame],
-      groupRefresh: Boolean
+      refreshType: Int
   ) {
-    val kind: String    = if (groupRefresh) "group" else "window"
+    val kind: String    = WindowPartitionKeys.kind(refreshType)
     private val sources = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val root    = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true)
     private lazy val previous = {
@@ -402,7 +408,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             union(affected(j.left, terms), reverseLookup(j, pair, terms))
           case j: Join if j.joinType == Inner && terms.forall(_.references.subsetOf(j.right.outputSet)) =>
             affected(j.copy(left = j.right, right = j.left), terms)
-          case j: Join if groupRefresh =>
+          case j: Join if refreshType == RefreshTypeCode.GroupRecompute =>
             // A lookup ID may span many fact groups. Trace the preserved group terms
             // first, then obtain the complete mixed key from both images of those owners.
             val anchor = link(j).left
@@ -611,8 +617,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         ) == head.version,
       "Window target changed"
     )
-    val grouped = meta.refreshType == RefreshTypeCode.GroupRecompute
-    val ordinal = if (grouped) None else OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
+    val window  = meta.refreshType == RefreshTypeCode.WindowPartition
+    val ordinal = if (window) OrdinalSuffix.analyze(query, composite = true, scopedInputs = true) else None
     val signed =
       if (ordinal.exists(_.order.exists(k => query.schema(k).dataType == StringType)))
         cut.sources.flatMap { source =>
@@ -621,7 +627,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           }
         }.toMap
       else feeds
-    val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, before, signed, grouped)
+    val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, before, signed, meta.refreshType)
     val kind    = planner.kind
     try {
       val (keys, scoped) = planner.scoped(table.schema, ordinal.map(_.order.head))
@@ -639,7 +645,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         "Unsupported window result schema"
       )
       val optimized =
-        if (!grouped && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
+        if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
           profile.appendStep("window_prefix_range_min", "", 0L)
           rows
         }
@@ -663,7 +669,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         "Window target changed before write"
       )
       if (size != 0) replace(changed, UnionRepairKeys.restrict(current.rows, changed), current.singleWriter)
-      val scope = if (grouped) "affected_groups" else "affected_partitions"
+      val scope = meta.refreshType match {
+        case RefreshTypeCode.GroupRecompute   => "affected_groups"
+        case RefreshTypeCode.SimpleProjection => "affected_keys"
+        case _                                => "affected_partitions"
+      }
       profile.appendStep(
         s"${kind}_execution_scope",
         s"scope=$scope;changed_keys=$size;selected_rows=${fresh.size}",
