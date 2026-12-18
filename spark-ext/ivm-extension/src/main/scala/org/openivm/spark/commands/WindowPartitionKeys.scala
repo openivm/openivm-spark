@@ -15,6 +15,7 @@ import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
 import org.openivm.spark.optimizer.PrefixRangeMin
 
+import java.time.Instant
 import scala.collection.mutable
 
 /** Trace signed changes up to a stored key, then push that domain back down the defining query.
@@ -123,16 +124,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private final case class Staged(rows: DataFrame, size: Long, singleWriter: Boolean)
 
   private final class Planner(
-      spark: SparkSession,
+      val spark: SparkSession,
       query: LogicalPlan,
-      cut: CdfCreateSnapshots.Captured,
+      val cut: CdfCreateSnapshots.Captured,
       before: CdfCreateSnapshots.Captured,
       feeds: Map[String, DataFrame],
       refreshType: Int
   ) {
-    val kind: String    = WindowPartitionKeys.kind(refreshType)
-    private val sources = new java.util.IdentityHashMap[LogicalPlan, String]()
-    private val root    = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true)
+    val kind: String         = WindowPartitionKeys.kind(refreshType)
+    private val groupedInput = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
+    private val sources      = new java.util.IdentityHashMap[LogicalPlan, String]()
+    private val root         = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true)
     private lazy val previous = {
       val byId = mutable.Map.empty[(String, ExprId), LogicalPlan]
       before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
@@ -243,6 +245,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           ()
         case g: Generate if !g.outer && g.generator.isInstanceOf[Explode] =>
           if (calendar(g)) prove(needed.subsetOf(AttributeSet(g.generatorOutput)), "Unexposed calendar boundary")
+        case g: Generate if groupedInput && !g.outer && g.generator.isInstanceOf[Stack] && !calendar(g) => ()
         case j @ Join(_, r, Cross, None, _) if CalendarDomain.singleton(r) =>
           required.put(j, Option(required.get(j)).getOrElse(AttributeSet.empty) ++ needed)
         case w: Window if w.partitionSpec.nonEmpty                                     => ()
@@ -348,7 +351,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else lookup(n, foreign, foreign.indices)
         case _ => lookup(n, foreign, foreign.indices)
       }
-      if (j.right.exists(_.isInstanceOf[Generate])) trace(j.right, pair.right)
+      // When each role groups by the same owner, both signed images already
+      // supply the key. Do not run the preserved winners to rediscover it.
+      val aligned = terms.map(t => pair.left.indexWhere(_.semanticEquals(t)))
+      if (groupedInput && aligned.forall(_ >= 0)) affected(j.right, aligned.map(pair.right))
+      else if (j.right.exists(_.isInstanceOf[Generate])) trace(j.right, pair.right)
       else lookup(j.right, pair.right, pair.right.indices)
     }
 
@@ -438,7 +445,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     private def union(a: Option[LogicalPlan], b: Option[LogicalPlan]): Option[LogicalPlan] =
-      (a.toList ++ b).reduceOption((x, y) => Union(Seq(x, y)))
+      (a.toList ++ b).reduceOption { (x, y) =>
+        // Only the owner domain is a set. Never deduplicate the competing input rows.
+        if (groupedInput && x.sameResult(y)) x else Union(Seq(x, y))
+      }
 
     // A non-null equality on an optionally exposed extremum can only match
     // one of the original values. Re-evaluate the complete groups afterwards.
@@ -476,6 +486,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case g: Generate =>
             val inherited = d.terms.indices.filter(i => d.terms(i).references.subsetOf(g.child.outputSet))
             if (inherited.size == d.terms.size) g.copy(child = read(g.child, d, old))
+            else if (g.generator.isInstanceOf[Stack]) throw new Unproven("STACK must inherit the group owner")
             else if (inherited.nonEmpty) d.restrict(g.copy(child = read(g.child, d.subset(inherited), old)))
             else {
               prove(!g.child.exists(_.isInstanceOf[Window]), "Generated day requires a window owner")
@@ -583,6 +594,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
+  final case class GroupedInput(frozen: LogicalPlan) extends ClockedCdf.Plan {
+    val refreshType                                    = RefreshTypeCode.GroupRecompute
+    val refreshTypeName                                = "GROUP_RECOMPUTE"
+    val reason                                         = "group_recompute_keys"
+    override def unchanged(previous: Instant): Boolean = true
+
+    def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = Some(
+      ClockedCdf.Update(
+        reason,
+        () => {
+          val feeds = input.batches.map(b => b.baseTable -> input.read(b)).toMap
+          prove(
+            feeds.size == input.batches.size && feeds.keySet == input.meta.sourceTables.toSet,
+            "Incomplete grouped input coverage"
+          )
+          val planner = new Planner(input.spark, frozen, input.pinned, input.before, feeds, refreshType)
+          publish(planner, input.meta, input.target, None, input.profile) { (keys, rows, _) =>
+            WindowActiveKeys.replaceKeys(input.target, keys, rows)
+          }
+        }
+      )
+    )
+  }
+
   def refresh(
       spark: SparkSession,
       meta: MvMetadata,
@@ -619,7 +654,31 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }.toMap
     val cut    = capture.atVersions(starts.map { case (s, (_, end)) => s -> end })
     val before = capture.atVersions(starts.map { case (s, (start, _)) => s -> start })
-    val table  = spark.table(target)
+    val ordinal =
+      if (meta.refreshType == RefreshTypeCode.WindowPartition)
+        OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
+      else None
+    val signed =
+      if (ordinal.exists(_.order.exists(k => query.schema(k).dataType == StringType)))
+        cut.sources.flatMap { source =>
+          batches.get(source.name).map { batch =>
+            source.name -> ClockedCdf.readChanges(spark, source, batch, locked, byteExactOrder = true)
+          }
+        }.toMap
+      else feeds
+    val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, before, signed, meta.refreshType)
+    publish(planner, meta, target, ordinal, profile)(replace)
+  }
+
+  private def publish(
+      planner: Planner,
+      meta: MvMetadata,
+      target: String,
+      ordinal: Option[OrdinalSuffix],
+      profile: RefreshProfile
+  )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
+    val spark = planner.spark
+    val table = spark.table(target)
     val log = DeltaTableVersion
       .deltaLogFromPlan(table.queryExecution.analyzed)
       .getOrElse(throw new Unproven("Missing Delta window target"))
@@ -637,18 +696,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         ) == head.version,
       "Window target changed"
     )
-    val window  = meta.refreshType == RefreshTypeCode.WindowPartition
-    val ordinal = if (window) OrdinalSuffix.analyze(query, composite = true, scopedInputs = true) else None
-    val signed =
-      if (ordinal.exists(_.order.exists(k => query.schema(k).dataType == StringType)))
-        cut.sources.flatMap { source =>
-          batches.get(source.name).map { batch =>
-            source.name -> ClockedCdf.readChanges(spark, source, batch, locked, byteExactOrder = true)
-          }
-        }.toMap
-      else feeds
-    val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, before, signed, meta.refreshType)
-    val kind    = planner.kind
+    val window = meta.refreshType == RefreshTypeCode.WindowPartition
+    val kind   = planner.kind
     try {
       val (keys, scoped) = planner.scoped(table.schema, ordinal.map(_.order.head))
       val previous = spark.read
@@ -682,7 +731,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val fields                   = ordinal.filter(_.hasConstant).fold(keys.columns.toSeq)(o => Seq(o.rank))
       val diff                     = WindowActiveKeys.changedKeys(current.rows, prior, fields)
       val Staged(changed, size, _) = planner.stage(diff, s"${kind}_changed_keys")
-      cut.verify(spark)
+      planner.cut.verify(spark)
       require(
         MvCommandHelper.deltaPhysicalIdentity(spark, target).contains(identity) &&
           log.update().version == head.version,

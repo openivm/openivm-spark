@@ -284,7 +284,8 @@ private[commands] object DeltaInputRefresh {
           cut.active,
           b => cut.feeds(b.baseTable),
           cut.insertOnly,
-          _ => false
+          _ => false,
+          profile = profile
         )
         program
           .changes(inputs, snapshot)
