@@ -2023,13 +2023,21 @@ private[commands] object MvCommandHelper {
       spark: SparkSession,
       view: TableIdentifier
   ): (Seq[String], Seq[DirectMvDependency]) = {
-    val viewMeta = metaName(view)
     val selfMetaOpt =
       try MvCatalog.lookupForRelation(spark, view)
       catch {
         case NonFatal(readFailure) =>
-          mvDependencyMapFailClosed(viewMeta, s"its catalog row could not be read (${readFailure.getMessage})")
+          mvDependencyMapFailClosed(metaName(view), s"its catalog row could not be read (${readFailure.getMessage})")
       }
+    upstreamMvDependencyLockKeys(view, selfMetaOpt)
+  }
+
+  /** [[resolveUpstreamMvDependencyLockKeys]] for a catalog row the caller has just read. */
+  private[commands] def upstreamMvDependencyLockKeys(
+      view: TableIdentifier,
+      selfMetaOpt: Option[MvMetadata]
+  ): (Seq[String], Seq[DirectMvDependency]) = {
+    val viewMeta = metaName(view)
     selfMetaOpt match {
       case None => (Seq.empty, Seq.empty)
       case Some(selfMeta) =>
@@ -5304,8 +5312,8 @@ case class RefreshMaterializedViewCommand(
   private def runRefresh(spark: SparkSession, approval: Option[String]): Seq[Row] = {
     import MvCommandHelper._
 
-    val initialMeta =
-      MaterializedViewReplacement.recoverInterrupted(spark, name, MvCatalog.lookupForRelation(spark, name))
+    val foundMeta   = MvCatalog.lookupForRelation(spark, name)
+    val initialMeta = MaterializedViewReplacement.recoverInterrupted(spark, name, foundMeta)
     initialMeta match {
       case Some(meta) if metaName(meta.name) != metaName(name) =>
         val storedName = TableIdentifier(meta.name.table, meta.name.database, name.catalog.orElse(meta.name.catalog))
@@ -5342,7 +5350,10 @@ case class RefreshMaterializedViewCommand(
       // resolveUpstreamMvDependencyLockKeys fails closed on a missing/corrupt/
       // legacy map; the parsed deps are re-verified by physical identity UNDER the
       // acquired locks (validateUpstreamMvDependenciesUnderLock).
-      val (upstreamMvSourceKeys, upstreamMvDeps) = resolveUpstreamMvDependencyLockKeys(spark, name)
+      // Unless recovery rewrote the row, the lookup above is the row a second read would return.
+      val (upstreamMvSourceKeys, upstreamMvDeps) =
+        if (initialMeta eq foundMeta) upstreamMvDependencyLockKeys(name, foundMeta)
+        else resolveUpstreamMvDependencyLockKeys(spark, name)
       val downstreamWriteKeys = sourceVersionAdvance
         .map { _ =>
           // The advance path additionally holds its downstream consumer keys so the
@@ -5444,6 +5455,7 @@ case class RefreshMaterializedViewCommand(
                   org.openivm.spark.analyzer.PolicyBaselineLocks.withLocks(baselineSources) {
                     runUnderLock(
                       cloned,
+                      currentMeta,
                       lockAcqMs,
                       id => targetTableId = Some(id),
                       (id, outcome, reason) => completedRefresh = Some((id, outcome, reason)),
@@ -5851,6 +5863,7 @@ case class RefreshMaterializedViewCommand(
 
   private def runUnderLock(
       spark: SparkSession,
+      lockedMeta: Option[MvMetadata],
       lockAcqMs: Long,
       recordTargetId: String => Unit,
       recordOutcome: (String, String, Option[String]) => Unit,
@@ -6045,8 +6058,9 @@ case class RefreshMaterializedViewCommand(
     }
 
     try {
-      val loadedMeta = MvCatalog
-        .lookup(spark, name)
+      // The view's locks have been held since `lockedMeta` was read, so a found row is still current.
+      val loadedMeta = lockedMeta
+        .orElse(MvCatalog.lookup(spark, name))
         .getOrElse {
           emitEnd("metadata_not_found", "UNKNOWN", 0)
           throw new AnalysisException(
@@ -6490,7 +6504,8 @@ case class RefreshMaterializedViewCommand(
                 _   <- WindowRefreshSources.identifier(plan)
                 log <- DeltaTableVersion.deltaLogFromPlan(plan)
                 if normalizeDeltaPath(log.dataPath) == dep.deltaLogDataPath
-                snapshot = log.update()
+                // The upstream's read lock is held, so the snapshot analysis loaded is still its latest.
+                snapshot = DeltaTableVersion.loadedSnapshot(log)
                 if snapshot.metadata.id == dep.deltaTableMetadataId && snapshot.version >= 0L
               } yield source -> CdfChangePropagation.ResolvedSource(rows, log, snapshot.version)
             }.toOption.flatten
