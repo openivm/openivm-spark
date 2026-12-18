@@ -8,6 +8,8 @@ import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, Ivm
 
 abstract class SparkExpressionIntegrationScenarios extends IvmParitySpecBase("expression-bridge") {
   self: IvmParityMode =>
+
+  override protected def compiledProgramOnly: Boolean = true
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.CompileClassificationCacheEnabledKey -> "true",
     FeatureGate.ProfileRefreshKey                    -> "true"

@@ -9,6 +9,7 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
     "spark.openivm.refresh.leftJoinBoundedLookupKeys.enabled" -> "true",
     "spark.openivm.profile.refresh"                           -> "true"
   )
+  override protected def keepCompiledProgram: Boolean = true
 
   it("repairs an exposed base key through computed and repeated lookup joins") {
     sql("CREATE TABLE reports (id INT, category INT, owner STRING) USING DELTA")

@@ -20,6 +20,8 @@ import scala.collection.mutable.ArrayBuffer
 abstract class UnconsumedCascadeScenarios extends IvmParitySpecBase("unconsumed-cascade") {
   self: org.openivm.spark.parity.base.IvmParityMode =>
 
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.QueryLogEnabledKey -> "true")
 

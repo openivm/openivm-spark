@@ -14,6 +14,7 @@ import org.openivm.spark.common.{
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WindowSinglePassReplaceCdfSpec extends IvmParitySpecBase("window-single-pass-replace") with CdfMode {
+  override protected def compiledProgramOnly: Boolean = true
 
   override protected def extraSparkConf: Map[String, String] =
     Map(

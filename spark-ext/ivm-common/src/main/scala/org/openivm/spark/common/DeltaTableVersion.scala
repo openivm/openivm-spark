@@ -108,6 +108,17 @@ object DeltaTableVersion {
     }
   }
 
+  /** The snapshot `log` last loaded, listing the log only when it has loaded none.
+    *
+    * Resolving a Delta relation lists its log once. A caller that has just resolved one reads its table ID or
+    * version here instead of calling `update()` again: on object storage each listing is a remote round trip.
+    * Another thread can only have advanced the snapshot since, never moved it back.
+    */
+  private[spark] def loadedSnapshot(log: DeltaLog): Snapshot = {
+    val loaded = log.unsafeVolatileSnapshot
+    if (loaded.version < 0L) log.update() else loaded
+  }
+
   /** Column mapping recorded in the committed Delta log, including inherited defaults. */
   private[spark] def committedColumnMappingMode(spark: SparkSession, tableNameOrPath: String): Option[String] = {
     val snapshot = deltaLogFor(spark, tableNameOrPath).update()

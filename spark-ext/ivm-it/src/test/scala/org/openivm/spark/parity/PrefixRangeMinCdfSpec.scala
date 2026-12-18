@@ -5,6 +5,8 @@ import org.openivm.spark.optimizer.PrefixRangeMin
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class PrefixRangeMinCdfSpec extends IvmParitySpecBase("prefix-range-min") with CdfMode {
+  override protected def compiledProgramOnly: Boolean = true
+
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.WindowSnapshotCacheEnabledKey -> "true",
     FeatureGate.ProfileRefreshKey             -> "true"
