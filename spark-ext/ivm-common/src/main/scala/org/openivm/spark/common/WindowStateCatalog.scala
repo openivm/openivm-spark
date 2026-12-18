@@ -33,25 +33,34 @@ object WindowStateCatalog {
 
   // One checksummed value replaces the entire directory. Neither the file
   // names nor source values are retained in the shard.
-  private[spark] val MaxMembershipFiles = 32
-  private val EntryBytes = 64 + 8
+  private[spark] val MaxMembershipFiles               = 32
+  private val EntryBytes                              = 64 + 8
   private def digest(bytes: Array[Byte]): Array[Byte] = MessageDigest.getInstance("SHA-256").digest(bytes)
 
   private[spark] def fileMasks(spark: SparkSession, view: String, version: Long): Map[String, Long] =
-    openDb(spark, view).get(Cf, FilesKey).map { bytes =>
-      require(bytes.length >= 40 && bytes.length <= 40 + MaxMembershipFiles * EntryBytes &&
-        (bytes.length - 40) % EntryBytes == 0, "Invalid file directory size")
-      val (body, check) = bytes.splitAt(bytes.length - 32)
-      require(MessageDigest.isEqual(digest(body), check), "Invalid file directory checksum")
-      val data = ByteBuffer.wrap(body)
-      val cut = data.getLong()
-      if (cut < 0L || cut > version) Map.empty[String, Long]
-      else Iterator.fill(data.remaining() / EntryBytes) {
-        val id = new Array[Byte](64)
-        data.get(id)
-        RocksDBCodec.fromUtf8(id) -> data.getLong()
-      }.toMap
-    }.getOrElse(Map.empty)
+    openDb(spark, view)
+      .get(Cf, FilesKey)
+      .map { bytes =>
+        require(
+          bytes.length >= 40 && bytes.length <= 40 + MaxMembershipFiles * EntryBytes &&
+            (bytes.length - 40) % EntryBytes == 0,
+          "Invalid file directory size"
+        )
+        val (body, check) = bytes.splitAt(bytes.length - 32)
+        require(MessageDigest.isEqual(digest(body), check), "Invalid file directory checksum")
+        val data = ByteBuffer.wrap(body)
+        val cut  = data.getLong()
+        if (cut < 0L || cut > version) Map.empty[String, Long]
+        else
+          Iterator
+            .fill(data.remaining() / EntryBytes) {
+              val id = new Array[Byte](64)
+              data.get(id)
+              RocksDBCodec.fromUtf8(id) -> data.getLong()
+            }
+            .toMap
+      }
+      .getOrElse(Map.empty)
 
   private[spark] def putFileMasks(spark: SparkSession, view: String, version: Long, files: Map[String, Long]): Unit = {
     require(files.size <= MaxMembershipFiles)
@@ -60,7 +69,7 @@ object WindowStateCatalog {
       require(id.matches("[0-9a-f]{64}"))
       data.put(RocksDBCodec.utf8(id)).putLong(mask)
     }
-    val db = openDb(spark, view)
+    val db   = openDb(spark, view)
     val body = data.array()
     db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, Cf, FilesKey, body ++ digest(body)))
     ()

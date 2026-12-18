@@ -8,7 +8,7 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.functions.{col, lit}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.StringType
-import org.openivm.spark.common.RefreshTypeCode
+import org.openivm.spark.common.{FeatureGate, RefreshTypeCode}
 
 import java.time.Instant
 import java.util.IdentityHashMap
@@ -179,8 +179,9 @@ private[commands] object KeyedMembership {
         name -> keys
       }.toMap
       val changed = feeds.values.reduce(_ union _)
+      val global  = feeds.get(lookup).exists(_.where(col(quote(key)).isNull).take(1).nonEmpty)
       val affected =
-        if (feeds.get(lookup).exists(_.where(col(quote(key)).isNull).take(1).nonEmpty))
+        if (global)
           changed.union(projected(StreamingDatasetAccess.ofRows(input.spark, current(fallback)), fallback)).distinct()
         else changed.distinct()
       // Always retain a NULL lookup as a blocker in the scoped subqueries.
@@ -198,16 +199,53 @@ private[commands] object KeyedMembership {
             sub.withNewPlan(restrict(sub.plan))
           }
       }
-      val rows = StreamingDatasetAccess.ofRows(input.spark, restrict(bound))
+      val scoped = restrict(bound)
+      val rows   = StreamingDatasetAccess.ofRows(input.spark, scoped)
       require(restricted == scans.size())
+      // Only the main key-only fallback is eligible. Do not descend into the
+      // default's subquery, restrict a ranked lookup or omit a global NULL blocker.
+      val primary =
+        if (
+          !global && !input.pinned.hasLogicalInputs && inputs(fallback).keyOnly.nonEmpty &&
+          FeatureGate.selectiveDeltaReadsEnabled(input.spark) && FeatureGate.fileMembershipEnabled(input.spark)
+        )
+          scoped.collect { case j: Join if j.joinType == LeftSemi && scans.get(j.left) == fallback => j.left }
+        else Nil
       Some(
         Update(
           "keyed_membership_partitions",
           () => {
+            def write(payload: DataFrame): Unit =
+              WindowActiveKeys.replaceKeys(input.target, affected, UnionRepairKeys.restrict(payload, affected))
             affected.persist()
             try {
-              if (!affected.isEmpty)
-                WindowActiveKeys.replaceKeys(input.target, affected, UnionRepairKeys.restrict(rows, affected))
+              val probe = primary match {
+                case Seq(node) =>
+                  val id = node.output.find(_.name == inputs(fallback).column).get
+                  input.literalKeys(affected.select(col(quote(key)).as(id.name))).map((node, id, _))
+                case _ => None
+              }
+              probe match {
+                case Some((_, _, "false")) => ()
+                case Some((node, id, predicate)) =>
+                  val source    = input.pinned.sources.find(_.name == fallback).get
+                  val files     = new FileMembership(input.spark, MvCommandHelper.metaName(input.meta.name), source)
+                  val projected = Project(Seq(id), node)
+                  val filter    = StreamingDatasetAccess.ofRows(input.spark, projected).where(predicate)
+                  val read = filter.queryExecution.analyzed match {
+                    case Filter(test, _) => files.scan(projected, id, test)
+                    case _               => projected
+                  }
+                  val narrowed = if (read eq projected) scoped else scoped.transformUp { case n if n eq node => read }
+                  if (narrowed.resolved) {
+                    write(if (narrowed eq scoped) rows else StreamingDatasetAccess.ofRows(input.spark, narrowed))
+                    files.finish()
+                  } else {
+                    write(rows)
+                    RefreshProfile.recordActiveStep("delta_file_membership", "mode=fallback;reason=projection")
+                  }
+                case None => if (!affected.isEmpty) write(rows)
+              }
             } finally affected.unpersist()
           }
         )

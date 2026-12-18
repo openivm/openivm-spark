@@ -158,11 +158,14 @@ private[commands] object CalendarKeyed extends PredicateHelper {
           part   <- window.partitionSpec.collectFirst { case a: Attribute if a.exprId == id => a }
         } yield {
           val condition = test.transformUp { case a: Attribute if a.exprId == key.exprId => part }
-          val child = directory.fold(window.child)(_.scan(window.child, part, condition))
-          val plan = root.transformDown {
-            case w: Window if w eq window => w.copy(child = Filter(condition, child))
+          val child     = directory.fold(window.child)(_.scan(window.child, part, condition))
+          if (id == key.exprId && (child eq window.child)) rows
+          else {
+            val plan = root.transformDown {
+              case w: Window if w eq window => w.copy(child = Filter(condition, child))
+            }
+            StreamingDatasetAccess.ofRows(rows.sparkSession, plan)
           }
-          StreamingDatasetAccess.ofRows(rows.sparkSession, plan)
         }
         scoped.getOrElse(rows)
       case _ => rows

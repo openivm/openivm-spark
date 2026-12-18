@@ -413,7 +413,7 @@ object FeatureGate {
   val WindowSnapshotCacheEnabledKey: String = "spark.openivm.refresh.windowSnapshotCache.enabled"
 
   val SelectiveDeltaReadsEnabledKey: String = "spark.openivm.refresh.selectiveDeltaReads.enabled"
-  val FileMembershipEnabledKey: String = "spark.openivm.refresh.fileMembership.enabled"
+  val FileMembershipEnabledKey: String      = "spark.openivm.refresh.fileMembership.enabled"
 
   /** Emit the running-window suffix-extend refresh for cumulative
     * `SUM/MIN/MAX/COUNT/AVG OVER (PARTITION BY k ORDER BY d)` WINDOW MVs on a

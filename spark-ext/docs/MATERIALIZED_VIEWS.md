@@ -259,6 +259,32 @@ or overlapping ranges can leave every file in the scan. The refresh profile
 step `selective_delta_reads` reports the predicate choice, not a file count.
 Unsupported keys and over-budget probes retain the hash or relational repair.
 
+### File membership for ordered histories and keyed membership
+
+With selective Delta reads enabled, `spark.openivm.refresh.fileMembership.enabled=true`
+also learns which files can contain a direct `ROW_NUMBER` partition key or
+the main key-only fallback of `keyed_membership_partitions`. Ranked lookup,
+NULL blocker, default subquery and null-safe semi-joins are unchanged.
+A change to the global NULL blocker bypasses the directory.
+
+This switch defaults to off. Each probe accepts at most 16 literal or NULL
+terms on one flat, unpartitioned Delta source (32 files, 64 MiB, 262,144 candidate rows).
+The first repair hashes rows in its existing scan, **before** filtering. This
+can decode more rows than a pushed Parquet filter. It does not run a second
+scan or store history rows. A task must see a file's entire Delta row count
+to certify its 64-bit bucket mask. Collisions only add candidates.
+
+The per-view RocksDB shard holds one checksummed directory (at most 2,344
+bytes). Each repair starts with Delta's live candidates at the pinned version.
+Only unchanged file identities for the same table, path, schema, column and
+reader settings can exclude files. Uncovered files stay in the scan. Deletion
+vectors, missing row counts, dense hits or more than eight files on reuse
+keep the original read. The output predicate and replacement scope never change.
+
+The `delta_file_membership` profile step reports `mode=build|reuse|dense`,
+`files` (Delta candidates), `covered`, `selected` and `learned`, or
+`mode=fallback;reason=...`. These are directory counts, not physical file opens.
+
 ## Opt-in grouped state before window evaluation
 
 In CDF mode, set `spark.openivm.refresh.groupedWindowState.enabled=true` to

@@ -5,22 +5,29 @@ import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.delta.files.TahoeBatchFileIndex
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.openivm.spark.common.CdfChangePropagation.ResolvedSource
+import org.openivm.spark.common.rocksdb.OpenIvmRocksDBRegistry
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
+import scala.jdk.CollectionConverters._
+
 private[commands] object SliceReadFs {
-  private val opened = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
-  def files(read: => Unit): Int = {
+  private val opened            = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+  def files(read: => Unit): Int = counts(read).size
+  def counts(read: => Unit): Map[String, Int] = {
     opened.clear()
     read
-    opened.size()
+    opened.asScala.toVector.groupBy(identity).map { case (name, accesses) => name -> accesses.size }
   }
 }
 
 private[commands] final class SliceReadFs extends LocalFileSystem {
   override def open(path: Path, bufferSize: Int): FSDataInputStream = {
     val stream = super.open(path, bufferSize)
-    if (path.getName.endsWith(".parquet") && path.getParent.getName == "scan_history")
+    if (
+      path.getName
+        .endsWith(".parquet") && Set("scan_history", "scan_sparse", "scan_hints", "scan_labels")(path.getParent.getName)
+    )
       SliceReadFs.opened.add(path.getName)
     stream
   }
@@ -36,6 +43,27 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
     "spark.hadoop.fs.file.impl"                                 -> classOf[SliceReadFs].getName,
     "spark.hadoop.fs.file.impl.disable.cache"                   -> "true"
   )
+
+  private def assertSigned(view: String, before: Long, query: String): Unit = {
+    val expected = sql(query)
+    val columns  = expected.columns.toSeq
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1)
+      .load(mvDataLocation(view))
+    def changes(kind: String, image: String) =
+      feed.where(s"_change_type IN ('$kind', '$image')").select(columns.head, columns.tail: _*)
+    val previous = spark.read
+      .format("delta")
+      .option("versionAsOf", before)
+      .load(mvDataLocation(view))
+      .select(columns.head, columns.tail: _*)
+    val added   = previous.unionByName(changes("insert", "update_postimage"))
+    val removed = expected.unionByName(changes("delete", "update_preimage"))
+    added.exceptAll(removed).count() shouldBe 0L
+    removed.exceptAll(added).count() shouldBe 0L
+  }
 
   it("opens only the affected histories, keeping disjoint keys, NULLs and signed downstream changes") {
     sql("""CREATE TABLE scan_history(k STRING, spread INT, unindexed INT, seq BIGINT) USING DELTA
@@ -74,21 +102,7 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
       // Two historical files plus the file shared by CDF discovery and replacement.
       SliceReadFs.files { refreshMv(view) } shouldBe 3
       assertMvCorrect(view, query)
-      val feed = spark.read
-        .format("delta")
-        .option("readChangeFeed", "true")
-        .option("startingVersion", before + 1)
-        .load(mvDataLocation(view))
-      def changes(kind: String) = feed.where(s"_change_type = '$kind'").select("owner", "seq", "pos")
-      val previous = spark.read
-        .format("delta")
-        .option("versionAsOf", before)
-        .load(mvDataLocation(view))
-        .select("owner", "seq", "pos")
-      val added   = previous.unionByName(changes("insert"))
-      val removed = sql(query).unionByName(changes("delete"))
-      added.exceptAll(removed).count() shouldBe 0L
-      removed.exceptAll(added).count() shouldBe 0L
+      assertSigned(view, before, query)
       refreshMv("scan_totals")
       assertMvCorrect("scan_totals", downstream)
 
@@ -106,6 +120,160 @@ class LockedDeltaScanSpec extends IvmParitySpecBase("locked-delta-scan") with Cd
       steps.count(_.stepName == "ordered_partition_repair") shouldBe 2
       steps.count(_.stepName == "selective_delta_reads") shouldBe 2
     } finally spark.conf.unset(gate)
+  }
+
+  it("learns unindexed histories in one pass, reopens the shard and never prunes uncovered or dense files") {
+    sql("""CREATE TABLE scan_sparse(seq BIGINT, spread INT, k INT) USING DELTA
+          |TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='1','delta.enableDeletionVectors'='true')""".stripMargin)
+    // Every initial row group spans the requested keys, but each interior
+    // owner actually occurs in only one file.
+    spark
+      .range(0L, 2048L, 1L, 8)
+      .selectExpr(
+        "id",
+        "CAST(id % 8 AS INT)",
+        "CASE WHEN id % 256 = 0 THEN -1 WHEN id % 256 = 1 THEN 99 WHEN id >= 256 THEN CAST(id DIV 256 AS INT) END"
+      )
+      .write
+      .mode("append")
+      .insertInto("scan_sparse")
+    def history(key: String) =
+      s"SELECT $key AS owner, seq, ROW_NUMBER() OVER (PARTITION BY $key ORDER BY seq) AS pos FROM scan_sparse"
+    val query      = history("k")
+    val view       = "scan_unindexed"
+    val totals     = "scan_unindexed_totals"
+    val downstream = s"SELECT owner, COUNT(*) AS n, MAX(pos) AS hi FROM $view GROUP BY owner"
+    val policy     = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW scan_parent $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW scan_dense $policy AS ${history("spread")}")
+    sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW $totals AS $downstream")
+    val gate = FeatureGate.FileMembershipEnabledKey
+    def parent(): Map[String, Int] = {
+      spark.conf.unset(gate)
+      val files = SliceReadFs.counts { refreshMv("scan_parent") }
+      spark.conf.set(gate, "true")
+      files
+    }
+    def detail(name: String) = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(r => r.viewName.endsWith(name) && r.stepName == "delta_file_membership")
+      .maxBy(_.profileTimestamp.getTime)
+      .detail
+    def repair(): Map[String, Int] = {
+      val before = mvDataVersion(view)
+      val files  = SliceReadFs.counts { refreshMv(view) }
+      assertMvCorrect(view, query)
+      assertSigned(view, before, query)
+      val prior = mvDataVersion(totals)
+      refreshMv(totals)
+      assertMvCorrect(totals, downstream)
+      assertSigned(totals, prior, downstream)
+      files
+    }
+    spark.conf.set(FeatureGate.SelectiveDeltaReadsEnabledKey, "true")
+    try {
+      sql("INSERT INTO scan_sparse VALUES (-1,1,1),(-1,1,1)")
+      val initial = parent()
+      val cold    = repair()
+      cold shouldBe initial
+      cold.size shouldBe 9
+      detail(view) shouldBe "mode=build;files=9;covered=0;selected=9;learned=9"
+      SliceReadFs.counts { refreshMv("scan_dense") } shouldBe initial
+
+      OpenIvmRocksDBRegistry.closeAll()
+      sql("INSERT INTO scan_sparse VALUES (-3,1,3),(-3,1,3),(-2,1,NULL)")
+      val baseline = parent()
+      val warm     = repair()
+      baseline.size shouldBe 10
+      withClue(
+        s"${detail(view)}; cold=${cold.values.toList}; parent=${baseline.values.toList}; reuse=${warm.values.toList}"
+      ) {
+        warm.size shouldBe 3
+        warm shouldBe baseline.filter { case (file, _) => warm.contains(file) }
+        // Spark 3.5 opens each stream twice, 4.1 once. The new file also supplies CDF keys.
+        val opens = if (spark.version.startsWith("3.")) 2 else 1
+        cold.values.sum shouldBe 10 * opens
+        baseline.values.sum shouldBe 11 * opens
+        warm.values.sum shouldBe 4 * opens
+      }
+      detail(view) shouldBe "mode=reuse;files=10;covered=9;selected=3;learned=1"
+      SliceReadFs.counts { refreshMv("scan_dense") } shouldBe baseline
+      detail("scan_dense") should startWith("mode=dense;")
+      assertMvCorrect("scan_dense", history("spread"))
+
+      sql("OPTIMIZE scan_sparse").collect()
+      sql("INSERT INTO scan_sparse VALUES (-4,1,2)")
+      val live = spark.table("scan_sparse").inputFiles.map(p => new Path(p).getName).toSet
+      live.size shouldBe 2
+      repair().keySet shouldBe live
+      // A maintenance prefix uses the parent's logical before image. The
+      // next physical cut must learn the compacted files, not pre-OPTIMIZE IDs.
+      sql("INSERT INTO scan_sparse VALUES (-5,1,3)")
+      repair().size shouldBe 3
+      detail(view) shouldBe "mode=build;files=3;covered=0;selected=3;learned=3"
+
+      sql("UPDATE scan_sparse SET k = NULL WHERE seq = 258")
+      sql("DELETE FROM scan_sparse WHERE k = 3 AND seq = 778")
+      assert(
+        DeltaTableVersion.requireSnapshot(spark, "scan_sparse").allFiles.collect().exists(_.deletionVector != null)
+      )
+      repair()
+      detail(view) shouldBe "mode=fallback;reason=layout"
+
+      spark.range(0L, 33L, 1L, 33).selectExpr("id + 3000", "1", "2").write.mode("append").insertInto("scan_sparse")
+      repair()
+      detail(view) shouldBe "mode=fallback;reason=budget"
+    } finally {
+      spark.conf.unset(gate)
+      spark.conf.unset(FeatureGate.SelectiveDeltaReadsEnabledKey)
+    }
+  }
+
+  it("skips only absent key-only NOT IN inputs while retaining the ranked and default scans") {
+    sql("CREATE TABLE scan_labels(id STRING, label STRING, revision INT) USING DELTA")
+    sql(
+      "CREATE TABLE scan_hints(id STRING, other INT) USING DELTA TBLPROPERTIES ('delta.dataSkippingNumIndexedCols'='0')"
+    )
+    sql("INSERT INTO scan_labels VALUES ('stable','unchanged',1)")
+    spark
+      .range(0L, 512L, 1L, 8)
+      .selectExpr("concat('hint-', CAST(id DIV 64 AS STRING))", "CAST(id AS INT)")
+      .write
+      .mode("append")
+      .insertInto("scan_hints")
+    val query  = KeyedLookupCdfSpec.query("scan_labels", "scan_hints", "id NOT IN (SELECT id FROM latest)")
+    val view   = "scan_membership"
+    val parent = "scan_membership_parent"
+    Seq(view, parent).foreach(v => sql(s"CREATE MATERIALIZED VIEW $v REFRESH POLICY INCREMENTAL STRICT AS $query"))
+    val hints = spark.table("scan_hints").inputFiles.map(f => new Path(f).getName).toSet
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.SelectiveDeltaReadsEnabledKey -> "true")) {
+      Seq("hint-1", "hint-3").zipWithIndex.foreach { case (key, round) =>
+        sql(s"INSERT INTO scan_labels VALUES ('$key', 'ranked', 1)")
+        val before = mvDataVersion(view)
+        val base   = SliceReadFs.counts { refreshMv(parent) }
+        val files = MvCommandHelper.withSessionConf(spark, Map(FeatureGate.FileMembershipEnabledKey -> "true")) {
+          SliceReadFs.counts { refreshMv(view) }
+        }
+        assertMvCorrect(view, query)
+        assertSigned(view, before, query)
+        val steps   = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
+        val profile = steps.filter(_.stepName == "delta_file_membership").map(_.detail)
+        withClue(s"$profile; before=${base.values.toList}, after=${files.values.toList}") {
+          steps.count(_.stepName == "keyed_membership_partitions") shouldBe round + 1
+          profile.size shouldBe round + 1
+          if (round == 0) {
+            profile.last shouldBe "mode=build;files=8;covered=0;selected=8;learned=8"
+            files shouldBe base
+          } else {
+            profile.last shouldBe "mode=reuse;files=8;covered=8;selected=1;learned=0"
+            files.filterNot(p => hints(p._1)) shouldBe base.filterNot(p => hints(p._1))
+            val opens = if (spark.version.startsWith("3.")) 2 else 1
+            (base.values.sum - files.values.sum) shouldBe 7 * opens
+          }
+        }
+      }
+    }
   }
 
   it("binds only the captured snapshot and preserves removals and partition filters") {

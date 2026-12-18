@@ -1,7 +1,22 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{MvCatalog, RefreshPolicy, RefreshTypeCode}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshPolicy, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+private[commands] object KeyedLookupCdfSpec {
+  def query(owners: String, items: String, exclusion: String): String =
+    s"""WITH ranked AS (
+      | SELECT id, label, row_number() OVER (PARTITION BY id ORDER BY revision DESC NULLS LAST, label ASC NULLS LAST) AS rn
+      | FROM default.$owners
+      |), latest AS (SELECT id, label FROM ranked WHERE rn = 1),
+      | hints AS (SELECT DISTINCT id, NULL AS label FROM default.$items i
+      | WHERE id IS NOT NULL AND $exclusion),
+      | known AS (SELECT * FROM latest UNION DISTINCT SELECT * FROM hints),
+      | missing AS (SELECT 'default' AS id, NULL AS label
+      | WHERE NOT EXISTS (SELECT 1 FROM known WHERE id = 'default')),
+      | merged AS (SELECT * FROM known UNION DISTINCT SELECT * FROM missing)
+      | SELECT id, coalesce(label, '?') AS value FROM merged SORT BY id""".stripMargin
+}
 
 class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -121,23 +136,19 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     sql(s"CREATE TABLE $items (id STRING, other INT) USING DELTA")
     sql(s"INSERT INTO $owners VALUES ('x','first',1),('x','second',2),('stable','ok',1)")
     sql(s"INSERT INTO $items VALUES ('a',1),('a',2),('b',3),('x',4),(NULL,5)")
-    val query = s"""WITH ranked AS (
-      | SELECT id, label, row_number() OVER (PARTITION BY id ORDER BY revision DESC NULLS LAST, label ASC NULLS LAST) AS rn
-      | FROM default.$owners
-      |), latest AS (SELECT id, label FROM ranked WHERE rn = 1),
-      | hints AS (SELECT DISTINCT id, NULL AS label FROM default.$items i
-      | WHERE id IS NOT NULL AND $exclusion),
-      | known AS (SELECT * FROM latest UNION DISTINCT SELECT * FROM hints),
-      | missing AS (SELECT 'default' AS id, NULL AS label
-      | WHERE NOT EXISTS (SELECT 1 FROM known WHERE id = 'default')),
-      | merged AS (SELECT * FROM known UNION DISTINCT SELECT * FROM missing)
-      | SELECT id, coalesce(label, '?') AS value FROM merged SORT BY id""".stripMargin
+    val query = KeyedLookupCdfSpec.query(owners, items, exclusion)
     sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
     meta.refreshType shouldBe RefreshTypeCode.WindowPartition
     val plan = spark.sql(query).queryExecution.analyzed
     ClockedCdf.admit(spark, RefreshPolicy.Auto, query, plan, meta.sourceTables) shouldBe None
-    def check(): Unit = {
+    def check(): Unit = MvCommandHelper.withSessionConf(
+      spark,
+      Map(
+        FeatureGate.SelectiveDeltaReadsEnabledKey -> "true",
+        FeatureGate.FileMembershipEnabledKey      -> "true"
+      )
+    ) {
       refreshMv(view)
       assertMvCorrect(view, query)
     }

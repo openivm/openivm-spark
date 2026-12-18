@@ -45,7 +45,8 @@ private[commands] object ClockedCdf {
       read: CdfChangeBatch => DataFrame,
       insertOnly: Boolean,
       writeSlice: SliceWriter,
-      keyPredicate: DataFrame => Option[String] = _ => None
+      keyPredicate: DataFrame => Option[String] = _ => None,
+      literalKeys: DataFrame => Option[String] = _ => None
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -191,7 +192,8 @@ private[commands] object ClockedCdf {
         insertOnly: => Boolean,
         writeSlice: (MvMetadata, KeySlice) => Boolean = (_, _) => false,
         locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
-        keyPredicate: DataFrame => Option[String] = _ => None
+        keyPredicate: DataFrame => Option[String] = _ => None,
+        literalKeys: DataFrame => Option[String] = _ => None
     ): Option[Result] = {
       val last    = previous(meta.properties)
       val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked)
@@ -300,7 +302,8 @@ private[commands] object ClockedCdf {
           read,
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
-          keyPredicate
+          keyPredicate,
+          literalKeys
         ),
         head
       )
