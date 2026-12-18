@@ -8417,61 +8417,6 @@ case class RefreshMaterializedViewCommand(
         profile.appendStep("coalesced_cdf_group", s"estimated_bytes=$bytes", 0L)
       def changedRows(source: String): DataFrame =
         cdfRows(spark, source, Seq(changedInputs(source)), if (canBindCdf) projectionInputs.get(source) else None)
-      if (
-        meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
-        !meta.usesBackingDataTable && !filteredBackingCascade && meta.sourceTables.size == 1 &&
-        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, true) &&
-        cdfChangeBatches.size == 1 && changeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
-        !batchInsertOnly && cdfAppendAllowed && wrapperResets.isEmpty && meta.lastVersion >= 0L
-      ) {
-        val batch = cdfChangeBatches.head
-        val signed = profile.timeStep("projection_cdf_analysis") {
-          NetProjection.signedChanges(
-            spark,
-            signedPlan,
-            batch.baseTable,
-            meta.location,
-            changedRows(batch.baseTable)
-          )
-        }
-        if (signed.nonEmpty)
-          return applyBoundedCdf(cdfChangeBatches, "projection_cdf_net") {
-            def snapshot = for {
-              input <- resolvedCdf.get(batch.baseTable)
-              if input.version == batch.endVersionInclusive
-              rows = LockedDeltaScan.bind(input)
-              if rows ne input.rows
-              current <- Try(
-                AppendOnlyProjection.projectCdfAppends(spark, signedPlan, batch.baseTable, rows)
-              ).toOption.flatten
-            } yield {
-              profile.appendStep("signed_projection_snapshot", "", 0L)
-              current
-            }
-            CompactCdfWrite.priorState(signed.get, meta, provenTerminal) match {
-              case Some(old) =>
-                profile.timeStep("terminal_projection_fold") {
-                  val next = NetProjection.replacement(old, signed.get, recordSmallGroup)
-                  CompactCdfWrite.publishTerminal(next, meta, profile)
-                }
-              case None =>
-                NetProjection.write(
-                  NetProjection.consolidateChanges(signed.get, recordSmallGroup),
-                  sqlIdent(name),
-                  meta.location,
-                  meta.lastVersion,
-                  snapshot
-                ) { (keys, size) =>
-                  if (size > MaxHashedRepairKeys) None
-                  else
-                    hashedKeyPredicate(keys).map { filter =>
-                      profile.appendStep("signed_projection_replace", "", 0L)
-                      filter
-                    }
-                }
-            }
-          }
-      }
 
       val unionCdfAppend =
         if (spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, true)) {
@@ -8837,6 +8782,63 @@ case class RefreshMaterializedViewCommand(
                 }
             }
         }
+      }
+
+      // Let a UNION reuse its parent's replacement groups before projecting every signed row.
+      if (
+        meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
+        !meta.usesBackingDataTable && !filteredBackingCascade && meta.sourceTables.size == 1 &&
+        spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.EnabledKey, true) &&
+        cdfChangeBatches.size == 1 && changeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
+        !batchInsertOnly && cdfAppendAllowed && wrapperResets.isEmpty && meta.lastVersion >= 0L
+      ) {
+        val batch = cdfChangeBatches.head
+        val signed = profile.timeStep("projection_cdf_analysis") {
+          NetProjection.signedChanges(
+            spark,
+            signedPlan,
+            batch.baseTable,
+            meta.location,
+            changedRows(batch.baseTable)
+          )
+        }
+        if (signed.nonEmpty)
+          return applyBoundedCdf(cdfChangeBatches, "projection_cdf_net") {
+            def snapshot = for {
+              input <- resolvedCdf.get(batch.baseTable)
+              if input.version == batch.endVersionInclusive
+              rows = LockedDeltaScan.bind(input)
+              if rows ne input.rows
+              current <- Try(
+                AppendOnlyProjection.projectCdfAppends(spark, signedPlan, batch.baseTable, rows)
+              ).toOption.flatten
+            } yield {
+              profile.appendStep("signed_projection_snapshot", "", 0L)
+              current
+            }
+            CompactCdfWrite.priorState(signed.get, meta, provenTerminal) match {
+              case Some(old) =>
+                profile.timeStep("terminal_projection_fold") {
+                  val next = NetProjection.replacement(old, signed.get, recordSmallGroup)
+                  CompactCdfWrite.publishTerminal(next, meta, profile)
+                }
+              case None =>
+                NetProjection.write(
+                  NetProjection.consolidateChanges(signed.get, recordSmallGroup),
+                  sqlIdent(name),
+                  meta.location,
+                  meta.lastVersion,
+                  snapshot
+                ) { (keys, size) =>
+                  if (size > MaxHashedRepairKeys) None
+                  else
+                    hashedKeyPredicate(keys).map { filter =>
+                      profile.appendStep("signed_projection_replace", "", 0L)
+                      filter
+                    }
+                }
+            }
+          }
       }
 
       // The preserved key can be a hidden column or an unchanged fact column

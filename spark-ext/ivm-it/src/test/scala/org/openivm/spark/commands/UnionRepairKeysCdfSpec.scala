@@ -8,6 +8,7 @@ class UnionRepairKeysCdfSpec extends IvmParitySpecBase("union-repair-keys") with
 
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.ProfileRefreshKey                               -> "true",
+    AppendOnlyProjection.EnabledKey                             -> "true",
     "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"
   )
   private def changesSince(view: String, version: Long) =
