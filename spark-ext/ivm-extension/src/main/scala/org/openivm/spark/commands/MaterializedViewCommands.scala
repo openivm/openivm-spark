@@ -2245,6 +2245,61 @@ private[commands] object MvCommandHelper {
     parts.map(p => s"`${p.replace("`", "``")}`").mkString(".")
   }
 
+  /** Recognize the complete native suffix-result lifecycle, not just a result-shaped INSERT. */
+  def singleReaderRunningWindowCache(
+      statements: Seq[String],
+      boundsOrdinal: Int,
+      resultName: String,
+      target: TableIdentifier,
+      viewDeltaPath: String,
+      cdfSkips: Int => Boolean
+  ): Option[Int] = {
+    import SparkRefreshRewriter.{RunningWindowSuffixMarker, stripExecutionMarker}
+    import java.util.regex.Pattern.quote
+
+    val quotedResult                         = sqlIdent(TableIdentifier(resultName))
+    val resultRef                            = s"(?:${quote(resultName)}|${quote(quotedResult)})"
+    val resultKey                            = resultName.toLowerCase(java.util.Locale.ROOT)
+    def mentionsResult(sql: String): Boolean = sql.toLowerCase(java.util.Locale.ROOT).contains(resultKey)
+
+    val tag = s"$RunningWindowSuffixMarker\n"
+    def suffixSql(stmt: String): Option[String] =
+      (if (stmt.startsWith(tag)) Some(stmt.substring(tag.length).trim) else None)
+        .filter(sql => stripExecutionMarker(sql) == sql)
+
+    // All mentions must belong to this one contiguous lifecycle. The create
+    // body must not itself use the result, and cleanup must not be branch-tagged.
+    val references = statements.iterator.zipWithIndex.filter { case (stmt, _) => mentionsResult(stmt) }.toList
+    references match {
+      case (create, c) :: (cache, k) :: (append, a) :: (cascade, s) :: (drop, d) :: Nil
+          if c > boundsOrdinal && k == c + 1 && a == k + 1 && s == a + 1 && d == s + 1 &&
+            suffixSql(cache).contains(s"CACHE TABLE $quotedResult") && drop == s"DROP VIEW IF EXISTS $quotedResult" &&
+            !cdfSkips(c) && !cdfSkips(k) && !cdfSkips(a) && cdfSkips(s) && !cdfSkips(d) =>
+        val createView = s"(?s)CREATE OR REPLACE TEMPORARY VIEW $resultRef AS\\s+(.+)".r
+        val column     = "(?:[A-Za-z0-9_]+|`(?:[^`]|``)+`)"
+        val columns    = s"(?:\\s*\\(\\s*$column(?:\\s*,\\s*$column)*\\s*\\))?"
+        val appendHead = "(?i:INSERT\\s+INTO)\\s+"
+        val select     = "\\s+(?i:SELECT)\\s+\\*"
+        val fromResult = s"\\s+(?i:FROM)\\s+$resultRef"
+        val targetSql  = s"$appendHead${quote(sqlIdent(target))}$columns$select$fromResult"
+        val signedPath = quote(s"delta.`${viewDeltaPath.replace("`", "``")}`")
+        // Spark's normalized SQL can use current_timestamp(); the rewriter
+        // also emits CURRENT_TIMESTAMP. Fold keywords, never identifiers.
+        val signedCols = ",\\s*(?i:CAST)\\(1\\s+(?i:AS\\s+INTEGER)\\),\\s*(?i:CURRENT_TIMESTAMP)(?:\\(\\))?"
+        val cascadeSql = s"$appendHead$signedPath$select$signedCols$fromResult"
+        val knownCreate = suffixSql(create).exists {
+          case createView(body) => !mentionsResult(body)
+          case _                => false
+        }
+        if (
+          knownCreate && suffixSql(append).exists(_.matches(targetSql)) &&
+          suffixSql(cascade).exists(_.matches(cascadeSql))
+        ) Some(k)
+        else None
+      case _ => None
+    }
+  }
+
   /** Snapshot-pin fields for an `[openivm-mv]` classification line, in one
     * place so CREATE and REFRESH report the contract identically.
     *
@@ -10654,7 +10709,8 @@ case class RefreshMaterializedViewCommand(
               // Preserve its target writes and snapshot ordering together rather
               // than applying a whole-partition shortcut to either branch.
               var runningState             = Option.empty[RunningWindowStateCache.State]
-              val cacheResultSql           = s"CACHE TABLE `openivm_run_result_${name.table}`"
+              val resultName               = s"openivm_run_result_${name.table}"
+              val cacheResultSql           = s"CACHE TABLE `$resultName`"
               val targetCdfSuppliesCascade = !propagation.requiresDmlInterception && propagation.requiresMvCdf
               val cascadeAppend =
                 ("(?is)^\\s*INSERT\\s+INTO\\s+delta\\.`" +
@@ -10665,7 +10721,7 @@ case class RefreshMaterializedViewCommand(
                 // count-only action when that aggregate is already required.
                 val sqlForExec =
                   if (sql == cacheResultSql && runningState.nonEmpty)
-                    s"CACHE LAZY TABLE `openivm_run_result_${name.table}`"
+                    s"CACHE LAZY TABLE `$resultName`"
                   else sql
                 if (
                   SparkRefreshRewriter.isMergeStatement(sql) ||
@@ -10712,19 +10768,38 @@ case class RefreshMaterializedViewCommand(
               val hasSuffix   = branches.getInt(0) != 0
               val hasFallback = branches.getInt(1) != 0
               if (hasFallback) runningState = None
-              indexed.drop(boundsIdx + 1).foreach { case (stmt, idx) =>
-                val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
-                // CDF consumers read the target's committed changes; only
-                // intercept consumers need the separate fallback/suffix copy.
-                // Match its exact destination so the real target append stays.
-                val skipCdfCascade = targetCdfSuppliesCascade && (
+              // Use the same dispatch decision for the proof and execution:
+              // CDF reads the target's commits, not the signed cascade copy.
+              def skipCdfCascade(stmt: String, sql: String): Boolean =
+                targetCdfSuppliesCascade && (
                   (stmt.contains(SparkRefreshRewriter.RunningWindowFallbackMarker) &&
                     SparkRefreshRewriter.extractViewDeltaCtasBody(sql, viewDeltaPath).isDefined) ||
                     (stmt.contains(SparkRefreshRewriter.RunningWindowSuffixMarker) &&
                       cascadeAppend.findFirstIn(sql).isDefined)
                 )
-                if (skipCdfCascade) {
+              val elideCacheAt =
+                if (
+                  rewritten.hasRunningWindowProgram && hasSuffix && hasFallback &&
+                  targetCdfSuppliesCascade && runningState.isEmpty
+                )
+                  singleReaderRunningWindowCache(
+                    rewritten.statements,
+                    boundsIdx,
+                    resultName,
+                    mergeTargetId,
+                    viewDeltaPath,
+                    idx => {
+                      val stmt = rewritten.statements(idx)
+                      skipCdfCascade(stmt, SparkRefreshRewriter.stripExecutionMarker(stmt))
+                    }
+                  )
+                else None
+              indexed.drop(boundsIdx + 1).foreach { case (stmt, idx) =>
+                val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
+                if (skipCdfCascade(stmt, sql)) {
                   logSkippedStmt(idx, "window_target_cdf_cascade_skipped")
+                } else if (elideCacheAt.contains(idx) && runningState.isEmpty) {
+                  logSkippedStmt(idx, "window_running_single_reader_cache_skipped")
                 } else if (!hasSuffix && stmt.contains(SparkRefreshRewriter.RunningWindowSuffixMarker)) {
                   logSkippedStmt(idx, "window_running_empty_suffix_skipped")
                 } else if (!hasFallback && stmt.contains(SparkRefreshRewriter.RunningWindowFallbackMarker)) {
@@ -11697,7 +11772,11 @@ case class RefreshMaterializedViewCommand(
 
               def activateMaterializedWindowKeys(shape: WindowCascadeMergeShape, stmtIdx: Int): Unit = {
                 MvCommandHelper.pinTempViewPlan(spark, shape.affectedViewName)
-                executeSqlAt(s"CACHE TABLE ${quoteCol(shape.affectedViewName)}", stmtIdx)
+                val deferKeyCache =
+                  FeatureGate.windowSinglePassReplaceEnabled(spark) &&
+                    !propagation.requiresDmlInterception && propagation.requiresMvCdf
+                val cache = if (deferKeyCache) "CACHE LAZY TABLE" else "CACHE TABLE"
+                executeSqlAt(s"$cache ${quoteCol(shape.affectedViewName)}", stmtIdx)
                 materializedWindowAffectedView = Some(shape.affectedViewName)
                 windowSinglePassPlan =
                   if (FeatureGate.windowSinglePassReplaceEnabled(spark))
