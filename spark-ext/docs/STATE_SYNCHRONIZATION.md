@@ -25,6 +25,11 @@ Each generation uses one data-object upload regardless of file count.
 No synchronous request succeeds before upload/close, validation and atomic
 commit publication.
 
+Packing samples full 64 KiB blocks as it reads them. When a sample saves less
+than 2%, the writer uses level-zero DEFLATE for that block. This keeps ZIP CRC
+and SHA256 verification intact without a second read. Archives can be slightly
+larger, so captures near the size limit retain default compression throughout.
+
 The capture barrier coordinates threads within one driver JVM. Existing
 per-database multi-process locking remains in force, but the barrier does not
 provide an atomic cross-process cut or order publishers in different processes.
