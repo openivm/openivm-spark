@@ -38,6 +38,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LogicalPlan,
   MergeIntoTable,
   Offset,
+  Project,
   Sort,
   SubqueryAlias,
   Tail,
@@ -6496,18 +6497,25 @@ case class RefreshMaterializedViewCommand(
         spark.sparkContext.getConf.getBoolean(AppendOnlyProjection.CdfUnionEnabledKey, false) &&
         AppendOnlyProjection.hasUnionAll(meta.querySql) && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql)
       lazy val collectUnion = canBindCdf && !forcedFull && changeFeedSources.size > 1 && appendUnion
-      lazy val joinQuery =
+      lazy val scopeQuery =
         evidenceQuery.orElse(lockedDefinition).getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
       lazy val joinedGroup = meta.refreshType == RefreshTypeCode.GroupRecompute && meta.queryHasJoin &&
-        WindowPartitionKeys.joinedGroup(joinQuery)
+        WindowPartitionKeys.joinedGroup(scopeQuery)
+      // A projection between DISTINCT and UNION can make each native change probe
+      // include all the other arms. Leave direct UNION DISTINCT on its existing path.
+      lazy val distinctUnion = meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
+        !meta.usesBackingDataTable &&
+        AppendOnlyProjection
+          .distinctUnionInput(InlineCTE(alwaysInline = true)(scopeQuery))
+          .exists(_.isInstanceOf[Project])
       lazy val nullableInputs =
         if (meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin)
-          LeftJoinAffectedKeys.nullableKeyWidths(spark, joinQuery, meta.sourceTables)
+          LeftJoinAffectedKeys.nullableKeyWidths(spark, scopeQuery, meta.sourceTables)
         else Map.empty[String, Int]
       val requireCommittedCut = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty &&
         executionSnapshotPinsByQualified.isEmpty &&
-        (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || nullableInputs.nonEmpty)
+        (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || distinctUnion || nullableInputs.nonEmpty)
       val unionLogs = Map.newBuilder[String, DeltaLog]
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
@@ -7413,7 +7421,7 @@ case class RefreshMaterializedViewCommand(
             if (classifierFailedSources.contains(source)) None else Some("source_replaced")
           }
         }
-        lazy val needsOverwrite = !clocked && (joinedGroup || nullableInputs.nonEmpty ||
+        lazy val needsOverwrite = !clocked && (joinedGroup || distinctUnion || nullableInputs.nonEmpty ||
           (meta.refreshType == RefreshTypeCode.WindowPartition && WindowPartitionKeys.partitioned(originalAnalyzed)))
 
         if (
@@ -8654,8 +8662,9 @@ case class RefreshMaterializedViewCommand(
       val partitionedWindow = meta.refreshType == RefreshTypeCode.WindowPartition
       val strictCdf = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         propagation.requiresMvCdf && !propagation.requiresDmlInterception
-      lazy val strictWindow = partitionedWindow && strictCdf && WindowPartitionKeys.partitioned(signedPlan)
-      lazy val strictGroup  = strictCdf && joinedGroup
+      lazy val strictWindow        = partitionedWindow && strictCdf && WindowPartitionKeys.partitioned(signedPlan)
+      lazy val strictGroup         = strictCdf && joinedGroup
+      lazy val strictDistinctUnion = requireCommittedCut && distinctUnion
       lazy val batchTouchesOuterNullableSource = nullableInputs.nonEmpty && changeBatches.exists { batch =>
         nullableInputs.contains(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
       }
@@ -8685,7 +8694,7 @@ case class RefreshMaterializedViewCommand(
               .getOrElse(signedPlan)
           else signedPlan
         val reason =
-          if (strictGroup) "group_recompute_keys"
+          if (strictGroup || strictDistinctUnion) "group_recompute_keys"
           else if (strictLookup) "left_join_affected_keys"
           else WindowPartitionKeys.Step
         try
@@ -8729,6 +8738,11 @@ case class RefreshMaterializedViewCommand(
             emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
             throw e
         }
+      }
+
+      if (strictDistinctUnion) {
+        val feeds = changedInputs.keysIterator.map(s => s -> changedRows(s)).toMap
+        return applyScopedKeys(sqlIdent(name), feeds)
       }
 
       // A rank or grouped lookup may read a direct fact alongside locked MVs.

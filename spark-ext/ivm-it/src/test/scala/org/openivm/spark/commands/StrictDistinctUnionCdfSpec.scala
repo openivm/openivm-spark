@@ -1,0 +1,202 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerTaskEnd}
+import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
+import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaTableVersion, FeatureGate, MvCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.collection.mutable
+
+class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-union") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  private val hash                                           = "0123456789abcdef0123456789abcdef"
+  private val strict =
+    s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT"
+  private def guarded(view: String) =
+    sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  // Correlate task updates with the outer DISTINCT and the joins feeding its partial aggregates.
+  // A filter above DISTINCT or a sparse MERGE alone does not bound the defining calculation.
+  private def check(view: String, query: String, keys: Long, owners: Long, deletes: Long, inserts: Long): Unit = {
+    val version = mvDataVersion(view)
+    val groups  = mutable.Set.empty[Long]
+    val inputs  = mutable.Set.empty[Long]
+    val rows    = mutable.Map.empty[Long, Long].withDefaultValue(0L)
+    val listener = new SparkListener {
+      def output(p: SparkPlanInfo): Option[Long] =
+        p.metrics.find(_.name == "number of output rows").map(_.accumulatorId)
+      def beforeDistinct(p: SparkPlanInfo): Unit = {
+        if (p.nodeName.endsWith("Join")) inputs ++= output(p)
+        else if (!p.nodeName.endsWith("Aggregate") && (p.children.size == 1 || p.nodeName == "Union"))
+          p.children.foreach(beforeDistinct)
+      }
+      def visit(p: SparkPlanInfo, nested: Boolean = false): Unit = {
+        val aggregate = p.nodeName.endsWith("Aggregate")
+        if (aggregate && p.simpleString.contains("functions=[]")) {
+          if (!nested) groups ++= output(p)
+          p.children.foreach(beforeDistinct)
+        }
+        p.children.foreach(visit(_, nested || aggregate))
+      }
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case s: SparkListenerSQLExecutionStart          => visit(s.sparkPlanInfo)
+        case s: SparkListenerSQLAdaptiveExecutionUpdate => visit(s.sparkPlanInfo)
+        case _                                          => ()
+      }
+      override def onTaskEnd(e: SparkListenerTaskEnd): Unit =
+        if (e.taskInfo.successful)
+          e.taskInfo.accumulables.foreach { a =>
+            if (a.name.contains("number of output rows")) a.update.foreach(n => rows(a.id) += n.toString.toLong)
+          }
+    }
+    val sc = spark.sparkContext
+    OpenIvmCostCountBus.drain(sc)
+    sc.addSparkListener(listener)
+    val receipt =
+      try {
+        val row = guarded(view)
+        OpenIvmCostCountBus.drain(sc)
+        row
+      } finally sc.removeSparkListener(listener)
+    assertMvCorrect(view, query)
+    val after = mvDataVersion(view)
+    val changes =
+      if (after == version) Map.empty[String, Long]
+      else
+        spark.read
+          .format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", version + 1)
+          .load(mvDataLocation(view))
+          .groupBy("_change_type")
+          .count()
+          .collect()
+          .map(r => r.getString(0) -> r.getLong(1))
+          .toMap
+    val output  = groups.toVector.flatMap(rows.get)
+    val reached = inputs.toVector.map(rows)
+    withClue(s"DISTINCT output=$output, input=$reached, CDF=$changes: ") {
+      receipt.getAs[String]("outcome") shouldBe "incremental_executed"
+      output should not be empty
+      output.max shouldBe keys
+      reached should not be empty
+      reached.sum shouldBe owners
+      changes shouldBe Map("delete" -> deletes, "insert" -> inserts).filter(_._2 != 0)
+      after shouldBe version + (if (deletes + inserts == 0) 0 else 1)
+    }
+  }
+
+  it("scopes derived DISTINCT tuples to changes in the independent arm, the reused input or both") {
+    Seq("sdu_parcels", "sdu_crates").foreach { t =>
+      sql(s"CREATE TABLE ${t}_raw (i INT,code STRING,alt STRING,units BIGINT,title STRING,shade STRING) USING DELTA")
+      sql(s"""INSERT INTO ${t}_raw SELECT i,CONCAT('p',i),CONCAT('q',i),i*10,CONCAT('t',i),
+        | IF(i=3,NULL,'red') FROM (SELECT id % 7 AS i FROM range(8))""".stripMargin)
+      sql(s"CREATE MATERIALIZED VIEW $t $strict AS SELECT * FROM ${t}_raw")
+    }
+    val view = "sdu_labels"
+    val query = """WITH lanes AS (
+      | SELECT 'front' AS lane,code AS item,title,'box' AS kind,shade,
+      | CAST(units AS INT) AS qty,CAST(units / 10 AS INT) AS packs,'none' AS note
+      | FROM sdu_parcels WHERE code IS NOT NULL
+      | UNION ALL
+      | SELECT 'back','-','fixed','bin','-',CAST(units AS INT),CAST(NULL AS INT),alt FROM sdu_parcels WHERE alt IS NOT NULL
+      | UNION ALL
+      | SELECT 'side',code,title,'box',shade,CAST(units AS INT),CAST(units / 10 AS INT),'none'
+      | FROM sdu_crates WHERE code IS NOT NULL
+      |), labels AS (
+      |SELECT DISTINCT lane,item,title,kind,shade,qty,packs,note,
+      | CASE WHEN lane='back' THEN CONCAT_WS(':',note,COALESCE(CAST(qty AS STRING),'?'))
+      | ELSE CONCAT_WS(':',COALESCE(title,'?'),COALESCE(shade,'?'),CAST(qty AS STRING)) END AS caption
+      |FROM lanes)
+      |SELECT * FROM labels""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    meta.refreshTypeName shouldBe "GROUP_RECOMPUTE"
+    assertMvCorrect(view, query)
+    val copy = """SELECT lane,item,title,qty,caption FROM sdu_labels WHERE lane='side'
+                 |UNION ALL SELECT lane,item,title,qty,caption FROM sdu_labels WHERE lane<>'side'""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sdu_copy $strict AS $copy")
+
+    sql("UPDATE sdu_crates_raw SET title='edited' WHERE i=3")
+    refreshMv("sdu_crates")
+    check(view, query, keys = 2, owners = 1, deletes = 1, inserts = 1)
+    refreshMv("sdu_copy")
+    assertMvCorrect("sdu_copy", copy)
+
+    sql("UPDATE sdu_parcels_raw SET units=units+1 WHERE i=2")
+    refreshMv("sdu_parcels")
+    check(view, query, keys = 4, owners = 2, deletes = 2, inserts = 2)
+
+    sql("UPDATE sdu_parcels_raw SET units=units+10,code=NULL WHERE i=1")
+    sql("UPDATE sdu_crates_raw SET title=NULL WHERE i=4")
+    refreshMv("sdu_parcels")
+    refreshMv("sdu_crates")
+    check(view, query, keys = 5, owners = 2, deletes = 3, inserts = 2)
+    refreshMv("sdu_copy")
+    assertMvCorrect("sdu_copy", copy)
+
+    sql("UPDATE sdu_crates_raw SET i=33 WHERE i=3")
+    refreshMv("sdu_crates")
+    check(view, query, keys = 1, owners = 1, deletes = 0, inserts = 0)
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+  }
+
+  it("keeps a nullable tuple owned by an unchanged arm until its last copy disappears") {
+    sql("CREATE TABLE sdu_first (code STRING,qty INT) USING DELTA")
+    sql("CREATE TABLE sdu_second (code STRING,qty BIGINT) USING DELTA")
+    sql("INSERT INTO sdu_first VALUES ('blue',1)")
+    sql("INSERT INTO sdu_second VALUES ('BLUE',NULL),('red',2)")
+    val query = """WITH u AS (SELECT * FROM sdu_first UNION ALL SELECT * FROM sdu_second),
+                  |d AS (SELECT DISTINCT LOWER(code) AS item,qty FROM u) SELECT * FROM d""".stripMargin
+    val view = "sdu_shared"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    sql("INSERT INTO sdu_first VALUES ('blue',NULL)")
+    check(view, query, keys = 1, owners = 2, deletes = 0, inserts = 0)
+    sql("DELETE FROM sdu_first WHERE qty IS NULL")
+    check(view, query, keys = 1, owners = 1, deletes = 0, inserts = 0)
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+    sql("DELETE FROM sdu_second WHERE qty IS NULL")
+    check(view, query, keys = 1, owners = 0, deletes = 1, inserts = 0)
+  }
+
+  it("does not mistake an advanced secondary cursor for an unchanged arm") {
+    sql("CREATE TABLE sdu_offset (k STRING) USING DELTA")
+    sql("INSERT INTO sdu_offset VALUES ('red')")
+    val query = """WITH u AS (SELECT k FROM sdu_offset UNION ALL SELECT UPPER(k) AS k FROM sdu_offset),
+                  |d AS (SELECT DISTINCT TRIM(k) AS item FROM u) SELECT * FROM d""".stripMargin
+    val view = "sdu_guard"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    val id     = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val meta   = MvCatalog.lookup(spark, id).get
+    val source = meta.sourceTables.head
+    sql("INSERT INTO sdu_offset VALUES ('green')")
+    CdfWatermarkCatalog.put(spark, view, source, DeltaTableVersion.requireLatest(spark, source))
+    val version = mvDataVersion(view)
+    intercept[IllegalStateException](guarded(view)).getMessage should include("watermark")
+    mvDataVersion(view) shouldBe version
+    MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe meta.changeWatermarks
+  }
+
+  it("permits opt-in repair only after a proved overwrite, not a gap in a UNION feed") {
+    sql("CREATE TABLE sdu_changes (k STRING) USING DELTA")
+    sql("INSERT INTO sdu_changes VALUES ('blue')")
+    val query = """WITH u AS (SELECT k FROM sdu_changes UNION ALL SELECT UPPER(k) AS k FROM sdu_changes),
+                  |d AS (SELECT DISTINCT TRIM(k) AS item FROM u) SELECT * FROM d""".stripMargin
+    val view = "sdu_repair"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
+    try {
+      sql("INSERT OVERWRITE TABLE sdu_changes VALUES ('yellow')")
+      guarded(view).getAs[String]("reason") shouldBe "strict_repair:source_replaced"
+      assertMvCorrect(view, query)
+      val version = mvDataVersion(view)
+      sql("ALTER TABLE sdu_changes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+      sql("UPDATE sdu_changes SET k='red'")
+      sql("ALTER TABLE sdu_changes SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+      intercept[IllegalStateException](guarded(view)).getMessage should include("INCREMENTAL STRICT")
+      mvDataVersion(view) shouldBe version
+    } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
+  }
+}

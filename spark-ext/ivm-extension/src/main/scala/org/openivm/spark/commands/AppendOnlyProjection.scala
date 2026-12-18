@@ -223,6 +223,9 @@ private[commands] object AppendOnlyProjection {
     case leaf                                         => WindowRefreshSources.identifier(leaf).isDefined
   }
 
+  def distinctUnionInput(plan: LogicalPlan): Option[LogicalPlan] =
+    distinctInput(plan).filter(child => child.exists(_.isInstanceOf[Union]) && rowLocalUnion(child))
+
   def appendAggregate(query: LogicalPlan): Boolean =
     InlineCTE(alwaysInline = true)(query) match {
       case group: Aggregate if group.groupingExpressions.nonEmpty =>
@@ -248,7 +251,7 @@ private[commands] object AppendOnlyProjection {
       parser.parseMultipartIdentifier(source) -> StagingDeltaView.deltaViewName(source)
     }.toMap
 
-    val supported = distinctInput(analyzed).exists(child => child.exists(_.isInstanceOf[Union]) && rowLocalUnion(child))
+    val supported = distinctUnionInput(analyzed).isDefined
     val reserved  = Set("openivm_multiplicity", "openivm_timestamp")
     if (
       !supported || visible.isEmpty || visible.distinct != visible ||
