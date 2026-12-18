@@ -489,6 +489,11 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     Keyed(frozen, timeZone, today, boundaries, projected, grid, flag, ordinal, extrema)
   }.toOption
 
+  def projectsClock(plan: Plan): Boolean = plan match {
+    case p: Keyed => p.projected.nonEmpty
+    case _        => false
+  }
+
   def dateLookups(plan: Plan): Boolean = plan match {
     case p: Keyed => p.dateLookups
     case _        => false

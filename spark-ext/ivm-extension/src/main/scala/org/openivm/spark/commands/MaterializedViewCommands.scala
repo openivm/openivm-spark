@@ -4702,8 +4702,11 @@ case class CreateMaterializedViewCommand(
                     groupedInitial.foreach(_.verifySources(spark))
                     val dataWriteT0 = System.nanoTime()
                     val observer    = CreateLoadShape.observe(spark, profile.isActive)
+                    // ForwardedClock requires a single version advance. Compact projected clocks
+                    // at CREATE so the first tick need not compact the initial files too.
                     val deferCompaction =
-                      !gridInitialLoad && CreateLoadCompaction.applies(spark, dataTableProps, layoutClause)
+                      !gridInitialLoad && !clocked.exists(p => CalendarKeyed.projectsClock(p.plan)) &&
+                        CreateLoadCompaction.applies(spark, dataTableProps, layoutClause)
                     def writeData(): DataFrame = {
                       declareSchema.foreach { ddl =>
                         spark.sql(ddl)
