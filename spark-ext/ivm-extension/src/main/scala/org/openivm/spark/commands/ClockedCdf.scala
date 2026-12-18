@@ -305,6 +305,15 @@ private[commands] object ClockedCdf {
     }
   }
 
+  /** Whether the query reads the clock. Without it only static keyed plans are
+    * admitted, so the view changes only through its sources.
+    */
+  def timed(analyzed: LogicalPlan): Boolean =
+    analyzed.exists(_.expressions.exists(_.exists {
+      case _: CurrentTimestamp | _: CurrentDate => true
+      case _                                    => false
+    }))
+
   def admit(
       spark: SparkSession,
       policy: RefreshPolicy,
@@ -329,10 +338,7 @@ private[commands] object ClockedCdf {
       sourceLocal: Boolean = false
   ): Option[Program] = {
     if (sources.isEmpty) return None
-    val timed = analyzed.exists(_.expressions.exists(_.exists {
-      case _: CurrentTimestamp | _: CurrentDate => true
-      case _                                    => false
-    }))
+    val timed = ClockedCdf.timed(analyzed)
     // A strict keyed plan can reuse the same pinned source and target checks.
     // These plans need no work on a clock tick without a source commit.
     val now = instant.truncatedTo(ChronoUnit.MICROS)

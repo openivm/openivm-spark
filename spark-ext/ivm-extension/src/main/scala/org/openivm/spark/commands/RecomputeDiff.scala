@@ -24,7 +24,7 @@ import org.apache.spark.sql.types.{DoubleType, FloatType, StructType}
 private[commands] object RecomputeDiff {
 
   /** Milliseconds of the CREATE's data write, stored with the view's metadata. */
-  val LoadMsProperty = "openivm.create.loadMs"
+  val LoadMsProperty = "_ivm_create_load_ms"
 
   /** Optimizer and physical planning of the compiled delta SQL relative to its analysis:
     * 4.0-5.1 times on the IVM-DS SF100 star views (ivm-bench run 49993776405), 6 times
@@ -47,10 +47,31 @@ private[commands] object RecomputeDiff {
     * compile and run of the program, with the number of changed sources it covered:
     * `<ms>@<sources>`. One delta term per changed source reads the other sources whole.
     */
-  val ProgramMsProperty = "openivm.refresh.programMs"
+  val ProgramMsProperty = "_ivm_refresh_program_ms"
 
   /** Milliseconds of the last recompute and diff write. */
-  val RecomputeMsProperty = "openivm.refresh.recomputeDiffMs"
+  val RecomputeMsProperty = "_ivm_refresh_recompute_diff_ms"
+
+  /** Names that earlier builds stored outside the internal `_ivm` namespace. */
+  private val InterimNames = Map(
+    LoadMsProperty      -> "openivm.create.loadMs",
+    ProgramMsProperty   -> "openivm.refresh.programMs",
+    RecomputeMsProperty -> "openivm.refresh.recomputeDiffMs"
+  )
+
+  /** A recorded cost, read under its interim name for views created by earlier builds. */
+  def recorded(properties: Map[String, String], key: String): Option[String] =
+    properties.get(key).orElse(InterimNames.get(key).flatMap(properties.get))
+
+  /** Stored properties without interim cost records. Only a view that predates the internal
+    * names wrote them; once it records the internal name, an interim key is the user's own.
+    */
+  def withoutInterimCosts(stored: Map[String, String], requested: Set[String]): Map[String, String] =
+    stored.filterNot { case (key, _) =>
+      !requested.contains(key) && InterimNames.exists { case (internal, interim) =>
+        key == interim && !stored.contains(internal)
+      }
+    }
 
   /** Before anything is measured a recompute and diff writes the view's rows and
     * reads them back: twice the load (14.7 s against a 6.5 s load for
@@ -61,7 +82,7 @@ private[commands] object RecomputeDiff {
   def programCost(ms: Long, sources: Int): String = s"$ms@$sources"
 
   private def long(properties: Map[String, String], key: String): Option[Long] =
-    properties.get(key).flatMap(v => scala.util.Try(v.toLong).toOption).filter(_ >= 0L)
+    recorded(properties, key).flatMap(v => scala.util.Try(v.toLong).toOption).filter(_ >= 0L)
 
   /** Whether the recorded costs make the recompute cheaper than the program for
     * `changedSources` changed sources, without compiling the program. Each choice
@@ -70,8 +91,8 @@ private[commands] object RecomputeDiff {
     */
   def measuredChoice(properties: Map[String, String], changedSources: Int): Option[(Long, Long)] =
     for {
-      recorded <- properties.get(ProgramMsProperty)
-      parts = recorded.split('@')
+      program <- recorded(properties, ProgramMsProperty)
+      parts = program.split('@')
       if parts.length == 2
       programMs     <- scala.util.Try(parts(0).toLong).toOption
       programInputs <- scala.util.Try(parts(1).toInt).toOption.filter(_ > 0)

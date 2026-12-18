@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.MvCatalog
+import org.openivm.spark.common.{MvCatalog, RefreshPolicy}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** IVM-DS's wide LEFT JOIN star views: every source changes in every batch, so
@@ -164,5 +164,45 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     refreshMv("star_kept")
     assertMvCorrect("star_kept", query("k", "_raw"))
     steps("star_kept") should not contain "recompute_diff"
+  }
+
+  it("restates a view with costs recorded under interim names in place and still reads them") {
+    sql("CREATE TABLE interim_src(k INT, v INT) USING DELTA")
+    sql("INSERT INTO interim_src VALUES (1, 4), (2, 9)")
+    val body                    = "SELECT k, SUM(v) AS total FROM interim_src GROUP BY k"
+    def create(clauses: String) = sql(s"CREATE OR REPLACE MATERIALIZED VIEW interim_costs $clauses AS $body")
+    def stored                  = MvCatalog.lookup(spark, id("interim_costs")).getOrElse(fail("Missing interim_costs"))
+    create("TBLPROPERTIES ('team' = 'a')")
+    val costs = Seq(RecomputeDiff.LoadMsProperty, RecomputeDiff.ProgramMsProperty, RecomputeDiff.RecomputeMsProperty)
+    val interim = Map(
+      "openivm.create.loadMs"           -> "1000",
+      "openivm.refresh.programMs"       -> "50000@1",
+      "openivm.refresh.recomputeDiffMs" -> "20"
+    )
+    MvCatalog.upsert(spark, stored.copy(properties = stored.properties -- costs ++ interim))
+    RecomputeDiff.measuredChoice(stored.properties, changedSources = 1) shouldBe Some(50000L -> 20L)
+
+    val before = stored
+    create("TBLPROPERTIES ('team' = 'a')")
+    stored shouldBe before
+    create("TBLPROPERTIES ('team' = 'a') REFRESH POLICY FULL")
+    (stored.location, stored.refreshPolicy) shouldBe (before.location -> RefreshPolicy.Full)
+
+    // A statement that sets an interim name itself, or changes a user key, still redefines.
+    create("TBLPROPERTIES ('team' = 'a', 'openivm.create.loadMs' = '5') REFRESH POLICY FULL")
+    stored.location should not be before.location
+    stored.properties.get("openivm.create.loadMs") shouldBe Some("5")
+    val kept = stored.location
+    create("TBLPROPERTIES ('team' = 'b', 'openivm.create.loadMs' = '5') REFRESH POLICY FULL")
+    stored.location should not be kept
+    stored.properties.get("team") shouldBe Some("b")
+    // This view records its cost under the internal name, so dropping the user's key redefines it.
+    val owned = stored.location
+    create("TBLPROPERTIES ('team' = 'b') REFRESH POLICY FULL")
+    stored.location should not be owned
+    stored.properties.get("openivm.create.loadMs") shouldBe None
+    sql("INSERT INTO interim_src VALUES (1, 5), (3, 2)")
+    refreshMv("interim_costs")
+    assertMvCorrect("interim_costs", body)
   }
 }

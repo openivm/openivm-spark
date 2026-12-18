@@ -6952,11 +6952,15 @@ case class RefreshMaterializedViewCommand(
           (if (bindSnapshotFiles) None else lockedDefinition)
             .orElse(AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, lockedInputs))
             .getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
-      val canConsumeCdfWithoutWrite =
+      val sourcesOnlyConsume =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty &&
-          meta.refreshType != RefreshTypeCode.FullRefresh && !clocked &&
+          meta.refreshType != RefreshTypeCode.FullRefresh &&
           cdfChangeBatches.size == changeBatches.size &&
           cdfChangeBatches.nonEmpty
+      val canConsumeCdfWithoutWrite = sourcesOnlyConsume && !clocked
+      // A clocked program without a clock in its query changes only through its sources.
+      lazy val canConsumeNetZeroCdf =
+        sourcesOnlyConsume && (!clocked || !ClockedCdf.timed(spark.sql(meta.querySql).queryExecution.analyzed))
       val noWriteOutcome =
         if (checkedUnionAppends.nonEmpty) None // These bounded CDF ranges contain inserts.
         else if (
@@ -6969,7 +6973,7 @@ case class RefreshMaterializedViewCommand(
         // sources are identical to the snapshot this MV last consumed, so the MV is
         // unchanged and the refresh only has to consume the batches.
         else if (
-          canConsumeCdfWithoutWrite && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) &&
+          canConsumeNetZeroCdf && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) &&
           !propagation.requiresDmlInterception && cdfRebaselineReasons.isEmpty &&
           preparedSourceAdvance.isEmpty &&
           !cdfBatchVerdicts.values.exists(_ == BatchVerdict.InsertOnly) && {
@@ -6983,8 +6987,14 @@ case class RefreshMaterializedViewCommand(
                     meta.refreshType == RefreshTypeCode.WindowPartition &&
                     meta.sourceTables.size == 1 && meta.querySql.toLowerCase(java.util.Locale.ROOT).contains("distinct")
                   )
-                    Try(CdfNetChangeGrouping.windowColumns(spark, originalAnalyzed, meta.sourceTables.head))
-                      .getOrElse(Map.empty[String, Set[String]])
+                    // Lineage only: file-bound locked scans need not resolve back to the source.
+                    Try(
+                      CdfNetChangeGrouping.windowColumns(
+                        spark,
+                        spark.sql(meta.querySql).queryExecution.analyzed,
+                        meta.sourceTables.head
+                      )
+                    ).getOrElse(Map.empty[String, Set[String]])
                   else Map.empty[String, Set[String]]
                 cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches, observed)
               }
@@ -6999,6 +7009,14 @@ case class RefreshMaterializedViewCommand(
         enforcePinnedSourceIdentityGate(meta)
         consumeFrozenSourceDeltas()
         propagation.markConsumed(spark, viewNameStr, changeBatches)
+        // Clocked programs verify the watermarks stored with the view, not the
+        // consumption cursor, so persist the advance a net-zero skip makes.
+        if (clocked) {
+          val advanced = CdfChangePropagation.consumedVersions(changeBatches).map { case (source, version) =>
+            source -> ChangeWatermark.DeltaVersion(version)
+          }
+          MvCatalog.updateProperties(spark, name, meta.properties ++ MvMetadata.changeWatermarkProperties(advanced))
+        }
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
             s"outcome='$outcome'"
@@ -9725,7 +9743,9 @@ case class RefreshMaterializedViewCommand(
           lazy val recomputeDiff: Option[(DataFrame, StructType)] =
             if (recomputeDiffEligible)
               for {
-                loadMs     <- meta.properties.get(RecomputeDiff.LoadMsProperty).flatMap(ms => Try(ms.toLong).toOption)
+                loadMs <- RecomputeDiff
+                  .recorded(meta.properties, RecomputeDiff.LoadMsProperty)
+                  .flatMap(ms => Try(ms.toLong).toOption)
                 analysisMs <- analyzedDelta.map(_._2)
                 if RecomputeDiff.worthwhile(analysisMs, loadMs)
                 planned <- recomputeDiffPlan(s"analysis_ms=$analysisMs;load_ms=$loadMs")
@@ -11775,10 +11795,11 @@ case class RefreshMaterializedViewCommand(
                   !rewrittenSql.zipWithIndex.exists { case (sql, idx) =>
                     idx != windowCascadeCtasIdx && sql.contains(viewDeltaPath)
                   }
+              // Under DML interception a consumed cascade snapshot also proves a net-zero
+              // replacement, so it takes precedence over caching the new snapshot.
               def useCascadeFirstWindowPlan: Boolean =
                 windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) &&
                   propagation.requiresDmlInterception && !unconsumedWindowCascade &&
-                  !FeatureGate.windowSnapshotCacheEnabled(spark) &&
                   windowCascadeCtasIdx > windowInsertIdx &&
                   windowInsertIdx >= 0
               var deferredWindowTargetSql: Option[(Int, String)] = None

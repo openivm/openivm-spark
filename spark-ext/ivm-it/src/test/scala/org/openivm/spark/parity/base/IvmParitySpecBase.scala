@@ -259,7 +259,7 @@ object IvmParitySpecBase {
   ).map(name => s"spark.openivm.refresh.$name.enabled" -> "false").toMap
 
   /** `RecomputeDiff.LoadMsProperty`: a load this long never makes a recompute cheaper. */
-  private val LoadMsProperty = "openivm.create.loadMs"
+  private val LoadMsProperty = "_ivm_create_load_ms"
   private val PinnedLoadMs   = (Long.MaxValue / 8).toString
 
   def keepCompiledProgram(spark: SparkSession, view: String): Unit =
