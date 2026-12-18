@@ -12,6 +12,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 import scala.jdk.CollectionConverters._
 
 private[commands] object SliceReadFs {
+  private val sources           = Set("scan_history", "scan_probe", "scan_sparse", "scan_hints", "scan_labels")
   private val opened            = new java.util.concurrent.ConcurrentLinkedQueue[String]()
   def files(read: => Unit): Int = counts(read).size
   def counts(read: => Unit): Map[String, Int] = {
@@ -24,12 +25,7 @@ private[commands] object SliceReadFs {
 private[commands] final class SliceReadFs extends LocalFileSystem {
   override def open(path: Path, bufferSize: Int): FSDataInputStream = {
     val stream = super.open(path, bufferSize)
-    if (
-      path.getName
-        .endsWith(".parquet") && Set("scan_history", "scan_probe", "scan_sparse", "scan_hints", "scan_labels")(
-        path.getParent.getName
-      )
-    )
+    if (path.getName.endsWith(".parquet") && SliceReadFs.sources(path.getParent.getName))
       SliceReadFs.opened.add(path.getName)
     stream
   }

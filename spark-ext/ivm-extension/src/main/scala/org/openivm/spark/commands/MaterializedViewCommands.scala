@@ -12942,21 +12942,27 @@ case class RefreshMaterializedViewCommand(
     // A hash hides the key from Delta's min/max index. Replace the entire
     // predicate, not just the source side: a collision must never delete
     // a group that the restricted payload would not restore.
-    if (selective.isDefined) {
-      val fields = input.schema.fields
-      val supported = fields.length == 1 &&
-        Set[DataType](ByteType, ShortType, IntegerType, LongType, StringType, DateType)(fields.head.dataType)
-      val exact = if (supported) boundedKeyPredicate(input, fields, "", disjoint = true) else None
-      val reason =
-        if (!supported) "fallback=key_shape"
-        else if (exact.isEmpty) "fallback=literal_budget_or_encoding"
-        else "predicate=exact"
-      selective.get.appendStep("selective_delta_reads", reason, 0L)
-      if (exact.nonEmpty) return exact
+    val sampled = selective match {
+      case Some(profile) =>
+        val fields = input.schema.fields
+        val supported = fields.length == 1 &&
+          Set[DataType](ByteType, ShortType, IntegerType, LongType, StringType, DateType)(fields.head.dataType)
+        if (supported) {
+          val (rows, hashes) = sampleRepairKeys(input, fields, bucket)
+          val exact          = rows.flatMap(literalKeyPredicate(_, fields, "", disjoint = true))
+          val reason         = if (exact.isEmpty) "fallback=literal_budget_or_encoding" else "predicate=exact"
+          profile.appendStep("selective_delta_reads", reason, 0L)
+          if (exact.nonEmpty) return exact
+          hashes
+        } else {
+          profile.appendStep("selective_delta_reads", "fallback=key_shape", 0L)
+          None
+        }
+      case None => None
     }
-    val buckets = input.selectExpr(bucket)
-    val sample  = buckets.limit(limit + 1).collect()
-    val seen    = sample.map(_.getLong(0)).distinct
+    lazy val buckets = input.selectExpr(bucket)
+    val sample       = sampled.getOrElse(buckets.limit(limit + 1).collect().map(_.getLong(0)))
+    val seen         = sample.distinct
     val hashes =
       if (sample.length <= limit) seen
       else {
@@ -12989,12 +12995,53 @@ case class RefreshMaterializedViewCommand(
     }
   }
 
+  private def sampleRepairKeys(
+      input: DataFrame,
+      fields: Array[StructField],
+      bucket: String
+  ): (Option[Array[Row]], Option[Array[Long]]) = {
+    val probe        = input.selectExpr((boundedKeyColumns(fields) :+ bucket): _*).rdd
+    val hashIndex    = fields.length + 1
+    val literalLimit = WindowReplaceMaxLiteralKeys
+    val hashLimit    = MaxHashedRepairKeys + 1
+    // Only one partition can enforce both global caps without a shuffle.
+    // Discard the entire literal prefix on overflow, not just its last key.
+    if (probe.getNumPartitions == 1)
+      probe
+        .mapPartitions { rows =>
+          val prefix = Array.newBuilder[Row]
+          val hashes = rows
+            .take(hashLimit)
+            .zipWithIndex
+            .map { case (row, i) =>
+              if (i < literalLimit) prefix += row
+              row.getLong(hashIndex)
+            }
+            .toArray
+          val literals = if (hashes.length <= literalLimit) Some(prefix.result()) else None
+          Iterator.single(literals -> Some(hashes))
+        }
+        .first()
+    else {
+      // An incomplete prefix cannot supply the hash fallback.
+      val rows = probe.take(literalLimit + 1)
+      if (rows.length <= literalLimit) Some(rows) -> Some(rows.map(_.getLong(hashIndex)))
+      else None                                   -> None
+    }
+  }
+
   private def boundedKeyPredicate(
       keys: DataFrame,
       fields: Array[StructField],
       qualifier: String,
       disjoint: Boolean = false
   ): Option[String] = {
+    val limit = if (fields.isEmpty) 1 else WindowReplaceMaxLiteralKeys + 1
+    val rows  = keys.selectExpr(boundedKeyColumns(fields): _*).limit(limit).collect()
+    literalKeyPredicate(rows, fields, qualifier, disjoint)
+  }
+
+  private def boundedKeyColumns(fields: Array[StructField]): Seq[String] = {
     // Bound driver memory before collecting string keys, including a single
     // oversized value. Masked rows force the unpruned fallback, never a partial set.
     val stringFields = fields.filter(_.dataType.isInstanceOf[org.apache.spark.sql.types.StringType])
@@ -13017,8 +13064,15 @@ case class RefreshMaterializedViewCommand(
             else quoteCol(f.name)
           s"CASE WHEN $withinBudget THEN $value END"
         }
-    val limit = if (fields.isEmpty) 1 else WindowReplaceMaxLiteralKeys + 1
-    val rows  = keys.selectExpr((values :+ s"NOT ($withinBudget)"): _*).limit(limit).collect()
+    values :+ s"NOT ($withinBudget)"
+  }
+
+  private def literalKeyPredicate(
+      rows: Array[Row],
+      fields: Array[StructField],
+      qualifier: String,
+      disjoint: Boolean
+  ): Option[String] = {
     // Raw signed rows can cancel during consolidation. A false target
     // predicate makes a positive-only net batch avoid every target scan.
     if (rows.isEmpty) return Some("false")

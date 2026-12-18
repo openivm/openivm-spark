@@ -258,6 +258,10 @@ filters Spark can push to a pinned source can skip files. Missing statistics
 or overlapping ranges can leave every file in the scan. The refresh profile
 step `selective_delta_reads` reports the predicate choice, not a file count.
 Unsupported keys and over-budget probes retain the hash or relational repair.
+For a single Spark partition, the same probe can supply the fallback hashes
+without collecting more than 1,001 size-guarded keys. With multiple partitions,
+only a complete literal sample can supply hashes; an overflowing sample still
+requires a separate hash probe.
 
 ### File membership for ordered histories and keyed membership
 
