@@ -50,6 +50,21 @@ def runs(run: int, threads: int = 1) -> dict:
 
 
 class HistoryTests(unittest.TestCase):
+    def test_matching_pair_contributes_only_the_earlier_main_timings(self):
+        rows = runs(42)
+        for row in rows.values():
+            row.update(comparison_id="42.1", benchmark_commit_sha="c" * 40, renderer_commit_sha="d" * 40)
+        rows["main"].update(commit_sha="1" * 40, started_at=datetime(2026, 1, 3))
+        rows["pr"]["commit_sha"] = "2" * 40
+        report = dict(REPORT, history_cohort=cohort(runs(100)))
+        timings = {"main": {1: 1057.88, 2: 248.76}, "pr": {1: 1009.03, 2: 252.78}}
+        with patch("ivm_bench.services.history.paired_runs", return_value=({"ivmbench.comparison_id": "42.1"}, rows)), \
+                patch("ivm_bench.services.history.SnapshotAnalyzer.measurements", return_value=({}, timings)):
+            sample = _observation(None, Path("2" * 40 + ".parquet"), dict(run_id="42", run_attempt="1"),
+                                  PAIR, report, ModelInventory({}))
+        self.assertEqual(sample, dict(execution_id="42.1.main", commit_sha="1" * 40,
+                                     started_at="2026-01-03T00:00:00.000Z", b1_s=1057.88, b2_s=248.76))
+
     def test_legacy_pr_uses_measured_plan_not_workflow_name_and_still_checks_inputs(self):
         rows = runs(1, threads=4)
         config = canonical_json(dict(dbt_threads=4))
