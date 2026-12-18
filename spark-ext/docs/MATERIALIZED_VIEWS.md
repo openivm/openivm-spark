@@ -133,6 +133,13 @@ and VACUUM. The published result remains in Delta. Keep state sync enabled
 when moving between drivers. Changing the input policy requires a new
 definition, not an offset edit.
 
+When one input feeds independently filtered groups joined back by their
+shared owner with `LEFT JOIN`, `group_recompute_keys` uses both images of
+accepted changes to select owners **before** each aggregate. All competing
+rows for those owners participate, including retained rows for `MAX_BY`.
+One atomic `MERGE` replaces only groups whose output bags changed. This
+bounds aggregation and join work, not the number of source files scanned.
+
 The only full recomputation allowed for these subscriptions is a proved
 whole-source overwrite (including an empty one). The operation, scope and
 removed file set must agree. After validating every commit through the

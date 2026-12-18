@@ -443,7 +443,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     private def union(a: Option[LogicalPlan], b: Option[LogicalPlan]): Option[LogicalPlan] =
-      (a.toList ++ b).reduceOption((x, y) => Union(Seq(x, y)))
+      (a.toList ++ b).reduceOption { (x, y) =>
+        // Only the owner domain is a set. Never deduplicate the competing input rows.
+        if (cut.hasLogicalInputs && x.sameResult(y)) x else Union(Seq(x, y))
+      }
 
     // A non-null equality on an optionally exposed extremum can only match
     // one of the original values. Re-evaluate the complete groups afterwards.
@@ -599,7 +602,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         reason,
         () => {
           val feeds = input.batches.map(b => b.baseTable -> input.read(b)).toMap
-          prove(feeds.keySet == input.meta.sourceTables.toSet, "Incomplete grouped input coverage")
+          prove(
+            feeds.size == input.batches.size && feeds.keySet == input.meta.sourceTables.toSet,
+            "Incomplete grouped input coverage"
+          )
           val planner = new Planner(input.spark, frozen, input.pinned, input.before, feeds, refreshType)
           publish(planner, input.meta, input.target, None, input.profile) { (keys, rows, _) =>
             WindowActiveKeys.replaceKeys(input.target, keys, rows)
