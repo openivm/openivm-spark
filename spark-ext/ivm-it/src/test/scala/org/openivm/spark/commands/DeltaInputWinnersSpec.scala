@@ -1,8 +1,14 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerTaskEnd}
+import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.collection.mutable
 
 class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
@@ -57,13 +63,55 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     )
   }
 
-  it("retains each repeated input once and repairs independently filtered MAX_BY winners through two left joins") {
+  // Even when Spark pushes a final semi join down the preserved side, optional groups can still read every owner.
+  private def winnerWork(mv: String): (Seq[Long], Seq[Long], Seq[Long]) = {
+    val inputs  = mutable.Set.empty[Long]
+    val outputs = mutable.Set.empty[Long]
+    val joins   = mutable.Set.empty[Long]
+    val rows    = mutable.Map.empty[Long, Long].withDefaultValue(0L)
+    val listener = new SparkListener {
+      def output(p: SparkPlanInfo): Option[Long] =
+        p.metrics.find(_.name == "number of output rows").map(_.accumulatorId)
+      def producer(p: SparkPlanInfo): Option[Long] =
+        output(p).orElse(if (p.children.size == 1) producer(p.children.head) else None)
+      def visit(p: SparkPlanInfo): Unit = {
+        val text = p.simpleString.toLowerCase(java.util.Locale.ROOT)
+        if (p.nodeName.endsWith("Aggregate") && text.contains("max_by(")) {
+          if (text.contains("partial_max_by(")) inputs ++= p.children.flatMap(producer)
+          else outputs ++= output(p)
+        }
+        if (p.nodeName.endsWith("Join") && text.contains("leftouter")) joins ++= output(p)
+        p.children.foreach(visit)
+      }
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case s: SparkListenerSQLExecutionStart          => visit(s.sparkPlanInfo)
+        case s: SparkListenerSQLAdaptiveExecutionUpdate => visit(s.sparkPlanInfo)
+        case _                                          => ()
+      }
+      override def onTaskEnd(e: SparkListenerTaskEnd): Unit =
+        if (e.taskInfo.successful)
+          e.taskInfo.accumulables.foreach { a =>
+            if (a.name.contains("number of output rows")) a.update.foreach(n => rows(a.id) += n.toString.toLong)
+          }
+    }
+    val sc = spark.sparkContext
+    OpenIvmCostCountBus.drain(sc)
+    sc.addSparkListener(listener)
+    try {
+      incremental(mv)
+      OpenIvmCostCountBus.drain(sc)
+    } finally sc.removeSparkListener(listener)
+    def counts(ids: mutable.Set[Long]) = ids.toVector.flatMap(rows.get).sorted
+    (counts(inputs), counts(outputs), counts(joins))
+  }
+
+  it("retains each repeated input once and bounds every filtered MAX_BY before two left joins") {
     val raw = "diw_repeated"
     val mv  = "diw_summary"
     sql(
       s"CREATE TABLE $raw (id STRING, zone STRING, reading BIGINT, version DECIMAL(38,0), link STRING, spare STRING) USING DELTA"
     )
-    sql(s"INSERT INTO $raw VALUES ('A','east',4,1,'x','unused'),('B','west',NULL,1,'','unused')")
+    sql(s"INSERT INTO $raw SELECT IF(id=0,' A ',concat('idle',id)),'east',4,1,'x','unused' FROM range(9)")
     def query(table: String): String =
       s"""WITH events AS (SELECT lower(trim(id)) AS k, reading, version,
          | cast(nullif(lower(trim(link)),'') AS STRING) AS computed_alias FROM $table WHERE zone IN ('east','west') AND true),
@@ -87,9 +135,22 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     inputs.get(0).get("static_filter_sql").asText() should not include "computed_alias"
     inputs.get(0).get("static_filter_sql").asText() should include("trim(link)")
     create(mv, body)
-    sql(s"DELETE FROM $raw WHERE id='A'")
-    sql(s"INSERT INTO $raw VALUES ('a','east',0,2,NULL,'unused'),('b','west',5,3,'second','unused')")
-    incremental(mv)
-    assertMvCorrect(mv, query(s"(SELECT * FROM $raw VERSION AS OF 1 UNION ALL SELECT * FROM $raw WHERE version>1)"))
+    val before = mvDataVersion(mv)
+    sql(s"DELETE FROM $raw WHERE id=' A '")
+    sql(s"INSERT INTO $raw VALUES ('a','east',2,2,'z','unused'),('b','west',5,3,NULL,'unused')")
+    val work = winnerWork(mv)
+    val expected = query(s"(SELECT * FROM $raw VERSION AS OF 1 UNION ALL SELECT * FROM $raw WHERE version>1)")
+    assertMvCorrect(mv, expected)
+    spark.table(mv).dtypes.toSeq shouldBe sql(expected).dtypes.toSeq
+    mvDataVersion(mv) shouldBe before + 1
+    val feed = spark.read.format("delta").option("readChangeFeed", "true")
+      .option("startingVersion", before + 1).load(mvDataLocation(mv))
+      .select("_change_type", "k", "version", "latest", "positive", "link")
+    val signed = sql("""SELECT op,k,cast(v AS DECIMAL(38,0)),n,n,link FROM VALUES
+                       | ('delete','a',1,4L,'x'),('insert','a',2,2L,'x'),('insert','b',3,5L,NULL)
+                       | AS t(op,k,v,n,link)""".stripMargin)
+    feed.exceptAll(signed).count() shouldBe 0L
+    signed.exceptAll(feed).count() shouldBe 0L
+    work shouldBe ((Seq(2L, 3L, 3L), Seq(1L, 2L, 2L), Seq(2L, 2L)))
   }
 }
