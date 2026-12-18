@@ -44,11 +44,12 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   View
 }
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
-import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
+import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.types.{
   ArrayType,
   BooleanType,
@@ -10577,14 +10578,15 @@ case class RefreshMaterializedViewCommand(
                   } else {
                     val atomicSql =
                       if (SparkRefreshRewriter.isSimpleProjectionDeleteMerge(stmt)) {
-                        val columns = spark.table(sqlIdent(mergeTargetId)).columns.toSeq
+                        val target  = spark.table(sqlIdent(mergeTargetId)).queryExecution.analyzed
+                        val columns = target.schema.fieldNames.toSeq
                         rewritten.statements.lift(stmtIdx + 1).flatMap { insert =>
                           SparkRefreshRewriter
                             .fuseSimpleProjectionApply(stmt, insert, mergeTargetId, columns, None)
                             .flatMap { _ =>
                               val predicate =
                                 profile.timeStep("simple_projection_target_keys", "source=net_retractions") {
-                                  collectSimpleProjectionTargetPredicate(spark, mergeTargetId)
+                                  collectSimpleProjectionTargetPredicate(spark, target)
                                 }
                               SparkRefreshRewriter.fuseSimpleProjectionApply(
                                 stmt,
@@ -12892,14 +12894,27 @@ case class RefreshMaterializedViewCommand(
       .nonEmpty
   }
 
+  private def unpartitionedSimpleProjectionTarget(plan: LogicalPlan): Boolean = plan match {
+    case alias: SubqueryAlias => unpartitionedSimpleProjectionTarget(alias.child)
+    case leaf: LogicalRelation =>
+      leaf.relation match {
+        case fs: HadoopFsRelation =>
+          fs.location match {
+            case index: TahoeLogFileIndex =>
+              index.versionToUse.isEmpty && index.path == index.deltaLog.dataPath && fs.partitionSchema.isEmpty
+            case _ => false
+          }
+        case _ => false
+      }
+    case _ => false
+  }
+
   private def collectSimpleProjectionTargetPredicate(
       spark: SparkSession,
-      targetId: TableIdentifier
+      target: LogicalPlan
   ): Option[String] = {
-    val fields = spark
-      .table(MvCommandHelper.sqlIdent(targetId))
-      .schema
-      .fields
+    val targetFields = target.schema.fields
+    val fields = targetFields
       .filter { field =>
         field.dataType match {
           case org.apache.spark.sql.types.ByteType | org.apache.spark.sql.types.ShortType |
@@ -12912,8 +12927,12 @@ case class RefreshMaterializedViewCommand(
         }
       }
       .take(4)
-    val net = quoteCol(s"openivm_sp_net_${name.table}")
-    boundedKeyPredicate(spark.table(net).where("__openivm_net < 0"), fields, "v.")
+    val net = spark.table(quoteCol(s"openivm_sp_net_${name.table}"))
+    val date = if (targetFields.exists(_.dataType == DateType) && unpartitionedSimpleProjectionTarget(target)) {
+      val netDates = net.schema.fields.iterator.filter(_.dataType == DateType).map(_.name).toSet
+      targetFields.find(field => field.dataType == DateType && netDates.contains(field.name))
+    } else None
+    boundedKeyPredicate(net.where("__openivm_net < 0"), fields ++ date.toSeq, "v.", dateDisjunction = date.nonEmpty)
   }
 
   // Apply the same predicate to both sides of a replacement. A collision
@@ -12966,13 +12985,16 @@ case class RefreshMaterializedViewCommand(
   private def boundedKeyPredicate(
       keys: DataFrame,
       fields: Array[StructField],
-      qualifier: String
+      qualifier: String,
+      dateDisjunction: Boolean = false
   ): Option[String] = {
     // Bound driver memory before collecting string keys, including a single
     // oversized value. Masked rows force the unpruned fallback, never a partial set.
     val stringFields = fields.filter(_.dataType.isInstanceOf[org.apache.spark.sql.types.StringType])
+    // Adding the optional fixed-width date key must not shrink the existing string allowance.
+    val budgetedFields = if (dateDisjunction) fields.count(_.dataType != DateType) else fields.length
     val cellBytes =
-      WindowReplaceMaxPredicateBytes / (2 * (WindowReplaceMaxLiteralKeys + 1) * math.max(1, fields.length))
+      WindowReplaceMaxPredicateBytes / (2 * (WindowReplaceMaxLiteralKeys + 1) * math.max(1, budgetedFields))
     val withinBudget = stringFields
       .map(f => s"COALESCE(LENGTH(CAST(${quoteCol(f.name)} AS BINARY)), 0) <= $cellBytes")
       .mkString(" AND ") match {
@@ -13011,12 +13033,21 @@ case class RefreshMaterializedViewCommand(
           }
         }
         .distinct
-      val arms = (if (values.nonEmpty) Seq(s"$target IN (${values.mkString(", ")})") else Seq.empty) ++
-        (if (rows.exists(_.isNullAt(i))) Seq(s"$target IS NULL") else Seq.empty)
+      val nonNull =
+        if (dateDisjunction && field.dataType == DateType && values.length <= 16)
+          values.toSeq.map(value => s"$target = $value")
+        else if (values.nonEmpty) Seq(s"$target IN (${values.mkString(", ")})")
+        else Seq.empty
+      val arms = nonNull ++ (if (rows.exists(_.isNullAt(i))) Seq(s"$target IS NULL") else Seq.empty)
       arms.mkString("(", " OR ", ")")
     }
     val predicate = predicates.mkString(" AND ")
-    if (predicate.length > WindowReplaceMaxPredicateBytes) None else Some(predicate)
+    if (predicate.length <= WindowReplaceMaxPredicateBytes) Some(predicate)
+    else if (dateDisjunction) {
+      val withoutDate =
+        fields.indices.iterator.filter(i => fields(i).dataType != DateType).map(predicates(_)).mkString(" AND ")
+      Option(withoutDate).filter(p => p.nonEmpty && p.length <= WindowReplaceMaxPredicateBytes)
+    } else None
   }
 
   private def cdfRows(

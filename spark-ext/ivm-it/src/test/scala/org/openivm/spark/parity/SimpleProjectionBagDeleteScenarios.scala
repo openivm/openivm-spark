@@ -270,19 +270,22 @@ abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("sim
     }
   }
 
-  describe("(7) SIMPLE_PROJECTION bounded string target predicates") {
-    it("prunes exact string keys under both parser settings and falls back on oversized keys") {
-      sql("CREATE TABLE spbd_src7(id INT, k STRING, event_date DATE, watch_cnt BIGINT) USING DELTA")
-      val keys = Seq(Some("quote'key"), Some("back\\slash\\n"), Some("München☃"), None)
+  describe("(7) SIMPLE_PROJECTION bounded target predicates") {
+    it("prunes moved dates without displacing bounded string and integral keys") {
+      sql(
+        "CREATE TABLE spbd_src7(id INT, k STRING, event_date DATE, watch_cnt BIGINT, group_a INT, group_b INT) USING DELTA"
+      )
+      val keys = Seq(Some("quote'key"), Some(("x" * 108) + "back\\slash\\n"), Some("München☃"), None)
       val values = keys.zipWithIndex.flatMap { case (key, i) =>
         val literal =
           key.fold("NULL")(s => s"CAST(${Literal(s.getBytes(java.nio.charset.StandardCharsets.UTF_8)).sql} AS STRING)")
-        val date = if (i == 2) "CAST(NULL AS DATE)" else "DATE '2026-01-01'"
-        (0 until 3).map(j => s"(${i * 10 + j}, $literal, $date, 1)")
+        val date = if (i == 2) "CAST(NULL AS DATE)" else "DATE '1969-12-30'"
+        (0 until 3).map(j => s"(${i * 10 + j}, $literal, $date, 1, 2, 3)")
       }
       sql(s"INSERT INTO spbd_src7 VALUES ${values.mkString(", ")}")
-      val query = "SELECT k, event_date, watch_cnt FROM spbd_src7"
+      val query = "SELECT event_date, k, watch_cnt, group_a, group_b FROM spbd_src7"
       sql(s"CREATE MATERIALIZED VIEW spbd_mv7 AS $query")
+      sql(s"CREATE MATERIALIZED VIEW spbd_part_mv7 PARTITIONED BY (event_date) AS $query")
       val parserKey       = "spark.sql.parser.escapedStringLiterals"
       val previous        = spark.conf.getOption(parserKey)
       val dateApiKey      = "spark.sql.datetime.java8API.enabled"
@@ -291,8 +294,8 @@ abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("sim
         for (escaped <- Seq(false, true)) {
           spark.conf.set(parserKey, escaped.toString)
           spark.conf.set(dateApiKey, escaped.toString)
-          val deletedSuffix = if (escaped) 1 else 0
-          sql(s"DELETE FROM spbd_src7 WHERE id % 10 = $deletedSuffix")
+          val movedSuffix = if (escaped) 1 else 0
+          sql(s"UPDATE spbd_src7 SET event_date = DATE '1970-01-02' WHERE id % 10 = $movedSuffix")
           RefreshSqlLogCatalog.removeAll(spark)
           refreshMv("spbd_mv7")
           assertMvCorrect("spbd_mv7", query)
@@ -303,6 +306,12 @@ abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("sim
             .getOrElse(fail("missing atomic bag apply"))
           apply should include("CAST(X'")
           apply should include("v.`k` IS NULL")
+          apply should include("v.`watch_cnt` IN (1)")
+          apply should include("v.`group_a` IN (2)")
+          apply should include("v.`group_b` IN (3)")
+          apply should include("v.`event_date` = date_from_unix_date(-2)")
+          apply should include("v.`event_date` IS NULL")
+          apply should not include "v.`event_date` = date_from_unix_date(1)"
         }
       } finally {
         previous match {
@@ -314,7 +323,21 @@ abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("sim
           case None        => spark.conf.unset(dateApiKey)
         }
       }
-      sql("INSERT INTO spbd_src7 SELECT CAST(id AS INT), REPEAT('x', 1024), DATE '2026-01-01', 1 FROM range(201,204)")
+      RefreshSqlLogCatalog.removeAll(spark)
+      refreshMv("spbd_part_mv7")
+      assertMvCorrect("spbd_part_mv7", query)
+      val partitionedApply = sql("SHOW OPENIVM QUERY LOG")
+        .collect()
+        .map(_.getString(9))
+        .find(_.contains("__openivm_apply_delete"))
+        .getOrElse(fail("missing partitioned atomic bag apply"))
+      partitionedApply should include("v.`watch_cnt` IN (1)")
+      partitionedApply should include("v.`k` IS NULL")
+      partitionedApply should not include "date_from_unix_date("
+      partitionedApply should not include "v.`event_date` IS NULL"
+      sql(
+        "INSERT INTO spbd_src7 SELECT CAST(id AS INT), REPEAT('x', 1024), DATE '1969-12-30', 1, 2, 3 FROM range(201,204)"
+      )
       refreshMv("spbd_mv7")
       sql("DELETE FROM spbd_src7 WHERE id = 201")
       RefreshSqlLogCatalog.removeAll(spark)
@@ -326,6 +349,7 @@ abstract class SimpleProjectionBagDeleteScenarios extends IvmParitySpecBase("sim
         .find(_.contains("__openivm_apply_delete"))
         .getOrElse(fail("missing fallback atomic bag apply"))
       apply should not include " IN ("
+      apply should not include "date_from_unix_date("
     }
   }
 }
