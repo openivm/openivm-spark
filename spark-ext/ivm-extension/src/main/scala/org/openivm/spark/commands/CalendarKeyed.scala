@@ -148,18 +148,19 @@ private[commands] object CalendarKeyed extends PredicateHelper {
   // Spark can leave a predicate on `k AS owner` above a window partitioned by k.
   // Only cross the projections of an ordered history, never an outer join or a
   // second window. The writer still applies its original output predicate.
-  private def orderedInput(rows: DataFrame, predicate: String): DataFrame =
+  private def orderedInput(rows: DataFrame, predicate: String, directory: Option[FileMembership]): DataFrame =
     rows.where(predicate).queryExecution.analyzed match {
       case Filter(test, root) if test.references.size == 1 =>
         val key = test.references.head
         val scoped = for {
           window <- root.collectFirst { case w: Window => w }
-          id     <- WindowActiveKeys.toWindow(window, root, key.exprId) if id != key.exprId
+          id     <- WindowActiveKeys.toWindow(window, root, key.exprId) if id != key.exprId || directory.nonEmpty
           part   <- window.partitionSpec.collectFirst { case a: Attribute if a.exprId == id => a }
         } yield {
           val condition = test.transformUp { case a: Attribute if a.exprId == key.exprId => part }
+          val child = directory.fold(window.child)(_.scan(window.child, part, condition))
           val plan = root.transformDown {
-            case w: Window if w eq window => w.copy(child = Filter(condition, w.child))
+            case w: Window if w eq window => w.copy(child = Filter(condition, child))
           }
           StreamingDatasetAccess.ofRows(rows.sparkSession, plan)
         }
@@ -715,15 +716,21 @@ private[commands] object CalendarKeyed extends PredicateHelper {
                 CompactCdfWrite.forLookupKeys(keys).getOrElse(keys)
               else keys
             }
+            val ordered = selective && orderedRows(frozen)
+            val directory =
+              if (ordered && input.pinned.sources.size == 1 && FeatureGate.fileMembershipEnabled(spark))
+                Some(new FileMembership(spark, MvCommandHelper.metaName(input.meta.name), input.pinned.sources.head))
+              else None
             input.replaceKeys(
               probe,
-              predicate => if (selective && orderedRows(frozen)) orderedInput(rows, predicate) else rows,
+              predicate => if (ordered) orderedInput(rows, predicate, directory) else rows,
               projected,
               keepDistinct = grid.isDefined || expanded,
               selective = selective
             ) {
               UnionRepairKeys.restrict(rows, keys)
             }
+            directory.foreach(_.finish())
           }(_.write(input, keys, rows))
       )
     }

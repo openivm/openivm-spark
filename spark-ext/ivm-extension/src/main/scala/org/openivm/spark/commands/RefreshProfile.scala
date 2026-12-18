@@ -391,6 +391,9 @@ object RefreshProfile {
   def flushActive(outcomeOverride: Option[String] = None): Unit =
     Option(current.get()).foreach(_.flush(outcomeOverride))
 
+  private[commands] def recordActiveStep(name: String, detail: String): Unit =
+    Option(current.get()).foreach(_.appendStep(name, detail, 0L))
+
   def timeActiveStep[A](stepName: String)(body: => A): A =
     Option(current.get()) match {
       case Some(profile) => profile.timeStep(stepName)(body)
