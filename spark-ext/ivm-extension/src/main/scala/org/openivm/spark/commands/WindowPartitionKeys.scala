@@ -37,6 +37,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _         => false
     }
 
+  def joinedGroup(query: LogicalPlan): Boolean = {
+    val plan = InlineCTE(alwaysInline = true)(query)
+    !plan.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union]) && plan.exists {
+      case a: Aggregate => a.groupingExpressions.nonEmpty && a.child.exists(_.isInstanceOf[Join])
+      case _            => false
+    }
+  }
+
   def overwritten(spark: SparkSession, meta: MvMetadata, batches: Seq[CdfChangeBatch], source: String): Boolean =
     batches.filter(_.baseTable == source) match {
       case Seq(batch) if batch.hasBaseline =>
@@ -113,8 +121,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       query: LogicalPlan,
       cut: CdfCreateSnapshots.Captured,
       before: CdfCreateSnapshots.Captured,
-      feeds: Map[String, DataFrame]
+      feeds: Map[String, DataFrame],
+      groupRefresh: Boolean
   ) {
+    val kind: String    = if (groupRefresh) "group" else "window"
     private val sources = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val root    = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true)
     private lazy val previous = {
@@ -167,7 +177,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (plan.maxRows.contains(0L)) return LocalRelation(plan.output)
       val reused = shared.getOrElseUpdate(
         plan.canonicalized, {
-          val Staged(frame, size, _) = stage(rows(plan), "window_domain")
+          val Staged(frame, size, _) = stage(rows(plan), s"${kind}_domain")
           if (size == 0L) LocalRelation(plan.output) else frame.queryExecution.analyzed
         }
       )
@@ -392,6 +402,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             union(affected(j.left, terms), reverseLookup(j, pair, terms))
           case j: Join if j.joinType == Inner && terms.forall(_.references.subsetOf(j.right.outputSet)) =>
             affected(j.copy(left = j.right, right = j.left), terms)
+          case j: Join if groupRefresh =>
+            // A lookup ID may span many fact groups. Trace the preserved group terms
+            // first, then obtain the complete mixed key from both images of those owners.
+            val anchor = link(j).left
+            val preserved = terms.filter { e =>
+              e.references.nonEmpty && e.references.subsetOf(j.left.outputSet) &&
+              !anchor.exists(_.semanticEquals(e))
+            }
+            both(j, anchor ++ preserved, identity)
           case j: Join =>
             // A grouping key computed from both sides can change on a match
             // transition, including from or to a null-extended left row.
@@ -592,7 +611,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         ) == head.version,
       "Window target changed"
     )
-    val ordinal = OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
+    val grouped = meta.refreshType == RefreshTypeCode.GroupRecompute
+    val ordinal = if (grouped) None else OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
     val signed =
       if (ordinal.exists(_.order.exists(k => query.schema(k).dataType == StringType)))
         cut.sources.flatMap { source =>
@@ -601,7 +621,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           }
         }.toMap
       else feeds
-    val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, before, signed)
+    val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, before, signed, grouped)
+    val kind    = planner.kind
     try {
       val (keys, scoped) = planner.scoped(table.schema, ordinal.map(_.order.head))
       val previous = spark.read
@@ -618,12 +639,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         "Unsupported window result schema"
       )
       val optimized =
-        if (FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
+        if (!grouped && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
           profile.appendStep("window_prefix_range_min", "", 0L)
           rows
         }
         else None
-      val fresh = planner.stage(optimized.getOrElse(scoped), "window_selected_rows", forWrite = ordinal.isEmpty)
+      val fresh = planner.stage(optimized.getOrElse(scoped), s"${kind}_selected_rows", forWrite = ordinal.isEmpty)
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
@@ -634,7 +655,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // A fixed UNION member may share the leading key, but never the positive rank.
       val fields                   = ordinal.filter(_.hasConstant).fold(keys.columns.toSeq)(o => Seq(o.rank))
       val diff                     = WindowActiveKeys.changedKeys(current.rows, prior, fields)
-      val Staged(changed, size, _) = planner.stage(diff, "window_changed_keys")
+      val Staged(changed, size, _) = planner.stage(diff, s"${kind}_changed_keys")
       cut.verify(spark)
       require(
         MvCommandHelper.deltaPhysicalIdentity(spark, target).contains(identity) &&
@@ -642,9 +663,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         "Window target changed before write"
       )
       if (size != 0) replace(changed, UnionRepairKeys.restrict(current.rows, changed), current.singleWriter)
+      val scope = if (grouped) "affected_groups" else "affected_partitions"
       profile.appendStep(
-        "window_execution_scope",
-        s"scope=affected_partitions;changed_keys=$size;selected_rows=${fresh.size}",
+        s"${kind}_execution_scope",
+        s"scope=$scope;changed_keys=$size;selected_rows=${fresh.size}",
         0L
       )
     } finally planner.release()
