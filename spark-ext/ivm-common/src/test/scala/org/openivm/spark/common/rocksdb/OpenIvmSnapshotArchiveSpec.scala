@@ -49,6 +49,25 @@ class OpenIvmSnapshotArchiveSpec extends AnyFunSpec with Matchers {
       }
     }
 
+    it("reduces ZIP overhead on incompressible blocks and resumes compression within the same entry") {
+      withDirectory { root =>
+        val noise = new Array[Byte](2 * 1024 * 1024)
+        new java.util.Random(17L).nextBytes(noise)
+        val contents = noise ++ new Array[Byte](noise.length) ++ noise
+        val file     = new File(root, "000001.sst")
+        Files.write(file.toPath, contents)
+        val reference = new File(root, "default.zip")
+        writeZip(reference, file.getName, contents)
+        val archive  = new File(root, "snapshot.zip")
+        val checksum = OpenIvmSnapshotArchive.pack(root, Seq(file), archive, _ => ())
+        archive.length() should be < reference.length()
+        checksum shouldBe OpenIvmSnapshotArchive.sha256(archive)
+        val restored = new File(root, "restored")
+        OpenIvmSnapshotArchive.extract(archive, restored)
+        java.util.Arrays.equals(Files.readAllBytes(new File(restored, file.getName).toPath), contents) shouldBe true
+      }
+    }
+
     it("hashes the complete empty archive including its final directory") {
       withDirectory { root =>
         val archive  = new File(root, "empty.zip")
