@@ -59,6 +59,32 @@ class CreateLoadCompactionSpec extends IvmParitySpecBase("create-load-compaction
     assertMvCorrect("load_view", query)
   }
 
+  it("counts each of the load's small files once towards the threshold") {
+    val sources = (1 to 6).map(i => s"once_in$i")
+    sources.foreach { source =>
+      sql(s"CREATE TABLE $source(tag STRING, n INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES ('a',1)")
+    }
+    val query = sources.map(source => s"SELECT tag, n FROM $source").mkString(" UNION ALL ")
+    sql(s"CREATE MATERIALIZED VIEW once_view AS $query")
+    val data = s"delta.`${mvDataLocation("once_view")}`"
+    files(data) shouldBe 6L
+
+    // Each refresh appends one file: the seventh stays under the threshold, the eighth reaches it.
+    spark.conf.set(Trigger, "8")
+    try {
+      sql("INSERT INTO once_in1 VALUES ('b',2)")
+      refreshMv("once_view")
+      operations(data) should not contain "OPTIMIZE"
+      files(data) shouldBe 7L
+      sql("INSERT INTO once_in2 VALUES ('c',3)")
+      refreshMv("once_view")
+    } finally spark.conf.unset(Trigger)
+    operations(data) should contain("OPTIMIZE")
+    files(data) shouldBe 1L
+    assertMvCorrect("once_view", query)
+  }
+
   it("appends a small change as one file, so the load's files stay under the threshold") {
     sql("CREATE TABLE append_facts(id BIGINT, code STRING) USING DELTA")
     sql("CREATE TABLE append_codes(code STRING, label STRING) USING DELTA")

@@ -19,7 +19,7 @@ import scala.util.control.NonFatal
   * back and written a second time by a handful of tasks.
   *
   * The load therefore commits with the hook off, and the files it wrote are
-  * then entered into Delta's own counter as already considered. Later commits
+  * then held in Delta's own counter as already considered. Later commits
   * compact under the table's unchanged policy once enough small files exist.
   */
 private[commands] object CreateLoadCompaction {
@@ -38,7 +38,7 @@ private[commands] object CreateLoadCompaction {
   def deferred[A](spark: SparkSession)(load: => A): A =
     MvCommandHelper.withSessionConf(spark, Map(Enabled -> "false"))(load)
 
-  /** Enter the load's small files into Delta's counter and mark the table as
+  /** Make sure Delta's counter holds the load's small files and mark the table as
     * considered. Returns the number of small files, or None when the counter
     * was left alone and Delta will consider the table on its next commit.
     */
@@ -64,7 +64,11 @@ private[commands] object CreateLoadCompaction {
           val unpartitioned = Map.empty[String, String]
           val stats         = AutoCompactPartitionStats.instance(spark)
           val id            = snapshot.metadata.id
-          if (small > 0L) stats.merge(id, mutable.LinkedHashMap[Int, Long](unpartitioned.## -> small))
+          // Delta records a commit's small files even with the hook off, unless
+          // `autoCompact.recordPartitionStats.enabled` is false. Counting them again
+          // would leave the table that many files ahead of what it holds.
+          val missing = small - stats.maxNumFilesInTable(id)
+          if (missing > 0L) stats.merge(id, mutable.LinkedHashMap[Int, Long](unpartitioned.## -> missing))
           stats.markPartitionsAsCompacted(id, Set(unpartitioned))
           Some(small)
         }
