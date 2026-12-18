@@ -5,6 +5,7 @@ import io.delta.tables.DeltaTable
 import org.apache.hadoop.fs.Path
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SparkSession}
+import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.analysis.{
@@ -5239,6 +5240,8 @@ case class AlterMaterializedViewSetRefreshPolicyCommand(name: TableIdentifier, r
   override def run(spark: SparkSession): Seq[Row] =
     RefreshMaterializedViewCommand(name, policyChange = Some(refreshPolicy)).run(spark)
 }
+
+private final case class RepairKeyProbe(literals: Option[Array[Row]], hashes: Array[Long], hashOverflow: Boolean)
 
 case class RefreshMaterializedViewCommand(
     name: TableIdentifier,
@@ -12947,29 +12950,29 @@ case class RefreshMaterializedViewCommand(
         val fields = input.schema.fields
         val supported = fields.length == 1 &&
           Set[DataType](ByteType, ShortType, IntegerType, LongType, StringType, DateType)(fields.head.dataType)
-        if (supported) {
-          val (rows, hashes) = sampleRepairKeys(input, fields, bucket)
-          val exact          = rows.flatMap(literalKeyPredicate(_, fields, "", disjoint = true))
-          val reason         = if (exact.isEmpty) "fallback=literal_budget_or_encoding" else "predicate=exact"
-          profile.appendStep("selective_delta_reads", reason, 0L)
-          if (exact.nonEmpty) return exact
-          hashes
-        } else {
-          profile.appendStep("selective_delta_reads", "fallback=key_shape", 0L)
-          None
-        }
+        val probe = if (supported) sampleRepairKeys(input, fields.head, bucket) else None
+        val exact = probe.flatMap(_.literals).flatMap(literalKeyPredicate(_, fields, "", disjoint = true))
+        val reason =
+          if (!supported) "fallback=key_shape"
+          else if (exact.isEmpty) "fallback=literal_budget_or_encoding"
+          else "predicate=exact"
+        profile.appendStep("selective_delta_reads", reason, 0L)
+        if (exact.nonEmpty) return exact
+        probe
       case None => None
     }
     lazy val buckets = input.selectExpr(bucket)
-    val sample       = sampled.getOrElse(buckets.limit(limit + 1).collect().map(_.getLong(0)))
-    val seen         = sample.distinct
+    val sample = sampled.getOrElse {
+      val rows = buckets.limit(limit + 1).collect()
+      RepairKeyProbe(None, rows.map(_.getLong(0)).distinct, rows.length > limit)
+    }
     val hashes =
-      if (sample.length <= limit) seen
+      if (!sample.hashOverflow) sample.hashes
       else {
         // A feed may contain many rows for the same owner. Retry with
         // distributed deduplication only if even the smallest possible
         // complete set could still fit in the encoded predicate.
-        val encodedBytes = 4 * ((seen.length * java.lang.Long.BYTES + 2) / 3)
+        val encodedBytes = 4 * ((sample.hashes.length * java.lang.Long.BYTES + 2) / 3)
         if (keepDistinct || encodedBytes > WindowReplaceMaxPredicateBytes) return None
         val unique = buckets.distinct().limit(limit + 1).collect()
         if (unique.length > limit) return None
@@ -12997,36 +13000,37 @@ case class RefreshMaterializedViewCommand(
 
   private def sampleRepairKeys(
       input: DataFrame,
-      fields: Array[StructField],
+      field: StructField,
       bucket: String
-  ): (Option[Array[Row]], Option[Array[Long]]) = {
-    val probe        = input.selectExpr((boundedKeyColumns(fields) :+ bucket): _*).rdd
-    val hashIndex    = fields.length + 1
+  ): Option[RepairKeyProbe] = {
+    val columns      = boundedKeyColumns(Array(field))
+    val probe        = input.selectExpr((columns :+ bucket): _*)
+    val keyType      = probe.schema.head.dataType
+    val hashIndex    = columns.length
     val literalLimit = WindowReplaceMaxLiteralKeys
-    val hashLimit    = MaxHashedRepairKeys + 1
-    // Only one partition can enforce both global caps without a shuffle.
-    // Discard the entire literal prefix on overflow, not just its last key.
-    if (probe.getNumPartitions == 1)
-      probe
-        .mapPartitions { rows =>
-          val prefix = Array.newBuilder[Row]
-          val hashes = rows
-            .take(hashLimit)
-            .zipWithIndex
-            .map { case (row, i) =>
-              if (i < literalLimit) prefix += row
-              row.getLong(hashIndex)
-            }
-            .toArray
-          val literals = if (hashes.length <= literalLimit) Some(prefix.result()) else None
-          Iterator.single(literals -> Some(hashes))
+    val hashLimit    = MaxHashedRepairKeys
+    val data         = probe.queryExecution.toRdd
+    def summarize(rows: Iterator[InternalRow]): RepairKeyProbe = {
+      val prefix = Array.newBuilder[InternalRow]
+      val hashes = rows
+        .take(hashLimit + 1)
+        .zipWithIndex
+        .map { case (row, i) =>
+          if (i < literalLimit) prefix += row.copy()
+          row.getLong(hashIndex)
         }
-        .first()
+        .toArray
+      // Apply both limits before dropping copies. Never ship an incomplete literal prefix.
+      val literals =
+        if (hashes.length > literalLimit) None
+        else Some(prefix.result().distinct.map(row => Row(row.get(0, keyType), row.getBoolean(1))))
+      RepairKeyProbe(literals, hashes.distinct, hashes.length > hashLimit)
+    }
+    // A single task can enforce both global bounds. Do not shuffle or coalesce a distributed probe.
+    if (data.getNumPartitions == 1) Some(data.mapPartitions(it => Iterator.single(summarize(it))).first())
     else {
-      // An incomplete prefix cannot supply the hash fallback.
-      val rows = probe.take(literalLimit + 1)
-      if (rows.length <= literalLimit) Some(rows) -> Some(rows.map(_.getLong(hashIndex)))
-      else None                                   -> None
+      val rows = data.map(_.copy()).take(literalLimit + 1)
+      if (rows.length > literalLimit) None else Some(summarize(rows.iterator))
     }
   }
 
