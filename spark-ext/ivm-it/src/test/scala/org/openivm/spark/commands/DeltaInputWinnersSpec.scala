@@ -138,15 +138,18 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     val before = mvDataVersion(mv)
     sql(s"DELETE FROM $raw WHERE id=' A '")
     sql(s"INSERT INTO $raw VALUES ('a','east',2,2,'z','unused'),('b','west',5,3,NULL,'unused')")
-    val work = winnerWork(mv)
+    val work     = winnerWork(mv)
     val expected = query(s"(SELECT * FROM $raw VERSION AS OF 1 UNION ALL SELECT * FROM $raw WHERE version>1)")
     assertMvCorrect(mv, expected)
     spark.table(mv).dtypes.toSeq shouldBe sql(expected).dtypes.toSeq
     mvDataVersion(mv) shouldBe before + 1
-    val feed = spark.read.format("delta").option("readChangeFeed", "true")
-      .option("startingVersion", before + 1).load(mvDataLocation(mv))
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1)
+      .load(mvDataLocation(mv))
       .select("_change_type", "k", "version", "latest", "positive", "link")
-    val signed = sql("""SELECT op,k,cast(v AS DECIMAL(38,0)),n,n,link FROM VALUES
+    val signed = sql("""SELECT op,k,cast(v AS DECIMAL(38,0)),n AS latest,n AS positive,link FROM VALUES
                        | ('delete','a',1,4L,'x'),('insert','a',2,2L,'x'),('insert','b',3,5L,NULL)
                        | AS t(op,k,v,n,link)""".stripMargin)
     feed.exceptAll(signed).count() shouldBe 0L

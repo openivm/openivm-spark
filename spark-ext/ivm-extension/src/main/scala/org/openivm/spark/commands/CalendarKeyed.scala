@@ -296,7 +296,20 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     build(spark, query, sources, now, staticKeys = false)
 
   def sourceKeys(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
-    build(spark, query, sources, now, staticKeys = true)
+    build(spark, query, sources, now, staticKeys = true).map { plan =>
+      val root = plan.frozen
+      def grouped(p: LogicalPlan) = p.exists {
+        case a: Aggregate => a.groupingExpressions.nonEmpty
+        case _            => false
+      }
+      if (
+        sources.size == 1 && !root.exists(n => n.isInstanceOf[Window] || n.isInstanceOf[Union]) && root.exists {
+          case Join(left, right, LeftOuter, _, _) => grouped(left) && grouped(right)
+          case _                                  => false
+        }
+      ) WindowPartitionKeys.GroupedInput(root)
+      else plan
+    }
 
   private def build(
       spark: SparkSession,
