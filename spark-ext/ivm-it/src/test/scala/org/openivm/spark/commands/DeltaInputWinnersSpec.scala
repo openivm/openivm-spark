@@ -67,10 +67,16 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
   }
 
   // Even when Spark pushes a final semi join down the preserved side, optional groups can still read every owner.
-  private def winnerWork(mv: String, changed: Int, selected: Int): (Seq[Long], Seq[Long], Seq[Long]) = {
+  private def winnerWork(
+      mv: String,
+      changed: Int,
+      selected: Int,
+      stackInputs: Seq[Long] = Nil
+  ): (Seq[Long], Seq[Long], Seq[Long]) = {
     val inputs  = mutable.Set.empty[Long]
     val outputs = mutable.Set.empty[Long]
     val joins   = mutable.Set.empty[Long]
+    val stacks  = mutable.Set.empty[Long]
     val rows    = mutable.Map.empty[Long, Long].withDefaultValue(0L)
     val listener = new SparkListener {
       def output(p: SparkPlanInfo): Option[Long] =
@@ -84,6 +90,7 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
           else outputs ++= output(p)
         }
         if (p.nodeName.endsWith("Join") && text.contains("leftouter")) joins ++= output(p)
+        if (p.nodeName == "Generate" && text.contains("stack(")) stacks ++= p.children.flatMap(producer)
         p.children.foreach(visit)
       }
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
@@ -112,7 +119,23 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
       .filter(s => s.refreshId == receipt.getAs[String]("refresh_id") && s.stepName == "group_execution_scope")
     scope.map(_.detail) shouldBe Seq(s"scope=affected_groups;changed_keys=$changed;selected_rows=$selected")
     def counts(ids: mutable.Set[Long]) = ids.toVector.flatMap(rows.get).sorted
+    counts(stacks) shouldBe stackInputs
     (counts(inputs), counts(outputs), counts(joins))
+  }
+
+  private def checkReplacement(mv: String, before: Long, expected: String, signed: String): Unit = {
+    assertMvCorrect(mv, expected)
+    spark.table(mv).dtypes.toSeq shouldBe sql(expected).dtypes.toSeq
+    mvDataVersion(mv) shouldBe before + 1
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1)
+      .load(mvDataLocation(mv))
+      .select("_change_type", spark.table(mv).columns.toSeq: _*)
+    val changes = sql(signed)
+    feed.exceptAll(changes).count() shouldBe 0L
+    changes.exceptAll(feed).count() shouldBe 0L
   }
 
   it("retains each repeated input once and bounds every filtered MAX_BY before two left joins") {
@@ -150,21 +173,53 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     sql(s"INSERT INTO $raw VALUES ('a','east',2,2,'z','unused'),('b','west',5,3,NULL,'unused')")
     val work     = winnerWork(mv, changed = 2, selected = 2)
     val expected = query(s"(SELECT * FROM $raw VERSION AS OF 1 UNION ALL SELECT * FROM $raw WHERE version>1)")
-    assertMvCorrect(mv, expected)
-    spark.table(mv).dtypes.toSeq shouldBe sql(expected).dtypes.toSeq
-    mvDataVersion(mv) shouldBe before + 1
-    val feed = spark.read
-      .format("delta")
-      .option("readChangeFeed", "true")
-      .option("startingVersion", before + 1)
-      .load(mvDataLocation(mv))
-      .select("_change_type", "k", "version", "latest", "positive", "link")
-    val signed = sql("""SELECT op,k,cast(v AS DECIMAL(38,0)),n AS latest,n AS positive,link FROM VALUES
+    checkReplacement(
+      mv,
+      before,
+      expected,
+      """SELECT op,k,cast(v AS DECIMAL(38,0)),n AS latest,n AS positive,link FROM VALUES
                        | ('delete','a',1,4L,'x'),('insert','a',2,2L,'x'),('insert','b',3,5L,NULL)
-                       | AS t(op,k,v,n,link)""".stripMargin)
-    feed.exceptAll(signed).count() shouldBe 0L
-    signed.exceptAll(feed).count() shouldBe 0L
+                       | AS t(op,k,v,n,link)""".stripMargin
+    )
     work shouldBe ((Seq(2L, 3L, 3L), Seq(1L, 2L, 2L), Seq(2L, 2L)))
+  }
+
+  for (skip <- Seq(true, false)) it(s"restricts inherited owners before STACK and grouped lookups (skip=$skip)") {
+    val raw = s"diw_stacked_$skip"
+    val mv  = s"diw_peaks_$skip"
+    sql(s"CREATE TABLE $raw (tag STRING, rev INT, x INT, y INT) USING DELTA")
+    sql(s"INSERT INTO $raw SELECT IF(id=0,' A ',concat('idle',id)),1,4,8 FROM range(9)")
+    def query(table: String, owner: String = "k") = s"""WITH obs AS (
+      | SELECT lower(trim(tag)) AS k,rev,x,y FROM $table
+      |), current_values AS (SELECT k,max_by(x,rev) AS latest FROM obs GROUP BY k),
+      | channels AS (SELECT k,rev,stack(2,k,x,upper(k),y) AS (channel,score) FROM obs),
+      | peaks AS (SELECT $owner AS id,count(*) AS n,max_by(score,named_struct('r',rev,'v',score)) AS peak
+      | FROM channels WHERE score>0 GROUP BY $owner),
+      | positive AS (SELECT k,max_by(x,rev) AS pos FROM obs WHERE x>0 GROUP BY k)
+      | SELECT a.k,a.latest,p.peak,p.n,b.pos FROM current_values a LEFT JOIN peaks p ON a.k=p.id
+      | LEFT JOIN positive b ON a.k=b.k""".stripMargin
+    val source = s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='$skip')"
+    intercept[IllegalStateException](create(s"${mv}_generated", query(source, "channel"))).getMessage should include(
+      "MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE"
+    )
+    create(mv, query(source))
+    val before = mvDataVersion(mv)
+    sql(s"DELETE FROM $raw WHERE tag=' A '")
+    sql(s"INSERT INTO $raw VALUES ('a',2,-1,NULL),('b',2,5,5)")
+    val work = winnerWork(mv, changed = 2, selected = 2, stackInputs = Seq(if (skip) 3L else 2L))
+    if (skip) work shouldBe ((Seq(2L, 3L, 4L), Seq(2L, 2L, 2L), Seq(2L, 2L)))
+    else work shouldBe ((Seq(1L, 2L, 2L), Seq(1L, 1L, 2L), Seq(2L, 2L)))
+    val visible  = if (skip) s"(SELECT * FROM $raw VERSION AS OF 1 UNION ALL SELECT * FROM $raw WHERE rev=2)" else raw
+    val retained = if (skip) "8,2L,4" else "NULL,NULL,NULL"
+    checkReplacement(
+      mv,
+      before,
+      query(visible),
+      s"""SELECT * FROM VALUES ('delete','a',4,8,2L,4),('insert','a',-1,$retained),
+         | ('insert','b',5,5,2L,5) AS t(op,k,latest,peak,n,pos)""".stripMargin
+    )
+    guarded(mv).getAs[String]("outcome") shouldBe "no_pending_deltas"
+    mvDataVersion(mv) shouldBe before + 1
   }
 
   it("bounds both images of a move, lost matches and nullable groups without broadcast") {

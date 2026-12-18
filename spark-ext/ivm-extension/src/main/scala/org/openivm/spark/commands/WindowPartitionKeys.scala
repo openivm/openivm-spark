@@ -131,9 +131,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       feeds: Map[String, DataFrame],
       refreshType: Int
   ) {
-    val kind: String    = WindowPartitionKeys.kind(refreshType)
-    private val sources = new java.util.IdentityHashMap[LogicalPlan, String]()
-    private val root    = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true)
+    val kind: String         = WindowPartitionKeys.kind(refreshType)
+    private val groupedInput = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
+    private val sources      = new java.util.IdentityHashMap[LogicalPlan, String]()
+    private val root         = cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true)
     private lazy val previous = {
       val byId = mutable.Map.empty[(String, ExprId), LogicalPlan]
       before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
@@ -244,6 +245,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           ()
         case g: Generate if !g.outer && g.generator.isInstanceOf[Explode] =>
           if (calendar(g)) prove(needed.subsetOf(AttributeSet(g.generatorOutput)), "Unexposed calendar boundary")
+        case g: Generate if groupedInput && !g.outer && g.generator.isInstanceOf[Stack] && !calendar(g) => ()
         case j @ Join(_, r, Cross, None, _) if CalendarDomain.singleton(r) =>
           required.put(j, Option(required.get(j)).getOrElse(AttributeSet.empty) ++ needed)
         case w: Window if w.partitionSpec.nonEmpty                                     => ()
@@ -352,7 +354,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // When each role groups by the same owner, both signed images already
       // supply the key. Do not run the preserved winners to rediscover it.
       val aligned = terms.map(t => pair.left.indexWhere(_.semanticEquals(t)))
-      if (cut.hasLogicalInputs && aligned.forall(_ >= 0)) affected(j.right, aligned.map(pair.right))
+      if (groupedInput && aligned.forall(_ >= 0)) affected(j.right, aligned.map(pair.right))
       else if (j.right.exists(_.isInstanceOf[Generate])) trace(j.right, pair.right)
       else lookup(j.right, pair.right, pair.right.indices)
     }
@@ -445,7 +447,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def union(a: Option[LogicalPlan], b: Option[LogicalPlan]): Option[LogicalPlan] =
       (a.toList ++ b).reduceOption { (x, y) =>
         // Only the owner domain is a set. Never deduplicate the competing input rows.
-        if (cut.hasLogicalInputs && x.sameResult(y)) x else Union(Seq(x, y))
+        if (groupedInput && x.sameResult(y)) x else Union(Seq(x, y))
       }
 
     // A non-null equality on an optionally exposed extremum can only match
@@ -484,6 +486,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case g: Generate =>
             val inherited = d.terms.indices.filter(i => d.terms(i).references.subsetOf(g.child.outputSet))
             if (inherited.size == d.terms.size) g.copy(child = read(g.child, d, old))
+            else if (g.generator.isInstanceOf[Stack]) throw new Unproven("STACK must inherit the group owner")
             else if (inherited.nonEmpty) d.restrict(g.copy(child = read(g.child, d.subset(inherited), old)))
             else {
               prove(!g.child.exists(_.isInstanceOf[Window]), "Generated day requires a window owner")

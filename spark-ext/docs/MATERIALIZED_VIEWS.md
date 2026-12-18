@@ -137,6 +137,8 @@ When one input feeds independently filtered groups joined back by their
 shared owner with `LEFT JOIN`, `group_recompute_keys` uses both images of
 accepted changes to select owners **before** each aggregate. All competing
 rows for those owners participate, including retained rows for `MAX_BY`.
+For a non-outer `STACK`, the owner must come from the input, not a generated
+column. The same restriction then applies before the rows expand.
 One atomic `MERGE` replaces only groups whose output bags changed. This
 bounds aggregation and join work, not the number of source files scanned.
 
