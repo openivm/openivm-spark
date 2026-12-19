@@ -68,9 +68,11 @@ merging partial sums in another order can change the result. This includes
 `AVG` of integers. The check does not apply to exact sums or to a fact
 aggregate whose entire output group is being repaired.
 
-Only a clock-independent, constant calendar is fixed. For a generated calendar
-with changing bounds, Spark compares the referenced endpoints or generated
-dates at both source cuts. A projected global `ROW_NUMBER` above scoped groups
+Only a clock-independent, constant calendar is fixed. A single-row parameter
+or calendar bound must also be stable: Spark checks nested aggregates even
+when that input has no changes. For a generated calendar with changing bounds,
+Spark compares the referenced endpoints or generated dates at both source
+cuts. A projected global `ROW_NUMBER` above scoped groups
 can also shift later rows. Spark numbers that suffix using retained rows and
 the repaired groups, without reevaluating the earlier partitions.
 

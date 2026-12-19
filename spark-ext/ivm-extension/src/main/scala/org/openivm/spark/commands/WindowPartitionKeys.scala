@@ -370,6 +370,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def snapshot(node: LogicalPlan, old: Boolean): LogicalPlan =
       if (!old) node else node.transformDown { case n if sources.containsKey(n) => input(n, old = true) }
 
+    // A one-row parameter can still vary if an aggregate below it breaks
+    // ties differently. Check from the pinned inputs up, even on a quiet feed.
+    private def sharedSnapshot(node: LogicalPlan, old: Boolean): LogicalPlan =
+      snapshot(node, old).transformUp { case a: Aggregate =>
+        a.copy(child = stableAggregates(a.child, a.groupingExpressions, a.aggregateExpressions))
+      }
+
     private def changedInput(node: LogicalPlan): Boolean =
       node.exists(n => sources.containsKey(n) && feeds.contains(sources.get(n)))
 
@@ -393,7 +400,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (fields.isEmpty || !changedInput(node)) None
       else {
         prove(fields.forall(a => CdfNetChangeGrouping.lossless(a.dataType)), "Unsupported calendar field")
-        def image(old: Boolean) = rows(project(snapshot(node, old), fields))
+        def image(old: Boolean) = rows(project(sharedSnapshot(node, old), fields))
         val current             = image(old = false)
         Some(
           share(WindowActiveKeys.changedKeys(current, image(old = true), current.columns.toSeq).queryExecution.analyzed)
@@ -740,7 +747,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       prove(d.terms.forall(_.references.subsetOf(node.outputSet)), "Window key crosses a computed boundary")
       if (d.keys.maxRows.contains(0L)) LocalRelation(node.output)
-      else if (fixed(node)) d.restrict(node)
+      else if (fixed(node)) d.restrict(sharedSnapshot(node, old))
       else if (sources.containsKey(node)) {
         // Keep the key semi-join below DISTINCT and Sort, but above the
         // source predicates that make its expressions safe to evaluate.
@@ -761,10 +768,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             else if (inherited.nonEmpty) d.restrict(g.copy(child = read(g.child, d.subset(inherited), old)))
             else {
               prove(!g.child.exists(_.isInstanceOf[Window]), "Generated day requires a window owner")
-              d.restrict(snapshot(g, old))
+              d.restrict(sharedSnapshot(g, old))
             }
           case j @ Join(left, right, Cross, None, _) =>
-            j.copy(left = read(left, d, old), right = snapshot(right, old))
+            j.copy(left = read(left, d, old), right = sharedSnapshot(right, old))
           case u: Union => u.withNewChildren(u.children.map(c => throughChild(c, c.output, allowPeers)))
           case w: Window =>
             val peers = w.partitionSpec ++ w.orderSpec.map(_.child)
