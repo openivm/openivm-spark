@@ -32,6 +32,7 @@ import org.apache.spark.sql.types.{
   DoubleType,
   FloatType,
   MapType,
+  NullType,
   StringType,
   StructType
 }
@@ -597,6 +598,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _: MinBy => min(_: Column)
     }
 
+    private def comparablePayload(t: DataType): Boolean = t match {
+      case NullType              => true
+      case ArrayType(element, _) => comparablePayload(element)
+      case s: StructType         => s.fields.forall(f => comparablePayload(f.dataType))
+      case other                 => CdfNetChangeGrouping.supports(other)
+    }
+
     // An unchanged lookup can feed a retained owner and a newly selected
     // one. Replaying a tie is safe only if the possible payloads agree.
     private def stableLookup(
@@ -608,7 +616,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         best: Option[Column => Column] = None,
         singleContributor: Boolean = false
     ): LogicalPlan = {
-      import org.apache.spark.sql.functions.{col, count, countDistinct, struct}
+      import org.apache.spark.sql.functions.{col, count, countDistinct, lit, struct}
       val payload = if (singleContributor) values else values.filterNot(functionOf(_, peers))
       if (payload.isEmpty || input.maxRows.contains(0L)) return input
       val selected = share(input)
@@ -617,7 +625,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val (keys, fields) = data.schema.fields.toSeq.splitAt(peers.size)
         val measure =
           if (singleContributor) count(col(fields.head.name))
-          else countDistinct(struct(fields.map(CdfNetChangeGrouping.key): _*))
+          // Without a lossless payload comparison only a single peer is provably safe.
+          else if (!fields.forall(f => comparablePayload(f.dataType))) count(lit(1))
+          else countDistinct(struct(fields.map(f => FloatingPointBits.groupingKey(col(f.name), f.dataType)): _*))
         val variants = data.groupBy(keys.map(f => col(f.name)): _*).agg(measure.as("variants"))
         val ambiguous = best match {
           case Some(pick) =>

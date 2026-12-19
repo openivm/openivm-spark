@@ -54,7 +54,9 @@ side of a left join. The output still uses the original ranking. A tied
 `ROW_NUMBER`, `MIN_BY` or `MAX_BY` can choose a different winner when evaluated again.
 STRICT refuses a partial repair if a tie can move a row across the repair
 boundary or give a shared lookup different values for repaired and retained
-owners. Identical copies agree. Use a stable tie-breaker to resolve ambiguity.
+owners. Spark compares floating-point bits even inside arrays and structs.
+Identical copies agree for comparable payloads; other payloads need a unique
+winner. Use a stable tie-breaker to resolve ambiguity.
 For a proven `ROW_NUMBER = 1`, `MIN_BY` or `MAX_BY` lookup, a unique new winner
 can supersede a conflicting tie. Spark checks each window's own ordering, not
 a preceding sort. Ties can change `LAG`, `LEAD` or a running `ROWS` sum. A

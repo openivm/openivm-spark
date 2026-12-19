@@ -155,6 +155,24 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     }
   }
 
+  it("distinguishes signed zeros in a shared nested winner before the final string cast") {
+    sql("CREATE TABLE bit_bids(owner STRING, ref INT, score INT) USING DELTA")
+    sql("INSERT INTO bit_bids VALUES ('east',1,7),('clean',3,8)")
+    sql("CREATE TABLE bit_labels(ref INT, v DOUBLE, rev INT) USING DELTA")
+    sql("INSERT INTO bit_labels VALUES (1,CAST('-0.0' AS DOUBLE),1),(1,CAST('0.0' AS DOUBLE),1),(3,NULL,1)")
+    val query = """WITH bids AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC) rn FROM bit_bids
+      |), labels AS (SELECT ref,MAX_BY(STRUCT(v),rev) AS entry FROM bit_labels GROUP BY ref)
+      |SELECT LOWER(b.owner) owner,CAST(l.entry.v AS STRING) label FROM (SELECT * FROM bids WHERE rn=1) b
+      |LEFT JOIN labels l ON b.ref=l.ref""".stripMargin
+    val view = "bit_winner"
+    sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+    sql("INSERT INTO bit_bids VALUES ('west',1,9)")
+    rejectWithoutProgress(view, "MAX_BY")
+    sql("INSERT INTO bit_labels VALUES (1,CAST('-0.0' AS DOUBLE),2),(1,CAST('-0.0' AS DOUBLE),2)")
+    check(view, query)
+  }
+
   it("does not split a floating reduction across owners while retaining exact shared sums") {
     sql("CREATE TABLE reduction_bids(owner STRING, ref INT, score INT) USING DELTA")
     sql("INSERT INTO reduction_bids VALUES ('east',1,7),('clean',3,8)")
