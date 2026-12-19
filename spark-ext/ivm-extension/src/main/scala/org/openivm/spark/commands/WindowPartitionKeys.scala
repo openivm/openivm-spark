@@ -321,15 +321,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
-    // For a proven rn=1 consumer keep every possible winner, but no losing
-    // peer. Compute the real ROW_NUMBER alongside the candidate DENSE_RANK.
-    private def rankedPeers(w: Window, input: LogicalPlan): LogicalPlan = {
+    // During key discovery each first-place peer must survive a subsequent
+    // rn=1 filter. Only the real output needs the original ROW_NUMBER.
+    private def rankedPeers(w: Window, input: LogicalPlan, allWinners: Boolean): LogicalPlan = {
       val ranked = w.copy(child = input)
       w.windowExpressions match {
-        case Seq(Alias(e @ WindowExpression(_: RowNumber, _), _)) if firstOnly.get(w) == java.lang.Boolean.TRUE =>
+        case Seq(a @ Alias(e @ WindowExpression(_: RowNumber, _), _)) if firstOnly.get(w) == java.lang.Boolean.TRUE =>
           val peer = Alias(e.copy(windowFunction = DenseRank(w.orderSpec.map(_.child))), "openivm_peer_rank")()
           val both = ranked.copy(windowExpressions = w.windowExpressions :+ peer)
-          Project(ranked.output, Filter(EqualTo(peer.toAttribute, Literal(1)), both))
+          val output =
+            if (allWinners) input.output :+ Alias(peer.toAttribute, a.name)(exprId = a.exprId, qualifier = a.qualifier)
+            else ranked.output
+          Project(output, Filter(EqualTo(peer.toAttribute, Literal(1)), both))
         case _ => ranked
       }
     }
@@ -410,10 +413,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case _ => throw new Unproven("Cannot trace a changing calendar parameter")
         }
 
+    // A replay supplies keys, not rows for publication. A different winner
+    // can hide a tuple even if both winners lie inside the same restriction.
+    // Only widen a rank through operators where extra rows cannot hide keys.
+    private def replay(node: LogicalPlan, d: Domain, old: Boolean, allowPeers: Boolean = false): LogicalPlan =
+      read(node, d.copy(sharedLookup = true), old, allowPeers = allowPeers)
+
     // A replay of rn=1 need not pick the stored winner. Match lookup IDs
     // before ranking when the requested owners are partition-local.
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
-      def exact = project(read(node, d, old = false), terms)
+      def exact = {
+        val input =
+          if (sourceRows(node, d.terms ++ terms)) read(node, d, old = false)
+          else replay(node, d, old = false, allowPeers = true)
+        project(input, terms)
+      }
       if (!node.exists(_.isInstanceOf[Window])) exact
       else
         node match {
@@ -471,7 +485,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       ): Option[LogicalPlan] =
         affected(child, parts).map { keys =>
           val domain = Domain(parts, share(keys))
-          Union(Seq(true, false).map(old => project(apply(read(child, domain, old)), outputs)))
+          Union(Seq(true, false).map(old => project(apply(replay(child, domain, old)), outputs)))
         }
       if (fixed(node)) None
       else if (sources.containsKey(node)) feeds.get(sources.get(node)).map { feed =>
@@ -524,7 +538,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case w: Window                                                             =>
             // A partition can lose its old winner or acquire another owner. Include
             // every candidate in both images, without assuming a digest is unique.
-            if (firstOnly.get(w) == java.lang.Boolean.TRUE) both(w.child, w.partitionSpec, rankedPeers(w, _))
+            if (firstOnly.get(w) == java.lang.Boolean.TRUE)
+              both(w.child, w.partitionSpec, rankedPeers(w, _, allWinners = true))
             else both(w.child, w.partitionSpec, identity)
           case j: Join if j.joinType == FullOuter =>
             val (left, right) = fullKeys(j, terms)
@@ -545,8 +560,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             union(affected(j.left, pair.left), right).map { ids =>
               val keys = share(ids)
               Union(Seq(true, false).map { old =>
-                val l = read(j.left, Domain(pair.left, keys), old)
-                val r = read(j.right, Domain(pair.right, keys, pair.ordinary), old)
+                val l = replay(j.left, Domain(pair.left, keys), old, allowPeers = true)
+                // Extra matches on a nullable side can remove a null-extended row.
+                val r = replay(j.right, Domain(pair.right, keys, pair.ordinary), old, allowPeers = j.joinType == Inner)
                 project(j.copy(left = l, right = r), terms)
               })
             }
@@ -711,10 +727,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def input(node: LogicalPlan, old: Boolean): LogicalPlan =
       if (old) previous(sources.get(node) -> node.output.head.exprId) else node
 
-    private def read(node: LogicalPlan, d: Domain, old: Boolean, guards: List[Expression] = Nil): LogicalPlan = {
-      def throughChild(child: LogicalPlan, expressions: Terms): LogicalPlan = {
+    private def read(
+        node: LogicalPlan,
+        d: Domain,
+        old: Boolean,
+        guards: List[Expression] = Nil,
+        allowPeers: Boolean = false
+    ): LogicalPlan = {
+      def throughChild(child: LogicalPlan, expressions: Terms, widen: Boolean = false): LogicalPlan = {
         def bind(e: Expression) = through(e, node.output, expressions)
-        read(child, d.copy(terms = d.terms.map(bind)), old, guards.map(bind))
+        read(child, d.copy(terms = d.terms.map(bind)), old, guards.map(bind), widen)
       }
       prove(d.terms.forall(_.references.subsetOf(node.outputSet)), "Window key crosses a computed boundary")
       if (d.keys.maxRows.contains(0L)) LocalRelation(node.output)
@@ -725,14 +747,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         d.restrict(guards.foldLeft(input(node, old))((rows, guard) => Filter(guard, rows)))
       } else
         node match {
-          case p: Project                          => p.copy(child = throughChild(p.child, p.projectList))
+          case p: Project                          => p.copy(child = throughChild(p.child, p.projectList, allowPeers))
           case f: Filter if sourceRows(f, d.terms) => read(f.child, d, old, f.condition :: guards)
           case f: Filter =>
             val present  = splitConjunctivePredicates(f.condition).collect { case IsNotNull(e) => e }
             val required = d.terms.indices.filter(i => present.exists(_.semanticEquals(d.terms(i))))
-            f.copy(child = read(f.child, d.copy(nonNull = d.nonNull ++ required), old))
+            f.copy(child = read(f.child, d.copy(nonNull = d.nonNull ++ required), old, allowPeers = allowPeers))
           case _: SubqueryAlias | _: Distinct | _: Sort =>
-            node.withNewChildren(Seq(read(node.children.head, d, old, guards)))
+            node.withNewChildren(Seq(read(node.children.head, d, old, guards, allowPeers)))
           case g: Generate =>
             val inherited = d.terms.indices.filter(i => d.terms(i).references.subsetOf(g.child.outputSet))
             if (inherited.size == d.terms.size) g.copy(child = read(g.child, d, old))
@@ -743,7 +765,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             }
           case j @ Join(left, right, Cross, None, _) =>
             j.copy(left = read(left, d, old), right = snapshot(right, old))
-          case u: Union => u.withNewChildren(u.children.map(c => throughChild(c, c.output)))
+          case u: Union => u.withNewChildren(u.children.map(c => throughChild(c, c.output, allowPeers)))
           case w: Window =>
             val peers = w.partitionSpec ++ w.orderSpec.map(_.child)
             val calls = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e }).filterNot {
@@ -757,13 +779,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val partitions =
               if (local) d
               else {
-                val matches = read(w.child, d.copy(beforeRank = true), old)
+                val matches = replay(w.child, d.copy(beforeRank = true), old, allowPeers = true)
                 Domain(w.partitionSpec, share(project(matches, w.partitionSpec)), sharedLookup = true)
               }
-            val input   = read(w.child, partitions, old)
-            val ordered = if (partial) rankedPeers(w, input) else w.copy(child = input)
+            val input      = read(w.child, partitions, old)
+            val allWinners = allowPeers && firstOnly.get(w) == java.lang.Boolean.TRUE
+            val ordered    = if (partial) rankedPeers(w, input, allWinners) else w.copy(child = input)
             val checked =
-              if (!partial) ordered
+              if (!partial || allWinners) ordered
               else if ((d.sharedLookup && numbered) || calls.exists(positionSensitive))
                 stableLookup(ordered, peers, w.child.output, if (numbered) "ROW_NUMBER" else "window")
               else {
@@ -793,7 +816,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               }
               val seed    = witnesses.find(_._2.references.nonEmpty).toSeq
               val probe   = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
-              val matches = read(a.child, probe, old)
+              val matches = replay(a.child, probe, old, allowPeers = true)
               val groups = Domain(
                 a.groupingExpressions,
                 share(project(matches, a.groupingExpressions)),

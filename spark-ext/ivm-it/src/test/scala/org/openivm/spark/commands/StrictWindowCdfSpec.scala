@@ -410,6 +410,21 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("INSERT INTO sw_tuple_labels VALUES (1,'C',2)")
     refresh("sw_tuple", right, "ref<>1", windows = 2)
     refresh("sw_left_tuple", left, "ref<>1", windows = 2)
+
+    sql("INSERT INTO sw_tuple_bids VALUES ('gone',17,7),('gone',18,7)")
+    sql("INSERT INTO sw_tuple_labels VALUES (17,'X',1),(18,'Y',1)")
+    // One extra at each possible old tuple makes incomplete discovery observable
+    // even when replay happens to pick the same winner as CREATE.
+    sql("INSERT INTO sw_tuple_extras VALUES ('gone',17,'extra'),('gone',18,'extra')")
+    sql(s"CREATE MATERIALIZED VIEW sw_removed $strict AS $right")
+    sql(s"CREATE MATERIALIZED VIEW sw_left_removed $strict AS $left")
+    sql("DELETE FROM sw_tuple_bids WHERE owner='gone'")
+    refresh("sw_removed", right, "ref<17", windows = 2)
+    val scopes = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(r => r.viewName.endsWith("sw_removed") && r.stepName == "window_execution_scope")
+    scopes.map(_.detail) shouldBe Seq("scope=affected_partitions;changed_keys=1;selected_rows=2")
+    rejectWithoutProgress("sw_left_removed").getMessage should include("ROW_NUMBER")
   }
 
   it("traces a changed lookup occurrence even when the same feed is filtered out of the ranked union") {
