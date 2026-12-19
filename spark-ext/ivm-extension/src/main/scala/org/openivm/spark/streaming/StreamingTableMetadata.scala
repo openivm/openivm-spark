@@ -688,6 +688,7 @@ object StreamingTableMetadata {
       StreamingTableErrors.invalid(
         s"Target ${target.sqlIdentifier} changed ownership identity while it was being created"
       )
+    if (interrupted.isEmpty) StreamingDependencyWitness.initialize(spark, target.dataPath, target.deltaTableId)
     afterTargetBoundHookForTesting(spec.name)
     target
   }

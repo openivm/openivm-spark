@@ -6,7 +6,8 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.TimeUnit
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, StreamingDependencyCatalog}
+import org.openivm.spark.streaming.StreamingTableMetadata
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 import scala.jdk.CollectionConverters._
@@ -92,6 +93,13 @@ private[rocksdb] object GuardedSqlPersistenceProbe {
         val offset = version(base)
         require(CdfWatermarkCatalog.get(spark, mv, base).contains(offset))
         require(Files.isRegularFile(store.archive(GuardedSnapshotDecisions.Generation(created))))
+        val refreshed = generation.get
+        val child     = spark.sql(s"CREATE STREAMING TABLE gsql_child AS SELECT k FROM STREAM $mv").head()
+        val writer    = spark.streams.get(child.getAs[String]("query_id"))
+        try {
+          require(generation.exists(_ != refreshed))
+          writer.processAllAvailable()
+        } finally writer.stop()
         Files.write(
           receipt,
           Seq(ProcessHandle.current().pid().toString, generation.get, offset.toString, version(mv).toString).asJava,
@@ -104,6 +112,8 @@ private[rocksdb] object GuardedSqlPersistenceProbe {
         require(Files.notExists(local))
         // A normal catalog access must restore the watermark before REFRESH can change it.
         require(CdfWatermarkCatalog.get(spark, mv, base).contains(prior(2).toLong))
+        val identity = StreamingTableMetadata.canonicalIdentity(spark, Seq("gsql_child"))
+        require(StreamingDependencyCatalog.lookup(spark, identity).exists(_.sources.nonEmpty))
         require(version(mv) == prior(3).toLong)
         parity()
         sql(refresh)

@@ -395,6 +395,20 @@ dependencies are deduplicated. Missing, corrupt, or generation-mismatched
 dependency metadata aborts the operation before the requested upstream target
 is mutated.
 
+With [state synchronization](STATE_SYNCHRONIZATION.md), new streaming and
+materialized parents keep a generation marker and one marker per managed
+streaming child under `_openivm-streaming-children-v1` in the parent's Delta
+directory. Keep these files with the table, outside the local state tree.
+Before a destructive cascade, OpenIVM checks each visited parent's markers
+against the recovered graph. A valid but older snapshot can omit a child
+entirely, even when the parent record is intact.
+
+If the graph is incomplete, restore a current snapshot or resubmit the
+missing declarations in source order before retrying. Resuming a legacy
+generation cannot prove that all its children are known. Without a generation
+marker, synchronized deployments refuse automatic destructive cleanup; verify
+the dependents and perform a controlled migration instead.
+
 The cascade does not recreate descendants. After an upstream streaming rebuild,
 an orchestrator must resubmit all dropped streaming-table and materialized-view
 declarations in topological order so new checkpoints and definitions bind to

@@ -1,0 +1,176 @@
+package org.openivm.spark.common.rocksdb
+
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.{FeatureGate, StreamingDependencyCatalog}
+import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+import org.openivm.spark.streaming.StreamingTableMetadata
+
+import java.io.{File, IOException}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.concurrent.duration._
+
+class StreamingDependencyRecoverySpec extends IvmParitySpecBase("streaming-dependency-recovery") with InterceptMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.StateSyncUriKey                  -> new File(warehouseDir, "remote").toURI.toString,
+    FeatureGate.StateSyncAsyncEnabledKey         -> "false",
+    FeatureGate.StreamingCheckpointArchiveUriKey -> new File(warehouseDir, "archive").toURI.toString
+  )
+
+  private def drain(): Unit = {
+    val deadline = 30.seconds.fromNow
+    while (!OpenIvmStateSync.allBackupStatesIdleForTesting && deadline.hasTimeLeft()) Thread.sleep(20L)
+    OpenIvmStateSync.allBackupStatesIdleForTesting shouldBe true
+  }
+
+  private def restore(): Unit = {
+    drain()
+    OpenIvmRocksDBRegistry.closeAll()
+    deleteDir(new File(warehouseDir, "_openivm"))
+    OpenIvmStateSync.resetForTesting()
+  }
+
+  private def target(name: String) =
+    StreamingTableMetadata.resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
+
+  private def runStream(statement: String): String = {
+    val id    = sql(statement).head().getAs[String]("query_id")
+    val query = Option(spark.streams.get(id)).getOrElse(fail("Stream did not start"))
+    try query.processAllAvailable()
+    finally query.stop()
+    id
+  }
+
+  private def failPublication(statement: String, onCommit: Int = 1): Unit = {
+    val error    = new IOException("injected failure before marker rename")
+    val attempts = new AtomicInteger()
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() =>
+      if (attempts.incrementAndGet() == onCommit) throw error
+    )
+    try {
+      val failure = intercept[Exception](sql(statement).collect())
+      Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toList should contain(error)
+    } finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+  }
+
+  it("publishes before starting a writer, retries failure, and restores on first child access") {
+    sql("CREATE TABLE sdr_first_source USING DELTA AS SELECT 1 AS id")
+    runStream("CREATE STREAMING TABLE sdr_first_parent AS SELECT id FROM STREAM sdr_first_source")
+    val create = "CREATE STREAMING TABLE sdr_first_child AS SELECT id FROM STREAM sdr_first_parent"
+    failPublication(create)
+    val child    = target("sdr_first_child")
+    val metadata = new Path(child.checkpointLocation, "metadata")
+    metadata.getFileSystem(spark.sessionState.newHadoopConf()).exists(metadata) shouldBe false
+    spark.streams.active shouldBe empty
+    failPublication(create)
+
+    val id    = sql(create).head().getAs[String]("query_id")
+    val query = spark.streams.get(id)
+    try {
+      query.processAllAvailable()
+      val requests = OpenIvmStateSync.synchronousRequestCountForTesting(spark)
+      sql(create).head().getAs[String]("run_id") shouldBe query.runId.toString
+      OpenIvmStateSync.synchronousRequestCountForTesting(spark) shouldBe requests
+    } finally query.stop()
+    restore()
+    runStream(create) shouldBe id
+    assertMvCorrect("sdr_first_child", "SELECT 1 AS id")
+
+    val drop = "DROP STREAMING TABLE IF EXISTS sdr_first_child"
+    failPublication(drop)
+    sql(drop).collect()
+    restore()
+    StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
+    sql("DROP STREAMING TABLE sdr_first_parent").collect()
+  }
+
+  it("refuses an older parent-only archive after an async child commit, then cascades after repair") {
+    sql("CREATE TABLE sdr_source USING DELTA AS SELECT 1 AS id")
+    runStream("CREATE STREAMING TABLE sdr_parent AS SELECT id FROM STREAM sdr_source")
+    val parent = target("sdr_parent")
+    val create = "CREATE STREAMING TABLE sdr_child AS SELECT id FROM STREAM sdr_parent"
+    val failed = new AtomicBoolean()
+    spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "true")
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => {
+      failed.set(true)
+      throw new IOException("injected async failure before marker rename")
+    })
+    val id =
+      try runStream(create)
+      finally {
+        try drain()
+        finally {
+          OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+          spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+        }
+      }
+    failed.get() shouldBe true
+    val child = target("sdr_child")
+    val log   = DeltaLog.forTable(spark, new Path(child.dataPath))
+    log.update().transactions.get(id) shouldBe Some(0L)
+    val commit = new Path(child.checkpointLocation, "commits/0")
+    commit.getFileSystem(spark.sessionState.newHadoopConf()).exists(commit) shouldBe true
+    assertMvCorrect("sdr_child", "SELECT 1 AS id")
+    restore()
+    StreamingDependencyCatalog.lookup(spark, parent.identity) should not be empty
+    StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe empty
+    val rebuild = "CREATE STREAMING TABLE sdr_parent OPTIONS ('onQueryChange'='rebuild') " +
+      "AS SELECT id + 10 AS id FROM STREAM sdr_source"
+    Seq(rebuild, "DROP STREAMING TABLE sdr_parent").foreach { statement =>
+      intercept[AnalysisException](sql(statement).collect()).getMessage should include(
+        "Incomplete streaming dependencies"
+      )
+    }
+    target("sdr_parent") shouldBe parent
+    target("sdr_child") shouldBe child
+    StreamingTableMetadata.pendingResetIntent(spark, parent) shouldBe empty
+    intercept[AnalysisException](sql("DROP STREAMING TABLE sdr_child").collect()).getMessage should
+      include("Missing streaming dependencies")
+
+    runStream(create) shouldBe id
+    restore()
+    // The first snapshot covers the reset plan. Lose the second, after deleting the child.
+    failPublication(rebuild, onCommit = 2)
+    spark.catalog.tableExists("sdr_child") shouldBe false
+    commit.getFileSystem(spark.sessionState.newHadoopConf()).exists(commit) shouldBe false
+    restore()
+    failPublication(rebuild)
+    StreamingTableMetadata.pendingResetIntent(spark, parent.identity) should not be empty
+    restore()
+    runStream(rebuild)
+    assertMvCorrect("sdr_parent", "SELECT 11 AS id")
+    restore()
+    StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe empty
+    sql("DROP STREAMING TABLE sdr_parent").collect()
+  }
+
+  it("does not replay a reset plan that omits a child created after interruption") {
+    sql("CREATE TABLE sdr_retry_source USING DELTA AS SELECT 1 AS id")
+    runStream("CREATE STREAMING TABLE sdr_retry_parent AS SELECT id FROM STREAM sdr_retry_source")
+    val parent = target("sdr_retry_parent")
+    val rebuild = "CREATE STREAMING TABLE sdr_retry_parent OPTIONS ('onQueryChange'='rebuild') " +
+      "AS SELECT id + 10 AS id FROM STREAM sdr_retry_source"
+    failPublication(rebuild)
+    StreamingTableMetadata.pendingResetIntent(spark, parent) should not be empty
+    runStream("CREATE STREAMING TABLE sdr_retry_child AS SELECT id FROM STREAM sdr_retry_parent")
+    intercept[AnalysisException](sql(rebuild).collect()).getMessage should include("Incomplete streaming dependencies")
+    target("sdr_retry_parent") shouldBe parent
+    assertMvCorrect("sdr_retry_child", "SELECT 1 AS id")
+  }
+
+  it("does not certify a legacy generation by resuming its writer") {
+    sql("CREATE TABLE sdr_legacy_source USING DELTA AS SELECT 1 AS id")
+    val create = "CREATE STREAMING TABLE sdr_legacy AS SELECT id FROM STREAM sdr_legacy_source"
+    val id     = runStream(create)
+    val parent = target("sdr_legacy")
+    val dir    = new Path(parent.dataPath, "_openivm-streaming-children-v1")
+    val fs     = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.rename(dir, new Path(dir.getParent, "_saved")) shouldBe true
+    restore()
+    runStream(create) shouldBe id
+    intercept[AnalysisException](sql("DROP STREAMING TABLE sdr_legacy").collect()).getMessage should
+      include("missing generation witness")
+    assertMvCorrect("sdr_legacy", "SELECT 1 AS id")
+  }
+}

@@ -91,6 +91,7 @@ import org.openivm.spark.optimizer.{
   SharedMaxByAggregateRule
 }
 import org.openivm.spark.streaming.{
+  StreamingDependencyWitness,
   StreamingInsightEvents,
   StreamingLifecycleSettings,
   StreamingQueryStopException,
@@ -4939,6 +4940,7 @@ case class CreateMaterializedViewCommand(
           // a `DeltaTable.history` read would submit a Spark job that has to
           // queue behind the concurrent Delta data writes for a task slot.
           val version = DeltaTableVersion.requireLatest(spark, dataLocation)
+          if (!reusedDeltaPath) StreamingDependencyWitness.initialize(spark, dataLocation, writtenDataTableId.get)
           OpenIvmStateBarrier.withMutation(spark) {
             beforeMetadataPublication()
             DeltaInputPlan.bindTarget(approval, writtenDataTableId.get)

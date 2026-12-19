@@ -14,6 +14,7 @@ import org.apache.spark.sql.delta.{DeltaLog, DeltaOptions}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryException, StreamingQueryListener}
 import org.apache.spark.sql.types.{TimestampNTZType, TimestampType}
 import org.openivm.spark.commands.{DeltaInputPlan, MaterializedViewLifecycle, RefreshMutex}
+import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.common.{
   LifecycleDeadline,
   LifecycleDeadlineContext,
@@ -28,6 +29,7 @@ import org.openivm.spark.common.{
 import org.slf4j.LoggerFactory
 
 import java.util.concurrent.{ConcurrentHashMap, ScheduledFuture}
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import java.util.{Collections, UUID, WeakHashMap}
 import scala.concurrent.duration.FiniteDuration
@@ -348,6 +350,7 @@ object StreamingTableManager {
               )
               emitAlreadyCompletedDescendants(spark, insight, intent)
               stopRecoveryWriter(spark, spec.name, intent, insight.stopDeadline)
+              StreamingDependencyWitness.retireCompleted(spark, intent)
               if (!interrupted.exists(_.dataPath == intent.targetPath)) {
                 val archived = StreamingTableMetadata.deleteResetOwnedPath(
                   spark,
@@ -574,7 +577,8 @@ object StreamingTableManager {
         completedIdentities = Set.empty,
         reason = "explicit_drop"
       )
-      if (ifExists)
+      if (ifExists) {
+        OpenIvmStateSync.prepareDropBackup(spark, removed = false)()
         return StreamingTableStatus(
           tableName = StreamingTableMetadata.quoteMultipart(name),
           queryId = None,
@@ -586,6 +590,7 @@ object StreamingTableManager {
           lastProgress = None,
           lastFailure = None
         )
+      }
       StreamingTableErrors.invalid(
         s"Streaming table ${StreamingTableMetadata.quoteMultipart(name)} does not exist"
       )
@@ -623,7 +628,7 @@ object StreamingTableManager {
     val materializedLockKeys =
       target.identity +: descendants.map(_.identity)
     val admissionDeadline = insight.startAdmission()
-    RefreshMutex.withLocks(materializedLockKeys, admissionDeadline) {
+    val (result, publish) = RefreshMutex.withLocks(materializedLockKeys, admissionDeadline) {
       StreamingTableRegistry.withTargetLocks(spark, streamingLockKeys, admissionDeadline) {
         val verifiedDescendants =
           resolveCascadeDescendantsForRebuild(spark, target, manifest)
@@ -710,7 +715,7 @@ object StreamingTableManager {
           )
           StreamingTableRegistry.forget(spark, registryKey)
           RetainedDeltaRows.retire(spark, RetainedDeltaRows.streamOwner(target.identity))
-          StreamingDependencyCatalog.remove(spark, target.identity)
+          StreamingDependencyWitness.retire(spark, target.identity, target.deltaTableId)
           val status = StreamingTableStatus(
             tableName = target.sqlIdentifier,
             queryId = None,
@@ -722,10 +727,12 @@ object StreamingTableManager {
             lastProgress = None,
             lastFailure = None
           )
-          status
+          status -> OpenIvmStateSync.prepareDropBackup(spark, removed = true)
         }
       }
     }
+    publish()
+    result
   }
 
   def show(
@@ -1045,9 +1052,9 @@ object StreamingTableManager {
       inputs: Option[StreamingInputScope]
   ): StreamingTableStatus = {
     inputs.foreach(_.verifyAdmission(spark))
-    reconcileResetJournal(spark, target, storedManifest, definition, runtime)
-    val manifest     = adoptResumableDrift(spark, target, storedManifest, spec, definition, expandsViews)
-    val adoptedDrift = manifest ne storedManifest
+    val completedReset = reconcileResetJournal(spark, target, storedManifest, definition, runtime)
+    val manifest       = adoptResumableDrift(spark, target, storedManifest, spec, definition, expandsViews)
+    val adoptedDrift   = manifest ne storedManifest
 
     val exactDefinition            = manifest.definitionHash == definition.fingerprint
     val compatibleLegacyDefinition = !exactDefinition && compatibleDefinition(manifest, definition)
@@ -1095,6 +1102,7 @@ object StreamingTableManager {
         inputs
       )
     } else {
+      completedReset.foreach(StreamingDependencyWitness.retireCompleted(spark, _))
       val registryKey   = StreamingTableRegistry.targetKey(target)
       val observedQuery = StreamingTableRegistry.findActive(spark, registryKey, target)
       if (observedQuery.exists(query => !query.isActive))
@@ -1108,7 +1116,8 @@ object StreamingTableManager {
           StreamingTableMetadata.replaceManifest(spark, target, definition)
         else manifest
       if (active.nonEmpty && !changedTuning) {
-        publishDependencyTarget(spark, target, definition)
+        publishDependencyTarget(spark, target, definition, reuseActive = completedReset.isEmpty)
+        completedReset.foreach(StreamingTableMetadata.clearResetIntent(spark, _))
         insight.selectBranch(org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S2)
         StreamingInsightEvents.branch(
           spark,
@@ -1190,6 +1199,7 @@ object StreamingTableManager {
           insight.operationId,
           inputs
         )
+        completedReset.foreach(StreamingTableMetadata.clearResetIntent(spark, _))
         insight.observe(status)
         StreamingInsightEvents.action(
           spark,
@@ -1264,6 +1274,7 @@ object StreamingTableManager {
       StreamingTableErrors.invalid(
         s"Downstream dependencies for ${target.sqlIdentifier} changed during rebuild admission; resubmit CREATE"
       )
+    pending.foreach(StreamingDependencyWitness.verifyReset(spark, _))
     val branchCode =
       if (pending.nonEmpty) org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S7
       else org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S5
@@ -1325,7 +1336,7 @@ object StreamingTableManager {
           StreamingTableErrors.invalid(
             s"Downstream dependencies for ${target.sqlIdentifier} changed during rebuild admission"
           )
-        val written = StreamingTableMetadata.writeOrVerifyResetIntent(
+        StreamingTableMetadata.writeOrVerifyResetIntent(
           spark,
           target,
           definition.fingerprint,
@@ -1334,9 +1345,9 @@ object StreamingTableManager {
           descendants,
           operationId = insight.operationId
         )
-        StreamingDependencyCatalog.backupNow(spark)
-        written
       }
+      pending.foreach(StreamingDependencyWitness.retireCompleted(spark, _))
+      StreamingDependencyCatalog.backupNow(spark)
       val afterDescendants = dropCascadeDescendants(spark, intent, insight)
       StreamingInsightEvents.action(
         spark,
@@ -1398,7 +1409,7 @@ object StreamingTableManager {
       )
       StreamingTableRegistry.forget(spark, registryKey)
       RetainedDeltaRows.retire(spark, RetainedDeltaRows.streamOwner(target.identity))
-      StreamingDependencyCatalog.remove(spark, target.identity)
+      StreamingDependencyWitness.retire(spark, target.identity, target.deltaTableId)
       val upstreamDropped = afterDescendants.copy(upstreamDropped = true)
       StreamingTableMetadata.updateResetIntent(spark, afterDescendants, upstreamDropped)
 
@@ -1621,6 +1632,10 @@ object StreamingTableManager {
       case Some(rootRecord) =>
         validateDependencyTarget(rootRecord, root)
         streamingNode(spark, rootRecord)
+      case None if StreamingDependencyWitness.configured(spark) =>
+        StreamingTableErrors.invalid(
+          s"Missing streaming dependencies for ${root.sqlIdentifier}; resubmit its declaration before cleanup"
+        )
       case None =>
         CascadeNode(
           StreamingTableCascadeTarget(
@@ -1678,7 +1693,9 @@ object StreamingTableManager {
       spark: SparkSession,
       parent: CascadeNode
   ): Seq[CascadeNode] = {
-    val streamingChildren = StreamingDependencyCatalog.directChildren(spark, parent.target.identity).map { child =>
+    val records = StreamingDependencyCatalog.directChildren(spark, parent.target.identity)
+    StreamingDependencyWitness.verify(spark, parent.target, records)
+    val streamingChildren = records.map { child =>
       val source = child.sources
         .find(_.parentIdentity == parent.target.identity)
         .getOrElse(
@@ -1966,7 +1983,7 @@ object StreamingTableManager {
         }
         StreamingTableRegistry.forget(spark, registryKey)
         RetainedDeltaRows.retire(spark, RetainedDeltaRows.streamOwner(descendant.identity))
-        StreamingDependencyCatalog.remove(spark, descendant.identity)
+        StreamingDependencyWitness.retire(spark, descendant.identity, descendant.deltaTableId)
         result
 
       case "materialized" =>
@@ -1999,24 +2016,29 @@ object StreamingTableManager {
       spark: SparkSession,
       target: StreamingTableTarget,
       definition: StreamingTableDefinition,
-      resolvedSources: Seq[StreamingDependencySource] = Seq.empty
+      resolvedSources: Seq[StreamingDependencySource] = Seq.empty,
+      reuseActive: Boolean = false
   ): Unit = {
     val sources =
       if (resolvedSources.nonEmpty) resolvedSources else resolveManagedDependencySources(spark, definition)
 
-    StreamingDependencyCatalog.publish(
-      spark,
-      StreamingDependencyTarget(
-        identity = target.identity,
-        name = target.name,
-        dataPath = target.dataPath,
-        deltaTableId = target.deltaTableId,
-        tableId = target.tableId,
-        definitionHash = definition.fingerprint,
-        formatVersion = definition.formatVersion,
-        sources = sources
-      )
+    val record = StreamingDependencyTarget(
+      identity = target.identity,
+      name = target.name,
+      dataPath = target.dataPath,
+      deltaTableId = target.deltaTableId,
+      tableId = target.tableId,
+      definitionHash = definition.fingerprint,
+      formatVersion = definition.formatVersion,
+      sources = sources
     )
+    val entry = StreamingTableRegistry.entry(spark, StreamingTableRegistry.targetKey(target), target)
+    if (reuseActive && entry.dependencyPublished.get() && StreamingDependencyCatalog.isCurrent(spark, record)) return
+    // Only this request's callback can acknowledge it. An older async pass may finish after a retry.
+    val published = new AtomicBoolean()
+    entry.dependencyPublished = published
+    StreamingDependencyWitness.record(spark, record)
+    StreamingDependencyCatalog.publish(spark, record, () => published.set(true))
   }
 
   private def resolveManagedDependencySources(
@@ -2144,8 +2166,8 @@ object StreamingTableManager {
       manifest: StreamingTableManifest,
       definition: StreamingTableDefinition,
       runtime: StreamingRuntimeOptions
-  ): Unit =
-    StreamingTableMetadata.pendingResetIntent(spark, target).foreach { intent =>
+  ): Option[StreamingTableResetIntent] =
+    StreamingTableMetadata.pendingResetIntent(spark, target).filter { intent =>
       val matchesReplacement =
         intent.targetIdentity == target.identity &&
           intent.targetPath == target.dataPath &&
@@ -2154,16 +2176,16 @@ object StreamingTableManager {
         matchesReplacement &&
           definition.matchesFingerprint(manifest.definitionHash) &&
           target.deltaTableId != intent.oldDeltaTableId
-      if (completedReplacement) StreamingTableMetadata.clearResetIntent(spark, intent)
-      else if (!matchesReplacement || runtime.onQueryChange != "rebuild")
+      if (!completedReplacement && (!matchesReplacement || runtime.onQueryChange != "rebuild"))
         StreamingTableErrors.invalid(
           s"Streaming table ${target.sqlIdentifier} has an incomplete reset journal; " +
             "resubmit the exact replacement with onQueryChange=rebuild or recover manually"
         )
-      else if (target.deltaTableId != intent.oldDeltaTableId)
+      else if (!completedReplacement && target.deltaTableId != intent.oldDeltaTableId)
         StreamingTableErrors.invalid(
           s"Streaming table ${target.sqlIdentifier} reset journal does not match the current target generation"
         )
+      completedReplacement
     }
 
   private def startNative(
@@ -2568,6 +2590,7 @@ private[streaming] object StreamingTableRegistry {
     @volatile var queryId: String                        = null
     @volatile var runId: String                          = null
     @volatile var definitionHash: String                 = null
+    @volatile var dependencyPublished: AtomicBoolean     = new AtomicBoolean()
     @volatile var lastFailure: String                    = null
     @volatile var lastProgress: String                   = null
     private var terminated                               = true

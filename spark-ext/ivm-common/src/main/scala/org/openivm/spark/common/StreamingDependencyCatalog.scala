@@ -10,7 +10,6 @@ import org.openivm.spark.common.rocksdb.{
   RocksDBCodec
 }
 
-import java.nio.file.{Files, Paths}
 import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
@@ -50,10 +49,28 @@ object StreamingDependencyCatalog {
   def lifecycleLockKey(identity: String): String =
     identity.stripPrefix("materialized:")
 
-  def exists(spark: SparkSession): Boolean =
-    Files.exists(Paths.get(OpenIvmStatePaths.streamingDependencyDbPath(spark), "CURRENT"))
+  def exists(spark: SparkSession): Boolean = {
+    OpenIvmStateSync.maybeRestore(spark)
+    OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.streamingDependencyDbPath(spark))
+  }
 
-  def publish(spark: SparkSession, target: StreamingDependencyTarget): Unit = {
+  private[openivm] def isCurrent(spark: SparkSession, target: StreamingDependencyTarget): Boolean =
+    exists(spark) && {
+      val db = open(spark)
+      db.withSession {
+        readTarget(db, target.identity).contains(target) &&
+        target.sources.forall(source => db.get(ChildrenCf, childKey(source.parentIdentity, target.identity)).isDefined)
+      }
+    }
+
+  def publish(spark: SparkSession, target: StreamingDependencyTarget): Unit =
+    publish(spark, target, () => ())
+
+  private[openivm] def publish(
+      spark: SparkSession,
+      target: StreamingDependencyTarget,
+      afterPublish: () => Unit
+  ): Unit = {
     validateTarget(target)
     val db = open(spark)
     db.withSession {
@@ -85,7 +102,8 @@ object StreamingDependencyCatalog {
         )
       }
     }
-    OpenIvmStateSync.backupAsync(spark)
+    // Capture needs the exclusive root barrier, so it must run after the RocksDB session closes.
+    OpenIvmStateSync.backupForCommand(spark, afterPublish)
   }
 
   def lookup(spark: SparkSession, identity: String): Option[StreamingDependencyTarget] =
@@ -121,11 +139,19 @@ object StreamingDependencyCatalog {
     }
   }
 
-  def remove(spark: SparkSession, childIdentity: String): Unit = {
-    if (!exists(spark)) return
+  def remove(spark: SparkSession, childIdentity: String): Unit =
+    OpenIvmStateSync.prepareDropBackup(spark, removeLocal(spark, childIdentity).isDefined)()
+
+  /** Cascades publish once at the enclosing DROP or replacement CREATE, not once per descendant. */
+  private[openivm] def removeLocal(
+      spark: SparkSession,
+      childIdentity: String,
+      expectedDeltaId: Option[String] = None
+  ): Option[StreamingDependencyTarget] = {
+    if (!exists(spark)) return None
     val db = open(spark)
     db.withSession {
-      readTarget(db, childIdentity).foreach { target =>
+      readTarget(db, childIdentity).filter(t => expectedDeltaId.forall(_ == t.deltaTableId)).map { target =>
         db.withBatch { batch =>
           target.sources.foreach { source =>
             OpenIvmRocksDBBatchOps.delete(
@@ -142,9 +168,9 @@ object StreamingDependencyCatalog {
             RocksDBCodec.utf8(childIdentity)
           )
         }
+        target
       }
     }
-    OpenIvmStateSync.backupAsync(spark)
   }
 
   def backupNow(spark: SparkSession): Unit =
