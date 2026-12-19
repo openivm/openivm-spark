@@ -405,7 +405,10 @@ private[commands] object DeltaInputs {
     }.toMap
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
     RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
-    val before    = prior.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+    val exactBefore = changes.collect {
+      case (name, change) if !old(name).rule.policy.skip => name -> change.beforeImageVersion
+    }
+    val before    = prior.atVersions(exactBefore).withInputs(points.flatMap(_.retained(spark, view)).toMap)
     val overwrite = changes.values.exists(_.overwrites.nonEmpty)
     // For a proved reset the pinned end snapshot already includes every exact correction.
     // Only skipping inputs still need their accepted rows to rebuild the logical cut.

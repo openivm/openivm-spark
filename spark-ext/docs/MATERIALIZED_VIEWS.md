@@ -116,6 +116,11 @@ rows, including inserts in the same commit. Appended business events (even
 ones called deletes) and proven insert-only MERGEs still count. Maintenance
 with `dataChange=false` only advances the source position.
 
+For exact inputs, including managed lookups, refresh can read the before
+image from newer files only when the Delta log proves every intervening
+commit preserved the snapshot. This stops at the first change, even if
+more maintenance follows. The recorded interval and signed feed stay intact.
+
 Options belong to this definition, not to the table, session or downstream
 consumers. Every occurrence of a given input must agree. An annotation on a
 stored view applies to its physical inputs. For a CTE, annotate the table

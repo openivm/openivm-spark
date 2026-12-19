@@ -55,6 +55,7 @@ object DeltaSourceChanges {
       end: Long,
       cdf: Boolean,
       changes: Vector[Change],
+      private[spark] val beforeImageVersion: Long,
       val accepted: Vector[(Long, Long)],
       val skipped: Vector[(Long, Long)],
       val maintenance: Vector[(Long, Long)],
@@ -183,6 +184,7 @@ object DeltaSourceChanges {
         require(active.put(file.path, file).isEmpty, s"Ambiguous active Delta file ${file.path}")
       }
     }
+    var equivalent  = start
     var fileCount   = if (needCoverage && start >= 0) base.numOfFiles else 0L
     val accepted    = Vector.newBuilder[Long]
     val skipped     = Vector.newBuilder[Long]
@@ -210,6 +212,8 @@ object DeltaSourceChanges {
       val info   = entries.collectFirst { case i: CommitInfo => i }
       val noRows = added.isEmpty && removed.isEmpty
       require(!noRows || cdc.isEmpty, s"Delta CDC without a data change at $version")
+      // A commit with no feed rows is not necessarily safe to cross when reading the before image.
+      if (noRows && equivalent == version - 1L && preservesSnapshot(base.metadata, entries)) equivalent = version
       if (noRows && (files.nonEmpty || tombstones.nonEmpty || !info.exists(isOverwrite))) maintenance += version
       else {
         val commit    = info.getOrElse(throw new IllegalStateException(s"Missing Delta commit info at $version"))
@@ -247,6 +251,7 @@ object DeltaSourceChanges {
       end,
       cdf,
       changes.result(),
+      equivalent,
       ranges(accepted.result()),
       ranges(skipped.result()),
       ranges(maintenance.result()),

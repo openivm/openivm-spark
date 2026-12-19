@@ -1,11 +1,22 @@
 package org.openivm.spark.commands
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{
+  DeltaSourcePolicy,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  RefreshProfileCatalog,
+  RefreshTypeCode
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
+import java.net.URI
+import java.nio.file.{Files, Paths}
 import java.time.{Instant, LocalDate, ZoneOffset}
+import scala.jdk.CollectionConverters._
 
 class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
@@ -97,6 +108,38 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     rejected.changeWatermarks shouldBe previous.changeWatermarks
     ClockedCdf.recordedInstant(rejected) shouldBe ClockedCdf.recordedInstant(previous)
     mvDataVersion(mv) shouldBe previous.lastVersion
+  }
+
+  it("reads the compacted lookup before a correction without moving the subscription cut or losing skipped rows") {
+    val body = inventory("invsub_")
+    val mv   = "invsub_kept"
+    val policy = body
+      .replace("invsub_events", "invsub_events WITH ('changeFeedMode'='log','skipChangeCommits'='true')")
+      .replace("invsub_owners", "invsub_owners WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $policy")
+    def files    = spark.table("invsub_owners").inputFiles.toSet
+    val original = files
+    sql("OPTIMIZE invsub_owners").collect()
+    val maintenance = spark.newSession()
+    maintenance.conf.set("spark.sql.sources.parallelPartitionDiscovery.parallelism", "1")
+    val lite = if (spark.version.startsWith("4.")) " LITE" else ""
+    maintenance.sql(s"VACUUM invsub_owners$lite RETAIN 168 HOURS").collect()
+    val obsolete = original -- files
+    obsolete should not be empty
+    Files.move(Paths.get(new URI(obsolete.head)), Paths.get(warehouseDir, "retired.parquet"))
+
+    sql("DELETE FROM invsub_events")
+    sql("UPDATE invsub_owners SET tag='revised' WHERE id='one'")
+    sql("ALTER TABLE invsub_owners SET TBLPROPERTIES ('owner.note'='after correction')")
+    refreshMv(mv)
+    assertMvCorrect(mv, body.replace("invsub_events", "invsub_events VERSION AS OF 1"))
+    val meta   = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    val cut    = new ObjectMapper().readTree(meta.properties(DeltaSourcePolicy.Property))
+    val lookup = cut.get("sources").elements().asScala.find(_.get("name").asText().endsWith("invsub_owners")).get
+    lookup.get("start_version").asLong() shouldBe 2L
+    lookup.get("maintenance_ranges").toString shouldBe "[[3,5],[7,7]]"
+    lookup.get("accepted_ranges").toString shouldBe "[[6,6]]"
+    lookup.get("version").asLong() shouldBe 7L
   }
 
   it("skips a clocked lookup only when both the driving input and the stored result are empty") {
