@@ -304,12 +304,18 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def changedInput(node: LogicalPlan): Boolean =
       node.exists(n => sources.containsKey(n) && feeds.contains(sources.get(n)))
 
-    // Only these filters can be replayed on individual images. In particular,
-    // a rank or HAVING filter must not hide an input that can change its peers.
-    private def sourceRows(node: LogicalPlan): Boolean =
+    // The restored definition can lower DISTINCT to GROUP BY with a hidden
+    // count. Only predicates on grouping values survive that boundary.
+    private def sourceRows(node: LogicalPlan, terms: Terms): Boolean =
       sources.containsKey(node) || (node match {
-        case _: Project | _: Filter | _: SubqueryAlias | _: Union => node.children.forall(sourceRows)
-        case _                                                    => false
+        case p: Project => sourceRows(p.child, terms.map(through(_, p.output, p.projectList)))
+        case f: Filter  => sourceRows(f.child, f.condition +: terms)
+        case u: Union   => u.children.forall(c => sourceRows(c, terms.map(through(_, u.output, c.output))))
+        case _: SubqueryAlias | _: Distinct | _: Sort => sourceRows(node.children.head, terms)
+        case a: Aggregate if a.groupingExpressions.nonEmpty =>
+          val mapped = grouped(a, terms)
+          mapped.forall(functionOf(_, a.groupingExpressions)) && sourceRows(a.child, mapped)
+        case _ => false
       })
 
     // Compare only the singleton parameters actually used, or the dates they
@@ -329,7 +335,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // If a shared parameter itself moves, every owner on either side can
     // depend on it. Enumerate their raw keys without running any windows.
     private def allOwners(node: LogicalPlan, terms: Terms): LogicalPlan =
-      if (sourceRows(node)) Union(Seq(true, false).map(old => project(snapshot(node, old), terms)))
+      if (sourceRows(node, terms)) Union(Seq(true, false).map(old => project(snapshot(node, old), terms)))
       else
         node match {
           case p: Project => allOwners(p.child, terms.map(through(_, p.output, p.projectList)))
@@ -391,7 +397,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       else
         node match {
           case p: Project => affected(p.child, terms.map(through(_, p.output, p.projectList)))
-          case f: Filter if sourceRows(f.child) =>
+          case f: Filter if sourceRows(f, terms) =>
             val needed = f.references ++ AttributeSet(terms.flatMap(_.references))
             val attrs  = f.output.filter(needed.contains)
             affected(f.child, attrs).map { images =>
@@ -474,21 +480,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def input(node: LogicalPlan, old: Boolean): LogicalPlan =
       if (old) previous(sources.get(node) -> node.output.head.exprId) else node
 
-    private def read(node: LogicalPlan, d: Domain, old: Boolean): LogicalPlan = {
+    private def read(node: LogicalPlan, d: Domain, old: Boolean, guards: List[Expression] = Nil): LogicalPlan = {
+      def throughChild(child: LogicalPlan, expressions: Terms): LogicalPlan = {
+        def bind(e: Expression) = through(e, node.output, expressions)
+        read(child, d.copy(terms = d.terms.map(bind)), old, guards.map(bind))
+      }
       prove(d.terms.forall(_.references.subsetOf(node.outputSet)), "Window key crosses a computed boundary")
       if (d.keys.maxRows.contains(0L)) LocalRelation(node.output)
       else if (fixed(node)) d.restrict(node)
-      else if (sources.containsKey(node)) d.restrict(input(node, old))
-      else
+      else if (sources.containsKey(node)) {
+        // Keep the key semi-join below DISTINCT and Sort, but above the
+        // source predicates that make its expressions safe to evaluate.
+        d.restrict(guards.foldLeft(input(node, old))((rows, guard) => Filter(guard, rows)))
+      } else
         node match {
-          case p: Project =>
-            p.copy(child = read(p.child, d.copy(terms = d.terms.map(through(_, p.output, p.projectList))), old))
-          case f: Filter if sourceRows(f.child) => d.restrict(snapshot(f, old))
+          case p: Project                          => p.copy(child = throughChild(p.child, p.projectList))
+          case f: Filter if sourceRows(f, d.terms) => read(f.child, d, old, f.condition :: guards)
           case f: Filter =>
             val present  = splitConjunctivePredicates(f.condition).collect { case IsNotNull(e) => e }
             val required = d.terms.indices.filter(i => present.exists(_.semanticEquals(d.terms(i))))
             f.copy(child = read(f.child, d.copy(nonNull = d.nonNull ++ required), old))
-          case _: SubqueryAlias | _: Distinct | _: Sort => node.withNewChildren(Seq(read(node.children.head, d, old)))
+          case _: SubqueryAlias | _: Distinct | _: Sort =>
+            node.withNewChildren(Seq(read(node.children.head, d, old, guards)))
           case g: Generate =>
             val inherited = d.terms.indices.filter(i => d.terms(i).references.subsetOf(g.child.outputSet))
             if (inherited.size == d.terms.size) g.copy(child = read(g.child, d, old))
@@ -499,10 +512,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             }
           case j @ Join(left, right, Cross, None, _) =>
             j.copy(left = read(left, d, old), right = snapshot(right, old))
-          case u: Union =>
-            u.withNewChildren(u.children.map { c =>
-              read(c, d.copy(terms = d.terms.map(through(_, u.output, c.output))), old)
-            })
+          case u: Union => u.withNewChildren(u.children.map(c => throughChild(c, c.output)))
           case w: Window if d.terms.forall(partitionLocal(w, _, expandProject = true)) =>
             w.copy(child = read(w.child, d, old))
           case w: Window =>
@@ -513,7 +523,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val mapped = grouped(a, d.terms)
             val common = mapped.indices.filter(i => functionOf(mapped(i), a.groupingExpressions))
             if (common.size == mapped.size)
-              a.copy(child = read(a.child, d.copy(terms = mapped), old))
+              a.copy(child = throughChild(a.child, a.aggregateExpressions))
             else {
               // Independent extrema need not occur on one row. Use one witness
               // plus group-invariant terms, then check the complete tuple above.

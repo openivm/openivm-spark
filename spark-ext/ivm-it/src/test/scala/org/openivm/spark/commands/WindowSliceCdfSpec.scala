@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Sort}
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   DeltaCommitClassifier,
@@ -301,19 +302,30 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
       sql("INSERT INTO slice_guarded VALUES ('1',1,true),('2',2,true)")
       sql("CREATE TABLE slice_guard_labels(n INT, label STRING) USING DELTA")
       sql("INSERT INTO slice_guard_labels VALUES (1,'first'),(2,'stable')")
-      val query = tokenRanks("SELECT CAST(s AS INT) AS n,rev FROM slice_guarded WHERE active", "slice_guard_labels")
-      val view  = "slice_guard_rank"
-      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
-      val version = mvDataVersion(view)
-      sql("INSERT INTO slice_guarded VALUES ('bad',4,false),('inactive',5,false)")
-      refreshMv(view)
-      mvDataVersion(view) shouldBe version
+      val derived = "SELECT DISTINCT s,rev,active FROM slice_guarded ORDER BY rev"
+      val ranks = Seq("slice_guard_rank" -> "slice_guarded", "slice_guard_distinct" -> s"($derived) t").map {
+        case (view, input) =>
+          val query = tokenRanks(s"SELECT CAST(s AS INT) AS n,rev FROM $input WHERE active", "slice_guard_labels")
+          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+          view -> query
+      }
+      val plan = sql(ranks.last._2).queryExecution.analyzed
+      plan.exists(_.isInstanceOf[Distinct]) shouldBe true
+      plan.exists(_.isInstanceOf[Sort]) shouldBe true
+      def check(): Unit = ranks.foreach { case (view, query) =>
+        refreshMv(view)
+        assertMvCorrect(view, query)
+      }
+      sql("INSERT INTO slice_guarded VALUES ('bad',4,false),('bad',4,false),('inactive',5,false)")
+      ranks.foreach { case (view, _) =>
+        val version = mvDataVersion(view)
+        refreshMv(view)
+        mvDataVersion(view) shouldBe version
+      }
       sql("UPDATE slice_guarded SET s='1',active=true WHERE rev=4")
-      refreshMv(view)
-      assertMvCorrect(view, query)
+      check()
       sql("UPDATE slice_guarded SET s='bad',active=false WHERE rev=4")
-      refreshMv(view)
-      assertMvCorrect(view, query)
+      check()
     }
   }
 
