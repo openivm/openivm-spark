@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode {
@@ -226,5 +226,65 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
       .load(mvDataLocation("request_labels"))
       .where("public_id='keep'")
       .count() shouldBe 0L
+  }
+
+  private def joinedRank(view: String, pinned: Boolean): String = {
+    sql(s"CREATE TABLE ${view}_facts(id INT, rev INT) USING DELTA")
+    sql(s"INSERT INTO ${view}_facts VALUES (1,1),(2,1)")
+    sql(s"CREATE TABLE ${view}_dim(id INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO ${view}_dim VALUES (1,'changed'),(2,'stable')")
+    val pin =
+      if (pinned) " VERSION AS OF " + sql(s"DESCRIBE HISTORY ${view}_dim").selectExpr("max(version)").head().getLong(0)
+      else ""
+    val query = s"""WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY rev DESC) rn FROM ${view}_facts
+      |), labels AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY label) rn FROM ${view}_dim$pin
+      |)
+      |SELECT COALESCE(r.id,d.id) AS id,r.rev,d.label FROM (SELECT * FROM ranked WHERE rn=1) r
+      |FULL JOIN (SELECT * FROM labels WHERE rn=1) d ON r.id=d.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"INSERT INTO ${view}_facts VALUES (1,2)")
+    query
+  }
+
+  it("rejects a snapshot-pinned lookup without leaving a durable operation guard") {
+    val view = "slice_pin"
+    joinedRank(view, pinned = true)
+    val id      = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val version = mvDataVersion(view)
+    val before  = MvCatalog.lookup(spark, id).get.changeWatermarks
+    intercept[IllegalStateException](refreshMv(view)).getMessage should include("complete signed window input cut")
+    MvCommandHelper.hasPinnedOperationGuard(spark, id) shouldBe false
+    mvDataVersion(view) shouldBe version
+    MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe before
+  }
+
+  it("retains the compiler generation and cost hint when publishing a scoped window cut") {
+    restartSpark(
+      extraSparkConf ++ Map(
+        FeatureGate.CompileClassificationCacheEnabledKey -> "true",
+        FeatureGate.CostModelEnabledKey                  -> "true"
+      )
+    )
+    val view       = "slice_cache"
+    val query      = joinedRank(view, pinned = false)
+    val id         = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    def properties = MvCatalog.lookup(spark, id).get.properties
+    val generation = "_ivm_compile_cache_generation"
+    val initial    = properties(generation)
+    MvCatalog.updateProperties(spark, id, properties.updated(generation, "obsolete") - MvMetadata.LastCostModelHintKey)
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    properties(generation) shouldBe initial
+    properties.get(MvMetadata.LastCostModelHintKey) should not be empty
+    sql(s"INSERT INTO ${view}_facts VALUES (1,3)")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
+    steps.count(_.stepName == WindowPartitionKeys.Step) shouldBe 2
+    steps.exists(s =>
+      s.stepName == "generate_refresh_sql.compile" && s.detail.contains("compile_cache_hit=true")
+    ) shouldBe true
   }
 }

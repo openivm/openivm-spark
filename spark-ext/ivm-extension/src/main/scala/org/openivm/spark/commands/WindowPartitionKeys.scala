@@ -10,7 +10,7 @@ import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, L
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType, TimestampType}
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
 import org.openivm.spark.optimizer.PrefixRangeMin
@@ -24,7 +24,20 @@ import scala.collection.mutable
 private[commands] object WindowPartitionKeys extends PredicateHelper {
   import UnionRepairKeys.{functionOf, partitionLocal, through}
 
-  val Step = "window_partition_keys"
+  val Step    = "window_partition_keys"
+  val ZoneKey = "_ivm_window_time_zone"
+
+  def baselineZone(spark: SparkSession, refreshType: Int, clocked: Boolean): Option[(String, String)] =
+    if (refreshType == RefreshTypeCode.WindowPartition && !clocked)
+      Some(ZoneKey -> spark.sessionState.conf.sessionLocalTimeZone)
+    else None
+
+  private def usesZone(e: Expression): Boolean = e match {
+    case c: Cast                    => c.needsTimeZone
+    case _: TimeZoneAwareExpression => true
+    case l: Literal                 => l.dataType == TimestampType
+    case _                          => false
+  }
 
   final class Unproven(reason: String) extends IllegalArgumentException(s"INCREMENTAL STRICT: $reason")
 
@@ -567,7 +580,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       feeds: Map[String, DataFrame],
       profile: RefreshProfile
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
-    val query   = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed))
+    val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed))
+    // A preimage must find the key stored at the baseline, not a different
+    // calendar day obtained by evaluating the same expression in another zone.
+    prove(
+      meta.properties.get(ZoneKey).contains(spark.sessionState.conf.sessionLocalTimeZone) ||
+        !query.exists(_.expressions.exists(_.exists(usesZone))),
+      "Window repair requires the baseline spark.sql.session.timeZone"
+    )
     val capture = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query, locked)
     prove(capture.sources.forall(_.tracked) && batches.keySet == feeds.keySet, "Incomplete window input coverage")
     val offsets = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)

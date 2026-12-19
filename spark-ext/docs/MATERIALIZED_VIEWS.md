@@ -53,6 +53,11 @@ can also shift later rows. Spark numbers that suffix using retained rows and
 the repaired groups, without reevaluating the earlier partitions.
 
 An unprovable scope fails before the target or its consumption cursors change.
+For time-zone-dependent expressions such as `CAST(ts AS DATE)`, keyed repair
+requires the `spark.sql.session.timeZone` recorded when the baseline was
+written. Restore that zone before retrying, or recreate the view if its
+baseline predates this setting. If a snapshot-pinned lookup precludes keyed
+repair, the rejection does not leave a pending pinned operation.
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
 uses that committed cut. An offset ahead of it fails before even a no-change

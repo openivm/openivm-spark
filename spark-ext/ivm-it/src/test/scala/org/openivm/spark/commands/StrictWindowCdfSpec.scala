@@ -257,6 +257,30 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     failure
   }
 
+  it("rejects a session zone change before consuming a date-keyed deletion") {
+    val zone = "spark.sql.session.timeZone"
+    MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+      sql("CREATE TABLE sw_moments(id INT, ts TIMESTAMP) USING DELTA")
+      sql("INSERT INTO sw_moments VALUES (1,'2026-01-01 12:00:00'),(2,'2026-01-01 00:30:00'),(3,'2026-01-03 12:00:00')")
+      sql("CREATE TABLE sw_labels(d DATE, label STRING) USING DELTA")
+      sql("INSERT INTO sw_labels VALUES (DATE '2026-01-01','first'),(DATE '2026-01-03','stable')")
+      val query = """WITH ranked AS (
+        | SELECT id,CAST(ts AS DATE) d,ROW_NUMBER() OVER(PARTITION BY CAST(ts AS DATE) ORDER BY id DESC) rn
+        | FROM sw_moments
+        |), labels AS (
+        | SELECT *,ROW_NUMBER() OVER(PARTITION BY d ORDER BY label) rn FROM sw_labels
+        |)
+        |SELECT COALESCE(r.d,l.d) AS d,r.id,l.label FROM (SELECT * FROM ranked WHERE rn=1) r
+        |FULL JOIN (SELECT * FROM labels WHERE rn=1) l ON r.d=l.d""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW sw_daily $strict AS $query")
+      sql("DELETE FROM sw_moments WHERE id=2")
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        rejectWithoutProgress("sw_daily").getMessage should include(zone)
+      }
+      refresh("sw_daily", query, "d <> DATE '2026-01-01'")
+    }
+  }
+
   it("refuses an unanchored window join without repairing a lagging cursor") {
     sql("CREATE TABLE sw_input_rows (k INT, fk INT, t INT) USING DELTA")
     sql("CREATE TABLE sw_text (id INT, v STRING) USING DELTA")
