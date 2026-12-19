@@ -7036,7 +7036,7 @@ case class RefreshMaterializedViewCommand(
         // sources are identical to the snapshot this MV last consumed, so the MV is
         // unchanged and the refresh only has to consume the batches.
         else if (
-          canConsumeNetZeroCdf && FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) &&
+          FeatureGate.runtimeEmptyDeltaSkipEnabled(spark) && canConsumeNetZeroCdf &&
           !propagation.requiresDmlInterception && cdfRebaselineReasons.isEmpty &&
           preparedSourceAdvance.isEmpty &&
           !cdfBatchVerdicts.values.exists(_ == BatchVerdict.InsertOnly) && {
