@@ -53,19 +53,24 @@ can also shift later rows. Spark numbers that suffix using retained rows and
 the repaired groups, without reevaluating the earlier partitions.
 
 An unprovable scope fails before the target or its consumption cursors change.
-Keyed repair checks the baseline SQL settings so that preimages reproduce
-the stored keys. For example, the session time zone can change `CAST(ts AS DATE)`,
-and ANSI mode or `spark.sql.legacy.sizeOfNull` can change `size(NULL)`.
-Restore the original settings before retrying, or recreate the view if its
-baseline lacks a settings record. File and shuffle partition sizing can change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
 leave a pending pinned operation.
+
+Keyed repair checks the Spark version and a digest of the baseline `spark.sql.*`
+settings, including defaults. For example, the session time zone can change
+`CAST(ts AS DATE)`, and ANSI mode or `spark.sql.legacy.sizeOfNull` can change
+`size(NULL)`. The check is conservative: even a reader setting such as
+`spark.sql.parquet.enableVectorizedReader` can invalidate it. File and shuffle
+partition sizing can change. Restore the baseline settings before retrying.
+After a Spark version change (including a patch), or if the settings record
+is missing or cannot be reproduced, recreate the view on the new runtime.
+
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
 uses that committed cut. A quiet refresh repairs a lagging offset only after
 checking source identities, since a recreated table can have the same version.
-An offset ahead of it fails before even a no-change
-exit, since it could skip a winning row. `AUTO`, `FULL`, and native
+An offset ahead of it fails before even a no-change exit, since it could
+skip a winning row. `AUTO`, `FULL`, and native
 delta-derived window scopes are unchanged.
 
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table

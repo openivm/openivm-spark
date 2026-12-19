@@ -1,9 +1,11 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageCompleted}
-import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlan, SparkPlanInfo}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -19,47 +21,64 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
   // A filter on the result can keep CDF sparse while still ranking every input group.
   private def refresh(view: String, query: String, stable: String, limit: Long = 5L, windows: Int = 1): Unit = {
     val version     = mvDataVersion(view)
-    val inputs      = mutable.Set.empty[Vector[Long]]
+    val plans       = mutable.Map.empty[Long, SparkPlanInfo]
     val observed    = mutable.Map.empty[Long, Long]
     val rowMetrics  = Set("number of output rows", "shuffle records written")
     var largestPlan = 0
-    val listener = new SparkListener {
-      def input(n: SparkPlanInfo): Vector[Long] = {
-        n.metrics.find(m => rowMetrics(m.name)) match {
-          case Some(metric)                                          => Vector(metric.accumulatorId)
-          case None if n.children.size == 1 || n.nodeName == "Union" => n.children.toVector.flatMap(input)
-          case _                                                     => Vector.empty
-        }
+    val listener = new SparkListener with QueryExecutionListener {
+      // Stage events can omit zero-valued accumulators. Read the actual SQL
+      // metrics and match their IDs against the last plan for each execution.
+      private def measure(node: SparkPlan): Unit = node match {
+        case a: AdaptiveSparkPlanExec => measure(a.executedPlan)
+        case s: QueryStageExec        => measure(s.plan)
+        case other =>
+          other.metrics.values.filter(_.name.exists(rowMetrics)).foreach(m => observed(m.id) = m.value)
+          other.children.foreach(measure)
+          other.subqueries.foreach(measure)
       }
-      def visit(n: SparkPlanInfo): Unit = {
-        if (n.nodeName == "Window") inputs += n.children.toVector.flatMap(input)
-        n.children.foreach(visit)
-      }
+      override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit = measure(qe.executedPlan)
+      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
         case s: SparkListenerSQLExecutionStart =>
           largestPlan = math.max(largestPlan, s.physicalPlanDescription.length)
-          visit(s.sparkPlanInfo)
+          plans(s.executionId) = s.sparkPlanInfo
         case s: SparkListenerSQLAdaptiveExecutionUpdate =>
           largestPlan = math.max(largestPlan, s.physicalPlanDescription.length)
-          visit(s.sparkPlanInfo)
+          plans(s.executionId) = s.sparkPlanInfo
         case _ => ()
       }
-      override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
-        event.stageInfo.accumulables.foreach { case (id, info) =>
-          if (info.name.exists(rowMetrics)) info.value.foreach(n => observed(id) = n.toString.toLong)
-        }
     }
     val sc = spark.sparkContext
     OpenIvmCostCountBus.drain(sc)
     sc.addSparkListener(listener)
+    spark.listenerManager.register(listener)
     val result =
       try {
         val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
         OpenIvmCostCountBus.drain(sc)
         row
-      } finally sc.removeSparkListener(listener)
+      } finally {
+        spark.listenerManager.unregister(listener)
+        sc.removeSparkListener(listener)
+      }
     assertMvCorrect(view, query)
-    val counts    = inputs.toVector.map(_.flatMap(observed.get).sum)
+    def inputRows(n: SparkPlanInfo): Long =
+      n.metrics.find(m => rowMetrics(m.name)) match {
+        case Some(m) =>
+          observed.getOrElse(m.accumulatorId, fail(s"Missing ${m.name} for ${n.simpleString} in $view"))
+        case None if n.children.size == 1 || (n.nodeName == "Union" && n.children.nonEmpty) =>
+          n.children.iterator.map(inputRows).sum
+        case _ => fail(s"No input row metric for ${n.simpleString} in $view")
+      }
+    def windowRows(n: SparkPlanInfo): Vector[Long] = {
+      val below = n.children.toVector.flatMap(windowRows)
+      if (n.nodeName != "Window") below
+      else {
+        n.children.size shouldBe 1
+        inputRows(n.children.head) +: below
+      }
+    }
+    val counts    = plans.valuesIterator.flatMap(windowRows).toVector
     val refreshId = result.getAs[String]("refresh_id")
     val steps =
       RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId).filter(_.stepName.startsWith("window"))

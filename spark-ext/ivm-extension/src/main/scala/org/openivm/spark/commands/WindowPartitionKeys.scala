@@ -304,6 +304,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def changedInput(node: LogicalPlan): Boolean =
       node.exists(n => sources.containsKey(n) && feeds.contains(sources.get(n)))
 
+    // Only these filters can be replayed on individual images. In particular,
+    // a rank or HAVING filter must not hide an input that can change its peers.
+    private def sourceRows(node: LogicalPlan): Boolean =
+      sources.containsKey(node) || (node match {
+        case _: Project | _: Filter | _: SubqueryAlias | _: Union => node.children.forall(sourceRows)
+        case _                                                    => false
+      })
+
     // Compare only the singleton parameters actually used, or the dates they
     // generate. A moved lower bound must not invalidate every user of the upper bound.
     private def boundary(node: LogicalPlan, fields: Seq[Attribute]): Option[LogicalPlan] = {
@@ -321,7 +329,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // If a shared parameter itself moves, every owner on either side can
     // depend on it. Enumerate their raw keys without running any windows.
     private def allOwners(node: LogicalPlan, terms: Terms): LogicalPlan =
-      if (sources.containsKey(node)) Union(Seq(true, false).map(old => project(input(node, old), terms)))
+      if (sourceRows(node)) Union(Seq(true, false).map(old => project(snapshot(node, old), terms)))
       else
         node match {
           case p: Project => allOwners(p.child, terms.map(through(_, p.output, p.projectList)))
@@ -383,6 +391,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       else
         node match {
           case p: Project => affected(p.child, terms.map(through(_, p.output, p.projectList)))
+          case f: Filter if sourceRows(f.child) =>
+            val needed = f.references ++ AttributeSet(terms.flatMap(_.references))
+            val attrs  = f.output.filter(needed.contains)
+            affected(f.child, attrs).map { images =>
+              def bind(e: Expression) = through(e, attrs, images.output)
+              project(Filter(bind(f.condition), images), terms.map(bind))
+            }
           case _: Filter | _: SubqueryAlias | _: Distinct | _: Sort => affected(node.children.head, terms)
           case g: Generate if calendar(g) =>
             boundary(g, g.generatorOutput).map(keys =>
@@ -468,6 +483,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         node match {
           case p: Project =>
             p.copy(child = read(p.child, d.copy(terms = d.terms.map(through(_, p.output, p.projectList))), old))
+          case f: Filter if sourceRows(f.child) => d.restrict(snapshot(f, old))
           case f: Filter =>
             val present  = splitConjunctivePredicates(f.condition).collect { case IsNotNull(e) => e }
             val required = d.terms.indices.filter(i => present.exists(_.semanticEquals(d.terms(i))))
@@ -588,9 +604,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed))
     // Preimages must reproduce the stored keys. A session can change the
     // meaning of deterministic expressions such as CAST(ts AS DATE) or size(NULL).
+    val baseline =
+      meta.properties.getOrElse(SettingsKey, throw new Unproven("Missing window SQL settings; recreate the view"))
+    prove(baseline.startsWith(spark.version + ":"), "Spark version changed; recreate the view on this runtime")
     prove(
-      meta.properties.get(SettingsKey).contains(settings(spark, analyzed)),
-      "Window repair requires the baseline SQL settings, including spark.sql.session.timeZone and spark.sql.legacy.sizeOfNull"
+      baseline == settings(spark, analyzed),
+      "Restore the baseline spark.sql.* settings and defaults (including spark.sql.session.timeZone and " +
+        "spark.sql.legacy.sizeOfNull) or recreate the view"
     )
     val capture = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query, locked)
     prove(capture.sources.forall(_.tracked) && batches.keySet == feeds.keySet, "Incomplete window input coverage")

@@ -288,6 +288,35 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     state shouldBe before
   }
 
+  private def tokenRanks(tokens: String, sizes: String): String =
+    s"""WITH tokens AS ($tokens),
+       |r AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY n ORDER BY rev DESC) rn FROM tokens),
+       |d AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY n ORDER BY label) rn FROM $sizes)
+       |SELECT COALESCE(r.n,d.n) AS n,r.rev,d.label FROM (SELECT * FROM r WHERE rn=1) r
+       |FULL JOIN (SELECT * FROM d WHERE rn=1) d ON r.n=d.n""".stripMargin
+
+  it("filters both signed images before evaluating an ANSI partition key") {
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      sql("CREATE TABLE slice_guarded(s STRING, rev INT, active BOOLEAN) USING DELTA")
+      sql("INSERT INTO slice_guarded VALUES ('1',1,true),('2',2,true)")
+      sql("CREATE TABLE slice_guard_labels(n INT, label STRING) USING DELTA")
+      sql("INSERT INTO slice_guard_labels VALUES (1,'first'),(2,'stable')")
+      val query = tokenRanks("SELECT CAST(s AS INT) AS n,rev FROM slice_guarded WHERE active", "slice_guard_labels")
+      val view  = "slice_guard_rank"
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      val version = mvDataVersion(view)
+      sql("INSERT INTO slice_guarded VALUES ('bad',4,false),('inactive',5,false)")
+      refreshMv(view)
+      mvDataVersion(view) shouldBe version
+      sql("UPDATE slice_guarded SET s='1',active=true WHERE rev=4")
+      refreshMv(view)
+      assertMvCorrect(view, query)
+      sql("UPDATE slice_guarded SET s='bad',active=false WHERE rev=4")
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+  }
+
   it("rejects a change to the meaning of a null size key before consuming the deletion") {
     val setting = "spark.sql.legacy.sizeOfNull"
     MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "false", setting -> "true")) {
@@ -295,12 +324,8 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
       sql("INSERT INTO slice_tokens VALUES (NULL,1),(NULL,2),('a,b',3)")
       sql("CREATE TABLE slice_sizes(n INT, label STRING) USING DELTA")
       sql("INSERT INTO slice_sizes VALUES (-1,'missing'),(2,'stable')")
-      val query = """WITH tokens AS (SELECT size(split(s, ',')) AS n,rev FROM slice_tokens),
-        |r AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY n ORDER BY rev DESC) rn FROM tokens),
-        |d AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY n ORDER BY label) rn FROM slice_sizes)
-        |SELECT COALESCE(r.n,d.n) AS n,r.rev,d.label FROM (SELECT * FROM r WHERE rn=1) r
-        |FULL JOIN (SELECT * FROM d WHERE rn=1) d ON r.n=d.n""".stripMargin
-      val view = "slice_size_rank"
+      val query = tokenRanks("SELECT size(split(s, ',')) AS n,rev FROM slice_tokens", "slice_sizes")
+      val view  = "slice_size_rank"
       sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
       sql("DELETE FROM slice_tokens WHERE rev=2")
       val version = mvDataVersion(view)
