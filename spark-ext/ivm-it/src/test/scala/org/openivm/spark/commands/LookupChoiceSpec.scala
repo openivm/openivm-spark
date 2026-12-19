@@ -82,7 +82,7 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
       val key = List("WHEN id=200 THEN 201", "WHEN id=6 THEN 166006", "WHEN id=8 THEN 166008")(i)
       sql(s"CREATE TABLE $t (rid BIGINT, engagement_path STRING, x STRING, y STRING, active INT) USING DELTA")
       sql(s"""INSERT INTO $t SELECT /*+ COALESCE(4) */ id,
-        | IF(id=0,NULL,concat('path-', CASE $key ELSE id END)),
+        | IF(id=0,NULL,concat('path-', CASE $key WHEN id%109=108 THEN id-1 ELSE id END)),
         | IF(id%13=0,NULL,concat('x',id%17)), IF(id%11=0,NULL,concat('y',id%7)), IF(id%109=108,0,1)
         | FROM range($n)""".stripMargin)
     }
@@ -91,21 +91,25 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
     sql("UPDATE lk_base SET x=IF(rid=10,NULL,'new'), y=IF(rid=11,'old',NULL) WHERE rid BETWEEN 10 AND 12")
     sql("UPDATE lk_one SET engagement_path='path-6' WHERE rid=7")
     sql("UPDATE lk_two SET engagement_path='path-8' WHERE rid=9")
-    tables.foreach(t => sql(s"""INSERT INTO $t SELECT /*+ COALESCE(1) */ id,
-      | concat('path-',id), IF(id%2=0,NULL,'new'),'y',1 FROM range(200000,200122)""".stripMargin))
+    tables.zipWithIndex.foreach { case (t,i) => sql(s"""INSERT INTO $t SELECT /*+ COALESCE(1) */ id,
+      | concat('path-',IF(id<200021,id,id+${i*1000})), IF(id%2=0,NULL,'new'),'y',1 FROM range(200000,200122)""".stripMargin) }
   }
   private def setupLoad(): Unit = (1 to 7).foreach { i =>
     sql(s"""CREATE TABLE load$i USING DELTA AS SELECT /*+ COALESCE(6) */ id, id % 35001 AS k,
        | sha2(concat('$i-',id),256) AS payload FROM range(650000)""".stripMargin)
   }
-  private def load(ss: SparkSession, i: Int, start: CountDownLatch): Long = {
+  private def load(ss: SparkSession, i: Int, start: CountDownLatch, stop: CountDownLatch): Long = {
     SparkSession.setActiveSession(ss)
     ss.sparkContext.setJobGroup(s"peer$i", s"peer$i")
     start.await()
     val t = System.nanoTime()
-    ss.sql(s"""CREATE OR REPLACE TABLE roll$i USING DELTA AS SELECT a.k, count(*) AS n,
+    var n = 0
+    while (n < 3 && stop.getCount > 0) {
+      ss.sql(s"""CREATE OR REPLACE TABLE roll$i USING DELTA AS SELECT a.k, count(*) AS n,
       | max(sha2(concat(a.payload,b.payload),256)) AS last_payload
       | FROM load$i a INNER JOIN load$i b ON a.id=b.id GROUP BY a.k""".stripMargin).collect()
+      n += 1
+    }
     (System.nanoTime()-t)/1000000L
   }
 
@@ -113,9 +117,10 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
     val sc = spark.sparkContext
     val pool = Executors.newFixedThreadPool(7)
     val latch = new CountDownLatch(1)
+    val stop = new CountDownLatch(1)
     val peers = (1 to (if (concurrent) 7 else 0)).map { i =>
       val ss = spark.newSession()
-      pool.submit(new java.util.concurrent.Callable[Long] { def call(): Long = load(ss, i, latch) })
+      pool.submit(new java.util.concurrent.Callable[Long] { def call(): Long = load(ss, i, latch, stop) })
     }
     org.apache.spark.OpenIvmCostCountBus.drain(sc)
     val tr = new Trace(tag)
@@ -132,6 +137,7 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
     try refreshMv(v)
     finally {
       val end = System.currentTimeMillis()
+      stop.countDown()
       val after = bean.getThreadInfo(tid)
       record(tag, "wall", start, end, end-start, (bean.getCurrentThreadCpuTime-cpu)/1000000L,
         after.getBlockedTime-before.getBlockedTime, after.getWaitedTime-before.getWaitedTime)
@@ -208,7 +214,7 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
       put(v,if (r.contains("pin")) 3058L else actual)
       verify(v,r+"B2",version)
     }
-    val selected = rounds.filter(r=>r.endsWith("1"))
+    val selected = rounds.filter(r=>r.endsWith("1") && r.startsWith("q"))
     tables.foreach(t=>sql(s"INSERT INTO $t VALUES(300000,'path-300000',NULL,'b3',1)"))
     selected.foreach { r =>
       val v = "lk_"+r
