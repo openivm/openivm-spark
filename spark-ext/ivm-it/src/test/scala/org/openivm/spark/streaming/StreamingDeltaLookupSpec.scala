@@ -7,9 +7,12 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.streaming.StreamingQueryException
 import org.apache.spark.sql.types.StructType
+import org.openivm.spark.commands.CreateStreamingTableCommand
 import org.openivm.spark.common.RetainedDeltaRows
 import org.openivm.spark.common.RetainedDeltaRows.Head
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, OpenIvmStateSync, RocksDBCodec}
@@ -118,6 +121,68 @@ class StreamingDeltaLookupSpec extends AnyFunSpec with StreamingSqlTestSupport {
     process(restarted)
     assertBagEqual(target, "SELECT * FROM VALUES (1, 11, 17), (2, 23, 29), (3, 31, 37)")
     stopStreamingSql(target)
+  }
+
+  it("joins a retained aggregate with unused NOT NULL fields across skipped commits and restart") {
+    val events = "strlookup_pruned_events"
+    val labels = "strlookup_pruned_labels"
+    val target = "strlookup_pruned_out"
+    val stamp  = "TIMESTAMP '2025-01-01 00:00:00'"
+    createDeltaSource(events, "n INT, code STRING")
+    createDeltaSource(labels, "active STRING, seen TIMESTAMP NOT NULL, Label STRING, rev INT NOT NULL, code STRING")
+    insertRows(labels, s"('Y', $stamp, 'first', 1, 'a'), ('N', $stamp, 'wrong', 2, 'a')")
+    insertRows(events, "(1, 'a'), (2, 'b')")
+    val sql =
+      s"""CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS
+         |SELECT e.n, d.name FROM STREAM($events) $retained e
+         |LEFT JOIN (SELECT code, max(label) AS name FROM $labels $retained
+         |           WHERE active = 'Y' GROUP BY code) d ON e.code = d.code""".stripMargin
+    val first = createStreamingSqlToCompletion(sql).status
+    assertBagEqual(target, "SELECT * FROM VALUES (1, 'first'), (2, NULL)")
+
+    spark.sql(s"UPDATE $labels SET label = 'changed' WHERE code = 'a'").collect()
+    insertRows(events, "(3, 'a')")
+    createStreamingSqlToCompletion(sql).status.queryId shouldBe first.queryId
+    val owner = RetainedDeltaRows.streamOwner(StreamingTableMetadata.canonicalIdentity(spark, Seq(target)))
+    OpenIvmRocksDBRegistry.close(RetainedDeltaRows.statePath(spark, owner))
+    insertRows(labels, s"('Y', $stamp, 'next', 3, 'b')")
+    insertRows(events, "(4, 'a'), (5, 'b')")
+    createStreamingSqlToCompletion(sql).status.queryId shouldBe first.queryId
+    assertBagEqual(target, "SELECT * FROM VALUES (1, 'first'), (2, NULL), (3, 'first'), (4, 'first'), (5, 'next')")
+  }
+
+  it("scans a shared lookup in requested order or with no columns and rejects unapproved fields") {
+    val events = "strlookup_shared_events"
+    val labels = "strlookup_shared_labels"
+    val target = "strlookup_shared_out"
+    createDeltaSource(events, "id INT")
+    createDeltaSource(labels, "id INT NOT NULL, unused STRING, `label.text` STRING NOT NULL")
+    insertRows(labels, "(1, 'x', 'first'), (2, 'y', 'second'), (2, 'z', 'second')")
+    insertRows(events, "(2)")
+    val sql =
+      s"""CREATE STREAMING TABLE $target AS SELECT d.`label.text` AS label, d.id, c.total
+         |FROM STREAM($events) e JOIN $labels $retained d ON e.id = d.id
+         |CROSS JOIN (SELECT count(*) AS total FROM $labels $retained) c""".stripMargin
+    val spec   = spark.sessionState.sqlParser.parsePlan(sql).asInstanceOf[CreateStreamingTableCommand].spec
+    val frame  = StreamingDatasetAccess.ofRows(spark, StreamingViewResolver.expand(spark, spec.query))
+    val lookup = StreamingTableDefinition.lookups(frame.queryExecution.analyzed).head
+    process(createStreaming(target, frame, spec.queryText))
+    stopStreamingSql(target)
+    assertBagEqual(target, "SELECT * FROM VALUES ('second', 2, 3L), ('second', 2, 3L)")
+    intercept[AnalysisException](lookup.buildScan(Array("unused"))).getMessage should include("approved retained")
+
+    val file     = lookupCut(target)
+    val fs       = file.getFileSystem(spark.sessionState.newHadoopConf())
+    val cut      = StreamingTableMetadata.readText(fs, file).split("\n", -1)
+    val sc       = spark.sparkContext
+    val context  = Seq("sql.streaming.queryId" -> cut(1), "streaming.sql.batchId" -> cut(2))
+    val previous = context.map { case (key, _) => key -> sc.getLocalProperty(key) }
+    try {
+      context.foreach { case (key, value) => sc.setLocalProperty(key, value) }
+      val rows = lookup.buildScan(Array("label.text", "id")).collect().toSeq
+      rows should contain theSameElementsAs Seq(Row("first", 1), Row("second", 2), Row("second", 2))
+      lookup.buildScan(Array.empty[String]).collect().toSeq shouldBe Seq.fill(3)(Row())
+    } finally previous.foreach { case (key, value) => sc.setLocalProperty(key, value) }
   }
 
   it("advances the lookup cursor without empty segments and replays the same native batch before a late append") {
