@@ -171,8 +171,12 @@ class HiveUnionWaveSpec extends IvmParitySpecBase("hive-wave") with CdfMode {
   }
   it("compares a 56-arm schema pass with simultaneous independent catalog readers") {
     bean.setThreadContentionMonitoringEnabled(true)
+    Configurator.setRootLevel(Level.WARN)
+    Configurator.setLevel("DataNucleus",Level.WARN)
+    Configurator.setLevel("org.openivm",Level.WARN)
     Configurator.setLevel(auditName,Level.INFO)
     Configurator.setLevel("org.openivm.spark.commands.RefreshPerf",Level.INFO)
+    emit("logging",LogManager.getLogger("DataNucleus.Transaction").getLevel,LogManager.getRootLogger.getLevel)
     val ext=spark.sharedState.externalCatalog.unwrapped
     val cat=spark.sessionState.catalogManager.catalog("spark_catalog")
     emit("config",spark.version,spark.sparkContext.master,ext.getClass.getName,cat.getClass.getName,
