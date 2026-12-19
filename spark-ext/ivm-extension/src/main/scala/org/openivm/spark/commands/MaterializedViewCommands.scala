@@ -1094,6 +1094,36 @@ private[commands] object MvStateLag {
       )
     if (lagging) Some(MvStateLag(live)) else None
   }
+
+  // The lag check precedes source collection and tolerates rollbacks. A new receipt needs a
+  // stricter proof for its exact target cut, without reading files that OPTIMIZE retired.
+  def maintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] = {
+    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val id   = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
+    require(id.forall(_ == head.metadata.id), s"Materialized view $name changed Delta identity")
+    if (head.version == meta.lastVersion) None
+    else {
+      require(
+        meta.lastVersion >= 0L && head.version > meta.lastVersion && id.exists(_.nonEmpty),
+        s"Missing target baseline for $name"
+      )
+      val log  = head.deltaLog
+      val base = log.getSnapshotAt(meta.lastVersion)
+      require(
+        base.version == meta.lastVersion && base.metadata == head.metadata && base.protocol == head.protocol &&
+          DeltaInputRefresh.provesTargetInterval(log, meta.lastVersion, head.version, None),
+        s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
+      )
+      val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
+      val confirmed = log.update()
+      require(
+        owner.owned && owner.dataTableId == id && confirmed.version == head.version &&
+          confirmed.metadata.id == head.metadata.id,
+        s"Target changed for $name"
+      )
+      Some(head.version)
+    }
+  }
 }
 
 private[commands] object MvCommandHelper {
@@ -6779,6 +6809,28 @@ case class RefreshMaterializedViewCommand(
         !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
       }
 
+      def finalizeNoPending(): Unit = {
+        enforcePinnedSourceIdentityGate(meta)
+        val maintenance = MvStateLag.maintenanceVersion(spark, name, meta)
+        consumeFrozenSourceDeltas()
+        maintenance.foreach { version =>
+          postRefreshCleanup(
+            spark,
+            name,
+            meta,
+            Nil,
+            viewNameStr,
+            profile,
+            committedDataVersion = Some(version),
+            suppressNonCascadeTrigger = true
+          )
+          require(
+            MvCatalog.lookupStored(spark, meta.name).exists(_.lastVersion == version),
+            s"Catalog did not commit target maintenance for $viewLabel"
+          )
+        }
+      }
+
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
       if (
@@ -6788,8 +6840,7 @@ case class RefreshMaterializedViewCommand(
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
         // a clean no-op or consumes frozen state.
-        enforcePinnedSourceIdentityGate(meta)
-        consumeFrozenSourceDeltas()
+        finalizeNoPending()
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
             "outcome='no_pending_deltas'"
@@ -8288,8 +8339,7 @@ case class RefreshMaterializedViewCommand(
           else None
         result match {
           case Some(ClockedCdf.Unchanged) =>
-            enforcePinnedSourceIdentityGate(meta)
-            consumeFrozenSourceDeltas()
+            finalizeNoPending()
             emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
             return Seq.empty
           case Some(update: ClockedCdf.Update) =>

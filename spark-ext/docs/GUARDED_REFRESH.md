@@ -31,6 +31,13 @@ and fails before writing otherwise. When a state-sync URI is configured, a
 refreshes do not imply remote publication has completed. Older JARs do not advertise
 the capability and clients must retain their normal fallback.
 
+When an incremental refresh has no pending deltas, the catalog and new
+`mv_version` evidence can still advance past target-only maintenance. The
+same Delta table must have a continuous log of row-preserving `OPTIMIZE`
+commits or file-free `VACUUM START` / `VACUUM END` entries, with unchanged
+metadata and protocol. This does not advance source cursors or the evaluation
+clock. Older receipts keep their original versions and require those files.
+
 For a scoped `INCREMENTAL STRICT` CDF window refresh, `incremental_executed`
 with reason `window_partition_keys` means the engine applied affected input
 domains below the windows. The `window_execution_scope` profile step reports
