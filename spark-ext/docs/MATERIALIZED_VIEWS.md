@@ -47,13 +47,15 @@ contain cancelling delete/insert pairs within that key; consumers apply the
 signed change, not a distinct set of values.
 
 Lookup changes are traced to candidate partitions before ranking. A tied
-`ROW_NUMBER` or `MAX_BY` can choose a different winner when evaluated again.
+`ROW_NUMBER`, `MIN_BY` or `MAX_BY` can choose a different winner when evaluated again.
 STRICT refuses a partial repair if a tie can move a row across the repair
 boundary or give a shared lookup different values for repaired and retained
 owners. Identical copies agree. Use a stable tie-breaker to resolve ambiguity.
-For a proven `ROW_NUMBER = 1` or `MAX_BY` lookup, a unique new winner can
-supersede a conflicting older tie. Shared `LAG` and `LEAD` histories are
-checked against each window's own ordering, not a preceding sort.
+For a proven `ROW_NUMBER = 1`, `MIN_BY` or `MAX_BY` lookup, a unique new winner
+can supersede a conflicting tie. Spark checks each window's own ordering, not
+a preceding sort. Ties can change `LAG`, `LEAD` or a running `ROWS` sum. A
+whole-partition or `RANGE` sum consumes complete peer groups, but an
+order-dependent value such as `LAST_VALUE` can still vary within a peer group.
 
 Only a clock-independent, constant calendar is fixed. For a generated calendar
 with changing bounds, Spark compares the referenced endpoints or generated

@@ -1,14 +1,29 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, MaxBy, Min}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{
+  AggregateExpression,
+  AnyValue,
+  Average,
+  Complete,
+  Count,
+  First,
+  Last,
+  Max,
+  MaxBy,
+  MaxMinBy,
+  Min,
+  MinBy,
+  Sum
+}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.SQLExecution
+import org.apache.spark.sql.functions.{max, min}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, MapType, StringType, StructType}
 import org.apache.spark.storage.StorageLevel
@@ -487,9 +502,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val mapped = grouped(a, terms)
             if (mapped.forall(functionOf(_, a.groupingExpressions))) affected(a.child, mapped)
             else
-              maxByOwners(mapped) match {
+              winnerOwners(mapped) match {
                 case Some((_, owners)) => both(a.child, a.groupingExpressions, identity, owners)
-                case None              => both(a.child, a.groupingExpressions, child => a.copy(child = child))
+                case None =>
+                  val groups = a.groupingExpressions
+                  both(a.child, groups, child => a.copy(child = stableAggregates(child, groups, mapped)))
               }
           case w: Window if terms.forall(partitionLocal(w, _, expandProject = true)) => affected(w.child, terms)
           case w: Window                                                             =>
@@ -528,16 +545,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def union(a: Option[LogicalPlan], b: Option[LogicalPlan]): Option[LogicalPlan] =
       (a.toList ++ b).reduceOption((x, y) => Union(Seq(x, y)))
 
-    // The parent selected by a tied MAX_BY may be any candidate in the
+    // The parent selected by a tied extremum may be any candidate in the
     // affected group, including one that no longer exists at the new cut.
-    private def maxByOwners(mapped: Terms): Option[(Expression, Terms)] = {
+    private def winnerOwners(mapped: Terms): Option[(MaxMinBy, Terms)] = {
       val calls = mapped.flatMap(_.collect { case a: AggregateExpression => a })
-      calls.find(_.aggregateFunction.isInstanceOf[MaxBy]).map {
-        case winner @ AggregateExpression(MaxBy(value, order), Complete, false, None, _)
-            if !order.nullable && calls.forall(_.semanticEquals(winner)) =>
-          order -> mapped.map(_.transformDown { case _: AggregateExpression => value })
-        case _ => throw new Unproven("Cannot trace independent MAX_BY owners")
+      calls.find(_.aggregateFunction.isInstanceOf[MaxMinBy]).map {
+        case winner @ AggregateExpression(by: MaxMinBy, Complete, false, None, _)
+            if !by.orderingExpr.nullable && calls.forall(_.semanticEquals(winner)) =>
+          by -> mapped.map(_.transformDown { case _: AggregateExpression => by.valueExpr })
+        case _ => throw new Unproven("Cannot trace independent MIN_BY or MAX_BY owners")
       }
+    }
+
+    private def extremum(by: MaxMinBy): Column => Column = by match {
+      case _: MaxBy => max(_: Column)
+      case _: MinBy => min(_: Column)
     }
 
     // An unchanged lookup can feed a retained owner and a newly selected
@@ -547,9 +569,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         peers: Terms,
         values: Terms,
         operator: String,
-        predicate: Option[Expression] = None
+        predicate: Option[Expression] = None,
+        best: Option[Column => Column] = None
     ): LogicalPlan = {
-      import org.apache.spark.sql.functions.{col, countDistinct, max, struct}
+      import org.apache.spark.sql.functions.{col, countDistinct, struct}
       val payload = values.filterNot(functionOf(_, peers))
       if (payload.isEmpty || input.maxRows.contains(0L)) return input
       val selected = share(input)
@@ -559,17 +582,55 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         val variants = data
           .groupBy(keys.map(f => col(f.name)): _*)
           .agg(countDistinct(struct(fields.map(CdfNetChangeGrouping.key): _*)).as("variants"))
-        val ambiguous = if (operator == "MAX_BY") {
-          val order = col(keys.last.name)
-          variants
-            .where(order.isNotNull)
-            .groupBy(keys.init.map(f => col(f.name)): _*)
-            .agg(max(struct(order, col("variants"))).as("best"))
-            .where("best.variants > 1")
-        } else variants.where("variants > 1")
+        val ambiguous = best match {
+          case Some(pick) =>
+            val order = col(keys.last.name)
+            variants
+              .where(order.isNotNull)
+              .groupBy(keys.init.map(f => col(f.name)): _*)
+              .agg(pick(struct(order, col("variants"))).as("best"))
+              .where("best.variants > 1")
+          case None => variants.where("variants > 1")
+        }
         prove(ambiguous.isEmpty, s"Ambiguous shared $operator lookup")
       }
       selected
+    }
+
+    // In a GROUP BY there is no order within the group. A RANGE or whole
+    // window frame consumes complete peer groups in their specified order.
+    private def stableAggregates(input: LogicalPlan, peers: Terms, expressions: Terms): LogicalPlan =
+      expressions.flatMap(_.collect { case a: AggregateExpression => a }).foldLeft(input) { (rows, call) =>
+        val function = call.aggregateFunction
+        val name     = function.prettyName.toUpperCase(java.util.Locale.ROOT)
+        function match {
+          case _: Min | _: Max | _: Sum | _: Count | _: Average => rows
+          case by: MaxMinBy =>
+            stableLookup(rows, peers :+ by.orderingExpr, Seq(by.valueExpr), name, call.filter, Some(extremum(by)))
+          case _ =>
+            val nonNull = function match {
+              case f: First if f.ignoreNulls    => Some(IsNotNull(f.child))
+              case l: Last if l.ignoreNulls     => Some(IsNotNull(l.child))
+              case a: AnyValue if a.ignoreNulls => Some(IsNotNull(a.child))
+              case _                            => None
+            }
+            val predicate = (call.filter.toSeq ++ nonNull).reduceOption(And(_, _))
+            stableLookup(rows, peers, function.children, name, predicate)
+        }
+      }
+
+    // A ROWS boundary can split peers even for a commutative aggregate.
+    // ROW_NUMBER has a narrower boundary proof when owners are not shared.
+    private def positionSensitive(e: WindowExpression): Boolean = e.windowFunction match {
+      case _: RowNumber | _: Rank | _: DenseRank | _: PercentRank | _: CumeDist => false
+      case _: AggregateExpression =>
+        e.windowSpec.frameSpecification match {
+          case SpecifiedWindowFrame(RangeFrame, _, _) |
+              SpecifiedWindowFrame(RowFrame, UnboundedPreceding, UnboundedFollowing) =>
+            false
+          case _ => true
+        }
+      case _ => true
     }
 
     // A current winner must not move across the boundary of a partial
@@ -580,9 +641,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         owners: Domain,
         groups: Terms,
         order: Expression,
-        operator: String
+        operator: String,
+        pick: Column => Column = max(_: Column)
     ): LogicalPlan = {
-      import org.apache.spark.sql.functions.{col, max, when}
+      import org.apache.spark.sql.functions.{col, when}
       val selected = share(input)
       if (selected.maxRows.contains(0L)) return selected
       val member  = AttributeReference("openivm_selected", BooleanType, nullable = false)()
@@ -594,8 +656,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val split = data
         .groupBy(columns.take(groups.size): _*)
         .agg(
-          max(when(inside, score)).as("selected"),
-          max(when(!inside, score)).as("retained")
+          pick(when(inside, score)).as("selected"),
+          pick(when(!inside, score)).as("retained")
         )
         .where("selected = retained")
       prove(split.isEmpty, s"Ambiguous $operator winner crosses the window repair boundary")
@@ -612,9 +674,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         candidate(value)
       case AggregateExpression(Min(arg), Complete, false, None, _) => arg
       case AggregateExpression(Max(arg), Complete, false, None, _) => arg
-      case field @ GetStructField(AggregateExpression(MaxBy(value, order), Complete, false, None, _), _, _)
-          if !order.nullable =>
-        field.copy(child = value)
+      case field @ GetStructField(AggregateExpression(by: MaxMinBy, Complete, false, None, _), _, _)
+          if !by.orderingExpr.nullable =>
+        field.copy(child = by.valueExpr)
       case _ => throw new Unproven("Cannot bound the aggregate lookup key")
     }
 
@@ -655,41 +717,39 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             j.copy(left = read(left, d, old), right = snapshot(right, old))
           case u: Union => u.withNewChildren(u.children.map(c => throughChild(c, c.output)))
           case w: Window =>
-            val peers    = w.partitionSpec ++ w.orderSpec.map(_.child)
-            val numbered = w.windowExpressions.exists(_.exists(_.isInstanceOf[RowNumber]))
-            val offset = w.windowExpressions.exists(_.exists {
-              case _: Lag | _: Lead | _: NthValue => true
-              case _                              => false
-            })
-            val local = d.terms.forall(partitionLocal(w, _, expandProject = true))
+            val peers = w.partitionSpec ++ w.orderSpec.map(_.child)
+            val calls = w.windowExpressions.flatMap(_.collect { case e: WindowExpression => e }).filterNot {
+              case WindowExpression(_: AggregateExpression, spec) =>
+                spec.frameSpecification == SpecifiedWindowFrame(RowFrame, CurrentRow, CurrentRow)
+              case _ => false
+            }
+            val numbered = calls.exists(_.windowFunction.isInstanceOf[RowNumber])
+            val local    = d.terms.forall(partitionLocal(w, _, expandProject = true))
+            val partial  = d.sharedLookup || !local
             val partitions =
               if (local) d
               else {
                 val matches = read(w.child, d.copy(beforeRank = true), old)
-                Domain(w.partitionSpec, share(project(matches, w.partitionSpec)), sharedLookup = d.sharedLookup)
+                Domain(w.partitionSpec, share(project(matches, w.partitionSpec)), sharedLookup = true)
               }
             val input   = read(w.child, partitions, old)
-            val ordered = if (!local || d.sharedLookup) rankedPeers(w, input) else w.copy(child = input)
+            val ordered = if (partial) rankedPeers(w, input) else w.copy(child = input)
             val checked =
-              if ((d.sharedLookup && numbered) || ((d.sharedLookup || !local) && offset))
-                stableLookup(ordered, peers, w.child.output, if (numbered) "ROW_NUMBER" else "offset window")
-              else if (!local && numbered && !d.terms.forall(functionOf(_, peers)))
-                unsplit(ordered, d, peers, Literal(1), "ROW_NUMBER")
-              else ordered
+              if (!partial) ordered
+              else if ((d.sharedLookup && numbered) || calls.exists(positionSensitive))
+                stableLookup(ordered, peers, w.child.output, if (numbered) "ROW_NUMBER" else "window")
+              else {
+                val stable = stableAggregates(ordered, peers, calls)
+                if (numbered && !d.terms.forall(functionOf(_, peers)))
+                  unsplit(stable, d, peers, Literal(1), "ROW_NUMBER")
+                else stable
+              }
             if (local) checked else d.restrict(checked)
           case a: Aggregate =>
             def aggregate(input: LogicalPlan): LogicalPlan = {
               val checked =
                 if (!d.sharedLookup) input
-                else {
-                  a.aggregateExpressions
-                    .flatMap(_.collect { case AggregateExpression(m: MaxBy, _, _, predicate, _) =>
-                      m -> predicate
-                    })
-                    .foldLeft(input) { case (rows, (m, predicate)) =>
-                      stableLookup(rows, a.groupingExpressions :+ m.orderingExpr, Seq(m.valueExpr), "MAX_BY", predicate)
-                    }
-                }
+                else stableAggregates(input, a.groupingExpressions, a.aggregateExpressions)
               a.copy(child = checked)
             }
             val mapped = grouped(a, d.terms)
@@ -712,8 +772,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 sharedLookup = d.sharedLookup
               )
               val all = read(a.child, groups, old)
-              val checked = maxByOwners(mapped).fold(all) { case (order, owners) =>
-                unsplit(all, d.copy(terms = owners), a.groupingExpressions, order, "MAX_BY")
+              val checked = winnerOwners(mapped).fold(all) { case (by, owners) =>
+                val name = by.prettyName.toUpperCase(java.util.Locale.ROOT)
+                unsplit(all, d.copy(terms = owners), a.groupingExpressions, by.orderingExpr, name, extremum(by))
               }
               d.restrict(aggregate(checked))
             }

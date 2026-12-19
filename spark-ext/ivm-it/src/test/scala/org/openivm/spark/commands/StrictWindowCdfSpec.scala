@@ -245,6 +245,37 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_intervals", query, "entity <> 1")
   }
 
+  it("distinguishes position-sensitive lookups from whole and RANGE frames across tied peers") {
+    sql("CREATE TABLE sw_frame_facts(owner INT, item INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_frame_values(g INT, item INT, rev INT, amount INT) USING DELTA")
+    sql("INSERT INTO sw_frame_facts SELECT id,id,1 FROM range(1,17) WHERE id<>2")
+    sql("INSERT INTO sw_frame_values SELECT id,id,1,5 FROM range(1,17) WHERE id<>2")
+    sql("INSERT INTO sw_frame_values VALUES (1,2,1,8)")
+    def balances(value: String) = s"""WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY rev DESC) rn FROM sw_frame_facts
+      |), balances AS (
+      | SELECT item,$value AS balance FROM sw_frame_values
+      |)
+      |SELECT f.owner,b.balance FROM ranked f LEFT JOIN balances b ON f.item=b.item WHERE f.rn=1""".stripMargin
+    val order   = "PARTITION BY g ORDER BY rev"
+    val running = balances(s"SUM(amount) OVER ($order ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)")
+    val last    = balances(s"LAST_VALUE(amount) OVER ($order)")
+    val whole = balances(
+      s"SUM(amount) OVER ($order RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) + " +
+        s"SUM(amount) OVER ($order ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+    )
+    sql(s"CREATE MATERIALIZED VIEW sw_running $strict AS $running")
+    sql(s"CREATE MATERIALIZED VIEW sw_last $strict AS $last")
+    sql(s"CREATE MATERIALIZED VIEW sw_whole $strict AS $whole")
+    sql("INSERT INTO sw_frame_facts VALUES (2,2,1)")
+    rejectWithoutProgress("sw_running").getMessage should include("shared")
+    rejectWithoutProgress("sw_last").getMessage should include("shared")
+    refresh("sw_whole", whole, "owner<>2", windows = 2)
+    sql("UPDATE sw_frame_values SET rev=2 WHERE item=2")
+    refresh("sw_running", running, "owner>2", windows = 2)
+    refresh("sw_last", last, "owner>2", windows = 2)
+  }
+
   it("matches grouped extrema from different rows of a ranked owner's lookup") {
     sql("CREATE TABLE sw_bounds (id INT,lo INT,hi INT,rev INT) USING DELTA")
     sql("INSERT INTO sw_bounds SELECT id,id*10+1,id*10+3,1 FROM range(16)")

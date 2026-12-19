@@ -130,7 +130,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     scopes.map(_.detail) shouldBe Seq.fill(2)("scope=affected_partitions;changed_keys=0;selected_rows=1")
   }
 
-  Seq("ROW_NUMBER", "MAX_BY").foreach { operator =>
+  Seq("ROW_NUMBER", "MAX_BY", "MIN_BY").foreach { operator =>
     it(s"does not split a tied $operator lookup across repaired and retained owners") {
       val view   = s"shared_${operator.toLowerCase(java.util.Locale.ROOT)}"
       val bids   = s"${view}_bids"
@@ -143,13 +143,14 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
         if (operator == "ROW_NUMBER") rankedLabels(bids, labels)
         else s"""WITH bids AS (
                 | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC) rn FROM $bids
-                |), labels AS (SELECT ref,MAX_BY(label,rev) label FROM $labels GROUP BY ref)
+                |), labels AS (SELECT ref,$operator(label,rev) label FROM $labels GROUP BY ref)
                 |SELECT LOWER(b.owner) owner,l.label FROM (SELECT * FROM bids WHERE rn=1) b
                 |LEFT JOIN labels l ON b.ref=l.ref""".stripMargin
       sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
       sql(s"INSERT INTO $bids VALUES ('west',1,9)")
       rejectWithoutProgress(view, operator)
-      sql(s"INSERT INTO $labels VALUES (1,'C',2),(1,'C',2)")
+      val best = if (operator == "MIN_BY") 0 else 2
+      sql(s"INSERT INTO $labels VALUES (1,'C',$best),(1,'C',$best)")
       check(view, query)
     }
   }
