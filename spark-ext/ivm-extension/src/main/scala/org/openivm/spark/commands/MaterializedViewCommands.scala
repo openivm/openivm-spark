@@ -1815,12 +1815,19 @@ private[commands] object MvCommandHelper {
     * relation whose Delta table is unknown could read any materialized view's table, so it takes the key of every one.
     */
   private[commands] def deltaPathLockKeys(spark: SparkSession, plan: LogicalPlan): Set[String] =
+    deltaPathLockKeys(spark, plan, MvCatalog.list(spark))
+
+  /** [[deltaPathLockKeys]] over `views`, enumerated only when `plan` reads a Delta path. */
+  private[commands] def deltaPathLockKeys(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      views: => Seq[MvMetadata]
+  ): Set[String] =
     (readDeltaPaths(plan) match {
       case Some(paths) if paths.isEmpty => Set.empty[String]
       case Some(paths) =>
         lazy val hconf = spark.sessionState.newHadoopConf()
-        MvCatalog
-          .list(spark)
+        views
           .flatMap { mv =>
             try {
               val path = new Path(mv.location)
@@ -1829,7 +1836,7 @@ private[commands] object MvCommandHelper {
           }
           .filter(paths.contains)
           .toSet
-      case None => MvCatalog.list(spark).flatMap(mvBackingIdentity(spark, _)).map(_._1).toSet
+      case None => views.flatMap(mvBackingIdentity(spark, _)).map(_._1).toSet
     }).map(deltaPathLockKey)
 
   /** Resolve, at CREATE, the DIRECT managed-MV dependencies of the view being
@@ -3520,13 +3527,21 @@ case class CreateMaterializedViewCommand(
             else {
               val analyzed    = isolated.sql(originalQueryText).queryExecution.analyzed
               val sourceNames = collectSourceSchemas(analyzed)._1
+              // One successful listing serves both admission hints. After a failed listing the
+              // upstream names stay best-effort and the path keys list again, failing closed.
+              val inventory =
+                try Some(MvCatalog.list(isolated))
+                catch { case _: Throwable => None }
               (
-                computeUpstreamMvByQual(isolated, sourceNames).values
+                upstreamMvsByQualifiedSource(isolated, sourceNames, inventory.getOrElse(Seq.empty)).values
                   .map(meta => metaName(meta.name))
                   .toSeq
                   .distinct
                   .sorted,
-                deltaPathLockKeys(isolated, analyzed).toSeq.sorted
+                inventory
+                  .fold(deltaPathLockKeys(isolated, analyzed))(views => deltaPathLockKeys(isolated, analyzed, views))
+                  .toSeq
+                  .sorted
               )
             }
           }
