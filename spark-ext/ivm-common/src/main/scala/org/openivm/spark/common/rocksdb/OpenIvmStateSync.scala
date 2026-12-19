@@ -3,6 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.openivm.SparkSessionAccess
 import org.openivm.spark.common.FeatureGate
 import org.openivm.spark.telemetry.{BoundedTelemetryRuntime, OpenIvmExecutionSpan}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
@@ -936,7 +937,7 @@ object OpenIvmStateSync {
       throw new java.io.IOException("state-sync publication binding changed; refusing CREATE retry")
 
   private[rocksdb] def guardedUri(spark: SparkSession): Option[String] =
-    spark.sparkContext.getConf.getOption(FeatureGate.GuardedStateSyncUriKey)
+    SparkSessionAccess.contextConfOption(spark, FeatureGate.GuardedStateSyncUriKey)
 
   private[openivm] def guardedSqlEnabled(spark: SparkSession): Boolean = guardedUri(spark).isDefined
 

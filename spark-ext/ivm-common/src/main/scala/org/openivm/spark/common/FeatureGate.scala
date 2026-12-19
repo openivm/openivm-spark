@@ -3,6 +3,7 @@ package org.openivm.spark.common
 import org.apache.spark.SparkConf
 import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.openivm.SparkSessionAccess
 
 /**
  * Master feature gate for the openivm-spark extension.
@@ -500,7 +501,7 @@ object FeatureGate {
     conf.getOption(StatePathKey).map(_.trim).filter(_.nonEmpty)
 
   def statePath(spark: SparkSession): Option[String] =
-    statePath(spark.sparkContext.getConf)
+    SparkSessionAccess.contextConfOption(spark, StatePathKey).map(_.trim).filter(_.nonEmpty)
 
   /** Base directory for all openivm state paths: the [[StatePathKey]] override
     * when set, otherwise `spark.sql.warehouse.dir`. */
@@ -511,10 +512,10 @@ object FeatureGate {
     conf.getOption(StateSyncUriKey).map(_.trim).filter(_.nonEmpty)
 
   def stateSyncUri(spark: SparkSession): Option[String] =
-    stateSyncUri(spark.sparkContext.getConf)
+    SparkSessionAccess.contextConfOption(spark, StateSyncUriKey).map(_.trim).filter(_.nonEmpty)
 
   def stateSyncCheckpointEnabled(spark: SparkSession): Boolean =
-    boolConf(spark.sparkContext.getConf, StateSyncCheckpointEnabledKey, default = false)
+    SparkSessionAccess.contextConfBoolean(spark, StateSyncCheckpointEnabledKey, default = false)
 
   def stateSyncAsyncEnabled(spark: SparkSession): Boolean =
     spark.conf
