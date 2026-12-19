@@ -369,15 +369,20 @@ reports a failed command. CREATE retains its existing timing fields and does
 not yet emit `command_span`.
 
 Remote backups run asynchronously by default
-(`spark.openivm.stateSync.async.enabled=true`). CREATE and REFRESH
+(`spark.openivm.stateSync.async.enabled=true`). CREATE, REFRESH and DROP
 return after local commit and enqueue a coalesced remote backup. If the
 driver is lost before publication, recovery starts from the last published
 generation. Garbage collection still waits for successful publication; a failed
 upload leaves its staging files intact and is logged in the background.
 Set `spark.openivm.stateSync.async.enabled=false` to wait for remote publication
-and cleanup before CREATE/REFRESH returns, with upload failures failing the command.
+and cleanup before the command returns, with upload failures failing the command.
 
-In this mode, `state_backup_enqueue` measures submission, replacing `state_backup`.
+DROP publishes the catalog after removing the view and its managed dependents.
+A failed upload does not undo the local deletion. On the same driver, retry
+`DROP MATERIALIZED VIEW IF EXISTS` to publish it. If no deletion is pending,
+dropping a missing view with `IF EXISTS` does not create a snapshot.
+
+In async mode, `state_backup_enqueue` measures submission, replacing `state_backup`.
 `command_span` excludes the later remote upload and cleanup. The state-sync log
 records each coalesced pass's actual `duration_ms`, `succeeded` and request count.
 Do not compare this command span with synchronous durable-command timing without

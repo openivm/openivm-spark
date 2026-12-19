@@ -59,8 +59,8 @@ namespace and an initially empty local state root. Do not configure
 The route refuses legacy fallback or the legacy collector's unguarded deletes.
 
 First OpenIVM access restores only the latest verified published archive.
-Ordinary CREATE and REFRESH return their existing SQL responses after a
-covering publication has been confirmed. Failed publications do not return
+CREATE, REFRESH and DROP return their existing SQL responses after a covering
+publication has been confirmed. Failed publications do not return
 success. This does not change archive retention or enable pruning. The
 per-generation terminal decision is not a namespace writer fence: independent
 drivers must not write the same namespace concurrently. The qualification-only
