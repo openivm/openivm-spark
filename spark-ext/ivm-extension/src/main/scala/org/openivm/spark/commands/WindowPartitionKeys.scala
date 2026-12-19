@@ -6,11 +6,11 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, MaxBy, Min}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
+import org.apache.spark.sql.catalyst.plans.{Cross, ExistenceJoin, FullOuter, Inner, LeftAnti, LeftOuter, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, MapType, StringType, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
 import org.openivm.spark.optimizer.PrefixRangeMin
@@ -27,12 +27,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   val Step        = "window_partition_keys"
   val SettingsKey = "_ivm_window_sql_settings"
 
-  private def settings(spark: SparkSession, query: LogicalPlan): String =
-    FullSourceSnapshot.settings(
-      spark,
-      ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query),
-      ignorePartitionSizing = true
-    )
+  private def settings(spark: SparkSession, ignoreBinaryStyle: Boolean): String =
+    FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = ignoreBinaryStyle, ignorePartitionSizing = true)
 
   def baselineSettings(
       spark: SparkSession,
@@ -41,7 +37,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       query: => LogicalPlan
   ): Option[(String, String)] =
     if (refreshType == RefreshTypeCode.WindowPartition && !clocked)
-      Some(SettingsKey -> settings(spark, query))
+      Some(SettingsKey -> settings(spark, ignoreBinaryStyle = !FullSourceSnapshot.usesBinary(query)))
     else None
 
   final class Unproven(reason: String) extends IllegalArgumentException(s"INCREMENTAL STRICT: $reason")
@@ -89,13 +85,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       "Unsafe window key"
     )
 
-    def restrict(plan: LogicalPlan): LogicalPlan = {
-      val tests = terms.indices.map { i =>
-        if (nonNull(i)) EqualTo(terms(i), keys.output(i)): Expression
-        else EqualNullSafe(terms(i), keys.output(i)): Expression
-      }
-      Join(plan, keys, LeftSemi, Some(tests.reduce(And(_, _))), JoinHint.NONE)
-    }
+    def condition: Expression =
+      terms.indices
+        .map { i =>
+          if (nonNull(i)) EqualTo(terms(i), keys.output(i)): Expression
+          else EqualNullSafe(terms(i), keys.output(i)): Expression
+        }
+        .reduce(And(_, _))
+
+    def restrict(plan: LogicalPlan): LogicalPlan =
+      Join(plan, keys, LeftSemi, Some(condition), JoinHint.NONE)
 
     def subset(indices: Seq[Int]): Domain =
       Domain(
@@ -344,12 +343,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case _ => throw new Unproven("Cannot trace a changing calendar parameter")
         }
 
+    // A replay of rn=1 need not pick the stored winner. Match lookup IDs
+    // before ranking when the requested owners are partition-local.
+    private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
+      def exact = project(read(node, d, old = false), terms)
+      if (!node.exists(_.isInstanceOf[Window])) exact
+      else
+        node match {
+          case p: Project =>
+            def bind(e: Expression) = through(e, p.output, p.projectList)
+            lookupOwners(p.child, d.copy(terms = d.terms.map(bind)), terms.map(bind))
+          case _: SubqueryAlias | _: Filter | _: Distinct | _: Sort => lookupOwners(node.children.head, d, terms)
+          case w: Window
+              if terms.forall(partitionLocal(w, _, expandProject = true)) &&
+                (d.terms ++ terms).forall(_.references.subsetOf(w.child.outputSet)) =>
+            lookupOwners(w.child, d, terms)
+          case _ => exact
+        }
+    }
+
     private def reverseLookup(j: Join, pair: Link, terms: Terms): Option[LogicalPlan] = {
       def lookup(n: LogicalPlan, foreign: Terms, indices: Seq[Int]): Option[LogicalPlan] =
         affected(n, indices.map(foreign)).map { keys =>
           val ordinary = indices.indices.filter(i => pair.ordinary(indices(i))).toSet
-          val owners   = read(j.left, Domain(indices.map(pair.left), keys, ordinary), old = false)
-          project(owners, terms)
+          lookupOwners(j.left, Domain(indices.map(pair.left), keys, ordinary), terms)
         }
       // A lookup by (owner, day) can change along either axis. Follow the
       // signed owner keys and the changed calendar days independently; looking
@@ -379,10 +396,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       * owner in a reverse lookup is covered by the owner's own preimage.
       */
     private def affected(node: LogicalPlan, terms: Terms): Option[LogicalPlan] = {
-      def both(child: LogicalPlan, parts: Terms, apply: LogicalPlan => LogicalPlan): Option[LogicalPlan] =
+      def both(
+          child: LogicalPlan,
+          parts: Terms,
+          apply: LogicalPlan => LogicalPlan,
+          outputs: Terms = terms
+      ): Option[LogicalPlan] =
         affected(child, parts).map { keys =>
           val domain = Domain(parts, share(keys))
-          Union(Seq(true, false).map(old => project(apply(read(child, domain, old)), terms)))
+          Union(Seq(true, false).map(old => project(apply(read(child, domain, old)), outputs)))
         }
       if (fixed(node)) None
       else if (sources.containsKey(node)) feeds.get(sources.get(node)).map { feed =>
@@ -424,7 +446,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case a: Aggregate =>
             val mapped = grouped(a, terms)
             if (mapped.forall(functionOf(_, a.groupingExpressions))) affected(a.child, mapped)
-            else both(a.child, a.groupingExpressions, child => a.copy(child = child))
+            else
+              maxByOwners(mapped) match {
+                case Some((_, owners)) => both(a.child, a.groupingExpressions, identity, owners)
+                case None              => both(a.child, a.groupingExpressions, child => a.copy(child = child))
+              }
           case w: Window if terms.forall(partitionLocal(w, _, expandProject = true)) => affected(w.child, terms)
           case w: Window                                                             =>
             // A partition can lose its old winner or acquire another owner. Include
@@ -460,6 +486,48 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     private def union(a: Option[LogicalPlan], b: Option[LogicalPlan]): Option[LogicalPlan] =
       (a.toList ++ b).reduceOption((x, y) => Union(Seq(x, y)))
+
+    // The parent selected by a tied MAX_BY may be any candidate in the
+    // affected group, including one that no longer exists at the new cut.
+    private def maxByOwners(mapped: Terms): Option[(Expression, Terms)] = {
+      val calls = mapped.flatMap(_.collect { case a: AggregateExpression => a })
+      calls.find(_.aggregateFunction.isInstanceOf[MaxBy]).map {
+        case winner @ AggregateExpression(MaxBy(value, order), Complete, false, None, _)
+            if !order.nullable && calls.forall(_.semanticEquals(winner)) =>
+          order -> mapped.map(_.transformDown { case _: AggregateExpression => value })
+        case _ => throw new Unproven("Cannot trace independent MAX_BY owners")
+      }
+    }
+
+    // A current winner must not move across the boundary of a partial
+    // repair. Compare the best order on each side, only for the selected
+    // groups. Equal winners on the same side (including copies) are safe.
+    private def unsplit(
+        input: LogicalPlan,
+        owners: Domain,
+        groups: Terms,
+        order: Expression,
+        operator: String
+    ): LogicalPlan = {
+      import org.apache.spark.sql.functions.{col, max, when}
+      val selected = share(input)
+      if (selected.maxRows.contains(0L)) return selected
+      val member  = AttributeReference("openivm_selected", BooleanType, nullable = false)()
+      val marked  = Join(selected, owners.keys, ExistenceJoin(member), Some(owners.condition), JoinHint.NONE)
+      val data    = rows(project(marked, groups ++ Seq(order, member)))
+      val columns = data.columns.toSeq.map(col)
+      val inside  = columns.last
+      val score   = columns(groups.size)
+      val split = data
+        .groupBy(columns.take(groups.size): _*)
+        .agg(
+          max(when(inside, score)).as("selected"),
+          max(when(!inside, score)).as("retained")
+        )
+        .where("selected = retained")
+      prove(split.isEmpty, s"Ambiguous $operator winner crosses the window repair boundary")
+      selected
+    }
 
     // A non-null equality on an optionally exposed extremum can only match
     // one of the original values. Re-evaluate the complete groups afterwards.
@@ -518,7 +586,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case w: Window =>
             val matches    = read(w.child, d, old)
             val partitions = Domain(w.partitionSpec, share(project(matches, w.partitionSpec)))
-            d.restrict(w.copy(child = read(w.child, partitions, old)))
+            val all        = read(w.child, partitions, old)
+            val peers      = w.partitionSpec ++ w.orderSpec.map(_.child)
+            val checked =
+              if (
+                w.windowExpressions.exists(_.exists(_.isInstanceOf[RowNumber])) && !d.terms.forall(functionOf(_, peers))
+              )
+                unsplit(all, d, peers, Literal(1), "ROW_NUMBER")
+              else all
+            d.restrict(w.copy(child = checked))
           case a: Aggregate =>
             val mapped = grouped(a, d.terms)
             val common = mapped.indices.filter(i => functionOf(mapped(i), a.groupingExpressions))
@@ -535,7 +611,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val probe   = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
               val matches = read(a.child, probe, old)
               val groups  = Domain(a.groupingExpressions, share(project(matches, a.groupingExpressions)))
-              d.restrict(a.copy(child = read(a.child, groups, old)))
+              val all     = read(a.child, groups, old)
+              val checked = maxByOwners(mapped).fold(all) { case (order, owners) =>
+                unsplit(all, d.copy(terms = owners), a.groupingExpressions, order, "MAX_BY")
+              }
+              d.restrict(a.copy(child = checked))
             }
           case j: Join if j.joinType == FullOuter =>
             val (left, right) = fullKeys(j, d.terms)
@@ -617,8 +697,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val baseline =
       meta.properties.getOrElse(SettingsKey, throw new Unproven("Missing window SQL settings; recreate the view"))
     prove(baseline.startsWith(spark.version + ":"), "Spark version changed; recreate the view on this runtime")
+    // The physical initial load may include a binary helper that the public
+    // repair plan does not expose. The full digest is always sufficient.
     prove(
-      baseline == settings(spark, analyzed),
+      baseline == settings(spark, ignoreBinaryStyle = false) ||
+        (!FullSourceSnapshot.usesBinary(analyzed) && baseline == settings(spark, ignoreBinaryStyle = true)),
       "Restore the baseline spark.sql.* settings and defaults (including spark.sql.session.timeZone and " +
         "spark.sql.legacy.sizeOfNull) or recreate the view"
     )

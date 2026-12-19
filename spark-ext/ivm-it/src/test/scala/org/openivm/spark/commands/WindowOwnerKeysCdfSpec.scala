@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with CdfMode {
@@ -76,6 +76,63 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     sql("DELETE FROM moments WHERE link='other'")
     sql("DELETE FROM labels WHERE link='K'")
     check("timeline", q)
+  }
+
+  it("traces either tied candidate to its partition on lookup-only changes") {
+    sql("CREATE TABLE tied_bids(owner STRING, ref INT, score INT) USING DELTA")
+    sql("INSERT INTO tied_bids VALUES ('east',1,7),('east',2,7),('clean',3,8)")
+    sql("CREATE TABLE tied_labels(ref INT, label STRING, rev INT) USING DELTA")
+    sql("INSERT INTO tied_labels VALUES (1,'same',1),(2,'same',1),(3,'stable',1)")
+    val query = """WITH bids AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM tied_bids
+      |), labels AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY rev DESC) rn FROM tied_labels
+      |)
+      |SELECT b.owner,l.label FROM (SELECT * FROM bids WHERE rn=1) b
+      |LEFT JOIN (SELECT * FROM labels WHERE rn=1) l ON b.ref=l.ref""".stripMargin
+    val view = "tied_owners"
+    sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+    val version = mvDataVersion(view)
+    // Either winner produces the same bag, but both lookup ids must reach east.
+    Seq(1, 2).foreach { id =>
+      sql(s"INSERT INTO tied_labels VALUES ($id,'same',2)")
+      refreshMv(view)
+      assertMvCorrect(view, query)
+      mvDataVersion(view) shouldBe version
+    }
+    val scopes = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(r => r.viewName.endsWith(view) && r.stepName == "window_execution_scope")
+    scopes.map(_.detail) shouldBe Seq.fill(2)("scope=affected_partitions;changed_keys=0;selected_rows=1")
+  }
+
+  it("does not split a tied MAX_BY item across two parents on a parent-only change") {
+    sql("CREATE TABLE tied_accounts(owner STRING, rev INT) USING DELTA")
+    sql("INSERT INTO tied_accounts VALUES ('a',1),('b',1),('clean',1)")
+    sql("CREATE TABLE tied_items(item STRING, owner STRING, amount INT, ts INT, seq INT) USING DELTA")
+    sql("INSERT INTO tied_items VALUES ('x','a',7,1,1),('x','b',7,1,1),('y','clean',9,2,1)")
+    val query = """WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY rev DESC) rn FROM tied_accounts
+      |), chosen AS (
+      | SELECT MAX_BY(STRUCT(owner,amount),STRUCT(ts,seq)) entry FROM tied_items GROUP BY item
+      |), totals AS (SELECT entry.owner AS parent,SUM(entry.amount) AS units FROM chosen GROUP BY entry.owner)
+      |SELECT a.owner,a.rev,b.units FROM ranked a LEFT JOIN totals b ON a.owner=b.parent WHERE a.rn=1""".stripMargin
+    val view = "tied_totals"
+    sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+    sql("UPDATE tied_accounts SET rev=2 WHERE owner='a'")
+    def state = {
+      val metadata = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+      (metadata.changeWatermarks, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, metadata.sourceTables))
+    }
+    val before = state
+    intercept[WindowPartitionKeys.Unproven](refreshMv(view)).getMessage should include("MAX_BY")
+    state shouldBe before
+    sql("DELETE FROM tied_items WHERE item='x'")
+    check(view, query)
+    val scopes = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(r => r.viewName.endsWith(view) && r.stepName == "window_execution_scope")
+    scopes.map(_.detail.split(";").last) shouldBe Seq("selected_rows=2")
   }
 
   it("maintains chained rankings under a self join without assuming unique operation ownership") {

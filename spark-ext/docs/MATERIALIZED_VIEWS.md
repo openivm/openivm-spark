@@ -46,6 +46,11 @@ Replacement preserves every copy in a changed output key. Its Delta feed can
 contain cancelling delete/insert pairs within that key; consumers apply the
 signed change, not a distinct set of values.
 
+Lookup changes are traced to candidate partitions before ranking. A tied
+`ROW_NUMBER` or `MAX_BY` can choose a different winner when evaluated again.
+If a tie could move a row between repaired and retained owners, STRICT refuses
+that partial repair. Add a stable tie-breaker to make the winning owner unique.
+
 Only a clock-independent, constant calendar is fixed. For a generated calendar
 with changing bounds, Spark compares the referenced endpoints or generated
 dates at both source cuts. A projected global `ROW_NUMBER` above scoped groups
