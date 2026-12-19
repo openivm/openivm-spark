@@ -44,7 +44,7 @@ object FeatureGate {
     * Fabric Livy sessions have NO ``/lakehouse/default`` FUSE mount and ephemeral
     * local disk, but the default Hadoop FS IS OneLake (``abfss://…``). When set,
     * openivm restores the local RocksDB tree from this URI on first open and
-    * incrementally backs it up (immutable-SST dedup) after each CREATE/REFRESH,
+    * publishes snapshots after MV CREATE, REFRESH and DROP commands,
     * so IVM state survives Fabric session recycling. Unset (default) → no sync,
     * local-only behavior unchanged.
     */
