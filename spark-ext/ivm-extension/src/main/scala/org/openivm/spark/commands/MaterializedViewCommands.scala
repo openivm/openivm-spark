@@ -1095,9 +1095,14 @@ private[commands] object MvStateLag {
     if (lagging) Some(MvStateLag(live)) else None
   }
 
-  // The lag check precedes source collection and tolerates rollbacks. A new receipt needs a
-  // stricter proof for its exact target cut, without reading files that OPTIMIZE retired.
-  def maintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] = {
+  // The lag check precedes source collection and tolerates rollbacks. Rebinding a target
+  // read or receipt needs a stricter proof, without reading files that OPTIMIZE retired.
+  def maintenanceVersion(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      keepRollbackPin: Boolean = false
+  ): Option[Long] = {
     val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
     val id   = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
     require(id.forall(_ == head.metadata.id), s"Materialized view $name changed Delta identity")
@@ -1107,11 +1112,18 @@ private[commands] object MvStateLag {
         meta.lastVersion >= 0L && head.version > meta.lastVersion && id.exists(_.nonEmpty),
         s"Missing target baseline for $name"
       )
-      val log  = head.deltaLog
-      val base = log.getSnapshotAt(meta.lastVersion)
+      val log             = head.deltaLog
+      val base            = log.getSnapshotAt(meta.lastVersion)
+      lazy val maintained = DeltaInputRefresh.provesTargetInterval(log, meta.lastVersion, head.version, None)
+      // A rollback can leave a newer commit than the restored catalog. It permits
+      // the original read, never a rebind or a maintenance-only publication.
+      def rolledBack: Boolean =
+        DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, head.version).exists { restored =>
+          restored > meta.lastVersion && DeltaInputRefresh.provesTargetInterval(log, restored, head.version, None)
+        }
       require(
         base.version == meta.lastVersion && base.metadata == head.metadata && base.protocol == head.protocol &&
-          DeltaInputRefresh.provesTargetInterval(log, meta.lastVersion, head.version, None),
+          (maintained || (keepRollbackPin && rolledBack)),
         s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
       )
       val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
@@ -1121,7 +1133,7 @@ private[commands] object MvStateLag {
           confirmed.metadata.id == head.metadata.id,
         s"Target changed for $name"
       )
-      Some(head.version)
+      if (maintained) Some(head.version) else None
     }
   }
 }
@@ -8458,6 +8470,15 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
+      // Both projection writers count surviving copies in the pre-delete bag. Pin only
+      // that read, not the catalog or source cut. Inserts into a join can retract rows.
+      lazy val preApplyVersion =
+        if (
+          canBindCdf && meta.refreshType == RefreshTypeCode.SimpleProjection && cdfChangeBatches.nonEmpty &&
+          (meta.queryHasJoin || !batchInsertOnly)
+        ) MvStateLag.maintenanceVersion(spark, name, meta, keepRollbackPin = true).getOrElse(meta.lastVersion)
+        else meta.lastVersion
+
       // The CDF can contain retractions even when the projected bag only grows.
       lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
       // Reuse resolved schema inputs for analysis only. A direct Delta source
@@ -8522,7 +8543,7 @@ case class RefreshMaterializedViewCommand(
                   NetProjection.consolidateChanges(signed.get, recordSmallGroup),
                   sqlIdent(name),
                   meta.location,
-                  meta.lastVersion,
+                  preApplyVersion,
                   snapshot
                 ) { (keys, size) =>
                   if (size > MaxHashedRepairKeys) None
@@ -9697,7 +9718,7 @@ case class RefreshMaterializedViewCommand(
                 sourceSnapshotPinnedPaths = MvCommandHelper.pinnedPathByShort(refreshBinding),
                 sourceSnapshotVersions = snapshotVersions,
                 sourceSnapshotAdvanceOldVersions = sourceSnapshotAdvanceOldVersions,
-                mvVersionBeforeRefresh = Some(meta.lastVersion),
+                mvVersionBeforeRefresh = Some(preApplyVersion),
                 sourceSnapshotRelations = snapshotRelations,
                 // Keep the signed old/new cascade recognizable so the CDF path can
                 // replace it with the target's single Delta commit.
@@ -10312,7 +10333,7 @@ case class RefreshMaterializedViewCommand(
                 } yield {
                   val columns       = spark.table(sqlIdent(mergeTargetId)).columns.map(quoteCol).toSeq
                   val select        = columns.mkString(", ")
-                  val prior         = s"delta.${quoteCol(meta.location)} VERSION AS OF ${meta.lastVersion}"
+                  val prior         = s"delta.${quoteCol(meta.location)} VERSION AS OF $preApplyVersion"
                   val delta         = s"delta.${quoteCol(viewDeltaPath)}"
                   val probeViewName = s"openivm_left_join_probe_${UUID.randomUUID().toString.replace("-", "")}"
                   if (nested.exists(_._1.compactedLookups))

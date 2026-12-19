@@ -38,6 +38,12 @@ commits or file-free `VACUUM START` / `VACUUM END` entries, with unchanged
 metadata and protocol. This does not advance source cursors or the evaluation
 clock. Older receipts keep their original versions and require those files.
 
+If a CDF projection has pending retractions, the same proof lets it count
+duplicate rows in the compacted target before applying the changes. No
+intervening no-op refresh is needed. The read pin does not advance the
+catalog or consume any input ahead of the write. An exact rollback to the
+recorded version retains the original read pin instead.
+
 For a scoped `INCREMENTAL STRICT` CDF window refresh, `incremental_executed`
 with reason `window_partition_keys` means the engine applied affected input
 domains below the windows. The `window_execution_scope` profile step reports
