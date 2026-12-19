@@ -14,7 +14,7 @@ import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue, Executors}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import java.util.concurrent.locks.ReentrantLock
 import scala.util.control.NonFatal
 
@@ -126,6 +126,7 @@ object OpenIvmStateSync {
     val passLock                    = new ReentrantLock(true)
     val requested                   = new AtomicBoolean(false)
     val running                     = new AtomicBoolean(false)
+    val pendingDrop                 = new AtomicReference[Object]()
     private val requests            = new ConcurrentLinkedQueue[AsyncRequest]()
     private val synchronousMonitor  = new Object
     private val synchronousRequests = scala.collection.mutable.ArrayBuffer.empty[SynchronousRequest]
@@ -1068,6 +1069,25 @@ object OpenIvmStateSync {
     * the remote URI. If a backup is already queued this call is folded into that
     * in-flight work and forces one more pass afterwards. */
   def backupAsync(spark: SparkSession): Unit = backupAsync(spark, () => ())
+
+  /** Register the deletion under the lifecycle lock, then publish outside it. A failed DROP has
+    * already lost its catalog row, so IF EXISTS must retry a pending publication. One token per
+    * namespace suffices: every snapshot covers the whole root, but an older pass must not clear
+    * a later deletion.
+    */
+  private[openivm] def prepareDropBackup(spark: SparkSession, removed: Boolean): () => Unit = {
+    val pending = guardedBinding(spark)
+      .map(_.backup)
+      .orElse(stateSyncUri(spark).map(uri => backupStateFor(effectiveStateSyncKey(spark, uri))))
+      .flatMap { state =>
+        if (removed) state.pendingDrop.set(new Object)
+        Option(state.pendingDrop.get()).map(state -> _)
+      }
+    () =>
+      pending.foreach { case (state, token) =>
+        backupForCommand(spark, () => state.pendingDrop.compareAndSet(token, null))
+      }
+  }
 
   /** Select the command's backup policy, then run cleanup only after publication succeeds. */
   def backupForCommand(spark: SparkSession, afterPublish: () => Unit = () => ()): Unit =
