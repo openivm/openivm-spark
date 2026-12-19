@@ -84,6 +84,14 @@ with Copilot Requests permission, not a token in a command, source or log.
 Check the model in Copilot with `/model`; omit `--model` to use that setting.
 `SPECULAR_MODEL` and then `COPILOT_MODEL` take precedence if set.
 
+**`Access denied by policy settings` on every model?** An inherited
+`COPILOT_GITHUB_TOKEN` takes precedence over `copilot login`. If it selects
+the wrong account, run `unset COPILOT_GITHUB_TOKEN` in the Specular shell.
+`GH_TOKEN` and `GITHUB_TOKEN` can also override saved credentials. Sign in
+with an approved account whose policy allows Copilot CLI and third-party MCP
+servers, then confirm the model with `/model`. If access is still denied,
+contact your administrator.
+
 Only when ready to consume credits, run `specular run --run-id="$id" "${args[@]}"`.
 For an interrupted conversation, keep the same profile, paths and run directory,
 wait for the previous process to stop, then use `specular run --run-id="$id"`.
