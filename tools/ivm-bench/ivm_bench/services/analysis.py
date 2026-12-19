@@ -5,7 +5,7 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,7 @@ from ivm_bench.domain.errors import require
 from ivm_bench.domain.timing import E2E_FLOOR_S, LABELS, QUERY_FLOOR_S, difference, is_number, seconds
 
 ENGINE = "spark-openivm"
+INVENTORY = "tools/spark-openivm-model-inventory.json"
 # Insert percentage of every generated batch; a snapshot records only the batches it ran.
 INSERT_PCT = {1: 100, 2: 1, 3: 2}
 MIX = {str(b): INSERT_PCT[b] for b in BATCHES}
@@ -33,6 +34,9 @@ RUN_FIELDS = """
     started_at, finished_at, batch_insert_pct_json, input_id, config_id,
     input_manifest_json, engine_config_json, protocol_json, engine_versions_json,
     source_pins_json, source_pin_repos_json, artifact_hashes_json, validation_mode, validation_status
+"""
+CI_FIELDS = """, branch, pr_number, workflow, workflow_job, runner_os, runner_arch, vm_size,
+    cpu_model, cpu_logical_count, host_memory_bytes
 """
 
 
@@ -67,6 +71,61 @@ def declared_batches(document: dict[str, Any]) -> object:
 def file_identity(path: Path) -> tuple[int, ...]:
     st = path.stat()
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def paired_runs(db: Any, path: Path, *, ci: bool) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    raw = db.execute("SELECT key, value FROM parquet_kv_metadata(?)", [str(path)]).fetchall()
+    meta = {k.decode(): v.decode() for k, v in raw}
+    require(len(meta) == len(raw) and meta.get("ivmbench.schema_version") == "1.1"
+            and meta.get("ivmbench.kind") == "paired-comparison" and meta.get("dataset") == DATASET,
+            "Wrong Parquet comparison metadata or dataset")
+    db.read_parquet(str(path), hive_partitioning=False).create_view("snapshot", replace=True)
+    fields = RUN_FIELDS + (CI_FIELDS if ci else "")
+    result = db.execute(f"SELECT {fields} FROM snapshot WHERE section='run' LIMIT 3")
+    names = [col[0] for col in result.description]
+    rows = [dict(zip(names, values)) for values in result.fetchall()]
+    runs = {row["comparison_role"]: row for row in rows}
+    require(len(rows) == 2 and set(runs) == set(ROLES), "Expected exactly one main and one PR execution")
+    return meta, runs
+
+
+def utc_start(row: dict[str, Any]) -> str:
+    # The paired Parquet stores UTC as a timezone-free TIMESTAMP.
+    start = row["started_at"]
+    require(isinstance(start, datetime) and start.tzinfo is None, "Invalid UTC measurement start")
+    return start.replace(tzinfo=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def is_pr_measurement(runs: dict[str, dict[str, Any]]) -> bool:
+    """A workflow rename is not a protocol change, but both legs must describe the same job."""
+    main, pr = runs["main"], runs["pr"]
+    require((main["workflow"], main["workflow_job"]) == (pr["workflow"], pr["workflow_job"]),
+            "Inconsistent paired workflow identity")
+    return (bool(main["workflow"]) and main["workflow_job"] == "measure" and main["branch"] == "main"
+            and type(pr["pr_number"]) is int and pr["pr_number"] > 0)
+
+
+def cohort(runs: dict[str, dict[str, Any]]) -> str:
+    """Logical equivalence across CI pairs, not the physical identity required inside each pair."""
+    main, pr = runs["main"], runs["pr"]
+    for field, identifier in (("input_manifest_json", "input_id"), ("engine_config_json", "config_id")):
+        require(main[identifier] == pr[identifier] == evidence_id(main[field]) == evidence_id(pr[field]),
+                "Inconsistent paired input or configuration identity")
+    machine = ("runner_os", "runner_arch", "vm_size", "cpu_model", "cpu_logical_count", "host_memory_bytes")
+    require(all(main[key] and main[key] == pr[key] for key in machine), "Missing or inconsistent machine class")
+    hardware = {key: main[key] for key in machine[:-1]}
+    # Equivalent VMs report slightly different usable memory after boot.
+    hardware["memory_gib"] = round(main["host_memory_bytes"] / (1 << 30))
+    inputs = json_object(main["input_manifest_json"])
+    del inputs["manifest_sha256"]
+    protocol = json_object(main["protocol_json"])
+    seconds(protocol["warmup"].pop("duration_s"))
+    versions = json_object(main["engine_versions_json"])
+    return evidence_id(canonical_json([
+        main["mode"], main["workload"], main["scale_factor"], json_object(main["batch_insert_pct_json"]),
+        inputs, json_object(main["engine_config_json"]), main["validation_mode"], main["validation_status"],
+        protocol, hardware, versions["spark"], versions["scala"], versions["delta"], versions["java"].split(".")[0],
+    ]))
 
 
 @dataclass(frozen=True)
@@ -175,7 +234,71 @@ class SnapshotAnalyzer:
         return {"sha": sha, "execution_id": row["execution_id"],
                 "source_pins": pins, "source_repos": repos, "artifact_hashes": hashes}, shared
 
-    def analyze(self, parquet: Path, manifest_path: Path) -> dict[str, Any]:
+    def measurements(self, db: Any, meta: dict[str, str],
+                     runs: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, dict[int, float]]]:
+        """The same evidence checks apply to current and retained pairs, even without a separate manifest."""
+        c, expected = self.comparison, self.inventory
+        require(meta.get("ivmbench.comparison_id") == c.id and meta.get("workload") == c.workload,
+                "Wrong Parquet comparison identity or workload")
+        counts = dict(db.execute("SELECT section, count(*) FROM snapshot GROUP BY section").fetchall())
+        claimed = json_object(meta["section_rows"])
+        require(set(counts) <= SECTIONS and all(type(v) is int and v >= 0 for v in claimed.values())
+                and counts == {k: v for k, v in claimed.items() if v}
+                and counts.get("run") == 2 and counts.get("engine_batch") == 2 * len(BATCHES)
+                and counts.get("model") == 2 * len(BATCHES) * len(expected), "Wrong section coverage")
+
+        for section, role, eid, sha, engine, batch in db.execute("""
+            SELECT DISTINCT section, comparison_role, execution_id, commit_sha, engine, batch FROM snapshot
+        """).fetchall():
+            require(role in ROLES and eid == c.execution_id(role) and sha == c.sha(role),
+                    "Row belongs to the wrong execution")
+            if section in ("run", "log"):
+                require(engine in (None, ENGINE) and (batch is None or section == "log" and batch in BATCHES),
+                        "Invalid run or log scope")
+            else:
+                require(engine == ENGINE and (batch is None or batch in BATCHES), "Wrong engine/batch")
+            if section in ("engine_batch", "model"):
+                require(batch in BATCHES, "Missing measured batch")
+
+        report: dict[str, Any] = {}
+        common: dict[str, dict[str, Any]] = {}
+        for role, row in runs.items():
+            report[role], common[role] = self._run_evidence(row, role)
+        require(runs["main"]["finished_at"] <= runs["pr"]["started_at"], "Overlapping measured runs")
+        # Canonical JSON keeps Python from treating true as equal to 1.
+        require(canonical_json(common["main"]) == canonical_json(common["pr"]),
+                "Prepared inputs, configuration or protocol differ")
+        shared = common["main"]
+        for key in ("runner", "job_url", "input_id", "config_id", "validation_mode", "validation_status"):
+            report[key] = shared[key]
+        config = shared["config"]
+        report["delta_merge"] = {"materialize_source": config["delta_merge_materialize_source"],
+                                 "fail_source_cached": config["delta_merge_fail_source_cached"]}
+        batches: dict[str, dict[int, float]] = {role: {} for role in ROLES}
+        models: dict[str, set[tuple[int, str]]] = {role: set() for role in ROLES}
+        for role, batch, status, duration, total, failed, skipped in db.execute("""
+            SELECT comparison_role, batch, status, duration_s, models_total, models_failed, models_skipped
+            FROM snapshot WHERE section='engine_batch'
+        """).fetchall():
+            require(batch not in batches[role] and (status, total, failed, skipped)
+                    == ("succeeded", len(expected), 0, 0), "Duplicate or unsuccessful engine batch")
+            batches[role][batch] = seconds(duration)
+        for role, batch, mid, name, layer, kind, status, duration in db.execute("""
+            SELECT comparison_role, batch, model_id, model_name, layer, resource_type, status, execution_time_s
+            FROM snapshot WHERE section='model'
+        """).fetchall():
+            key = batch, mid
+            require(key not in models[role] and mid in expected and name == expected[mid][0]
+                    and (layer is None or layer == expected[mid][1])
+                    and kind == "model" and status == "success", "Unexpected, duplicate or failed model")
+            seconds(duration)
+            models[role].add(key)
+        keys = {(b, mid) for b in BATCHES for mid in expected}
+        require(all(set(batches[role]) == set(BATCHES) and models[role] == keys for role in ROLES),
+                "Missing or unexpected exact model/batch identities")
+        return report, batches
+
+    def analyze(self, parquet: Path, manifest_path: Path, *, ci: bool = False) -> dict[str, Any]:
         import duckdb
 
         c = self.comparison
@@ -201,77 +324,17 @@ class SnapshotAnalyzer:
             "pr_number": c.pr_number, "bench_sha": c.benchmark.commit, "site_sha": c.renderer.commit,
             "tooling_sha": c.tooling_sha,
         }
-        batches: dict[str, dict[int, Any]] = {role: {} for role in ROLES}
-        models: dict[str, set[tuple[int, str]]] = {role: set() for role in ROLES}
-        common: dict[str, dict[str, Any]] = {}
-        windows: dict[str, tuple[datetime, datetime]] = {}
         with duckdb.connect(":memory:") as db:
-            raw = db.execute("SELECT key, value FROM parquet_kv_metadata(?)", [str(path)]).fetchall()
-            meta = {k.decode(): v.decode() for k, v in raw}
-            require(len(meta) == len(raw) and meta.get("ivmbench.schema_version") == "1.1"
-                    and meta.get("ivmbench.kind") == "paired-comparison"
-                    and meta.get("ivmbench.comparison_id") == c.id and meta.get("dataset") == DATASET
-                    and meta.get("workload") == c.workload, "Wrong Parquet comparison metadata or dataset")
-            db.read_parquet(str(path), hive_partitioning=False).create_view("snapshot")
-            counts = dict(db.execute("SELECT section, count(*) FROM snapshot GROUP BY section").fetchall())
-            claimed = json_object(meta["section_rows"])
-            require(set(counts) <= SECTIONS and all(type(v) is int and v >= 0 for v in claimed.values())
-                    and counts == {k: v for k, v in claimed.items() if v}
-                    and counts.get("run") == 2 and counts.get("engine_batch") == 2 * len(BATCHES)
-                    and counts.get("model") == 2 * len(BATCHES) * len(expected), "Wrong section coverage")
-
-            for section, role, eid, sha, engine, batch in db.execute("""
-                SELECT DISTINCT section, comparison_role, execution_id, commit_sha, engine, batch FROM snapshot
-            """).fetchall():
-                require(role in ROLES and eid == c.execution_id(role) and sha == c.sha(role),
-                        "Row belongs to the wrong execution")
-                if section in ("run", "log"):
-                    require(engine in (None, ENGINE) and (batch is None or section == "log" and batch in BATCHES),
-                            "Invalid run or log scope")
-                else:
-                    require(engine == ENGINE and (batch is None or batch in BATCHES), "Wrong engine/batch")
-                if section in ("engine_batch", "model"):
-                    require(batch in BATCHES, "Missing measured batch")
-
-            runs = db.execute(f"SELECT {RUN_FIELDS} FROM snapshot WHERE section='run'")
-            names = [col[0] for col in runs.description]
-            for values in runs.fetchall():
-                row = dict(zip(names, values))
-                role = row["comparison_role"]
-                require(role not in common, "Duplicate measured role")
-                report[role], common[role] = self._run_evidence(row, role)
-                windows[role] = row["started_at"], row["finished_at"]
-            require(set(common) == set(ROLES) and windows["main"][1] <= windows["pr"][0],
-                    "Missing role or overlapping measured runs")
-            # Canonical JSON keeps Python from treating true as equal to 1.
-            require(canonical_json(common["main"]) == canonical_json(common["pr"]),
-                    "Prepared inputs, configuration or protocol differ")
-            shared = common["main"]
-            report.update(runner=shared["runner"], job_url=shared["job_url"])
+            meta, runs = paired_runs(db, path, ci=ci)
+            pair, batches = self.measurements(db, meta, runs)
+            report.update(pair)
+            if ci:
+                require(is_pr_measurement(runs) and runs["main"]["workflow"] == "ivm-bench"
+                        and runs["pr"]["pr_number"] == c.pr_number,
+                        "Not the expected main/PR workflow measurement")
+                report.update(main_started_at=utc_start(runs["main"]), history_cohort=cohort(runs))
             for key in ("input_id", "config_id", "validation_mode", "validation_status"):
-                require(manifest[key] == shared[key], f"Manifest {key} mismatch")
-                report[key] = shared[key]
-            config = shared["config"]
-            report["delta_merge"] = {"materialize_source": config["delta_merge_materialize_source"],
-                                     "fail_source_cached": config["delta_merge_fail_source_cached"]}
-
-            for role, batch, status, duration, total, failed, skipped in db.execute("""
-                SELECT comparison_role, batch, status, duration_s, models_total, models_failed, models_skipped
-                FROM snapshot WHERE section='engine_batch'
-            """).fetchall():
-                require(batch not in batches[role] and (status, total, failed, skipped)
-                        == ("succeeded", len(expected), 0, 0), "Duplicate or unsuccessful engine batch")
-                batches[role][batch] = seconds(duration)
-            for role, batch, mid, name, layer, kind, status, duration in db.execute("""
-                SELECT comparison_role, batch, model_id, model_name, layer, resource_type, status, execution_time_s
-                FROM snapshot WHERE section='model'
-            """).fetchall():
-                key = batch, mid
-                require(key not in models[role] and mid in expected and name == expected[mid][0]
-                        and (layer is None or layer == expected[mid][1])
-                        and kind == "model" and status == "success", "Unexpected, duplicate or failed model")
-                seconds(duration)
-                models[role].add(key)
+                require(manifest[key] == report[key], f"Manifest {key} mismatch")
 
             db.execute("""
                 CREATE TEMP TABLE matched AS
@@ -290,8 +353,6 @@ class SnapshotAnalyzer:
         require(isinstance(legs, list) and len(legs) == 2, "Manifest needs two measured executions")
         totals = {}
         for role, leg in zip(ROLES, legs):
-            require(set(batches[role]) == set(BATCHES) and models[role] == keys,
-                    "Missing or unexpected exact model/batch identities")
             elapsed = [batches[role][b] for b in BATCHES]
             # Sum the recorded batch decimals before applying a strict threshold.
             totals[role] = sum(Decimal(str(value)) for value in elapsed)

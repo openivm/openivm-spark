@@ -29,6 +29,10 @@ def is_sha(value: object) -> bool:
     return isinstance(value, str) and SHA.fullmatch(value) is not None
 
 
+def is_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
 def parse_comparison_id(value: str | None) -> tuple[str, int]:
     match = COMPARISON_ID.fullmatch(value or "")
     require(match, "Expected a comparison ID <run>.<attempt> (--comparison or IVM_BENCH_COMPARISON)")
@@ -122,6 +126,10 @@ class Comparison:
     @property
     def parquet_name(self) -> str:
         return f"{self.head_sha}.parquet"
+
+    @property
+    def history_name(self) -> str:
+        return f"{self.head_sha}.{self.id}.history.json"
 
     def sha(self, role: str) -> str:
         return {"main": self.main_sha, "pr": self.head_sha}[role]
