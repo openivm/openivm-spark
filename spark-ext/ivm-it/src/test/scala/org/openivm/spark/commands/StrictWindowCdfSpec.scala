@@ -203,7 +203,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("CREATE TABLE sw_codes (code STRING, moment INT, amount INT) USING DELTA")
     sql("INSERT INTO sw_events SELECT id,'e',1,concat('k',id) FROM range(16)")
     sql("INSERT INTO sw_codes SELECT concat(' K',id),1,5 FROM range(16)")
-    val query = """WITH grouped AS (
+    sql("INSERT INTO sw_codes VALUES ('k1',1,8)")
+    def intervals(order: String) = s"""WITH grouped AS (
       | SELECT entity,region,moment,COUNT(DISTINCT ref) AS n,MIN(ref) AS v
       | FROM sw_events GROUP BY entity,region,moment
       |), ordered AS (
@@ -215,7 +216,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |), prices AS (
       | SELECT LOWER(TRIM(code)) AS k,moment,amount FROM sw_codes
       |), transitions AS (
-      | SELECT *,LAG(amount) OVER(PARTITION BY k ORDER BY moment) AS prev FROM prices
+      | SELECT *,LAG(amount) OVER(PARTITION BY k ORDER BY $order) AS prev FROM prices
       |), periods AS (
       | SELECT *,LEAD(moment) OVER(PARTITION BY k ORDER BY moment) AS finish
       | FROM transitions WHERE NOT (amount <=> prev)
@@ -223,7 +224,16 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |SELECT s.entity,s.region,s.moment,COALESCE(p.k,s.ref) AS k,p.moment AS started,p.amount
       |FROM spans s LEFT JOIN periods p ON s.n=1 AND s.ref=p.k AND s.moment<COALESCE(p.finish,99)
       |AND p.moment<COALESCE(s.finish,99)""".stripMargin
+    val query      = intervals("moment")
+    val orderedLag = intervals("moment,amount")
     sql(s"CREATE MATERIALIZED VIEW sw_intervals $strict AS $query")
+    sql(s"CREATE MATERIALIZED VIEW sw_ordered_lag $strict AS $orderedLag")
+    sql("INSERT INTO sw_events VALUES (17,'e',1,'k1')")
+    rejectWithoutProgress("sw_intervals").getMessage should include("shared")
+    rejectWithoutProgress("sw_ordered_lag").getMessage should include("shared")
+    sql("DELETE FROM sw_codes WHERE code='k1' AND amount=8")
+    refresh("sw_intervals", query, "entity NOT IN (1,17)", windows = 4)
+    refresh("sw_ordered_lag", orderedLag, "entity NOT IN (1,17)", windows = 4)
     sql("INSERT INTO sw_events VALUES (1,'e',5,'k2'),(1,'e',5,'k2')")
     refresh("sw_intervals", query, "entity <> 1", windows = 4)
     sql("INSERT INTO sw_codes VALUES ('k2 ',6,8)")

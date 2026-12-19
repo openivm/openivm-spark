@@ -89,6 +89,16 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     cut(view) shouldBe before
   }
 
+  private def rejectBadWinner(view: String, change: String): Unit = {
+    val before = cut(view)
+    sql(change)
+    val failure = intercept[Exception](refreshMv(view))
+    Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).exists { e =>
+      Option(e.getMessage).exists(_.contains("CAST_INVALID_INPUT"))
+    } shouldBe true
+    cut(view) shouldBe before
+  }
+
   private def rankedLabels(bids: String, labels: String, key: String = "ref"): String =
     s"""WITH bids AS (
        | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM $bids
@@ -139,7 +149,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
       sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
       sql(s"INSERT INTO $bids VALUES ('west',1,9)")
       rejectWithoutProgress(view, operator)
-      sql(s"UPDATE $labels SET label='A' WHERE label='B'")
+      sql(s"INSERT INTO $labels VALUES (1,'C',2),(1,'C',2)")
       check(view, query)
     }
   }
@@ -155,13 +165,30 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
       sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
       sql("UPDATE cast_labels SET label='new' WHERE ref=1")
       check(view, query)
-      val before = cut(view)
-      sql("UPDATE cast_bids SET score=9 WHERE ref='bad'")
-      val failure = intercept[Exception](refreshMv(view))
-      Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).exists { e =>
-        Option(e.getMessage).exists(_.contains("CAST_INVALID_INPUT"))
-      } shouldBe true
-      cut(view) shouldBe before
+      rejectBadWinner(view, "UPDATE cast_bids SET score=9 WHERE ref='bad'")
+    }
+  }
+
+  it("probes winner-only lookup expressions safely from either feed without hiding a bad winner") {
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      sql("CREATE TABLE cast_fact(owner STRING, ref INT, score INT) USING DELTA")
+      sql("INSERT INTO cast_fact VALUES ('east',1,7),('clean',3,8)")
+      sql("CREATE TABLE cast_history(g INT, ref STRING, label STRING, rev INT) USING DELTA")
+      sql("INSERT INTO cast_history VALUES (1,'1','A',2),(1,'bad','ignored',1),(3,'3','stable',1)")
+      val query = """WITH bids AS (
+        | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM cast_fact
+        |), labels AS (
+        | SELECT *,ROW_NUMBER() OVER(PARTITION BY g ORDER BY rev DESC) rn FROM cast_history
+        |)
+        |SELECT b.owner,b.score,l.label FROM (SELECT * FROM bids WHERE rn=1) b
+        |LEFT JOIN (SELECT CAST(ref AS INT) AS id,label FROM labels WHERE rn=1) l ON b.ref=l.id""".stripMargin
+      val view = "cast_history_winners"
+      sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+      sql("UPDATE cast_fact SET score=8 WHERE owner='east'")
+      check(view, query)
+      sql("UPDATE cast_history SET label='B' WHERE ref='1'")
+      check(view, query)
+      rejectBadWinner(view, "UPDATE cast_history SET rev=3 WHERE ref='bad'")
     }
   }
 

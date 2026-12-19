@@ -232,7 +232,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _ => false
     }
 
-    private val required = new java.util.IdentityHashMap[LogicalPlan, AttributeSet]()
+    private val required  = new java.util.IdentityHashMap[LogicalPlan, AttributeSet]()
+    private val firstOnly = new java.util.IdentityHashMap[Window, java.lang.Boolean]()
 
     private def calendar(node: LogicalPlan): Boolean = node match {
       case a: SubqueryAlias => calendar(a.child)
@@ -241,7 +242,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _                => false
     }
 
-    private def validate(node: LogicalPlan, needed: AttributeSet): Unit = if (
+    private def validate(node: LogicalPlan, needed: AttributeSet, first: AttributeSet = AttributeSet.empty): Unit = if (
       !sources.containsKey(node) && !fixed(node)
     ) {
       prove(
@@ -264,7 +265,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (calendar(g)) prove(needed.subsetOf(AttributeSet(g.generatorOutput)), "Unexposed calendar boundary")
         case j @ Join(_, r, Cross, None, _) if CalendarDomain.singleton(r) =>
           required.put(j, Option(required.get(j)).getOrElse(AttributeSet.empty) ++ needed)
-        case w: Window if w.partitionSpec.nonEmpty                                     => ()
+        case w: Window if w.partitionSpec.nonEmpty =>
+          val one = w.windowExpressions match {
+            case Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)) => first.contains(a.toAttribute)
+            case _                                                    => false
+          }
+          firstOnly.put(w, one && firstOnly.get(w) != java.lang.Boolean.FALSE)
         case j @ Join(_, _, Inner | LeftOuter | FullOuter | LeftAnti | LeftSemi, _, _) => link(j)
         case _ => throw new Unproven(s"Unsupported window input: ${node.nodeName}")
       }
@@ -274,7 +280,30 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case _: Filter | _: SubqueryAlias | _: Sort => needed ++ node.references
           case _                                      => child.outputSet
         }
-        validate(child, used.intersect(child.outputSet))
+        def rankOnes(e: Expression) =
+          AttributeSet(splitConjunctivePredicates(e).flatMap(WindowRankOne.oneRankAttribute))
+        val ranks = node match {
+          case f: Filter  => first ++ rankOnes(f.condition)
+          case p: Project => AttributeSet(first.toSeq.flatMap(WindowRankOne.atWindow(_, List(p))))
+          case _: SubqueryAlias | _: Sort | _: Distinct => first
+          case j: Join if j.joinType == Inner || ((child eq j.right) && j.joinType != FullOuter) =>
+            j.condition.map(rankOnes).getOrElse(AttributeSet.empty)
+          case _ => AttributeSet.empty
+        }
+        validate(child, used.intersect(child.outputSet), ranks.intersect(child.outputSet))
+      }
+    }
+
+    // For a proven rn=1 consumer keep every possible winner, but no losing
+    // peer. Compute the real ROW_NUMBER alongside the candidate DENSE_RANK.
+    private def rankedPeers(w: Window, input: LogicalPlan): LogicalPlan = {
+      val ranked = w.copy(child = input)
+      w.windowExpressions match {
+        case Seq(Alias(e @ WindowExpression(_: RowNumber, _), _)) if firstOnly.get(w) == java.lang.Boolean.TRUE =>
+          val peer = Alias(e.copy(windowFunction = DenseRank(w.orderSpec.map(_.child))), "openivm_peer_rank")()
+          val both = ranked.copy(windowExpressions = w.windowExpressions :+ peer)
+          Project(ranked.output, Filter(EqualTo(peer.toAttribute, Literal(1)), both))
+        case _ => ranked
       }
     }
 
@@ -466,7 +495,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case w: Window                                                             =>
             // A partition can lose its old winner or acquire another owner. Include
             // every candidate in both images, without assuming a digest is unique.
-            both(w.child, w.partitionSpec, identity)
+            if (firstOnly.get(w) == java.lang.Boolean.TRUE) both(w.child, w.partitionSpec, rankedPeers(w, _))
+            else both(w.child, w.partitionSpec, identity)
           case j: Join if j.joinType == FullOuter =>
             val (left, right) = fullKeys(j, terms)
             union(affected(j.left, left), affected(j.right, right))
@@ -512,18 +542,31 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     // An unchanged lookup can feed a retained owner and a newly selected
     // one. Replaying a tie is safe only if the possible payloads agree.
-    private def stableLookup(input: LogicalPlan, peers: Terms, values: Terms, operator: String): LogicalPlan = {
-      import org.apache.spark.sql.functions.{col, countDistinct, struct}
+    private def stableLookup(
+        input: LogicalPlan,
+        peers: Terms,
+        values: Terms,
+        operator: String,
+        predicate: Option[Expression] = None
+    ): LogicalPlan = {
+      import org.apache.spark.sql.functions.{col, countDistinct, max, struct}
       val payload = values.filterNot(functionOf(_, peers))
       if (payload.isEmpty || input.maxRows.contains(0L)) return input
       val selected = share(input)
       if (!selected.maxRows.contains(0L)) {
-        val data           = rows(project(selected, peers ++ payload))
+        val data           = rows(project(predicate.fold(selected)(Filter(_, selected)), peers ++ payload))
         val (keys, fields) = data.schema.fields.toSeq.splitAt(peers.size)
-        val ambiguous = data
+        val variants = data
           .groupBy(keys.map(f => col(f.name)): _*)
           .agg(countDistinct(struct(fields.map(CdfNetChangeGrouping.key): _*)).as("variants"))
-          .where("variants > 1")
+        val ambiguous = if (operator == "MAX_BY") {
+          val order = col(keys.last.name)
+          variants
+            .where(order.isNotNull)
+            .groupBy(keys.init.map(f => col(f.name)): _*)
+            .agg(max(struct(order, col("variants"))).as("best"))
+            .where("best.variants > 1")
+        } else variants.where("variants > 1")
         prove(ambiguous.isEmpty, s"Ambiguous shared $operator lookup")
       }
       selected
@@ -614,32 +657,38 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case w: Window =>
             val peers    = w.partitionSpec ++ w.orderSpec.map(_.child)
             val numbered = w.windowExpressions.exists(_.exists(_.isInstanceOf[RowNumber]))
-            def ranked(input: LogicalPlan): LogicalPlan = {
-              val checked =
-                if (d.sharedLookup && numbered) stableLookup(input, peers, w.child.output, "ROW_NUMBER")
-                else input
-              w.copy(child = checked)
-            }
-            if (d.terms.forall(partitionLocal(w, _, expandProject = true))) ranked(read(w.child, d, old))
-            else {
-              val matches = read(w.child, d, old)
-              val partitions =
+            val offset = w.windowExpressions.exists(_.exists {
+              case _: Lag | _: Lead | _: NthValue => true
+              case _                              => false
+            })
+            val local = d.terms.forall(partitionLocal(w, _, expandProject = true))
+            val partitions =
+              if (local) d
+              else {
+                val matches = read(w.child, d.copy(beforeRank = true), old)
                 Domain(w.partitionSpec, share(project(matches, w.partitionSpec)), sharedLookup = d.sharedLookup)
-              val all = read(w.child, partitions, old)
-              val checked =
-                if (!d.sharedLookup && numbered && !d.terms.forall(functionOf(_, peers)))
-                  unsplit(all, d, peers, Literal(1), "ROW_NUMBER")
-                else all
-              d.restrict(ranked(checked))
-            }
+              }
+            val input   = read(w.child, partitions, old)
+            val ordered = if (!local || d.sharedLookup) rankedPeers(w, input) else w.copy(child = input)
+            val checked =
+              if ((d.sharedLookup && numbered) || ((d.sharedLookup || !local) && offset))
+                stableLookup(ordered, peers, w.child.output, if (numbered) "ROW_NUMBER" else "offset window")
+              else if (!local && numbered && !d.terms.forall(functionOf(_, peers)))
+                unsplit(ordered, d, peers, Literal(1), "ROW_NUMBER")
+              else ordered
+            if (local) checked else d.restrict(checked)
           case a: Aggregate =>
             def aggregate(input: LogicalPlan): LogicalPlan = {
               val checked =
                 if (!d.sharedLookup) input
                 else {
-                  a.aggregateExpressions.flatMap(_.collect { case m: MaxBy => m }).foldLeft(input) { (rows, m) =>
-                    stableLookup(rows, a.groupingExpressions :+ m.orderingExpr, Seq(m.valueExpr), "MAX_BY")
-                  }
+                  a.aggregateExpressions
+                    .flatMap(_.collect { case AggregateExpression(m: MaxBy, _, _, predicate, _) =>
+                      m -> predicate
+                    })
+                    .foldLeft(input) { case (rows, (m, predicate)) =>
+                      stableLookup(rows, a.groupingExpressions :+ m.orderingExpr, Seq(m.valueExpr), "MAX_BY", predicate)
+                    }
                 }
               a.copy(child = checked)
             }
