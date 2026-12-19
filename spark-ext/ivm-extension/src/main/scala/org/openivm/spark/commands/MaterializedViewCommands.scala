@@ -9411,6 +9411,16 @@ case class RefreshMaterializedViewCommand(
       var cascadeProducedChanges: Boolean                = true
       var exactStagedPublicCascade                       = false
 
+      def releaseWindowAffectedKeys(): Unit = {
+        materializedWindowAffectedView.foreach { affectedView =>
+          try spark.catalog.uncacheTable(affectedView)
+          catch { case _: Throwable => () }
+          try spark.catalog.dropTempView(affectedView)
+          catch { case _: Throwable => () }
+        }
+        materializedWindowAffectedView = None
+      }
+
       CommandLocalState.withDmlBypass {
         try {
           // Register a delta temp view for every source table.  Tables that have
@@ -12321,9 +12331,21 @@ case class RefreshMaterializedViewCommand(
                     propagation.requiresMvCdf && windowSinglePassPlan.isEmpty && windowCascadeMergeShape.isEmpty &&
                       windowCascadeMergePlan.isEmpty && deferredWindowTargetSql.isEmpty && !windowSuffixSafe &&
                       keyedWindowMerge.isEmpty
+                  // An empty key set publishes no target change. Keep the signed snapshot for
+                  // deferred writes, diagnostics and programs with anything left but view cleanup.
+                  val emptyCdfWindowCascade =
+                    idx == windowCascadeCtasIdx && windowSinglePassPlan.contains(
+                      WindowSinglePassNoAffectedPartitions
+                    ) &&
+                      propagation.requiresMvCdf && preparedSourceAdvance.isEmpty && !diagnosticsEnabled &&
+                      windowCascadeMergePlan.isEmpty && deferredWindowTargetSql.isEmpty &&
+                      windowInsertIdx >= 0 && idx == windowInsertIdx + 1 &&
+                      !rewrittenSql.take(idx).exists(_.contains(viewDeltaPath.replace("`", "``"))) &&
+                      rewrittenSql.drop(idx + 1).forall(_.startsWith("DROP VIEW IF EXISTS "))
                   val skipRedundantCdfWindowCascade =
                     !propagation.requiresDmlInterception &&
-                      (windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) || plainCdfWindowProgram) &&
+                      (windowSinglePassPlan.exists(_.isInstanceOf[WindowSinglePassWrite]) || plainCdfWindowProgram ||
+                        emptyCdfWindowCascade) &&
                       idx == windowCascadeCtasIdx &&
                       isRawWindowSnapshotCtas(sql, viewDeltaPath, globalWindowSnapshotTarget)
 
@@ -12616,6 +12638,7 @@ case class RefreshMaterializedViewCommand(
                   ) {
                     ()
                   } else if (skipRedundantCdfWindowCascade) {
+                    if (emptyCdfWindowCascade) releaseWindowAffectedKeys()
                     RefreshPerf.emit(refreshId, viewLabel, "fast_path", "outcome='window_target_cdf_cascade_skip'")
                     logInfo(
                       s"[openivm-mv] refresh view='${sqlIdent(name)}' " +
@@ -12802,13 +12825,7 @@ case class RefreshMaterializedViewCommand(
                         )
                       }
                       deferredWindowTargetSql = None
-                      materializedWindowAffectedView.foreach { affectedView =>
-                        try spark.catalog.uncacheTable(affectedView)
-                        catch { case _: Throwable => () }
-                        try spark.catalog.dropTempView(affectedView)
-                        catch { case _: Throwable => () }
-                      }
-                      materializedWindowAffectedView = None
+                      releaseWindowAffectedKeys()
                     }
                     if (cacheWindowSinglePassSnapshot) {
                       val snapshotName = s"openivm_new_${name.table}"
@@ -13226,12 +13243,7 @@ case class RefreshMaterializedViewCommand(
               catch { case _: Throwable => () }
             }
           }
-          materializedWindowAffectedView.foreach { affectedView =>
-            try spark.catalog.uncacheTable(affectedView)
-            catch { case _: Throwable => () }
-            try spark.catalog.dropTempView(affectedView)
-            catch { case _: Throwable => () }
-          }
+          releaseWindowAffectedKeys()
           // emitEnd() above already flushed sqlLog, but drop_cleanup rows
           // are appended after that flush (this finally block runs after the
           // try-body returns). A second flush is required so those rows land

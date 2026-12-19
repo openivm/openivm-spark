@@ -134,5 +134,22 @@ class WindowResultDiffDisjointCdfSpec extends IvmParitySpecBase("window-result-d
       row.stepName == "execute_refresh_sql_stmt" &&
         row.detail.contains("stmt_kind=replace_where_overwrite")
     ) shouldBe 1
+
+    // The new label belongs to a losing candidate. Finding the empty key set still needs the shared current snapshot.
+    val before = mvDataVersion("single_key_mv")
+    sql("INSERT INTO single_key_labels VALUES (1, 'not selected')")
+    refreshMv("single_key_mv")
+    mvDataVersion("single_key_mv") shouldBe before
+    assertMvCorrect("single_key_mv", query)
+    val next = RefreshProfileCatalog.scanAll(spark).filter { row =>
+      row.viewName.split('.').last == "single_key_mv" && !profile.exists(_.refreshId == row.refreshId)
+    }
+    val statements = next.filter(_.stepName == "execute_refresh_sql_stmt").map(_.detail)
+    withClue(statements.mkString("\n")) {
+      next.count(_.stepName == "window_result_diff_shared_current") shouldBe 1
+      statements.count(_.contains("stmt_kind=window_replace_empty_skipped")) shouldBe 1
+      statements.count(_.contains("stmt_kind=view_delta_ctas")) shouldBe 1
+      statements.count(_.contains("stmt_kind=window_target_cdf_cascade_skipped")) shouldBe 1
+    }
   }
 }
