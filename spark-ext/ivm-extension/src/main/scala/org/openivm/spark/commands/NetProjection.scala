@@ -5,7 +5,7 @@ import org.apache.spark.sql.catalyst.expressions.{Cast, ReplicateRows}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{Generate, LogicalPlan}
 import org.apache.spark.sql.functions.{col, coalesce, count, first, lit, max, min, raise_error, sum, when}
-import org.apache.spark.sql.openivm.StreamingDatasetAccess
+import org.apache.spark.sql.openivm.{SparkSessionAccess, StreamingDatasetAccess}
 import org.apache.spark.sql.types.{DataType, LongType}
 import org.openivm.spark.common.DeltaCommitClassifier
 
@@ -103,6 +103,25 @@ private[commands] object NetProjection {
     )
   }
 
+  private val CachedPlanPartitioningKey = "spark.sql.optimizer.canChangeCachedPlanOutputPartitioning"
+
+  // Spark 4.1 caches without AQE final-stage coalescing unless the persisting session allows it.
+  // Persist the same analyzed plan through a clone that allows it; the shared cache entry still
+  // serves `rows`, and the caller's session (including an explicit setting) is left untouched.
+  private def cacheWithAdaptivePartitioning(rows: DataFrame): DataFrame = {
+    val spark = rows.sparkSession
+    val conf  = spark.sessionState.conf
+    if (conf.contains(CachedPlanPartitioningKey) || conf.getConfString(CachedPlanPartitioningKey) == "true")
+      rows.persist()
+    else {
+      SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+        isolated.conf.set(CachedPlanPartitioningKey, "true")
+        StreamingDatasetAccess.ofRows(isolated, rows.queryExecution.analyzed).persist()
+      }
+      rows
+    }
+  }
+
   def write(
       rows: DataFrame,
       target: String,
@@ -113,7 +132,7 @@ private[commands] object NetProjection {
       bounded: (DataFrame, Long) => Option[String]
   ): Unit = {
     val spark  = rows.sparkSession
-    val net    = rows.persist()
+    val net    = cacheWithAdaptivePartitioning(rows)
     val weight = col(SignColumn)
     try {
       val stats = net.agg(min(weight), max(weight), count(lit(1))).head()
