@@ -10,7 +10,7 @@ import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, L
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{StringType, StructType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
 import org.openivm.spark.optimizer.PrefixRangeMin
@@ -88,8 +88,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   }
 
   private final case class Link(left: Terms, right: Terms, ordinary: Set[Int]) {
+    // A FULL JOIN evaluates the missing operand on a null-extended row. It
+    // must not invent a value that hides the key of the surviving side.
+    private def nullOnMissingSide(e: Expression): Boolean = {
+      val absent = e.transformUp { case a: Attribute => Literal.create(null, a.dataType) }
+      absent.foldable && absent.eval() == null
+    }
+
     def coalesced(e: Expression): Option[Int] = e match {
-      case Coalesce(Seq(a, b)) =>
+      case Coalesce(Seq(a, b)) if nullOnMissingSide(a) && nullOnMissingSide(b) =>
         left.indices.find { i =>
           (a.semanticEquals(left(i)) && b.semanticEquals(right(i))) ||
           (b.semanticEquals(left(i)) && a.semanticEquals(right(i)))
@@ -470,17 +477,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             d.restrict(w.copy(child = read(w.child, partitions, old)))
           case a: Aggregate =>
             val mapped = grouped(a, d.terms)
-            if (mapped.forall(functionOf(_, a.groupingExpressions)))
+            val common = mapped.indices.filter(i => functionOf(mapped(i), a.groupingExpressions))
+            if (common.size == mapped.size)
               a.copy(child = read(a.child, d.copy(terms = mapped), old))
             else {
-              val possible = mapped.indices.map { i =>
-                if (functionOf(mapped(i), a.groupingExpressions)) mapped(i)
-                else {
-                  prove(d.nonNull(i), "Nullable aggregate lookup")
-                  candidate(mapped(i))
-                }
+              // Independent extrema need not occur on one row. Use one witness
+              // plus group-invariant terms, then check the complete tuple above.
+              val witnesses = mapped.indices.filterNot(common.contains).map { i =>
+                prove(d.nonNull(i), "Nullable aggregate lookup")
+                i -> candidate(mapped(i))
               }
-              val matches = read(a.child, d.copy(terms = possible), old)
+              val seed    = witnesses.find(_._2.references.nonEmpty).toSeq
+              val probe   = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
+              val matches = read(a.child, probe, old)
               val groups  = Domain(a.groupingExpressions, share(project(matches, a.groupingExpressions)))
               d.restrict(a.copy(child = read(a.child, groups, old)))
             }
@@ -538,6 +547,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
+  def containsText(dataType: DataType): Boolean = dataType match {
+    case _: StringType          => true
+    case ArrayType(element, _)  => containsText(element)
+    case MapType(key, value, _) => containsText(key) || containsText(value)
+    case s: StructType          => s.fields.exists(f => containsText(f.dataType))
+    case _                      => false
+  }
+
   def refresh(
       spark: SparkSession,
       meta: MvMetadata,
@@ -593,14 +610,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       "Window target changed"
     )
     val ordinal = OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
-    val signed =
-      if (ordinal.exists(_.order.exists(k => query.schema(k).dataType == StringType)))
-        cut.sources.flatMap { source =>
-          batches.get(source.name).map { batch =>
-            source.name -> ClockedCdf.readChanges(spark, source, batch, locked, byteExactOrder = true)
-          }
-        }.toMap
-      else feeds
+    // A string can determine a partition or a reverse lookup even if the
+    // stored owner is numeric. Keep its bytes intact in both change images.
+    val signed = cut.sources.flatMap { source =>
+      batches.get(source.name).map { batch =>
+        val rows =
+          if (containsText(source.schema)) ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
+          else feeds(source.name)
+        source.name -> rows
+      }
+    }.toMap
     val planner = new Planner(spark, ordinal.fold(query)(_.unnumbered), cut, before, signed)
     try {
       val (keys, scoped) = planner.scoped(table.schema, ordinal.map(_.order.head))

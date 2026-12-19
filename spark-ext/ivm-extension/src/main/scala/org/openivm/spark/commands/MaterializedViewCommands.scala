@@ -882,7 +882,7 @@ private[commands] object CommandLocalState {
 private[commands] object CdfNetChangeMemo {
   final case class Source(path: String, tableId: String, schema: StructType, projection: Option[PublicOutputNames])
 
-  private type Key = (Source, Long, Long)
+  private type Key = (Source, Long, Long, Boolean)
 
   private val MaxEntries = 4096
   private val verdicts   = new ConcurrentHashMap[Key, java.lang.Boolean]()
@@ -912,8 +912,10 @@ private[commands] object CdfNetChangeMemo {
       .toOption
       .flatten
 
-  def getOrCompute(source: Source, startExclusive: Long, endInclusive: Long)(compute: => Boolean): Boolean = {
-    val key    = (source, startExclusive, endInclusive)
+  def getOrCompute(source: Source, startExclusive: Long, endInclusive: Long, byteExact: Boolean = false)(
+      compute: => Boolean
+  ): Boolean = {
+    val key    = (source, startExclusive, endInclusive, byteExact)
     val cached = verdicts.get(key)
     if (cached != null) return cached.booleanValue()
 
@@ -6972,7 +6974,7 @@ case class RefreshMaterializedViewCommand(
                     Try(CdfNetChangeGrouping.windowColumns(spark, originalAnalyzed, meta.sourceTables.head))
                       .getOrElse(Map.empty[String, Set[String]])
                   else Map.empty[String, Set[String]]
-                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches, observed)
+                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches, observed, strictWindow = requireCommittedCut)
               }
             }
             !hasNetChanges
@@ -13173,7 +13175,8 @@ case class RefreshMaterializedViewCommand(
   private def cdfSourceBatchesHaveNetChanges(
       spark: SparkSession,
       batches: Seq[CdfChangeBatch],
-      observed: Map[String, Set[String]] = Map.empty
+      observed: Map[String, Set[String]] = Map.empty,
+      strictWindow: Boolean = false
   ): Boolean =
     try {
       batches
@@ -13192,7 +13195,8 @@ case class RefreshMaterializedViewCommand(
             .getOrElse(schema)
           if (sourceSchema.isEmpty || !sourceSchema.forall(field => CdfNetChangeGrouping.supports(field.dataType))) true
           else {
-            def probe(): Boolean = {
+            val exact = strictWindow && WindowPartitionKeys.containsText(sourceSchema)
+            def probe(changes: DataFrame): Boolean = {
               val keys = sourceSchema.fields.toSeq.map(CdfNetChangeGrouping.key)
               val net = Iterator
                 .from(0)
@@ -13201,7 +13205,7 @@ case class RefreshMaterializedViewCommand(
                 .get
               val changeType = col("_change_type")
               val sign       = when(changeType.isin("insert", "update_postimage"), lit(1L)).otherwise(lit(-1L))
-              cdfRows(spark, source, sourceBatches)
+              changes
                 .filter(changeType.isin("insert", "delete", "update_preimage", "update_postimage"))
                 .groupBy(keys: _*)
                 .agg(sum(sign).as(net))
@@ -13211,12 +13215,18 @@ case class RefreshMaterializedViewCommand(
             }
             CdfNetChangeMemo.source(spark, source, sourceSchema) match {
               case Some(feed) =>
-                CdfNetChangeMemo.getOrCompute(
-                  feed,
-                  sourceBatches.map(_.startVersionExclusive).min,
-                  sourceBatches.map(_.endVersionInclusive).max
-                )(probe())
-              case None => probe()
+                val start = sourceBatches.map(_.startVersionExclusive).min
+                val end   = sourceBatches.map(_.endVersionInclusive).max
+                CdfNetChangeMemo.getOrCompute(feed, start, end, exact) {
+                  if (exact) {
+                    val input =
+                      CdfCreateSnapshots.Source(source, feed.path, feed.tableId, end, sourceSchema, tracked = true)
+                    val batch = CdfChangeBatch(source, start, end)
+                    probe(ClockedCdf.readChanges(spark, input, batch, Map.empty, byteExact = true))
+                  } else probe(cdfRows(spark, source, sourceBatches))
+                }
+              case None if exact => true
+              case None          => probe(cdfRows(spark, source, sourceBatches))
             }
           }
         }

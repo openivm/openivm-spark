@@ -96,9 +96,12 @@ final class CdfChangePropagation extends ChangePropagation {
         else None
       }
     }
-    // An absent entry may be an untouched CREATE baseline. Only repair existing entries.
-    val lagging = saved.filter { case (source, v) => live.get(source).exists(_ < v) }
-    if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
+    // A pending STRICT scope can still be refused. Only successful consumption
+    // may advance its ledger. Quiet restarts can repair an existing older entry.
+    if (!requireCommittedCut || pending.isEmpty) {
+      val lagging = saved.filter { case (source, v) => live.get(source).exists(_ < v) }
+      if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
+    }
     pending
   }
 

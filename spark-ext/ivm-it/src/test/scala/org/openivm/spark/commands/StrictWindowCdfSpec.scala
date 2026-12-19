@@ -216,7 +216,48 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_intervals", query, "entity <> 1")
   }
 
-  it("refuses an unanchored window join before changing target or cursors") {
+  it("matches grouped extrema from different rows of a ranked owner's lookup") {
+    sql("CREATE TABLE sw_bounds (id INT,lo INT,hi INT,rev INT) USING DELTA")
+    sql("INSERT INTO sw_bounds SELECT id,id*10+1,id*10+3,1 FROM range(16)")
+    sql("CREATE TABLE sw_samples (g INT,x INT) USING DELTA")
+    sql("INSERT INTO sw_samples VALUES (1,11),(1,13),(2,21),(2,23),(3,11),(3,17)")
+    val query = """WITH a AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC) rn FROM sw_bounds
+      |), b AS (SELECT g,MIN(x) lo,MAX(x) hi FROM sw_samples GROUP BY g)
+      |SELECT a.id,a.rev,b.g FROM a LEFT JOIN b ON a.lo=b.lo AND a.hi=b.hi WHERE a.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_bound_matches $strict AS $query")
+    sql("INSERT INTO sw_bounds VALUES (1,11,13,2)")
+    refresh("sw_bound_matches", query, "id<>1")
+    sql("DELETE FROM sw_samples WHERE x=13")
+    refresh("sw_bound_matches", query, "id<>1")
+  }
+
+  it("rejects a full join key that invents an owner on the null-extended side") {
+    sql("CREATE TABLE sw_open(k INT,t INT) USING DELTA")
+    sql("CREATE TABLE sw_close(k INT,t INT) USING DELTA")
+    sql("INSERT INTO sw_open VALUES (1,1),(2,2)")
+    sql("INSERT INTO sw_close VALUES (1,2),(7,3)")
+    val query = """WITH l AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t) rn FROM sw_open),
+      |r AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) rn FROM sw_close)
+      |SELECT COALESCE(COALESCE(l.k,-1),r.k) AS id,l.t AS opened,r.t AS closed
+      |FROM (SELECT * FROM l WHERE rn=1) l FULL JOIN (SELECT * FROM r WHERE rn=1) r
+      |ON COALESCE(l.k,-1)=r.k""".stripMargin
+    val view = "sw_unsafe_full"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    sql("DELETE FROM sw_close WHERE k=7")
+    rejectWithoutProgress(view)
+  }
+
+  private def rejectWithoutProgress(view: String): WindowPartitionKeys.Unproven = {
+    def meta  = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+    val before  = state
+    val failure = intercept[WindowPartitionKeys.Unproven](refreshMv(view))
+    state shouldBe before
+    failure
+  }
+
+  it("refuses an unanchored window join without repairing a lagging cursor") {
     sql("CREATE TABLE sw_input_rows (k INT, fk INT, t INT) USING DELTA")
     sql("CREATE TABLE sw_text (id INT, v STRING) USING DELTA")
     sql("INSERT INTO sw_input_rows VALUES (1,1,2),(2,2,3)")
@@ -225,13 +266,10 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |SELECT a.k,b.v FROM a LEFT JOIN sw_text b ON a.fk<b.id WHERE a.r=1""".stripMargin
     val view = "sw_no_owner"
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $q")
-    def meta  = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-    def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
-    val before = state
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    meta.sourceTables.foreach(s => CdfWatermarkCatalog.put(spark, view, s, 0L))
     sql("UPDATE sw_text SET v='new' WHERE id=2")
-    val failure = intercept[WindowPartitionKeys.Unproven](refreshMv(view))
-    failure.getMessage should include("equality anchor")
-    state shouldBe before
+    rejectWithoutProgress(view).getMessage should include("equality anchor")
   }
 
   it("reconstructs complete MAX_BY child groups before using their winning parent keys") {

@@ -69,6 +69,15 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     val wide = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
     wide.count(_.stepName == "window_slice_replace") shouldBe 1
     wide.exists(_.stepName == "slice_compact_writers") shouldBe false
+
+    sql("INSERT INTO slice_updates VALUES (CAST(X'80' AS STRING),6)")
+    refreshMv(view)
+    assertMvCorrect(view, q)
+    sql("UPDATE slice_updates SET id=CAST(X'EFBFBD' AS STRING) WHERE hex(id)='80'")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true")) {
+      refreshMv(view)
+    }
+    assertMvCorrect(view, q)
   }
 
   it("restricts whole-target windows on either side of a full outer join to the coalesced partition") {
