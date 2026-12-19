@@ -72,6 +72,43 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     sources.foreach { case (name, _) => refreshMv(s"${p}_$name") }
   }
 
+  it("keeps a small deletion-vector diff and the next append to one new data file each") {
+    val path = new java.io.File(warehouseDir, "diff_writers").getAbsolutePath
+    val settings = Map(
+      "spark.sql.shuffle.partitions"                  -> "8",
+      "spark.sql.adaptive.coalescePartitions.enabled" -> "false",
+      "spark.sql.autoBroadcastJoinThreshold"          -> "10485760"
+    )
+    MvCommandHelper.withSessionConf(spark, settings) {
+      def rows(start: Long, end: Long) =
+        spark.range(start, end).selectExpr("md5(cast(id as string)) k", "if(id % 2 = 0, null, 'label') v")
+      rows(0L, 1000L)
+        .coalesce(1)
+        .write
+        .format("delta")
+        .option("delta.enableDeletionVectors", "true")
+        .option("delta.enableChangeDataFeed", "true")
+        .save(path)
+      val log = org.apache.spark.sql.delta.DeltaLog.forTable(spark, path)
+      Seq((7L, 1129L, 7L), (7L, 1258L, 0L)).foreach { case (start, end, deleted) =>
+        val before  = log.update().version
+        val prior   = spark.read.format("delta").option("versionAsOf", before).load(path)
+        val current = rows(start, end)
+        val changed = RecomputeDiff.changes(current, prior, prior.schema).persist()
+        try RecomputeDiff.write(spark, path, changed, prior.schema) shouldBe (deleted -> 129L)
+        finally changed.unpersist()
+        log.update().version shouldBe before + 1L
+        val actions = log.getChanges(before + 1L, failOnDataLoss = true).next()._2
+        actions.collect {
+          case f: org.apache.spark.sql.delta.actions.AddFile if f.deletionVector == null => f
+        } should have size 1
+        val actual = spark.read.format("delta").load(path)
+        actual.exceptAll(current).count() shouldBe 0L
+        current.exceptAll(actual).count() shouldBe 0L
+      }
+    }
+  }
+
   it("recomputes and writes only the differing rows when planning the program costs more than the load") {
     setUp("r", "star_rows")
     setLoadMs("star_rows", 0L)

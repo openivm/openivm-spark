@@ -1098,6 +1098,23 @@ private[commands] object MvStateLag {
 
 private[commands] object MvCommandHelper {
 
+  def compactAppendSchema(schema: StructType): Boolean =
+    schema.length <= 64 && schema.fields.forall { field =>
+      field.dataType match {
+        case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType | DateType |
+            TimestampType | TimestampNTZType | _: DecimalType | _: StringType =>
+          true
+        case _ => false
+      }
+    }
+
+  /** A cached delta retains the partitioning of the plan that produced it. Keep small writes
+    * from adding a file per non-empty reducer and triggering premature auto-compaction.
+    */
+  def compactAppendPartitions(schema: StructType, rows: Long): Option[Int] =
+    if (rows <= 0 || rows > 32768 || !compactAppendSchema(schema)) None
+    else Some(((rows + 4095) / 4096).toInt)
+
   /** Rebind a SQL temp view to one analyzed plan before caching it.
     *
     * Spark analyzes a SQL temp view again on every read and gives each WITH clause fresh
@@ -13615,27 +13632,6 @@ case class RefreshMaterializedViewCommand(
       allPositive: Boolean,
       appendPartitions: Option[Int]
   )
-
-  /** A small append needs few output files. The cached delta keeps the
-    * partitioning of the plan that computed it, so a few hundred rows would
-    * otherwise land in one file per non-empty partition, and those files
-    * bring the table to Delta's auto-compaction threshold within a refresh or
-    * two. Coalesce only the direct append, after the cached delta has been
-    * computed in parallel. Nested and binary columns have no useful row-size
-    * bound and keep the delta's partitioning.
-    */
-  private def compactAppendPartitions(schema: StructType, rows: Long): Option[Int] =
-    if (
-      rows <= 0 || rows > 32768 || schema.length > 64 || !schema.fields.forall { field =>
-        field.dataType match {
-          case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType | DateType |
-              TimestampType | TimestampNTZType | _: DecimalType | _: StringType =>
-            true
-          case _ => false
-        }
-      }
-    ) None
-    else Some(((rows + 4095) / 4096).toInt)
 
   private final class WindowSinglePassWrite(val directSql: String, cascade: => String) extends WindowSinglePassPlan {
     lazy val cascadeSql: String = cascade

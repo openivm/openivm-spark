@@ -1,8 +1,23 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
-import org.apache.spark.sql.functions.{col, explode, first, lit, sequence, sum, when}
-import org.apache.spark.sql.types.{DoubleType, FloatType, StructType}
+import org.apache.spark.sql.delta.commands.DeletionVectorUtils
+import org.apache.spark.sql.delta.sources.DeltaSQLConf
+import org.apache.spark.sql.functions.{
+  coalesce,
+  col,
+  explode,
+  first,
+  lit,
+  max,
+  octet_length,
+  sequence,
+  sum,
+  try_sum,
+  when
+}
+import org.apache.spark.sql.types.{DoubleType, FloatType, StringType, StructType}
+import org.openivm.spark.common.DeltaTableVersion
 
 /** Refreshes a projection by recomputing it and writing only the rows that differ.
   *
@@ -150,22 +165,57 @@ private[commands] object RecomputeDiff {
 
   private val Delete = "openivm_diff_delete"
 
+  private def usesMergeVectors(spark: SparkSession, path: String): Boolean =
+    spark.sessionState.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
+      DeltaTableVersion.deltaLogOption(spark, path).exists { log =>
+        val snapshot = log.unsafeVolatileSnapshot
+        snapshot.version >= 0L && DeletionVectorUtils.deletionVectorsWritable(snapshot)
+      }
+
   /** Removes every stored copy of a row that now occurs fewer times and appends
     * the missing copies: all of them for such a row, the surplus for one that
     * occurs more often. Both go into one MERGE, so the view gets one commit and
-    * the counts come from one pass over `changed`. Returns the rows deleted and
-    * the rows appended.
+    * the counts come from one pass over `changed`. Returns the shrinking tuple count
+    * and the number of rows appended.
     */
   def write(spark: SparkSession, location: String, changed: DataFrame, schema: StructType): (Long, Long) = {
     val shrinks = col(NewRows) < col(OldRows)
     val copies: Column =
       when(shrinks, col(NewRows)).otherwise(col(NewRows) - col(OldRows))
+    val width =
+      if (!MvCommandHelper.compactAppendSchema(schema)) None
+      else
+        schema.fields.toSeq
+          .collect {
+            case f if f.dataType == StringType => coalesce(octet_length(col(quote(f.name))).cast("long"), lit(0L))
+          }
+          .reduceOption(_ + _)
+          .map(max)
     val stats = changed
-      .agg(sum(when(shrinks, 1L).otherwise(0L)), sum(when(copies > 0, copies.cast("long")).otherwise(0L)))
+      .agg(
+        sum(when(shrinks, 1L).otherwise(0L)),
+        sum(when(copies > 0, copies.cast("long")).otherwise(0L)) +:
+          try_sum(when(shrinks, col(OldRows)).otherwise(0L)) +: width.toSeq: _*
+      )
       .head()
     def total(i: Int): Long = if (stats.isNullAt(i)) 0L else stats.getLong(i)
     val (deleted, count)    = (total(0), total(1))
-    val columns             = schema.fieldNames.toSeq.map(n => col(quote(n)))
+    // Each shrinking tuple is one source marker, but emits a CDC delete per old copy.
+    // Charge the widest UTF-8 payload for every CDC row, including expanded inserts.
+    def compact(source: DataFrame): DataFrame = {
+      if (stats.isNullAt(2) || total(2) > Long.MaxValue - count) return source
+      val rows   = total(2) + count
+      val conf   = spark.sessionState.conf
+      val budget = math.min(conf.filesOpenCostInBytes, conf.filesMaxPartitionBytes)
+      MvCommandHelper.compactAppendPartitions(source.schema, rows) match {
+        case Some(n)
+            if (width.isEmpty || total(3) <= budget / rows) &&
+              (deleted == 0L || usesMergeVectors(spark, location)) =>
+          source.coalesce(n)
+        case _ => source
+      }
+    }
+    val columns = schema.fieldNames.toSeq.map(n => col(quote(n)))
     val appended = changed
       .where(copies > 0)
       .select(columns :+ copies.as("openivm_diff_copies"): _*)
@@ -173,7 +223,7 @@ private[commands] object RecomputeDiff {
       .select(columns: _*)
     if (deleted > 0L) {
       val shrunk = changed.where(shrinks).select(columns :+ lit(true).as(Delete): _*)
-      val source = if (count > 0L) shrunk.unionByName(appended.withColumn(Delete, lit(false))) else shrunk
+      val source = if (count > 0L) compact(shrunk.unionByName(appended.withColumn(Delete, lit(false)))) else shrunk
       val view   = "openivm_diff_rows_" + java.util.UUID.randomUUID().toString.replace("-", "")
       val names  = schema.fieldNames.toSeq.map(quote)
       val insert =
@@ -190,7 +240,7 @@ private[commands] object RecomputeDiff {
           )
           .collect()
       finally spark.catalog.dropTempView(view)
-    } else if (count > 0L) appended.write.format("delta").mode("append").save(location)
+    } else if (count > 0L) compact(appended).write.format("delta").mode("append").save(location)
     (deleted, count)
   }
 }
