@@ -93,6 +93,12 @@ private[rocksdb] object GuardedSqlPersistenceProbe {
         val offset = version(base)
         require(CdfWatermarkCatalog.get(spark, mv, base).contains(offset))
         require(Files.isRegularFile(store.archive(GuardedSnapshotDecisions.Generation(created))))
+        Files.write(
+          receipt,
+          Seq(ProcessHandle.current().pid().toString, generation.get, offset.toString, version(mv).toString).asJava,
+          UTF_8
+        )
+      } else if (phase == "stream") {
         val refreshed = generation.get
         val child     = spark.sql(s"CREATE STREAMING TABLE gsql_child AS SELECT k FROM STREAM $mv").head()
         val writer    = spark.streams.get(child.getAs[String]("query_id"))
@@ -100,11 +106,10 @@ private[rocksdb] object GuardedSqlPersistenceProbe {
           require(generation.exists(_ != refreshed))
           writer.processAllAvailable()
         } finally writer.stop()
-        Files.write(
-          receipt,
-          Seq(ProcessHandle.current().pid().toString, generation.get, offset.toString, version(mv).toString).asJava,
-          UTF_8
-        )
+      } else if (phase == "stream-restore") {
+        val identity = StreamingTableMetadata.canonicalIdentity(spark, Seq("gsql_child"))
+        require(Files.notExists(local))
+        require(StreamingDependencyCatalog.lookup(spark, identity).exists(_.sources.nonEmpty))
       } else {
         val prior = Files.readAllLines(receipt, UTF_8).asScala.toVector
         require(prior(0).toLong != ProcessHandle.current().pid())
@@ -112,8 +117,6 @@ private[rocksdb] object GuardedSqlPersistenceProbe {
         require(Files.notExists(local))
         // A normal catalog access must restore the watermark before REFRESH can change it.
         require(CdfWatermarkCatalog.get(spark, mv, base).contains(prior(2).toLong))
-        val identity = StreamingTableMetadata.canonicalIdentity(spark, Seq("gsql_child"))
-        require(StreamingDependencyCatalog.lookup(spark, identity).exists(_.sources.nonEmpty))
         require(version(mv) == prior(3).toLong)
         parity()
         sql(refresh)
@@ -134,7 +137,7 @@ class GuardedSqlPersistenceSpec extends AnyFunSpec with Matchers {
     val java = Paths.get(System.getProperty("java.home"), "bin", "java").toString
     val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
       .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
-    for (phase <- Seq("prepare", "restore")) {
+    for (phase <- Seq("prepare", "restore", "stream", "stream-restore")) {
       val log = root.resolve(s"$phase.log")
       val process = new ProcessBuilder(
         (Seq(java, "-Xmx2g") ++ modules ++ Seq(
