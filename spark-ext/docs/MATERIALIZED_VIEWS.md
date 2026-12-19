@@ -53,14 +53,18 @@ can also shift later rows. Spark numbers that suffix using retained rows and
 the repaired groups, without reevaluating the earlier partitions.
 
 An unprovable scope fails before the target or its consumption cursors change.
-For time-zone-dependent expressions such as `CAST(ts AS DATE)`, keyed repair
-requires the `spark.sql.session.timeZone` recorded when the baseline was
-written. Restore that zone before retrying, or recreate the view if its
-baseline predates this setting. If a snapshot-pinned lookup precludes keyed
-repair, the rejection does not leave a pending pinned operation.
+Keyed repair checks the baseline SQL settings so that preimages reproduce
+the stored keys. For example, the session time zone can change `CAST(ts AS DATE)`,
+and ANSI mode or `spark.sql.legacy.sizeOfNull` can change `size(NULL)`.
+Restore the original settings before retrying, or recreate the view if its
+baseline lacks a settings record. File and shuffle partition sizing can change.
+If a snapshot-pinned lookup precludes keyed repair, the rejection does not
+leave a pending pinned operation.
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
-uses that committed cut. An offset ahead of it fails before even a no-change
+uses that committed cut. A quiet refresh repairs a lagging offset only after
+checking source identities, since a recreated table can have the same version.
+An offset ahead of it fails before even a no-change
 exit, since it could skip a winning row. `AUTO`, `FULL`, and native
 delta-derived window scopes are unchanged.
 

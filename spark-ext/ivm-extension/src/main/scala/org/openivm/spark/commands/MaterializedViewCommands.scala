@@ -2329,7 +2329,7 @@ private[commands] object MvCommandHelper {
           val stateKeys = Set(
             CdfCreateSnapshots.Property,
             ClockedCdf.Property,
-            WindowPartitionKeys.ZoneKey,
+            WindowPartitionKeys.SettingsKey,
             RangeAggregateState.Property,
             DeltaSourcePolicy.Property
           )
@@ -4333,7 +4333,7 @@ case class CreateMaterializedViewCommand(
             MvMetadata.changeWatermarkProperties(
               captured.versions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
             ) ++ captured.properties ++ clocked.toSeq.flatMap(_.state) ++ subscription ++
-              WindowPartitionKeys.baselineZone(spark, effectiveRefreshType, clocked.nonEmpty)
+              WindowPartitionKeys.baselineSettings(spark, effectiveRefreshType, clocked.nonEmpty, physicalInitialPlan)
           } else {
             val tracked = qualNames.filterNot(pinnedVersions.contains)
             if (!forceFull && propagation.requiresDmlInterception) SourceChangeLedger.reconcile(spark, tracked)
@@ -4394,7 +4394,7 @@ case class CreateMaterializedViewCommand(
       MvMetadata.RefreshPolicyKey,
       DistinctPresence.Property,
       ClockedCdf.Property,
-      WindowPartitionKeys.ZoneKey,
+      WindowPartitionKeys.SettingsKey,
       RangeAggregateState.Property
     )
     // Authoritative direct managed-MV dependency map: resolve which sources are
@@ -6504,7 +6504,8 @@ case class RefreshMaterializedViewCommand(
       val requireCommittedCut = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         meta.refreshType == RefreshTypeCode.WindowPartition && propagation.mode == ChangeFeedMode.Cdf &&
         !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty
-      val unionLogs = Map.newBuilder[String, DeltaLog]
+      var quietCdfRepair = Map.empty[String, Long]
+      val unionLogs      = Map.newBuilder[String, DeltaLog]
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
           if (distinctPresence && !forcedFull && propagation.requiresDmlInterception) {
@@ -6541,7 +6542,7 @@ case class RefreshMaterializedViewCommand(
                   case cdf: CdfChangePropagation if resolvedCdf.nonEmpty || collectUnion || requireCommittedCut =>
                     if (resolvedCdf.nonEmpty)
                       profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
-                    cdf.collectChangesAt(
+                    val (pending, lagging) = cdf.collectChangesAt(
                       spark,
                       viewNameStr,
                       changeFeedSources,
@@ -6550,6 +6551,8 @@ case class RefreshMaterializedViewCommand(
                       (source, log) => if (collectUnion) { unionLogs += source -> log; () },
                       requireCommittedCut = requireCommittedCut
                     )
+                    quietCdfRepair = lagging
+                    pending
                   case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
                 }
             }
@@ -6776,6 +6779,7 @@ case class RefreshMaterializedViewCommand(
         // a clean no-op or consumes frozen state.
         enforcePinnedSourceIdentityGate(meta)
         consumeFrozenSourceDeltas()
+        if (quietCdfRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, quietCdfRepair)
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
             "outcome='no_pending_deltas'"
@@ -7879,7 +7883,12 @@ case class RefreshMaterializedViewCommand(
           }
           policyBaselineProperties ++= rangeRebaseline.map(update => RangeAggregateState.Property -> update.stamp)
           if (snapshotBoundRecompute)
-            policyBaselineProperties ++= WindowPartitionKeys.baselineZone(spark, meta.refreshType, clocked)
+            policyBaselineProperties ++= WindowPartitionKeys.baselineSettings(
+              spark,
+              meta.refreshType,
+              clocked,
+              fullRefreshPlan
+            )
           policyBaselineProperties ++= staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
           policyBaselineProperties ++= clockedProgram.toSeq.flatMap(_.state)
           val publicSchema = spark.table(sqlIdent(name)).schema

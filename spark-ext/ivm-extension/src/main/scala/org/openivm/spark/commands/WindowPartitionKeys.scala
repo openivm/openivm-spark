@@ -10,7 +10,7 @@ import org.apache.spark.sql.catalyst.plans.{Cross, FullOuter, Inner, LeftAnti, L
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType, TimestampType}
+import org.apache.spark.sql.types.{ArrayType, DataType, MapType, StringType, StructType}
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
 import org.openivm.spark.optimizer.PrefixRangeMin
@@ -24,20 +24,25 @@ import scala.collection.mutable
 private[commands] object WindowPartitionKeys extends PredicateHelper {
   import UnionRepairKeys.{functionOf, partitionLocal, through}
 
-  val Step    = "window_partition_keys"
-  val ZoneKey = "_ivm_window_time_zone"
+  val Step        = "window_partition_keys"
+  val SettingsKey = "_ivm_window_sql_settings"
 
-  def baselineZone(spark: SparkSession, refreshType: Int, clocked: Boolean): Option[(String, String)] =
+  private def settings(spark: SparkSession, query: LogicalPlan): String =
+    FullSourceSnapshot.settings(
+      spark,
+      ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query),
+      ignorePartitionSizing = true
+    )
+
+  def baselineSettings(
+      spark: SparkSession,
+      refreshType: Int,
+      clocked: Boolean,
+      query: => LogicalPlan
+  ): Option[(String, String)] =
     if (refreshType == RefreshTypeCode.WindowPartition && !clocked)
-      Some(ZoneKey -> spark.sessionState.conf.sessionLocalTimeZone)
+      Some(SettingsKey -> settings(spark, query))
     else None
-
-  private def usesZone(e: Expression): Boolean = e match {
-    case c: Cast                    => c.needsTimeZone
-    case _: TimeZoneAwareExpression => true
-    case l: Literal                 => l.dataType == TimestampType
-    case _                          => false
-  }
 
   final class Unproven(reason: String) extends IllegalArgumentException(s"INCREMENTAL STRICT: $reason")
 
@@ -581,12 +586,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       profile: RefreshProfile
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed))
-    // A preimage must find the key stored at the baseline, not a different
-    // calendar day obtained by evaluating the same expression in another zone.
+    // Preimages must reproduce the stored keys. A session can change the
+    // meaning of deterministic expressions such as CAST(ts AS DATE) or size(NULL).
     prove(
-      meta.properties.get(ZoneKey).contains(spark.sessionState.conf.sessionLocalTimeZone) ||
-        !query.exists(_.expressions.exists(_.exists(usesZone))),
-      "Window repair requires the baseline spark.sql.session.timeZone"
+      meta.properties.get(SettingsKey).contains(settings(spark, analyzed)),
+      "Window repair requires the baseline SQL settings, including spark.sql.session.timeZone and spark.sql.legacy.sizeOfNull"
     )
     val capture = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query, locked)
     prove(capture.sources.forall(_.tracked) && batches.keySet == feeds.keySet, "Incomplete window input coverage")

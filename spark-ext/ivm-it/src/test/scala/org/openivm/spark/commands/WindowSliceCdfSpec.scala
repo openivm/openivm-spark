@@ -1,6 +1,13 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog, MvMetadata, RefreshProfileCatalog}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  DeltaCommitClassifier,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  RefreshProfileCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode {
@@ -258,6 +265,52 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     MvCommandHelper.hasPinnedOperationGuard(spark, id) shouldBe false
     mvDataVersion(view) shouldBe version
     MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe before
+  }
+
+  it("does not repair a lagging cursor on a same-version lookup replacement") {
+    val view  = "slice_rebound"
+    val query = joinedRank(view, pinned = false)
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    val id       = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    def metadata = MvCatalog.lookup(spark, id).get
+    val fact     = metadata.sourceTables.find(_.endsWith("slice_rebound_facts")).get
+    val dim      = "slice_rebound_dim"
+    val version  = DeltaCommitClassifier.latestVersion(spark, dim)
+    sql(s"DROP TABLE $dim")
+    sql(s"CREATE TABLE $dim(id INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO $dim VALUES (1,'replaced')")
+    DeltaCommitClassifier.latestVersion(spark, dim) shouldBe version
+    CdfWatermarkCatalog.put(spark, view, fact, DeltaCommitClassifier.latestVersion(spark, fact) - 1)
+    def state  = (metadata, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, metadata.sourceTables))
+    val before = state
+    intercept[IllegalStateException](refreshMv(view)).getMessage should include("INCREMENTAL STRICT")
+    state shouldBe before
+  }
+
+  it("rejects a change to the meaning of a null size key before consuming the deletion") {
+    val setting = "spark.sql.legacy.sizeOfNull"
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "false", setting -> "true")) {
+      sql("CREATE TABLE slice_tokens(s STRING, rev INT) USING DELTA")
+      sql("INSERT INTO slice_tokens VALUES (NULL,1),(NULL,2),('a,b',3)")
+      sql("CREATE TABLE slice_sizes(n INT, label STRING) USING DELTA")
+      sql("INSERT INTO slice_sizes VALUES (-1,'missing'),(2,'stable')")
+      val query = """WITH tokens AS (SELECT size(split(s, ',')) AS n,rev FROM slice_tokens),
+        |r AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY n ORDER BY rev DESC) rn FROM tokens),
+        |d AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY n ORDER BY label) rn FROM slice_sizes)
+        |SELECT COALESCE(r.n,d.n) AS n,r.rev,d.label FROM (SELECT * FROM r WHERE rn=1) r
+        |FULL JOIN (SELECT * FROM d WHERE rn=1) d ON r.n=d.n""".stripMargin
+      val view = "slice_size_rank"
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      sql("DELETE FROM slice_tokens WHERE rev=2")
+      val version = mvDataVersion(view)
+      MvCommandHelper.withSessionConf(spark, Map(setting -> "false")) {
+        intercept[WindowPartitionKeys.Unproven](refreshMv(view))
+      }
+      mvDataVersion(view) shouldBe version
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
   }
 
   it("retains the compiler generation and cost hint when publishing a scoped window cut") {
