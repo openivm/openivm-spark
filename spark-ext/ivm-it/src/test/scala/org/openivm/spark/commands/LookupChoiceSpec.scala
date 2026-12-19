@@ -17,6 +17,7 @@ import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
   private val root = new File(sys.env("LOOKUP_DIR"))
   private val rounds = sys.env("LOOKUP_ROUNDS").split(",").toList
+  private val skew = rounds.forall(_.startsWith("hot"))
   private val out = new PrintWriter(new File(root, "steps.tsv"))
   private def record(xs: Any*): Unit = out.synchronized {
     out.println(xs.mkString("\t").replace('\n', ' '))
@@ -79,7 +80,8 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
   private def init(): Unit = {
     tables.zipWithIndex.foreach { case (t,i) =>
       val n = if (i == 2) 137965 else 137976
-      val key = List("WHEN id=200 THEN 201", "WHEN id=6 THEN 166006", "WHEN id=8 THEN 166008")(i)
+      val key = List("WHEN id=200 THEN 201", "WHEN id=6 THEN 166006", "WHEN id=8 THEN 166008")(i) +
+        (if (skew && i==0) " WHEN id BETWEEN 1250 AND 2499 THEN 1250" else "")
       sql(s"CREATE TABLE $t (rid BIGINT, engagement_path STRING, x STRING, y STRING, active INT) USING DELTA")
       sql(s"""INSERT INTO $t SELECT /*+ COALESCE(4) */ id,
         | IF(id=0,NULL,concat('path-', CASE $key WHEN id%109=108 THEN id-1 ELSE id END)),
@@ -91,6 +93,10 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
     sql("UPDATE lk_base SET x=IF(rid=10,NULL,'new'), y=IF(rid=11,'old',NULL) WHERE rid BETWEEN 10 AND 12")
     sql("UPDATE lk_one SET engagement_path='path-6' WHERE rid=7")
     sql("UPDATE lk_two SET engagement_path='path-8' WHERE rid=9")
+    if (skew) {
+      sql("UPDATE lk_one SET x=NULL WHERE rid=1250")
+      sql("UPDATE lk_base SET engagement_path=CASE WHEN rid=0 THEN 'path-7' ELSE NULL END WHERE rid IN (0,8)")
+    }
     tables.zipWithIndex.foreach { case (t,i) => sql(s"""INSERT INTO $t SELECT /*+ COALESCE(1) */ id,
       | concat('path-',IF(id<200021,id,id+${i*1000})), IF(id%2=0,NULL,'new'),'y',1 FROM range(200000,200122)""".stripMargin) }
   }
@@ -169,6 +175,7 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
   private def verify(v: String, tag: String, old: Long): Unit = {
     val path = meta(v).location
     val version = mvDataVersion(v)
+    record(tag,"active",sql(s"DESCRIBE DETAIL delta.`$path`").select("numFiles","sizeInBytes").head())
     val expected = sql(query).withColumn("openivm_left_key", col("engagement_path"))
     val cols = expected.columns.toList
     def stored(n: Long) = spark.read.format("delta").option("versionAsOf",n).load(path).selectExpr(cols:_*)
@@ -197,9 +204,16 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
       sql(s"CREATE MATERIALIZED VIEW $v $policy AS $query")
       val m = meta(v)
       val schema = spark.read.format("delta").load(m.location).schema
+      record(r,"initial",sql(s"DESCRIBE DETAIL delta.`${m.location}`").select("numFiles","sizeInBytes").head())
       record(r,"create",m.refreshPolicy,m.refreshTypeName,m.sourceTables,schema.simpleString,costs(v))
       require(m.refreshType == RefreshTypeCode.SimpleProjection && m.refreshPolicy == RefreshPolicy.IncrementalStrict)
       require(schema.fieldNames.contains("openivm_left_key"))
+      if (skew) {
+        val guard = LeftJoinKeyedRepairGuard.evaluate(spark.read.format("delta").load(m.location),
+          "openivm_left_key",sql("SELECT 'path-1250' AS k"))(())
+        record(r,"stored_guard",guard.detail)
+        require(!guard.keyed && guard.reason=="pair_work")
+      }
       sql(s"CREATE MATERIALIZED VIEW ${v}_child $policy AS SELECT $names FROM $v")
     }
     b2()
@@ -235,10 +249,6 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
       run(v,r+"Null",false)
       verify(v,r+"Null",old)
     }
-    val hot = sql("SELECT IF(id<1200,0,id) AS k FROM range(5000)")
-    val guard = LeftJoinKeyedRepairGuard.evaluate(hot,"k",sql("SELECT 0L AS k"))(())
-    record("hot","guard",guard.detail)
-    require(!guard.keyed && guard.reason=="pair_work")
     out.close()
   }
 }
