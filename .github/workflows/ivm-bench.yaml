@@ -124,7 +124,9 @@ jobs:
     container: *devcontainer
     permissions:
       contents: read
-    env: &comparison
+    outputs:
+      report_sha256: ${{ steps.analyze.outputs.report_sha256 }}
+    env:
       IVM_BENCH_MAIN_SHA: ${{ needs.resolve.outputs.main }}
       IVM_BENCH_COMPARISON: ${{ needs.measure.outputs.comparison }}
     steps:
@@ -136,28 +138,31 @@ jobs:
         with:
           name: ivm-bench-measurement-${{ needs.measure.outputs.comparison }}
           path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}
-      - name: Calculate the report (timings are advisory, never a failure)
+      - id: analyze
+        name: Calculate the report (timings are advisory, never a failure)
         run: npx --no-install nx run ivm-bench:report
-      - name: Preserve the report and review comment
+      - name: Preserve the analysed report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ivm-bench-report-${{ needs.measure.outputs.comparison }}
-          path: |
-            target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report/report.json
-            target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report/comment.md
+          path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report/report.json
           if-no-files-found: error
           retention-days: 30
 
   snapshot:
-    name: Publish and verify the paired snapshot
+    name: Publish and verify the paired snapshot and main history
     needs: [resolve, measure, report]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container: *devcontainer
     permissions: *read-state
-    env: *comparison
+    env:
+      IVM_BENCH_MAIN_SHA: ${{ needs.resolve.outputs.main }}
+      IVM_BENCH_COMPARISON: ${{ needs.measure.outputs.comparison }}
+      IVM_BENCH_REPORT_SHA256: ${{ needs.report.outputs.report_sha256 }}
     outputs:
       etag: ${{ steps.publish.outputs.etag }}
+      history_sha256: ${{ steps.publish.outputs.history_sha256 }}
       eligible: ${{ steps.publish.outputs.eligible }}
     steps:
       - *checkout
@@ -170,7 +175,7 @@ jobs:
           name: ivm-bench-report-${{ needs.measure.outputs.comparison }}
           path: target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report
       - id: publish
-        name: Conditionally publish the analysed Parquet with the storage account key
+        name: Publish the paired Parquet and frozen history with the scoped container SAS
         env:
           BASE64_ENV: ${{ secrets.BASE64_ENV }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -187,7 +192,9 @@ jobs:
     env: &published
       IVM_BENCH_MAIN_SHA: ${{ needs.resolve.outputs.main }}
       IVM_BENCH_COMPARISON: ${{ needs.measure.outputs.comparison }}
+      IVM_BENCH_REPORT_SHA256: ${{ needs.report.outputs.report_sha256 }}
       IVM_BENCH_SNAPSHOT_ETAG: ${{ needs.snapshot.outputs.etag }}
+      IVM_BENCH_HISTORY_SHA256: ${{ needs.snapshot.outputs.history_sha256 }}
     steps:
       - *checkout
       - *tooling
@@ -277,6 +284,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: npx --no-install nx run ivm-bench:comment
+      - name: Preserve the delivered comment and its exact history
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ivm-bench-comment-${{ needs.measure.outputs.comparison }}-${{ github.run_attempt }}
+          path: |
+            target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report/comment.md
+            target/ivm-bench/runs/${{ needs.measure.outputs.comparison }}/report/history.json
+          if-no-files-found: error
+          retention-days: 30
 
   retention:
     name: Expire ivm-bench artifacts after 30 days

@@ -1,12 +1,13 @@
-"""Delete this producer's own snapshots and exports once they are 30 days old, and nothing else."""
+"""Delete only this producer's own snapshots, history and exports after 30 days."""
 
 import re
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from ivm_bench.adapters.storage import (IMAGE, NUM, PARQUET, PRODUCER, StorageSettings, canonical_etag,
+from ivm_bench.adapters.storage import (HISTORY, IMAGE, NUM, PARQUET, PRODUCER, StorageSettings, canonical_etag,
                                         container_client, strong)
+from ivm_bench.domain.comparison import is_digest
 from ivm_bench.domain.errors import require
 
 RETENTION = timedelta(days=30)
@@ -19,6 +20,10 @@ def owned(name: str, meta: dict[str, str] | None) -> bool:
         return False
     if match := IMAGE.fullmatch(name):
         return match.groups()[1:] == (meta["run_id"], meta["run_attempt"], meta.get("role"))
+    if match := HISTORY.fullmatch(name):
+        return (match.groups() == (meta.get("pr_sha"), meta["run_id"], meta["run_attempt"])
+                and meta.get("role") == "history" and is_digest(meta.get("sha256"))
+                and is_digest(meta.get("parquet_sha256")))
     return bool(PARQUET.fullmatch(name))
 
 
