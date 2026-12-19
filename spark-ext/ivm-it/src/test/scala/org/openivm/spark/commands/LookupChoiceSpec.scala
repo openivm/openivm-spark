@@ -18,6 +18,9 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
   private val root = new File(sys.env("LOOKUP_DIR"))
   private val rounds = sys.env("LOOKUP_ROUNDS").split(",").toList
   private val skew = rounds.forall(_.startsWith("hot"))
+  private val compact = rounds.contains("qauto1")
+  private val compactConf = "spark.databricks.delta.autoCompact.enabled"
+  private val identityByView = scala.collection.mutable.Map.empty[String,String]
   private val out = new PrintWriter(new File(root, "steps.tsv"))
   private def record(xs: Any*): Unit = out.synchronized {
     out.println(xs.mkString("\t").replace('\n', ' '))
@@ -26,6 +29,7 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
   override protected def sparkMaster = "local[16]"
   override protected def extraSparkConf = Map(
     "spark.openivm.profile.refresh" -> "true", "spark.openivm.queryLog.enabled" -> "true",
+    "spark.openivm.delta.autoCompact" -> compact.toString,
     "spark.sql.shuffle.partitions" -> "64", "spark.sql.adaptive.enabled" -> "true",
     "spark.sql.autoBroadcastJoinThreshold" -> "10485760",
     "spark.openivm.refresh.adaptiveBroadcast.enabled" -> "false",
@@ -83,7 +87,7 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
       val key = List("WHEN id=200 THEN 201", "WHEN id=6 THEN 166006", "WHEN id=8 THEN 166008")(i) +
         (if (skew && i==0) " WHEN id BETWEEN 1250 AND 2499 THEN 1250" else "")
       sql(s"CREATE TABLE $t (rid BIGINT, engagement_path STRING, x STRING, y STRING, active INT) USING DELTA")
-      sql(s"""INSERT INTO $t SELECT /*+ COALESCE(4) */ id,
+      sql(s"""INSERT INTO $t SELECT /*+ COALESCE(${if (compact) 7 else 4}) */ id,
         | IF(id=0,NULL,concat('path-', CASE $key WHEN id%109=108 THEN id-1 ELSE id END)),
         | IF(id%13=0,NULL,concat('x',id%17)), IF(id%11=0,NULL,concat('y',id%7)), IF(id%109=108,0,1)
         | FROM range($n)""".stripMargin)
@@ -172,10 +176,24 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
     record(tag,kind,extra,missing)
     require(extra==0 && missing==0,s"$tag $kind: $extra extra, $missing missing")
   }
+  private def inventory(v: String, tag: String): Unit = {
+    val m = meta(v)
+    val table = s"delta.`${m.location}`"
+    val detail = sql(s"DESCRIBE DETAIL $table").select("id","numFiles","sizeInBytes").head()
+    val props = sql(s"SHOW TBLPROPERTIES $table").collect().map(r=>r.getString(0)->r.getString(1)).toMap
+    val auto = props.get("delta.autoOptimize.autoCompact")
+    record(tag,"inventory",detail,m.lastVersion,auto,spark.conf.getOption(compactConf),spark.conf.getOption("spark.databricks.delta.autoCompact.minNumFiles"))
+    require(identityByView.getOrElseUpdate(v,detail.getString(0)) == detail.getString(0))
+    require(m.lastVersion == mvDataVersion(v))
+    if (compact) {
+      require(auto.contains("true") && spark.conf.getOption(compactConf).isEmpty)
+      require(props.get("delta.enableChangeDataFeed").contains("true"))
+    }
+  }
   private def verify(v: String, tag: String, old: Long): Unit = {
     val path = meta(v).location
     val version = mvDataVersion(v)
-    record(tag,"active",sql(s"DESCRIBE DETAIL delta.`$path`").select("numFiles","sizeInBytes").head())
+    inventory(v,tag)
     val expected = sql(query).withColumn("openivm_left_key", col("engagement_path"))
     val cols = expected.columns.toList
     def stored(n: Long) = spark.read.format("delta").option("versionAsOf",n).load(path).selectExpr(cols:_*)
@@ -189,6 +207,10 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
       feed.groupBy("_change_type").count().collect().foreach(r=>record(tag,"cdf",r))
       val plus = feed.where("_change_type IN ('insert','update_postimage')").selectExpr(cols:_*)
       val minus = feed.where("_change_type IN ('delete','update_preimage')").selectExpr(cols:_*)
+      if (compact) {
+        check(tag,"rawPlus",plus,expected.exceptAll(prior))
+        check(tag,"rawMinus",minus,prior.exceptAll(expected))
+      }
       check(tag,"netCDF",prior.union(plus),expected.union(minus))
     } else check(tag,"unchanged",prior,expected)
     refreshMv(v+"_child")
@@ -196,6 +218,13 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
     record(tag,"downstream","ok")
   }
   it("compares matched direct-key first refreshes") {
+    if (compact) {
+      spark.conf.unset(compactConf)
+      require(spark.sparkContext.getConf.getBoolean("spark.openivm.delta.autoCompact",false))
+      require(spark.conf.getOption(compactConf).isEmpty)
+      record("policy","spark.openivm.delta.autoCompact",spark.sparkContext.getConf.get("spark.openivm.delta.autoCompact"),
+        compactConf,spark.conf.getOption(compactConf))
+    }
     record("settings",spark.version,Runtime.getRuntime.maxMemory(),spark.sparkContext.master,rounds)
     init()
     if (rounds.exists(_.startsWith("c"))) setupLoad()
@@ -204,7 +233,9 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
       sql(s"CREATE MATERIALIZED VIEW $v $policy AS $query")
       val m = meta(v)
       val schema = spark.read.format("delta").load(m.location).schema
-      record(r,"initial",sql(s"DESCRIBE DETAIL delta.`${m.location}`").select("numFiles","sizeInBytes").head())
+      inventory(v,r)
+      sql("SHOW OPENIVM REFRESH PROFILE").collect().filter(row=>row.getString(1).endsWith(v) &&
+        row.getString(6).contains("compaction_deferred_small_files")).foreach(row=>record(r,"create_detail",row.getString(6)))
       record(r,"create",m.refreshPolicy,m.refreshTypeName,m.sourceTables,schema.simpleString,costs(v))
       require(m.refreshType == RefreshTypeCode.SimpleProjection && m.refreshPolicy == RefreshPolicy.IncrementalStrict)
       require(schema.fieldNames.contains("openivm_left_key"))
@@ -225,21 +256,24 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
       else if (r.contains("prog")) put(v,Long.MaxValue/8)
       else if (r.contains("pin")) put(v,3058L)
       run(v,r+"B2",r.startsWith("c"))
-      put(v,if (r.contains("pin")) 3058L else actual)
+      if (!r.contains("auto")) put(v,if (compact || r.contains("pin")) 3058L else actual)
       verify(v,r+"B2",version)
     }
-    val selected = rounds.filter(r=>r.endsWith("1") && r.startsWith("q"))
+    val selected = if (compact) rounds else rounds.filter(r=>r.endsWith("1") && r.startsWith("q"))
     tables.foreach(t=>sql(s"INSERT INTO $t VALUES(300000,'path-300000',NULL,'b3',1)"))
     selected.foreach { r =>
       val v = "lk_"+r
       val old = mvDataVersion(v)
-      run(v,r+"B3",false)
+      run(v,r+"B3",r.startsWith("c"))
       verify(v,r+"B3",old)
-      val stable = mvDataVersion(v)
-      run(v,r+"Idle",false)
-      require(stable==mvDataVersion(v))
-      verify(v,r+"Idle",stable)
+      if (!compact) {
+        val stable = mvDataVersion(v)
+        run(v,r+"Idle",false)
+        require(stable==mvDataVersion(v))
+        verify(v,r+"Idle",stable)
+      }
     }
+    if (!compact) {
     sql("UPDATE lk_base SET engagement_path=CASE WHEN rid=0 THEN 'path-7' ELSE NULL END WHERE rid IN (0,8)")
     sql("INSERT INTO lk_one VALUES(400000,'path-201','x14',NULL,1),(400001,NULL,'never',NULL,1)")
     sql("INSERT INTO lk_two VALUES(400000,'path-201','x14',NULL,1)")
@@ -248,6 +282,7 @@ class LookupChoiceSpec extends IvmParitySpecBase("lookup-choice") with CdfMode {
       val old = mvDataVersion(v)
       run(v,r+"Null",false)
       verify(v,r+"Null",old)
+    }
     }
     out.close()
   }
