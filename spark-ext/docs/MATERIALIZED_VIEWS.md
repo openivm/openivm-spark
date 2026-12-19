@@ -57,6 +57,13 @@ a preceding sort. Ties can change `LAG`, `LEAD` or a running `ROWS` sum. A
 whole-partition or `RANGE` sum consumes complete peer groups, but an
 order-dependent value such as `LAST_VALUE` can still vary within a peer group.
 
+If projecting a composite key drops an independent owner field, the remaining
+lookup can be shared. A shared grouped `SUM` or `AVG` with a floating-point
+accumulator must have at most one non-null contributor per selected group:
+merging partial sums in another order can change the result. This includes
+`AVG` of integers. The check does not apply to exact sums or to a fact
+aggregate whose entire output group is being repaired.
+
 Only a clock-independent, constant calendar is fixed. For a generated calendar
 with changing bounds, Spark compares the referenced endpoints or generated
 dates at both source cuts. A projected global `ROW_NUMBER` above scoped groups

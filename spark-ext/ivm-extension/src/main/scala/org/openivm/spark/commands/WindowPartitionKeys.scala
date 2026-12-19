@@ -25,7 +25,16 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.functions.{max, min}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
-import org.apache.spark.sql.types.{ArrayType, BooleanType, DataType, MapType, StringType, StructType}
+import org.apache.spark.sql.types.{
+  ArrayType,
+  BooleanType,
+  DataType,
+  DoubleType,
+  FloatType,
+  MapType,
+  StringType,
+  StructType
+}
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
 import org.openivm.spark.optimizer.PrefixRangeMin
@@ -120,12 +129,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def restrict(plan: LogicalPlan): LogicalPlan =
       Join(plan, keys, LeftSemi, Some(condition), JoinHint.NONE)
 
-    def subset(indices: Seq[Int]): Domain =
+    def subset(indices: Seq[Int]): Domain = {
+      val kept = indices.map(terms)
       copy(
-        indices.map(terms),
+        kept,
         project(keys, indices.map(keys.output)),
-        indices.indices.filter(i => nonNull(indices(i))).toSet
+        indices.indices.filter(i => nonNull(indices(i))).toSet,
+        sharedLookup = sharedBy(kept)
       )
+    }
 
     def sharedBy(joinKeys: Terms): Boolean = sharedLookup || !terms.forall(functionOf(_, joinKeys))
   }
@@ -570,18 +582,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         values: Terms,
         operator: String,
         predicate: Option[Expression] = None,
-        best: Option[Column => Column] = None
+        best: Option[Column => Column] = None,
+        singleContributor: Boolean = false
     ): LogicalPlan = {
-      import org.apache.spark.sql.functions.{col, countDistinct, struct}
-      val payload = values.filterNot(functionOf(_, peers))
+      import org.apache.spark.sql.functions.{col, count, countDistinct, struct}
+      val payload = if (singleContributor) values else values.filterNot(functionOf(_, peers))
       if (payload.isEmpty || input.maxRows.contains(0L)) return input
       val selected = share(input)
       if (!selected.maxRows.contains(0L)) {
         val data           = rows(project(predicate.fold(selected)(Filter(_, selected)), peers ++ payload))
         val (keys, fields) = data.schema.fields.toSeq.splitAt(peers.size)
-        val variants = data
-          .groupBy(keys.map(f => col(f.name)): _*)
-          .agg(countDistinct(struct(fields.map(CdfNetChangeGrouping.key): _*)).as("variants"))
+        val measure =
+          if (singleContributor) count(col(fields.head.name))
+          else countDistinct(struct(fields.map(CdfNetChangeGrouping.key): _*))
+        val variants = data.groupBy(keys.map(f => col(f.name)): _*).agg(measure.as("variants"))
         val ambiguous = best match {
           case Some(pick) =>
             val order = col(keys.last.name)
@@ -599,12 +613,26 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     // In a GROUP BY there is no order within the group. A RANGE or whole
     // window frame consumes complete peer groups in their specified order.
-    private def stableAggregates(input: LogicalPlan, peers: Terms, expressions: Terms): LogicalPlan =
+    private def stableAggregates(
+        input: LogicalPlan,
+        peers: Terms,
+        expressions: Terms,
+        window: Boolean = false
+    ): LogicalPlan =
       expressions.flatMap(_.collect { case a: AggregateExpression => a }).foldLeft(input) { (rows, call) =>
         val function = call.aggregateFunction
         val name     = function.prettyName.toUpperCase(java.util.Locale.ROOT)
         function match {
-          case _: Min | _: Max | _: Sum | _: Count | _: Average => rows
+          case _: Count => rows
+          case _: Min | _: Max =>
+            if (CdfNetChangeGrouping.lossless(call.dataType)) rows
+            else stableLookup(rows, peers ++ function.children, function.children, name, call.filter)
+          case _: Sum | _: Average =>
+            // AVG of integers also accumulates in double. A grouped reduction
+            // can merge partial sums differently even for repeated equal inputs.
+            val floating = function.aggBufferAttributes.exists(a => a.dataType == DoubleType || a.dataType == FloatType)
+            if (!floating) rows
+            else stableLookup(rows, peers, function.children, name, call.filter, singleContributor = !window)
           case by: MaxMinBy =>
             stableLookup(rows, peers :+ by.orderingExpr, Seq(by.valueExpr), name, call.filter, Some(extremum(by)))
           case _ =>
@@ -739,7 +767,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               else if ((d.sharedLookup && numbered) || calls.exists(positionSensitive))
                 stableLookup(ordered, peers, w.child.output, if (numbered) "ROW_NUMBER" else "window")
               else {
-                val stable = stableAggregates(ordered, peers, calls)
+                val stable = stableAggregates(ordered, peers, calls, window = true)
                 if (numbered && !d.terms.forall(functionOf(_, peers)))
                   unsplit(stable, d, peers, Literal(1), "ROW_NUMBER")
                 else stable

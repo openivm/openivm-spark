@@ -155,6 +155,39 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     }
   }
 
+  it("does not split a floating reduction across owners while retaining exact shared sums") {
+    sql("CREATE TABLE reduction_bids(owner STRING, ref INT, score INT) USING DELTA")
+    sql("INSERT INTO reduction_bids VALUES ('east',1,7),('clean',3,8)")
+    sql("CREATE TABLE reduction_values(ref INT, v BIGINT) USING DELTA")
+    sql("INSERT INTO reduction_values VALUES (1,10000000000000000L),(1,-10000000000000000L),(1,1),(1,NULL),(3,9)")
+    def totals(values: String, columns: String) = s"""WITH bids AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC) rn FROM reduction_bids
+      |), totals AS (SELECT ref,$values FROM reduction_values GROUP BY ref)
+      |SELECT LOWER(b.owner) owner,$columns FROM (SELECT * FROM bids WHERE rn=1) b
+      |LEFT JOIN totals t ON b.ref=t.ref""".stripMargin
+    val sum   = totals("SUM(CAST(v AS DOUBLE)) AS units", "t.units")
+    val avg   = totals("AVG(v) AS units", "t.units")
+    val exact = totals("SUM(v) AS units,SUM(CAST(v AS DECIMAL(20,0))) AS precise", "t.units,t.precise")
+    val owned = """WITH facts AS (
+      | SELECT ref,SUM(CAST(ABS(v) AS DOUBLE)) AS units FROM reduction_values GROUP BY ref
+      |), ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY score DESC) rn FROM reduction_bids
+      |)
+      |SELECT f.ref,f.units,b.owner FROM facts f LEFT JOIN ranked b ON f.ref=b.ref AND b.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW reduction_sum $policy AS $sum")
+    sql(s"CREATE MATERIALIZED VIEW reduction_avg $policy AS $avg")
+    sql(s"CREATE MATERIALIZED VIEW reduction_exact $policy AS $exact")
+    sql(s"CREATE MATERIALIZED VIEW reduction_owned $policy AS $owned")
+    sql("INSERT INTO reduction_bids VALUES ('west',1,9)")
+    rejectWithoutProgress("reduction_sum", "SUM")
+    rejectWithoutProgress("reduction_avg", "AVG")
+    check("reduction_exact", exact)
+    check("reduction_owned", owned)
+    sql("DELETE FROM reduction_values WHERE ABS(v)>1 AND ref=1")
+    check("reduction_sum", sum)
+    check("reduction_avg", avg)
+  }
+
   it("does not evaluate a winner-only ANSI lookup cast on a losing candidate") {
     MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
       sql("CREATE TABLE cast_bids(owner STRING, ref STRING, score INT) USING DELTA")

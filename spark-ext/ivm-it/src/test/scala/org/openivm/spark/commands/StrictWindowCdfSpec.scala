@@ -381,6 +381,37 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_totals", query, "id NOT IN (1,3)")
   }
 
+  it("keeps a lookup shared when a different union arm selects only one owner of a composite key") {
+    sql("CREATE TABLE sw_tuple_bids(owner STRING, ref INT, score INT) USING DELTA")
+    sql("CREATE TABLE sw_tuple_labels(ref INT, label STRING, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_tuple_extras(owner STRING, ref INT, label STRING) USING DELTA")
+    sql("INSERT INTO sw_tuple_bids VALUES ('east',1,7),('west',1,8)")
+    sql("INSERT INTO sw_tuple_bids SELECT concat('other',id),id,9 FROM range(2,17)")
+    sql("INSERT INTO sw_tuple_labels VALUES (1,'A',1),(1,'B',1)")
+    sql("INSERT INTO sw_tuple_labels SELECT id,'stable',1 FROM range(2,17)")
+    def combined(join: String) = s"""WITH bids AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM sw_tuple_bids
+      |), labels AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY rev DESC) rn FROM sw_tuple_labels
+      |)
+      |$join
+      |UNION ALL SELECT owner,ref,label FROM sw_tuple_extras""".stripMargin
+    val bids   = "(SELECT * FROM bids WHERE rn=1) b"
+    val labels = "(SELECT * FROM labels WHERE rn=1) l"
+    val right  = combined(s"SELECT b.owner,l.ref,l.label FROM $bids JOIN $labels ON b.ref=l.ref")
+    val left = combined(
+      s"SELECT b.owner,l.ref,MIN(l.label) AS label FROM $labels LEFT JOIN $bids ON b.ref=l.ref GROUP BY b.owner,l.ref"
+    )
+    sql(s"CREATE MATERIALIZED VIEW sw_tuple $strict AS $right")
+    sql(s"CREATE MATERIALIZED VIEW sw_left_tuple $strict AS $left")
+    sql("INSERT INTO sw_tuple_extras VALUES ('west',1,'extra')")
+    rejectWithoutProgress("sw_tuple").getMessage should include("ROW_NUMBER")
+    rejectWithoutProgress("sw_left_tuple").getMessage should include("ROW_NUMBER")
+    sql("INSERT INTO sw_tuple_labels VALUES (1,'C',2)")
+    refresh("sw_tuple", right, "ref<>1", windows = 2)
+    refresh("sw_left_tuple", left, "ref<>1", windows = 2)
+  }
+
   it("traces a changed lookup occurrence even when the same feed is filtered out of the ranked union") {
     sql("CREATE TABLE sw_routes (code STRING, lane INT, ts INT, shown BOOLEAN) USING DELTA")
     sql("CREATE TABLE sw_spares (code STRING, lane INT, ts INT) USING DELTA")
