@@ -78,7 +78,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     Project(terms.zipWithIndex.map { case (e, i) => Alias(e, s"openivm_domain_$i")() }, plan)
   }
 
-  private final case class Domain(terms: Terms, keys: LogicalPlan, nonNull: Set[Int] = Set.empty) {
+  private final case class Domain(
+      terms: Terms,
+      keys: LogicalPlan,
+      nonNull: Set[Int] = Set.empty,
+      sharedLookup: Boolean = false,
+      beforeRank: Boolean = false
+  ) {
     prove(
       terms.exists(_.references.nonEmpty) && terms.map(_.dataType) == keys.output.map(_.dataType) &&
         terms.forall(e => CdfNetChangeGrouping.lossless(e.dataType)),
@@ -88,8 +94,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     def condition: Expression =
       terms.indices
         .map { i =>
-          if (nonNull(i)) EqualTo(terms(i), keys.output(i)): Expression
-          else EqualNullSafe(terms(i), keys.output(i)): Expression
+          // A projected winner-only expression can be undefined on losers.
+          // Only the candidate probe is tolerant; the actual query is unchanged.
+          val term = if (beforeRank && !terms(i).isInstanceOf[Attribute]) TryEval(terms(i)) else terms(i)
+          if (nonNull(i)) EqualTo(term, keys.output(i)): Expression
+          else EqualNullSafe(term, keys.output(i)): Expression
         }
         .reduce(And(_, _))
 
@@ -97,11 +106,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       Join(plan, keys, LeftSemi, Some(condition), JoinHint.NONE)
 
     def subset(indices: Seq[Int]): Domain =
-      Domain(
+      copy(
         indices.map(terms),
         project(keys, indices.map(keys.output)),
         indices.indices.filter(i => nonNull(indices(i))).toSet
       )
+
+    def sharedBy(joinKeys: Terms): Boolean = sharedLookup || !terms.forall(functionOf(_, joinKeys))
   }
 
   private final case class Link(left: Terms, right: Terms, ordinary: Set[Int]) {
@@ -357,7 +368,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case w: Window
               if terms.forall(partitionLocal(w, _, expandProject = true)) &&
                 (d.terms ++ terms).forall(_.references.subsetOf(w.child.outputSet)) =>
-            lookupOwners(w.child, d, terms)
+            lookupOwners(w.child, d.copy(beforeRank = true), terms)
           case _ => exact
         }
     }
@@ -499,6 +510,25 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    // An unchanged lookup can feed a retained owner and a newly selected
+    // one. Replaying a tie is safe only if the possible payloads agree.
+    private def stableLookup(input: LogicalPlan, peers: Terms, values: Terms, operator: String): LogicalPlan = {
+      import org.apache.spark.sql.functions.{col, countDistinct, struct}
+      val payload = values.filterNot(functionOf(_, peers))
+      if (payload.isEmpty || input.maxRows.contains(0L)) return input
+      val selected = share(input)
+      if (!selected.maxRows.contains(0L)) {
+        val data           = rows(project(selected, peers ++ payload))
+        val (keys, fields) = data.schema.fields.toSeq.splitAt(peers.size)
+        val ambiguous = data
+          .groupBy(keys.map(f => col(f.name)): _*)
+          .agg(countDistinct(struct(fields.map(CdfNetChangeGrouping.key): _*)).as("variants"))
+          .where("variants > 1")
+        prove(ambiguous.isEmpty, s"Ambiguous shared $operator lookup")
+      }
+      selected
+    }
+
     // A current winner must not move across the boundary of a partial
     // repair. Compare the best order on each side, only for the selected
     // groups. Equal winners on the same side (including copies) are safe.
@@ -581,25 +611,42 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case j @ Join(left, right, Cross, None, _) =>
             j.copy(left = read(left, d, old), right = snapshot(right, old))
           case u: Union => u.withNewChildren(u.children.map(c => throughChild(c, c.output)))
-          case w: Window if d.terms.forall(partitionLocal(w, _, expandProject = true)) =>
-            w.copy(child = read(w.child, d, old))
           case w: Window =>
-            val matches    = read(w.child, d, old)
-            val partitions = Domain(w.partitionSpec, share(project(matches, w.partitionSpec)))
-            val all        = read(w.child, partitions, old)
-            val peers      = w.partitionSpec ++ w.orderSpec.map(_.child)
-            val checked =
-              if (
-                w.windowExpressions.exists(_.exists(_.isInstanceOf[RowNumber])) && !d.terms.forall(functionOf(_, peers))
-              )
-                unsplit(all, d, peers, Literal(1), "ROW_NUMBER")
-              else all
-            d.restrict(w.copy(child = checked))
+            val peers    = w.partitionSpec ++ w.orderSpec.map(_.child)
+            val numbered = w.windowExpressions.exists(_.exists(_.isInstanceOf[RowNumber]))
+            def ranked(input: LogicalPlan): LogicalPlan = {
+              val checked =
+                if (d.sharedLookup && numbered) stableLookup(input, peers, w.child.output, "ROW_NUMBER")
+                else input
+              w.copy(child = checked)
+            }
+            if (d.terms.forall(partitionLocal(w, _, expandProject = true))) ranked(read(w.child, d, old))
+            else {
+              val matches = read(w.child, d, old)
+              val partitions =
+                Domain(w.partitionSpec, share(project(matches, w.partitionSpec)), sharedLookup = d.sharedLookup)
+              val all = read(w.child, partitions, old)
+              val checked =
+                if (!d.sharedLookup && numbered && !d.terms.forall(functionOf(_, peers)))
+                  unsplit(all, d, peers, Literal(1), "ROW_NUMBER")
+                else all
+              d.restrict(ranked(checked))
+            }
           case a: Aggregate =>
+            def aggregate(input: LogicalPlan): LogicalPlan = {
+              val checked =
+                if (!d.sharedLookup) input
+                else {
+                  a.aggregateExpressions.flatMap(_.collect { case m: MaxBy => m }).foldLeft(input) { (rows, m) =>
+                    stableLookup(rows, a.groupingExpressions :+ m.orderingExpr, Seq(m.valueExpr), "MAX_BY")
+                  }
+                }
+              a.copy(child = checked)
+            }
             val mapped = grouped(a, d.terms)
             val common = mapped.indices.filter(i => functionOf(mapped(i), a.groupingExpressions))
             if (common.size == mapped.size)
-              a.copy(child = throughChild(a.child, a.aggregateExpressions))
+              aggregate(throughChild(a.child, a.aggregateExpressions))
             else {
               // Independent extrema need not occur on one row. Use one witness
               // plus group-invariant terms, then check the complete tuple above.
@@ -610,12 +657,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val seed    = witnesses.find(_._2.references.nonEmpty).toSeq
               val probe   = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
               val matches = read(a.child, probe, old)
-              val groups  = Domain(a.groupingExpressions, share(project(matches, a.groupingExpressions)))
-              val all     = read(a.child, groups, old)
+              val groups = Domain(
+                a.groupingExpressions,
+                share(project(matches, a.groupingExpressions)),
+                sharedLookup = d.sharedLookup
+              )
+              val all = read(a.child, groups, old)
               val checked = maxByOwners(mapped).fold(all) { case (order, owners) =>
                 unsplit(all, d.copy(terms = owners), a.groupingExpressions, order, "MAX_BY")
               }
-              d.restrict(a.copy(child = checked))
+              d.restrict(aggregate(checked))
             }
           case j: Join if j.joinType == FullOuter =>
             val (left, right) = fullKeys(j, d.terms)
@@ -631,22 +682,27 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 .exists(i => d.nonNull(i) && d.terms(i).isInstanceOf[Attribute]))
             ) {
               val r    = share(read(j.right, d.subset(right), old))
-              val keys = Domain(pair.left, project(r, pair.right), pair.ordinary)
+              val keys = Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
               d.restrict(j.copy(left = read(j.left, keys, old), right = r))
             } else {
               prove(left.nonEmpty, "Cannot restrict the preserved window input")
-              val complete = left.size == d.terms.size
-              val bound    = if (complete) d else d.subset(left)
-              val selected = read(j.left, bound, old)
-              val linked   = pair.left.map(term => bound.terms.indexWhere(_.semanticEquals(term)))
+              val complete    = left.size == d.terms.size
+              val bound       = if (complete) d else d.subset(left)
+              val selected    = read(j.left, bound, old)
+              val linked      = pair.left.map(term => bound.terms.indexWhere(_.semanticEquals(term)))
+              val sharedRight = d.sharedBy(pair.left)
               val joined =
                 if (linked.forall(_ >= 0)) {
                   val carried = bound.subset(linked)
-                  val keys    = carried.copy(terms = pair.right, nonNull = carried.nonNull ++ pair.ordinary)
+                  val keys = carried.copy(
+                    terms = pair.right,
+                    nonNull = carried.nonNull ++ pair.ordinary,
+                    sharedLookup = sharedRight
+                  )
                   j.copy(left = selected, right = read(j.right, keys, old))
                 } else {
                   val l    = share(selected)
-                  val keys = Domain(pair.right, project(l, pair.left), pair.ordinary)
+                  val keys = Domain(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
                   j.copy(left = l, right = read(j.right, keys, old))
                 }
               if (complete) joined else d.restrict(joined)

@@ -48,8 +48,9 @@ signed change, not a distinct set of values.
 
 Lookup changes are traced to candidate partitions before ranking. A tied
 `ROW_NUMBER` or `MAX_BY` can choose a different winner when evaluated again.
-If a tie could move a row between repaired and retained owners, STRICT refuses
-that partial repair. Add a stable tie-breaker to make the winning owner unique.
+STRICT refuses a partial repair if a tie can move a row across the repair
+boundary or give a shared lookup different values for repaired and retained
+owners. Identical copies agree. Use a stable tie-breaker to resolve ambiguity.
 
 Only a clock-independent, constant calendar is fixed. For a generated calendar
 with changing bounds, Spark compares the referenced endpoints or generated

@@ -78,19 +78,33 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     check("timeline", q)
   }
 
+  private def cut(view: String) = {
+    val metadata = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    (metadata.changeWatermarks, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, metadata.sourceTables))
+  }
+
+  private def rejectWithoutProgress(view: String, operator: String): Unit = {
+    val before = cut(view)
+    intercept[WindowPartitionKeys.Unproven](refreshMv(view)).getMessage should include(operator)
+    cut(view) shouldBe before
+  }
+
+  private def rankedLabels(bids: String, labels: String, key: String = "ref"): String =
+    s"""WITH bids AS (
+       | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM $bids
+       |), labels AS (
+       | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY rev DESC) rn FROM $labels
+       |)
+       |SELECT b.owner,l.label FROM (SELECT owner,$key AS id FROM bids WHERE rn=1) b
+       |LEFT JOIN (SELECT * FROM labels WHERE rn=1) l ON b.id=l.ref""".stripMargin
+
   it("traces either tied candidate to its partition on lookup-only changes") {
     sql("CREATE TABLE tied_bids(owner STRING, ref INT, score INT) USING DELTA")
     sql("INSERT INTO tied_bids VALUES ('east',1,7),('east',2,7),('clean',3,8)")
     sql("CREATE TABLE tied_labels(ref INT, label STRING, rev INT) USING DELTA")
     sql("INSERT INTO tied_labels VALUES (1,'same',1),(2,'same',1),(3,'stable',1)")
-    val query = """WITH bids AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM tied_bids
-      |), labels AS (
-      | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY rev DESC) rn FROM tied_labels
-      |)
-      |SELECT b.owner,l.label FROM (SELECT * FROM bids WHERE rn=1) b
-      |LEFT JOIN (SELECT * FROM labels WHERE rn=1) l ON b.ref=l.ref""".stripMargin
-    val view = "tied_owners"
+    val query = rankedLabels("tied_bids", "tied_labels")
+    val view  = "tied_owners"
     sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
     val version = mvDataVersion(view)
     // Either winner produces the same bag, but both lookup ids must reach east.
@@ -104,6 +118,51 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
       .scanAll(spark)
       .filter(r => r.viewName.endsWith(view) && r.stepName == "window_execution_scope")
     scopes.map(_.detail) shouldBe Seq.fill(2)("scope=affected_partitions;changed_keys=0;selected_rows=1")
+  }
+
+  Seq("ROW_NUMBER", "MAX_BY").foreach { operator =>
+    it(s"does not split a tied $operator lookup across repaired and retained owners") {
+      val view   = s"shared_${operator.toLowerCase(java.util.Locale.ROOT)}"
+      val bids   = s"${view}_bids"
+      val labels = s"${view}_labels"
+      sql(s"CREATE TABLE $bids(owner STRING, ref INT, score INT) USING DELTA")
+      sql(s"INSERT INTO $bids VALUES ('east',1,7),('clean',3,8)")
+      sql(s"CREATE TABLE $labels(ref INT, label STRING, rev INT) USING DELTA")
+      sql(s"INSERT INTO $labels VALUES (1,'A',1),(1,'B',1),(3,'stable',1)")
+      val query =
+        if (operator == "ROW_NUMBER") rankedLabels(bids, labels)
+        else s"""WITH bids AS (
+                | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY score DESC) rn FROM $bids
+                |), labels AS (SELECT ref,MAX_BY(label,rev) label FROM $labels GROUP BY ref)
+                |SELECT LOWER(b.owner) owner,l.label FROM (SELECT * FROM bids WHERE rn=1) b
+                |LEFT JOIN labels l ON b.ref=l.ref""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+      sql(s"INSERT INTO $bids VALUES ('west',1,9)")
+      rejectWithoutProgress(view, operator)
+      sql(s"UPDATE $labels SET label='A' WHERE label='B'")
+      check(view, query)
+    }
+  }
+
+  it("does not evaluate a winner-only ANSI lookup cast on a losing candidate") {
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      sql("CREATE TABLE cast_bids(owner STRING, ref STRING, score INT) USING DELTA")
+      sql("INSERT INTO cast_bids VALUES ('east','1',7),('east','bad',3),('clean','3',8)")
+      sql("CREATE TABLE cast_labels(ref INT, label STRING, rev INT) USING DELTA")
+      sql("INSERT INTO cast_labels VALUES (1,'A',1),(3,'stable',1)")
+      val query = rankedLabels("cast_bids", "cast_labels", "CAST(ref AS INT)")
+      val view  = "cast_winners"
+      sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+      sql("UPDATE cast_labels SET label='new' WHERE ref=1")
+      check(view, query)
+      val before = cut(view)
+      sql("UPDATE cast_bids SET score=9 WHERE ref='bad'")
+      val failure = intercept[Exception](refreshMv(view))
+      Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).exists { e =>
+        Option(e.getMessage).exists(_.contains("CAST_INVALID_INPUT"))
+      } shouldBe true
+      cut(view) shouldBe before
+    }
   }
 
   it("does not split a tied MAX_BY item across two parents on a parent-only change") {
@@ -120,13 +179,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     val view = "tied_totals"
     sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
     sql("UPDATE tied_accounts SET rev=2 WHERE owner='a'")
-    def state = {
-      val metadata = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-      (metadata.changeWatermarks, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, metadata.sourceTables))
-    }
-    val before = state
-    intercept[WindowPartitionKeys.Unproven](refreshMv(view)).getMessage should include("MAX_BY")
-    state shouldBe before
+    rejectWithoutProgress(view, "MAX_BY")
     sql("DELETE FROM tied_items WHERE item='x'")
     check(view, query)
     val scopes = RefreshProfileCatalog
