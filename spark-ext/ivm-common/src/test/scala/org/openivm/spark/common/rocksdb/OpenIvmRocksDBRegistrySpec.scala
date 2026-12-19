@@ -1195,6 +1195,9 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       try output.write(bytes)
       finally output.close()
       OpenIvmRocksDBRegistry.closeAll()
+      OpenIvmStateSync.resetForTesting()
+      intercept[java.io.IOException](OpenIvmStateSync.backupNow(spark)).getMessage should include("checksum mismatch")
+      OpenIvmStateSync.latestCommittedSnapshot(fs, root) shouldBe Some(snapshot)
       deleteRecursively(new File(stateRoot, "_openivm"))
       OpenIvmStateSync.resetForTesting()
       intercept[java.io.IOException] {
@@ -1624,6 +1627,20 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       requests.foreach { request =>
         publications.find(_.publicationId == request.publicationId).map(_.published) shouldBe Some(request.published)
       }
+      val marker = new File(dbPath, s"openivm-manifests/MANIFEST-${db.currentVersion}").toPath
+      db.cleanup(minVersionsToRetain = 0)
+      OpenIvmRocksDBRegistry.closeAll()
+      val valid = Files.readAllBytes(marker)
+      Seq("""{"version":2,"txnId":false}""", RocksDBCodec.fromUtf8(valid) + " garbage").foreach { corrupt =>
+        Files.write(marker, RocksDBCodec.utf8(corrupt))
+        OpenIvmStateSync.resetForTesting()
+        intercept[java.io.IOException](OpenIvmStateSync.backupNow(spark))
+      }
+      Files.write(marker, valid)
+      OpenIvmStateSync.resetForTesting()
+      val ahead = OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, Seq("meta"))
+      ahead.get("meta", RocksDBCodec.utf8("generation")).map(RocksDBCodec.fromUtf8) shouldBe Some("after")
+
       OpenIvmRocksDBRegistry.closeAll()
       deleteRecursively(new File(stateRoot, "_openivm"))
       OpenIvmStateSync.resetForTesting()

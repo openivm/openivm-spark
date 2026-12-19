@@ -1166,14 +1166,6 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       noChange.archiveBytes shouldBe first.archiveBytes
       stopSpark(a1)
 
-      val sentinelDbPath = new File(stateB, "_openivm/sentinel/rocksdb").getAbsolutePath
-      val sentinelDb     = new OpenIvmRocksDB(sentinelDbPath, OpenIvmRocksDBConf.default, Seq("meta"))
-      sentinelDb.load()
-      sentinelDb.withBatch { batch =>
-        sentinelDb.put(batch, "meta", RocksDBCodec.utf8("state-b"), RocksDBCodec.utf8("local"))
-      }
-      sentinelDb.close()
-
       val b = newSpark(
         "checkpoint-root-b",
         remote,
@@ -1182,21 +1174,9 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
           FeatureGate.StateSyncUriKey -> remote.getAbsolutePath
         )
       )
-      RefreshProfileCatalog.ensureTables(b)
-      RefreshProfileCatalog.record(
-        b,
-        Seq(
-          RefreshProfileRow(
-            "root-b-only",
-            "canary.profile_only",
-            Timestamp.valueOf("2025-01-01 00:00:00"),
-            0,
-            "profile_only_fixture",
-            7L,
-            "operation_id=root-b-only"
-          )
-        )
-      )
+      RefreshProfileCatalog.scanAll(b).map(_.refreshId) shouldBe Seq("root-a-before")
+      RefreshProfileCatalog.removeAll(b)
+      recordProfile(b, "root-b-only")
       RefreshProfileCatalog.scanAll(b).map(_.refreshId) shouldBe Seq("root-b-only")
       setRequestId(b, "root-b-only")
       OpenIvmStateSync.backupNow(b)
@@ -1205,11 +1185,18 @@ class OpenIvmStateSyncCheckpointCanarySpec extends AnyFunSpec with BeforeAndAfte
       second.reused shouldBe false
       stopSpark(b)
 
+      val stale = newSpark("checkpoint-stale-root-a", remote, Seq(FeatureGate.StatePathKey -> stateA.getAbsolutePath))
+      intercept[java.io.IOException](OpenIvmStateSync.maybeRestore(stale)).getMessage should include(
+        "incomplete local state"
+      )
+      stopSpark(stale)
+      deleteRecursively(new File(stateA, "_openivm"))
       val a2 = newSpark(
         "checkpoint-root-a-after-sharing",
         remote,
         Seq(FeatureGate.StatePathKey -> stateA.getAbsolutePath)
       )
+      RefreshProfileCatalog.scanAll(a2).map(_.refreshId) shouldBe Seq("root-b-only")
       recordProfile(a2, "root-a-after-sharing")
       setRequestId(a2, "root-a-after-sharing")
       OpenIvmStateSync.backupNow(a2)

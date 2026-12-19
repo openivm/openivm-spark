@@ -49,6 +49,18 @@ safe ZIP entries/CRC in an isolated local staging directory before atomically
 publishing local state. Corrupt committed snapshots fail closed, without falling
 back to older or empty state. Incomplete generations are ignored.
 
+On first use of `spark.openivm.stateSync.uri`, an empty local root restores
+the latest committed snapshot. A nonempty root must cover every committed
+RocksDB store, including source dependencies. OpenIVM verifies the V2 archive
+once per application and state root, extracting only the manifests and
+`CURRENT` files for this check. It opens the required local column families
+read-only and checks the OpenIVM transaction markers before allowing changes
+or publication. Newer local commits can survive an interrupted upload; a
+`.pending` marker is never a restore source. If the check fails, preserve the
+local state for investigation. To restore the published cut, restart with a
+separate empty local root. No files are merged into or rolled back over the
+existing tree.
+
 V1 committed tree snapshots and legacy flat snapshots remain readable. Older
 readers cannot read V2: downgrades must not silently reuse V2 state. Old
 generations are pruned according to the configured retention. Archives are bounded to

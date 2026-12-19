@@ -127,7 +127,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
     digest.digest().map(byte => f"${byte & 0xff}%02x").mkString
   }
 
-  def extract(archive: File, destination: File): Unit = {
+  def extract(archive: File, destination: File, include: String => Boolean = _ => true): Unit = {
     if (archive.length() > MaxBytes) throw new IOException("openivm state-sync: archive size limit exceeded")
     val zip = new ZipFile(archive)
     try {
@@ -145,7 +145,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
         declared += entry.getSize
       }
       var total = 0L
-      entries.foreach { entry =>
+      entries.iterator.filter(entry => include(entry.getName)).foreach { entry =>
         val file = new File(destination, entry.getName)
         if (!file.toPath.normalize().startsWith(destination.toPath.normalize()))
           throw new IOException("openivm state-sync: archive path escapes destination")

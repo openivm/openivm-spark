@@ -1,5 +1,6 @@
 package org.openivm.spark.common.rocksdb
 
+import com.fasterxml.jackson.databind.{DeserializationFeature, ObjectMapper}
 import org.rocksdb.{
   Checkpoint,
   ColumnFamilyDescriptor,
@@ -9,13 +10,15 @@ import org.rocksdb.{
   FlushOptions,
   Options,
   RocksDB,
+  RocksDBException,
   WriteBatch,
   WriteOptions
 }
 
+import java.io.IOException
 import java.nio.channels.{FileChannel, FileLock, OverlappingFileLockException}
 import java.nio.ByteBuffer
-import java.nio.file.{Files, Paths, StandardCopyOption, StandardOpenOption}
+import java.nio.file.{Files, Path, Paths, StandardCopyOption, StandardOpenOption}
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
@@ -33,6 +36,9 @@ object OpenIvmRocksDB {
 
   private val ManifestPrefix     = "MANIFEST-"
   private val ManifestTxnPattern = """"txnId"\s*:\s*"([^"]+)"""".r
+  private lazy val manifestJson = new ObjectMapper()
+    .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+    .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
 
   private[rocksdb] val DefaultColumnFamilyName: String =
     RocksDBCodec.fromUtf8(RocksDB.DEFAULT_COLUMN_FAMILY)
@@ -44,6 +50,68 @@ object OpenIvmRocksDB {
     } else {
       None
     }
+
+  private def versionsIn(directory: Path): Seq[Long] = {
+    val stream = Files.newDirectoryStream(directory, s"$ManifestPrefix*")
+    try stream.iterator().asScala.flatMap(path => parseManifestVersion(path.getFileName.toString)).toVector.sorted
+    finally stream.close()
+  }
+
+  private def validSuccessor(directory: Path, version: Long): Boolean = {
+    val file = directory.resolve(s"$ManifestPrefix$version")
+    if (!Files.isRegularFile(file) || Files.size(file) > 4096) return false
+    val record = manifestJson.readTree(file.toFile)
+    if (record == null) return false
+    val number = record.path("version")
+    val txn    = record.path("txnId")
+    number.isIntegralNumber && number.canConvertToLong && number.longValue() == version &&
+    txn.isTextual && txn.textValue().trim.nonEmpty
+  }
+
+  /** Preflight must not create a missing family or run transaction recovery on the live store. */
+  private[rocksdb] def verifyLocalStore(checkpoint: Path, local: Path): Unit = {
+    val message = "openivm state-sync: incomplete local state for a committed RocksDB store"
+    if (!Files.isRegularFile(local.resolve("CURRENT"))) throw new IOException(message)
+    val expected = checkpoint.resolve("openivm-manifests")
+    val actual   = local.resolve("openivm-manifests")
+    if (!Files.notExists(expected)) {
+      val version = versionsIn(expected).lastOption.getOrElse(
+        throw new IOException("openivm state-sync: invalid committed transaction manifest")
+      )
+      if (!Files.isDirectory(actual)) throw new IOException(message)
+      val retained = versionsIn(actual)
+      if (retained.isEmpty || retained.last < version) throw new IOException(message)
+      // Retention prunes a prefix, never a hole. Where the histories overlap, require the same commit.
+      if (retained.head <= version) {
+        val name   = s"$ManifestPrefix$version"
+        val marker = actual.resolve(name)
+        if (
+          !Files.isRegularFile(marker) ||
+          OpenIvmSnapshotArchive.sha256(marker.toFile) != OpenIvmSnapshotArchive.sha256(expected.resolve(name).toFile)
+        )
+          throw new IOException(message)
+      }
+      if (retained.last > version && !validSuccessor(actual, retained.last)) throw new IOException(message)
+    }
+
+    val options       = new Options()
+    val familyOptions = new ColumnFamilyOptions()
+    val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
+    var db: RocksDB   = null
+    try {
+      val families = RocksDB.listColumnFamilies(options, checkpoint.toString)
+      if (families.isEmpty) throw new IOException("openivm state-sync: invalid committed RocksDB manifest")
+      val descriptors = families.asScala.map(name => new ColumnFamilyDescriptor(name, familyOptions))
+      db = RocksDB.openReadOnly(local.toString, descriptors.asJava, handles)
+    } catch {
+      case error: RocksDBException => throw new IOException(message, error)
+    } finally {
+      handles.asScala.foreach(closeQuietly)
+      closeQuietly(db)
+      familyOptions.close()
+      options.close()
+    }
+  }
 
   private[rocksdb] def closeQuietly(closeable: AutoCloseable): Unit =
     if (closeable != null) {
@@ -597,12 +665,7 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
 
   private[rocksdb] def manifestVersions: Seq[Long] = {
     Files.createDirectories(manifestsDir)
-    val stream = Files.newDirectoryStream(manifestsDir, s"$ManifestPrefix*")
-    try {
-      stream.iterator().asScala.flatMap(path => parseManifestVersion(path.getFileName.toString)).toSeq.sorted
-    } finally {
-      stream.close()
-    }
+    versionsIn(manifestsDir)
   }
 
   private[rocksdb] def compactCallCount: Long = compactCalls.get()

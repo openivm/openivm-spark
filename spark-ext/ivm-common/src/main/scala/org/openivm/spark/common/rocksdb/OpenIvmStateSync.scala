@@ -28,7 +28,8 @@ import scala.util.control.NonFatal
  * unchanged. When set:
  *
  *   - [[maybeRestore]] runs once per Spark application, before any RocksDB opens,
- *     and downloads the remote tree if the local tree is absent/empty.
+ *     and restores an empty tree or checks a nonempty tree against the committed
+ *     stores without overwriting newer local changes.
  *   - [[backupNow]] synchronously publishes a complete immutable generation.
  *     Concurrent requests share a pass only if they arrived before its request
  *     barrier. Failed or interrupted uploads never overwrite earlier snapshots.
@@ -1324,10 +1325,10 @@ object OpenIvmStateSync {
     } finally lock.unlock()
   }
 
-  private def restoreNow(spark: SparkSession, uri: String): Unit = {
-    val local = localRoot(spark)
-    if (hasLocalStateFiles(local)) return
+  private val StoreFile = """((?:.*/)?rocksdb)/(?:openivm-manifests/)?([^/]+)""".r
 
+  private def restoreNow(spark: SparkSession, uri: String): Unit = {
+    val local      = localRoot(spark)
     val hconf      = spark.sessionState.newHadoopConf()
     val remoteRoot = new Path(uri)
     val fs         = remoteRoot.getFileSystem(hconf)
@@ -1336,34 +1337,59 @@ object OpenIvmStateSync {
       return
     }
 
-    val committed = latestCommit(fs, remoteRoot)
+    val files = if (Files.notExists(local.toPath)) Seq.empty else listLocalFiles(local)
+    if (files.isEmpty) readSnapshot(fs, remoteRoot, local)(_ => true)
+    else {
+      // Use the committed snapshot itself as the inventory. Verify its digest as on cold
+      // restore, but don't expand the SSTs or mix any of its files into the live tree.
+      val stores = scala.collection.mutable.Set.empty[String]
+      val proof  = Files.createTempDirectory(local.getParentFile.toPath, ".openivm-state-check-")
+      try {
+        readSnapshot(fs, remoteRoot, proof.toFile) {
+          case StoreFile(store, name) =>
+            stores += store
+            name == "CURRENT" || name.startsWith("MANIFEST-")
+          case _ => false
+        }
+        stores.foreach { store =>
+          OpenIvmSnapshotArchive.checkInterrupted()
+          OpenIvmRocksDB.verifyLocalStore(proof.resolve(store), local.toPath.resolve(store))
+        }
+      } finally deleteStagedTree(proof.toFile)
+    }
+  }
+
+  private def readSnapshot(fs: FileSystem, remoteRoot: Path, local: File)(include: String => Boolean): Unit = {
+    val committed    = latestCommit(fs, remoteRoot)
+    val snapshotRoot = committed.map(_.root).getOrElse(remoteRoot)
     committed.flatMap(_.archive).foreach { info =>
-      restoreArchive(fs, committed.get.root, info, local)
+      val remote = new Path(snapshotRoot, "snapshot.zip")
+      if (fs.getFileStatus(remote).getLen != info._1)
+        throw new java.io.IOException("openivm state-sync: archive length mismatch")
+      restorePackedArchive(info, local, include)(archive =>
+        fs.copyToLocalFile(false, remote, new Path(archive.getAbsolutePath), true)
+      )
       return
     }
-    val snapshotRoot = committed.map(_.root).getOrElse(remoteRoot)
-    local.mkdirs()
+    Files.createDirectories(local.toPath)
     var restored = 0
     val it       = fs.listFiles(snapshotRoot, /* recursive = */ true)
     while (it.hasNext) {
       val remotePath = it.next().getPath
       val rel        = relativize(snapshotRoot, remotePath)
       if (!rel.startsWith(".openivm-state-sync/")) {
-        val dst = new File(local, rel)
-        Option(dst.getParentFile).foreach(_.mkdirs())
-        // useRawLocalFileSystem=true so Hadoop does NOT drop .crc sidecars into
-        // the RocksDB directory (RocksDB would choke on the extra files).
-        fs.copyToLocalFile(
-          /* delSrc = */ false,
-          remotePath,
-          new Path(dst.getAbsolutePath), /* useRawLocalFileSystem = */ true
-        )
+        if (include(rel)) {
+          val dst = new File(local, rel)
+          Files.createDirectories(dst.getParentFile.toPath)
+          // Use the raw local filesystem to avoid Hadoop .crc sidecars in RocksDB.
+          fs.copyToLocalFile(false, remotePath, new Path(dst.getAbsolutePath), true)
+        }
         restored += 1
       }
     }
     if (restored == 0 && snapshotRoot == remoteRoot && fs.exists(new Path(remoteRoot, ".openivm-state-sync")))
-      throw new java.io.IOException(s"openivm state-sync: no committed snapshot or legacy state at $uri")
-    log.info(s"openivm state-sync: restored $restored files from $uri to $local")
+      throw new java.io.IOException(s"openivm state-sync: no committed snapshot or legacy state at $remoteRoot")
+    log.info(s"openivm state-sync: read snapshot with $restored files from $remoteRoot")
   }
 
   private final case class CapturedState(databaseCount: Int, mutationGeneration: Option[Long])
@@ -1377,6 +1403,7 @@ object OpenIvmStateSync {
   ): Option[SnapshotPublication] = {
     val local = localRoot(spark)
     if (!local.exists()) return None
+    maybeRestore(spark)
 
     val hconf         = spark.sessionState.newHadoopConf()
     val namespaceRoot = new Path(uri)
@@ -1781,16 +1808,11 @@ object OpenIvmStateSync {
   private[rocksdb] def latestCommittedSnapshot(fs: FileSystem, root: Path): Option[Path] =
     latestCommit(fs, root).map(_.root)
 
-  private def restoreArchive(fs: FileSystem, root: Path, info: (Long, String), local: File): Unit = {
-    val remote = new Path(root, "snapshot.zip")
-    if (fs.getFileStatus(remote).getLen != info._1)
-      throw new java.io.IOException("openivm state-sync: archive length mismatch")
-    restorePackedArchive(info, local)(archive =>
-      fs.copyToLocalFile(false, remote, new Path(archive.getAbsolutePath), true)
-    )
-  }
-
-  private def restorePackedArchive(info: (Long, String), local: File)(download: File => Unit): Unit = {
+  private def restorePackedArchive(
+      info: (Long, String),
+      local: File,
+      include: String => Boolean = _ => true
+  )(download: File => Unit): Unit = {
     val suffix  = UUID.randomUUID().toString
     val archive = new File(local.getParentFile, s".openivm-state-restore-$suffix.zip")
     val staged  = new File(local.getParentFile, s".openivm-state-restore-$suffix")
@@ -1800,7 +1822,7 @@ object OpenIvmStateSync {
       if (archive.length() != info._1 || OpenIvmSnapshotArchive.sha256(archive) != info._2)
         throw new java.io.IOException("openivm state-sync: archive checksum mismatch")
       Files.createDirectories(staged.toPath)
-      OpenIvmSnapshotArchive.extract(archive, staged)
+      OpenIvmSnapshotArchive.extract(archive, staged, include)
       if (hasLocalStateFiles(local))
         throw new java.io.IOException("openivm state-sync: local state appeared during restore")
       removeEmptyDirectories(local)
@@ -1883,8 +1905,11 @@ object OpenIvmStateSync {
     def walk(f: File): Unit =
       if (Files.isSymbolicLink(f.toPath))
         throw new java.io.IOException("openivm state-sync: symbolic state path")
-      else if (f.isDirectory) Option(f.listFiles()).foreach(_.foreach(walk))
-      else out += f
+      else if (f.isDirectory) {
+        val children = f.listFiles()
+        if (children == null) throw new java.io.IOException("openivm state-sync: cannot enumerate state directory")
+        children.foreach(walk)
+      } else out += f
     walk(dir)
     out.toSeq
   }
