@@ -351,6 +351,15 @@ and persistent query ID with a new run ID. With no new source commit, the new ru
 does no source-row or target-data work. New inserts are consumed exactly once on
 the next run; already committed input is not replayed.
 
+Restore the checkpoint and its Delta target together. Before resuming, OpenIVM
+checks the checkpoint's query ID, offset and commit logs against that writer's
+Delta transaction epoch, not the Delta table version. One pending batch can
+resume on either side of the sink commit because its end offset is already
+durable. An [empty replay repair](#expired-committed-batch-replay) can advance
+both Spark logs without a sink write. If the writer identity or progress cannot
+be reconciled, restore a matching pair before retrying. OpenIVM does not reset
+the stream or reconstruct a lost offset.
+
 A column added upstream that the declaration cannot read does not change the
 definition. When every previously recorded source column is unchanged, the
 output schema is unchanged, and the analyzed plan matches apart from relation
@@ -457,8 +466,9 @@ aggregates and other unsupported operators inside CTEs remain ineligible.
 Other checkpoints are left to Spark. An expired committed **end** offset fails
 closed with a full-refresh rebuild message. The lifecycle lock serializes repairs
 with OpenIVM starts/stops; external
-writers must never share the checkpoint. Set the flag to `false` to leave native
-Spark restart behavior unchanged. Interrupted repairs leave at most an uncommitted
+writers must never share the checkpoint. Setting the flag to `false` skips only
+the repair, not the checkpoint and Delta transaction check.
+Interrupted repairs leave at most an uncommitted
 empty batch, which Spark can execute safely on the next restart.
 
 ## STREAM over catalog views

@@ -266,6 +266,7 @@ object StreamingTableManager {
           )
         } else {
           inputs.foreach(_.verifyUnderLock(spark, interrupted))
+          interrupted.foreach(StreamingCheckpointProgress.verify(spark, _))
           if (plannedPath.isEmpty)
             StreamingTableErrors.invalid(
               "Cannot resolve a catalog-native target path before CREATE; specify LOCATION for this catalog"
@@ -1187,6 +1188,7 @@ object StreamingTableManager {
           )
         }
         inputs.foreach(_.verifyAdmission(spark))
+        StreamingCheckpointProgress.verify(spark, target)
         publishDependencyTarget(spark, target, definition)
         val status = startNative(
           spark,

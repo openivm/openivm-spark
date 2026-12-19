@@ -1,7 +1,13 @@
 package org.openivm.spark.streaming
 
+import org.apache.hadoop.fs.{FileUtil, Path}
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.streaming.Trigger
 import org.scalatest.funspec.AnyFunSpec
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.UUID
 
 private[streaming] final case class ParityFixture(
     directSource: String,
@@ -119,6 +125,119 @@ class StreamingCheckpointParitySpec extends AnyFunSpec with StreamingCheckpointP
       StreamingTableMetadata.pendingResetIntent(spark, managedTargetAfter) shouldBe None
       spark.catalog.tableExists(fixture.managedTarget) shouldBe true
     }
+  }
+
+  describe("streaming checkpoint and Delta transaction recovery") {
+    Seq("native" -> "", "raw" -> "WITH ('changeFeedMode'='log', 'skipChangeCommits'='true')").foreach {
+      case (kind, reader) =>
+        it(s"refuses a rewound $kind checkpoint but replays the persisted batch after a sink commit") {
+          val source = s"strcp_${kind}_source"
+          val target = s"strcp_${kind}_target"
+          createDeltaSource(source, "id INT")
+          insertRows(source, "(1), (1)")
+          val ddl =
+            s"CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS SELECT * FROM STREAM($source) $reader"
+          val first = createStreamingSqlToCompletion(ddl).status
+          insertRows(source, "(2)")
+          createStreamingSqlToCompletion(ddl)
+          val log     = DeltaLog.forTable(spark, new Path(targetPath(target)))
+          val written = log.update()
+          written.transactions(first.queryId) shouldBe 1L
+          spark.sql(s"OPTIMIZE $target").collect()
+          log.update().version should be > written.version
+          insertRows(source, "(3), (3)")
+
+          val expected = "SELECT * FROM VALUES (1), (1), (2)"
+          val end      = new Path(first.checkpointLocation, "offsets/1")
+          val saved    = new Path(scratchPath("saved-end"))
+          val fs       = end.getFileSystem(spark.sessionState.newHadoopConf())
+          assert(fs.rename(end, saved))
+          assertRefused(ddl, first, target, expected)
+          assert(fs.delete(new Path(first.checkpointLocation, "commits/1"), false))
+          assertRefused(ddl, first, target, expected)
+
+          assert(fs.rename(saved, end))
+          val resumed = createStreamingSqlToCompletion(ddl)
+          resumed.status.queryId shouldBe first.queryId
+          resumed.inputRows shouldBe 2L
+          log.update().transactions(first.queryId) shouldBe 2L
+          insertRows(source, "(4)")
+          createStreamingSqlToCompletion(ddl)
+          assertFramesBagEqual(spark.table(target), spark.table(source))
+        }
+    }
+
+    it("refuses a rewound sink but completes a pending batch that has not reached Delta") {
+      val source = "strcp_sink_source"
+      val target = "strcp_sink_target"
+      createDeltaSource(source, "id INT")
+      insertRows(source, "(1), (1)")
+      val ddl   = s"CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS SELECT * FROM STREAM $source"
+      val first = createStreamingSqlToCompletion(ddl).status
+      insertRows(source, "(2)")
+      createStreamingSqlToCompletion(ddl)
+      val conf    = spark.sessionState.newHadoopConf()
+      val path    = new Path(targetPath(target))
+      val history = new Path(path, "_delta_log")
+      val fs      = history.getFileSystem(conf)
+      val saved   = new Path(scratchPath("sink-history"))
+      assert(FileUtil.copy(fs, history, fs, saved, false, conf))
+      insertRows(source, "(3), (3)")
+      createStreamingSqlToCompletion(ddl)
+      insertRows(source, "(4)")
+      assert(fs.rename(history, new Path(scratchPath("later-history"))))
+      assert(fs.rename(saved, history))
+      DeltaLog.clearCache()
+      val log = DeltaLog.forTable(spark, path)
+      log.update().transactions(first.queryId) shouldBe 1L
+      assertRefused(ddl, first, target, "SELECT * FROM VALUES (1), (1), (2)")
+
+      assert(fs.delete(new Path(first.checkpointLocation, "commits/2"), false))
+      createStreamingSqlToCompletion(ddl).inputRows shouldBe 3L
+      log.update().transactions(first.queryId) shouldBe 3L
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
+    it("resumes an empty stream but requires the original writer after a filtered batch") {
+      val source = "strcp_id_source"
+      val target = "strcp_id_target"
+      createDeltaSource(source, "id INT")
+      val ddl =
+        s"CREATE STREAMING TABLE $target OPTIONS ('trigger'='availableNow') AS SELECT * FROM STREAM $source WHERE id > 0"
+      val first = createStreamingSqlToCompletion(ddl).status
+      insertRows(source, "(0)")
+      createStreamingSqlToCompletion(ddl).status.queryId shouldBe first.queryId
+      val batch = checkpointSnapshot(first.checkpointLocation).semantics.offsetBatches.last
+      val id    = new Path(first.checkpointLocation, "metadata")
+      val fs    = id.getFileSystem(spark.sessionState.newHadoopConf())
+      val saved = new Path(scratchPath("saved-id"))
+      assert(fs.delete(new Path(first.checkpointLocation, s"commits/$batch"), false))
+      assert(fs.rename(id, saved))
+      insertRows(source, "(1), (1)")
+      assertRefused(ddl, first, target, "SELECT 0 WHERE false")
+      Seq("invalid", UUID.randomUUID().toString).foreach { writer =>
+        StreamingTableMetadata.writeNewAtomically(fs, id, s"""{"id":"$writer"}""".getBytes(UTF_8))
+        assertRefused(ddl, first, target, "SELECT 0 WHERE false")
+        assert(fs.delete(id, false))
+      }
+      assert(fs.rename(saved, id))
+      createStreamingSqlToCompletion(ddl).status.queryId shouldBe first.queryId
+      assertBagEqual(target, "SELECT * FROM VALUES (1), (1)")
+    }
+  }
+
+  private def assertRefused(ddl: String, first: SqlStreamingStatus, target: String, expected: String): Unit = {
+    val before = checkpointSnapshot(first.checkpointLocation)
+    val log    = DeltaLog.forTable(spark, new Path(targetPath(target)))
+    val sink   = log.update()
+    intercept[AnalysisException](createStreamingSql(ddl)).getMessage should include(
+      "matching checkpoint and Delta target"
+    )
+    checkpointSnapshot(first.checkpointLocation) shouldBe before
+    val after = log.update()
+    after.version shouldBe sink.version
+    after.transactions shouldBe sink.transactions
+    assertBagEqual(target, expected)
   }
 
   private def createParityFixture(suffix: String): ParityFixture = {
