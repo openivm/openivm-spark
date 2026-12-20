@@ -50,7 +50,8 @@ Lookup changes are traced to candidate partitions before ranking. When
 reconstructing composite keys from both source cuts, Spark includes every
 possible first-place tuple where additional matches cannot hide another key.
 Otherwise it requires an unambiguous replay, for example on the nullable
-side of a left join. The output still uses the original ranking. A tied
+side of a left join or when rereading a complete group whose minimum or
+maximum determines its owner. The output still uses the original ranking. A tied
 `ROW_NUMBER`, `MIN_BY` or `MAX_BY` can choose a different winner when evaluated again.
 STRICT refuses a partial repair if a tie can move a row across the repair
 boundary or give a shared lookup different values for repaired and retained

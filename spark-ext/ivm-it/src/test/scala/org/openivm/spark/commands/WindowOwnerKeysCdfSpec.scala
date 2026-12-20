@@ -244,7 +244,7 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
     }
   }
 
-  it("does not split a tied MAX_BY item across two parents on a parent-only change") {
+  it("does not split a tied MAX_BY or ranked item across two parents on a parent-only change") {
     sql("CREATE TABLE tied_accounts(owner STRING, rev INT) USING DELTA")
     sql("INSERT INTO tied_accounts VALUES ('a',1),('b',1),('clean',1)")
     sql("CREATE TABLE tied_items(item STRING, owner STRING, amount INT, ts INT, seq INT) USING DELTA")
@@ -255,10 +255,21 @@ class WindowOwnerKeysCdfSpec extends IvmParitySpecBase("window-owner-keys") with
       | SELECT MAX_BY(STRUCT(owner,amount),STRUCT(ts,seq)) entry FROM tied_items GROUP BY item
       |), totals AS (SELECT entry.owner AS parent,SUM(entry.amount) AS units FROM chosen GROUP BY entry.owner)
       |SELECT a.owner,a.rev,b.units FROM ranked a LEFT JOIN totals b ON a.owner=b.parent WHERE a.rn=1""".stripMargin
-    val view = "tied_totals"
+    def lookup(order: String) = s"""WITH accounts AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY rev DESC) rn FROM tied_accounts
+      |), ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY item ORDER BY $order) rn FROM tied_items
+      |), parents AS (SELECT item,MIN(owner) parent FROM ranked WHERE rn=1 GROUP BY item)
+      |SELECT a.owner,a.rev,b.item FROM accounts a LEFT JOIN parents b ON a.owner=b.parent WHERE a.rn=1""".stripMargin
+    val view    = "tied_totals"
+    val ordered = lookup("ts DESC,seq DESC,owner")
     sql(s"CREATE MATERIALIZED VIEW $view $policy AS $query")
+    sql(s"CREATE MATERIALIZED VIEW tied_parents $policy AS ${lookup("ts DESC,seq DESC")}")
+    sql(s"CREATE MATERIALIZED VIEW ordered_parents $policy AS $ordered")
     sql("UPDATE tied_accounts SET rev=2 WHERE owner='a'")
     rejectWithoutProgress(view, "MAX_BY")
+    rejectWithoutProgress("tied_parents", "ROW_NUMBER")
+    check("ordered_parents", ordered)
     sql("DELETE FROM tied_items WHERE item='x'")
     check(view, query)
     val scopes = RefreshProfileCatalog

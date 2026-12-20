@@ -427,6 +427,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def replay(node: LogicalPlan, d: Domain, old: Boolean, allowPeers: Boolean = false): LogicalPlan =
       read(node, d.copy(sharedLookup = true), old, allowPeers = allowPeers)
 
+    // A witness may include all tied candidates. The complete group must
+    // replay stably: its result can belong to a different, retained owner.
+    private def completeGroups(child: LogicalPlan, by: Terms, probe: Domain, old: Boolean): LogicalPlan = {
+      val matches = replay(child, probe, old, allowPeers = true)
+      replay(child, Domain(by, share(project(matches, by))), old)
+    }
+
     // A replay of rn=1 need not pick the stored winner. Match lookup IDs
     // before ranking when the requested owners are partition-local.
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
@@ -793,13 +800,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val numbered = calls.exists(_.windowFunction.isInstanceOf[RowNumber])
             val local    = d.terms.forall(partitionLocal(w, _, expandProject = true))
             val partial  = d.sharedLookup || !local
-            val partitions =
-              if (local) d
-              else {
-                val matches = replay(w.child, d.copy(beforeRank = true), old, allowPeers = true)
-                Domain(w.partitionSpec, share(project(matches, w.partitionSpec)), sharedLookup = true)
-              }
-            val input      = read(w.child, partitions, old)
+            val input =
+              if (local) read(w.child, d, old)
+              else completeGroups(w.child, w.partitionSpec, d.copy(beforeRank = true), old)
             val allWinners = allowPeers && firstOnly.get(w) == java.lang.Boolean.TRUE
             val ordered    = if (partial) rankedPeers(w, input, allWinners) else w.copy(child = input)
             val checked =
@@ -831,15 +834,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 prove(d.nonNull(i), "Nullable aggregate lookup")
                 i -> candidate(mapped(i))
               }
-              val seed    = witnesses.find(_._2.references.nonEmpty).toSeq
-              val probe   = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
-              val matches = replay(a.child, probe, old, allowPeers = true)
-              val groups = Domain(
-                a.groupingExpressions,
-                share(project(matches, a.groupingExpressions)),
-                sharedLookup = d.sharedLookup
-              )
-              val all = read(a.child, groups, old)
+              val seed  = witnesses.find(_._2.references.nonEmpty).toSeq
+              val probe = d.subset(common ++ seed.map(_._1)).copy(terms = common.map(mapped) ++ seed.map(_._2))
+              val all   = completeGroups(a.child, a.groupingExpressions, probe, old)
               val checked = winnerOwners(mapped).fold(all) { case (by, owners) =>
                 val name = by.prettyName.toUpperCase(java.util.Locale.ROOT)
                 unsplit(all, d.copy(terms = owners), a.groupingExpressions, by.orderingExpr, name, extremum(by))
