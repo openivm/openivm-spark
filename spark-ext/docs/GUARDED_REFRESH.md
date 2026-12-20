@@ -35,8 +35,10 @@ When an incremental refresh has no pending deltas, the catalog and new
 `mv_version` evidence can still advance past target-only maintenance. The
 same Delta table must have a continuous log of row-preserving `OPTIMIZE`
 commits or file-free `VACUUM START` / `VACUUM END` entries, with unchanged
-metadata and protocol. This does not advance source cursors or the evaluation
-clock. Older receipts keep their original versions and require those files.
+metadata and protocol. This consumes no new input and does not advance the
+evaluation clock. Only after source and target verification can a lagging
+secondary cursor catch up to an already committed input version. Older
+receipts keep their original versions and require those files.
 
 If a CDF projection has pending retractions, the same proof lets it count
 duplicate rows in the compacted target before applying the changes. No
