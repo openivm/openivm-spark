@@ -219,27 +219,31 @@ private[commands] object FullSourceSnapshot {
     json.writeValueAsString(root)
   }
 
+  def decode(encoded: String): (Long, Snapshot) = {
+    val root    = json.readTree(encoded)
+    val sources = root.get("sources")
+    require(root.get("v").asInt() == 2 && sources.isArray, "invalid FULL source snapshot")
+    val recorded = Snapshot(
+      root.get("settings").asText(),
+      (0 until sources.size()).map(i => sources.get(i)).map { node =>
+        Source(
+          node.get("name").asText(),
+          node.get("path").asText(),
+          node.get("table_id").asText(),
+          node.get("version").asLong()
+        )
+      }
+    )
+    root.get("mv_version").asLong() -> recorded
+  }
+
   /** True only when the view still holds the rows of its last recompute and `query` would read
     * exactly the Delta tables, identities and versions that recompute read, under the same settings.
     */
   def unchanged(spark: SparkSession, meta: MvMetadata, query: => String): Boolean =
     try {
       meta.properties.get(Key).exists { encoded =>
-        val root    = json.readTree(encoded)
-        val sources = root.get("sources")
-        require(root.get("v").asInt() == 2 && sources.isArray, "invalid FULL source snapshot")
-        val recorded = Snapshot(
-          root.get("settings").asText(),
-          (0 until sources.size()).map(i => sources.get(i)).map { node =>
-            Source(
-              node.get("name").asText(),
-              node.get("path").asText(),
-              node.get("table_id").asText(),
-              node.get("version").asLong()
-            )
-          }
-        )
-        val mvVersion = root.get("mv_version").asLong()
+        val (mvVersion, recorded) = decode(encoded)
         mvVersion == meta.lastVersion && DeltaTableVersion.requireLatest(spark, meta.location) == mvVersion &&
         capture(spark, meta.sourceTables, spark.sql(query).queryExecution.analyzed).contains(recorded)
       }

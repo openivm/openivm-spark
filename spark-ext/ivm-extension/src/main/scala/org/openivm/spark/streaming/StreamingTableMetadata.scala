@@ -1237,12 +1237,49 @@ object StreamingTableMetadata {
     val root = fs.makeQualified(path)
     if (isUnsafeTargetRoot(spark, root))
       StreamingTableErrors.invalid(s"Refusing to delete unsafe target root '${target.dataPath}'")
+    checkArchiveRoot(spark, Seq(target.dataPath), required = true)
     sourcePaths.foreach { source =>
       if (pathsOverlap(spark, source, target.dataPath))
         StreamingTableErrors.invalid(
           s"Refusing to delete target '${target.dataPath}' because it overlaps source '$source'"
         )
     }
+  }
+
+  private[streaming] def checkArchiveRoot(spark: SparkSession, paths: Seq[String], required: Boolean): Unit =
+    FeatureGate.streamingCheckpointArchiveUri(spark) match {
+      case None if required =>
+        StreamingTableErrors.invalid(s"${FeatureGate.StreamingCheckpointArchiveUriKey} is not configured")
+      case Some(archive) =>
+        paths.foreach { data =>
+          if (pathsOverlap(spark, data, archive))
+            StreamingTableErrors.invalid(
+              s"${FeatureGate.StreamingCheckpointArchiveUriKey} '$archive' overlaps managed target '$data'"
+            )
+          if (pathsOverlap(spark, data, StreamingDropRecovery.directory(spark).toString))
+            StreamingTableErrors.invalid(s"Managed target '$data' overlaps the streaming DROP receipt directory")
+        }
+      case None => ()
+    }
+
+  private[streaming] def unlink(spark: SparkSession, target: StreamingTableTarget): Unit = {
+    if (registeredTarget(spark, target.name) != target)
+      StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} changed before catalog removal")
+    spark.sql(s"DROP TABLE ${target.sqlIdentifier}").collect()
+    if (catalogTableExists(spark, target.name))
+      StreamingTableErrors.invalid(
+        s"Catalog still reports ${target.sqlIdentifier} after DROP TABLE; refusing filesystem deletion"
+      )
+  }
+
+  private[streaming] def registeredTarget(spark: SparkSession, name: Seq[String]): StreamingTableTarget = {
+    val ident = quoteMultipart(qualifiedNameParts(spark, name))
+    val log = DeltaTableVersion
+      .registeredDeltaLogOption(spark, ident)
+      .getOrElse(
+        StreamingTableErrors.invalid(s"Target $ident is not a registered Delta table; refusing deletion")
+      )
+    targetFromLog(spark, name, log, requireTableIdMarker = true)
   }
 
   def dropOwnedCatalogAndData(
@@ -1253,11 +1290,7 @@ object StreamingTableMetadata {
   ): Option[String] = {
     assertSafeForDeletion(spark, target, sourcePaths)
     val archived = archiveCheckpoint(spark, target, archiveContext)
-    spark.sql(s"DROP TABLE ${target.sqlIdentifier}").collect()
-    if (catalogTableExists(spark, target.name))
-      StreamingTableErrors.invalid(
-        s"Catalog still reports ${target.sqlIdentifier} after DROP TABLE; refusing filesystem deletion"
-      )
+    unlink(spark, target)
     val path = new Path(target.dataPath)
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
     if (fs.exists(path) && !fs.delete(path, true))
@@ -1270,8 +1303,10 @@ object StreamingTableMetadata {
   def archiveCheckpoint(
       spark: SparkSession,
       target: StreamingTableTarget,
-      context: StreamingArchiveContext
+      context: StreamingArchiveContext,
+      dropReceipt: Option[String] = None
   ): Option[String] = {
+    checkArchiveRoot(spark, Seq(target.dataPath), required = true)
     val checkpoint = new Path(target.checkpointLocation)
     val archiveRoot = FeatureGate
       .streamingCheckpointArchiveUri(spark)
@@ -1305,13 +1340,19 @@ object StreamingTableMetadata {
         context = context,
         archivedAt = archivedAt
       )
+      dropReceipt.foreach(event.put("dropReceipt", _))
       val eventPath = new Path(checkpoint, ArchiveEventFile)
-      if (!fs.exists(eventPath))
-        writeNewAtomically(
-          fs,
-          eventPath,
-          Mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(event)
-        )
+      val bytes     = Mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(event)
+      // A failed rename can leave an event in the live checkpoint. Its timestamp must name
+      // the destination actually used, not the failed attempt's proposed destination.
+      if (!fs.exists(eventPath)) writeNewAtomically(fs, eventPath, bytes)
+      else
+        dropReceipt.foreach { binding =>
+          val prior = Mapper.readTree(readText(fs, eventPath))
+          if (prior.path("dropReceipt").asText() != binding || prior.path("target") != event.path("target"))
+            StreamingTableErrors.invalid(s"Conflicting archive event for ${target.sqlIdentifier}")
+          writeReplacingAtomically(spark, eventPath, bytes)
+        }
       if (!fs.rename(checkpoint, archivedCheckpoint))
         StreamingTableErrors.invalid(
           s"Failed to archive checkpoint '${target.checkpointLocation}' to '$archivedCheckpoint'"
@@ -1327,8 +1368,14 @@ object StreamingTableMetadata {
   def archiveMaterializedTarget(
       spark: SparkSession,
       target: StreamingTableCascadeTarget,
-      context: StreamingArchiveContext
+      context: StreamingArchiveContext,
+      dropParent: Option[StreamingTableCascadeTarget] = None
   ): String = {
+    checkArchiveRoot(spark, Seq(target.dataPath), required = true)
+    dropParent.flatMap(StreamingDropRecovery.materializedArchive(spark, target, _)) match {
+      case Some(previous) => return previous.toString
+      case None           => ()
+    }
     val archiveRoot = FeatureGate
       .streamingCheckpointArchiveUri(spark)
       .getOrElse(
@@ -1363,6 +1410,7 @@ object StreamingTableMetadata {
       context = context,
       archivedAt = archivedAt
     )
+    dropParent.foreach(p => event.put("parentGeneration", StreamingDropRecovery.generation(p)))
     val eventPath = new Path(archivedTarget, ArchiveEventFile)
     try {
       writeNewAtomically(
@@ -1441,7 +1489,7 @@ object StreamingTableMetadata {
     val sanitized = value.map { char =>
       if (char.isLetterOrDigit || char == '.' || char == '-' || char == '_') char else '_'
     }
-    if (sanitized.nonEmpty && sanitized == value) sanitized
+    if (sanitized.nonEmpty && sanitized == value && value != "." && value != "..") sanitized
     else s"${sanitized.take(80)}-${StreamingTableDefinition.sha256(value).take(12)}"
   }
 
@@ -1458,7 +1506,7 @@ object StreamingTableMetadata {
       rebuildDecision = intent.rebuildDecision
     )
 
-  private def targetFromLog(
+  private[streaming] def targetFromLog(
       spark: SparkSession,
       name: Seq[String],
       log: DeltaLog,
@@ -1553,8 +1601,14 @@ object StreamingTableMetadata {
         Option(secondUri.getAuthority).map(_.toLowerCase(Locale.ROOT))
     def contains(parent: String, child: String): Boolean =
       child == parent || child.startsWith(parent.stripSuffix("/") + "/")
-    sameFs &&
-    (contains(firstUri.getPath, secondUri.getPath) || contains(secondUri.getPath, firstUri.getPath))
+    sameFs && (
+      contains(firstUri.getPath, secondUri.getPath) || contains(secondUri.getPath, firstUri.getPath) ||
+        (firstUri.getScheme.equalsIgnoreCase("file") && {
+          val a = java.nio.file.Paths.get(firstUri).toFile.getCanonicalFile.toPath
+          val b = java.nio.file.Paths.get(secondUri).toFile.getCanonicalFile.toPath
+          a.startsWith(b) || b.startsWith(a)
+        })
+    )
   }
 
   private def pathIsWithin(parent: String, child: String): Boolean = {
@@ -1612,7 +1666,7 @@ object StreamingTableMetadata {
     Mapper.writeValueAsString(root)
   }
 
-  private def parseManifest(json: String, targetName: String): StreamingTableManifest =
+  private[streaming] def parseManifest(json: String, targetName: String): StreamingTableManifest =
     try {
       val root = Mapper.readTree(json)
       if (!Option(root.get("format")).exists(_.asText() == "openivm-streaming-table"))

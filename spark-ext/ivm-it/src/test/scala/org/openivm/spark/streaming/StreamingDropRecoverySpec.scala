@@ -1,0 +1,395 @@
+package org.openivm.spark.streaming
+
+import org.apache.hadoop.fs.{LocalFileSystem, Path}
+import org.apache.spark.sql.AnalysisException
+import org.openivm.spark.common.{FeatureGate, MvCatalog, StagingCatalog, StagingDelta, StreamingDependencyCatalog}
+import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+
+import java.io.{File, IOException}
+import java.util.concurrent.atomic.AtomicBoolean
+
+object StreamingDropTestFs {
+  @volatile private[streaming] var cut: Option[(Path => Boolean, Boolean)] = None
+  @volatile private[streaming] var rejectRename: Option[Path]              = None
+}
+
+class StreamingDropTestFs extends LocalFileSystem {
+  override def rename(from: Path, to: Path): Boolean =
+    !StreamingDropTestFs.rejectRename.contains(from) && super.rename(from, to)
+
+  override def delete(path: Path, recursive: Boolean): Boolean = StreamingDropTestFs.cut match {
+    case Some((matches, after)) if matches(path) =>
+      if (after) super.delete(path, recursive)
+      if (path.getName.startsWith("_openivm-streaming-retire-") && !after) false
+      else throw new IOException(s"Interrupted test DROP at $path")
+    case _ => super.delete(path, recursive)
+  }
+}
+
+abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
+    extends IvmParitySpecBase(prefix)
+    with InterceptMode {
+  private val archive = FeatureGate.StreamingCheckpointArchiveUriKey
+
+  override protected def extraSparkConf: Map[String, String] = Map(
+    archive                                              -> new File(warehouseDir, "archive").toURI.toString,
+    StreamingTableMetadata.ManifestReadRetryTimeoutMsKey -> "500",
+    "spark.hadoop.fs.file.impl"                          -> classOf[StreamingDropTestFs].getName,
+    "spark.hadoop.fs.file.impl.disable.cache"            -> "true"
+  ) ++ (if (sync)
+          Map(
+            FeatureGate.StateSyncUriKey          -> new File(warehouseDir, "remote").toURI.toString,
+            FeatureGate.StateSyncAsyncEnabledKey -> "false"
+          )
+        else Map.empty[String, String])
+
+  private def target(name: String) =
+    StreamingTableMetadata.resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
+
+  private def start(name: String, source: String, external: Boolean = false) = {
+    val location = if (external) s"LOCATION '${new File(warehouseDir, s"${name}_data").toURI}'" else ""
+    val id = sql(s"CREATE STREAMING TABLE $name $location AS SELECT id FROM STREAM $source")
+      .head()
+      .getAs[String]("query_id")
+    val writer = Option(spark.streams.get(id)).getOrElse(fail("No streaming writer"))
+    writer.processAllAvailable()
+    writer
+  }
+
+  private def root(name: String) = {
+    sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id").collect()
+    start(name, s"${name}_src")
+  }
+
+  private def drop(name: String, ifExists: Boolean = false) =
+    sql(s"DROP STREAMING TABLE ${if (ifExists) "IF EXISTS " else ""}$name").head().getAs[String]("status")
+
+  private def interrupt(name: String, after: Boolean = false)(matches: String => Boolean): Unit = {
+    val armed = new AtomicBoolean(true)
+    StreamingDropTestFs.cut = Some(((path: Path) => matches(path.toUri.getPath) && armed.getAndSet(false)) -> after)
+    try {
+      intercept[Exception](drop(name))
+      armed.get() shouldBe false
+    } finally StreamingDropTestFs.cut = None
+  }
+
+  private def archives(t: StreamingTableTarget) = {
+    val dir = StreamingTableMetadata.archivePath(spark, t, spark.conf.get(archive))
+    val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(dir)) Set.empty[String]
+    else fs.listStatus(dir).iterator.map(_.getPath.getName).filter(_.startsWith("_openivm-checkpoint-")).toSet
+  }
+
+  private def pendingDelta(reader: String): Path = {
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(reader)
+    val meta = MvCatalog.lookup(spark, id).getOrElse(fail(s"Missing reader $reader"))
+    val rows = StagingCatalog
+      .collectFor(spark, reader, meta.sourceTables, meta.sourceWatermarks)
+      .filter(_.opType == StagingDelta.OpTypes.MvViewDelta)
+    rows should have size 1
+    val delta = new Path(rows.head.stagingPath)
+    delta.getFileSystem(spark.sessionState.newHadoopConf()).exists(delta) shouldBe true
+    delta
+  }
+
+  private def removing(t: StreamingTableTarget)(path: String): Boolean = {
+    val data = new Path(t.dataPath).toUri.getPath
+    path == data || path.startsWith(new Path(data).getParent.toString + "/_openivm-streaming-retire-")
+  }
+
+  private def gone(t: StreamingTableTarget): Unit = {
+    spark.catalog.tableExists(t.sqlIdentifier) shouldBe false
+    val path = new Path(t.dataPath)
+    path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path) shouldBe false
+    StreamingDependencyCatalog.lookup(spark, t.identity) shouldBe empty
+    archives(t) should have size 1
+    drop(t.name.last, ifExists = true) shouldBe "not_found"
+  }
+
+  it("finishes external child cleanup after catalog unlink and allows exactly one new generation") {
+    val p = s"${prefix}_unlink"
+    val c = s"${p}_c"
+    root(p).stop()
+    start(c, p, external = true).stop()
+    val old = target(c)
+    interrupt(c)(removing(old))
+    spark.catalog.tableExists(c) shouldBe false
+    archives(old) should have size 1
+    intercept[AnalysisException](start(c, p, external = true)).getMessage should include("retry DROP")
+    drop(c, ifExists = true) shouldBe "dropped"
+    gone(old)
+    start(c, p, external = true).stop()
+    target(c).deltaTableId should not be old.deltaTableId
+    assertMvCorrect(c, "SELECT 1 AS id")
+    drop(p) shouldBe "dropped"
+    spark.catalog.tableExists(c) shouldBe false
+    archives(old) should have size 2
+  }
+
+  it("retries a managed DROP after the checkpoint moved but DROP TABLE failed") {
+    val name = s"${prefix}_catalog"
+    root(name).stop()
+    val old = target(name)
+    interrupt(name)(_ == new Path(old.dataPath).toUri.getPath)
+    target(name) shouldBe old
+    val moved = archives(old)
+    moved should have size 1
+    assertMvCorrect(name, "SELECT 1 AS id")
+    drop(name) shouldBe "dropped"
+    gone(old)
+    archives(old) shouldBe moved
+  }
+
+  it("resumes an archived generation only from its original archive root") {
+    val name = s"${prefix}_rename"
+    root(name).stop()
+    val old = target(name)
+    StreamingTableMetadata.archiveCheckpoint(spark, old, StreamingArchiveContext("drop", "cut", old.identity))
+    val original = spark.conf.get(archive)
+    spark.conf.set(archive, new File(warehouseDir, "other").toURI.toString)
+    try {
+      intercept[AnalysisException](drop(name, ifExists = true))
+      target(name) shouldBe old
+    } finally spark.conf.set(archive, original)
+    drop(name, ifExists = true) shouldBe "dropped"
+    gone(old)
+  }
+
+  if (!sync) {
+    it("retries the failed archive rename of a pristine table without adopting it as a first CREATE") {
+      val name = s"${prefix}_empty"
+      sql(s"CREATE TABLE ${name}_src (id INT) USING DELTA").collect()
+      start(name, s"${name}_src").stop()
+      val old = target(name)
+      StreamingDropTestFs.rejectRename = Some(new Path(old.checkpointLocation))
+      try intercept[AnalysisException](drop(name)).getMessage should include("Failed to archive")
+      finally StreamingDropTestFs.rejectRename = None
+      archives(old) shouldBe empty
+      intercept[AnalysisException](start(name, s"${name}_src")).getMessage should include("retry DROP")
+      drop(name) shouldBe "dropped"
+      gone(old)
+    }
+
+    it("does not accept a rebuild archive as DROP authorization") {
+      val name = s"${prefix}_other_action"
+      root(name).stop()
+      val old = target(name)
+      StreamingTableMetadata.archiveCheckpoint(spark, old, StreamingArchiveContext("rebuild", "cut", old.identity))
+      intercept[AnalysisException](drop(name)).getMessage should include("does not prove a DROP")
+      target(name) shouldBe old
+      assertMvCorrect(name, "SELECT 1 AS id")
+    }
+  }
+
+  it("retries a parent DROP after child deletion but before dependency retirement") {
+    val p = s"${prefix}_cascade"
+    val c = s"${p}_c"
+    root(p).stop()
+    start(c, p, external = true).stop()
+    val parent = target(p)
+    val old    = target(c)
+    interrupt(p, after = true)(removing(old))
+    spark.catalog.tableExists(c) shouldBe false
+    StreamingDependencyCatalog.lookup(spark, old.identity) should not be empty
+    assertMvCorrect(p, "SELECT 1 AS id")
+    drop(p) shouldBe "dropped"
+    gone(old)
+    gone(parent)
+  }
+
+  if (sync)
+    Seq(false, true).foreach { cascade =>
+      it(s"retires a failed witness deletion exactly once (cascade=$cascade)") {
+        val p = s"${prefix}_marker_$cascade"
+        val c = s"${p}_c"
+        root(p).stop()
+        start(c, p).stop()
+        val parent = target(p)
+        val old    = target(c)
+        val name   = if (cascade) p else c
+        interrupt(name)(_.contains("/_openivm-streaming-children-v1/child-"))
+        spark.catalog.tableExists(c) shouldBe false
+        drop(name, ifExists = true) shouldBe "dropped"
+        gone(old)
+        if (!cascade) {
+          StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe empty
+          start(c, p).stop()
+          drop(p) shouldBe "dropped"
+        }
+        gone(parent)
+      }
+    }
+
+  if (sync)
+    it("resumes after the marker is retired but the DROP receipt could not be removed") {
+      val p = s"${prefix}_receipt"
+      val c = s"${p}_c"
+      root(p).stop()
+      start(c, p).stop()
+      val old = target(c)
+      interrupt(p)(path => path.contains("/_openivm-streaming-drops-v1/") && path.endsWith(".json"))
+      StreamingDependencyCatalog.lookup(spark, old.identity) should not be empty
+      drop(p) shouldBe "dropped"
+      gone(old)
+      start(c, s"${p}_src").stop()
+      assertMvCorrect(c, "SELECT 1 AS id")
+    }
+
+  it("does not treat an externally unlinked child as an interrupted DROP") {
+    val p      = s"${prefix}_absent"
+    val c      = s"${p}_c"
+    val writer = root(p)
+    try {
+      start(c, p, external = true).stop()
+      val old = target(c)
+      sql(s"DROP TABLE $c").collect()
+      intercept[AnalysisException](drop(p))
+      writer.isActive shouldBe true
+      StreamingDependencyCatalog.lookup(spark, old.identity) should not be empty
+      archives(old) shouldBe empty
+      assertMvCorrect(p, "SELECT 1 AS id")
+    } finally writer.stop()
+  }
+
+  it("refuses a replacement binding on retry without touching either generation") {
+    val p = s"${prefix}_rebound"
+    val c = s"${p}_c"
+    root(p).stop()
+    start(c, p, external = true).stop()
+    val old = target(c)
+    interrupt(c)(removing(old))
+    sql(s"CREATE TABLE ${c}_replacement USING DELTA LOCATION '${old.dataPath}' AS SELECT 88 AS id").collect()
+    intercept[AnalysisException](drop(c, ifExists = true))
+    sql(s"CREATE TABLE $c USING DELTA AS SELECT 77 AS id").collect()
+    intercept[AnalysisException](drop(p))
+    intercept[AnalysisException](drop(c, ifExists = true))
+    assertMvCorrect(c, "SELECT 77 AS id")
+    assertMvCorrect(s"${c}_replacement", "SELECT 88 AS id")
+    assertMvCorrect(p, "SELECT 1 AS id")
+    StreamingDependencyCatalog.lookup(spark, old.identity) should not be empty
+    archives(old) should have size 1
+  }
+
+  if (!sync) {
+    it("preflights mixed cascades before streaming DROP, rebuild or materialized DROP") {
+      val parent = s"${prefix}_mixed"
+      val mv     = s"${parent}_mv"
+      val child  = s"${parent}_child"
+      val reader = s"${parent}_reader"
+      val writer = root(parent)
+      sql(s"CREATE MATERIALIZED VIEW $mv AS SELECT id FROM $parent").collect()
+      sql(s"CREATE MATERIALIZED VIEW $reader AS SELECT id FROM $mv").collect()
+      sql(s"INSERT INTO ${parent}_src VALUES (2)").collect()
+      writer.processAllAvailable()
+      refreshMv(s"default.$mv")
+      val delta = pendingDelta(reader)
+      delta.getParent.getName shouldBe s"mv.$mv"
+      val leaf     = start(child, mv)
+      val original = spark.conf.get(archive)
+      try {
+        spark.conf.set(archive, new Path(mvDataLocation(mv), "archive").toString)
+        intercept[AnalysisException](drop(parent)).getMessage should include(archive)
+        spark.conf.set(archive, new Path(delta.getParent, "archive").toString)
+        intercept[AnalysisException](drop(parent)).getMessage should include(archive)
+        intercept[AnalysisException] {
+          sql(
+            s"CREATE STREAMING TABLE $parent OPTIONS ('onQueryChange'='rebuild') " +
+              s"AS SELECT id + 1 AS id FROM STREAM ${parent}_src"
+          ).collect()
+        }.getMessage should include(archive)
+        StreamingTableMetadata.pendingResetIntent(spark, target(parent)) shouldBe empty
+        intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW default.$mv").collect()).getMessage should include(
+          archive
+        )
+        spark.conf.set(archive, new Path(target(child).dataPath, "archive").toString)
+        intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW $mv").collect()).getMessage should include(archive)
+        writer.isActive shouldBe true
+        leaf.isActive shouldBe true
+        pendingDelta(reader) shouldBe delta
+        assertMvCorrect(mv, s"SELECT id FROM ${parent}_src")
+        assertMvCorrect(child, s"SELECT id FROM ${parent}_src")
+      } finally {
+        spark.conf.set(archive, original)
+        writer.stop()
+        leaf.stop()
+      }
+      drop(parent) shouldBe "dropped"
+      spark.catalog.tableExists(child) shouldBe false
+      delta.getFileSystem(spark.sessionState.newHadoopConf()).exists(delta.getParent) shouldBe false
+    }
+
+    it("protects the qualified writer namespace through an alias and preserves the same flattened name") {
+      val left   = s"${prefix}_a_b"
+      val right  = s"${prefix}_a"
+      val keep   = s"$left.c"
+      val remove = s"$right.b_c"
+      Seq(left -> keep, right -> remove).foreach { case (db, mv) =>
+        sql(s"CREATE DATABASE $db")
+        sql(s"CREATE TABLE $db.src USING DELTA AS SELECT 1 AS id")
+        sql(s"CREATE MATERIALIZED VIEW $mv AS SELECT id FROM $db.src")
+        sql(s"CREATE MATERIALIZED VIEW $db.reader AS SELECT id FROM $mv")
+        sql(s"INSERT INTO $db.src VALUES (2)")
+        refreshMv(mv)
+      }
+      val survivor = pendingDelta(s"$left.reader")
+      val owned    = pendingDelta(s"$right.reader")
+      val fs       = owned.getFileSystem(spark.sessionState.newHadoopConf())
+      owned.getParent.getName should startWith("id.")
+      owned.getParent should not be survivor.getParent
+      val child    = s"${prefix}_qualified_child"
+      val leaf     = start(child, remove)
+      val old      = target(child)
+      val original = spark.conf.get(archive)
+      val db       = spark.catalog.currentDatabase
+      try {
+        spark.catalog.setCurrentDatabase(right)
+        spark.conf.set(archive, new Path(owned.getParent, "archive").toString)
+        intercept[AnalysisException](sql("DROP MATERIALIZED VIEW b_c").collect()).getMessage should include(archive)
+        leaf.isActive shouldBe true
+        pendingDelta(s"$right.reader") shouldBe owned
+        val legacy = new Path(owned.getParent.getParent, s"${left}_c")
+        spark.conf.set(archive, new Path(legacy, "archive").toString)
+        sql("DROP MATERIALIZED VIEW b_c").collect()
+        leaf.isActive shouldBe false
+        fs.exists(owned.getParent) shouldBe false
+        archives(old) should have size 1
+        pendingDelta(s"$left.reader") shouldBe survivor
+        refreshMv(s"$left.reader")
+        assertMvCorrect(s"$left.reader", s"SELECT id FROM $left.src")
+      } finally {
+        spark.catalog.setCurrentDatabase(db)
+        spark.conf.set(archive, original)
+        leaf.stop()
+      }
+    }
+  }
+
+  it("checks the root and every descendant for archive overlap before stopping any writer") {
+    val p        = s"${prefix}_overlap"
+    val a        = s"${p}_a"
+    val b        = s"${p}_b"
+    val leaf     = s"${p}_leaf"
+    val writers  = Seq(root(p), start(a, p), start(b, p), start(leaf, b))
+    val original = spark.conf.get(archive)
+    val targets  = Seq(p, a, b, leaf).map(target)
+    try {
+      Seq(targets.head.dataPath, targets.last.dataPath + "/nested/archive").foreach { unsafe =>
+        spark.conf.set(archive, unsafe)
+        intercept[AnalysisException](drop(p)).getMessage should include(archive)
+        writers.foreach(_.isActive shouldBe true)
+        targets.foreach { t =>
+          target(t.name.last) shouldBe t
+          archives(t) shouldBe empty
+        }
+      }
+    } finally {
+      spark.conf.set(archive, original)
+      writers.foreach(_.stop())
+    }
+    drop(p) shouldBe "dropped"
+    targets.foreach(gone)
+  }
+}
+
+class StreamingDropRecoverySpec     extends StreamingDropRecoveryCases("sdr_local", sync = false)
+class StreamingDropSyncRecoverySpec extends StreamingDropRecoveryCases("sdr_sync", sync = true)

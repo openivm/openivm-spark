@@ -318,10 +318,26 @@ SET spark.openivm.streaming.checkpointArchive.uri =
 
 Each archived checkpoint is written under
 `<archive-root>/<catalog>/<namespace>/<table>/_openivm-checkpoint-<utc-epoch-ms>`.
-Its `_openivm-archive-event-v1.json` records the lifecycle action, operation ID,
+Its `_openivm-archive-event.json` records the lifecycle action, operation ID,
 root target, old target identity, and—when a semantic change caused a rebuild—a
 redacted field-level definition diff. OpenIVM fails closed before deleting a
 checkpoint when the archive setting is absent or the move cannot complete.
+Before stopping writers, it checks the normalized archive root against the
+root table and every streaming and materialized target in the cascade. Keep
+the archive and managed data directories disjoint and on the same filesystem
+as the streaming checkpoints so the move can use a directory rename.
+
+If a DROP is interrupted, keep the same warehouse and archive root and retry
+the original DROP. `DROP STREAMING TABLE IF EXISTS` also finishes a pending
+removal after catalog unlink. Do not move checkpoints back, delete residual
+files, or recreate the table first. A receipt under the warehouse's
+`_openivm-streaming-drops-v1` directory preserves the generation and parent
+edges while cleanup is in flight. Only DROP can use a moved checkpoint: its
+archive event and definition must match the qualified identity, path, Delta
+ID, streaming-table ID and definition fingerprint. For an external `LOCATION`,
+DROP first renames the verified data into a private sibling directory before
+recursive deletion. A retry never treats a replacement at the old location as
+leftover data. An absent table alone is not evidence of a completed DROP.
 
 For a SQL client or dbt integration, successful `CREATE` statement completion
 means that the declaration was accepted, not that the query finished. Capture
@@ -404,6 +420,13 @@ dependencies are deduplicated. Missing, corrupt, or generation-mismatched
 dependency metadata aborts the operation before the requested upstream target
 is mutated.
 
+Materialized children are identified by the resolved Delta path and table ID,
+not by a shared table name. A registered alias can use a different name or
+schema. OpenIVM checks the live binding against stored source snapshots, pins,
+the direct materialized-view dependency map or the intercept source ledger.
+If a replacement or ambiguous alias makes the original binding uncertain,
+verify the source registrations before retrying the cascade.
+
 With [state synchronization](STATE_SYNCHRONIZATION.md), new streaming and
 materialized parents keep a generation marker and one marker per managed
 streaming child under `_openivm-streaming-children-v1` in the parent's Delta
@@ -411,6 +434,12 @@ directory. Keep these files with the table, outside the local state tree.
 Before a destructive cascade, OpenIVM checks each visited parent's markers
 against the recovered graph. A valid but older snapshot can omit a child
 entirely, even when the parent record is intact.
+
+Before a streaming DROP or a materialized DROP with streaming dependents,
+OpenIVM synchronously publishes the dependency graph. It removes each
+child's exact parent markers before retiring the local edges. A retry can
+reconcile a restored edge after its marker was removed only for a verified,
+archived child. Unexplained markers still prevent the cascade.
 
 If the graph is incomplete, restore a current snapshot or resubmit the
 missing declarations in source order before retrying. Resuming a legacy

@@ -15052,6 +15052,11 @@ case class RefreshMaterializedViewCommand(
 
 private[spark] object MaterializedViewLifecycle extends org.apache.spark.internal.Logging {
 
+  def viewDeltaDirectory(spark: SparkSession, storedName: TableIdentifier): Path = {
+    val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
+    new Path(s"$warehouse/_ivm/view_deltas/${MvCommandHelper.viewDeltaNamespace(storedName)}")
+  }
+
   /** Whether the live relation and storage an MV registration names are still the objects
     * OpenIVM created.
     *
@@ -15332,9 +15337,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       )
     )
 
-    val warehouse       = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
-    val safeMvName      = viewDeltaNamespace(meta.name)
-    val viewDeltaNsPath = new Path(s"$warehouse/_ivm/view_deltas/$safeMvName")
+    val viewDeltaNsPath = viewDeltaDirectory(spark, meta.name)
     try {
       val vdFs             = viewDeltaNsPath.getFileSystem(spark.sessionState.newHadoopConf())
       val namespaceExisted = vdFs.exists(viewDeltaNsPath)

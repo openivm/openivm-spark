@@ -29,9 +29,13 @@ commit publication.
 checking for a local catalog. With `spark.openivm.stateSync.async.enabled=false`
 or guarded SQL persistence, the target and reverse edges must be published
 before the native writer starts or resumes. If publication fails, retry the
-same declaration. DROP publishes the completed cascade; `DROP STREAMING TABLE
-IF EXISTS` retries a failed publication in the same driver. Asynchronous mode
-still queues backups and can lag behind committed streaming batches.
+same declaration. DROP synchronously publishes the graph before removing a
+streaming target, even in asynchronous mode, then publishes the completed
+cascade under the configured policy. `DROP STREAMING TABLE IF EXISTS` retries
+a failed publication in the same driver. After restore, retry the original
+DROP with the same warehouse and checkpoint archive. OpenIVM reconciles
+already removed children only when their archived generations match the
+restored edges. Asynchronous backups can still lag committed streaming batches.
 
 Packing samples full 64 KiB blocks as it reads them. When a sample saves less
 than 2%, the writer uses level-zero DEFLATE for that block. This keeps ZIP CRC

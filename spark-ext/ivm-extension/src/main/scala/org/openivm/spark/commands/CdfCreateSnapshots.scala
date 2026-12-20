@@ -311,28 +311,35 @@ private[spark] object CdfCreateSnapshots {
       }
     }
 
+  private[commands] def decode(encoded: String): Seq[Recorded] =
+    recordsFor(encoded).map { node =>
+      require(
+        node.isObject && node.hasNonNull("source") && node.get("source").isTextual &&
+          node.hasNonNull("path") && node.get("path").isTextual &&
+          node.hasNonNull("tableId") && node.get("tableId").isTextual &&
+          node.hasNonNull("version") && node.get("version").isIntegralNumber && node.get("version").canConvertToLong &&
+          node.hasNonNull("tracked") && node.get("tracked").isBoolean,
+        "invalid CREATE source identity"
+      )
+      Recorded(
+        node.get("source").asText(),
+        node.get("path").asText(),
+        node.get("tableId").asText(),
+        node.get("version").asLong(),
+        node.get("tracked").asBoolean()
+      )
+    }
+
   def verifyRecovered(spark: SparkSession, properties: Map[String, String], sourceNames: Seq[String]): Unit =
     properties.get(Property).foreach { encoded =>
-      val names = recordsFor(encoded).map { node =>
-        require(
-          node.isObject && node.hasNonNull("source") && node.get("source").isTextual &&
-            node.hasNonNull("path") && node.get("path").isTextual &&
-            node.hasNonNull("tableId") && node.get("tableId").isTextual &&
-            node
-              .hasNonNull("version") && node.get("version").isIntegralNumber && node.get("version").canConvertToLong &&
-            node.hasNonNull("tracked") && node.get("tracked").isBoolean,
-          "invalid CREATE source identity"
-        )
-        val name    = node.get("source").asText()
-        val version = node.get("version").asLong()
-        val tracked = node.get("tracked").asBoolean()
+      val names = decode(encoded).map { case Recorded(name, dataPath, tableId, version, tracked) =>
         val log = DeltaTableVersion.deltaLogOption(spark, name).getOrElse {
           throw new IllegalStateException(s"Recovered CREATE source '$name' no longer resolves to a Delta table")
         }
         val snapshot = log.update()
         require(
-          path(log.dataPath.toString) == path(node.get("path").asText()) &&
-            snapshot.metadata.id == node.get("tableId").asText() && version >= 0L && snapshot.version >= version &&
+          path(log.dataPath.toString) == path(dataPath) &&
+            snapshot.metadata.id == tableId && version >= 0L && snapshot.version >= version &&
             (!tracked || properties
               .get(s"${MvMetadata.WatermarkKeyPrefix}$name")
               .contains(ChangeWatermark.DeltaVersion(version).encode)),

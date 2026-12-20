@@ -78,11 +78,57 @@ class StreamingDependencyRecoverySpec extends IvmParitySpecBase("streaming-depen
     assertMvCorrect("sdr_first_child", "SELECT 1 AS id")
 
     val drop = "DROP STREAMING TABLE IF EXISTS sdr_first_child"
-    failPublication(drop)
+    failPublication(drop, onCommit = 2)
+    spark.catalog.tableExists("sdr_first_child") shouldBe false
     sql(drop).collect()
     restore()
     StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
     sql("DROP STREAMING TABLE sdr_first_parent").collect()
+  }
+
+  it("retires only archived children when the last published snapshot predates a completed DROP") {
+    sql("CREATE TABLE sdr_publish_source USING DELTA AS SELECT 1 AS id")
+    runStream("CREATE STREAMING TABLE sdr_publish_parent AS SELECT id FROM STREAM sdr_publish_source")
+    runStream("CREATE STREAMING TABLE sdr_publish_child AS SELECT id FROM STREAM sdr_publish_parent")
+    val parent = target("sdr_publish_parent")
+    val child  = target("sdr_publish_child")
+    failPublication("DROP STREAMING TABLE sdr_publish_child", onCommit = 2)
+    spark.catalog.tableExists("sdr_publish_child") shouldBe false
+    restore()
+    StreamingDependencyCatalog.directChildren(spark, parent.identity).map(_.deltaTableId) shouldBe Seq(
+      child.deltaTableId
+    )
+    assertMvCorrect("sdr_publish_parent", "SELECT 1 AS id")
+    sql("DROP STREAMING TABLE sdr_publish_parent").collect()
+    restore()
+    StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
+    StreamingDependencyCatalog.lookup(spark, parent.identity) shouldBe empty
+  }
+
+  it("replays a restored mixed cascade without a second checkpoint or materialized archive") {
+    sql("CREATE TABLE sdr_mixed_source USING DELTA AS SELECT 1 AS id")
+    runStream("CREATE STREAMING TABLE sdr_mixed_parent AS SELECT id FROM STREAM sdr_mixed_source")
+    sql("CREATE MATERIALIZED VIEW sdr_mixed_mv AS SELECT id FROM sdr_mixed_parent").collect()
+    runStream("CREATE STREAMING TABLE sdr_mixed_child AS SELECT id FROM STREAM sdr_mixed_mv")
+    val parent = target("sdr_mixed_parent")
+    val child  = target("sdr_mixed_child")
+    val names  = Seq("sdr_mixed_parent", "sdr_mixed_mv", "sdr_mixed_child")
+    def archives = names.map { name =>
+      val dir = new File(warehouseDir, s"archive/spark_catalog/default/$name")
+      dir.list().filter(_.startsWith("_openivm-checkpoint-")).toSet
+    }
+    val drop = "DROP STREAMING TABLE IF EXISTS sdr_mixed_parent"
+    failPublication(drop, onCommit = 2)
+    names.foreach(name => spark.catalog.tableExists(name) shouldBe false)
+    val moved = archives
+    moved.foreach(_ should have size 1)
+    restore()
+    StreamingDependencyCatalog.lookup(spark, child.identity) should not be empty
+    sql(drop).head().getAs[String]("status") shouldBe "dropped"
+    archives shouldBe moved
+    restore()
+    StreamingDependencyCatalog.lookup(spark, parent.identity) shouldBe empty
+    StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
   }
 
   it("refuses an older parent-only archive after an async child commit, then cascades after repair") {
