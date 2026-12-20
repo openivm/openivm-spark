@@ -960,14 +960,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val right = d.terms.indices.filter(i => d.terms(i).references.subsetOf(j.right.outputSet))
             // Restricting a nullable side first is safe only when the domain cannot
             // admit a null-extended row. Retain every residual ON predicate.
+            def lookupFirst(domain: Domain): LogicalPlan = {
+              val r = share(read(j.right, domain.subset(right), old))
+              val keys =
+                Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = domain.sharedBy(pair.right))
+              domain.restrict(j.copy(left = read(j.left, keys, old), right = r))
+            }
+            lazy val absentLookup =
+              if (j.joinType == LeftOuter && left.isEmpty && right.nonEmpty && j.exists(_.isInstanceOf[Window]))
+                withoutMissing(j, d, right)
+              else None
             if (
               right.nonEmpty && !(left.nonEmpty && calendar(j.right)) && (j.joinType == Inner || right
                 .exists(i => d.nonNull(i) && d.terms(i).isInstanceOf[Attribute]))
-            ) {
-              val r    = share(read(j.right, d.subset(right), old))
-              val keys = Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
-              d.restrict(j.copy(left = read(j.left, keys, old), right = r))
-            } else if (left.isEmpty && !j.exists(_.isInstanceOf[Window])) {
+            ) lookupFirst(d)
+            else if (absentLookup.nonEmpty) lookupFirst(absentLookup.get)
+            else if (left.isEmpty && !j.exists(_.isInstanceOf[Window])) {
               // Every domain term reads the nullable side, so neither input can be cut
               // first without losing null-extended rows. Read the whole join at the cut
               // and keep the complete partitions of the affected keys (null-safe).
@@ -997,6 +1005,29 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             }
           case _ => throw new Unproven(s"Untracked window input: ${node.nodeName}")
         }
+    }
+
+    // A null-extended row evaluates each lookup term as if the lookup were absent,
+    // for example COALESCE(lookup.x, 'UNKNOWN'). If no affected key equals those
+    // values, no such row can reach the domain and the lookup can be cut first.
+    private def withoutMissing(j: Join, d: Domain, right: Seq[Int]): Option[Domain] = {
+      val absent = right.map { i =>
+        i -> d.terms(i).transformUp {
+          case a: Attribute if j.right.outputSet.contains(a) => Literal.create(null, a.dataType)
+        }
+      }
+      if (!absent.forall { case (_, e) => e.foldable && e.deterministic }) None
+      else {
+        val keys = share(d.keys)
+        val hit = absent
+          .map { case (i, e) =>
+            val value = Literal.create(e.eval(), e.dataType)
+            if (d.nonNull(i)) EqualTo(keys.output(i), value): Expression
+            else EqualNullSafe(keys.output(i), value): Expression
+          }
+          .reduce(And(_, _))
+        if (keys.maxRows.contains(0L) || rows(Filter(hit, keys)).isEmpty) Some(d.copy(keys = keys)) else None
+      }
     }
 
     def scoped(target: StructType, leading: Option[String]): (DataFrame, DataFrame) = {
