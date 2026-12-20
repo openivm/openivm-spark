@@ -18,6 +18,13 @@ npx --no-install nx run devcontainer:exec -- specular setup --check
 npx --no-install nx run devcontainer:exec -- bash
 ```
 
+> **`specular: command not found` after upgrading?** `devcontainer:up` can
+> reuse a container built from the old image. First save any container-only
+> work, including `~/.specular/runs`, outside the container. In VS Code, use
+> **Dev Containers: Rebuild Container**. For headless use, run
+> `npx --no-install nx run devcontainer:down` on the host, then repeat the
+> `devcontainer:up` and `setup --check` commands above.
+
 Run the remaining commands in that **container** shell. The image runs
 `specular setup --tools-only` as `vscode` at build time. Keep the default
 `~/.specular` visible; changing `SPECULAR_HOME` or mounting over it hides the
