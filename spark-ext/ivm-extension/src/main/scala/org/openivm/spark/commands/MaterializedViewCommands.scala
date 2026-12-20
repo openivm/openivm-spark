@@ -1824,20 +1824,23 @@ private[commands] object MvCommandHelper {
     if (paths.forall(_.isDefined)) Some(paths.flatten.toSet) else None
   }
 
-  /** The Delta path of each relation `plan` reads; `None` for a V2 relation that is not a Delta table. */
-  private def relationDeltaPaths(plan: LogicalPlan): Seq[Option[String]] = {
+  private def relationDeltaPaths(plan: LogicalPlan): Seq[Option[String]] =
+    relationDeltaLogs(plan).map(_.map(log => normalizeDeltaPath(log.dataPath)))
+
+  /** Keep the physical log, including path-only reads, aliases and nested subqueries. Unknown V2 leaves are not empty. */
+  private[commands] def relationDeltaLogs(plan: LogicalPlan): Seq[Option[DeltaLog]] = {
     val local = plan match {
       case relation: LogicalRelation =>
-        DeltaTableVersion.deltaLogFromPlan(relation).map(log => Some(normalizeDeltaPath(log.dataPath))).toSeq
+        DeltaTableVersion.deltaLogFromPlan(relation).map(Some(_)).toSeq
       case relation: DataSourceV2Relation =>
         relation.table match {
-          case delta: DeltaTableV2 => Seq(Some(normalizeDeltaPath(delta.deltaLog.dataPath)))
+          case delta: DeltaTableV2 => Seq(Some(delta.deltaLog))
           case _                   => Seq(None)
         }
       case _ => Seq.empty
     }
     val subqueries = plan.expressions.flatMap(_.collect { case s: SubqueryExpression => s.plan })
-    local ++ (plan.children ++ subqueries).flatMap(relationDeltaPaths)
+    local ++ (plan.children ++ subqueries).flatMap(relationDeltaLogs)
   }
 
   /** Lock key of the Delta table at a normalized data path, which serializes commands that reach the same table
@@ -3478,7 +3481,13 @@ case class CreateMaterializedViewCommand(
       }
 
   private def createSourceLockKeys(spark: SparkSession, plan: LogicalPlan, sources: Seq[String]): Set[String] = {
-    val paths = MvCommandHelper.deltaPathLockKeys(spark, plan)
+    // Resolve twice: discovery takes each streaming writer's read lock, then admission rechecks under those locks.
+    val paths = MvCommandHelper.deltaPathLockKeys(spark, plan) ++
+      StreamingTableManager.streamingSourceLockKeys(
+        spark,
+        MvCommandHelper.relationDeltaLogs(plan),
+        MvCommandHelper.sqlIdent(name)
+      )
     if (
       sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full && ChangePropagationFactory
         .forSession(spark)
@@ -15076,6 +15085,15 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
   def viewDeltaDirectory(spark: SparkSession, storedName: TableIdentifier): Path = {
     val warehouse = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
     new Path(s"$warehouse/_ivm/view_deltas/${MvCommandHelper.viewDeltaNamespace(storedName)}")
+  }
+
+  private[spark] def removed(spark: SparkSession, name: TableIdentifier, data: Path): Boolean = {
+    import MvCommandHelper._
+    def absent(path: Path): Boolean = !path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
+    MvCatalog.lookupStored(spark, name).isEmpty &&
+    Seq(name, MvCatalog.qualifiedName(spark, name)).distinct.forall { id =>
+      !spark.catalog.tableExists(sqlIdent(id)) && !spark.catalog.tableExists(sqlIdent(dataTableId(id)))
+    } && absent(data) && absent(viewDeltaDirectory(spark, name))
   }
 
   /** Whether the live relation and storage an MV registration names are still the objects

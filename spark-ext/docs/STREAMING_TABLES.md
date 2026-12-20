@@ -450,9 +450,23 @@ the dependents and perform a controlled migration instead.
 The cascade does not recreate descendants. After an upstream streaming rebuild,
 an orchestrator must resubmit all dropped streaming-table and materialized-view
 declarations in topological order so new checkpoints and definitions bind to
-the replacement source generation. An interrupted streaming rebuild resumes
-from its durable reset journal when the exact replacement declaration is
-retried.
+the replacement source generation.
+
+Retry an interrupted rebuild with the exact replacement declaration, including
+`onQueryChange=rebuild` and the **new** `LOCATION` if the table is moving.
+The reset journal binds the old generation and reserves a separate streaming
+table ID for the replacement. Its sibling file stays beside the old path;
+the warehouse index points back to it. A surviving copy can resume the same
+operation. Conflicting copies, an unverified path or a changed dependency
+generation stop recovery rather than authorizing cleanup.
+
+While the journal is pending, do not create new dependents. CREATE checks
+resolved streaming sources under the lifecycle locks, including Delta aliases
+and path reads. A retry can finish a journaled materialized child whose
+registration, relations and stored data are already gone. To abandon a rebuild
+of a still-owned table, use `DROP STREAMING TABLE`. If cleanup is interrupted,
+retry DROP before reusing the name; its receipt remains until the matching
+reset journal has been cleared.
 
 Recreate previously analyzed source DataFrames/Datasets after a destructive
 same-path rebuild. OpenIVM rejects a resolved Delta reader whose bound table

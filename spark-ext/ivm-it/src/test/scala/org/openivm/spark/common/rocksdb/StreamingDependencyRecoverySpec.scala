@@ -191,18 +191,21 @@ class StreamingDependencyRecoverySpec extends IvmParitySpecBase("streaming-depen
     sql("DROP STREAMING TABLE sdr_parent").collect()
   }
 
-  it("does not replay a reset plan that omits a child created after interruption") {
+  it("does not let a child created after interruption escape the reset plan") {
     sql("CREATE TABLE sdr_retry_source USING DELTA AS SELECT 1 AS id")
     runStream("CREATE STREAMING TABLE sdr_retry_parent AS SELECT id FROM STREAM sdr_retry_source")
     val parent = target("sdr_retry_parent")
     val rebuild = "CREATE STREAMING TABLE sdr_retry_parent OPTIONS ('onQueryChange'='rebuild') " +
       "AS SELECT id + 10 AS id FROM STREAM sdr_retry_source"
+    val child = "CREATE STREAMING TABLE sdr_retry_child AS SELECT id FROM STREAM sdr_retry_parent"
     failPublication(rebuild)
     StreamingTableMetadata.pendingResetIntent(spark, parent) should not be empty
-    runStream("CREATE STREAMING TABLE sdr_retry_child AS SELECT id FROM STREAM sdr_retry_parent")
-    intercept[AnalysisException](sql(rebuild).collect()).getMessage should include("Incomplete streaming dependencies")
+    intercept[AnalysisException](sql(child).collect()).getMessage should include("has a pending rebuild")
+    spark.catalog.tableExists("sdr_retry_child") shouldBe false
     target("sdr_retry_parent") shouldBe parent
-    assertMvCorrect("sdr_retry_child", "SELECT 1 AS id")
+    runStream(rebuild)
+    runStream(child)
+    assertMvCorrect("sdr_retry_child", "SELECT 11 AS id")
   }
 
   it("does not certify a legacy generation by resuming its writer") {

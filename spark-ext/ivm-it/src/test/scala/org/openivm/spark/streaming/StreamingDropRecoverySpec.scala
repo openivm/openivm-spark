@@ -221,6 +221,38 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
     }
 
   if (sync)
+    it("retries a cascading DROP handback after the parent marker is retired but reset clearing fails") {
+      val p = s"${prefix}_handback"
+      val c = s"${p}_c"
+      root(p).stop()
+      start(c, p).stop()
+      val parent = target(p)
+      val old    = target(c)
+      val record = StreamingDependencyCatalog.lookup(spark, old.identity).get
+      sql(s"CREATE MATERIALIZED VIEW ${c}_mv AS SELECT id FROM $c").collect()
+      StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => throw new IllegalStateException("cut rebuild"))
+      try
+        intercept[IllegalStateException] {
+          sql(s"CREATE STREAMING TABLE $c OPTIONS ('onQueryChange'='rebuild') AS SELECT id + 1 AS id FROM STREAM $p")
+            .collect()
+        }.getMessage should include("cut rebuild")
+      finally StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())
+
+      val index = StreamingTableMetadata.resetIndexPath(spark, old.identity)
+      interrupt(p)(_ == index.toUri.getPath)
+      val markers = new Path(parent.dataPath, "_openivm-streaming-children-v1")
+      val fs      = markers.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.listStatus(markers).exists(_.getPath.getName.startsWith("child-")) shouldBe false
+      fs.exists(index) shouldBe true
+      StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe Seq(record)
+      assertMvCorrect(p, "SELECT 1 AS id")
+      drop(p) shouldBe "dropped"
+      fs.exists(index) shouldBe false
+      gone(old)
+      gone(parent)
+    }
+
+  if (sync)
     it("resumes after the marker is retired but the DROP receipt could not be removed") {
       val p = s"${prefix}_receipt"
       val c = s"${p}_c"

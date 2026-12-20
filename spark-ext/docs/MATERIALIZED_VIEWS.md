@@ -304,7 +304,11 @@ when OpenIVM does not own the view's catalog registration, or when
 sources resolve to the view's Delta table, under any name, waits for a running
 redefinition and fails if that redefinition retired the table, and a
 redefinition waits for such a `CREATE` to finish. A source that is a non-Delta
-V2 table counts as reading every materialized view's Delta table.
+V2 table counts as reading every materialized view's Delta table. CREATE
+also takes read locks for all known streaming targets in this case. It checks
+their reset journals and pending DROP receipts again under lock, including
+operations that outlive a catalog entry. A mixed query still checks each
+resolved Delta source by physical identity, even through an alias or path.
 
 ## Supported RefreshTypes
 

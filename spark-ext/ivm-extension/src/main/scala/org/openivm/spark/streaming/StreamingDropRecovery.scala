@@ -27,10 +27,11 @@ private[streaming] object StreamingDropRecovery {
       registered: Boolean,
       archived: Option[Path],
       archiveRoot: String,
-      retiring: Boolean
+      retiring: Boolean,
+      reset: Option[String]
   ) {
-    lazy val receipt: String = encode(record, archiveRoot, retiring)
-    lazy val binding: String = sha256(encode(record, archiveRoot, retiring = false))
+    lazy val receipt: String = encode(record, archiveRoot, retiring, reset)
+    lazy val binding: String = sha256(encode(record, archiveRoot, retiring = false, reset = reset))
     val data: Path           = new Path(target.dataPath)
     def parked: Path         = new Path(data.getParent, s"_openivm-streaming-retire-$binding")
   }
@@ -47,11 +48,17 @@ private[streaming] object StreamingDropRecovery {
       invalid(s"A streaming DROP for '$identity' is pending; retry DROP STREAMING TABLE before CREATE")
   }
 
-  private def encode(record: StreamingDependencyTarget, archiveRoot: String, retiring: Boolean): String = {
+  private def encode(
+      record: StreamingDependencyTarget,
+      archiveRoot: String,
+      retiring: Boolean,
+      reset: Option[String]
+  ): String = {
     val root = json.createObjectNode()
     root.put("format", "openivm-streaming-drop-v1")
     root.put("retiring", retiring)
     root.put("archiveRoot", archiveRoot)
+    reset.foreach(root.put("resetBinding", _))
     root.set[JsonNode]("dependency", json.readTree(StreamingDependencyCatalog.targetJson(record)))
     root.toString
   }
@@ -64,7 +71,9 @@ private[streaming] object StreamingDropRecovery {
     value
   }
 
-  private def pending(spark: SparkSession, identity: String): Option[(StreamingDependencyTarget, Boolean)] = {
+  private final case class Pending(record: StreamingDependencyTarget, retiring: Boolean, reset: Option[String])
+
+  private def pending(spark: SparkSession, identity: String): Option[Pending] = {
     val path = pendingPath(spark, identity)
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(path)) None
@@ -73,9 +82,13 @@ private[streaming] object StreamingDropRecovery {
       val root     = parse(content, path)
       val record   = StreamingDependencyCatalog.parseTarget(root.path("dependency").toString, identity)
       val retiring = root.path("retiring").asBoolean()
-      if (record.identity != identity || content != encode(record, archiveRoot(spark), retiring))
+      val reset    = Option(root.get("resetBinding")).map(_.asText())
+      if (
+        record.identity != identity || reset.exists(!_.matches("[0-9a-f]{64}")) ||
+        content != encode(record, archiveRoot(spark), retiring, reset)
+      )
         invalid(s"Pending DROP for '$identity' does not match its original archive root or dependency metadata")
-      Some(record -> retiring)
+      Some(Pending(record, retiring, reset))
     }
   }
 
@@ -110,12 +123,16 @@ private[streaming] object StreamingDropRecovery {
     val saved      = pending(spark, identity)
     val local      = StreamingDependencyCatalog.lookup(spark, identity)
     val registered = catalogTableExists(spark, qualifiedNameParts(spark, name))
-    if (!registered && saved.isEmpty && local.isEmpty) return None
-    if (saved.exists(r => local.exists(_ != r._1)))
+    if (!registered && saved.isEmpty && local.isEmpty) {
+      if (pendingResetIntent(spark, identity).nonEmpty)
+        invalid(s"No verified DROP generation for ${quoteMultipart(name)}; resubmit the exact pending rebuild")
+      return None
+    }
+    if (saved.exists(r => local.exists(_ != r.record)))
       invalid(s"Streaming dependency generation changed during DROP of ${quoteMultipart(name)}")
     if (local.exists(r => !StreamingDependencyCatalog.isCurrent(spark, r)))
       invalid(s"Incomplete reverse dependencies for ${quoteMultipart(name)}")
-    val known  = saved.map(_._1).orElse(local)
+    val known  = saved.map(_.record).orElse(local)
     val target = known.map(targetOf(spark, _)).getOrElse(registeredTarget(spark, name))
     if (registered && registeredTarget(spark, target.name) != target)
       invalid(s"Streaming dependency metadata for ${target.sqlIdentifier} does not match its owned target generation")
@@ -163,7 +180,27 @@ private[streaming] object StreamingDropRecovery {
       )
     )
       invalid(s"Streaming DROP dependency metadata does not match the definition for ${target.sqlIdentifier}")
-    val drop = Drop(target, manifest, record, registered, archived, root, saved.exists(_._2))
+    val reset = pendingResetIntent(spark, target).map { intent =>
+      val original = intent.original(target) && intent.sourcePaths == manifest.sourcePaths.distinct.sorted &&
+        !intent.rebuildDecision.exists(_.previousFingerprint != manifest.definitionHash)
+      val replacement = intent.replacement(target) && intent.replacementDefinitionHash == manifest.definitionHash
+      if (!original && !replacement)
+        invalid(s"Reset journal does not belong to the DROP generation of ${target.sqlIdentifier}")
+      val binding = resetBinding(intent)
+      if (saved.exists(!_.reset.contains(binding)))
+        invalid(s"Reset journal changed during DROP of ${target.sqlIdentifier}")
+      binding
+    }
+    val drop = Drop(
+      target,
+      manifest,
+      record,
+      registered,
+      archived,
+      root,
+      saved.exists(_.retiring),
+      saved.flatMap(_.reset).orElse(reset)
+    )
     StreamingDependencyWitness.checkParents(spark, record)
     assertSafeForDeletion(spark, target, manifest.sourcePaths)
     checkArchiveRoot(spark, Seq(drop.parked.toString), required = true)
@@ -342,6 +379,12 @@ private[streaming] object StreamingDropRecovery {
     StreamingTableRegistry.forget(spark, StreamingTableRegistry.targetKey(target))
     RetainedDeltaRows.retire(spark, RetainedDeltaRows.streamOwner(target.identity))
     StreamingDependencyWitness.retire(spark, drop.record) {
+      // The ticket and exact reverse edges must outlive both deletes, even if only the index survives.
+      pendingResetIntent(spark, target).foreach { intent =>
+        if (!drop.reset.contains(resetBinding(intent)))
+          invalid(s"Reset journal changed during DROP of ${target.sqlIdentifier}")
+        clearResetIntent(spark, intent)
+      }
       if (!store.delete(ticket, false) || store.exists(ticket))
         invalid(s"Could not retire the DROP receipt for ${target.sqlIdentifier}")
     }
