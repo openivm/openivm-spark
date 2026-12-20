@@ -1333,34 +1333,53 @@ object OpenIvmStateSync {
     val remoteRoot = new Path(uri)
     val fs         = remoteRoot.getFileSystem(hconf)
     if (!fs.exists(remoteRoot)) {
+      OpenIvmStateBarrier.verifiedPublication(spark, None)
       log.info(s"openivm state-sync: no remote state at $uri, starting fresh")
       return
     }
 
-    val files = if (Files.notExists(local.toPath)) Seq.empty else listLocalFiles(local)
-    if (files.isEmpty) readSnapshot(fs, remoteRoot, local)(_ => true)
+    val committed  = latestCommit(fs, remoteRoot)
+    val generation = committed.map(_.root.getName)
+    val files      = if (Files.notExists(local.toPath)) Seq.empty else listLocalFiles(local)
+    if (files.isEmpty) readSnapshot(fs, remoteRoot, local, committed, localState = false)(_ => true)
     else {
-      // Use the committed snapshot itself as the inventory. Verify its digest as on cold
-      // restore, but don't expand the SSTs or mix any of its files into the live tree.
+      val live = files.iterator
+        .map(f => local.toPath.relativize(f.toPath).toString.replace(File.separatorChar, '/'))
+        .collect { case StoreFile(store, _) => store }
+        .toSet
+      // Check both inventories. A local-only store can be an unpublished addition or
+      // a registration deleted by a later generation; its native head distinguishes them.
       val stores = scala.collection.mutable.Set.empty[String]
       val proof  = Files.createTempDirectory(local.getParentFile.toPath, ".openivm-state-check-")
       try {
-        readSnapshot(fs, remoteRoot, proof.toFile) {
+        val hasBaseline = readSnapshot(fs, remoteRoot, proof.toFile, committed, localState = live.nonEmpty) {
           case StoreFile(store, name) =>
             stores += store
             name == "CURRENT" || name.startsWith("MANIFEST-")
           case _ => false
         }
-        stores.foreach { store =>
+        (live ++ stores).foreach { store =>
           OpenIvmSnapshotArchive.checkInterrupted()
-          OpenIvmRocksDB.verifyLocalStore(proof.resolve(store), local.toPath.resolve(store))
+          OpenIvmRocksDB.verifyLocalStore(
+            if (stores(store)) Some(proof.resolve(store)) else None,
+            local.toPath,
+            store,
+            generation,
+            hasBaseline
+          )
         }
       } finally deleteStagedTree(proof.toFile)
     }
+    OpenIvmStateBarrier.verifiedPublication(spark, generation)
   }
 
-  private def readSnapshot(fs: FileSystem, remoteRoot: Path, local: File)(include: String => Boolean): Unit = {
-    val committed    = latestCommit(fs, remoteRoot)
+  private def readSnapshot(
+      fs: FileSystem,
+      remoteRoot: Path,
+      local: File,
+      committed: Option[CommittedSnapshot],
+      localState: Boolean
+  )(include: String => Boolean): Boolean = {
     val snapshotRoot = committed.map(_.root).getOrElse(remoteRoot)
     committed.flatMap(_.archive).foreach { info =>
       val remote = new Path(snapshotRoot, "snapshot.zip")
@@ -1369,7 +1388,7 @@ object OpenIvmStateSync {
       restorePackedArchive(info, local, include)(archive =>
         fs.copyToLocalFile(false, remote, new Path(archive.getAbsolutePath), true)
       )
-      return
+      return true
     }
     Files.createDirectories(local.toPath)
     var restored = 0
@@ -1387,9 +1406,11 @@ object OpenIvmStateSync {
         restored += 1
       }
     }
-    if (restored == 0 && snapshotRoot == remoteRoot && fs.exists(new Path(remoteRoot, ".openivm-state-sync")))
+    val hasBaseline = committed.nonEmpty || restored > 0
+    if (!hasBaseline && !localState && fs.exists(new Path(remoteRoot, ".openivm-state-sync")))
       throw new java.io.IOException(s"openivm state-sync: no committed snapshot or legacy state at $remoteRoot")
     log.info(s"openivm state-sync: read snapshot with $restored files from $remoteRoot")
+    hasBaseline
   }
 
   private final case class CapturedState(databaseCount: Int, mutationGeneration: Option[Long])
@@ -1506,6 +1527,7 @@ object OpenIvmStateSync {
             )
           }
           capturedMutationGeneration = captured.mutationGeneration
+          OpenIvmStateBarrier.capturedPublication(spark, generation)
           trace.markCaptured(captured.databaseCount, captured.mutationGeneration)
         }
       } catch {
@@ -1602,6 +1624,7 @@ object OpenIvmStateSync {
       OpenIvmSnapshotArchive.checkInterrupted()
       if (!fs.rename(pendingCommit, committed))
         throw new java.io.IOException(s"openivm state-sync: cannot publish snapshot commit $committed")
+      OpenIvmStateBarrier.verifiedPublication(spark, Some(generation))
       trace.markPublished()
     }
     onCommitted()

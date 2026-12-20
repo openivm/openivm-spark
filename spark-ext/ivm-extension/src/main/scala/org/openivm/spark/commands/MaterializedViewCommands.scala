@@ -6590,6 +6590,7 @@ case class RefreshMaterializedViewCommand(
         case cdf: CdfChangePropagation =>
           if (resolvedCdf.nonEmpty)
             profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
+          var verifiedLookups = Set.empty[String]
           val (pending, lagging) = cdf.collectChangesAt(
             spark,
             viewNameStr,
@@ -6599,9 +6600,28 @@ case class RefreshMaterializedViewCommand(
             (source, snapshot) => {
               if (collectUnion) unionLogs += source    -> snapshot.deltaLog
               if (collectJoin) joinSnapshots += source -> snapshot
+              // ADVANCE applies only pinned deltas. A quiet live input must still be the
+              // table at the consumed cut, not a replacement with restarted versions.
+              if (
+                preparedSourceAdvance.nonEmpty && watermarksBySource.get(source).contains(snapshot.version) &&
+                CdfCreateSnapshots.trackedAtCreate(
+                  meta.properties,
+                  source,
+                  snapshot.deltaLog.dataPath.toString,
+                  snapshot.metadata.id,
+                  snapshot.version
+                )
+              ) verifiedLookups += source
             },
             requireCommittedCut = requireCommittedCut
           )
+          if (preparedSourceAdvance.nonEmpty)
+            changeFeedSources.find(s => !verifiedLookups.contains(s)).foreach { source =>
+              throw new IllegalStateException(
+                s"Cannot advance source versions for ${sqlIdent(name)}: unpinned source $source changed or " +
+                  "cannot be verified; run REFRESH MATERIALIZED VIEW first"
+              )
+            }
           // A consumed batch publishes its own end. Never overwrite it with an older repair.
           if (lagging.nonEmpty) quietCdfRepair = lagging -- pending.map(_.baseTable)
           pending

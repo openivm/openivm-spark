@@ -230,6 +230,11 @@ and internal MV writes are not reset proofs. Missing history or required
 files, ambiguous resets, identity or incompatible schema changes, unsupported
 plans and unproved state lag fail instead of advancing the cursor.
 
+On retry, only the exact committed target transaction can publish a prepared
+input cut. If only target maintenance ran, refresh collects again from the
+committed input history, even if a previous retry already discarded some
+unwritten segments.
+
 ### Opt-in STRICT correctness repair
 
 This legacy option does not apply to relation-local subscriptions. For
@@ -491,7 +496,9 @@ sources. It never resolves "latest": each supplied Delta version is validated,
 the old/new snapshot delta is applied through the existing incremental program,
 and the query pins, pin telemetry, source watermarks, and MV version are
 published together only after the data apply succeeds. Repeating the same map is
-a no-op.
+a no-op. Before advancing a pin, refresh any changed unpinned CDF inputs.
+Their paths, table IDs and versions must still match the consumed cut, even
+when a replacement table has the same version as its predecessor.
 
 DML on a tracked base table (INSERT / DELETE / UPDATE / MERGE) is intercepted
 by `IvmDmlInterceptorRule`, which tees the change set to a per-base-table Delta
