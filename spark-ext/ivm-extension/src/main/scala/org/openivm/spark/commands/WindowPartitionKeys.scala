@@ -47,6 +47,7 @@ import org.apache.spark.sql.types.{
 }
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
+import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.optimizer.PrefixRangeMin
 
 import scala.collection.mutable
@@ -968,7 +969,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
     }
 
-    def scoped(target: StructType, leading: Option[String]): (DataFrame, DataFrame) = {
+    private def ownerKeys(leading: Option[String]): (Seq[Attribute], LogicalPlan) = {
       validate(root, root.outputSet)
       val candidates = root.output.filter(a => leading.forall(_ == a.name) && CdfNetChangeGrouping.lossless(a.dataType))
       val localKeys  = candidates.filter(owner(root, _, allowPeer = false))
@@ -976,12 +977,85 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       prove(fields.nonEmpty, "No stored window owner")
       val affectedKeys =
         affected(root, fields).getOrElse(throw new Unproven("No tracked window changes"))
-      val names   = fields.map(_.name)
-      val keys    = share(rows(affectedKeys).toDF(names: _*).distinct().queryExecution.analyzed)
-      val current = rows(read(root, Domain(fields, keys), old = false))
+      fields -> share(rows(affectedKeys).toDF(fields.map(_.name): _*).distinct().queryExecution.analyzed)
+    }
+
+    def lookupKeys(): DataFrame = {
+      prove(rowLocalPrefix(root), "Cannot trace staged changes through a non-local lookup")
+      rows(ownerKeys(Some("openivm_left_key"))._2)
+    }
+
+    def scoped(target: StructType, leading: Option[String]): (DataFrame, DataFrame) = {
+      val (fields, keys) = ownerKeys(leading)
+      val current        = rows(read(root, Domain(fields, keys), old = false))
       require(UnionRepairKeys.matches(rows(keys), current, target), "Window output schema changed")
       rows(keys) -> current
     }
+  }
+
+  // A match inside a joined lookup can move its enclosing owner even when
+  // the new lookup row matches no owner. Reconstruct the prior input only
+  // when tracing such a key needs both images, not for a left-deep probe.
+  def withStagedLookupKeys(
+      spark: SparkSession,
+      meta: MvMetadata,
+      schemas: Map[String, StructType],
+      active: Set[String],
+      pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
+      analyzed: LogicalPlan
+  )(apply: DataFrame => Unit): Unit = {
+    import org.apache.spark.sql.functions.col
+    import CdfChangePropagation.SignColumn
+    import DistinctPresence.quote
+
+    val query = InlineCTE(alwaysInline = true)(analyzed)
+    val cut   = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, pins, query)
+    val sourceOf = WindowRefreshSources
+      .resolve(spark, meta.sourceTables)
+      .getOrElse(throw new Unproven("Ambiguous staged lookup source"))
+    val key = query.output.filter(_.name == "openivm_left_key")
+    prove(
+      key.size == 1 && cut.sources.forall(_.tracked) && active.subsetOf(cut.versions.keySet) &&
+        !pins.exists(p => active(p.emitsResolved)) &&
+        SparkTimeTravelSql.resolvedVersionPins(pins).forall { case (s, v) => cut.versions.get(s).contains(v) },
+      "Incomplete staged lookup coverage"
+    )
+    val feeds = active.iterator.map { name =>
+      name -> spark.table(quote(StagingDeltaView.deltaViewName(name)))
+    }.toMap
+    // Regroup only the columns that determine the owner and its predicates.
+    // Unused input payloads need not be comparable (for example a MAP).
+    lazy val needed = RetainedProjection.derive(Project(key, query), sourceOf)
+    def previous(source: CdfCreateSnapshots.Source, changes: DataFrame): DataFrame = {
+      val projection = needed
+        .getOrElse(source.name, throw new Unproven("Missing lookup preimage"))
+        .copy(predicate = None)
+      val columns = projection.columns
+      prove(
+        columns.nonEmpty && projection
+          .schema(source.schema)
+          .fields
+          .forall(f => CdfNetChangeGrouping.supports(f.dataType)),
+        "Unsafe lookup preimage"
+      )
+      val raw     = CdfCreateSnapshots.readSnapshot(spark, source)
+      val names   = MvProjectionSource.outputNames(spark, source.name)
+      val current = MvProjectionSource.project(raw, source.schema, names = names)
+      val inverse = changes.select(
+        (columns.map(n => col(quote(n))) :+
+          (-col(SignColumn).cast("long")).as(SignColumn)): _*
+      )
+      projection.restore(NetProjection.replacement(projection.select(current), inverse), source.schema)
+    }
+    val prior = cut.withInputs(cut.sources.flatMap { source =>
+      feeds.get(source.name).map(changes => source.name -> (() => previous(source, changes)))
+    }.toMap)
+    val planner = new Planner(spark, query, cut, prior, feeds, RefreshTypeCode.SimpleProjection)
+    try {
+      val keys = planner.lookupKeys()
+      cut.verify(spark)
+      apply(keys)
+    } finally planner.release()
   }
 
   def containsText(dataType: DataType): Boolean = dataType match {
@@ -1023,6 +1097,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       locked: Map[String, CdfChangePropagation.ResolvedSource],
       batches: Map[String, CdfChangeBatch],
       feeds: Map[String, DataFrame],
+      layouts: Map[String, RefreshPolicyTransition.LayoutBatch],
       profile: RefreshProfile
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
     val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed))
@@ -1046,7 +1121,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .map(_.log)
         .orElse(DeltaTableVersion.deltaLogOption(spark, s.name))
         .getOrElse(throw new Unproven("Missing Delta window input"))
-      val prior = CdfCreateSnapshots.verifyChanges(log, s.tableId, start, end, allowMaintenance = true)
+      val layout = layouts.get(s.name).flatMap(_.projectedVersion).map { version =>
+        val names = MvProjectionSource.outputNames(spark, s.name)
+        CdfCreateSnapshots.ProjectedLayout(version, s.schema.fieldNames.toSeq.map(names.physical))
+      }
+      val prior = CdfCreateSnapshots.verifyChanges(log, s.tableId, start, end, allowMaintenance = true, layout = layout)
       s.name -> (prior, end)
     }.toMap
     val cut    = capture.atVersions(starts.map { case (s, (_, end)) => s -> end })
@@ -1076,7 +1155,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val signed = cut.sources.flatMap { source =>
       batches.get(source.name).map { batch =>
         val rows =
-          if (containsText(source.schema)) ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
+          // A layout transition has a signed public snapshot diff, not a usable physical CDF.
+          if (containsText(source.schema) && !layouts.contains(source.name))
+            ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
           else feeds(source.name)
         source.name -> rows
       }

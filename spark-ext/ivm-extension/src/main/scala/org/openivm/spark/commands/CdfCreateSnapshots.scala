@@ -221,6 +221,8 @@ private[spark] object CdfCreateSnapshots {
     }
   }
 
+  final case class ProjectedLayout(version: Long, columns: Seq[String])
+
   // CDF can resolve its columns against a later schema. Endpoint schemas
   // alone cannot prove there was no intervening rename or column remap.
   // Only the contiguous maintenance prefix is interchangeable with the
@@ -230,11 +232,23 @@ private[spark] object CdfCreateSnapshots {
       id: String,
       start: Long,
       end: Long,
-      allowMaintenance: Boolean = false
+      allowMaintenance: Boolean = false,
+      layout: Option[ProjectedLayout] = None
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
     val base = log.getSnapshotAt(start)
     require(base.version == start && base.metadata.id == id && start <= end)
+    // The registered public diff can cross a policy commit that changes
+    // hidden columns, but not the backing identity or a public field binding.
+    def projectedChange(v: Long, next: Metadata): Boolean = layout.exists { change =>
+      val prior = base.metadata
+      change.version == v && prior.id == next.id && prior.format == next.format &&
+      prior.partitionColumns == next.partitionColumns && prior.configuration == next.configuration &&
+      change.columns.nonEmpty && change.columns.forall { name =>
+        val old = prior.schema.fields.filter(_.name.equalsIgnoreCase(name))
+        old.length == 1 && next.schema.fields.filter(_.name.equalsIgnoreCase(name)).sameElements(old)
+      }
+    }
     var equivalent = start
     if (end > start) {
       val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
@@ -244,8 +258,9 @@ private[spark] object CdfCreateSnapshots {
         val maintenance = allowMaintenance && DeltaSourceChanges.preservesSnapshot(base.metadata, actions)
         require(
           maintenance || !actions.exists {
-            case _: Metadata | _: Protocol => true
-            case _                         => false
+            case m: Metadata => !projectedChange(v, m)
+            case _: Protocol => true
+            case _           => false
           },
           s"Unverified Delta metadata or protocol change at version $v"
         )

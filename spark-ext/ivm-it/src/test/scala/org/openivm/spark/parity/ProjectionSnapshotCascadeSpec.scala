@@ -1,6 +1,14 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  RefreshProfileCatalog,
+  RefreshTypeCode,
+  StagingCatalog,
+  StagingDelta
+}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("projection-snapshot-cascade") {
@@ -93,6 +101,97 @@ abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("pro
 }
 
 class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios with InterceptMode {
+  private val strict = "REFRESH POLICY INCREMENTAL STRICT"
+
+  private def signedStage(child: String) = {
+    val meta   = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(child)).get
+    val stages = StagingCatalog.collectFor(spark, child, meta.sourceTables, meta.sourceWatermarks)
+    stages.map(_.opType) shouldBe Seq(StagingDelta.OpTypes.MvViewDelta)
+    spark.read.format("delta").load(stages.head.stagingPath)
+  }
+
+  Seq(false, true).foreach { pinned =>
+    it(s"preserves both signs of floating zero across first and last matches (pinned: $pinned)") {
+      val base   = s"psc_zero_${pinned}_fact"
+      val labels = s"psc_zero_${pinned}_labels"
+      val view   = s"psc_zero_${pinned}_view"
+      val copy   = s"psc_zero_${pinned}_copy"
+      sql(s"CREATE TABLE $base (id INT, rev INT) USING DELTA")
+      sql(s"CREATE TABLE $labels (id INT, rev INT, tag STRING) USING DELTA")
+      sql(s"INSERT INTO $base VALUES (1,1),(1,1),(2,1)")
+      sql(s"INSERT INTO $labels VALUES (2,2,'2.5')")
+      val source = if (pinned) s"$base VERSION AS OF ${DeltaTableVersion.requireLatest(spark, base)}" else base
+      val body = s"""SELECT f.id, CAST(COALESCE(d.tag,'0.0') AS DOUBLE) AS amount,
+                    |       CAST(COALESCE(d.tag,'0.0') AS FLOAT) AS weight
+                    |FROM $source f LEFT JOIN $labels d ON f.id=d.id AND f.rev<d.rev""".stripMargin
+      val visible = "id, CAST(amount AS STRING) AS amt, CAST(weight AS STRING) AS wt"
+      sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+      sql(s"CREATE MATERIALIZED VIEW $copy $strict AS SELECT $visible FROM $view")
+
+      def check(removed: String, added: String): Unit = {
+        refreshMv(view)
+        val stage = signedStage(copy)
+        stage.columns.toSeq shouldBe Seq("id", "amount", "weight", "openivm_multiplicity")
+        val signs = stage.selectExpr("id", "CAST(amount AS STRING)", "CAST(weight AS STRING)", "openivm_multiplicity")
+        val expected = sql(
+          s"SELECT * FROM VALUES (1,'$removed','$removed',-1),(1,'$removed','$removed',-1)," +
+            s"(1,'$added','$added',1),(1,'$added','$added',1)"
+        )
+        signs.exceptAll(expected).count() shouldBe 0L
+        expected.exceptAll(signs).count() shouldBe 0L
+        refreshMv(copy)
+        assertMvCorrect(view, body)
+        assertMvCorrect(copy, s"SELECT $visible FROM ($body) p")
+      }
+
+      sql(s"INSERT INTO $labels VALUES (1,2,'-0.0')")
+      check("0.0", "-0.0")
+      sql(s"DELETE FROM $labels WHERE id=1")
+      check("-0.0", "0.0")
+    }
+
+    it(s"repairs an old bucket even when a joined lookup moves outside every current bucket (pinned: $pinned)") {
+      val buckets = s"psc_${pinned}_buckets"
+      val links   = s"psc_${pinned}_links"
+      val tags    = s"psc_${pinned}_tags"
+      val view    = s"psc_${pinned}_items"
+      val copy    = s"psc_${pinned}_items_copy"
+      sql(s"CREATE TABLE $buckets (code STRING) USING DELTA")
+      sql(s"CREATE TABLE $links (item INT, ref INT, active BOOLEAN) USING DELTA")
+      sql(s"CREATE TABLE $tags (ref INT, tag STRING, extra MAP<STRING,INT>) USING DELTA")
+      sql(s"INSERT INTO $buckets VALUES (NULL),(NULL),('next'),('stable')")
+      val source = if (pinned) s"$buckets VERSION AS OF ${DeltaTableVersion.requireLatest(spark, buckets)}" else buckets
+      if (pinned) sql(s"INSERT INTO $buckets VALUES ('outside'),('next')")
+      sql(s"INSERT INTO $links VALUES (1,10,true),(2,20,true),(3,30,true),(4,10,false)")
+      sql(s"INSERT INTO $tags VALUES (20,'next',NULL),(30,'stable',NULL)")
+      val body = s"""SELECT b.code, r.item FROM $source b LEFT JOIN (
+                    |  SELECT l.item, t.tag FROM $links l LEFT JOIN $tags t ON l.ref=t.ref
+                    |  WHERE l.active OR t.tag IS NULL
+                    |) r ON b.code <=> r.tag""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+      sql(s"INSERT INTO $tags VALUES (10,'outside',map('unused',1))")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+      sql(s"CREATE MATERIALIZED VIEW $copy $strict AS SELECT code,item FROM $view")
+      sql(s"DELETE FROM $tags WHERE ref=10")
+      refreshMv(view)
+      refreshMv(copy)
+      assertMvCorrect(view, body)
+      assertMvCorrect(copy, body)
+
+      sql(s"INSERT INTO $tags VALUES (10,'next',NULL),(10,'next',NULL)")
+      refreshMv(view)
+      val stage = signedStage(copy)
+      stage.columns.toSeq shouldBe Seq("code", "item", "openivm_multiplicity")
+      stage.where("code='stable'").count() shouldBe 0L
+      stage.where("openivm_multiplicity=-1").count() shouldBe 4L
+      stage.where("openivm_multiplicity=1").count() shouldBe 4L
+      refreshMv(copy)
+      assertMvCorrect(view, body)
+      assertMvCorrect(copy, body)
+    }
+  }
+
   it("cascades a live lookup's first and last matches across consecutive pinned refreshes") {
     sql("CREATE TABLE psc_pin_fact (id INT, code INT) USING DELTA")
     sql("CREATE TABLE psc_pin_labels (code INT, tag STRING) USING DELTA")
@@ -120,4 +219,45 @@ class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios w
   }
 }
 
-class ProjectionSnapshotCascadeCdfSpec extends ProjectionSnapshotCascadeScenarios with CdfMode
+class ProjectionSnapshotCascadeCdfSpec extends ProjectionSnapshotCascadeScenarios with CdfMode {
+  it("combines a public layout transition on either side with a live lookup change") {
+    sql("CREATE TABLE psc_roots (id INT) USING DELTA")
+    sql("CREATE TABLE psc_refs (id INT) USING DELTA")
+    sql("CREATE TABLE psc_names (id INT, name STRING) USING DELTA")
+    sql("INSERT INTO psc_roots VALUES (1),(1),(2),(4)")
+    sql("INSERT INTO psc_refs VALUES (1),(2),(3)")
+    sql("CREATE MATERIALIZED VIEW psc_items REFRESH POLICY FULL AS SELECT id FROM psc_roots")
+    val lookup = "SELECT r.id,n.name FROM psc_refs r LEFT JOIN psc_names n ON r.id=n.id"
+    sql(s"CREATE MATERIALIZED VIEW psc_lookup REFRESH POLICY FULL AS $lookup")
+    val body = "SELECT i.id,l.name FROM psc_items i LEFT JOIN psc_lookup l ON i.id=l.id"
+    val view = "psc_combined"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql("INSERT INTO psc_names VALUES (1,'first')")
+    sql("ALTER MATERIALIZED VIEW psc_lookup SET REFRESH POLICY INCREMENTAL")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+
+    sql("UPDATE psc_roots SET id=3 WHERE id=4")
+    sql("ALTER MATERIALIZED VIEW psc_items SET REFRESH POLICY INCREMENTAL")
+    sql("INSERT INTO psc_names VALUES (2,'second'),(3,'new')")
+    refreshMv("psc_lookup")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+    val version = mvDataVersion(view)
+    refreshMv(view)
+    mvDataVersion(view) shouldBe version
+  }
+
+  it("maintains the unlimited backing rows under a Top-K outer lookup on plain REFRESH") {
+    sql("CREATE TABLE psc_orders (id INT) USING DELTA")
+    sql("CREATE TABLE psc_tags (id INT, tag STRING) USING DELTA")
+    sql("INSERT INTO psc_orders VALUES (1),(2)")
+    val rows = "SELECT i.id AS item_id,t.tag FROM psc_orders i LEFT JOIN psc_tags t ON i.id=t.id"
+    val top  = s"$rows ORDER BY item_id LIMIT 1"
+    sql(s"CREATE MATERIALIZED VIEW psc_first REFRESH POLICY INCREMENTAL STRICT AS $top")
+    sql("INSERT INTO psc_tags VALUES (1,'first'),(2,'hidden')")
+    refreshMv("psc_first")
+    assertMvCorrect("psc_first", top)
+    assertMvCorrect("psc_first__ivm_data", rows)
+  }
+}
