@@ -923,6 +923,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val r    = share(read(j.right, d.subset(right), old))
               val keys = Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
               d.restrict(j.copy(left = read(j.left, keys, old), right = r))
+            } else if (
+              refreshType == RefreshTypeCode.SimpleProjection && d.sharedLookup && j.joinType == LeftOuter &&
+              left.isEmpty && right.size == d.terms.size &&
+              sourceRows(j.left, j.left.output) && sourceRows(j.right, j.right.output)
+            ) {
+              // A later lookup can match COALESCE on a null-extended row. Filtering the
+              // bridge first would both lose missing owners and invent false matches.
+              d.restrict(snapshot(j, old))
             } else {
               prove(left.nonEmpty, "Cannot restrict the preserved window input")
               val complete    = left.size == d.terms.size

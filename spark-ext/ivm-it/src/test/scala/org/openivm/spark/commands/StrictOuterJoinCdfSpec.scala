@@ -27,6 +27,12 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
   private def metadata(view: String) =
     MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
 
+  private def changesAfter(view: String, version: Long) = spark.read
+    .format("delta")
+    .option("readChangeFeed", "true")
+    .option("startingVersion", version + 1)
+    .load(mvDataLocation(view))
+
   it("accepts the Spark 4 map-key collation default but rejects a changed policy before consuming the lookup") {
     val key  = "spark.sql.collation.allowInMapKeys"
     val view = "sjo_collation"
@@ -69,12 +75,6 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     metadata(view).refreshType shouldBe RefreshTypeCode.SimpleProjection
     assertMvCorrect(view, body)
 
-    def changesAfter(version: Long) = spark.read
-      .format("delta")
-      .option("readChangeFeed", "true")
-      .option("startingVersion", version + 1)
-      .load(mvDataLocation(view))
-
     def check(withdrawn: Int, selected: Int): Unit = {
       val before = mvDataVersion(view)
       val row    = guarded(view)
@@ -87,7 +87,7 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
         .get
       scope.detail should endWith(s";selected_rows=$selected")
       mvDataVersion(view) shouldBe before + 1
-      val changes = changesAfter(before)
+      val changes = changesAfter(view, before)
       changes.where("k IS NULL OR t <> TIMESTAMP '2024-01-01'").count() shouldBe 0L
       changes.where("_change_type='delete'").count() shouldBe withdrawn.toLong
       changes.where("_change_type='insert'").count() shouldBe selected.toLong
@@ -116,7 +116,43 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     sql("INSERT INTO sjo_facts VALUES ('x','2024-01-02')")
     guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
     assertMvCorrect(view, body)
-    changesAfter(prior).select("_change_type").collect().toSeq.map(_.getString(0)) shouldBe Seq("insert")
+    changesAfter(view, prior).select("_change_type").collect().toSeq.map(_.getString(0)) shouldBe Seq("insert")
+  }
+
+  it("finds owners through both missing and null-valued assignments without selecting unrelated keys") {
+    val view = "sjo_assignees"
+    sql("CREATE TABLE sjo_issues (id INT, author STRING) USING DELTA")
+    sql("CREATE TABLE sjo_assignments (id INT, assignee STRING) USING DELTA")
+    sql("CREATE TABLE sjo_people (alias STRING, label STRING) USING DELTA")
+    sql("INSERT INTO sjo_issues VALUES (1,'a'),(1,'a'),(2,NULL),(3,NULL),(NULL,NULL)")
+    sql("INSERT INTO sjo_assignments VALUES (2,NULL),(3,'other'),(NULL,'other')")
+    sql("INSERT INTO sjo_people VALUES ('a','Author'),('other','Stable')")
+    val body = """SELECT i.id, p.label AS author, q.label AS assignee
+                 |FROM sjo_issues i LEFT JOIN sjo_assignments a ON i.id <=> a.id
+                 |LEFT JOIN sjo_people p ON LOWER(TRIM(i.author)) = p.alias
+                 |LEFT JOIN sjo_people q ON LOWER(TRIM(COALESCE(a.assignee, 'missing'))) = q.alias""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+
+    def check(selected: Int): Unit = {
+      val before = mvDataVersion(view)
+      val row    = guarded(view)
+      row.getAs[String]("outcome") shouldBe "incremental_executed"
+      row.getAs[String]("reason") shouldBe "left_join_affected_keys"
+      val scope = RefreshProfileCatalog
+        .scanAll(spark)
+        .find(s => s.refreshId == row.getAs[String]("refresh_id") && s.stepName == "left_join_execution_scope")
+        .get
+      scope.detail should endWith(s";changed_keys=2;selected_rows=$selected")
+      mvDataVersion(view) shouldBe before + 1
+      changesAfter(view, before).where("id IS NULL OR id = 3").count() shouldBe 0L
+      assertMvCorrect(view, body)
+      guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+    }
+
+    sql("INSERT INTO sjo_people VALUES ('missing','Default'),('missing','Default')")
+    check(6)
+    sql("DELETE FROM sjo_people WHERE alias = 'missing'")
+    check(3)
   }
 
   it("refuses an ahead lookup cursor and a feed gap even when strict overwrite repair is enabled") {
