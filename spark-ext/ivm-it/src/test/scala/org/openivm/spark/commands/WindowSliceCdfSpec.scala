@@ -1,6 +1,14 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.apache.spark.sql.catalyst.plans.logical.{Distinct, Sort}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  DeltaCommitClassifier,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  RefreshProfileCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode {
@@ -69,6 +77,15 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
     val wide = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
     wide.count(_.stepName == "window_slice_replace") shouldBe 1
     wide.exists(_.stepName == "slice_compact_writers") shouldBe false
+
+    sql("INSERT INTO slice_updates VALUES (CAST(X'80' AS STRING),6)")
+    refreshMv(view)
+    assertMvCorrect(view, q)
+    sql("UPDATE slice_updates SET id=CAST(X'EFBFBD' AS STRING) WHERE hex(id)='80'")
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true")) {
+      refreshMv(view)
+    }
+    assertMvCorrect(view, q)
   }
 
   it("restricts whole-target windows on either side of a full outer join to the coalesced partition") {
@@ -217,5 +234,147 @@ class WindowSliceCdfSpec extends IvmParitySpecBase("window-slice") with CdfMode 
       .load(mvDataLocation("request_labels"))
       .where("public_id='keep'")
       .count() shouldBe 0L
+  }
+
+  private def joinedRank(view: String, pinned: Boolean): String = {
+    sql(s"CREATE TABLE ${view}_facts(id INT, rev INT) USING DELTA")
+    sql(s"INSERT INTO ${view}_facts VALUES (1,1),(2,1)")
+    sql(s"CREATE TABLE ${view}_dim(id INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO ${view}_dim VALUES (1,'changed'),(2,'stable')")
+    val pin =
+      if (pinned) " VERSION AS OF " + sql(s"DESCRIBE HISTORY ${view}_dim").selectExpr("max(version)").head().getLong(0)
+      else ""
+    val query = s"""WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY rev DESC) rn FROM ${view}_facts
+      |), labels AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY label) rn FROM ${view}_dim$pin
+      |)
+      |SELECT COALESCE(r.id,d.id) AS id,r.rev,d.label FROM (SELECT * FROM ranked WHERE rn=1) r
+      |FULL JOIN (SELECT * FROM labels WHERE rn=1) d ON r.id=d.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    sql(s"INSERT INTO ${view}_facts VALUES (1,2)")
+    query
+  }
+
+  it("rejects a snapshot-pinned lookup without leaving a durable operation guard") {
+    val view = "slice_pin"
+    joinedRank(view, pinned = true)
+    val id      = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val version = mvDataVersion(view)
+    val before  = MvCatalog.lookup(spark, id).get.changeWatermarks
+    intercept[IllegalStateException](refreshMv(view)).getMessage should include("complete signed window input cut")
+    MvCommandHelper.hasPinnedOperationGuard(spark, id) shouldBe false
+    mvDataVersion(view) shouldBe version
+    MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe before
+  }
+
+  it("does not repair a lagging cursor on a same-version lookup replacement") {
+    val view  = "slice_rebound"
+    val query = joinedRank(view, pinned = false)
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    val id       = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    def metadata = MvCatalog.lookup(spark, id).get
+    val fact     = metadata.sourceTables.find(_.endsWith("slice_rebound_facts")).get
+    val dim      = "slice_rebound_dim"
+    val version  = DeltaCommitClassifier.latestVersion(spark, dim)
+    sql(s"DROP TABLE $dim")
+    sql(s"CREATE TABLE $dim(id INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO $dim VALUES (1,'replaced')")
+    DeltaCommitClassifier.latestVersion(spark, dim) shouldBe version
+    CdfWatermarkCatalog.put(spark, view, fact, DeltaCommitClassifier.latestVersion(spark, fact) - 1)
+    def state  = (metadata, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, metadata.sourceTables))
+    val before = state
+    intercept[IllegalStateException](refreshMv(view)).getMessage should include("INCREMENTAL STRICT")
+    state shouldBe before
+  }
+
+  private def tokenRanks(tokens: String, sizes: String): String =
+    s"""WITH tokens AS ($tokens),
+       |r AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY n ORDER BY rev DESC) rn FROM tokens),
+       |d AS (SELECT *,ROW_NUMBER() OVER(PARTITION BY n ORDER BY label) rn FROM $sizes)
+       |SELECT COALESCE(r.n,d.n) AS n,r.rev,d.label FROM (SELECT * FROM r WHERE rn=1) r
+       |FULL JOIN (SELECT * FROM d WHERE rn=1) d ON r.n=d.n""".stripMargin
+
+  it("filters both signed images before evaluating an ANSI partition key") {
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "true")) {
+      sql("CREATE TABLE slice_guarded(s STRING, rev INT, active BOOLEAN) USING DELTA")
+      sql("INSERT INTO slice_guarded VALUES ('1',1,true),('2',2,true)")
+      sql("CREATE TABLE slice_guard_labels(n INT, label STRING) USING DELTA")
+      sql("INSERT INTO slice_guard_labels VALUES (1,'first'),(2,'stable')")
+      val derived = "SELECT DISTINCT s,rev,active FROM slice_guarded ORDER BY rev"
+      val ranks = Seq("slice_guard_rank" -> "slice_guarded", "slice_guard_distinct" -> s"($derived) t").map {
+        case (view, input) =>
+          val query = tokenRanks(s"SELECT CAST(s AS INT) AS n,rev FROM $input WHERE active", "slice_guard_labels")
+          sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+          view -> query
+      }
+      val plan = sql(ranks.last._2).queryExecution.analyzed
+      plan.exists(_.isInstanceOf[Distinct]) shouldBe true
+      plan.exists(_.isInstanceOf[Sort]) shouldBe true
+      def check(): Unit = ranks.foreach { case (view, query) =>
+        refreshMv(view)
+        assertMvCorrect(view, query)
+      }
+      sql("INSERT INTO slice_guarded VALUES ('bad',4,false),('bad',4,false),('inactive',5,false)")
+      ranks.foreach { case (view, _) =>
+        val version = mvDataVersion(view)
+        refreshMv(view)
+        mvDataVersion(view) shouldBe version
+      }
+      sql("UPDATE slice_guarded SET s='1',active=true WHERE rev=4")
+      check()
+      sql("UPDATE slice_guarded SET s='bad',active=false WHERE rev=4")
+      check()
+    }
+  }
+
+  it("rejects a change to the meaning of a null size key before consuming the deletion") {
+    val setting = "spark.sql.legacy.sizeOfNull"
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.ansi.enabled" -> "false", setting -> "true")) {
+      sql("CREATE TABLE slice_tokens(s STRING, rev INT) USING DELTA")
+      sql("INSERT INTO slice_tokens VALUES (NULL,1),(NULL,2),('a,b',3)")
+      sql("CREATE TABLE slice_sizes(n INT, label STRING) USING DELTA")
+      sql("INSERT INTO slice_sizes VALUES (-1,'missing'),(2,'stable')")
+      val query = tokenRanks("SELECT size(split(s, ',')) AS n,rev FROM slice_tokens", "slice_sizes")
+      val view  = "slice_size_rank"
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+      sql("DELETE FROM slice_tokens WHERE rev=2")
+      val version = mvDataVersion(view)
+      MvCommandHelper.withSessionConf(spark, Map(setting -> "false")) {
+        intercept[WindowPartitionKeys.Unproven](refreshMv(view))
+      }
+      mvDataVersion(view) shouldBe version
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+  }
+
+  it("retains the compiler generation and cost hint when publishing a scoped window cut") {
+    restartSpark(
+      extraSparkConf ++ Map(
+        FeatureGate.CompileClassificationCacheEnabledKey -> "true",
+        FeatureGate.CostModelEnabledKey                  -> "true"
+      )
+    )
+    val view       = "slice_cache"
+    val query      = joinedRank(view, pinned = false)
+    val id         = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    def properties = MvCatalog.lookup(spark, id).get.properties
+    val generation = "_ivm_compile_cache_generation"
+    val initial    = properties(generation)
+    MvCatalog.updateProperties(spark, id, properties.updated(generation, "obsolete") - MvMetadata.LastCostModelHintKey)
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    properties(generation) shouldBe initial
+    properties.get(MvMetadata.LastCostModelHintKey) should not be empty
+    sql(s"INSERT INTO ${view}_facts VALUES (1,3)")
+    refreshMv(view)
+    assertMvCorrect(view, query)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith(view))
+    steps.count(_.stepName == WindowPartitionKeys.Step) shouldBe 2
+    steps.exists(s =>
+      s.stepName == "generate_refresh_sql.compile" && s.detail.contains("compile_cache_hit=true")
+    ) shouldBe true
   }
 }

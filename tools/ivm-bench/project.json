@@ -16,6 +16,18 @@
         "command": "python3 -m pip install --quiet --disable-pip-version-check --no-deps --require-hashes --only-binary=:all: --upgrade --target target/ivm-bench/python -r tools/ivm-bench/requirements.txt"
       }
     },
+    "test": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "dependsOn": ["install"],
+      "options": {
+        "command": "python3 -m unittest discover -s tools/ivm-bench/tests",
+        "env": {
+          "PYTHONPATH": "tools/ivm-bench:target/ivm-bench/python",
+          "PYTHONDONTWRITEBYTECODE": "1"
+        }
+      }
+    },
     "resolve": {
       "executor": "nx:run-commands",
       "cache": false,

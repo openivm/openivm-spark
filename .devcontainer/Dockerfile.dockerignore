@@ -1,5 +1,6 @@
 **
 !.devcontainer/
+!.devcontainer/requirements-specular.txt
 !.devcontainer/scripts/
 !.devcontainer/scripts/post-create.sh
 !package.json
