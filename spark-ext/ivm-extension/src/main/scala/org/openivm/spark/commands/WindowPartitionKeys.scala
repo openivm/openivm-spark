@@ -555,7 +555,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             // every candidate in both images, without assuming a digest is unique.
             if (firstOnly.get(w) == java.lang.Boolean.TRUE)
               both(w.child, w.partitionSpec, rankedPeers(w, _, allWinners = true))
-            else both(w.child, w.partitionSpec, identity)
+            else if (terms.forall(_.references.subsetOf(w.child.outputSet))) both(w.child, w.partitionSpec, identity)
+            // A key that includes the window's own result (DISTINCT over ROW_NUMBER) needs
+            // the replayed complete partitions ranked again, under the stable-peer checks.
+            else both(w, w.partitionSpec, identity)
           case j: Join if j.joinType == FullOuter =>
             val (left, right) = fullKeys(j, terms)
             union(affected(j.left, left), affected(j.right, right))
@@ -800,16 +803,29 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val numbered = calls.exists(_.windowFunction.isInstanceOf[RowNumber])
             val local    = d.terms.forall(partitionLocal(w, _, expandProject = true))
             val partial  = d.sharedLookup || !local
+            // A key over the window's own result cannot be probed below it. When the
+            // domain carries every partition term, those terms alone select complete
+            // partitions; otherwise probe with the key terms that exist below the window
+            // (a superset) and complete their groups. The restriction above still applies
+            // the whole key.
+            val byPartition = w.partitionSpec.map(p => d.terms.indexWhere(_.semanticEquals(p)))
+            val below       = d.terms.indices.filter(i => d.terms(i).references.subsetOf(w.child.outputSet))
+            val direct      = w.partitionSpec.nonEmpty && byPartition.forall(_ >= 0)
+            val scope =
+              if (local || below.size == d.terms.size || (!direct && below.isEmpty)) d
+              else if (direct) d.subset(byPartition)
+              else d.subset(below)
             val input =
               if (local) read(w.child, d, old)
-              else completeGroups(w.child, w.partitionSpec, d.copy(beforeRank = true), old)
+              else if ((scope ne d) && direct) read(w.child, scope, old)
+              else completeGroups(w.child, w.partitionSpec, scope.copy(beforeRank = true), old)
             def checkPeers(rows: LogicalPlan): LogicalPlan =
               if ((d.sharedLookup && numbered) || calls.exists(positionSensitive))
                 stableLookup(rows, peers, w.child.output, if (numbered) "ROW_NUMBER" else "window")
               else {
                 val stable = stableAggregates(rows, peers, calls, window = true)
-                if (numbered && !d.terms.forall(functionOf(_, peers)))
-                  unsplit(stable, d, peers, Literal(1), "ROW_NUMBER")
+                if (numbered && !scope.terms.forall(functionOf(_, peers)))
+                  unsplit(stable, scope, peers, Literal(1), "ROW_NUMBER")
                 else stable
               }
             // Only rank-one probes need to discard losers before checking.
@@ -864,6 +880,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val r    = share(read(j.right, d.subset(right), old))
               val keys = Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
               d.restrict(j.copy(left = read(j.left, keys, old), right = r))
+            } else if (left.isEmpty && !j.exists(_.isInstanceOf[Window])) {
+              // Every domain term reads the nullable side, so neither input can be cut
+              // first without losing null-extended rows. Read the whole join at the cut
+              // and keep the complete partitions of the affected keys (null-safe).
+              d.restrict(sharedSnapshot(j, old))
             } else {
               prove(left.nonEmpty, "Cannot restrict the preserved window input")
               val complete    = left.size == d.terms.size
