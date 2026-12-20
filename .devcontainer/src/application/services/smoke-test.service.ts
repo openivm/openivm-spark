@@ -90,6 +90,10 @@ export class SmokeTestService implements SmokeAutomation {
         script: `gh --version | head -n 1 | grep -F 'gh version ${ghVersion}'`,
       },
       {
+        name: 'Specular tools and TLC without an agent',
+        script: 'bash .devcontainer/scripts/validate-specular.sh',
+      },
+      {
         name: 'JDKs, sbt, and native OpenIVM artifacts',
         script: [
           'test "$JAVA_HOME" = /opt/java/jdk-17',
