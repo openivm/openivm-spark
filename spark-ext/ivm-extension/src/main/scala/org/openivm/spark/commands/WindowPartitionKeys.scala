@@ -1062,8 +1062,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val planner = new Planner(spark, query, cut, prior, feeds, RefreshTypeCode.SimpleProjection)
     try {
       val (keys, current) = planner.lookupRows(target)
+      // A temp view is lazy. Evaluate the full payload before the callback can guard or delete old rows.
+      val fresh = planner.stage(current, s"${planner.kind}_selected_rows")
       cut.verify(spark)
-      apply(keys, current)
+      apply(keys, fresh.rows)
     } finally planner.release()
   }
 

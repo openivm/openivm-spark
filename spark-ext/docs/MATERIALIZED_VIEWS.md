@@ -123,9 +123,12 @@ the native replacement, including when the view has no consumer. When
 the staged lookup cannot supply a signed result, Spark compares the old
 and new public rows for those keys. A pinned refresh uses the frozen input
 and rechecks its identity before publishing the public difference. The
-comparison distinguishes the two signs of floating-point zero. An unsafe
-lookup preimage or an unsupported public comparison (such as a `MAP` in
-the unstaged result) stops the repair before either target write.
+comparison distinguishes the two signs of floating-point zero. Spark
+materializes the affected replacement rows before acquiring a pin guard
+or deleting old rows. A projection error leaves the stored rows intact
+and the input changes pending for retry. An unsafe lookup preimage or an
+unsupported public comparison (such as a `MAP` in the unstaged result)
+stops the repair before either target write.
 
 Before choosing an intercept writer, Spark checks the SQL settings recorded
 at CREATE and matches the collected stages to the source snapshots, even
