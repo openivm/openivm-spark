@@ -55,6 +55,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private def settings(spark: SparkSession, ignoreBinaryStyle: Boolean): String =
     FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = ignoreBinaryStyle, ignorePartitionSizing = true)
 
+  // The physical initial load may include a binary helper that the public
+  // repair plan does not expose. The full digest is always sufficient.
+  def matchesSettings(spark: SparkSession, baseline: String, query: => LogicalPlan): Boolean =
+    baseline == settings(spark, ignoreBinaryStyle = false) ||
+      (baseline == settings(spark, ignoreBinaryStyle = true) && !FullSourceSnapshot.usesBinary(query))
+
   def baselineSettings(
       spark: SparkSession,
       refreshType: Int,
@@ -949,17 +955,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       feeds: Map[String, DataFrame],
       profile: RefreshProfile
   )(replace: (DataFrame, DataFrame, Boolean) => Unit): Unit = {
-    val query = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed))
+    val query   = WindowActiveKeys.decorrelateLookup(InlineCTE(alwaysInline = true)(analyzed))
+    val grouped = meta.refreshType == RefreshTypeCode.GroupRecompute
     // Preimages must reproduce the stored keys. A session can change the
     // meaning of deterministic expressions such as CAST(ts AS DATE) or size(NULL).
-    val baseline =
-      meta.properties.getOrElse(SettingsKey, throw new Unproven("Missing window SQL settings; recreate the view"))
+    val baseline = meta.properties.getOrElse(
+      SettingsKey, {
+        val kind = if (grouped) "grouped" else "window"
+        throw new Unproven(s"Missing $kind SQL settings; recreate the view")
+      }
+    )
     prove(baseline.startsWith(spark.version + ":"), "Spark version changed; recreate the view on this runtime")
-    // The physical initial load may include a binary helper that the public
-    // repair plan does not expose. The full digest is always sufficient.
     prove(
-      baseline == settings(spark, ignoreBinaryStyle = false) ||
-        (!FullSourceSnapshot.usesBinary(analyzed) && baseline == settings(spark, ignoreBinaryStyle = true)),
+      matchesSettings(spark, baseline, analyzed),
       "Restore the baseline spark.sql.* settings and defaults (including spark.sql.session.timeZone and " +
         "spark.sql.legacy.sizeOfNull) or recreate the view"
     )
@@ -1004,7 +1012,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         ) == head.version,
       "Window target changed"
     )
-    val grouped = meta.refreshType == RefreshTypeCode.GroupRecompute
     val ordinal = if (grouped) None else OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
     // A string can determine a partition or a reverse lookup even if the
     // stored owner is numeric. Keep its bytes intact in both change images.

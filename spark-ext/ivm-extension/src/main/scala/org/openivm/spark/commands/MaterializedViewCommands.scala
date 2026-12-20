@@ -6505,11 +6505,21 @@ case class RefreshMaterializedViewCommand(
         WindowPartitionKeys.joinedGroup(
           evidenceQuery.orElse(lockedDefinition).getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
         )
-      val requireCommittedCut = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
-        propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty &&
-        executionSnapshotPinsByQualified.isEmpty && (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup)
-      var quietCdfRepair = Map.empty[String, Long]
-      val unionLogs      = Map.newBuilder[String, DeltaLog]
+      val ordinaryCdfCut = propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy &&
+        preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty
+      val requireCommittedCut = ordinaryCdfCut && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+        (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup)
+      // A later STRICT promotion keeps the current rows and source versions.
+      val promotableGroupSettings =
+        if (
+          ordinaryCdfCut && meta.refreshType == RefreshTypeCode.GroupRecompute &&
+          meta.refreshPolicy != RefreshPolicy.IncrementalStrict
+        )
+          meta.properties.get(WindowPartitionKeys.SettingsKey)
+        else None
+      val recordCommittedCut = requireCommittedCut || promotableGroupSettings.nonEmpty
+      var quietCdfRepair     = Map.empty[String, Long]
+      val unionLogs          = Map.newBuilder[String, DeltaLog]
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
           if (distinctPresence && !forcedFull && propagation.requiresDmlInterception) {
@@ -6985,7 +6995,7 @@ case class RefreshMaterializedViewCommand(
                     Try(CdfNetChangeGrouping.windowColumns(spark, originalAnalyzed, meta.sourceTables.head))
                       .getOrElse(Map.empty[String, Set[String]])
                   else Map.empty[String, Set[String]]
-                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches, observed, strictWindow = requireCommittedCut)
+                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches, observed, strictWindow = recordCommittedCut)
               }
             }
             !hasNetChanges
@@ -6999,7 +7009,7 @@ case class RefreshMaterializedViewCommand(
         CdfChangePropagation.consumedVersions(changeBatches).map { case (s, v) => s -> ChangeWatermark.DeltaVersion(v) }
       )
       def publishSkippedCut(properties: Map[String, String]): Unit =
-        if (requireCommittedCut && consumedCut.nonEmpty)
+        if (recordCommittedCut && consumedCut.nonEmpty)
           MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
 
       if (noWriteOutcome.nonEmpty) {
@@ -7033,7 +7043,13 @@ case class RefreshMaterializedViewCommand(
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
 
       def finalizeRefresh(): Unit = {
-        val cleanupMeta = meta.copy(properties = refreshProperties)
+        // A partial refresh can leave groups from both sessions. Only a captured
+        // snapshot can establish a new baseline, not a later policy change.
+        val invalidateGroupSettings = !policyBaselineProperties.contains(WindowPartitionKeys.SettingsKey) &&
+          promotableGroupSettings.exists(saved => !WindowPartitionKeys.matchesSettings(spark, saved, originalAnalyzed))
+        val cleanupMeta = meta.copy(properties =
+          if (invalidateGroupSettings) refreshProperties - WindowPartitionKeys.SettingsKey else refreshProperties
+        )
         // The authoritative pinned-identity gate has already run at the boundary
         // immediately after the final source-consuming MV data mutation (before
         // any cascade/staging write), so by here identity is proven. Consume the
@@ -7061,7 +7077,10 @@ case class RefreshMaterializedViewCommand(
         groupedWindowStateUpdate.foreach { update =>
           profile.timeStep("window_grouped_state_commit", s"version=$dataVersion") { update.commit(dataVersion) }
         }
-        if (requireCommittedCut && dataVersion == cleanupMeta.lastVersion && policyBaselineProperties.isEmpty)
+        if (
+          policyBaselineProperties.isEmpty &&
+          (invalidateGroupSettings || (recordCommittedCut && dataVersion == cleanupMeta.lastVersion))
+        )
           policyBaselineProperties = consumedCut
         if (policyChange.nonEmpty)
           policyBaselineProperties += RefreshPolicyTransition.LayoutVersionKey -> dataVersion.toString
