@@ -925,11 +925,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               d.restrict(j.copy(left = read(j.left, keys, old), right = r))
             } else if (
               refreshType == RefreshTypeCode.SimpleProjection && d.sharedLookup && j.joinType == LeftOuter &&
-              left.isEmpty && right.size == d.terms.size &&
-              sourceRows(j.left, j.left.output) && sourceRows(j.right, j.right.output)
+              left.isEmpty && sourceRows(j.left, j.left.output) && sourceRows(j.right, j.right.output)
             ) {
-              // A later lookup can match COALESCE on a null-extended row. Filtering the
-              // bridge first would both lose missing owners and invent false matches.
+              // A lookup such as COALESCE(assignment, author) can use both inputs
+              // and match a null-extended row. Apply the whole domain after the join.
               d.restrict(snapshot(j, old))
             } else {
               prove(left.nonEmpty, "Cannot restrict the preserved window input")

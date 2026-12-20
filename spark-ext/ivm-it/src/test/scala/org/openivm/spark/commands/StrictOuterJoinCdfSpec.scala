@@ -155,6 +155,34 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     check(3)
   }
 
+  it("follows both images of an alias move through the assignee, author and missing fallbacks") {
+    val view = "sjo_mix_roles"
+    sql("CREATE TABLE sjo_mix_tickets (id INT, author STRING) USING DELTA")
+    sql("CREATE TABLE sjo_mix_links (id INT, assignee STRING) USING DELTA")
+    sql("CREATE TABLE sjo_mix_aliases (alias STRING, label STRING) USING DELTA")
+    sql("INSERT INTO sjo_mix_tickets VALUES (1,' Ann '),(1,' Ann '),(2,'Ann'),(3,'Ann'),(4,NULL),(5,NULL)")
+    sql("INSERT INTO sjo_mix_links VALUES (2,NULL),(3,'other'),(5,' ANN ')")
+    sql("INSERT INTO sjo_mix_aliases VALUES ('ann','Old'),('ann','Old'),('other','Stable')")
+    val body = """SELECT i.id, q.label AS assignee
+                 |FROM sjo_mix_tickets i LEFT JOIN sjo_mix_links a ON i.id <=> a.id
+                 |LEFT JOIN sjo_mix_aliases q
+                 |  ON LOWER(TRIM(COALESCE(a.assignee, i.author, 'missing'))) = q.alias""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    sql(s"CREATE MATERIALIZED VIEW sjo_mix_copy $strict AS SELECT id, assignee FROM $view")
+    val before = mvDataVersion(view)
+    sql("UPDATE sjo_mix_aliases SET alias='missing', label='New' WHERE alias='ann'")
+    guarded(view).getAs[String]("reason") shouldBe "left_join_affected_keys"
+    guarded("sjo_mix_copy").getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect(view, body)
+    assertMvCorrect("sjo_mix_copy", body)
+    val changes = changesAfter(view, before)
+    changes.where("id = 3").count() shouldBe 0L
+    changes.where("_change_type = 'delete'").count() shouldBe 9L
+    changes.where("_change_type = 'insert'").count() shouldBe 6L
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+    mvDataVersion(view) shouldBe before + 1
+  }
+
   it("refuses an ahead lookup cursor and a feed gap even when strict overwrite repair is enabled") {
     val view = "sjo_guard"
     sql("CREATE TABLE sjo_left (id INT) USING DELTA")
