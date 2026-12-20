@@ -77,6 +77,46 @@ class EmptyWindowInputsCdfSpec extends IvmParitySpecBase("empty-window-inputs") 
     }
   }
 
+  it("checks a shared singleton and its generated days even when the lookup feed is quiet") {
+    sql("CREATE TABLE param_events(owner STRING, d DATE) USING DELTA")
+    sql("INSERT INTO param_events VALUES ('east',DATE'2026-01-02')")
+    sql("CREATE TABLE param_dates(ref INT, d DATE) USING DELTA")
+    sql("INSERT INTO param_dates VALUES (1,DATE'2026-01-01'),(1,DATE'2026-01-02')")
+    def query(pick: String, join: String) = s"""WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(owner) ORDER BY d) rn FROM param_events
+      |), picked AS (SELECT ref,$pick(d) v FROM param_dates GROUP BY ref),
+      |bounds AS (SELECT MAX(v) hi FROM picked)
+      |SELECT LOWER(r.owner) owner,p.hi FROM ranked r $join WHERE r.rn=1""".stripMargin
+    val cross  = "CROSS JOIN bounds p"
+    val days   = "LEFT JOIN (SELECT EXPLODE(ARRAY(hi)) AS hi FROM bounds) p ON r.d=p.hi"
+    val safe   = query("MAX", cross)
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW param_cross $policy AS ${query("FIRST", cross)}")
+    sql(s"CREATE MATERIALIZED VIEW param_days $policy AS ${query("FIRST", days)}")
+    sql(s"CREATE MATERIALIZED VIEW param_stable $policy AS $safe")
+
+    def reject(view: String): Unit = {
+      def meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+      def state =
+        (meta.changeWatermarks, mvDataVersion(view), CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+      val before = state
+      intercept[WindowPartitionKeys.Unproven](refreshMv(view)).getMessage should include("FIRST")
+      state shouldBe before
+    }
+    sql("INSERT INTO param_events VALUES ('west',DATE'2026-01-02')")
+    reject("param_cross")
+    reject("param_days")
+    refreshMv("param_stable")
+    assertMvCorrect("param_stable", safe)
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(r => r.viewName.endsWith("param_stable") && r.stepName == "window_execution_scope")
+      .map(_.detail) shouldBe Seq("scope=affected_partitions;changed_keys=1;selected_rows=1")
+    sql("DELETE FROM param_dates WHERE d=DATE'2026-01-01'")
+    reject("param_cross")
+    reject("param_days")
+  }
+
   it("keeps projected CDF verdicts separate for sibling rankings and observes filters") {
     sql("CREATE TABLE offers(id INT, offer STRING, workload STRING, active BOOLEAN) USING DELTA")
     sql("INSERT INTO offers VALUES (1,'a','dev',true),(2,'b',NULL,true),(3,'a','ops',false)")

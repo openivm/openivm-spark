@@ -32,7 +32,21 @@ const requiredBuildPins = [
   'UBUNTU_MIRROR',
 ] as const;
 
-const requiredToolchainPins = ['GH_CLI_SHA256', 'GH_CLI_VERSION'] as const;
+const sha256 = /^[a-f0-9]{64}$/u;
+const version = /^\d+\.\d+\.\d+$/u;
+const requiredToolchainPins = {
+  COMMUNITY_MODULES_SHA256: sha256,
+  COMMUNITY_MODULES_VERSION: /^\d{12}$/u,
+  GH_CLI_SHA256: sha256,
+  GH_CLI_VERSION: version,
+  MAVEN_SHA256: sha256,
+  MAVEN_VERSION: version,
+  SPECULAR_COMMIT: /^[a-f0-9]{40}$/u,
+  SPECULAR_SHA256: sha256,
+  SPECULAR_VERSION: version,
+  TLA2TOOLS_SHA256: sha256,
+  TLA2TOOLS_VERSION: /^v\d+\.\d+\.\d+$/u,
+};
 
 export class EnvironmentConfiguration implements EnvironmentGateway {
   constructor(private readonly fileSystem: FileSystem) {}
@@ -84,11 +98,18 @@ export class EnvironmentConfiguration implements EnvironmentGateway {
     const pins = this.readEnvFile(join(root, 'spark-ext/dev/pins.env'));
     const toolchainPins = this.readEnvFile(join(root, '.devcontainer/toolchain.env'));
     const missing = requiredBuildPins.filter((key) => !pins[key]);
-    const missingToolchainPins = requiredToolchainPins.filter((key) => !toolchainPins[key]);
+    const missingToolchainPins = Object.keys(requiredToolchainPins).filter(
+      (key) => !toolchainPins[key],
+    );
     if (missing.length > 0 || missingToolchainPins.length > 0) {
       throw new Error(
         `Missing required image build pins: ${[...missing, ...missingToolchainPins].join(', ')}`,
       );
+    }
+    for (const [key, pattern] of Object.entries(requiredToolchainPins)) {
+      if (!pattern.test(toolchainPins[key]!)) {
+        throw new Error(`Invalid ${key} in .devcontainer/toolchain.env.`);
+      }
     }
 
     const toolchain = this.readToolchainVersions(root);

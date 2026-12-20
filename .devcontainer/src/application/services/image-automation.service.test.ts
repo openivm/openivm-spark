@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
@@ -118,6 +118,24 @@ test('push failures preserve status and never log the token', () => {
   }
 });
 
+test('image builds reject missing and floating Specular pins before invoking the builder', () => {
+  const root = scratchRoot(true);
+  try {
+    const file = join(root, '.devcontainer/toolchain.env');
+    const valid = readFileSync(file, 'utf8');
+    const service = createService(
+      root,
+      checkedFakeRunner(() => assert.fail('unexpected build')),
+    );
+    writeFileSync(file, valid.replace(/^SPECULAR_COMMIT=.*$/mu, 'SPECULAR_COMMIT=main'));
+    assert.throws(() => service.build({ reference, force: true }), /Invalid SPECULAR_COMMIT/u);
+    writeFileSync(file, valid.replace(/^SPECULAR_SHA256=.*$/mu, ''));
+    assert.throws(() => service.build({ reference, force: true }), /Missing .*SPECULAR_SHA256/u);
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test('build failures preserve the Dev Container CLI exit status', () => {
   const root = scratchRoot(true);
   try {
@@ -191,10 +209,9 @@ function scratchRoot(withBuildFiles = false): string {
       }),
       'utf8',
     );
-    writeFileSync(
+    copyFileSync(
+      join(workspaceRoot, '.devcontainer/toolchain.env'),
       join(root, '.devcontainer/toolchain.env'),
-      ['GH_CLI_VERSION=2.94.0', `GH_CLI_SHA256=${'a'.repeat(64)}`].join('\n'),
-      'utf8',
     );
     writeFileSync(
       join(root, 'spark-ext/dev/pins.env'),

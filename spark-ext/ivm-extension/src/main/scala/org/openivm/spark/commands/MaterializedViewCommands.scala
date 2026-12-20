@@ -38,7 +38,6 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   LogicalPlan,
   MergeIntoTable,
   Offset,
-  Project,
   Sort,
   SubqueryAlias,
   Tail,
@@ -888,7 +887,7 @@ private[commands] object CommandLocalState {
 private[commands] object CdfNetChangeMemo {
   final case class Source(path: String, tableId: String, schema: StructType, projection: Option[PublicOutputNames])
 
-  private type Key = (Source, Long, Long)
+  private type Key = (Source, Long, Long, Boolean)
 
   private val MaxEntries = 4096
   private val verdicts   = new ConcurrentHashMap[Key, java.lang.Boolean]()
@@ -918,8 +917,10 @@ private[commands] object CdfNetChangeMemo {
       .toOption
       .flatten
 
-  def getOrCompute(source: Source, startExclusive: Long, endInclusive: Long)(compute: => Boolean): Boolean = {
-    val key    = (source, startExclusive, endInclusive)
+  def getOrCompute(source: Source, startExclusive: Long, endInclusive: Long, byteExact: Boolean = false)(
+      compute: => Boolean
+  ): Boolean = {
+    val key    = (source, startExclusive, endInclusive, byteExact)
     val cached = verdicts.get(key)
     if (cached != null) return cached.booleanValue()
 
@@ -2380,6 +2381,7 @@ private[commands] object MvCommandHelper {
           val stateKeys = Set(
             CdfCreateSnapshots.Property,
             ClockedCdf.Property,
+            WindowPartitionKeys.SettingsKey,
             RangeAggregateState.Property,
             DeltaSourcePolicy.Property
           )
@@ -4393,7 +4395,14 @@ case class CreateMaterializedViewCommand(
               }
             MvMetadata.changeWatermarkProperties(
               captured.versions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
-            ) ++ captured.properties ++ clocked.toSeq.flatMap(_.state) ++ subscription
+            ) ++ captured.properties ++ clocked.toSeq.flatMap(_.state) ++ subscription ++
+              WindowPartitionKeys.baselineSettings(
+                spark,
+                effectiveRefreshType,
+                clocked.nonEmpty,
+                physicalInitialPlan,
+                projectedUnion = !usesBackingDataTable && WindowPartitionKeys.projectedDistinctUnion(analyzed)
+              )
           } else {
             val tracked = qualNames.filterNot(pinnedVersions.contains)
             if (!forceFull && propagation.requiresDmlInterception) SourceChangeLedger.reconcile(spark, tracked)
@@ -4454,6 +4463,7 @@ case class CreateMaterializedViewCommand(
       MvMetadata.RefreshPolicyKey,
       DistinctPresence.Property,
       ClockedCdf.Property,
+      WindowPartitionKeys.SettingsKey,
       RangeAggregateState.Property
     )
     // Authoritative direct managed-MV dependency map: resolve which sources are
@@ -6578,24 +6588,31 @@ case class RefreshMaterializedViewCommand(
       // A projection between DISTINCT and UNION can make each native change probe
       // include all the other arms. Leave direct UNION DISTINCT on its existing path.
       lazy val distinctUnion = meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
-        !meta.usesBackingDataTable &&
-        AppendOnlyProjection
-          .distinctUnionInput(InlineCTE(alwaysInline = true)(scopeQuery))
-          .exists(_.isInstanceOf[Project])
+        !meta.usesBackingDataTable && WindowPartitionKeys.projectedDistinctUnion(scopeQuery)
       lazy val nullableInputs =
         if (meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin)
           LeftJoinAffectedKeys.nullableKeyWidths(spark, scopeQuery, meta.sourceTables)
         else Map.empty[String, Int]
-      val requireCommittedCut = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
-        propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy && preparedSourceAdvance.isEmpty &&
-        executionSnapshotPinsByQualified.isEmpty &&
+      val ordinaryCdfCut = propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy &&
+        preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty
+      val requireCommittedCut = ordinaryCdfCut && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || distinctUnion || nullableInputs.nonEmpty)
-      val unionLogs = Map.newBuilder[String, DeltaLog]
+      // A later STRICT promotion keeps the current rows and source versions.
+      val promotableSettings =
+        if (
+          ordinaryCdfCut && meta.refreshPolicy != RefreshPolicy.IncrementalStrict &&
+          (meta.refreshType == RefreshTypeCode.GroupRecompute || meta.refreshType == RefreshTypeCode.SimpleProjection)
+        )
+          meta.properties.get(WindowPartitionKeys.SettingsKey)
+        else None
+      val recordCommittedCut = requireCommittedCut || promotableSettings.nonEmpty
+      var quietCdfRepair     = Map.empty[String, Long]
+      val unionLogs          = Map.newBuilder[String, DeltaLog]
       def collectRegular(): Seq[ChangeBatch] = propagation match {
-        case cdf: CdfChangePropagation if resolvedCdf.nonEmpty || collectUnion || requireCommittedCut || collectJoin =>
+        case cdf: CdfChangePropagation =>
           if (resolvedCdf.nonEmpty)
             profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
-          cdf.collectChangesAt(
+          val (pending, lagging) = cdf.collectChangesAt(
             spark,
             viewNameStr,
             changeFeedSources,
@@ -6607,6 +6624,9 @@ case class RefreshMaterializedViewCommand(
             },
             requireCommittedCut = requireCommittedCut
           )
+          // A consumed batch publishes its own end. Never overwrite it with an older repair.
+          if (lagging.nonEmpty) quietCdfRepair = lagging -- pending.map(_.baseTable)
+          pending
         case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
       }
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
@@ -6859,9 +6879,28 @@ case class RefreshMaterializedViewCommand(
         !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
       }
 
+      def repairQuietCursors(): Unit =
+        if (quietCdfRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, quietCdfRepair)
+
       def finalizeNoPending(): Unit = {
         enforcePinnedSourceIdentityGate(meta)
         val maintenance = MvStateLag.maintenanceVersion(spark, name, meta)
+        // A quiet peer can be replaced at the same version after collection. A later append
+        // on the same table is fine: this refresh still publishes only the recorded cut.
+        if (propagation.mode == ChangeFeedMode.Cdf && (maintenance.nonEmpty || quietCdfRepair.nonEmpty))
+          changeFeedSources.distinct.foreach { source =>
+            require(
+              watermarksBySource.get(source).exists { version =>
+                DeltaTableVersion.deltaLogOption(spark, source).exists { log =>
+                  val head = log.update()
+                  head.version >= version &&
+                  CdfCreateSnapshots
+                    .trackedAtCreate(meta.properties, source, log.dataPath.toString, head.metadata.id, version)
+                }
+              },
+              s"Cannot verify the committed CDF source $source for $viewLabel"
+            )
+          }
         consumeFrozenSourceDeltas()
         maintenance.foreach { version =>
           postRefreshCleanup(
@@ -6879,6 +6918,7 @@ case class RefreshMaterializedViewCommand(
             s"Catalog did not commit target maintenance for $viewLabel"
           )
         }
+        repairQuietCursors()
       }
 
       // Defensive backstop: the cheap existence probe above and the full collect
@@ -6916,6 +6956,7 @@ case class RefreshMaterializedViewCommand(
       ) {
         enforcePinnedSourceIdentityGate(meta)
         consumeFrozenSourceDeltas()
+        repairQuietCursors()
         decisionReason = Some("policy_full")
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
@@ -7092,7 +7133,13 @@ case class RefreshMaterializedViewCommand(
                     Try(CdfNetChangeGrouping.windowColumns(spark, originalAnalyzed, meta.sourceTables.head))
                       .getOrElse(Map.empty[String, Set[String]])
                   else Map.empty[String, Set[String]]
-                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches, joinedCut.snapshots, observed)
+                cdfSourceBatchesHaveNetChanges(
+                  spark,
+                  cdfChangeBatches,
+                  joinedCut.snapshots,
+                  observed,
+                  strictWindow = recordCommittedCut
+                )
               }
             }
             !hasNetChanges
@@ -7106,7 +7153,7 @@ case class RefreshMaterializedViewCommand(
         CdfChangePropagation.consumedVersions(changeBatches).map { case (s, v) => s -> ChangeWatermark.DeltaVersion(v) }
       )
       def publishSkippedCut(properties: Map[String, String]): Unit =
-        if (requireCommittedCut && consumedCut.nonEmpty)
+        if (recordCommittedCut && consumedCut.nonEmpty)
           MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
 
       if (noWriteOutcome.nonEmpty) {
@@ -7115,6 +7162,7 @@ case class RefreshMaterializedViewCommand(
         consumeFrozenSourceDeltas()
         publishSkippedCut(meta.properties)
         propagation.markConsumed(spark, viewNameStr, changeBatches)
+        repairQuietCursors()
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
             s"outcome='$outcome'"
@@ -7129,6 +7177,7 @@ case class RefreshMaterializedViewCommand(
 
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
+      var refreshProperties        = meta.properties
       var identityResetSources     = Set.empty[String]
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
@@ -7138,7 +7187,14 @@ case class RefreshMaterializedViewCommand(
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
 
-      def finalizeRefresh(cleanupMeta: MvMetadata): Unit = {
+      def finalizeRefresh(): Unit = {
+        // A partial refresh can leave rows from both sessions. Only a captured
+        // snapshot can establish a new baseline, not a later policy change.
+        val invalidateSettings = !policyBaselineProperties.contains(WindowPartitionKeys.SettingsKey) &&
+          promotableSettings.exists(saved => !WindowPartitionKeys.matchesSettings(spark, saved, originalAnalyzed))
+        val cleanupMeta = meta.copy(properties =
+          if (invalidateSettings) refreshProperties - WindowPartitionKeys.SettingsKey else refreshProperties
+        )
         // The authoritative pinned-identity gate has already run at the boundary
         // immediately after the final source-consuming MV data mutation (before
         // any cascade/staging write), so by here identity is proven. Consume the
@@ -7166,7 +7222,10 @@ case class RefreshMaterializedViewCommand(
         groupedWindowStateUpdate.foreach { update =>
           profile.timeStep("window_grouped_state_commit", s"version=$dataVersion") { update.commit(dataVersion) }
         }
-        if (requireCommittedCut && dataVersion == cleanupMeta.lastVersion && policyBaselineProperties.isEmpty)
+        if (
+          policyBaselineProperties.isEmpty &&
+          (invalidateSettings || (recordCommittedCut && dataVersion == cleanupMeta.lastVersion))
+        )
           policyBaselineProperties = consumedCut
         if (policyChange.nonEmpty)
           policyBaselineProperties += RefreshPolicyTransition.LayoutVersionKey -> dataVersion.toString
@@ -7211,6 +7270,7 @@ case class RefreshMaterializedViewCommand(
           replacementMeta,
           suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty
         )
+        repairQuietCursors()
         preparedSourceAdvance.foreach(_.markCommitted())
       }
 
@@ -7602,7 +7662,7 @@ case class RefreshMaterializedViewCommand(
         policyBaselineProperties = MvMetadata.changeWatermarkProperties(
           batches.map(batch => batch.baseTable -> ChangeWatermark.DeltaVersion(batch.endVersionInclusive)).toMap
         ) ++ state
-        profile.timeStep("metadata_post_sql", "phase=post_cleanup") { finalizeRefresh(meta) }
+        profile.timeStep("metadata_post_sql", "phase=post_cleanup") { finalizeRefresh() }
         clearPinnedGuardOnSuccess()
         decisionReason = Some(step)
         emitEnd("incremental_executed", meta.refreshTypeName, changeBatches.size)
@@ -7838,6 +7898,7 @@ case class RefreshMaterializedViewCommand(
         if (stableDateBaseline && changeBatches.isEmpty) {
           enforcePinnedSourceIdentityGate(meta)
           consumeFrozenSourceDeltas()
+          repairQuietCursors()
           decisionReason = Some("calendar_filter_unchanged")
           emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
           return Seq.empty
@@ -7996,6 +8057,14 @@ case class RefreshMaterializedViewCommand(
             else Map.empty
           }
           policyBaselineProperties ++= rangeRebaseline.map(update => RangeAggregateState.Property -> update.stamp)
+          if (snapshotBoundRecompute)
+            policyBaselineProperties ++= WindowPartitionKeys.baselineSettings(
+              spark,
+              meta.refreshType,
+              clocked,
+              fullRefreshPlan,
+              projectedUnion = distinctUnion
+            )
           policyBaselineProperties ++= staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
           policyBaselineProperties ++= clockedProgram.toSeq.flatMap(_.state)
           val publicSchema = spark.table(sqlIdent(name)).schema
@@ -8245,12 +8314,14 @@ case class RefreshMaterializedViewCommand(
             .filter(_ => propagation.mode == ChangeFeedMode.Cdf && preparedSourceAdvance.isEmpty)
             .toSeq
             .flatMap(b => CdfCreateSnapshots.changedIdentities(previous.properties, b.capture))
-          if (resetSources.nonEmpty)
+          if (resetSources.nonEmpty) {
+            quietCdfRepair --= resetSources
             CdfWatermarkCatalog.removeSources(spark, viewNameStr, resetSources.toSeq.sorted)
+          }
           identityResetSources = resetSources.map(_.toLowerCase(java.util.Locale.ROOT))
           profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
             RefreshPerf.timePhase(refreshId, viewLabel, "post_cleanup") {
-              finalizeRefresh(meta)
+              finalizeRefresh()
             }
           }
           rangeRebaseline.foreach(_ => RangeAggregateState.retireStored(spark, meta))
@@ -8473,6 +8544,18 @@ case class RefreshMaterializedViewCommand(
           else "replacement_or_unavailable_classifier"
         return executeFull(reason)
       }
+
+      // Direct writers bypass the scoped planner. An append cannot repair
+      // retained rows produced under different SQL settings before promotion.
+      def requireWriterSettings(): Unit =
+        try WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)
+        catch {
+          case e: WindowPartitionKeys.Unproven =>
+            decisionReason = Some(s"${WindowPartitionKeys.kind(meta.refreshType)}_scope_unproven")
+            emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+            throw e
+        }
+      if (requireCommittedCut && nullableInputs.nonEmpty) requireWriterSettings()
 
       // A row-local CDF projection writes its signed append directly to the
       // public backing Delta table. No native program or scratch CDF is required.
@@ -8708,6 +8791,8 @@ case class RefreshMaterializedViewCommand(
         if (replaceBatch) return executeFull("replacement_or_unavailable_classifier")
       }
 
+      lazy val strictDistinctUnion = requireCommittedCut && distinctUnion
+
       val unionGroups = meta.refreshType == RefreshTypeCode.GroupRecompute && !meta.queryHasJoin &&
         meta.querySql.toUpperCase(java.util.Locale.ROOT).contains("UNION")
       if (
@@ -8733,6 +8818,7 @@ case class RefreshMaterializedViewCommand(
           )
         }
         if (direct.nonEmpty) {
+          if (strictDistinctUnion) requireWriterSettings()
           if (meta.usesBackingDataTable) profile.appendStep("counted_distinct_projection", "direct_cdf", 0L)
           return applyBoundedCdf(cdfChangeBatches, direct.get.step)(direct.get.run())
         }
@@ -8784,9 +8870,8 @@ case class RefreshMaterializedViewCommand(
       val partitionedWindow = meta.refreshType == RefreshTypeCode.WindowPartition
       val strictCdf = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         propagation.requiresMvCdf && !propagation.requiresDmlInterception
-      lazy val strictWindow        = partitionedWindow && strictCdf && WindowPartitionKeys.partitioned(signedPlan)
-      lazy val strictGroup         = strictCdf && joinedGroup
-      lazy val strictDistinctUnion = requireCommittedCut && distinctUnion
+      lazy val strictWindow = partitionedWindow && strictCdf && WindowPartitionKeys.partitioned(signedPlan)
+      lazy val strictGroup  = strictCdf && joinedGroup
       lazy val batchTouchesOuterNullableSource = nullableInputs.nonEmpty && changeBatches.exists { batch =>
         nullableInputs.contains(batch.baseTable) || !meta.sourceTables.contains(batch.baseTable)
       }
@@ -9219,9 +9304,8 @@ case class RefreshMaterializedViewCommand(
         return executeFull("runtime_compile_failed")
       val compileCacheEnabled = FeatureGate.compileClassificationCacheEnabled(spark)
       val compileCacheTier    = compiler.compileCacheTier(compileRequest)
-      var refreshProperties =
-        if (compileCacheEnabled) MvMetadata.withCompileCacheGeneration(meta.properties, compiler.cacheGeneration)
-        else meta.properties
+      if (compileCacheEnabled)
+        refreshProperties = MvMetadata.withCompileCacheGeneration(meta.properties, compiler.cacheGeneration)
       // Quantitative statistics are consumed by Spark's cost model. The native
       // compiler receives shape and constraint facts, so row counts do not
       // invalidate a reusable SQL program.
@@ -9389,10 +9473,6 @@ case class RefreshMaterializedViewCommand(
       var materializedWindowAffectedView: Option[String] = None
       var cascadeProducedChanges: Boolean                = true
       var exactStagedPublicCascade                       = false
-
-      // Write-ahead guard BEFORE the incremental MERGE program (the first
-      // source-consuming MV write); abort before mutation if it can't be set.
-      beginPinnedGuardBeforeMutation()
 
       CommandLocalState.withDmlBypass {
         try {
@@ -9564,6 +9644,7 @@ case class RefreshMaterializedViewCommand(
               )
               // Gate on pinned identity before consuming changes or publishing
               // any (source-advance) metadata for this no-MV-write skip.
+              beginPinnedGuardBeforeMutation()
               enforcePinnedSourceIdentityGate(meta)
               // Mark the point past which this no-MV-write skip begins durable
               // publication (frozen-delta consume, source-advance metadata/version
@@ -9584,6 +9665,7 @@ case class RefreshMaterializedViewCommand(
                 case None =>
                   publishSkippedCut(refreshProperties)
                   consumeRefreshChangesWithoutMvWrite(spark, viewNameStr, changeBatches)
+                  repairQuietCursors()
               }
               profile.appendObservedSkip(
                 "execute_refresh_sql_attempt",
@@ -9901,6 +9983,9 @@ case class RefreshMaterializedViewCommand(
           }
 
           val recomputeSnapshotPaths = scala.collection.mutable.ArrayBuffer.empty[String]
+          // Planning can still reject a pinned window. Guard only the accepted
+          // program, before its advance journal or first source-consuming write.
+          beginPinnedGuardBeforeMutation()
           preparedSourceAdvance.foreach(_.begin(spark, meta.copy(properties = refreshProperties)))
 
           // Snapshot companions write the cascade delta after target mutation, not before it.
@@ -13069,10 +13154,7 @@ case class RefreshMaterializedViewCommand(
 
           profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
             RefreshPerf.timePhase(refreshId, viewLabel, "post_cleanup") {
-              val cleanupMeta =
-                if (preparedSourceAdvance.nonEmpty) meta.copy(properties = refreshProperties)
-                else meta
-              finalizeRefresh(cleanupMeta)
+              finalizeRefresh()
             }
           }
           // Full success: identity gate passed, cascade + markConsumed + metadata
@@ -13359,7 +13441,8 @@ case class RefreshMaterializedViewCommand(
       spark: SparkSession,
       batches: Seq[CdfChangeBatch],
       snapshots: Map[String, Snapshot],
-      observed: Map[String, Set[String]] = Map.empty
+      observed: Map[String, Set[String]] = Map.empty,
+      strictWindow: Boolean = false
   ): Boolean =
     try {
       batches
@@ -13378,7 +13461,8 @@ case class RefreshMaterializedViewCommand(
             .getOrElse(schema)
           if (sourceSchema.isEmpty || !sourceSchema.forall(field => CdfNetChangeGrouping.supports(field.dataType))) true
           else {
-            def probe(): Boolean = {
+            val exact = strictWindow && WindowPartitionKeys.containsText(sourceSchema)
+            def probe(changes: DataFrame): Boolean = {
               val keys = sourceSchema.fields.toSeq.map(CdfNetChangeGrouping.key)
               val net = Iterator
                 .from(0)
@@ -13387,7 +13471,7 @@ case class RefreshMaterializedViewCommand(
                 .get
               val changeType = col("_change_type")
               val sign       = when(changeType.isin("insert", "update_postimage"), lit(1L)).otherwise(lit(-1L))
-              cdfRows(spark, source, sourceBatches, cdfEnd = snapshots.get(source))
+              changes
                 .filter(changeType.isin("insert", "delete", "update_preimage", "update_postimage"))
                 .groupBy(keys: _*)
                 .agg(sum(sign).as(net))
@@ -13395,17 +13479,24 @@ case class RefreshMaterializedViewCommand(
                 .head(1)
                 .nonEmpty
             }
+            val captured             = snapshots.get(source)
+            def probeFeed(): Boolean = probe(cdfRows(spark, source, sourceBatches, cdfEnd = captured))
             CdfNetChangeMemo.source(spark, source, sourceSchema) match {
               case Some(feed)
-                  if snapshots
-                    .get(source)
+                  if captured
                     .forall(end => feed.path == end.deltaLog.dataPath.toString && feed.tableId == end.metadata.id) =>
-                CdfNetChangeMemo.getOrCompute(
-                  feed,
-                  sourceBatches.map(_.startVersionExclusive).min,
-                  sourceBatches.map(_.endVersionInclusive).max
-                )(probe())
-              case _ => probe()
+                val start = sourceBatches.map(_.startVersionExclusive).min
+                val end   = sourceBatches.map(_.endVersionInclusive).max
+                CdfNetChangeMemo.getOrCompute(feed, start, end, exact) {
+                  if (exact) {
+                    val input =
+                      CdfCreateSnapshots.Source(source, feed.path, feed.tableId, end, sourceSchema, tracked = true)
+                    val batch = CdfChangeBatch(source, start, end)
+                    probe(ClockedCdf.readChanges(spark, input, batch, Map.empty, byteExact = true))
+                  } else probeFeed()
+                }
+              case _ if exact => true
+              case _          => probeFeed()
             }
           }
         }
