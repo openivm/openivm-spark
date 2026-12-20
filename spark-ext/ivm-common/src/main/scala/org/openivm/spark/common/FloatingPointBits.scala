@@ -21,6 +21,8 @@ private[spark] object FloatingPointBits {
     if (value == null) null else java.lang.Float.valueOf(java.lang.Float.intBitsToFloat(value))
   )
 
+  def groupingKey(value: Column, dataType: DataType): Column = convert(value, dataType, encode = true)
+
   def exceptAll(left: DataFrame, right: DataFrame): DataFrame = {
     val schema = left.schema
     if (!containsFloat(schema)) left.exceptAll(right)
