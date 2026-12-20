@@ -60,7 +60,7 @@ final class CdfChangePropagation extends ChangePropagation {
       viewName: String,
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark]
-  ): Seq[ChangeBatch] = collectChangesAt(spark, viewName, sources, persisted, Map.empty)
+  ): Seq[ChangeBatch] = collectChangesAt(spark, viewName, sources, persisted, Map.empty)._1
 
   private[spark] def collectChangesAt(
       spark: SparkSession,
@@ -70,7 +70,7 @@ final class CdfChangePropagation extends ChangePropagation {
       resolved: Map[String, CdfChangePropagation.ResolvedSource],
       onRead: (String, DeltaLog) => Unit = (_, _) => (),
       requireCommittedCut: Boolean = false
-  ): Seq[ChangeBatch] = {
+  ): (Seq[ChangeBatch], Map[String, Long]) = {
     val live  = CdfWatermarkCatalog.getAll(spark, viewName, sources)
     val saved = persisted.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
     // Check the whole vector before repairing a lagging entry or returning an
@@ -96,10 +96,14 @@ final class CdfChangePropagation extends ChangePropagation {
         else None
       }
     }
-    // An absent entry may be an untouched CREATE baseline. Only repair existing entries.
+    // Equal version numbers do not prove a quiet cut: a recreated table can
+    // have the same version. Defer STRICT repairs until identity checks pass.
     val lagging = saved.filter { case (source, v) => live.get(source).exists(_ < v) }
-    if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
-    pending
+    if (requireCommittedCut) pending -> lagging
+    else {
+      if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
+      pending -> Map.empty[String, Long]
+    }
   }
 
   override def buildSourceDeltaViewSql(

@@ -344,6 +344,7 @@ test('runtime smoke suite covers tools, native artifacts, lifecycle, SBT, and Do
     'non-root user and workspace',
     'pinned Node and repository tooling',
     'pinned GitHub CLI',
+    'Specular tools and TLC without an agent',
     'JDKs, sbt, and native OpenIVM artifacts',
     'lifecycle hook',
     'warmed Spark 3.5 and Spark 4.1 dependency caches',
