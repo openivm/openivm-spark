@@ -100,6 +100,34 @@ An offset ahead of it fails before even a no-change exit, since it could
 skip a winning row. `AUTO`, `FULL`, and native
 delta-derived window scopes are unchanged.
 
+Keyed `GROUP_RECOMPUTE` over a join without windows or unions checks the same
+SQL settings and committed cut. Instead of comparing complete results, Spark follows
+signed fact and lookup changes to the old and new group keys, then restricts
+the input **before** aggregating. A lookup change can move unchanged facts
+between groups. This bounds aggregation by the affected keys, not the number
+of rows Delta may scan or copy when it rewrites a file. A change-feed cursor
+ahead of the view's committed cut is rejected even on a quiet refresh.
+
+**Upgrading joined CDF groups.** Views created before the SQL settings record
+was introduced lack that record. An `AUTO` or `INCREMENTAL` update under
+incompatible settings also invalidates it: retained and updated groups may
+use different dates for the same timestamp. Restoring the old settings cannot
+repair those rows. Without a valid record, scoped `INCREMENTAL STRICT` repair
+fails before writing the target or advancing its cursors. Restating the same
+definition and policy with `CREATE OR REPLACE` does not rebuild it.
+
+Under the intended settings, use `DROP MATERIALIZED VIEW` followed by
+`CREATE MATERIALIZED VIEW` with the original definition. If the view supports
+both policy transitions, you can instead rebuild it in place:
+
+```sql
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY FULL;
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY INCREMENTAL STRICT;
+```
+
+These are explicit recomputations. The second captures the source versions
+and SQL settings for subsequent incremental refreshes.
+
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
 this for every commit up to a newer snapshot, refresh can read that
@@ -161,10 +189,11 @@ plans and unproved state lag fail instead of advancing the cursor.
 
 ### Opt-in STRICT correctness repair
 
-This legacy option does not apply to relation-local subscriptions. For an
-ordinary partitioned `INCREMENTAL STRICT` window it permits only a verified
-whole-source overwrite, not a missing watermark or feed, a changed identity,
-or a predicate or dynamic overwrite.
+This legacy option does not apply to relation-local subscriptions. For
+ordinary `INCREMENTAL STRICT` partitioned windows and the joined
+`GROUP_RECOMPUTE` views described above, it permits only a verified whole-source
+overwrite, not a missing watermark or feed, a changed identity, or a predicate
+or dynamic overwrite.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.
@@ -234,9 +263,11 @@ view, so an omitted policy clause means `AUTO`. It cannot be combined with
 `IF NOT EXISTS`. If the view does not exist, it behaves exactly like `CREATE`.
 
 If the view exists with the same definition, only its refresh policy changes, in
-place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table,
-its identity and its data are kept, and restating the current policy commits
-nothing. The definition is the same only when all of these match the
+place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table
+and its identity are kept. Restating the current policy commits nothing.
+Switching between `AUTO`, `INCREMENTAL` and `INCREMENTAL STRICT` normally
+retains the rows; switching to or from `FULL` rebuilds them.
+The definition is the same only when all of these match the
 registration:
 
 - the query, compared as Spark SQL tokens: whitespace and comments between tokens

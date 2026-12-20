@@ -157,14 +157,23 @@ abstract class DateFormatGroupRecomputeMergeScenarios extends DateFormatGroupRec
     sql("DELETE FROM group_deliveries WHERE id = 3")
     sql("INSERT INTO group_deliveries VALUES (4, 'north', 'meter-a', 4D)")
     for (name <- Seq("terminal_groups", "consumed_groups")) {
+      val version = mvDataVersion(name)
       val outcome = sql(s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$hash' IF EXISTS").head()
       outcome.getAs[String]("outcome") shouldBe "incremental_executed"
+      if (modeLabel == "cdf") {
+        outcome.getAs[String]("reason") shouldBe "group_recompute_keys"
+        mvDataVersion(name) shouldBe version + 1
+        val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == outcome.getAs[String]("refresh_id"))
+        steps.count(_.stepName == "group_slice_merge") shouldBe 1
+        steps.filter(_.stepName == "group_execution_scope").map(_.detail) shouldBe
+          Seq("scope=affected_groups;changed_keys=3;selected_rows=2")
+      }
       assertMvCorrect(name, query)
     }
     refreshMv("copied_groups")
     assertMvCorrect("copied_groups", query)
     val merged   = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == "terminal_current_diff_merge")
-    val expected = if (modeLabel == "cdf") Set("terminal_groups", "consumed_groups") else Set("terminal_groups")
+    val expected = if (modeLabel == "cdf") Set.empty[String] else Set("terminal_groups")
     merged.map(_.viewName.split("\\.").last).toSet shouldBe expected
   }
 }
