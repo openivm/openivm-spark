@@ -1084,9 +1084,9 @@ private[commands] object MvStateLag {
     *
     * @param spark active session
     * @param meta  the MV's recorded state
+    * @param live  target version observed before collecting inputs
     */
-  def detect(spark: SparkSession, meta: MvMetadata): Option[MvStateLag] = {
-    val live = DeltaTableVersion.requireLatest(spark, meta.location)
+  def detect(spark: SparkSession, meta: MvMetadata, live: Long): Option[MvStateLag] = {
     val lagging =
       live != meta.lastVersion && (
         live < meta.lastVersion || meta.lastVersion < 0L ||
@@ -6421,11 +6421,12 @@ case class RefreshMaterializedViewCommand(
 
       // A restarted driver restores the newest published state snapshot, which can predate a
       // refresh that already committed MV data; incremental apply would then replay its deltas.
+      lazy val initialTarget = DeltaTableVersion.requireSnapshot(spark, meta.location)
       val stateLag: Option[MvStateLag] =
         profile.timeObservedStep("state_lag_check") {
           if (preparedSourceAdvance.nonEmpty) None
           else
-            MvStateLag.detect(spark, meta).orElse {
+            MvStateLag.detect(spark, meta, initialTarget.version).orElse {
               staleWitness.map(_ => MvStateLag(DeltaTableVersion.requireLatest(spark, meta.location)))
             }
         }
@@ -6829,28 +6830,70 @@ case class RefreshMaterializedViewCommand(
         !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
       }
 
+      // The receipt uses max(saved, secondary). A higher offset alone isn't proof
+      // that this MV consumed the missing interval, even on an otherwise quiet input.
+      def checkedQuietRepairs(publishing: Boolean): Map[String, Long] = {
+        val active  = changeBatches.iterator.map(_.baseTable).toSet
+        val peers   = meta.sourceTables.distinct.filterNot(active)
+        val offsets = CdfWatermarkCatalog.getAll(spark, viewNameStr, peers)
+        def verified(source: String): Boolean =
+          watermarksBySource.get(source).exists { saved =>
+            val offset  = offsets.getOrElse(source, saved)
+            val through = math.max(saved, offset)
+            if (offset < 0L || saved < 0L) false
+            else if (frozenSources.contains(source.toLowerCase)) through == saved
+            else
+              DeltaTableVersion.deltaLogOption(spark, source).exists { log =>
+                val head = log.update()
+                head.version >= through &&
+                CdfCreateSnapshots
+                  .trackedAtCreate(meta.properties, source, log.dataPath.toString, head.metadata.id, saved) &&
+                (through == saved || unchangedCdfInterval(
+                  spark,
+                  log,
+                  head.metadata.id,
+                  CdfChangeBatch(source, saved, through)
+                ))
+              }
+          }
+        peers.find(source => !verified(source)) match {
+          case Some(source) if publishing =>
+            throw new IllegalArgumentException(s"Cannot verify the committed CDF source $source for $viewLabel")
+          case Some(_) => Map.empty
+          case None    => quietCdfRepair.filter { case (source, version) => offsets.get(source).exists(_ < version) }
+        }
+      }
+
+      // On a non-empty refresh a peer repair is optional. Its identity may have
+      // changed at the finalization gate, even when its version number did not.
       def repairQuietCursors(): Unit =
-        if (quietCdfRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, quietCdfRepair)
+        if (quietCdfRepair.nonEmpty)
+          CdfWatermarkCatalog.putAll(spark, viewNameStr, checkedQuietRepairs(publishing = false))
 
       def finalizeNoPending(): Unit = {
         enforcePinnedSourceIdentityGate(meta)
+        val cdf      = propagation.mode == ChangeFeedMode.Cdf
+        val targetId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
+        val legacy   = targetId.isEmpty || (cdf && !meta.properties.contains(CdfCreateSnapshots.Property))
+        // A clocked Unchanged result already proved row equivalence, including ordinary
+        // property updates. Those can retain the old pin, but cannot promote it.
+        def keepClockPin: Boolean = clocked && initialTarget.version > meta.lastVersion &&
+          !DeltaInputRefresh.provesTargetInterval(initialTarget.deltaLog, meta.lastVersion, initialTarget.version, None)
+        if (expectedQueryHash.isEmpty && (legacy || keepClockPin)) {
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          require(
+            head.version == initialTarget.version && head.metadata.id == initialTarget.metadata.id &&
+              targetId.forall(_ == head.metadata.id),
+            s"Target changed for $viewLabel"
+          )
+          consumeFrozenSourceDeltas()
+          return
+        }
         val maintenance = MvStateLag.maintenanceVersion(spark, name, meta)
-        // A quiet peer can be replaced at the same version after collection. A later append
-        // on the same table is fine: this refresh still publishes only the recorded cut.
-        if (propagation.mode == ChangeFeedMode.Cdf && (maintenance.nonEmpty || quietCdfRepair.nonEmpty))
-          changeFeedSources.distinct.foreach { source =>
-            require(
-              watermarksBySource.get(source).exists { version =>
-                DeltaTableVersion.deltaLogOption(spark, source).exists { log =>
-                  val head = log.update()
-                  head.version >= version &&
-                  CdfCreateSnapshots
-                    .trackedAtCreate(meta.properties, source, log.dataPath.toString, head.metadata.id, version)
-                }
-              },
-              s"Cannot verify the committed CDF source $source for $viewLabel"
-            )
-          }
+        val repairs =
+          if (cdf && (maintenance.nonEmpty || quietCdfRepair.nonEmpty))
+            checkedQuietRepairs(publishing = true)
+          else Map.empty[String, Long]
         consumeFrozenSourceDeltas()
         maintenance.foreach { version =>
           postRefreshCleanup(
@@ -6868,7 +6911,7 @@ case class RefreshMaterializedViewCommand(
             s"Catalog did not commit target maintenance for $viewLabel"
           )
         }
-        repairQuietCursors()
+        if (repairs.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, repairs)
       }
 
       // Defensive backstop: the cheap existence probe above and the full collect
@@ -13333,6 +13376,36 @@ case class RefreshMaterializedViewCommand(
         logWarning("[openivm-mv] CDF insert-only probe failed; using the conservative refresh path", error)
         false
     }
+
+  // Older no-write refreshes advanced only the secondary cursor. Accept either
+  // a maintenance-only prefix covering the cut or a complete, byte-exact cancelling feed.
+  private def unchangedCdfInterval(
+      spark: SparkSession,
+      log: DeltaLog,
+      tableId: String,
+      batch: CdfChangeBatch
+  ): Boolean = {
+    val start = batch.startVersionExclusive
+    val end   = batch.endVersionInclusive
+    if (CdfCreateSnapshots.verifyChanges(log, tableId, start, end, allowMaintenance = true) == end) true
+    else {
+      val conf   = spark.sessionState.conf
+      val path   = log.dataPath.toString
+      val schema = spark.table(batch.baseTable).schema
+      val sign   = CdfChangePropagation.SignColumn
+      if (
+        conf.ignoreMissingFiles || conf.ignoreCorruptFiles || schema.fieldNames.exists(_.equalsIgnoreCase(sign)) ||
+        CdfChangeAvailability.unavailableReason(spark, path, start, end).nonEmpty
+      ) false
+      else {
+        val input = CdfCreateSnapshots.Source(batch.baseTable, path, tableId, end, schema, tracked = true)
+        val signed = ClockedCdf
+          .readChanges(spark, input, batch, Map.empty, byteExact = true)
+          .withColumn(sign, NetProjection.changeWeight)
+        CdfNetChangeGrouping.projectionUnchanged(signed, schema.fieldNames.toSet)
+      }
+    }
+  }
 
   /** Whether the signed change feed of the given source batches nets to any row change. */
   private def cdfSourceBatchesHaveNetChanges(

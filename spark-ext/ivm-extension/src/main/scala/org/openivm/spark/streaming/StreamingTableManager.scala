@@ -1055,8 +1055,9 @@ object StreamingTableManager {
   ): StreamingTableStatus = {
     inputs.foreach(_.verifyAdmission(spark))
     val completedReset = reconcileResetJournal(spark, target, storedManifest, definition, runtime)
-    val manifest       = adoptResumableDrift(spark, target, storedManifest, spec, definition, expandsViews)
-    val adoptedDrift   = manifest ne storedManifest
+    val adoptedDrift   = resumableDrift(spark, storedManifest, spec, definition, expandsViews)
+    val manifest =
+      if (adoptedDrift) StreamingTableMetadata.manifestFor(target, definition) else storedManifest
 
     val exactDefinition            = manifest.definitionHash == definition.fingerprint
     val compatibleLegacyDefinition = !exactDefinition && compatibleDefinition(manifest, definition)
@@ -1114,7 +1115,7 @@ object StreamingTableManager {
       val before        = statusFor(spark, target, manifest, forcedStatus = None)
       insight.observe(before)
       lazy val effectiveManifest =
-        if (compatibleLegacyDefinition || changedTuning)
+        if (adoptedDrift || compatibleLegacyDefinition || changedTuning)
           StreamingTableMetadata.replaceManifest(spark, target, definition)
         else manifest
       if (active.nonEmpty && !changedTuning) {
@@ -1226,29 +1227,6 @@ object StreamingTableManager {
       }
     }
   }
-
-  /** Re-record the owned target's definition when it differs from the stored one only by drift that
-    * cannot change the stream's output, so the stream resumes its checkpoint instead of rebuilding.
-    *
-    * @param spark          active session
-    * @param target         owned streaming target
-    * @param storedManifest manifest persisted for the target
-    * @param spec           submitted source declaration
-    * @param definition     freshly analyzed definition of the submitted declaration
-    * @param expandsViews   whether the submitted declaration expanded a view
-    * @return the manifest reconciliation continues with
-    */
-  private def adoptResumableDrift(
-      spark: SparkSession,
-      target: StreamingTableTarget,
-      storedManifest: StreamingTableManifest,
-      spec: StreamingTableSpec,
-      definition: StreamingTableDefinition,
-      expandsViews: Boolean
-  ): StreamingTableManifest =
-    if (resumableDrift(spark, storedManifest, spec, definition, expandsViews))
-      StreamingTableMetadata.replaceManifest(spark, target, definition)
-    else storedManifest
 
   private def rebuild(
       spark: SparkSession,

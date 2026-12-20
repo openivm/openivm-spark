@@ -360,6 +360,12 @@ both Spark logs without a sink write. If the writer identity or progress cannot
 be reconciled, restore a matching pair before retrying. OpenIVM does not reset
 the stream or reconstruct a lost offset.
 
+A retained epoch from an older query is not enough if the target also records
+another streaming writer. OpenIVM refuses conflicting writer IDs and missing
+source positions before persisting a changed definition on restart. An idle
+branch may report its first offset if the earlier logs show that it never
+had a position.
+
 A column added upstream that the declaration cannot read does not change the
 definition. When every previously recorded source column is unchanged, the
 output schema is unchanged, and the analyzed plan matches apart from relation
@@ -465,6 +471,12 @@ rows and source positions are unchanged. Normal incremental ingestion resumes.
 This does not extend source retention or recover unread data. A successful repair
 logs a WARN and emits the `streaming_committed_replay_repaired` insight event
 with the committed/replay batch IDs and per-source version ranges.
+
+Before the next batch can purge the original records, OpenIVM saves a single
+receipt under `_openivm/committed-replay-v1` in the checkpoint. It binds the
+verified copy to the target generation, writer, epoch, offsets and commit.
+If Spark retains only the copy and a pending batch, that receipt must still
+match. Missing proof or contradictory surviving records stop the retry.
 
 The repair requires matching Delta source identities/counts, both adjacent offset
 records, a matching latest commit, no initial-snapshot offsets, an explicitly

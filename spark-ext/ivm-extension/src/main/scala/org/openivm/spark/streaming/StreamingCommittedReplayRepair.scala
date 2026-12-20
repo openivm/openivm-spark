@@ -233,6 +233,7 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
       }
     ) {
       batch.advance()
+      StreamingCheckpointProgress.verify(spark, target)
       operationId.foreach { id =>
         StreamingInsightEvents.action(
           spark,

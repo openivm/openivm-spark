@@ -4,10 +4,13 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.delta.DeltaLog
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.util.Try
 
 private[streaming] object StreamingCheckpointProgress {
+  private def isQueryId(id: String): Boolean =
+    id != null && Try(UUID.fromString(id)).toOption.exists(_.toString == id)
 
   /** Under the lifecycle lock, after stopping the old writer and before binding lookups or repairing replay. */
   def verify(spark: SparkSession, target: StreamingTableTarget): Unit = {
@@ -20,8 +23,7 @@ private[streaming] object StreamingCheckpointProgress {
     val conf    = spark.sessionState.newHadoopConf()
     val manager = StreamingCheckpointFileManager.create(root, conf)
     val writer  = StreamingReplayCheckpointLog.queryId(new Path(root, "metadata"), conf)
-    if (writer.exists(id => id == null || !Try(UUID.fromString(id)).toOption.exists(_.toString == id)))
-      refuse("invalid checkpoint query ID")
+    if (writer.exists(id => !isQueryId(id))) refuse("invalid checkpoint query ID")
 
     // Constructing a Spark log creates its directory, even when it is only used for reads.
     val offsetPath   = new Path(root, "offsets")
@@ -45,10 +47,27 @@ private[streaming] object StreamingCheckpointProgress {
     val progress     = s"offset $batch, commit ${commit.fold("missing")(_.toString)}"
     if (batch < 0L || batch == Long.MaxValue || (!commit.contains(batch) && commit != previous))
       refuse(s"inconsistent checkpoint progress ($progress)")
-    if (
-      end.offsets.forall(_.isEmpty) ||
-      previous.exists(id => offsets.get(id).forall(_.offsets.size != end.offsets.size))
-    ) refuse(s"incomplete checkpoint range ($progress)")
+    // Delta retains transactions per application. A retained older writer must not re-consume a successor's rows.
+    if (sink.transactions.keysIterator.exists(id => id != query && isQueryId(id)))
+      refuse(s"conflicting Delta streaming query IDs ($progress)")
+    if (end.offsets.forall(_.isEmpty)) refuse(s"incomplete checkpoint range ($progress)")
+    previous.foreach { id =>
+      val start = offsets.get(id).getOrElse(refuse(s"missing checkpoint start ($progress)")).offsets
+      if (
+        start.size != end.offsets.size || start.forall(_.isEmpty) ||
+        start.indices.exists(i => start(i).isDefined && end.offsets(i).isEmpty)
+      )
+        refuse(s"incomplete checkpoint range ($progress)")
+      // An idle UNION branch may have no start, but an established position cannot disappear.
+      val absent  = start.indices.filter(i => start(i).isEmpty)
+      var earlier = id
+      while (absent.nonEmpty && earlier > 0L) {
+        earlier -= 1L
+        val prior = offsets.get(earlier).getOrElse(refuse(s"cannot prove absent source positions ($progress)")).offsets
+        if (prior.size != start.size || prior.forall(_.isEmpty) || absent.exists(i => prior(i).isDefined))
+          refuse(s"lost checkpoint source position ($progress)")
+      }
+    }
 
     // Spark persists the end first, Delta commits the epoch, then Spark publishes the commit.
     if (batch == 0L && commit.isEmpty && pristine) return
@@ -56,12 +75,31 @@ private[streaming] object StreamingCheckpointProgress {
       sink.transactions.getOrElse(query, refuse(s"no Delta transaction for the checkpoint query ID ($progress)"))
     if (epoch == batch || commit.contains(epoch)) return
 
-    // Committed replay repair copies both native records without running a sink batch.
-    val repaired = committed.exists { case (id, record) =>
-      id >= 2L && epoch == id - 1L && !manager.exists(new Path(root, "state")) &&
-      offsets.get(epoch).exists(original => offsets.get(id).contains(original)) &&
-      commits.get(epoch).contains(record)
+    // Only a verified, stateless copy may advance Spark's commit without a sink batch.
+    def mismatch(): Nothing = refuse(s"checkpoint ($progress) disagrees with Delta query epoch $epoch")
+    val (id, record)        = committed.getOrElse(mismatch())
+    if (id < 2L || epoch != id - 1L || manager.exists(new Path(root, "state"))) mismatch()
+    val copy = offsets.get(id).getOrElse(mismatch())
+    if (copy.offsets.exists(_.isEmpty)) mismatch()
+    val original       = offsets.get(epoch)
+    val originalCommit = commits.get(epoch)
+    if (original.exists(_ != copy) || originalCommit.exists(_ != record)) mismatch()
+
+    // With one retained batch Spark can purge both originals before the next sink write.
+    // Keep one receipt outside the purged logs, never derive it from the surviving copy alone.
+    val proof      = new Path(StreamingTableMetadata.definitionPath(target).getParent, "committed-replay-v1")
+    val fs         = proof.getFileSystem(conf)
+    val positions  = copy.offsets.flatten.map(_.json).mkString("\n")
+    val generation = StreamingDeltaReset.generation(target)
+    val metadata   = copy.metadata.fold("")(_.json)
+    val digest  = StreamingTableDefinition.sha256(s"$generation\n$query\n$epoch\n$metadata\n$positions\n${record.json}")
+    val exists  = fs.exists(proof)
+    val matches = exists && StreamingTableMetadata.readText(fs, proof) == digest
+    if (original.isEmpty || originalCommit.isEmpty) {
+      if (batch == id || !matches) mismatch()
+    } else if (batch == id && !matches) {
+      if (exists) StreamingTableMetadata.writeReplacingAtomically(spark, proof, digest.getBytes(UTF_8))
+      else StreamingTableMetadata.writeNewAtomically(fs, proof, digest.getBytes(UTF_8))
     }
-    if (!repaired) refuse(s"checkpoint ($progress) disagrees with Delta query epoch $epoch")
   }
 }
