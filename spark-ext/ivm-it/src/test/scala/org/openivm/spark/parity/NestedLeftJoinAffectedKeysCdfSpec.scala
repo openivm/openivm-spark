@@ -11,6 +11,42 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
   )
   override protected def keepCompiledProgram: Boolean = true
 
+  it("keeps unaffected revisions out of the change feed on a composite lookup match") {
+    sql("CREATE TABLE nla_parts (item INT, rev INT) USING DELTA")
+    sql("CREATE TABLE nla_codes (item INT, rev INT, code INT) USING DELTA")
+    sql("INSERT INTO nla_parts VALUES (1,1),(1,2),(2,1)")
+    sql("INSERT INTO nla_codes VALUES (1,2,8),(2,1,9)")
+    val query = "SELECT f.item,f.rev,c.code FROM nla_parts f LEFT JOIN `default`.`nla_codes` c " +
+      "ON f.item=c.item AND f.rev=c.rev"
+    sql(s"CREATE MATERIALIZED VIEW nla_join REFRESH POLICY INCREMENTAL STRICT AS $query")
+    val before = mvDataVersion("nla_join")
+    sql("INSERT INTO nla_codes VALUES (1,1,7)")
+    refreshMv("nla_join")
+    assertMvCorrect("nla_join", query)
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1)
+      .load(mvDataLocation("nla_join"))
+      .where("item <> 1 OR rev <> 1")
+      .count() shouldBe 0L
+  }
+
+  it("keeps the previous owner when a single equality reads a joined lookup") {
+    sql("CREATE TABLE nla_buckets (code STRING) USING DELTA")
+    sql("CREATE TABLE nla_links (item INT) USING DELTA")
+    sql("CREATE TABLE nla_tags (item INT, tag STRING) USING DELTA")
+    sql("INSERT INTO nla_buckets VALUES (NULL),('next')")
+    sql("INSERT INTO nla_links VALUES (1)")
+    val body = """SELECT b.code,r.item FROM nla_buckets b LEFT JOIN (
+                 |  SELECT l.item,t.tag FROM nla_links l LEFT JOIN nla_tags t ON l.item=t.item
+                 |) r ON b.code <=> r.tag""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW nla_items REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql("INSERT INTO nla_tags VALUES (1,'next')")
+    refreshMv("nla_items")
+    assertMvCorrect("nla_items", body)
+  }
+
   it("repairs an exposed base key through computed and repeated lookup joins") {
     sql("CREATE TABLE reports (id INT, category INT, owner STRING) USING DELTA")
     sql("CREATE TABLE assignments (id INT, owner STRING) USING DELTA")

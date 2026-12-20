@@ -246,13 +246,15 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
       typedReplacement: Boolean = false,
       prepareChangeViews: () => Unit = () => (),
       appendOnlySources: Set[String] = Set.empty,
-      directFact: Option[BoundedLeftJoinFact] = None
+      directFact: Option[BoundedLeftJoinFact] = None,
+      lookupCut: Option[CdfCreateSnapshots.Captured] = None
   ): Option[Repair] = try {
     val parser   = spark.sessionState.sqlParser
     val resolver = spark.sessionState.conf.resolver
     val ids      = sources.map(source => source -> parser.parseTableIdentifier(source))
 
-    def sourceOf(node: LogicalPlan): Option[String] = {
+    val pinned = new java.util.IdentityHashMap[LogicalPlan, String]()
+    def sourceOf(node: LogicalPlan): Option[String] = Option(pinned.get(node)).orElse {
       val id = node match {
         case v: View if MvProjectionSource.isProjection(v) => Some(v.desc.identifier)
         case r: LogicalRelation                            => r.catalogTable.map(_.identifier)
@@ -332,7 +334,7 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
         // lookup is DISTINCT only if all grouping columns are still present.
         case a: Aggregate if selectsGroupingKeys(a) => Distinct(Project(a.aggregateExpressions, a.child))
       }
-      else analyzed
+      else lookupCut.fold(analyzed)(_.bind(spark, analyzed, (leaf, s) => pinned.put(leaf, s.name)))
     val observed = inputs(plan).getOrElse(return None)
     if (observed.tail.contains(observed.head) || observed.toSet != sources.toSet || !active.subsetOf(observed.toSet))
       return None
@@ -347,7 +349,9 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     if (
       !lineage.forall { key =>
         val compiledBase = parser.parseTableIdentifier(key.relation)
-        resolver(base.table, compiledBase.table) && base.database == compiledBase.database
+        (resolver(base.table, compiledBase.table) && base.database == compiledBase.database) ||
+        (lookupCut.nonEmpty && compiledBase.database.isEmpty &&
+          resolver(compiledBase.table, s"openivm_source_snapshot_${base.table}"))
       }
     ) return None
 
