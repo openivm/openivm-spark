@@ -40,6 +40,13 @@ evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
 
+An ahead cursor alone cannot certify a newer input version. A quiet
+promotion must prove that the intervening source history preserved the
+rows. A replaced peer does not inherit the old input's cursor. Ordinary
+`REFRESH` can retain its existing version without repairing cursors when
+legacy identity records are absent or a clocked no-op verified a benign
+target property update. Guarded refresh still requires the physical ID.
+
 For a scoped `INCREMENTAL STRICT` CDF window refresh, `incremental_executed`
 with reason `window_partition_keys` means the engine applied affected input
 domains below the windows. The `window_execution_scope` profile step reports
