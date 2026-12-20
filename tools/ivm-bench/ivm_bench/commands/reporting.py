@@ -10,14 +10,13 @@ from ivm_bench.adapters.storage import SITE_ORIGIN, public_url, strong
 from ivm_bench.cli import CommandRegistry, comparison_option, etag_option, log, main_option, snapshot_etag
 from ivm_bench.context import RunLayout, Workspace
 from ivm_bench.domain.comparison import Comparison
-from ivm_bench.domain.documents import read_json_object, write_json
+from ivm_bench.domain.documents import file_sha256, write_json
 from ivm_bench.domain.errors import IvmBenchError, require
 from ivm_bench.services import engine
-from ivm_bench.services.analysis import ModelInventory, SnapshotAnalyzer
+from ivm_bench.services.analysis import INVENTORY, ModelInventory, SnapshotAnalyzer
 from ivm_bench.services.export import SiteExporter, require_cors
-from ivm_bench.services.markdown import COMMENT_LIMIT, CommentRenderer, ReportLinks
-
-INVENTORY = "tools/spark-openivm-model-inventory.json"
+from ivm_bench.services.history import verified_history
+from ivm_bench.services.markdown import CommentRenderer, ReportLinks
 
 
 def report(workspace: Workspace, comparison: Comparison, layout: RunLayout) -> None:
@@ -25,15 +24,16 @@ def report(workspace: Workspace, comparison: Comparison, layout: RunLayout) -> N
     bench = workspace.checkout(comparison.benchmark)
     analyzer = SnapshotAnalyzer(comparison, ModelInventory.load(bench / INVENTORY))
     try:
-        result = analyzer.analyze(layout.parquet(comparison), layout.manifest)
+        result = analyzer.analyze(layout.parquet(comparison), layout.manifest, ci=workspace.actions is not None)
     except (KeyError, TypeError, ValueError) as error:
         raise IvmBenchError(f"Malformed snapshot evidence ({type(error).__name__})") from None
-    links = ReportLinks.public(comparison) if workspace.actions else ReportLinks.local(comparison)
-    comment = CommentRenderer(links).render(result)
-    require(len(comment.encode()) <= COMMENT_LIMIT, "The review comment exceeds GitHub's size limit")
     write_json(layout.report, result)
-    layout.comment.write_text(comment, encoding="utf-8")
     log(f"report: {layout.report}")
+    if workspace.actions:
+        workspace.actions.output("report_sha256", file_sha256(layout.report)[0])
+        return
+    comment = CommentRenderer(ReportLinks.local(comparison)).render(result)
+    layout.comment.write_text(comment, encoding="utf-8")
     log(f"comment: {layout.comment}")
 
 
@@ -52,6 +52,10 @@ def served_snapshot(workspace: Workspace, comparison: Comparison, layout: RunLay
 
 
 def render(workspace: Workspace, comparison: Comparison, layout: RunLayout, etag: str | None) -> None:
+    report = workspace.load_report(layout)
+    digest = workspace.history_digest() if workspace.actions else None
+    if digest is not None:
+        verified_history(comparison, report, digest)
     docker = Docker()
     with engine.exclusive(docker):
         engine.require_idle(docker)
@@ -61,14 +65,14 @@ def render(workspace: Workspace, comparison: Comparison, layout: RunLayout, etag
             if workspace.actions:
                 # The comment's live views load this same published blob from the public site.
                 require_cors(url, SITE_ORIGIN, version)
-            exports = exporter.export(comparison, read_json_object(layout.report), url, version, layout.exports)
+            exports = exporter.export(comparison, report, url, version, layout.exports, digest)
     for png in exports:
         log(f"{png.role}: {layout.exports / f'{png.role}.png'} (sha256 {png.sha256[:12]}, receipt verified)")
 
 
 class Report:
     name = "report"
-    help = "validate the paired Parquet and write report.json plus the review comment"
+    help = "validate the paired Parquet and write report.json plus a local comment preview outside CI"
 
     def configure(self, parser: argparse.ArgumentParser) -> None:
         comparison_option(parser)

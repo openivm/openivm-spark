@@ -11,9 +11,10 @@ import scala.collection.mutable
 
 class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-union") with CdfMode {
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.StateSyncAsyncEnabledKey -> "false")
-  private val hash                                           = "0123456789abcdef0123456789abcdef"
-  private val strict =
-    s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT"
+
+  private val hash   = "0123456789abcdef0123456789abcdef"
+  private val props  = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"
+  private val strict = s"$props REFRESH POLICY INCREMENTAL STRICT"
   private def guarded(view: String) =
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
 
@@ -198,5 +199,50 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
       intercept[IllegalStateException](guarded(view)).getMessage should include("INCREMENTAL STRICT")
       mvDataVersion(view) shouldBe version
     } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
+  }
+
+  it("checks the projected UNION baseline before a direct append after AUTO promotion") {
+    restartSpark(extraSparkConf + (DistinctPresence.SignedProjectionEnabledKey -> "true"))
+    val zone = "spark.sql.session.timeZone"
+    MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+      val view   = "sdu_promoted"
+      val tables = Seq("sdu_promo_a", "sdu_promo_b")
+      tables.foreach { t =>
+        sql(s"CREATE TABLE $t (id INT, stamp TIMESTAMP, label STRING) USING DELTA")
+        sql(s"INSERT INTO $t VALUES (1,TIMESTAMP '2026-01-01 12:00:00Z','fixed')")
+      }
+      val body = """WITH arms AS (
+                   | SELECT 'front' AS lane,id,stamp,label FROM sdu_promo_a WHERE id IS NOT NULL
+                   | UNION ALL SELECT 'back',id,stamp,label FROM sdu_promo_a WHERE label IS NOT NULL
+                   | UNION ALL SELECT 'side',id,stamp,label FROM sdu_promo_b WHERE id IS NOT NULL
+                   |), labels AS (
+                   | SELECT DISTINCT lane,id,CAST(stamp AS DATE) AS d,LOWER(label) AS item FROM arms
+                   |) SELECT * FROM labels""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $view $props AS $body")
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      def meta = MvCatalog.lookup(spark, id).get
+      def cut = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+      meta.refreshTypeName shouldBe "GROUP_RECOMPUTE"
+      meta.properties should contain key (WindowPartitionKeys.SettingsKey)
+      sql("INSERT INTO sdu_promo_b VALUES (2,TIMESTAMP '2026-01-03 00:30:00Z','late')")
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+        assertMvCorrect(view, body)
+      }
+      meta.properties.get(WindowPartitionKeys.SettingsKey) shouldBe None
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
+      def append(i: Int): Unit =
+        tables.foreach(t => sql(s"INSERT INTO $t VALUES ($i,TIMESTAMP '2026-01-05 12:00:00Z','other')"))
+      append(3)
+      val before = cut
+      intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("Missing grouped SQL settings")
+      cut shouldBe before
+
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL")
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
+      append(4)
+      guarded(view).getAs[String]("reason") shouldBe "cdf_distinct_union_append"
+      assertMvCorrect(view, body)
+    }
   }
 }

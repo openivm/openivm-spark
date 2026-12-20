@@ -1,5 +1,6 @@
 """Where ivm-bench runs: the repository, its pins, the optional GitHub Actions context and run artifacts."""
 
+import hashlib
 import os
 import re
 from collections.abc import Mapping
@@ -10,7 +11,7 @@ from typing import Any
 
 from ivm_bench.adapters.git import Git
 from ivm_bench.adapters.github import GitHubApi
-from ivm_bench.domain.comparison import SOURCE_REPO, Comparison, Pin, Pins, is_sha, parse_comparison_id
+from ivm_bench.domain.comparison import SOURCE_REPO, Comparison, Pin, Pins, is_digest, is_sha, parse_comparison_id
 from ivm_bench.domain.documents import json_object, read_bounded, read_json_object, write_json
 from ivm_bench.domain.errors import IvmBenchError, require
 
@@ -171,6 +172,18 @@ class Workspace:
         layout = self.layout(comparison.id)
         write_json(layout.comparison, comparison.to_json())
         return layout
+
+    def load_report(self, layout: RunLayout) -> dict[str, Any]:
+        data = read_bounded(layout.report, 16 << 20)
+        if self.actions:
+            require(hashlib.sha256(data).hexdigest() == self.env.get("IVM_BENCH_REPORT_SHA256"),
+                    "Missing or mismatched analysed report digest")
+        return json_object(data.decode("utf-8"))
+
+    def history_digest(self) -> str:
+        digest = self.env.get("IVM_BENCH_HISTORY_SHA256", "")
+        require(self.actions and is_digest(digest), "Expected the snapshot job's history SHA-256")
+        return digest
 
     def load_comparison(self, comparison_id: str | None, main_sha: str | None = None) -> tuple[Comparison, RunLayout]:
         """Read comparison.json as data; in CI it must equal the identity rebuilt from trusted context."""
