@@ -803,18 +803,23 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val input =
               if (local) read(w.child, d, old)
               else completeGroups(w.child, w.partitionSpec, d.copy(beforeRank = true), old)
-            val allWinners = allowPeers && firstOnly.get(w) == java.lang.Boolean.TRUE
-            val ordered    = if (partial) rankedPeers(w, input, allWinners) else w.copy(child = input)
-            val checked =
-              if (!partial || allWinners) ordered
-              else if ((d.sharedLookup && numbered) || calls.exists(positionSensitive))
-                stableLookup(ordered, peers, w.child.output, if (numbered) "ROW_NUMBER" else "window")
+            def checkPeers(rows: LogicalPlan): LogicalPlan =
+              if ((d.sharedLookup && numbered) || calls.exists(positionSensitive))
+                stableLookup(rows, peers, w.child.output, if (numbered) "ROW_NUMBER" else "window")
               else {
-                val stable = stableAggregates(ordered, peers, calls, window = true)
+                val stable = stableAggregates(rows, peers, calls, window = true)
                 if (numbered && !d.terms.forall(functionOf(_, peers)))
                   unsplit(stable, d, peers, Literal(1), "ROW_NUMBER")
                 else stable
               }
+            // Only rank-one probes need to discard losers before checking.
+            // Otherwise stage the input, keeping the rank visible to PrefixRangeMin.
+            val checked =
+              if (!partial) w.copy(child = input)
+              else if (firstOnly.get(w) == java.lang.Boolean.TRUE) {
+                val winners = rankedPeers(w, input, allWinners = allowPeers)
+                if (allowPeers) winners else checkPeers(winners)
+              } else w.copy(child = checkPeers(input))
             if (local) checked else d.restrict(checked)
           case a: Aggregate =>
             def aggregate(input: LogicalPlan): LogicalPlan = {
