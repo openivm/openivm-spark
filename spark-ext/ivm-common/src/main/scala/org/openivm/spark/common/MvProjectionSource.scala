@@ -2,6 +2,9 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
+import org.apache.spark.sql.delta.Snapshot
+import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.StructType
 
@@ -68,12 +71,34 @@ object MvProjectionSource {
       spark: SparkSession,
       source: String,
       options: Map[String, String],
-      resolved: DataFrame
+      resolved: DataFrame,
+      cdfEnd: Option[Snapshot] = None
   ): DataFrame = {
-    val frame = readProjection(spark, resolved, options)
-      .getOrElse(spark.read.format("delta").options(options).table(source))
+    val readOptions =
+      if (cdfEnd.isDefined)
+        options ++ Map("ignoreMissingFiles" -> "false", "ignoreCorruptFiles" -> "false")
+      else options
+    val frame = readProjection(spark, resolved, readOptions).getOrElse {
+      val reader = spark.read.format("delta").options(readOptions)
+      cdfEnd.fold(reader.table(source))(end => reader.load(end.deltaLog.dataPath.toString))
+    }
+    cdfEnd.foreach(verifyFeed(frame, source, options("startingVersion").toLong, _))
     if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedStatistics.sized(spark, frame)
     else frame
+  }
+
+  // Delta can resolve CDF columns against a newer schema even with an explicit endingVersion.
+  private[spark] def verifyFeed(frame: DataFrame, source: String, start: Long, end: Snapshot): Unit = {
+    val scans = frame.queryExecution.analyzed.collect { case r: LogicalRelation => r.relation }
+    val matches = scans match {
+      case Seq(feed: CDCReader.DeltaCDFRelation) =>
+        val bound = feed.snapshotWithSchemaMode.snapshot
+        bound.deltaLog.dataPath == end.deltaLog.dataPath && bound.metadata.id == end.metadata.id &&
+        bound.metadata.schema == end.metadata.schema && feed.startingVersion.contains(start) &&
+        feed.endingVersion.contains(end.version)
+      case _ => false
+    }
+    require(matches, s"Source '$source' did not bind the collected CDF range")
   }
 
   def readProjection(spark: SparkSession, logical: DataFrame, options: Map[String, String]): Option[DataFrame] = {

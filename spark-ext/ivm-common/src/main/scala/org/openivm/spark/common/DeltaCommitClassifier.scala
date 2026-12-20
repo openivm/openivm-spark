@@ -1,7 +1,7 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.actions.{Action, AddCDCFile, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
 
 sealed trait BatchVerdict
@@ -45,13 +45,15 @@ object DeltaCommitClassifier {
   def classify(spark: SparkSession, tableNameOrPath: String, lastConsumedVersion: Long): BatchVerdict =
     classify(deltaLogFor(spark, tableNameOrPath), lastConsumedVersion)
 
-  private[spark] def classify(deltaLog: DeltaLog, lastConsumedVersion: Long): BatchVerdict = {
-    val snapshot = deltaLog.update()
-    val latest   = snapshot.version
+  private[spark] def classify(deltaLog: DeltaLog, lastConsumedVersion: Long): BatchVerdict =
+    classify(deltaLog.update(), lastConsumedVersion)
+
+  private[spark] def classify(snapshot: Snapshot, lastConsumedVersion: Long): BatchVerdict = {
+    val latest = snapshot.version
     if (lastConsumedVersion >= latest) Noop
     else
       DeltaCommitSummaries
-        .range(deltaLog, snapshot.metadata.id, lastConsumedVersion + 1L, latest)
+        .range(snapshot.deltaLog, snapshot.metadata.id, lastConsumedVersion + 1L, latest)
         .map(_._2.verdict)
         .foldLeft(Noop: BatchVerdict)(combine)
   }

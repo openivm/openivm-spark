@@ -48,7 +48,7 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -6498,6 +6498,12 @@ case class RefreshMaterializedViewCommand(
         Seq.empty
       }
 
+      // Retain the snapshots that determined the change ranges, including quiet
+      // inputs. A later lookup can observe a commit outside this refresh.
+      val collectJoin = propagation.mode == ChangeFeedMode.Cdf && meta.queryHasJoin && !clocked &&
+        !forcedFull && !initializingPolicy && stateLag.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh
+      val joinSnapshots = Map.newBuilder[String, Snapshot]
+
       // Resolve a managed CDF input once under its upstream read lock. Only the exact
       // physical table named by the dependency is reusable, and only for this refresh.
       val plainFull = forcedFull && meta.refreshType == RefreshTypeCode.FullRefresh
@@ -6516,7 +6522,10 @@ case class RefreshMaterializedViewCommand(
                 if normalizeDeltaPath(log.dataPath) == dep.deltaLogDataPath
                 snapshot = log.update()
                 if snapshot.metadata.id == dep.deltaTableMetadataId && snapshot.version >= 0L
-              } yield source -> CdfChangePropagation.ResolvedSource(rows, log, snapshot.version)
+              } yield {
+                if (collectJoin) joinSnapshots += source -> snapshot
+                source -> CdfChangePropagation.ResolvedSource(rows, log, snapshot.version)
+              }
             }.toOption.flatten
           }
         }.toMap
@@ -6533,8 +6542,7 @@ case class RefreshMaterializedViewCommand(
         else None
       if (profile.isActive)
         evidenceQuery = lockedDefinition.orElse(RefreshEvidence.analyzedQuery(spark, profile, meta))
-      // Only a bounded UNION preflight can reuse an unlocked log. Keep
-      // these handles local to this refresh and separate from resolvedCdf.
+      // Keep unlocked handles local to this refresh and separate from resolvedCdf.
       // The schema check resolves the name again. A proven append still
       // requires both the original path and the table identity to match.
       lazy val appendUnion = meta.refreshType == RefreshTypeCode.SimpleProjection &&
@@ -6561,6 +6569,24 @@ case class RefreshMaterializedViewCommand(
         executionSnapshotPinsByQualified.isEmpty &&
         (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || distinctUnion || nullableInputs.nonEmpty)
       val unionLogs = Map.newBuilder[String, DeltaLog]
+      def collectRegular(): Seq[ChangeBatch] = propagation match {
+        case cdf: CdfChangePropagation if resolvedCdf.nonEmpty || collectUnion || requireCommittedCut || collectJoin =>
+          if (resolvedCdf.nonEmpty)
+            profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
+          cdf.collectChangesAt(
+            spark,
+            viewNameStr,
+            changeFeedSources,
+            sourceWatermarks,
+            resolvedCdf,
+            (source, snapshot) => {
+              if (collectUnion) unionLogs += source    -> snapshot.deltaLog
+              if (collectJoin) joinSnapshots += source -> snapshot
+            },
+            requireCommittedCut = requireCommittedCut
+          )
+        case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
+      }
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
         RefreshPerf.timePhase(refreshId, viewLabel, "collect_staging") {
           if (distinctPresence && !forcedFull && propagation.requiresDmlInterception) {
@@ -6575,13 +6601,8 @@ case class RefreshMaterializedViewCommand(
           else
             preparedSourceAdvance match {
               case Some(advance) =>
-                val pendingRegular = propagation.collectChanges(
-                  spark,
-                  viewNameStr,
-                  changeFeedSources,
-                  sourceWatermarks
-                )
-                val pinnedSources = advance.repin.currentVersions.keySet.map(_.toLowerCase)
+                val pendingRegular = collectRegular()
+                val pinnedSources  = advance.repin.currentVersions.keySet.map(_.toLowerCase)
                 val unpinnedPending =
                   pendingRegular.filterNot(batch => pinnedSources.contains(batch.baseTable.toLowerCase))
                 if (unpinnedPending.nonEmpty)
@@ -6592,27 +6613,22 @@ case class RefreshMaterializedViewCommand(
                   )
                 advance.retainFrozenStaging(pendingRegular)
                 advance.changeBatches
-              case None =>
-                propagation match {
-                  case cdf: CdfChangePropagation if resolvedCdf.nonEmpty || collectUnion || requireCommittedCut =>
-                    if (resolvedCdf.nonEmpty)
-                      profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
-                    cdf.collectChangesAt(
-                      spark,
-                      viewNameStr,
-                      changeFeedSources,
-                      sourceWatermarks,
-                      resolvedCdf,
-                      (source, log) => if (collectUnion) { unionLogs += source -> log; () },
-                      requireCommittedCut = requireCommittedCut
-                    )
-                  case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
-                }
+              case None => collectRegular()
             }
         }
       }
 
+      val joinedCut = new JoinedCdfCut(spark, joinSnapshots.result())
+      if (collectJoin) {
+        require(joinedCut.snapshots.keySet == changeFeedSources.toSet, "Incomplete joined CDF input cut")
+        require(
+          meta.sourceTables.map(_.split("\\.").last.toLowerCase(java.util.Locale.ROOT)).distinct.size ==
+            meta.sourceTables.distinct.size,
+          "Ambiguous joined CDF input names"
+        )
+      }
       CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
+      if (collectedChangeBatches.nonEmpty) joinedCut.verify()
 
       // A tracked source that is now a different physical Delta table (dropped and recreated) has no
       // change rows relative to the view's rows, and its restarted versions can sit at or below the
@@ -6921,7 +6937,8 @@ case class RefreshMaterializedViewCommand(
                 spark,
                 ordinaryCdf,
                 proveAppend = tryCheckedUnionAppend,
-                resolved = resolvedCdf.map { case (s, r) => s -> r.log } ++ appendLogs
+                resolved = if (collectJoin) joinedCut.snapshots.map { case (s, end) => s -> end.deltaLog }
+                else resolvedCdf.map { case (s, r) => s -> r.log } ++ appendLogs
               )
             }
           }
@@ -6954,24 +6971,22 @@ case class RefreshMaterializedViewCommand(
         )
       }
 
-      // Regular N-term SQL reads unchanged relations from the snapshot immediately
-      // before this refresh. Metadata watermarks describe MV creation and become
-      // stale after the first CDF refresh, so reconstruct that pre-refresh snapshot:
-      // changed sources start at their consumed version, while unchanged sources
-      // are already at their current version.
+      // An unchanged join input has the same before and after image at collection,
+      // not at the later instant when the native SQL is assembled.
       lazy val sourceSnapshotWatermarks: Map[String, ChangeWatermark] =
-        if (cdfChangeBatches.nonEmpty) {
+        if (cdfChangeBatches.nonEmpty || joinedCut.snapshots.nonEmpty) {
           val changed = cdfChangeBatches
             .groupBy(_.baseTable)
             .map { case (source, batches) =>
               source -> ChangeWatermark.DeltaVersion(batches.map(_.startVersionExclusive).min)
             }
-          val unchanged = changeFeedSources.filterNot(changed.contains)
-          propagation.currentWatermarks(spark, unchanged) ++
-            sourceWatermarks.filter { case (source, _) => frozenSources.contains(source.toLowerCase) } ++ changed
-        } else {
-          sourceWatermarks
-        }
+          val current =
+            if (collectJoin) joinedCut.snapshots.map { case (s, end) => s -> ChangeWatermark.DeltaVersion(end.version) }
+            else propagation.currentWatermarks(spark, changeFeedSources.filterNot(changed.contains))
+          current ++ sourceWatermarks.filter { case (source, _) =>
+            frozenSources.contains(source.toLowerCase)
+          } ++ changed
+        } else sourceWatermarks
 
       val classifierFailedSources = scala.collection.mutable.Set.empty[String]
       lazy val cdfBatchVerdicts: Map[String, BatchVerdict] =
@@ -6986,9 +7001,9 @@ case class RefreshMaterializedViewCommand(
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
-                    resolvedCdf.get(source) match {
-                      case Some(input) => DeltaCommitClassifier.classify(input.log, startVersion)
-                      case None        => DeltaCommitClassifier.classify(spark, source, startVersion)
+                    joinedCut.snapshots.get(source).orElse(resolvedCdf.get(source).map(_.log.update())) match {
+                      case Some(end) => DeltaCommitClassifier.classify(end, startVersion)
+                      case None      => DeltaCommitClassifier.classify(spark, source, startVersion)
                     }
                   }
                 catch {
@@ -7010,16 +7025,17 @@ case class RefreshMaterializedViewCommand(
           resolvedCdf.iterator.map { case (source, input) =>
             val rows = if (bindSnapshotFiles) LockedDeltaScan.bind(input) else input.rows
             if (rows ne input.rows) profile.appendStep("locked_snapshot_files", "", 0L)
-            source -> rows
+            source -> (if (rows eq input.rows) joinedCut.rows(source, rows) else rows)
           }.toMap
         else Map.empty[String, DataFrame]
-      lazy val originalAnalyzed =
+      lazy val originalAnalyzed = joinedCut.bind(
         if (lockedInputs.isEmpty || pinnedQuery)
           spark.sql(meta.querySql).queryExecution.analyzed
         else
           (if (bindSnapshotFiles) None else lockedDefinition)
             .orElse(AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, lockedInputs))
             .getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
+      )
       val canConsumeCdfWithoutWrite =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh && !clocked &&
@@ -7054,7 +7070,7 @@ case class RefreshMaterializedViewCommand(
                     Try(CdfNetChangeGrouping.windowColumns(spark, originalAnalyzed, meta.sourceTables.head))
                       .getOrElse(Map.empty[String, Set[String]])
                   else Map.empty[String, Set[String]]
-                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches, observed)
+                cdfSourceBatchesHaveNetChanges(spark, cdfChangeBatches, joinedCut.snapshots, observed)
               }
             }
             !hasNetChanges
@@ -7222,7 +7238,7 @@ case class RefreshMaterializedViewCommand(
                 }
                 .getOrElse {
                   val relation = resolvedCdf.get(source).map(_.rows).getOrElse(spark.table(source))
-                  relations += source -> relation
+                  relations += source -> joinedCut.rows(source, relation)
                   relation.schema
                 }
               source -> schema
@@ -7534,6 +7550,9 @@ case class RefreshMaterializedViewCommand(
             .load(log.dataPath.toString)
             .filter("_change_type = 'insert'")
           val source = batch.baseTable
+          joinedCut.snapshots
+            .get(source)
+            .foreach(MvProjectionSource.verifyFeed(raw, source, batch.startVersionExclusive + 1L, _))
           Some(
             MvProjectionSource.project(
               raw,
@@ -8443,7 +8462,7 @@ case class RefreshMaterializedViewCommand(
               // key. CREATE already checked this restored projection.
               val physicalSql =
                 meta.properties.getOrElse(SparkExpressionPrepass.RestoredInitialLoadProperty, meta.querySql)
-              val query   = spark.sql(physicalSql).queryExecution.analyzed
+              val query   = joinedCut.bind(spark.sql(physicalSql).queryExecution.analyzed)
               val lookups = meta.sourceTables.filterNot(_ == batch.baseTable)
               for {
                 log <- DeltaTableVersion.deltaLogOption(spark, batch.baseTable)
@@ -8492,15 +8511,23 @@ case class RefreshMaterializedViewCommand(
           if (canBindCdf && projectionInputs.nonEmpty && !SparkTimeTravelSql.hasSnapshotPin(sql))
             AppendOnlyProjection.analyzeWithResolvedSources(spark, sql, projectionInputs)
           else None
-        known.getOrElse(spark.sql(sql).queryExecution.analyzed)
+        joinedCut.bind(known.getOrElse(spark.sql(sql).queryExecution.analyzed))
       }
       lazy val signedPlan =
         if (canBindCdf && projectionInputs.size > lockedInputs.size) analyzeForRepair(meta.querySql)
         else originalAnalyzed
       def recordSmallGroup(bytes: Long): Unit =
         profile.appendStep("coalesced_cdf_group", s"estimated_bytes=$bytes", 0L)
+      def feedInput(source: String): Option[DataFrame] =
+        if (collectJoin) currentSourceRelations.get(source) else resolvedCdf.get(source).map(_.rows)
       def changedRows(source: String): DataFrame =
-        cdfRows(spark, source, Seq(changedInputs(source)), if (canBindCdf) projectionInputs.get(source) else None)
+        cdfRows(
+          spark,
+          source,
+          Seq(changedInputs(source)),
+          if (canBindCdf) projectionInputs.get(source) else None,
+          joinedCut.snapshots.get(source)
+        )
       if (
         meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
         !meta.usesBackingDataTable && !filteredBackingCascade && meta.sourceTables.size == 1 &&
@@ -8594,7 +8621,7 @@ case class RefreshMaterializedViewCommand(
                     AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, currentSourceRelations)
                   else None
                 bound.foreach(_ => profile.appendStep("cdf_union_reuse_analysis", "", 0L))
-                bound.getOrElse(spark.sql(physical).queryExecution.analyzed)
+                joinedCut.bind(bound.getOrElse(spark.sql(physical).queryExecution.analyzed))
               }
               val changed = cdfChangeBatches.map(_.baseTable).toSet
               val lookups = meta.sourceTables
@@ -8915,7 +8942,8 @@ case class RefreshMaterializedViewCommand(
                 meta.sourceTables,
                 changedInputs.keySet,
                 if ((keyedFeed && feedRepairAllowed) || dateUnion) Nil else direct(),
-                if (keyedFeed || dateUnion) resolvedCdf.map { case (s, r) => s -> r.rows }
+                if (keyedFeed && collectJoin) lockedInputs
+                else if (keyedFeed || dateUnion) resolvedCdf.map { case (s, r) => s -> r.rows }
                 else Map.empty,
                 changedRows,
                 grid = grid.isDefined
@@ -8928,7 +8956,8 @@ case class RefreshMaterializedViewCommand(
                 changedInputs.keySet,
                 direct(),
                 changedRows,
-                () => profile.appendStep("group_projection_lookup_union", "", 0L)
+                () => profile.appendStep("group_projection_lookup_union", "", 0L),
+                joinedCut.bind
               )
           plan.flatMap { case candidate @ (keys, rows) =>
             if (UnionRepairKeys.matches(keys, rows, spark.table(groupTarget).schema)) Right(candidate)
@@ -9046,7 +9075,9 @@ case class RefreshMaterializedViewCommand(
                 val inputs = currentSourceRelations ++ lockedInputs
                 val bound  = AppendOnlyProjection.analyzeWithResolvedSources(spark, physical, inputs)
                 bound.foreach(_ => profile.appendStep("left_join_typed_reuse_analysis", "", 0L))
-                InlineCTE(alwaysInline = true)(bound.getOrElse(spark.sql(physical).queryExecution.analyzed))
+                InlineCTE(alwaysInline = true)(
+                  joinedCut.bind(bound.getOrElse(spark.sql(physical).queryExecution.analyzed))
+                )
               }
               if (
                 query.output.map(a => a.name -> a.dataType) != target.fields.toSeq.map(f => f.name -> f.dataType) ||
@@ -9079,7 +9110,8 @@ case class RefreshMaterializedViewCommand(
                               source,
                               freshSchemas(source),
                               Seq(batch),
-                              resolvedCdf.get(source).map(_.rows)
+                              feedInput(source),
+                              joinedCut.snapshots.get(source)
                             )
                           case _ => propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
                         }
@@ -9370,7 +9402,8 @@ case class RefreshMaterializedViewCommand(
                             qualTable,
                             schema,
                             tableBatches,
-                            resolvedCdf.get(qualTable).map(_.rows)
+                            feedInput(qualTable),
+                            joinedCut.snapshots.get(qualTable)
                           )
                           if (partitionedWindow || strictGroup || strictLookup)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
@@ -9606,6 +9639,13 @@ case class RefreshMaterializedViewCommand(
           lazy val batchHasReplace: Boolean =
             hasReplacementBatch(changeBatches, cdfBatchVerdicts.values)
 
+          val currentRelations = joinedCut.snapshots.keysIterator.map { source =>
+            val view = s"openivm_source_snapshot_${source.split("\\.").last}"
+            currentSourceRelations(source).createOrReplaceTempView(view)
+            sourceSnapshotTempViews += view
+            source -> quoteCol(view)
+          }.toMap
+
           lazy val selectiveBroadcastTables: Seq[SparkRefreshRewriter.SelectiveBroadcastTable] =
             if (!FeatureGate.selectiveBroadcastEnabled(spark)) Seq.empty
             else {
@@ -9621,7 +9661,7 @@ case class RefreshMaterializedViewCommand(
                   if (sizeBytes <= thresholdBytes)
                     Some(
                       SparkRefreshRewriter.SelectiveBroadcastTable(
-                        shortName = qualifiedName.split("\\.").last,
+                        shortName = currentRelations.getOrElse(qualifiedName, qualifiedName.split("\\.").last),
                         qualifiedName = qualifiedName,
                         sizeBytes = sizeBytes
                       )
@@ -9659,6 +9699,8 @@ case class RefreshMaterializedViewCommand(
               val snapshotRelations = (snapshotVersions ++ sourceSnapshotAdvanceOldVersions).flatMap {
                 case (source, version) =>
                   if (executionSnapshotPinsByQualified.keys.exists(_.equalsIgnoreCase(source))) None
+                  else if (joinedCut.snapshots.get(source).exists(_.version == version))
+                    Some(source -> currentRelations(source))
                   else {
                     val relation = currentSourceRelations.get(source).orElse {
                       try Some(spark.table(source))
@@ -9672,11 +9714,15 @@ case class RefreshMaterializedViewCommand(
                           .publicSnapshot(spark, upstream, spark.table(source).schema, names, version)
                       })
                       .map { snapshot =>
-                        val tempName = s"openivm_source_snapshot_${source.split("\\.").last}"
+                        val prefix   = if (collectJoin) "openivm_source_before" else "openivm_source_snapshot"
+                        val tempName = s"${prefix}_${source.split("\\.").last}"
                         snapshot.createOrReplaceTempView(tempName)
                         sourceSnapshotTempViews += tempName
-                        source -> s"`${tempName.replace("`", "``")}`"
+                        source -> quoteCol(tempName)
                       }
+                      .orElse(joinedCut.snapshots.get(source).map { end =>
+                        source -> s"delta.${quoteCol(end.deltaLog.dataPath.toString)} VERSION AS OF $version"
+                      })
                   }
               }
               SparkRefreshRewriter.rewrite(
@@ -9720,6 +9766,7 @@ case class RefreshMaterializedViewCommand(
                 sourceSnapshotAdvanceOldVersions = sourceSnapshotAdvanceOldVersions,
                 mvVersionBeforeRefresh = Some(preApplyVersion),
                 sourceSnapshotRelations = snapshotRelations,
+                sourceCurrentRelations = currentRelations,
                 // Keep the signed old/new cascade recognizable so the CDF path can
                 // replace it with the target's single Delta commit.
                 reusePublishedSnapshotForCascade = propagation.requiresDmlInterception ||
@@ -10320,7 +10367,9 @@ case class RefreshMaterializedViewCommand(
                             .flatMap { physical =>
                               repair(
                                 profile.timeStep("left_join_physical_analysis") {
-                                  InlineCTE(alwaysInline = true)(spark.sql(physical).queryExecution.analyzed)
+                                  InlineCTE(alwaysInline = true)(
+                                    joinedCut.bind(spark.sql(physical).queryExecution.analyzed)
+                                  )
                                 },
                                 physicalProjection = true
                               )
@@ -11286,7 +11335,7 @@ case class RefreshMaterializedViewCommand(
                 windowCascadeMergeShape.filter(_ => preparedSourceAdvance.isEmpty).flatMap { shape =>
                   profile.timeStep("generate_refresh_sql.affected_join_prune") {
                     WindowJoinAffectedKeys
-                      .query(spark, meta.querySql, meta.sourceTables, shape.affectedCol)
+                      .query(spark, meta.querySql, meta.sourceTables, shape.affectedCol, currentRelations)
                       .map(body => s"CREATE OR REPLACE TEMPORARY VIEW ${quoteCol(shape.affectedViewName)} AS\n$body")
                   }
                 }
@@ -11327,7 +11376,8 @@ case class RefreshMaterializedViewCommand(
                               MvCatalog
                                 .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(source))
                                 .exists(_.refreshType == RefreshTypeCode.FullRefresh)
-                            }
+                            },
+                          joinedCut.bind
                         )
                       }
                   }
@@ -11366,7 +11416,8 @@ case class RefreshMaterializedViewCommand(
                           meta.sourceTables,
                           changed,
                           plan.columns,
-                          lockedLookups
+                          lockedLookups,
+                          joinedCut.bind
                         )
                         .map(rows => plan -> rows)
                     }
@@ -11586,7 +11637,7 @@ case class RefreshMaterializedViewCommand(
                     case (source, batches)
                         if !cdfBatchVerdicts.get(source).contains(BatchVerdict.Noop) &&
                           (cdfBatchVerdicts.get(source).contains(BatchVerdict.InsertOnly) ||
-                            cdfSourceBatchesHaveNetChanges(spark, batches)) =>
+                            cdfSourceBatchesHaveNetChanges(spark, batches, joinedCut.snapshots)) =>
                       source
                   }
                 }
@@ -13250,7 +13301,8 @@ case class RefreshMaterializedViewCommand(
       spark: SparkSession,
       source: String,
       batches: Seq[CdfChangeBatch],
-      resolved: Option[DataFrame] = None
+      resolved: Option[DataFrame] = None,
+      cdfEnd: Option[Snapshot] = None
   ): DataFrame =
     MvProjectionSource.read(
       spark,
@@ -13260,7 +13312,8 @@ case class RefreshMaterializedViewCommand(
         "startingVersion" -> (batches.map(_.startVersionExclusive).min + 1L).toString,
         "endingVersion"   -> batches.map(_.endVersionInclusive).max.toString
       ),
-      resolved.getOrElse(spark.table(source))
+      resolved.getOrElse(spark.table(source)),
+      cdfEnd
     )
 
   private def cdfBatchesContainOnlyInserts(spark: SparkSession, batches: Seq[CdfChangeBatch]): Boolean =
@@ -13283,6 +13336,7 @@ case class RefreshMaterializedViewCommand(
   private def cdfSourceBatchesHaveNetChanges(
       spark: SparkSession,
       batches: Seq[CdfChangeBatch],
+      snapshots: Map[String, Snapshot],
       observed: Map[String, Set[String]] = Map.empty
   ): Boolean =
     try {
@@ -13311,7 +13365,7 @@ case class RefreshMaterializedViewCommand(
                 .get
               val changeType = col("_change_type")
               val sign       = when(changeType.isin("insert", "update_postimage"), lit(1L)).otherwise(lit(-1L))
-              cdfRows(spark, source, sourceBatches)
+              cdfRows(spark, source, sourceBatches, cdfEnd = snapshots.get(source))
                 .filter(changeType.isin("insert", "delete", "update_preimage", "update_postimage"))
                 .groupBy(keys: _*)
                 .agg(sum(sign).as(net))
@@ -13320,13 +13374,16 @@ case class RefreshMaterializedViewCommand(
                 .nonEmpty
             }
             CdfNetChangeMemo.source(spark, source, sourceSchema) match {
-              case Some(feed) =>
+              case Some(feed)
+                  if snapshots
+                    .get(source)
+                    .forall(end => feed.path == end.deltaLog.dataPath.toString && feed.tableId == end.metadata.id) =>
                 CdfNetChangeMemo.getOrCompute(
                   feed,
                   sourceBatches.map(_.startVersionExclusive).min,
                   sourceBatches.map(_.endVersionInclusive).max
                 )(probe())
-              case None => probe()
+              case _ => probe()
             }
           }
         }

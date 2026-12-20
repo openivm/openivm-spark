@@ -347,7 +347,11 @@ private[commands] object NestedLeftJoinAffectedKeys extends PredicateHelper with
     if (
       !lineage.forall { key =>
         val compiledBase = parser.parseTableIdentifier(key.relation)
-        resolver(base.table, compiledBase.table) && base.database == compiledBase.database
+        (resolver(base.table, compiledBase.table) && base.database == compiledBase.database) ||
+        (isCdf && compiledBase.database.isEmpty && resolver(
+          compiledBase.table,
+          s"openivm_source_snapshot_${base.table}"
+        ))
       }
     ) return None
 

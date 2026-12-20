@@ -36,6 +36,13 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+An incremental CDF join reads each input at the Delta version observed when
+collecting changes, including inputs with no new rows. A later commit waits
+for the next refresh. For example, if a new order is collected before its
+customer arrives, the inner join first emits no match, then emits the match
+once when it consumes the customer change. These per-refresh versions do
+not freeze the inputs or change explicit time-travel pins.
+
 For partitioned windows in CDF mode, `INCREMENTAL STRICT` does not treat a
 whole-target replacement or a diff of the entire new and old results as an
 incremental program. When the compiler selects either, Spark traces both change

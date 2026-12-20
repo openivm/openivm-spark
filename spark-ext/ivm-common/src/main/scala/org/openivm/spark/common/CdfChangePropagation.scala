@@ -2,7 +2,7 @@ package org.openivm.spark.common
 
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.View
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.types.StructType
 import org.slf4j.LoggerFactory
 
@@ -68,7 +68,7 @@ final class CdfChangePropagation extends ChangePropagation {
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark],
       resolved: Map[String, CdfChangePropagation.ResolvedSource],
-      onRead: (String, DeltaLog) => Unit = (_, _) => (),
+      onRead: (String, Snapshot) => Unit = (_, _) => (),
       requireCommittedCut: Boolean = false
   ): Seq[ChangeBatch] = {
     val live  = CdfWatermarkCatalog.getAll(spark, viewName, sources)
@@ -83,9 +83,10 @@ final class CdfChangePropagation extends ChangePropagation {
     val logs = DeltaTableVersion.catalogLogs(spark, sources.filterNot(resolved.contains))
     val pending = sources.distinct.flatMap { src =>
       val currentOpt = resolved.get(src).map(_.version).orElse {
-        DeltaTableVersion.currentOption(spark, src, logs.get(src)).map { case (log, version) =>
-          onRead(src, log)
-          version
+        DeltaTableVersion.currentSnapshotOption(spark, src, logs.get(src)).map { snapshot =>
+          // Even a quiet input can supply the current side of another source's signed join term.
+          onRead(src, snapshot)
+          snapshot.version
         }
       }
       val from = (live.get(src).toSeq ++ saved.get(src)).reduceOption(_ max _).getOrElse(CdfChangeBatch.NoBaseline)
@@ -155,7 +156,8 @@ final class CdfChangePropagation extends ChangePropagation {
       sourceTable: String,
       sourceSchema: StructType,
       batches: Seq[ChangeBatch],
-      resolved: Option[DataFrame] = None
+      resolved: Option[DataFrame] = None,
+      cdfEnd: Option[Snapshot] = None
   ): (String, Option[CdfChangePropagation.RegisteredDeltaView]) = {
     import CdfChangePropagation.RegisteredDeltaView
 
@@ -172,7 +174,8 @@ final class CdfChangePropagation extends ChangePropagation {
           spark,
           sourceTable,
           Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString),
-          resolved.getOrElse(spark.table(sourceTable))
+          resolved.getOrElse(spark.table(sourceTable)),
+          cdfEnd
         )
 
         val userCols         = sourceSchema.fieldNames.map(n => s"`${n.replace("`", "``")}`").mkString(", ")
