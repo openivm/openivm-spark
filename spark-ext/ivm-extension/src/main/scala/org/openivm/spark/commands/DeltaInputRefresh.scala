@@ -149,7 +149,7 @@ private[commands] object DeltaInputRefresh {
     val upstream    = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, MvCatalog.list(spark))
     val fingerprint = MvCatalog.schemaFingerprint(schemas, upstream.map { case (s, m) => s -> MvCatalog.mvIdentity(m) })
     require(meta.sourceSchemaFingerprint == fingerprint, "Delta input schema or upstream definition changed")
-    val program  = DeltaInputs.program(spark, meta.querySql, query, sources)
+    val program  = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     val target   = DeltaLog.forTable(spark, new Path(meta.location))
     val snapshot = target.update()
     val tableId  = snapshot.metadata.id

@@ -55,13 +55,18 @@ prove that write; an unwritten cut is collected again from committed progress.
 
 Early no-work exits still apply. With either option enabled, a quiet refresh
 that needs to repair a lagging cursor refuses before recording even verified
-target maintenance. Without a repair, `no_pending_deltas` can still record
-the maintained target version without advancing source positions.
+target maintenance. Some keyed plans, including latest-distinct, store a
+clock even when time alone cannot change their rows. With current cursors,
+a validated empty cut and an unchanged clock plan, `no_pending_deltas` can
+still record the maintained target version without advancing source positions.
 
-Unchanged inputs alone do not guarantee a no-op: settings changes can force
-a `FULL` recompute or invalidate a subscription's stored signature. The guard
-does not change ordinary intercept staging, `CREATE`, registration-only
-policy changes or the guarded `absent` result.
+Turning both options off lets a clocked view or subscription retry against
+its original registration, including rows retained across skipped changes.
+The saved query and all other signed settings must still match, as must a
+subscription's source and state identities. Changing settings can still
+force a `FULL` recompute. This guard does not change ordinary intercept
+staging, `CREATE`, registration-only policy changes or the guarded `absent`
+result.
 
 An incremental CDF join reads each input at the Delta version observed when
 collecting changes, including inputs with no new rows. A later commit waits

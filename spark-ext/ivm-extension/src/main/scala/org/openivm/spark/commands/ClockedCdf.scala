@@ -159,6 +159,11 @@ private[commands] object ClockedCdf {
 
     def state: Map[String, String] = Map(Property -> s"$now|$signature")
 
+    def idle(meta: MvMetadata): Boolean =
+      recordedInstant(meta).exists { instant =>
+        meta.properties(Property) == s"$instant|$signature" && plan.unchanged(instant)
+      }
+
     def previous(properties: Map[String, String]): Instant = {
       val saved   = properties(Property)
       val instant = readInstant(saved)
@@ -326,6 +331,32 @@ private[commands] object ClockedCdf {
       prepare(spark, sql, analyzed, sources, staticKeys = policy == RefreshPolicy.IncrementalStrict)
     else None
 
+  final case class Settings(signature: String, scope: String)
+
+  def settings(
+      spark: SparkSession,
+      sql: String,
+      clockPlan: LogicalPlan,
+      scopePlan: LogicalPlan,
+      registered: Option[MvMetadata]
+  ): Settings = {
+    val query = RewriteLineage.sha256Utf8(sql)
+    val candidates = FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan).map { case (clock, scope) =>
+      Settings(s"$clock:$query", scope)
+    }
+    val live = candidates.next()
+    // Only a match to the full saved clock can select a prior setting. On drift, previous()
+    // and the subscription definition check must still validate the live signatures.
+    registered
+      .flatMap { meta =>
+        recordedInstant(meta).flatMap { instant =>
+          def matches(s: Settings) = meta.properties(Property) == s"$instant|${s.signature}"
+          if (matches(live)) Some(live) else candidates.find(matches)
+        }
+      }
+      .getOrElse(live)
+  }
+
   def prepare(
       spark: SparkSession,
       sql: String,
@@ -333,7 +364,8 @@ private[commands] object ClockedCdf {
       sources: Seq[String],
       instant: Instant = Instant.now(),
       staticKeys: Boolean = true,
-      sourceLocal: Boolean = false
+      sourceLocal: Boolean = false,
+      registered: Option[MvMetadata] = None
   ): Option[Program] = {
     if (sources.isEmpty) return None
     val timed = analyzed.exists(_.expressions.exists(_.exists {
@@ -380,10 +412,6 @@ private[commands] object ClockedCdf {
         MvDeterminism.varyingExpressions(p.frozen).isEmpty &&
         !p.frozen.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
       }
-      .map { p =>
-        val settings =
-          FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(analyzed))
-        Program(p, now, settings + ":" + RewriteLineage.sha256Utf8(sql))
-      }
+      .map(p => Program(p, now, settings(spark, sql, analyzed, analyzed, registered).signature))
   }
 }

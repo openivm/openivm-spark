@@ -116,14 +116,21 @@ private[commands] object DeltaInputs {
     resolved.map { case (name, _, rule) => name -> rule }.toMap
   }
 
-  def program(spark: SparkSession, sql: String, analyzed: LogicalPlan, sources: Seq[String]): ClockedCdf.Program = {
-    val expanded = analyzed.transformDownWithSubqueries {
+  def expanded(analyzed: LogicalPlan): LogicalPlan =
+    analyzed.transformDownWithSubqueries {
       case v: View if !MvProjectionSource.isProjection(v) => v.child
     }
+
+  def program(
+      spark: SparkSession,
+      sql: String,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      registered: Option[MvMetadata] = None
+  ): ClockedCdf.Program =
     ClockedCdf
-      .prepare(spark, sql, expanded, sources, sourceLocal = true)
+      .prepare(spark, sql, expanded(analyzed), sources, sourceLocal = true, registered = registered)
       .getOrElse(throw new IllegalStateException("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: no signed Delta input plan"))
-  }
 
   private final case class Point(source: Source, rule: Rule, baseline: Long, head: Option[RetainedDeltaRows.Head]) {
     val name: String = source.name
@@ -274,8 +281,8 @@ private[commands] object DeltaInputs {
     val view = MvCommandHelper.metaName(meta.name)
     currentScope(spark, meta, query, cut)
     val points = vector(view, query, cut, nodes)
-    val scope =
-      DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, points.map(p => p.name -> p.rule).toMap)
+    val rules  = points.map(p => p.name -> p.rule).toMap
+    val scope  = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta))
     require(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest), "Replay input scope changed")
     cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
   }
@@ -310,7 +317,7 @@ private[commands] object DeltaInputs {
     requireLiveInputs(query)
     val state = json.readTree(meta.properties(Property))
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector)
-    val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules)
+    val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta))
     require(
       state.path("definition").asText() == scope.digest &&
         meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),

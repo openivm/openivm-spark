@@ -162,7 +162,8 @@ object DeltaInputPlan {
       sql: String,
       query: LogicalPlan,
       cut: CdfCreateSnapshots.Captured,
-      rules: Map[String, DeltaInputs.Rule]
+      rules: Map[String, DeltaInputs.Rule],
+      registered: Option[MvMetadata] = None
   ): Scope = {
     val views = RefreshEvidence
       .viewDefinitions(query)
@@ -172,8 +173,9 @@ object DeltaInputPlan {
       val rule = rules(s.name)
       Source(s.name, s.dataPath, s.tableId, s.version, "mv", rule.policy, rule.managed, s.schema, rule.projection)
     }
-    val settings = FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
-    val targetId = MvCatalog.lookupReadOnly(spark, name).flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+    val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)
+    val settings  = ClockedCdf.settings(spark, sql, clockPlan, query, registered).scope
+    val targetId  = MvCatalog.lookupReadOnly(spark, name).flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
     scope(
       spark,
       "mv",

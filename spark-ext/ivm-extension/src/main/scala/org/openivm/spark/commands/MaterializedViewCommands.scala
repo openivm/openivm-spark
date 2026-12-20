@@ -6990,8 +6990,10 @@ case class RefreshMaterializedViewCommand(
         return Seq.empty
       }
 
-      // After the early no-work exits, even a recompute can publish rows from a partial read.
-      if (lenientFileReads && propagation.mode == ChangeFeedMode.Cdf) refuseLenientFileReads()
+      // A keyed plan also stores a clock. Allow only an empty cut to reach its validated Unchanged exit.
+      val lenientCdf = lenientFileReads && propagation.mode == ChangeFeedMode.Cdf
+      if (lenientCdf && (!clocked || initializingPolicy || forcedFull || stateLag.nonEmpty || changeBatches.nonEmpty))
+        refuseLenientFileReads()
 
       val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
       lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
@@ -7764,7 +7766,7 @@ case class RefreshMaterializedViewCommand(
 
       lazy val clockedProgram =
         if (clocked) profile.timeStep("clocked_plan") {
-          ClockedCdf.prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables)
+          ClockedCdf.prepare(spark, meta.querySql, originalAnalyzed, meta.sourceTables, registered = Some(meta))
         }
         else None
 
@@ -8463,11 +8465,12 @@ case class RefreshMaterializedViewCommand(
               profile.appendStep("clocked_slice_relational", "", 0L)
               false
           }
+        val eligible = cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.size == changeBatches.size &&
+          (checkedUnionAppends.nonEmpty || !replaceBatch)
+        if (lenientCdf && (!eligible || !clockedProgram.exists(_.idle(meta))))
+          refuseLenientFileReads()
         val result =
-          if (
-            cdfAppendAllowed && wrapperResets.isEmpty && cdfChangeBatches.size == changeBatches.size &&
-            (checkedUnionAppends.nonEmpty || !replaceBatch)
-          )
+          if (eligible)
             profile.timeStep("clocked_inputs") {
               clockedProgram.flatMap(
                 _.refresh(

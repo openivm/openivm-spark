@@ -203,6 +203,13 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
         mvDataVersion(view.name) shouldBe before.lastVersion
         assertMvCorrect(view.name, view.expected)
       }
+      val source = meta(view.name).sourceTables.head
+      attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
+      CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head)
+      CdfWatermarkCatalog.put(spark, view.name, source, head - 1)
+      attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
+      CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head)
+      assertMvCorrect(view.name, view.expected)
     }
   }
 
@@ -351,5 +358,79 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       cursor shouldBe Some(head)
       assertMvCorrect(view.name, view.expected)
     }
+  }
+
+  it("validates an idle ordinary latest-distinct cut before allowing lenient target maintenance") {
+    val src = "lfr_latest_src"
+    sql(s"CREATE TABLE $src (part INT, stamp INT, id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1,1,1),(1,1,2)")
+    val query = s"""WITH p AS (SELECT max(part) AS part FROM default.$src),
+      | s AS (SELECT a.part, max(a.stamp) AS stamp FROM default.$src a
+      | JOIN p ON a.part = p.part GROUP BY a.part)
+      | SELECT DISTINCT t.id FROM default.$src t JOIN s ON t.part = s.part AND t.stamp = s.stamp
+      | WHERE t.id > 0""".stripMargin
+    Seq(Corrupt, Missing).zipWithIndex.foreach { case (option, i) =>
+      val view = View(s"lfr_latest_$i", "INCREMENTAL STRICT", query)
+      MvCommandHelper.withSessionConf(spark, Map(option -> "true")) {
+        view.create()
+        val before = meta(view.name)
+        before.properties should contain key ClockedCdf.Property
+        attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
+        meta(view.name) shouldBe before
+        spark.newSession().sql(s"OPTIMIZE delta.`${before.location}` ZORDER BY (id)").collect()
+        val end = mvDataVersion(view.name)
+        end should be > before.lastVersion
+        attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
+        meta(view.name) shouldBe before.copy(lastVersion = end)
+        assertMvCorrect(view.name, query)
+        val source = before.sourceTables.head
+        val head   = DeltaTableVersion.requireLatest(spark, src)
+        CdfWatermarkCatalog.put(spark, view.name, source, head - 1L)
+        refused(view.refresh, view.policy)
+        CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head - 1L)
+        CdfWatermarkCatalog.put(spark, view.name, source, head)
+        sql(s"INSERT INTO $src VALUES (1,1,${i + 3})")
+        refused(view.refresh, view.policy)
+        CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head)
+        mvDataVersion(view.name) shouldBe end
+      }
+      refreshMv(view.name)
+      assertMvCorrect(view.name, query)
+    }
+  }
+
+  it("resumes a skipping subscription under strict reads without losing retained rows or accepting settings drift") {
+    val src = "lfr_keep_src"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10)")
+    val query = s"SELECT k, v FROM $src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+    val view  = View("lfr_keep", "INCREMENTAL STRICT", query, subscribed = true)
+    MvCommandHelper.withSessionConf(spark, Map(Missing -> "TRUE", Corrupt -> "true")) {
+      view.create()
+      sql(s"DELETE FROM $src WHERE k = 1")
+      sql(s"INSERT INTO $src VALUES (2, 20)")
+      refused(view.refresh, view.policy)
+    }
+    val before = meta(view.name)
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.session.timeZone" -> "America/New_York")) {
+      intercept[IllegalArgumentException](DeltaInputPlan.explain(spark, view.refresh))
+      intercept[IllegalArgumentException](sql(view.refresh).collect())
+      meta(view.name) shouldBe before
+    }
+    MvCommandHelper.withSessionConf(spark, Map(DeltaInputPlan.RequireScope -> "true")) {
+      val plan = new com.fasterxml.jackson.databind.ObjectMapper().readTree(DeltaInputPlan.explain(spark, view.refresh))
+      val ticket = DeltaInputPlan.approve(spark, view.refresh, plan.get("approval_sha256").asText())
+      val id =
+        try sql(view.refresh).head().getString(4)
+        finally DeltaInputPlan.release(spark, ticket)
+      val expected = RefreshEvidence.expected(spark, view.name, id)
+      val actual   = RefreshEvidence.actual(spark, view.name, id)
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+    }
+    assertMvCorrect(view.name, "SELECT * FROM VALUES (1,10L),(2,20L) AS t(k,v)")
+    sql(s"INSERT OVERWRITE TABLE $src VALUES (3, 30)")
+    sql(view.refresh).head().getString(6) shouldBe "whole_source_overwrite"
+    assertMvCorrect(view.name, s"SELECT k, v FROM $src")
   }
 }
