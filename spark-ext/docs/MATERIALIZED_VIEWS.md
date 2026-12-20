@@ -117,6 +117,10 @@ For a `GROUP_RECOMPUTE` view that stores `SELECT DISTINCT` over row-local
 both change images through every occurrence of the changed sources. If an
 upstream policy switch preserves its public projection, Spark uses the signed
 difference between public snapshots instead of the backing table's change feed.
+A consumer may span several switches, including a round trip through `FULL`.
+Spark checks the intervening commits, not just the endpoint schemas. Hidden
+columns may disappear and return, but a changed public binding, table identity
+or protocol stops the refresh.
 
 Spark matches every lossless output field, including derived and nullable
 fields, against all current arms **before** `DISTINCT`. `FLOAT` and `DOUBLE`
