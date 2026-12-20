@@ -159,7 +159,10 @@ whole-source overwrite (including an empty one). The operation, scope and
 removed file set must agree. After validating every commit through the
 captured end version, exact inputs use that pinned snapshot, not the latest
 table. Skipping inputs retain their own history, restarting at their last
-proved overwrite and adding only accepted rows through the cut.
+proved overwrite and adding only accepted rows through the cut. For these
+inputs, files superseded by that overwrite may expire, but the full log
+interval, the replacement snapshot and files needed for later accepted
+changes must remain readable. Restore missing required files before retrying.
 Predicate and dynamic overwrites, removing the last partition with DELETE,
 and internal MV writes are not reset proofs. Missing history or required
 files, ambiguous resets, identity or incompatible schema changes, unsupported

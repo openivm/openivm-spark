@@ -1,10 +1,14 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.openivm.spark.common.{FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
+import java.io.{File, FileNotFoundException}
+import java.net.URI
+import java.nio.file.Files
 import scala.jdk.CollectionConverters._
 
 class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscription") with CdfMode {
@@ -318,5 +322,52 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     sql(s"INSERT INTO $src VALUES (2)")
     guarded(mv)
     assertMvCorrect(mv, s"SELECT * FROM $src")
+  }
+
+  it("rebaselines at a whole-source overwrite after the files it replaced expire") {
+    def files(table: String): Set[File] =
+      new File(spark.sessionState.catalog.getTableMetadata(TableIdentifier(table)).location)
+        .listFiles()
+        .filter(file => file.isFile && file.getName.endsWith(".parquet"))
+        .map(_.getCanonicalFile)
+        .toSet
+    def live(table: String): Set[File] =
+      spark.table(table).inputFiles.map(path => new File(new URI(path)).getCanonicalFile).toSet
+    def expire(expired: Set[File]): Unit = {
+      expired should not be empty
+      expired.foreach(file => Files.delete(file.toPath))
+    }
+    for (
+      mode <- Seq("cdf", "log"); (label, replaced) <- Seq("append" -> "INSERT INTO", "reset" -> "INSERT OVERWRITE")
+    ) {
+      val raw = s"dsu_expired_${mode}_$label"
+      val mv  = s"${raw}_mv"
+      sql(s"CREATE TABLE $raw (id INT, g STRING) USING DELTA")
+      sql(s"INSERT INTO $raw VALUES (1,'x'),(2,'y')")
+      create(mv, s"SELECT id, g FROM $raw WITH ('changeFeedMode'='$mode', 'skipChangeCommits'='true')")
+      sql(s"$replaced $raw VALUES (7,'r'),(8,'r')")
+      val superseded = files(raw)
+      sql(s"INSERT OVERWRITE TABLE $raw VALUES (3,'b'),(4,'b')")
+      files(raw) -- live(raw) shouldBe superseded
+      expire(superseded)
+      val receipt = guarded(mv)
+      receipt.getString(5) shouldBe "correctness_repair_executed"
+      receipt.getString(6) shouldBe "whole_source_overwrite"
+      assertMvCorrect(mv, s"SELECT id, g FROM $raw")
+      guarded(mv).getString(5) shouldBe "no_pending_deltas"
+
+      // A skipped update after the last reset leaves that reset snapshot as the logical input.
+      sql(s"INSERT OVERWRITE TABLE $raw VALUES (5,'c')")
+      val reset = live(raw)
+      sql(s"UPDATE $raw SET g = 'd' WHERE id = 5")
+      live(raw).intersect(reset) shouldBe empty
+      expire(reset)
+      val refused = intercept[Exception](guarded(mv))
+      Iterator
+        .iterate[Throwable](refused)(_.getCause)
+        .takeWhile(_ != null)
+        .exists(_.isInstanceOf[FileNotFoundException]) shouldBe true
+      assertMvCorrect(mv, "SELECT * FROM VALUES (3,'b'),(4,'b') AS t(id,g)")
+    }
   }
 }

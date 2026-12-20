@@ -191,7 +191,9 @@ object DeltaSourceChanges {
     val maintenance = Vector.newBuilder[Long]
     val overwrites  = Vector.newBuilder[Overwrite]
     val changes     = Vector.newBuilder[Change]
-    val checks      = new FileChecks(log)
+    val checks      = new FileChecks(log, cdf)
+    val deferChecks = skip && needCoverage
+    var resetFiles  = Vector.empty[AddFile]
 
     commits.foreach { case (version, entries) =>
       val before     = fileCount
@@ -224,7 +226,7 @@ object DeltaSourceChanges {
         if (reset) {
           overwrites += Overwrite(version, operation, before, removed.size.toLong, added.size.toLong)
           changes.clear()
-          added.foreach(checks.data)
+          if (deferChecks) resetFiles = added else added.foreach(checks.data)
         } else if (noRows) maintenance += version
         else {
           val append = version == 0L || insertOnly(commit, operation, added, removed, cdc)
@@ -234,23 +236,27 @@ object DeltaSourceChanges {
               .map(t => new Timestamp(t))
               .orElse(Option(commit.timestamp))
               .getOrElse(new Timestamp(log.getSnapshotAt(version).timestamp))
-            if (cdf && cdc.nonEmpty) cdc.foreach(checks.change)
-            else {
-              added.foreach(checks.data)
-              removed.foreach(checks.data)
-            }
+            val change = Change(version, timestamp, added, removed, cdc, append)
+            if (!deferChecks) checks.verify(change)
             accepted += version
-            changes += Change(version, timestamp, added, removed, cdc, append)
+            changes += change
           }
         }
       }
+    }
+    // A skipping input replays only the last proven replacement and its accepted tail.
+    // Keep the full interval above for coverage, classification and evidence.
+    val replay = changes.result()
+    if (deferChecks) {
+      resetFiles.foreach(checks.data)
+      replay.foreach(checks.verify)
     }
     new Plan(
       log,
       base,
       end,
       cdf,
-      changes.result(),
+      replay,
       equivalent,
       ranges(accepted.result()),
       ranges(skipped.result()),
@@ -439,11 +445,16 @@ object DeltaSourceChanges {
       }
     }
 
-  private final class FileChecks(log: DeltaLog) {
+  private final class FileChecks(log: DeltaLog, cdf: Boolean) {
     private val conf = log.newDeltaHadoopConf()
     private val seen = mutable.Set.empty[Path]
 
-    def change(file: AddCDCFile): Unit = check(absolute(file.path), Some(file.size))
+    def verify(change: Change): Unit =
+      if (cdf && change.cdc.nonEmpty) change.cdc.foreach(f => check(absolute(f.path), Some(f.size)))
+      else {
+        change.added.foreach(data)
+        change.removed.foreach(data)
+      }
 
     def data(file: AddFile): Unit = {
       check(absolute(file.path), Some(file.size))
