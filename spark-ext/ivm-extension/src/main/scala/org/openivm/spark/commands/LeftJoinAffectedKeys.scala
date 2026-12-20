@@ -5,7 +5,8 @@ import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.openivm.spark.common.{MvProjectionSource, SparkRefreshRewriter, StagingDeltaView}
@@ -14,6 +15,45 @@ import scala.util.control.NonFatal
 
 private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Logging {
   val EnabledKey = "spark.openivm.refresh.leftJoinAffectedKeys.enabled"
+
+  /** A positive probe can omit the withdrawn NULL row. Resolve each optional input
+    * and the fewest preserved equality terms among its roles: a single-key role
+    * can affect all siblings, but a composite-only lookup must not be widened.
+    */
+  def nullableKeyWidths(spark: SparkSession, analyzed: LogicalPlan, sources: Seq[String]): Map[String, Int] = {
+    val all      = sources.toSet
+    val sourceOf = WindowRefreshSources.resolve(spark, sources)
+    def inputs(node: LogicalPlan): Set[String] = sourceOf.flatMap(_(node)) match {
+      case Some(source)                                                                             => Set(source)
+      case None if node.children.isEmpty || node.expressions.exists(SubqueryExpression.hasSubquery) => all
+      case None => node.children.iterator.flatMap(inputs).toSet
+    }
+    // Prove the entire lookup constant, not just a leaf beneath a varying expression.
+    def fixed(plan: LogicalPlan): Boolean =
+      !plan.isStreaming && FullSourceSnapshot.isConstant(plan) && !plan.exists {
+        case _: CTERelationRef | _: Window => true
+        case node                          => !node.expressions.forall(AppendOnlyProjection.rowLocal)
+      }
+    InlineCTE(alwaysInline = true)(analyzed)
+      .collectWithSubqueries {
+        case join @ Join(left, right, LeftOuter, _, _) if !fixed(right) =>
+          val width = UnionRepairKeys.equalities(join, right).count { case (key, _, _) =>
+            key.references.nonEmpty && key.references.subsetOf(left.outputSet)
+          }
+          inputs(right).map(_ -> width)
+        case Join(_, _, RightOuter | FullOuter, _, _) => all.map(_ -> 0)
+      }
+      .flatten
+      .groupBy(_._1)
+      .map { case (source, uses) => source -> uses.map(_._2).min }
+  }
+
+  def joinedLookup(analyzed: LogicalPlan): Boolean =
+    InlineCTE(alwaysInline = true)(analyzed).exists {
+      case Join(_, right, LeftOuter, _, _) => right.exists(_.isInstanceOf[Join])
+      case Join(left, _, RightOuter, _, _) => left.exists(_.isInstanceOf[Join])
+      case _                               => false
+    }
 
   /** A left-deep chain of lookups independent of one another can change only
     * when the preserved row changes or a signed lookup row joins it.
