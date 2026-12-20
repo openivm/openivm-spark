@@ -250,44 +250,6 @@ private[commands] object ClockedCdf {
           a.name -> a.dataType
         )
       )
-      def read(batch: CdfChangeBatch): DataFrame = {
-        val source = inputs(batch.baseTable)
-        val raw = if (plan.byteExactOrder) {
-          // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
-          // change DataFrame directly so malformed UTF-8 cannot move a rank key.
-          val conf = spark.sessionState.conf
-          require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Ordinal repair requires strict file reads")
-          val log =
-            locked.get(source.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source.dataPath)).get
-          val end = log.getSnapshotAt(source.version)
-          require(end.version == source.version && end.metadata.id == source.tableId)
-          CDCReader.changesToBatchDF(
-            log,
-            batch.startVersionExclusive + 1L,
-            source.version,
-            spark,
-            readSchemaSnapshot = Some(end)
-          )
-        } else
-          spark.read
-            .format("delta")
-            .option("ignoreMissingFiles", "false")
-            .option("ignoreCorruptFiles", "false")
-            .option("readChangeFeed", "true")
-            .option("startingVersion", batch.startVersionExclusive + 1L)
-            .option("endingVersion", source.version)
-            .load(source.dataPath)
-        MvProjectionSource.project(
-          raw,
-          source.schema,
-          Seq("_change_type"),
-          locked
-            .get(source.name)
-            .fold(MvProjectionSource.outputNames(spark, source.name))(s =>
-              MvProjectionSource.outputNames(s.rows.queryExecution.analyzed)
-            )
-        )
-      }
       changes(
         Inputs(
           spark,
@@ -295,7 +257,7 @@ private[commands] object ClockedCdf {
           last,
           snapshots,
           batches,
-          read,
+          batch => readChanges(spark, inputs(batch.baseTable), batch, locked, plan.byteExactOrder),
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
           keyPredicate
@@ -303,6 +265,50 @@ private[commands] object ClockedCdf {
         head
       )
     }
+  }
+
+  def readChanges(
+      spark: SparkSession,
+      source: CdfCreateSnapshots.Source,
+      batch: CdfChangeBatch,
+      locked: Map[String, CdfChangePropagation.ResolvedSource],
+      byteExact: Boolean
+  ): DataFrame = {
+    val raw = if (byteExact) {
+      // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
+      // change DataFrame directly so malformed UTF-8 cannot move a key.
+      val conf = spark.sessionState.conf
+      require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Byte-exact CDF requires strict file reads")
+      val log =
+        locked.get(source.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source.dataPath)).get
+      val end = log.getSnapshotAt(source.version)
+      require(end.version == source.version && end.metadata.id == source.tableId)
+      CDCReader.changesToBatchDF(
+        log,
+        batch.startVersionExclusive + 1L,
+        source.version,
+        spark,
+        readSchemaSnapshot = Some(end)
+      )
+    } else
+      spark.read
+        .format("delta")
+        .option("ignoreMissingFiles", "false")
+        .option("ignoreCorruptFiles", "false")
+        .option("readChangeFeed", "true")
+        .option("startingVersion", batch.startVersionExclusive + 1L)
+        .option("endingVersion", source.version)
+        .load(source.dataPath)
+    MvProjectionSource.project(
+      raw,
+      source.schema,
+      Seq("_change_type"),
+      locked
+        .get(source.name)
+        .fold(MvProjectionSource.outputNames(spark, source.name))(s =>
+          MvProjectionSource.outputNames(s.rows.queryExecution.analyzed)
+        )
+    )
   }
 
   /** Whether the query reads the clock. Without it only static keyed plans are

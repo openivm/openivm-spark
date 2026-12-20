@@ -49,7 +49,7 @@ class CommentDelivery:
                                  and item["display_title"].startswith(MEASURING) for item in runs),
                          "A newer workflow run exists for this PR head")
 
-    def deliver(self, body: str, measured_attempt: int) -> str:
+    def deliver(self, body: str, measured_attempt: int) -> tuple[str, str]:
         require(1 <= measured_attempt <= self.attempt and stamp(body) == (self.run, measured_attempt, self.head),
                 "Report comment belongs to another measurement")
         if measured_attempt != self.attempt:
@@ -77,4 +77,4 @@ class CommentDelivery:
         require(saved["body"] == body and saved["user"]["login"] == BOT and saved["user"]["type"] == "Bot",
                 "Posted report did not match readback")
         self.require_current()
-        return saved["html_url"]
+        return saved["html_url"], saved["body"]

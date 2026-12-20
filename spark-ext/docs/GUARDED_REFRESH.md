@@ -31,6 +31,14 @@ and fails before writing otherwise. When a state-sync URI is configured, a
 refreshes do not imply remote publication has completed. Older JARs do not advertise
 the capability and clients must retain their normal fallback.
 
+For a scoped `INCREMENTAL STRICT` CDF window refresh, `incremental_executed`
+with reason `window_partition_keys` means the engine applied affected input
+domains below the windows. The `window_execution_scope` profile step reports
+`scope=affected_partitions;changed_keys=N;selected_rows=M`. `M` counts the
+recomputed result rows before comparison; `N` counts output keys whose bags
+changed. Zero changed keys means no target write. A `compiled_scope` alone
+describes the compiler program, not the work executed.
+
 For a [relation-local Delta input](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 the seven columns stay unchanged. A whole-source reset has exactly
 `outcome=correctness_repair_executed` and `reason=whole_source_overwrite`,
