@@ -1,4 +1,4 @@
-"""The public benchmark container: key-authenticated writes, anonymous reads, and redacted errors."""
+"""The public benchmark container: scoped service SAS, anonymous reads and redacted errors."""
 
 import base64
 import hashlib
@@ -8,7 +8,9 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import parse_qsl
 
 from ivm_bench.domain.errors import IvmBenchError, require
 
@@ -19,44 +21,75 @@ BASE_URL = f"https://{HOST}/{CONTAINER}"
 SITE_ORIGIN = "https://openivm.org"
 # Every published blob carries this producer marker; retention deletes nothing else.
 PRODUCER = "openivm_spark_sf100"
-NAME, KEY, DEST = ("BENCHMARK_STORAGE_ACCOUNT_" + x for x in ("NAME", "KEY", "CONTAINER_PARQUET_PUBLIC"))
+NAME = "BENCHMARK_STORAGE_ACCOUNT_NAME"
+DEST = "BENCHMARK_STORAGE_ACCOUNT_CONTAINER_PARQUET_PUBLIC"
+SAS = "BENCHMARK_STORAGE_CONTAINER_SAS_URL"
 SHA, NUM = r"[a-f0-9]{40}", r"[1-9][0-9]{0,19}"
 PARQUET = re.compile(rf"{SHA}\.parquet")
 IMAGE = re.compile(rf"({SHA})\.({NUM})\.({NUM})\.(main|pr|diff)\.png")
+HISTORY = re.compile(rf"({SHA})\.({NUM})\.({NUM})\.history\.json")
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 PARQUET_MAGIC = b"PAR1"
+JSON_MAGIC = b"{"
+PARQUET_LIMIT = 256 << 20  # The paired Node publisher's upload limit.
+HISTORY_LIMIT = 8 << 20
 
 
-@dataclass(frozen=True, repr=False)
+def validate_sas(url: str) -> None:
+    origin, _, query = url.partition("?")
+    require(origin == BASE_URL and re.fullmatch(r"[A-Za-z0-9%&=:./_+-]+", query), "Invalid container URL")
+    pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=7)
+    params = dict(pairs)
+    required = {"sv", "spr", "se", "sr", "sp", "sig"}
+    require(len(pairs) == len(params) and params.keys() in (required, required | {"st"})
+            and (params["sr"], params["spr"], params["sp"]) == ("c", "https", "rwdl"),
+            "Expected an HTTPS-only container service SAS with rwdl")
+    require(date.fromisoformat(params["sv"]).isoformat() == params["sv"]
+            and len(base64.b64decode(params["sig"], validate=True)) == 32, "Malformed service SAS")
+
+    def utc(value: str) -> datetime:
+        require(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,7})?)?Z", value),
+                "Invalid UTC timestamp")
+        return datetime.fromisoformat(value[:-1] + "+00:00")
+
+    now = datetime.now(timezone.utc)
+    start, expiry = utc(params["st"]) if "st" in params else now, utc(params["se"])
+    require(start <= now < expiry, "Inactive container SAS")
+    # Match the publisher's UTC calendar year, including Feb 29 rolling forward to Mar 1.
+    latest = start.replace(year=start.year + 1, day=1) + timedelta(days=start.day - 1)
+    require(expiry <= latest, "Invalid SAS lifetime")
+
+
+@dataclass(frozen=True)
 class StorageSettings:
-    """The three benchmark storage fields of the base64 dotenv secret; the key is never printed."""
+    """Only the scoped URL is secret; never pass the dotenv payload to a child process."""
 
     account: str
     container: str
-    key: str
-
-    def __repr__(self) -> str:
-        return f"StorageSettings({self.account}/{self.container})"
+    sas_url: str = field(repr=False)
 
     def environment(self) -> dict[str, str]:
-        return {NAME: self.account, KEY: self.key, DEST: self.container}
+        return {NAME: self.account, DEST: self.container, SAS: self.sas_url}
 
     @classmethod
     def from_environment(cls) -> "StorageSettings":
         try:
-            raw = base64.b64decode("".join(os.environ["BASE64_ENV"].split()), validate=True).decode("utf-8-sig")
+            raw = base64.b64decode("".join(os.environ.pop("BASE64_ENV").split()), validate=True).decode("utf-8-sig")
             fields: dict[str, str] = {}
             for line in raw.splitlines():
                 name, sep, value = line.strip().removeprefix("export ").partition("=")
-                if name not in (NAME, KEY, DEST):
+                require(name.strip() != "BENCHMARK_STORAGE_ACCOUNT_KEY", "Account keys are not accepted")
+                if name not in (NAME, DEST, SAS):
                     continue
                 require(sep and name not in fields, "Duplicate or malformed field")
                 if value[:1] in ("'", '"') and value[-1:] == value[0]:
                     value = value[1:-1]
+                else:
+                    require(name != SAS, "Quote the SAS URL")
                 fields[name] = value
             require(fields[NAME] == ACCOUNT and fields[DEST] == CONTAINER, "Wrong destination")
-            require(len(base64.b64decode(fields[KEY], validate=True)) == 64, "Invalid key")
-            return cls(fields[NAME], fields[DEST], fields[KEY])
+            validate_sas(fields[SAS])
+            return cls(fields[NAME], fields[DEST], fields[SAS])
         except (KeyError, ValueError, IvmBenchError):
             raise IvmBenchError("Invalid benchmark storage settings in BASE64_ENV") from None
 
@@ -78,14 +111,14 @@ def public_url(name: str) -> str:
 
 @contextmanager
 def container_client(settings: StorageSettings) -> Iterator[Any]:
-    """A key-authenticated container client whose Azure errors expose only their type and status."""
+    """Do not include request URLs or Azure response bodies in errors."""
     from azure.core.exceptions import AzureError
     from azure.storage.blob import ContainerClient
 
     try:
-        with ContainerClient(f"https://{HOST}", CONTAINER, credential=settings.key) as client:
+        with ContainerClient.from_container_url(settings.sas_url, logging_enable=False) as client:
             yield client
-    except AzureError as error:
+    except (AzureError, ValueError, OSError) as error:
         # Authentication errors can include the signed string: never surface the message.
         status = getattr(error, "status_code", None)
         raise IvmBenchError(f"Azure storage operation failed: {type(error).__name__} (HTTP {status})") from None
@@ -93,7 +126,7 @@ def container_client(settings: StorageSettings) -> Iterator[Any]:
 
 @contextmanager
 def anonymous(method: str, name: str, headers: dict[str, str] | None = None) -> Iterator[http.client.HTTPResponse]:
-    require(PARQUET.fullmatch(name) or IMAGE.fullmatch(name), "Noncanonical blob path")
+    require(PARQUET.fullmatch(name) or IMAGE.fullmatch(name) or HISTORY.fullmatch(name), "Noncanonical blob path")
     connection = http.client.HTTPSConnection(HOST, timeout=60)
     try:
         connection.request(method, f"/{CONTAINER}/{name}", headers={"x-ms-version": "2023-11-03", **(headers or {})})
@@ -119,6 +152,11 @@ class Blob:
     def url(self) -> str:
         return public_url(self.name)
 
+    @property
+    def content_type(self) -> str:
+        return {PARQUET_MAGIC: "application/vnd.apache.parquet", PNG_MAGIC: "image/png",
+                JSON_MAGIC: "application/json"}[self.magic]
+
     def verify_public(self, *, allow_missing: bool = False) -> bool:
         """Anonymous HEAD, conditional range and full conditional read must all agree with this blob."""
         with anonymous("HEAD", self.name) as response:
@@ -128,12 +166,12 @@ class Blob:
             etag = response.getheader("ETag")
             size = int(response.getheader("Content-Length", "-1"))
             require(strong(etag) and (self.etag is None or etag == self.etag), "Public ETag mismatch")
-            require(len(self.magic) <= size <= 8 << 30 and (self.size is None or size == self.size),
+            limit = {JSON_MAGIC: HISTORY_LIMIT, PARQUET_MAGIC: PARQUET_LIMIT, PNG_MAGIC: 32 << 20}[self.magic]
+            require(len(self.magic) <= size <= limit and (self.size is None or size == self.size),
                     "Public size mismatch")
             require(all(response.getheader("x-ms-meta-" + k) == v for k, v in self.meta.items()),
                     "Blob metadata mismatch")
-            mime = "image/png" if self.magic == PNG_MAGIC else "application/vnd.apache.parquet"
-            require(response.getheader("Content-Type") == mime, "Unexpected public content type")
+            require(response.getheader("Content-Type") == self.content_type, "Unexpected public content type")
         assert etag is not None
         end = len(self.magic) - 1
         with anonymous("GET", self.name, {"If-Match": etag, "Range": f"bytes=0-{end}"}) as response:
@@ -144,11 +182,16 @@ class Blob:
             require(response.status == 200 and response.getheader("ETag") == etag
                     and int(response.getheader("Content-Length", "-1")) == size, "Anonymous conditional read failed")
             digest, read = hashlib.sha256(), 0
+            document = bytearray() if self.magic == JSON_MAGIC else None
             while chunk := response.read(1 << 20):
                 read += len(chunk)
                 require(read <= size, "Oversize public response")
                 digest.update(chunk)
+                if document is not None:
+                    document.extend(chunk)
             require(read == size and digest.hexdigest() == self.sha256, "Public SHA-256 mismatch")
+            if document is not None:
+                self.data = bytes(document)
         self.etag = etag
         return True
 

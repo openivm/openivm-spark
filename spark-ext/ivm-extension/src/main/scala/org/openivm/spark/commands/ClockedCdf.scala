@@ -273,13 +273,13 @@ private[commands] object ClockedCdf {
       source: CdfCreateSnapshots.Source,
       batch: CdfChangeBatch,
       locked: Map[String, CdfChangePropagation.ResolvedSource],
-      byteExactOrder: Boolean
+      byteExact: Boolean
   ): DataFrame = {
-    val raw = if (byteExactOrder) {
+    val raw = if (byteExact) {
       // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
-      // change DataFrame directly so malformed UTF-8 cannot move a rank key.
+      // change DataFrame directly so malformed UTF-8 cannot move a key.
       val conf = spark.sessionState.conf
-      require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Ordinal repair requires strict file reads")
+      require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Byte-exact CDF requires strict file reads")
       val log =
         locked.get(source.name).map(_.log).orElse(DeltaTableVersion.deltaLogOption(spark, source.dataPath)).get
       val end = log.getSnapshotAt(source.version)

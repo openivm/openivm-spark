@@ -270,6 +270,7 @@ object StreamingTableManager {
           )
         } else {
           inputs.foreach(_.verifyUnderLock(spark, interrupted))
+          interrupted.foreach(StreamingTableMetadata.verifyFirstCreation(spark, _, definition))
           interrupted.foreach(StreamingCheckpointProgress.verify(spark, _))
           if (plannedPath.isEmpty)
             StreamingTableErrors.invalid(
@@ -406,7 +407,7 @@ object StreamingTableManager {
           }
           inputs.foreach(_.verifyAdmission(spark))
           val target =
-            try StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, interrupted)
+            try StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, definition, interrupted)
             catch {
               case NonFatal(error) if interrupted.isEmpty && recovery.isEmpty && spec.location.isEmpty =>
                 try discardUncommittedCreation(spark, spec.name, identity, plannedPath.get, definition, insight)
@@ -1420,7 +1421,7 @@ object StreamingTableManager {
       StreamingTableMetadata.updateResetIntent(spark, afterDescendants, upstreamDropped)
 
       inputs.foreach(_.verifyAdmission(spark))
-      val replacement = StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema)
+      val replacement = StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, definition)
       StreamingInsightEvents.action(
         spark,
         insight.operationId,

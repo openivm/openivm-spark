@@ -13,7 +13,7 @@ import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.delta.stats.SkippingEligibleDataType
 import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, StreamingDependencyCatalog}
 
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -444,8 +444,8 @@ object StreamingTableMetadata {
   /** Returns the owned target left by a creation that stopped before its manifest was written.
     *
     * Creation commits `CREATE TABLE`, binds the Delta identity, then writes the manifest. A failure between
-    * those steps leaves a target that carries this table's ownership markers but no data files and no
-    * manifest. Finishing that creation is safe; refusing it would block every retry permanently.
+    * those steps can leave a candidate with no data files or manifest. This alone does not prove
+    * that a synchronized target is safe to bind; see [[verifyFirstCreation]].
     *
     * @param spark
     *   The active session.
@@ -619,6 +619,69 @@ object StreamingTableMetadata {
     archived
   }
 
+  private def pendingDefinition(target: StreamingTableTarget): Path =
+    new Path(target.dataPath, "_openivm-pending-definition-v1.json")
+
+  // A copied unbound table can have the same properties and version zero, but a different Delta ID.
+  // Only the creator stages this definition. Publishing it as the manifest consumes the proof.
+  private[streaming] def verifyFirstCreation(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      definition: StreamingTableDefinition
+  ): Unit = {
+    if (!StreamingDependencyWitness.configured(spark)) return
+    requirePendingDefinition(spark, target, definition)
+    if (
+      StreamingDependencyCatalog.lookup(spark, target.identity).nonEmpty ||
+      StreamingDependencyCatalog.directChildren(spark, target.identity).nonEmpty
+    )
+      StreamingTableErrors.invalid(
+        s"Cannot finish first CREATE of ${target.sqlIdentifier}: a target or dependent is already registered. " +
+          "Verify the original generation before manual recovery."
+      )
+  }
+
+  private def requirePendingDefinition(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      definition: StreamingTableDefinition
+  ): Boolean = {
+    def refuse(reason: String): Nothing =
+      StreamingTableErrors.invalid(
+        s"Cannot finish first CREATE of ${target.sqlIdentifier}: $reason. " +
+          "Retry the original declaration or restore matching ownership metadata before manual recovery."
+      )
+
+    val pending = pendingDefinition(target)
+    val fs      = pending.getFileSystem(spark.sessionState.newHadoopConf())
+    if (
+      !fs.exists(pending) || !fs.getFileStatus(pending).isFile ||
+      readText(fs, pending) != manifestJson(manifestFor(target, definition))
+    )
+      refuse("missing or mismatched pending definition")
+    val log = DeltaTableVersion
+      .registeredDeltaLogOption(spark, target.sqlIdentifier)
+      .getOrElse(refuse("unverified Delta registration"))
+    val current    = targetFromLog(spark, target.name, log, requireTableIdMarker = false)
+    val snapshot   = log.update()
+    val properties = snapshot.metadata.configuration
+    val unbound    = !properties.contains(DeltaIdMarkerKey) && !properties.contains(TargetPathMarkerKey)
+    val bound = properties.get(DeltaIdMarkerKey).contains(target.deltaTableId) &&
+      properties.get(TargetPathMarkerKey).contains(target.dataPath)
+    val checkpoint = new Path(target.checkpointLocation)
+    // A failed rename can leave just the empty manifest directory.
+    val priorCheckpoint = fs.exists(checkpoint) && fs.listStatus(checkpoint).exists { entry =>
+      !entry.isDirectory || entry.getPath.getName != OpenIvmDirectory || fs.listStatus(entry.getPath).nonEmpty
+    }
+    if (
+      current != target || snapshot.metadata.id != target.deltaTableId ||
+      !((unbound && snapshot.version == 0L) || (bound && snapshot.version == 1L)) ||
+      priorCheckpoint
+    ) refuse("generation changed or has prior history")
+    StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
+    bound
+  }
+
   /** Creates and binds an owned streaming target, or finishes binding an interrupted creation.
     *
     * @param spark
@@ -627,6 +690,8 @@ object StreamingTableMetadata {
     *   The requested streaming table.
     * @param schema
     *   The streaming query's output schema.
+    * @param definition
+    *   The declaration to bind to this physical generation.
     * @param interrupted
     *   A target returned by [[interruptedCreation]] to finish instead of creating a new one.
     */
@@ -634,6 +699,7 @@ object StreamingTableMetadata {
       spark: SparkSession,
       spec: StreamingTableSpec,
       schema: StructType,
+      definition: StreamingTableDefinition,
       interrupted: Option[StreamingTableTarget] = None
   ): StreamingTableTarget = {
     validateProvider(spec)
@@ -645,6 +711,7 @@ object StreamingTableMetadata {
       spec.tableProperties,
       spark
     )
+    val synced = StreamingDependencyWitness.configured(spark)
     val tableId = interrupted match {
       case Some(existing) =>
         spec.location.foreach { location =>
@@ -672,23 +739,42 @@ object StreamingTableMetadata {
           TargetIdentityMarkerKey -> canonicalIdentity(spark, spec.name)
         )
         spark.sql(createTableSql(spec, schema, properties)).collect()
+        if (synced) {
+          val created = awaitReadableTarget(spark, spec.name, requireTableIdMarker = false)
+          if (
+            created.tableId != createdTableId ||
+            !plannedTargetPath(spark, spec.name, spec.location).contains(created.dataPath)
+          )
+            StreamingTableErrors.invalid(s"Target ${created.sqlIdentifier} changed during first CREATE")
+          val pending = pendingDefinition(created)
+          writeNewAtomically(
+            pending.getFileSystem(spark.sessionState.newHadoopConf()),
+            pending,
+            manifestJson(manifestFor(created, definition)).getBytes(StandardCharsets.UTF_8)
+          )
+        }
         afterTargetCreatedHookForTesting(spec.name)
         createdTableId
     }
 
     val initiallyCreated = awaitReadableTarget(spark, spec.name, requireTableIdMarker = false)
-    val setIdentitySql =
-      s"ALTER TABLE ${initiallyCreated.sqlIdentifier} SET TBLPROPERTIES " +
-        s"(${sqlString(DeltaIdMarkerKey)}=${sqlString(initiallyCreated.deltaTableId)}, " +
-        s"${sqlString(TargetPathMarkerKey)}=${sqlString(initiallyCreated.dataPath)})"
-    spark.sql(setIdentitySql).collect()
+    if (initiallyCreated.tableId != tableId || interrupted.exists(_ != initiallyCreated))
+      StreamingTableErrors.invalid(s"Target ${initiallyCreated.sqlIdentifier} changed during first CREATE")
+    val bound = synced && requirePendingDefinition(spark, initiallyCreated, definition)
+    if (!bound) {
+      StreamingDependencyWitness.initialize(spark, initiallyCreated.dataPath, initiallyCreated.deltaTableId)
+      val setIdentitySql =
+        s"ALTER TABLE ${initiallyCreated.sqlIdentifier} SET TBLPROPERTIES " +
+          s"(${sqlString(DeltaIdMarkerKey)}=${sqlString(initiallyCreated.deltaTableId)}, " +
+          s"${sqlString(TargetPathMarkerKey)}=${sqlString(initiallyCreated.dataPath)})"
+      spark.sql(setIdentitySql).collect()
+    }
 
     val target = awaitReadableTarget(spark, spec.name, requireTableIdMarker = true)
-    if (target.tableId != tableId)
+    if (target != initiallyCreated)
       StreamingTableErrors.invalid(
         s"Target ${target.sqlIdentifier} changed ownership identity while it was being created"
       )
-    if (interrupted.isEmpty) StreamingDependencyWitness.initialize(spark, target.dataPath, target.deltaTableId)
     afterTargetBoundHookForTesting(spec.name)
     target
   }
@@ -910,11 +996,17 @@ object StreamingTableMetadata {
   ): StreamingTableManifest = {
     val manifest = manifestFor(target, definition)
     val path     = definitionPath(target)
-    writeNewAtomically(
-      path.getFileSystem(spark.sessionState.newHadoopConf()),
-      path,
-      manifestJson(manifest).getBytes(StandardCharsets.UTF_8)
-    )
+    val fs       = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (StreamingDependencyWitness.configured(spark)) {
+      val pending = pendingDefinition(target)
+      if (!requirePendingDefinition(spark, target, definition))
+        StreamingTableErrors.invalid(s"Cannot publish an unbound first CREATE for ${target.sqlIdentifier}")
+      if (
+        (!fs.exists(path.getParent) && !fs.mkdirs(path.getParent)) ||
+        fs.exists(path) || !fs.rename(pending, path) || !fs.exists(path)
+      )
+        StreamingTableErrors.invalid(s"Cannot publish first CREATE for ${target.sqlIdentifier}; check its checkpoint")
+    } else writeNewAtomically(fs, path, manifestJson(manifest).getBytes(StandardCharsets.UTF_8))
     manifest
   }
 

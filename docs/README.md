@@ -100,6 +100,7 @@ The docs are organised as **three architectural layers**:
 - **Trying to understand state-on-disk?** [openivm-spark/7 — State Storage: RocksDB & Delta](architecture/openivm-spark/7-state-storage-rocksdb-and-delta.md).
 - **Debugging a FULL_REFRESH?** [openivm-spark/11 — FULL_REFRESH demotion debugging](architecture/openivm-spark/11-full-refresh-demotion-debugging.md) and [openivm/11 — FULL_REFRESH debugging, DuckDB side](architecture/openivm/11-full-refresh-debugging-duckdb-side.md).
 - **Want to close a parity gap?** [openivm-spark/12 — Parity gap forensics](architecture/openivm-spark/12-parity-gap-forensics.md).
+- **Checking a refresh or restart contract?** [Run Specular in the pinned devcontainer](specular/README.md).
 - **Curious about the math?** [openivm/1 — Z-sets, DBSP, and Möbius](architecture/openivm/1-math-zsets-dbsp-and-the-paper.md).
 - **Cost model & profiling?** [openivm/8 — Cost model and adaptive refresh](architecture/openivm/8-cost-model-and-adaptive-refresh.md) and [openivm/9 — Profiling OpenIVM refreshes](architecture/openivm/9-profiling-openivm-refresh-profile.md).
 

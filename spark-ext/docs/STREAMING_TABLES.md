@@ -435,6 +435,14 @@ Before a destructive cascade, OpenIVM checks each visited parent's markers
 against the recovered graph. A valid but older snapshot can omit a child
 entirely, even when the parent record is intact.
 
+For a synchronized streaming table, first CREATE stages its definition as
+`_openivm-pending-definition-v1.json` in the new target before binding the
+Delta ID. A retry must match that exact declaration and physical generation.
+The owner marker precedes binding; a bound retry requires the original marker.
+Publishing the checkpoint manifest consumes the pending file. If creation
+stops before staging, or the evidence is missing or inconsistent, verify the
+original target and recover manually. An empty table is not proof of ownership.
+
 Before a streaming DROP or a materialized DROP with streaming dependents,
 OpenIVM synchronously publishes the dependency graph. It removes each
 child's exact parent markers before retiring the local edges. A retry can
