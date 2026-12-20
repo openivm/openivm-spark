@@ -2,6 +2,7 @@ package org.openivm.spark.commands
 
 import java.time.{LocalTime, ZoneOffset}
 
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, MvMetadata, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -161,5 +162,31 @@ class MaintenanceCursorProofSpec extends IvmParitySpecBase("maintenance-cursor-p
       result shouldBe outcome
       CdfWatermarkCatalog.get(spark, mv, input) shouldBe Some(0L)
     }
+  }
+
+  it("keeps a STRICT append receipt when the lagging input alone becomes an unresolvable view") {
+    val mv = "mcp_unresolved"
+    lookup(mv, "INCREMENTAL STRICT")
+    val events = source(mv, s"${mv}_events")
+    val items  = source(mv, s"${mv}_items")
+    CdfWatermarkCatalog.put(spark, mv, events, 0L)
+    sql(s"INSERT INTO $items VALUES (2,20)")
+    val before = state(mv)
+    val result = CommandConcurrencyInjection.withBeforeRefreshFinalize {
+      sql(s"DROP TABLE $events")
+      sql(s"CREATE TABLE ${mv}_backing (id INT) USING DELTA")
+      sql(s"CREATE VIEW $events AS SELECT id FROM ${mv}_backing")
+      sql(s"DROP TABLE ${mv}_backing")
+      sql(s"CREATE TABLE ${mv}_backing (k INT) USING DELTA")
+      val failure = intercept[AnalysisException](spark.table(events).queryExecution.analyzed)
+      SparkCommandCompat.errorCondition(failure).get should startWith("UNRESOLVED_COLUMN")
+    }(guarded(mv))
+    result shouldBe "incremental_executed"
+    val after = state(mv)
+    after._1.lastVersion should be > before._1.lastVersion
+    after._1.lastVersion shouldBe mvDataVersion(mv)
+    after._2 shouldBe Map(events -> 0L, items -> 2L)
+    after._3.size shouldBe before._3.size + 1
+    assertMvCorrect(mv, "SELECT * FROM VALUES (1,10),(2,20) AS expected(id,v)")
   }
 }

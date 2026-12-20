@@ -10,6 +10,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.analysis.{
   NoSuchDatabaseException,
   NoSuchTableException,
+  ResolvedPersistentView,
   ResolvedTable,
   UnresolvedAttribute,
   UnresolvedTableOrView
@@ -6836,23 +6837,29 @@ case class RefreshMaterializedViewCommand(
         val active  = changeBatches.iterator.map(_.baseTable).toSet
         val peers   = meta.sourceTables.distinct.filterNot(active)
         val offsets = CdfWatermarkCatalog.getAll(spark, viewNameStr, peers)
-        // A view can expose the same Delta log with different rows or columns.
-        // Only the public projection captured under the upstream MV lock can wrap a peer.
+        // Reject a substituted view by catalog kind before Spark tries to expand its SQL.
+        // An authorized projection or a rebind between lookups can still fail column resolution.
         def resolvePeer(source: String): Option[(DataFrame, Snapshot)] = {
-          val rows =
-            try spark.table(source)
-            catch {
-              case e: AnalysisException if SparkCommandCompat.errorCondition(e).contains("TABLE_OR_VIEW_NOT_FOUND") =>
-                return None
+          val previous =
+            resolvedCdf.get(source).flatMap(s => MvProjectionSource.projection(s.rows.queryExecution.analyzed))
+          val (rows, plan) =
+            try {
+              val state = spark.sessionState
+              val parts = state.sqlParser.parseMultipartIdentifier(source)
+              state.executePlan(UnresolvedTableOrView(parts, "REFRESH MATERIALIZED VIEW", true)).analyzed match {
+                case _: ResolvedTable if previous.isEmpty           => ()
+                case _: ResolvedPersistentView if previous.nonEmpty => ()
+                case _                                              => return None
+              }
+              val current = spark.table(source)
+              current -> current.queryExecution.analyzed
+            } catch {
+              case e: AnalysisException if peerBindingFailure(e) => return None
             }
-          val plan = rows.queryExecution.analyzed
           val backing = MvProjectionSource.projection(plan) match {
-            case Some(view) =>
-              val previous =
-                resolvedCdf.get(source).flatMap(s => MvProjectionSource.projection(s.rows.queryExecution.analyzed))
-              if (!previous.exists(_.desc == view.desc)) return None
-              view.child
-            case None => plan
+            case Some(view) if previous.exists(_.desc == view.desc) => view.child
+            case None if previous.isEmpty                           => plan
+            case _                                                  => return None
           }
           DeltaTableVersion.registeredDeltaLogOption(backing).map(log => rows -> log.update())
         }
@@ -13401,6 +13408,18 @@ case class RefreshMaterializedViewCommand(
       case NonFatal(error) =>
         logWarning("[openivm-mv] CDF insert-only probe failed; using the conservative refresh path", error)
         false
+    }
+
+  private def peerBindingFailure(error: AnalysisException): Boolean =
+    SparkCommandCompat.errorCondition(error).exists { condition =>
+      condition.takeWhile(_ != '.') match {
+        case "TABLE_OR_VIEW_NOT_FOUND" | "VIEW_NOT_FOUND" | "SCHEMA_NOT_FOUND" | "INCOMPATIBLE_VIEW_SCHEMA_CHANGE" |
+            "UNRESOLVED_COLUMN" | "UNRESOLVED_FIELD" | "UNRESOLVED_MAP_KEY" | "UNRESOLVED_USING_COLUMN_FOR_JOIN" |
+            "AMBIGUOUS_REFERENCE" | "AMBIGUOUS_REFERENCE_TO_FIELDS" | "AMBIGUOUS_COLUMN_OR_FIELD" |
+            "AMBIGUOUS_COLUMN_REFERENCE" | "COLUMN_NOT_FOUND" | "FIELD_NOT_FOUND" =>
+          true
+        case _ => false
+      }
     }
 
   // Older no-write refreshes advanced only the secondary cursor. Accept either

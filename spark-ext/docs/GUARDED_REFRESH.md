@@ -47,7 +47,8 @@ is optional. If the history of a quiet input cannot be verified, the
 refresh keeps its success receipt and leaves the lagging cursor alone.
 A later append with the same schema stays pending. A schema change after
 the bounded feed or an ordinary view substituted over the same Delta log
-cannot prove the earlier input version.
+cannot prove the earlier input version. This also applies when a stored
+view can no longer resolve its columns, even if no cursor is ahead.
 A replaced peer does not inherit the old input's cursor. Ordinary
 `REFRESH` can retain its existing version without repairing cursors when
 legacy identity records are absent or a clocked no-op verified a benign

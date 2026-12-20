@@ -1,7 +1,7 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -144,6 +144,38 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
     cursors(mv),
     RefreshProfileCatalog.scanAll(spark).filter(_.stepName == RefreshEvidence.StepName)
   )
+
+  private def ambiguousPeer(mv: String): Unit = {
+    val path = s"delta.`${peerPath(mv)}`"
+    sql(s"DROP TABLE ${mv}_b")
+    sql(s"CREATE VIEW ${mv}_b AS SELECT id, extra FROM $path CROSS JOIN (SELECT 1 AS extra) x")
+    sql(s"ALTER TABLE $path ADD COLUMNS (extra INT)")
+    val failure = intercept[AnalysisException](spark.table(s"${mv}_b").queryExecution.analyzed)
+    SparkCommandCompat.errorCondition(failure) shouldBe Some("AMBIGUOUS_REFERENCE")
+  }
+
+  it("keeps a committed skip receipt when a replacement view becomes ambiguous") {
+    val mv = "qcr_ambiguous"
+    cancellingPeer(mv)
+    val before = mvDataVersion(mv)
+    sql(s"ALTER TABLE ${mv}_c SET TBLPROPERTIES ('note'='ok')")
+    val result = CommandConcurrencyInjection.withBeforeRefreshFinalize(ambiguousPeer(mv))(guarded(mv))
+    assertReceipt(mv, "noop_fast_exit", before, result)
+    cursors(mv) shouldBe Map(s"default.${mv}_a" -> 0L, s"default.${mv}_b" -> 3L, s"default.${mv}_c" -> 2L)
+    assertMvCorrect(mv, "SELECT 1 AS id UNION ALL SELECT 3 AS id")
+  }
+
+  it("refuses to promote maintenance across an ambiguous replacement view") {
+    val mv = "qcr_ambiguous_maintenance"
+    cancellingPeer(mv)
+    maintain(mv)
+    val before = state(mv)
+    val failure = intercept[IllegalArgumentException] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize(ambiguousPeer(mv))(guarded(mv))
+    }
+    failure.getMessage should include(s"Cannot verify the committed CDF source default.${mv}_b")
+    state(mv) shouldBe before
+  }
 
   it("rejects the same unverified peer before promoting a maintained target or repairing any cursor") {
     val mv = "qcr_maintenance"
