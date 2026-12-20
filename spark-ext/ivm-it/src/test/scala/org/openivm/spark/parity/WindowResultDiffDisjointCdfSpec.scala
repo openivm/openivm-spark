@@ -136,13 +136,13 @@ class WindowResultDiffDisjointCdfSpec extends IvmParitySpecBase("window-result-d
     ) shouldBe 1
 
     // The new label belongs to a losing candidate. Finding the empty key set still needs the shared current snapshot.
-    val before = mvDataVersion("single_key_mv")
+    val before = mvDataVersion("single_key_mv_auto")
     sql("INSERT INTO single_key_labels VALUES (1, 'not selected')")
-    refreshMv("single_key_mv")
-    mvDataVersion("single_key_mv") shouldBe before
-    assertMvCorrect("single_key_mv", query)
+    refreshMv("single_key_mv_auto")
+    mvDataVersion("single_key_mv_auto") shouldBe before
+    assertMvCorrect("single_key_mv_auto", query)
     val next = RefreshProfileCatalog.scanAll(spark).filter { row =>
-      row.viewName.split('.').last == "single_key_mv" && !profile.exists(_.refreshId == row.refreshId)
+      row.viewName.split('.').last == "single_key_mv_auto" && !profile.exists(_.refreshId == row.refreshId)
     }
     val statements = next.filter(_.stepName == "execute_refresh_sql_stmt").map(_.detail)
     withClue(statements.mkString("\n")) {
