@@ -163,6 +163,25 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     refresh("sg_mixed", body, 3L, "area='north' OR (code IS NOT NULL AND code NOT IN ('k1','k2','k4'))")
   }
 
+  it("rejects changed date semantics before repairing a lagging grouped cursor") {
+    val zone = "spark.sql.session.timeZone"
+    MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+      seed("sg_zone", "sg_zone")
+      val view = "sg_days"
+      val body = query("sg_zone")
+      sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+      val source = metadata(view).sourceTables.find(_.endsWith(".sg_zone")).get
+      CdfWatermarkCatalog.put(spark, view, source, 0L)
+      sql("UPDATE sg_zone SET active=false WHERE code='k1'")
+      val before = state(view)
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include(zone)
+      }
+      state(view) shouldBe before
+      refresh(view, body, 1L, "NOT(code <=> 'k1')")
+    }
+  }
+
   it("refuses a missing source identity proof without writing or advancing either cursor") {
     seed("sg_lost", "sg_lost")
     val view = "sg_incomplete"

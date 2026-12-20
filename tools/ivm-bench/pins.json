@@ -1,11 +1,11 @@
 {
   "benchmark": {
     "repository": "openivm/ivm-bench",
-    "commit": "68a71f750909780e1dc791bfe51764782916d628"
+    "commit": "fac259df78e6a5a26ede3d03dbb56ccf91904560"
   },
   "renderer": {
     "repository": "openivm/openivm-site",
-    "commit": "834186d2ef86763e9e3c13f4d700d369280a1c67"
+    "commit": "3933029e8905f4435e8476db55a5db29b2cd4baf"
   },
   "renderer_image": "mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38488e4367bb217f88795119f8f07eb2822ee8684d7f24d3430945319bbe"
 }
