@@ -7,6 +7,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression,
 import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, PushProjectionThroughUnion}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
+  Filter,
   Join,
   LogicalPlan,
   Project,
@@ -15,6 +16,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Union,
   Window
 }
+import org.apache.spark.sql.catalyst.util.TypeUtils
 import org.apache.spark.sql.expressions.{Window => Ordered}
 import org.apache.spark.sql.functions.{col, lit, row_number}
 import org.apache.spark.sql.types.{BinaryType, DateType, IntegerType, LongType, NullType, StringType, TimestampType}
@@ -29,7 +31,8 @@ private[commands] final case class OrdinalSuffix(
     rank: String,
     unnumbered: LogicalPlan,
     clock: Option[RetainedClock],
-    hasConstant: Boolean
+    hasConstant: Boolean,
+    fixedRanks: Long = 0L
 ) {
   import DistinctPresence.quote
 
@@ -78,9 +81,9 @@ private[commands] final case class OrdinalSuffix(
       keys.orderBy(key.asc_nulls_first).select(leading).take(1).headOption.map(first => Option(first.get(0)))
     } else Some(None)
     prefix.map { first =>
-      val old    = if (hasConstant) previous.where(col(quote(rank)) > 0) else previous
+      val old    = if (hasConstant) previous.where(col(quote(rank)) > fixedRanks) else previous
       val before = first.fold(lit(false))(v => key.isNull || leading < lit(v))
-      val offset = if (first.isEmpty) 0L else old.where(before).count()
+      val offset = fixedRanks + (if (first.isEmpty) 0L else old.where(before).count())
       val tail   = old.where(!before)
       // A hash collision can widen the suffix repair, but cannot pull a row
       // out of the untouched prefix. A scoped aggregate must be widened too.
@@ -145,7 +148,7 @@ private[commands] final case class OrdinalSuffix(
   }
 }
 
-private[commands] object OrdinalSuffix {
+private[commands] object OrdinalSuffix extends PredicateHelper {
   // Above the window the rank must only be copied, never used to select
   // rows or calculate another column. The ordering key must survive too.
   def analyze(
@@ -189,10 +192,15 @@ private[commands] object OrdinalSuffix {
       case _      => return None
     }
     require(win.child.exists(_.isInstanceOf[Aggregate]) || composite)
-    val keys = win.orderSpec.collect { case SortOrder(a: Attribute, Ascending, NullsFirst, _) =>
+    // The default member of a dimension can lead the order through a key that is a
+    // literal in every UNION branch. Number only the data branch after it.
+    val defaultMember =
+      if (scopedInputs && extra.isEmpty) win.orderSpec.headOption.flatMap(leadingMember(win, _)) else None
+    val ordering = if (defaultMember.isDefined) win.orderSpec.tail else win.orderSpec
+    val keys = ordering.collect { case SortOrder(a: Attribute, Ascending, NullsFirst, _) =>
       a
     }
-    require(keys.nonEmpty && keys.size == win.orderSpec.size && (composite || clock.nonEmpty || keys.size == 1))
+    require(keys.nonEmpty && keys.size == ordering.size && (composite || clock.nonEmpty || keys.size == 1))
     require(keys.forall { key =>
       key.dataType == StringType || key.dataType == IntegerType || key.dataType == LongType || key.dataType == DateType || (composite && key.dataType == TimestampType)
     })
@@ -262,7 +270,9 @@ private[commands] object OrdinalSuffix {
     // Retain the output schema and Catalyst attribute identities for key tracing.
     // The placeholder is replaced by the suffix rank before anything is written.
     val unnumbered = branch.transformDown {
-      case w if w eq win => Project(win.child.output :+ Alias(Literal(0), rank.name)(exprId = rank.exprId), win.child)
+      case w if w eq win =>
+        val input = defaultMember.fold(win.child)(Filter(_, win.child))
+        Project(win.child.output :+ Alias(Literal(0), rank.name)(exprId = rank.exprId), input)
     }
     val plainProjection = composite && !unnumbered.exists {
       case _: Join | _: Aggregate => true
@@ -284,7 +294,92 @@ private[commands] object OrdinalSuffix {
       visibleRank.head.name,
       unnumbered,
       clock,
-      extra.isDefined
+      extra.isDefined || defaultMember.isDefined,
+      if (defaultMember.isDefined) 1L else 0L
     )
   }.toOption
+
+  // Proves that `order` sorts exactly one constant UNION row before every data row
+  // and that the row survives each rank-one dedupe on the way up, so it always
+  // holds rank 1. Returns the predicate that keeps only the data rows.
+  private def leadingMember(win: Window, order: SortOrder): Option[Expression] = {
+    val attr = order.child match {
+      case a: Attribute => a
+      case _            => return None
+    }
+    def value(e: Expression): Option[Any] = e match {
+      case a: Alias => value(a.child)
+      case _ if e.foldable && e.deterministic && e.references.isEmpty =>
+        Option(e.eval()).filter(_ => e.dataType == attr.dataType)
+      case _ => None
+    }
+    def literalAt(p: LogicalPlan, id: ExprId): Option[Any] = p match {
+      case s: SubqueryAlias => literalAt(s.child, id)
+      case Project(list, child) =>
+        list.find(_.exprId == id).flatMap {
+          case a: Alias =>
+            value(a.child).orElse(a.child match {
+              case b: Attribute => literalAt(child, b.exprId)
+              case _            => None
+            })
+          case b: Attribute => literalAt(child, b.exprId)
+          case _            => None
+        }
+      case _ => None
+    }
+    def constantRow(p: LogicalPlan): Boolean = p match {
+      case s: SubqueryAlias  => constantRow(s.child)
+      case p: Project        => constantRow(p.child)
+      case _: OneRowRelation => true
+      case _                 => false
+    }
+    val ranks = scala.collection.mutable.ArrayBuffer.empty[ExprId]
+    val kept  = scala.collection.mutable.ArrayBuffer.empty[ExprId]
+    @scala.annotation.tailrec
+    def union(p: LogicalPlan, id: ExprId): Option[(Union, Int)] = p match {
+      case s: SubqueryAlias     => union(s.child, id)
+      case Project(list, child) =>
+        // A CTE reference can re-alias the dedupe rank between its filter and window.
+        val renames = list.collect { case a @ Alias(b: Attribute, _) => a.exprId -> b.exprId }.toMap
+        val mapped  = kept.map(k => renames.getOrElse(k, k))
+        kept.clear()
+        kept ++= mapped
+        list.find(_.exprId == id) match {
+          case Some(Alias(b: Attribute, _)) => union(child, b.exprId)
+          case Some(b: Attribute)           => union(child, b.exprId)
+          case _                            => None
+        }
+      case f: Filter =>
+        val ones = splitConjunctivePredicates(f.condition).map(WindowRankOne.oneRankAttribute)
+        if (ones.isEmpty || ones.exists(_.isEmpty)) None
+        else {
+          kept ++= ones.flatten.map(_.exprId)
+          union(f.child, id)
+        }
+      case w: Window if w.partitionSpec.nonEmpty =>
+        (w.windowExpressions, w.orderSpec.headOption) match {
+          case (Seq(a @ Alias(WindowExpression(_: RowNumber, _), _)), Some(SortOrder(b: Attribute, dir, _, _)))
+              if b.exprId == id && dir == order.direction =>
+            ranks += a.exprId
+            union(w.child, id)
+          case _ => None
+        }
+      case u: Union if !u.byName && !u.allowMissingCol =>
+        val index = u.output.indexWhere(_.exprId == id)
+        if (index < 0) None else Some(u -> index)
+      case _ => None
+    }
+    union(win.child, attr.exprId).filter(_ => kept.forall(ranks.contains)).flatMap { case (u, index) =>
+      val (members, data)    = u.children.partition(constantRow)
+      val ordering           = TypeUtils.getInterpretedOrdering(attr.dataType)
+      def at(c: LogicalPlan) = literalAt(c, c.output(index).exprId)
+      (members, members.flatMap(at), data.map(at).distinct) match {
+        case (Seq(_), Seq(first), Seq(Some(rest))) if data.nonEmpty =>
+          val sign = if (order.direction == Ascending) 1 else -1
+          if (sign * ordering.compare(first, rest) < 0) Some(EqualNullSafe(attr, Literal(rest, attr.dataType)))
+          else None
+        case _ => None
+      }
+    }
+  }
 }

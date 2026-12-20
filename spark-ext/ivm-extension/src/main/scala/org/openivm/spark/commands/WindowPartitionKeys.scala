@@ -767,7 +767,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       prove(d.terms.forall(_.references.subsetOf(node.outputSet)), "Window key crosses a computed boundary")
       if (d.keys.maxRows.contains(0L)) LocalRelation(node.output)
-      else if (fixed(node)) d.restrict(sharedSnapshot(node, old))
+      else if (
+        fixed(node) || (node match {
+          // A UNION's constant member: its key terms are literals, not owners.
+          case p: Project => fixed(p.child)
+          case _          => false
+        })
+      )
+        d.restrict(sharedSnapshot(node, old))
       else if (sources.containsKey(node)) {
         // Keep the key semi-join below DISTINCT and Sort, but above the
         // source predicates that make its expressions safe to evaluate.
