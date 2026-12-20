@@ -100,6 +100,10 @@ An offset ahead of it fails before even a no-change exit, since it could
 skip a winning row. `AUTO`, `FULL`, and native
 delta-derived window scopes are unchanged.
 
+Spark 4.1 can register `spark.sql.collation.allowInMapKeys` during `SHOW REFRESH SQL`.
+Scoped refresh treats the unset and default `false` forms as equivalent, including
+for existing baselines. Changing the setting to `true` still fails the settings check.
+
 Keyed `GROUP_RECOMPUTE` over a join without windows or unions checks the same
 SQL settings and committed cut. Instead of comparing complete results, Spark follows
 signed fact and lookup changes to the old and new group keys, then restricts
@@ -108,22 +112,59 @@ between groups. This bounds aggregation by the affected keys, not the number
 of rows Delta may scan or copy when it rewrites a file. A change-feed cursor
 ahead of the view's committed cut is rejected even on a quiet refresh.
 
-For a `GROUP_RECOMPUTE` view with `SELECT DISTINCT` over row-local
-`UNION ALL` projections and filters, STRICT CDF projects both change images
-through every occurrence of the changed sources. The entire output tuple,
-including derived and nullable fields, identifies a candidate. Spark matches
-those tuples against all current arms **before** `DISTINCT`. Only changes
-in membership reach the downstream feed: deleting one copy of a tuple
-still present in another arm does not retract it.
+For a `GROUP_RECOMPUTE` view that stores `SELECT DISTINCT` over row-local
+`UNION ALL` projections and filters without hidden columns, STRICT CDF projects
+both change images through every occurrence of the changed sources. If an
+upstream policy switch preserves its public projection, Spark uses the signed
+difference between public snapshots instead of the backing table's change feed.
+
+Spark matches every lossless output field, including derived and nullable
+fields, against all current arms **before** `DISTINCT`. `FLOAT` and `DOUBLE`
+values remain in the result, not the key. At least one lossless field is
+required. Spark compares the full slice for each key, replacing it only if
+membership changes. Removing one of several identical copies alone does
+not rewrite the slice.
 
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
-qualified names, aliases and CTEs. The default STRICT CDF repair checks the
-same SQL settings and committed cut, then follows both change images to the
-preserved keys and replaces only changed bags. A lookup joined only on
-composite keys keeps its tuple scope even with
-`spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
+qualified names, aliases and CTEs.
+
+In intercept mode, a joined lookup can move a row out of one key even if
+its new key has no match. Spark traces both images to find the keys for
+the native replacement, including when the view has no consumer. When
+the staged lookup cannot supply a signed result, Spark compares the old
+and new public rows for those keys. A pinned refresh uses the frozen input
+and rechecks its identity before publishing the public difference. The
+comparison distinguishes the two signs of floating-point zero. Spark
+materializes the affected replacement rows before acquiring a pin guard
+or deleting old rows. A projection error leaves the stored rows intact
+and the input changes pending for retry. An unsafe lookup preimage or an
+unsupported public comparison (such as a `MAP` in the unstaged result)
+stops the repair before either target write.
+
+Before choosing an intercept writer, Spark checks the SQL settings recorded
+at CREATE and matches the collected stages to the source snapshots, even
+when only the preserved input changed. A write between collection and
+capture requires a `REFRESH` retry. Probes, appends and replacements read
+the same snapshots, so later changes remain pending. Restore incompatible
+settings before retrying; recreate a view that lacks the settings record.
+
+The default STRICT CDF repair checks the same SQL settings and committed
+cut, then follows both change images to the preserved keys and replaces
+only changed bags. Both modes filter joined lookup rows before evaluating
+computed keys on either image. Invalid casts on qualifying rows still fail.
+Across a policy transition that preserves the public
+projection, Spark follows the signed public snapshot difference rather than
+the backing table's change feed. For a Top-K result it updates the unlimited
+backing rows; the public view still applies the order and limit.
+A lookup joined only on composite keys keeps its tuple
+scope even with `spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
+A later lookup can depend on several earlier `LEFT` or `INNER` joins.
+When Spark cannot safely filter one input, it tests the complete key on
+the joined rows at the captured versions. This preserves the original `ON`
+conditions and lets `COALESCE(assignee, author, 'missing')` or a null-safe
+equality (`<=>`) match a NULL-extended row without rewriting unrelated keys.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
