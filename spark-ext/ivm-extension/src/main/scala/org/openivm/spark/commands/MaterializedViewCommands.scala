@@ -15254,7 +15254,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       name: TableIdentifier,
       meta: MvMetadata,
       operationId: String,
-      probedOwnership: Option[LiveOwnership] = None
+      probedOwnership: Option[LiveOwnership] = None,
+      onCatalogRemoved: () => Unit = () => ()
   ): Unit = OpenIvmStateBarrier.withMutation(spark) {
     import MvCommandHelper._
 
@@ -15423,6 +15424,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     }
 
     MvCatalog.removeStored(spark, meta.name)
+    onCatalogRemoved()
     OpenIvmInsightEvents.action(
       spark,
       operationId,
@@ -15497,7 +15499,7 @@ case class DropMaterializedViewCommand(
         MvCatalog.lookupForRelation(spark, name) match {
           case None if ifExists =>
             outcome = "drop_missing_ignored"
-            OpenIvmStateSync.prepareDropBackup(spark, removed = false)
+            OpenIvmStateSync.retryDropBackup(spark)
           case None =>
             throw new AnalysisException(
               "TABLE_OR_VIEW_NOT_FOUND",
@@ -15553,6 +15555,7 @@ case class DropMaterializedViewCommand(
               )
             )
             StreamingTableManager.withCascadeLocks(spark, descendants, admissionDeadline) {
+              val (onCatalogRemoved, publishDrop) = OpenIvmStateSync.prepareDropBackup(spark)
               StreamingTableManager.dropResolvedCascade(
                 spark,
                 descendants,
@@ -15564,8 +15567,8 @@ case class DropMaterializedViewCommand(
                 ),
                 stopDeadline
               )
-              MaterializedViewLifecycle.dropOne(spark, name, meta, operationId)
-              OpenIvmStateSync.prepareDropBackup(spark, removed = true)
+              MaterializedViewLifecycle.dropOne(spark, name, meta, operationId, onCatalogRemoved = onCatalogRemoved)
+              publishDrop
             }
         }
       }
