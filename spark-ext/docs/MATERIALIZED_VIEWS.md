@@ -192,6 +192,12 @@ signed changes and evaluates the clock. Missing history or a change to
 table identity, schema, partitions, protocol or CDF is not a maintenance
 proof.
 
+A clock-dependent refresh evaluates each unlocked CDF input at the version that
+ended its change range, including quiet inputs. A commit that lands after the
+ranges are collected waits for the next refresh. The refresh first proves that
+those later commits keep the same table identity, schema, protocol and CDF;
+otherwise it refuses without moving the target or the cursors.
+
 ### Relation-local Delta inputs
 
 Attach options to a raw Delta table or stored view **before** its alias:
@@ -519,6 +525,16 @@ ALTER MATERIALIZED VIEW historical_sales
 -- Drop
 DROP MATERIALIZED VIEW IF EXISTS sales_summary;
 ```
+
+Run `REFRESH MATERIALIZED VIEW`, `ALTER ... SET REFRESH POLICY` and
+`ALTER ... ADVANCE SOURCE VERSIONS` with both `spark.databricks.delta.write.txnAppId`
+and `spark.databricks.delta.write.txnVersion` unset. Delta skips a view or
+catalog write when it has already committed that transaction. If either setting
+is present, refresh fails before recovery, leaves the session settings unchanged
+and does not advance source cursors. Unset both and retry. In `foreachBatch`,
+pass `txnAppId` and `txnVersion` as options on the intended writer instead.
+[Relation-local Delta inputs](#relation-local-delta-inputs) still use their
+own transactions internally.
 
 `ADVANCE SOURCE VERSIONS` requires an exact map covering all and only pinned
 sources. It never resolves "latest": each supplied Delta version is validated,

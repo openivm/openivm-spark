@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
+  ChangeWatermark,
   DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
@@ -58,6 +59,68 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     sql(s"INSERT INTO ${prefix}owners VALUES ('two','stable')")
     sql(s"CREATE MATERIALIZED VIEW ${prefix}days REFRESH POLICY INCREMENTAL STRICT AS $body")
     body
+  }
+
+  private def refreshWithLateCommit(prefix: String, late: String): Unit = {
+    val body = inventory(prefix)
+    val mv   = s"${prefix}days"
+    def cut = {
+      val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+      meta.sourceTables.map(source => source.split('.').last -> meta.changeWatermarks(source)).toMap
+    }
+    def latest = Seq(s"${prefix}events", s"${prefix}owners").map { table =>
+      table -> ChangeWatermark.DeltaVersion(DeltaTableVersion.requireLatest(spark, table))
+    }.toMap
+    sql(s"INSERT INTO ${prefix}events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'two')")
+    val collected = latest
+    var fired     = false
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      if (!fired) {
+        fired = true
+        sql(late)
+      }
+    }(refreshMv(mv))
+    fired shouldBe true
+    cut shouldBe collected
+    assertMvCorrect(
+      mv,
+      collected.foldLeft(body) { case (query, (table, version)) =>
+        query.replace(s"$table ", s"$table VERSION AS OF ${version.version} ")
+      }
+    )
+    refreshMv(mv)
+    cut shouldBe latest
+    assertMvCorrect(mv, body)
+  }
+
+  it("leaves a driving-input commit after change collection to the next refresh") {
+    refreshWithLateCommit("invlated_", "INSERT INTO invlated_events VALUES ('c',3,TIMESTAMP '2024-02-03',false,'one')")
+  }
+
+  it("leaves a quiet lookup commit after change collection to the next refresh") {
+    refreshWithLateCommit("invlatel_", "INSERT INTO invlatel_owners VALUES ('one','late')")
+  }
+
+  it("refuses a change-feed gap that lands after change collection") {
+    inventory("invlates_")
+    val mv       = "invlates_days"
+    val previous = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    sql("INSERT INTO invlates_events VALUES ('b',2,TIMESTAMP '2024-02-02',false,'two')")
+    var fired = false
+    val error = intercept[Exception] {
+      CommandConcurrencyInjection.withAfterRefreshCollect {
+        if (!fired) {
+          fired = true
+          sql("ALTER TABLE invlates_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')")
+          sql("ALTER TABLE invlates_owners SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+        }
+      }(refreshMv(mv))
+    }
+    fired shouldBe true
+    error.getMessage should include("Unverified Delta metadata or protocol change")
+    val rejected = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+    rejected.changeWatermarks shouldBe previous.changeWatermarks
+    mvDataVersion(mv) shouldBe previous.lastVersion
   }
 
   it("keeps the clock and the next event incremental across property and target maintenance") {
