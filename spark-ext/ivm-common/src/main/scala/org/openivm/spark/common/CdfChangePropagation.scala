@@ -69,7 +69,8 @@ final class CdfChangePropagation extends ChangePropagation {
       persisted: Map[String, ChangeWatermark],
       resolved: Map[String, CdfChangePropagation.ResolvedSource],
       onRead: (String, Snapshot) => Unit = (_, _) => (),
-      requireCommittedCut: Boolean = false
+      requireCommittedCut: Boolean = false,
+      beforeRepair: () => Unit = () => ()
   ): Seq[ChangeBatch] = {
     val live  = CdfWatermarkCatalog.getAll(spark, viewName, sources)
     val saved = persisted.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
@@ -99,7 +100,10 @@ final class CdfChangePropagation extends ChangePropagation {
     }
     // An absent entry may be an untouched CREATE baseline. Only repair existing entries.
     val lagging = saved.filter { case (source, v) => live.get(source).exists(_ < v) }
-    if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
+    if (lagging.nonEmpty) {
+      beforeRepair()
+      CdfWatermarkCatalog.putAll(spark, viewName, lagging)
+    }
     pending
   }
 

@@ -36,6 +36,30 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+Delta can skip unreadable files when the session enables
+`spark.sql.files.ignoreCorruptFiles` or `spark.sql.files.ignoreMissingFiles`,
+even if the reader sets the option to `false`. In CDF mode, refresh refuses
+before applying changes, recomputing (including `FULL`, fallback, rebaseline
+and policy changes that rebuild the view), or repairing a lagging catalog
+cursor. `INCREMENTAL STRICT` reports `incremental_strict_rejected`; other
+policies report `lenient_file_reads_rejected`. Restore the required files,
+disable both settings and retry.
+
+This guard also covers relation-local `cdf` and `log` subscriptions, even
+in intercept mode. Refresh compares the versions it actually captures and
+the catalog cursors with the committed source positions. Input changes,
+missing or lagging subscription cursors, clock-dependent queries and target
+state lag require strict reads. Recovery can publish a pending input cut
+only with proof of its own target transaction. Maintenance alone cannot
+prove that write; an unwritten cut is collected again from committed progress.
+
+Early no-work exits still apply. `no_pending_deltas` can also record verified
+target maintenance without changing rows or advancing source positions.
+Unchanged inputs alone do not guarantee a no-op: settings changes can force
+a `FULL` recompute or invalidate a subscription's stored signature. The guard
+does not change ordinary intercept staging, `CREATE`, registration-only
+policy changes or the guarded `absent` result.
+
 An incremental CDF join reads each input at the Delta version observed when
 collecting changes, including inputs with no new rows. A later commit waits
 for the next refresh. For example, if a new order is collected before its

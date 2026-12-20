@@ -140,7 +140,8 @@ private[commands] object DeltaInputRefresh {
       query: LogicalPlan,
       lag: Option[MvStateLag],
       profile: RefreshProfile,
-      expectedScope: Option[String]
+      expectedScope: Option[String],
+      requireStrictReads: () => Unit
   ): Result = {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
@@ -149,7 +150,6 @@ private[commands] object DeltaInputRefresh {
     val fingerprint = MvCatalog.schemaFingerprint(schemas, upstream.map { case (s, m) => s -> MvCatalog.mvIdentity(m) })
     require(meta.sourceSchemaFingerprint == fingerprint, "Delta input schema or upstream definition changed")
     val program  = DeltaInputs.program(spark, meta.querySql, query, sources)
-    val previous = program.previous(meta.properties)
     val target   = DeltaLog.forTable(spark, new Path(meta.location))
     val snapshot = target.update()
     val tableId  = snapshot.metadata.id
@@ -173,8 +173,14 @@ private[commands] object DeltaInputRefresh {
                                             else consumed == positions),
       "Delta input watermark and MV state disagree"
     )
+    CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
     val pinned = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen)
-    val scope  = DeltaInputs.currentScope(spark, meta, query, pinned)
+    // Only an idle cut needs no file reads: this refresh's captured versions and every cursor
+    // equal the committed vector, and no clock or state recovery can publish.
+    if (lag.nonEmpty || EvaluationClock.dependsOn(query) || pinned.versions != positions || consumed != positions)
+      requireStrictReads()
+    val previous = program.previous(meta.properties)
+    val scope    = DeltaInputs.currentScope(spark, meta, query, pinned)
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))
     val base = snapshot.version
     DeltaInputPlan.publication(expectedScope, meta).foreach { case (outcome, reason) =>

@@ -1,0 +1,319 @@
+package org.openivm.spark.commands
+
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  ChangeWatermark,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvMetadata,
+  RefreshPolicy,
+  RefreshProfileCatalog,
+  RefreshTypeCode
+}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.net.URI
+import java.nio.file.{Files, Paths}
+import scala.util.Try
+
+/** Delta's snapshot and change-feed readers follow the session's ignoreCorruptFiles and
+  * ignoreMissingFiles settings even when a read sets them to false. No CDF refresh may publish
+  * a result or advance a cursor past a file Spark skipped.
+  */
+class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] = Map(
+    FeatureGate.ProfileRefreshKey        -> "true",
+    FeatureGate.StateSyncAsyncEnabledKey -> "false",
+    "spark.sql.session.timeZone"         -> "UTC"
+  )
+
+  private val Corrupt = "spark.sql.files.ignoreCorruptFiles"
+  private val Missing = "spark.sql.files.ignoreMissingFiles"
+  private val Hash    = "13f140c62070c1fc33dc64e67446f346"
+
+  private val Clocked = """
+    |WITH cutoff AS (SELECT current_timestamp() AS ts),
+    |events AS (
+    |  SELECT e.*, lower(trim(e.id)) AS resource FROM lfr_events e
+    |  CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts
+    |),
+    |bounds AS (
+    |  SELECT min(to_date(occurred)) AS lo, max(ts) AS hi FROM events CROSS JOIN cutoff
+    |),
+    |days AS (
+    |  SELECT explode(sequence(lo,to_date(hi),interval 1 day)) AS day FROM bounds
+    |),
+    |states AS (
+    |  SELECT *, lead(occurred) OVER (PARTITION BY resource ORDER BY occurred, n) AS following FROM events
+    |),
+    |periods AS (
+    |  SELECT s.*, to_date(occurred) AS first_day,
+    |    least(coalesce(date_sub(to_date(following),1),to_date(hi)),to_date(occurred + INTERVAL 60 HOURS)) AS last_day
+    |  FROM states s CROSS JOIN bounds WHERE s.occurred IS NOT NULL
+    |),
+    |expanded AS (
+    |  SELECT *, explode(sequence(first_day,last_day,interval 1 day)) AS d FROM periods WHERE last_day>=first_day
+    |)
+    |SELECT coalesce(sha2(lower(trim(x.id)),256),'-') AS k, days.day, x.n, o.tag
+    |FROM expanded x JOIN days ON x.d=days.day LEFT JOIN lfr_owners o ON x.owner=o.id
+    |WHERE NOT x.deleted""".stripMargin
+
+  private case class View(name: String, policy: String, query: String, subscribed: Boolean = false) {
+    def refresh: String =
+      if (subscribed) s"REFRESH MATERIALIZED VIEW $name EXPECT QUERY HASH '$Hash' IF EXISTS"
+      else s"REFRESH MATERIALIZED VIEW $name"
+    def create(): Unit = {
+      val hash = if (subscribed) s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$Hash') " else ""
+      sql(s"CREATE MATERIALIZED VIEW $name ${hash}REFRESH POLICY $policy AS $query").collect()
+    }
+    def expected: String = query.replace(" WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')", "")
+  }
+
+  private def views(src: String, prefix: String): Seq[View] = Seq(
+    View(s"${prefix}_auto", "AUTO", s"SELECT k, v FROM $src"),
+    View(s"${prefix}_incremental", "INCREMENTAL", s"SELECT k, SUM(v) AS total, COUNT(*) AS n FROM $src GROUP BY k"),
+    View(s"${prefix}_strict_rows", "INCREMENTAL STRICT", s"SELECT k, v FROM $src"),
+    View(
+      s"${prefix}_strict_sums",
+      "INCREMENTAL STRICT",
+      s"SELECT k, SUM(v) AS total, COUNT(*) AS n FROM $src GROUP BY k"
+    ),
+    View(s"${prefix}_full", "FULL", s"SELECT k, SUM(v) AS total FROM $src GROUP BY k"),
+    View(
+      s"${prefix}_subscribed",
+      "INCREMENTAL STRICT",
+      s"SELECT k, v FROM $src WITH ('changeFeedMode'='cdf', 'skipChangeCommits'='false')",
+      subscribed = true
+    )
+  )
+
+  private def meta(name: String): MvMetadata =
+    MvCatalog
+      .lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name))
+      .getOrElse(fail(s"MV $name not found in catalog"))
+
+  /** Runs one command and returns its failure, if any, and the refresh outcome it recorded. */
+  private def attempt(command: String): (Option[Throwable], Option[String]) = {
+    RefreshProfileCatalog.removeAll(spark)
+    val failure = Try(sql(command).collect()).failed.toOption
+    val outcome = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.stepName == "total_refresh")
+      .flatMap(_.detail.split(';').find(_.startsWith("outcome=")).map(_.stripPrefix("outcome=")))
+      .lastOption
+    (failure, outcome)
+  }
+
+  private def refused(command: String, policy: String): Unit = {
+    val (failure, outcome) = attempt(command)
+    failure shouldBe defined
+    val messages =
+      Iterator.iterate[Throwable](failure.get)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString("\n")
+    messages should include(s"$policy refresh of")
+    messages should include("requires strict file reads")
+    outcome shouldBe Some(
+      if (policy == "INCREMENTAL STRICT") "incremental_strict_rejected" else "lenient_file_reads_rejected"
+    )
+  }
+
+  it("refuses every CDF refresh that would read a file Spark skips, then catches up under strict reads") {
+    val src = "lfr_src"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (0, 1)")
+    sql("CREATE TABLE lfr_events (id STRING, n INT, occurred TIMESTAMP, deleted BOOLEAN, owner STRING) USING DELTA")
+    sql("CREATE TABLE lfr_owners (id STRING, tag STRING) USING DELTA")
+    sql("INSERT INTO lfr_events VALUES ('a', 1, TIMESTAMP '2024-02-01', false, 'one')")
+    sql("INSERT INTO lfr_owners VALUES ('one', 'first')")
+    val all = views(src, "lfr") ++ Seq(
+      // An unsupported set operation makes AUTO recompute the whole view.
+      View("lfr_fallback", "AUTO", s"SELECT k, v FROM $src WHERE v > 0 INTERSECT ALL SELECT k, v FROM $src"),
+      // A clocked view can publish on any refresh, even when no input moved.
+      View("lfr_clock", "INCREMENTAL STRICT", Clocked)
+    )
+    val moved = View("lfr_moved", "INCREMENTAL", s"SELECT k, v FROM $src")
+    (all :+ moved).foreach(_.create())
+    meta("lfr_fallback").refreshType shouldBe RefreshTypeCode.FullRefresh
+    meta("lfr_clock").properties.keySet should contain(ClockedCdf.Property)
+    def state(view: View) = {
+      val m = meta(view.name)
+      (
+        mvDataVersion(view.name),
+        m.refreshPolicy,
+        m.changeWatermarks,
+        m.sourceTables.map(source => CdfWatermarkCatalog.get(spark, view.name, source)),
+        ClockedCdf.recordedInstant(m)
+      )
+    }
+
+    Seq(Corrupt, Missing).zipWithIndex.foreach { case (setting, i) =>
+      val existing = spark.table(src).inputFiles.toSet
+      sql(s"INSERT INTO $src VALUES (${10 + i}, 10), (${20 + i}, 20)")
+      val written = spark.table(src).inputFiles.filterNot(existing).map(file => Paths.get(new URI(file))).toSeq
+      written should not be empty
+      val saved = written.map(path => path -> Files.readAllBytes(path))
+      saved.foreach { case (path, bytes) =>
+        if (setting == Corrupt) Files.write(path, Array.fill[Byte](bytes.length)('*'.toByte)) else Files.delete(path)
+      }
+      val before = (all :+ moved).map(view => view.name -> state(view)).toMap
+      spark.conf.set(setting, "true")
+      try {
+        all.foreach(view => withClue(s"${view.name} with $setting: ")(refused(view.refresh, view.policy)))
+        withClue(s"policy change with $setting: ") {
+          refused(s"ALTER MATERIALIZED VIEW ${moved.name} SET REFRESH POLICY FULL", "FULL")
+        }
+      } finally spark.conf.unset(setting)
+      (all :+ moved).foreach(view => withClue(s"${view.name} with $setting: ")(state(view) shouldBe before(view.name)))
+      saved.foreach { case (path, bytes) => Files.write(path, bytes) }
+    }
+
+    all.foreach { view =>
+      sql(view.refresh).collect()
+      assertMvCorrect(view.name, view.expected)
+    }
+    sql(s"ALTER MATERIALIZED VIEW ${moved.name} SET REFRESH POLICY FULL").collect()
+    meta(moved.name).refreshPolicy shouldBe RefreshPolicy.Full
+    assertMvCorrect(moved.name, moved.query)
+  }
+
+  it("refuses to repair a lagging subscription cursor even when the source has not moved") {
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.CatalogBackendKey -> "delta")) {
+      val src = "lfr_recovery_src"
+      sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1, 10)")
+      val head = DeltaTableVersion.requireLatest(spark, src)
+      val view = views(src, "lfr_recovery").find(_.subscribed).get
+      MvCommandHelper.withSessionConf(spark, Map(Corrupt -> "true")) {
+        view.create()
+        val source = meta(view.name).sourceTables.head
+        def cursor = CdfWatermarkCatalog.get(spark, view.name, source)
+        CdfWatermarkCatalog.put(spark, view.name, source, head)
+        attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
+        val before = meta(view.name)
+        before.changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(head)
+        CdfWatermarkCatalog.removeForView(spark, view.name)
+        CdfWatermarkCatalog.put(spark, view.name, source, head - 1)
+        cursor shouldBe Some(head - 1)
+        refused(view.refresh, view.policy)
+        cursor shouldBe Some(head - 1)
+        CdfWatermarkCatalog.removeForView(spark, view.name)
+        refused(view.refresh, view.policy)
+        cursor shouldBe None
+        meta(view.name).changeWatermarks shouldBe before.changeWatermarks
+        mvDataVersion(view.name) shouldBe before.lastVersion
+        assertMvCorrect(view.name, view.expected)
+      }
+    }
+  }
+
+  it("refuses ordinary CDF cursor repair until strict reads are restored") {
+    val src  = "lfr_ordinary_src"
+    val view = View("lfr_ordinary", "AUTO", s"SELECT k, v FROM $src")
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10)")
+    view.create()
+    val source = meta(view.name).sourceTables.head
+    val head   = DeltaTableVersion.requireLatest(spark, src)
+    CdfWatermarkCatalog.removeForView(spark, view.name)
+    CdfWatermarkCatalog.put(spark, view.name, source, head - 1)
+    meta(view.name).changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(head)
+    MvCommandHelper.withSessionConf(spark, Map(Missing -> "true")) {
+      refused(view.refresh, view.policy)
+      CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head - 1)
+    }
+    attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
+    CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head)
+    assertMvCorrect(view.name, view.expected)
+  }
+
+  it("checks the subscription cut actually captured when a write races an idle refresh") {
+    MvCommandHelper.withSessionConf(spark, Map(Missing -> "true")) {
+      val src = "lfr_race_src"
+      sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1, 10)")
+      val view = views(src, "lfr_race").find(_.subscribed).get
+      view.create()
+      attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
+      val before = meta(view.name)
+      val source = before.sourceTables.head
+      val head   = DeltaTableVersion.requireLatest(spark, src)
+      before.changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(head)
+      CommandConcurrencyInjection.withBeforeRefreshCapture {
+        sql(s"INSERT INTO $src VALUES (2, 20)").collect()
+      } {
+        refused(view.refresh, view.policy)
+      }
+      DeltaTableVersion.requireLatest(spark, src) shouldBe head + 1
+      CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head)
+      meta(view.name).changeWatermarks shouldBe before.changeWatermarks
+      mvDataVersion(view.name) shouldBe before.lastVersion
+      assertMvCorrect(view.name, "SELECT 1 AS k, 10L AS v")
+    }
+  }
+
+  it("keeps no-op and absent refreshes, registration-only policy changes and strict settings on their normal paths") {
+    val src = "lfr_ctl_src"
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (0, 1)")
+    val all   = views(src, "lfr_ctl")
+    val moved = View("lfr_ctl_moved", "INCREMENTAL", s"SELECT k, v FROM $src")
+    (all :+ moved).foreach(_.create())
+    all.foreach(view => sql(view.refresh).collect())
+
+    Seq(Corrupt, Missing).foreach { setting =>
+      spark.conf.set(setting, "true")
+      try {
+        // A subscription's clock signature covers every SQL setting, so it already rejects the change itself.
+        all.filterNot(_.subscribed).foreach { view =>
+          withClue(s"${view.name} with $setting: ") {
+            // FULL's source snapshot digests every SQL setting, so the change itself forces a recompute.
+            if (view.policy == "FULL") refused(view.refresh, view.policy)
+            else attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
+          }
+        }
+        sql(s"REFRESH MATERIALIZED VIEW lfr_ctl_absent EXPECT QUERY HASH '$Hash' IF EXISTS")
+          .head()
+          .getString(0) shouldBe "absent"
+      } finally spark.conf.unset(setting)
+    }
+    spark.conf.set(Corrupt, "true")
+    try {
+      attempt(s"ALTER MATERIALIZED VIEW ${moved.name} SET REFRESH POLICY AUTO") shouldBe ((
+        None,
+        Some("policy_changed")
+      ))
+    } finally spark.conf.unset(Corrupt)
+    meta(moved.name).refreshPolicy shouldBe RefreshPolicy.Auto
+
+    Seq(Some("false"), None).zipWithIndex.foreach { case (value, i) =>
+      value.foreach(setting => Seq(Corrupt, Missing).foreach(spark.conf.set(_, setting)))
+      try {
+        sql(s"INSERT INTO $src VALUES (${10 + i}, 10)")
+        (all :+ moved.copy(policy = "AUTO")).foreach { view =>
+          withClue(s"${view.name} with settings ${value.getOrElse("unset")}: ") {
+            attempt(view.refresh) shouldBe ((
+              None,
+              Some(if (view.policy == "FULL") "full_refresh_executed" else "incremental_executed")
+            ))
+            assertMvCorrect(view.name, view.expected)
+          }
+        }
+      } finally Seq(Corrupt, Missing).foreach(spark.conf.unset)
+    }
+
+    // A subscription registered under lenient reads keeps its idle no-op and refuses once its input moves.
+    val lenientSrc = "lfr_ctl_lenient_src"
+    sql(s"CREATE TABLE $lenientSrc (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $lenientSrc VALUES (0, 1)")
+    val lenient = views(lenientSrc, "lfr_ctl_lenient").filter(_.subscribed).head
+    Seq(Corrupt, Missing).foreach(spark.conf.set(_, "true"))
+    try {
+      lenient.create()
+      attempt(lenient.refresh) shouldBe ((None, Some("no_pending_deltas")))
+      sql(s"INSERT INTO $lenientSrc VALUES (1, 2)")
+      val before = mvDataVersion(lenient.name)
+      refused(lenient.refresh, lenient.policy)
+      mvDataVersion(lenient.name) shouldBe before
+    } finally Seq(Corrupt, Missing).foreach(spark.conf.unset)
+  }
+}

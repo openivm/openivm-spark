@@ -6248,6 +6248,22 @@ case class RefreshMaterializedViewCommand(
         emitsCascadeViewDelta = meta.emitsCascadeViewDelta
       )
 
+      // Delta's snapshot and change-feed readers follow these session settings even when a read
+      // sets either option to false. A skipped file would publish a result or advance a cursor
+      // past rows that never return, so a refresh that reads its Delta inputs refuses first.
+      val lenientFileReads = spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles
+      def refuseLenientFileReads(): Nothing = {
+        val outcome =
+          if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict) "incremental_strict_rejected"
+          else "lenient_file_reads_rejected"
+        emitEnd(outcome, meta.refreshTypeName, pendingDeltasForFailure)
+        throw new IllegalStateException(
+          s"${meta.refreshPolicy.sql} refresh of ${sqlIdent(name)} requires strict file reads; disable " +
+            "spark.sql.files.ignoreCorruptFiles and spark.sql.files.ignoreMissingFiles"
+        )
+      }
+      val requireStrictFileReads: () => Unit = () => if (lenientFileReads) refuseLenientFileReads()
+
       val propagation = ChangePropagationFactory.forSession(spark)
       val viewNameStr =
         if (propagation.requiresDmlInterception && !FeatureGate.deltaCatalogEnabled(spark)) metaName(meta.name)
@@ -6460,7 +6476,8 @@ case class RefreshMaterializedViewCommand(
         )
         val query = evidenceQuery.getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
         evidenceQuery = Some(query)
-        val completed = DeltaInputRefresh.run(spark, meta, query, stateLag, profile, approval)
+        val completed =
+          DeltaInputRefresh.run(spark, meta, query, stateLag, profile, approval, requireStrictFileReads)
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
           DeltaInputRefresh.publishInterceptCascade(spark, meta, completed.meta)
         evidenceCapture = Some(completed.inputs)
@@ -6592,7 +6609,7 @@ case class RefreshMaterializedViewCommand(
         (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || distinctUnion || nullableInputs.nonEmpty)
       val unionLogs = Map.newBuilder[String, DeltaLog]
       def collectRegular(): Seq[ChangeBatch] = propagation match {
-        case cdf: CdfChangePropagation if resolvedCdf.nonEmpty || collectUnion || requireCommittedCut || collectJoin =>
+        case cdf: CdfChangePropagation =>
           if (resolvedCdf.nonEmpty)
             profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
           cdf.collectChangesAt(
@@ -6605,7 +6622,8 @@ case class RefreshMaterializedViewCommand(
               if (collectUnion) unionLogs += source    -> snapshot.deltaLog
               if (collectJoin) joinSnapshots += source -> snapshot
             },
-            requireCommittedCut = requireCommittedCut
+            requireCommittedCut = requireCommittedCut,
+            beforeRepair = requireStrictFileReads
           )
         case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
       }
@@ -6928,6 +6946,9 @@ case class RefreshMaterializedViewCommand(
         emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
         return Seq.empty
       }
+
+      // After the early no-work exits, even a recompute can publish rows from a partial read.
+      if (lenientFileReads && propagation.mode == ChangeFeedMode.Cdf) refuseLenientFileReads()
 
       val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
       lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
