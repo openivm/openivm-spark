@@ -115,6 +115,64 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
     }
   }
 
+  it("repairs only the committed AUTO cut after checking the target, not an unread append") {
+    val mv = "tme_auto"
+    sql("CREATE TABLE tme_auto_rows (k INT) USING DELTA")
+    sql("CREATE TABLE tme_auto_lookup (k INT, v INT) USING DELTA")
+    sql("INSERT INTO tme_auto_rows VALUES (1), (2)")
+    sql("INSERT INTO tme_auto_lookup VALUES (1, 10)")
+    val query = "SELECT l.k, r.v FROM tme_auto_rows l LEFT JOIN tme_auto_lookup r ON l.k = r.k"
+    sql(s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') AS $query")
+    def meta   = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+    val source = meta.sourceTables.find(_.endsWith(".tme_auto_lookup")).get
+    def cursor = CdfWatermarkCatalog.get(spark, mv, source)
+    CdfWatermarkCatalog.put(spark, mv, source, 0L)
+    val id = CommandConcurrencyInjection.withAfterRefreshCollect {
+      cursor shouldBe Some(0L)
+      sql("INSERT INTO tme_auto_lookup VALUES (2, 20)").collect()
+    }(guarded(mv, "no_pending_deltas"))
+    cursor shouldBe Some(1L)
+    guarded(mv, "incremental_executed")
+    cursor shouldBe Some(2L)
+    assertMvCorrect(mv, query)
+    val actual   = RefreshEvidence.actual(spark, mv, id)
+    val expected = RefreshEvidence.expected(spark, mv, id)
+    actual.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(actual).count() shouldBe 0L
+
+    CdfWatermarkCatalog.put(spark, mv, source, 1L)
+    val before = meta
+    val failure = intercept[IllegalArgumentException] {
+      CommandConcurrencyInjection.withAfterRefreshCollect {
+        spark.sql(s"ALTER TABLE delta.`${before.location}` SET TBLPROPERTIES ('test.marker'='1')").collect()
+      }(guarded(mv, "no_pending_deltas"))
+    }
+    failure.getMessage should include("Unproven target maintenance")
+    cursor shouldBe Some(1L)
+    meta shouldBe before
+  }
+
+  it("rejects a same-version replacement of a quiet peer before repairing a lagging cursor") {
+    val mv = "tme_peer"
+    sql("CREATE TABLE tme_events (id INT) USING DELTA")
+    sql("INSERT INTO tme_events VALUES (1)")
+    sql("CREATE TABLE tme_items USING DELTA AS SELECT 1 AS id, 'old' AS label")
+    create(mv, "SELECT e.id, i.label FROM tme_events e LEFT JOIN tme_items i ON e.id=i.id")
+    def meta   = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+    val before = meta
+    val source = before.sourceTables.find(_.endsWith(".tme_events")).get
+    CdfWatermarkCatalog.put(spark, mv, source, 0L)
+    val failure = intercept[IllegalArgumentException] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize {
+        sql("DROP TABLE tme_items")
+        sql("CREATE TABLE tme_items USING DELTA AS SELECT 1 AS id, 'new' AS label")
+      }(guarded(mv, "no_pending_deltas"))
+    }
+    failure.getMessage should include("Cannot verify the committed CDF source default.tme_items")
+    CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(0L)
+    meta shouldBe before
+  }
+
   it("rejects foreign rows and transient property changes after the initial lag check") {
     def reject(mv: String)(interfere: String => Unit): Unit = {
       create(mv, "SELECT k FROM tme_race_src")
