@@ -39,6 +39,11 @@ recomputed result rows before comparison; `N` counts output keys whose bags
 changed. Zero changed keys means no target write. A `compiled_scope` alone
 describes the compiler program, not the work executed.
 
+For a scoped joined `GROUP_RECOMPUTE` refresh, the same seven columns report
+`incremental_executed` with reason `group_recompute_keys`. The
+`group_execution_scope` step reports `scope=affected_groups;changed_keys=N;selected_rows=M`.
+A lookup remap can remove one group key and add another for the same fact.
+
 For a [relation-local Delta input](MATERIALIZED_VIEWS.md#relation-local-delta-inputs),
 the seven columns stay unchanged. A whole-source reset has exactly
 `outcome=correctness_repair_executed` and `reason=whole_source_overwrite`,
