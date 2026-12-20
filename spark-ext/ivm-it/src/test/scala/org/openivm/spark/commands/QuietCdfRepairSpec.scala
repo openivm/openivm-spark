@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -19,9 +20,12 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
   private def guarded(mv: String) =
     sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head()
 
-  private def prepare(mv: String, nested: Boolean = false, verified: Boolean = false): String = {
+  private def peerPath(mv: String) = new java.io.File(warehouseDir, s"${mv}_external").toURI.toString
+
+  private def create(mv: String, nested: Boolean = false, externalPeer: Boolean = false): String = {
     Seq("a", "b").foreach { suffix =>
-      sql(s"CREATE TABLE ${mv}_$suffix (id INT) USING DELTA")
+      val location = if (externalPeer && suffix == "b") s" LOCATION '${peerPath(mv)}'" else ""
+      sql(s"CREATE TABLE ${mv}_$suffix (id INT) USING DELTA$location")
       sql(s"INSERT INTO ${mv}_$suffix VALUES (1),(2),(3)")
     }
     if (nested) {
@@ -37,10 +41,32 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
       s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
         s"REFRESH POLICY AUTO AS $query"
     )
-    val key = if (verified) "test.note" else "delta.logRetentionDuration"
+    query
+  }
+
+  private def prepare(mv: String, nested: Boolean = false, verified: Boolean = false): String = {
+    val query = create(mv, nested)
+    val key   = if (verified) "test.note" else "delta.logRetentionDuration"
     sql(s"ALTER TABLE ${mv}_b SET TBLPROPERTIES ('$key'='interval 60 days')")
     CdfWatermarkCatalog.putAll(spark, mv, Map(s"default.${mv}_a" -> 0L, s"default.${mv}_b" -> 2L))
     query
+  }
+
+  private def cancellingPeer(mv: String): String = {
+    val query = create(mv, externalPeer = true)
+    sql(s"INSERT INTO ${mv}_b VALUES (9)")
+    sql(s"DELETE FROM ${mv}_b WHERE id=9")
+    CdfWatermarkCatalog.putAll(spark, mv, Map(s"default.${mv}_a" -> 0L, s"default.${mv}_b" -> 3L))
+    query
+  }
+
+  private def assertReceipt(mv: String, outcome: String, before: Long, result: Row): Unit = {
+    result.getAs[String]("outcome") shouldBe outcome
+    val receipt = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, mv, result.getAs[String]("refresh_id")))
+    receipt.get("outcome").asText() shouldBe outcome
+    val end = mvDataVersion(mv)
+    receipt.get("mv_version").asLong() shouldBe end
+    if (outcome.endsWith("_executed")) end should be > before else end shouldBe before
   }
 
   private def checkReceipt(outcome: String): Unit = {
@@ -56,13 +82,7 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
       case "incremental_executed"  => sql(s"INSERT INTO ${mv}_c VALUES (2)")
       case "full_refresh_executed" => sql(s"INSERT OVERWRITE TABLE ${mv}_c VALUES (2)")
     }
-    val result = guarded(mv)
-    result.getAs[String]("outcome") shouldBe outcome
-    val receipt = new ObjectMapper().readTree(RefreshEvidence.evidence(spark, mv, result.getAs[String]("refresh_id")))
-    receipt.get("outcome").asText() shouldBe outcome
-    val end = mvDataVersion(mv)
-    receipt.get("mv_version").asLong() shouldBe end
-    if (outcome.endsWith("_executed")) end should be > before else end shouldBe before
+    assertReceipt(mv, outcome, before, guarded(mv))
     val active = if (outcome == "cdf_net_zero_skip") 3L else 2L
     cursors(mv) shouldBe Map(s"default.${mv}_a" -> 0L, s"default.${mv}_b" -> 2L, s"default.${mv}_c" -> active)
     assertMvCorrect(mv, query)
@@ -89,9 +109,26 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
     assertMvCorrect(mv, query)
   }
 
-  it("rejects the same unverified peer before promoting a maintained target or repairing any cursor") {
-    val mv = "qcr_maintenance"
-    prepare(mv)
+  Seq("column", "view").foreach { change =>
+    it(s"keeps the append receipt if a $change change invalidates a quiet peer's bounded feed") {
+      val mv     = s"qcr_binding_$change"
+      val query  = cancellingPeer(mv)
+      val before = mvDataVersion(mv)
+      sql(s"INSERT INTO ${mv}_c VALUES (2)")
+      val result = CommandConcurrencyInjection.withBeforeRefreshFinalize {
+        if (change == "column") sql(s"ALTER TABLE ${mv}_b ADD COLUMNS (extra INT)")
+        else {
+          sql(s"DROP TABLE ${mv}_b")
+          sql(s"CREATE VIEW ${mv}_b AS SELECT id, 1 AS extra FROM delta.`${peerPath(mv)}`")
+        }
+      }(guarded(mv))
+      assertReceipt(mv, "incremental_executed", before, result)
+      cursors(mv) shouldBe Map(s"default.${mv}_a" -> 0L, s"default.${mv}_b" -> 3L, s"default.${mv}_c" -> 2L)
+      assertMvCorrect(mv, query)
+    }
+  }
+
+  private def maintain(mv: String): Unit = {
     val maintenance = spark.newSession()
     maintenance.conf.set("spark.sql.sources.parallelPartitionDiscovery.parallelism", "1")
     val lite = if (spark.version.startsWith("4.")) " LITE" else ""
@@ -99,14 +136,48 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
     maintenance.sql(s"$cmd DRY RUN").collect() shouldBe empty
     maintenance.sql(cmd).collect()
     mvDataVersion(mv) should be > meta(mv).lastVersion
-    def state = (
-      meta(mv),
-      mvDataVersion(mv),
-      cursors(mv),
-      RefreshProfileCatalog.scanAll(spark).filter(_.stepName == RefreshEvidence.StepName)
-    )
-    val before = state
+  }
+
+  private def state(mv: String) = (
+    meta(mv),
+    mvDataVersion(mv),
+    cursors(mv),
+    RefreshProfileCatalog.scanAll(spark).filter(_.stepName == RefreshEvidence.StepName)
+  )
+
+  it("rejects the same unverified peer before promoting a maintained target or repairing any cursor") {
+    val mv = "qcr_maintenance"
+    prepare(mv)
+    maintain(mv)
+    val before = state(mv)
     intercept[IllegalArgumentException](guarded(mv)).getMessage should include("Unverified Delta metadata")
-    state shouldBe before
+    state(mv) shouldBe before
+  }
+
+  it("rejects a same-schema view over the original log but leaves a compatible later append pending") {
+    val mv    = "qcr_rebound"
+    val query = cancellingPeer(mv)
+    maintain(mv)
+    val before = state(mv)
+    val failure = intercept[IllegalArgumentException] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize {
+        sql(s"DROP TABLE ${mv}_b")
+        sql(s"CREATE VIEW ${mv}_b AS SELECT id FROM delta.`${peerPath(mv)}` WHERE id > 0")
+      }(guarded(mv))
+    }
+    failure.getMessage should include("Cannot verify the committed CDF source")
+    state(mv) shouldBe before
+
+    sql(s"DROP VIEW ${mv}_b")
+    spark.sql(s"CREATE TABLE ${mv}_b USING DELTA LOCATION '${peerPath(mv)}'").collect()
+    val result = CommandConcurrencyInjection.withBeforeRefreshFinalize {
+      sql(s"INSERT INTO ${mv}_b VALUES (1)")
+    }(guarded(mv))
+    assertReceipt(mv, "no_pending_deltas", before._2, result)
+    cursors(mv) shouldBe Map(s"default.${mv}_a" -> 1L, s"default.${mv}_b" -> 3L)
+    assertMvCorrect(mv, "SELECT 1 AS id UNION ALL SELECT 3 AS id")
+    guarded(mv).getAs[String]("outcome") shouldBe "incremental_executed"
+    cursors(mv)(s"default.${mv}_b") shouldBe 4L
+    assertMvCorrect(mv, query)
   }
 }

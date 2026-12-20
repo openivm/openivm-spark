@@ -47,7 +47,7 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -6836,8 +6836,28 @@ case class RefreshMaterializedViewCommand(
         val active  = changeBatches.iterator.map(_.baseTable).toSet
         val peers   = meta.sourceTables.distinct.filterNot(active)
         val offsets = CdfWatermarkCatalog.getAll(spark, viewNameStr, peers)
-        def preservesCut(log: DeltaLog, id: String, batch: CdfChangeBatch): Boolean =
-          try unchangedCdfInterval(spark, log, id, batch)
+        // A view can expose the same Delta log with different rows or columns.
+        // Only the public projection captured under the upstream MV lock can wrap a peer.
+        def resolvePeer(source: String): Option[(DataFrame, Snapshot)] = {
+          val rows =
+            try spark.table(source)
+            catch {
+              case e: AnalysisException if SparkCommandCompat.errorCondition(e).contains("TABLE_OR_VIEW_NOT_FOUND") =>
+                return None
+            }
+          val plan = rows.queryExecution.analyzed
+          val backing = MvProjectionSource.projection(plan) match {
+            case Some(view) =>
+              val previous =
+                resolvedCdf.get(source).flatMap(s => MvProjectionSource.projection(s.rows.queryExecution.analyzed))
+              if (!previous.exists(_.desc == view.desc)) return None
+              view.child
+            case None => plan
+          }
+          DeltaTableVersion.registeredDeltaLogOption(backing).map(log => rows -> log.update())
+        }
+        def preservesCut(rows: DataFrame, head: Snapshot, batch: CdfChangeBatch): Boolean =
+          try unchangedCdfInterval(spark, rows, head, batch)
           catch {
             case _: CdfCreateSnapshots.UnverifiedHistory if !publishing => false
             case error: org.apache.spark.SparkThrowable
@@ -6853,12 +6873,11 @@ case class RefreshMaterializedViewCommand(
             if (offset < 0L || saved < 0L) false
             else if (frozenSources.contains(source.toLowerCase)) through == saved
             else
-              DeltaTableVersion.deltaLogOption(spark, source).exists { log =>
-                val head = log.update()
+              resolvePeer(source).exists { case (rows, head) =>
                 head.version >= through &&
                 CdfCreateSnapshots
-                  .trackedAtCreate(meta.properties, source, log.dataPath.toString, head.metadata.id, saved) &&
-                (through == saved || preservesCut(log, head.metadata.id, CdfChangeBatch(source, saved, through)))
+                  .trackedAtCreate(meta.properties, source, head.deltaLog.dataPath.toString, head.metadata.id, saved) &&
+                (through == saved || preservesCut(rows, head, CdfChangeBatch(source, saved, through)))
               }
           }
         peers.find(source => !verified(source)) match {
@@ -13388,26 +13407,42 @@ case class RefreshMaterializedViewCommand(
   // a maintenance-only prefix covering the cut or a complete, byte-exact cancelling feed.
   private def unchangedCdfInterval(
       spark: SparkSession,
-      log: DeltaLog,
-      tableId: String,
+      rows: DataFrame,
+      head: Snapshot,
       batch: CdfChangeBatch
   ): Boolean = {
-    val start = batch.startVersionExclusive
-    val end   = batch.endVersionInclusive
-    if (CdfCreateSnapshots.verifyChanges(log, tableId, start, end, allowMaintenance = true) == end) true
+    val log     = head.deltaLog
+    val tableId = head.metadata.id
+    val start   = batch.startVersionExclusive
+    val end     = batch.endVersionInclusive
+    val prefix  = CdfCreateSnapshots.verifyChanges(log, tableId, start, end, allowMaintenance = true)
+    val bounded = if (head.version == end) head else log.getSnapshotAt(end)
+    val schema  = rows.schema
+    // The byte-exact reader uses the end snapshot, not the latest schema. A later append is fine,
+    // but projecting a new column or casting an old type could fail or hide a real change.
+    if (bounded.version != end || bounded.metadata.id != tableId || bounded.schema != head.schema) return false
+    val compatible = MvProjectionSource.projection(rows.queryExecution.analyzed) match {
+      case None => DataType.equalsIgnoreNullability(schema, bounded.schema)
+      case Some(view) =>
+        val names = PublicOutputNames.of(view.desc.properties)
+        schema.fields.forall(f => bounded.schema.fields.count(_.name.equalsIgnoreCase(names.physical(f.name))) == 1)
+    }
+    if (!compatible) false
+    else if (prefix == end) true
     else {
-      val conf   = spark.sessionState.conf
-      val path   = log.dataPath.toString
-      val schema = spark.table(batch.baseTable).schema
-      val sign   = CdfChangePropagation.SignColumn
+      val conf = spark.sessionState.conf
+      val path = log.dataPath.toString
+      val sign = CdfChangePropagation.SignColumn
       if (
-        conf.ignoreMissingFiles || conf.ignoreCorruptFiles || schema.fieldNames.exists(_.equalsIgnoreCase(sign)) ||
+        conf.ignoreMissingFiles || conf.ignoreCorruptFiles ||
+        schema.fieldNames.exists(n => n.equalsIgnoreCase(sign) || n.equalsIgnoreCase("_change_type")) ||
         CdfChangeAvailability.unavailableReason(spark, path, start, end).nonEmpty
       ) false
       else {
         val input = CdfCreateSnapshots.Source(batch.baseTable, path, tableId, end, schema, tracked = true)
+        val peer  = CdfChangePropagation.ResolvedSource(rows, log, head.version)
         val signed = ClockedCdf
-          .readChanges(spark, input, batch, Map.empty, byteExact = true)
+          .readChanges(spark, input, batch, Map(batch.baseTable -> peer), byteExact = true)
           .withColumn(sign, NetProjection.changeWeight)
         CdfNetChangeGrouping.projectionUnchanged(signed, schema.fieldNames.toSet)
       }
