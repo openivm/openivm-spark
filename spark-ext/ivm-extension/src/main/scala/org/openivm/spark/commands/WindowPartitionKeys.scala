@@ -603,17 +603,69 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val valid = pair.ordinary.toSeq.sorted.map(i => IsNotNull(ids.output(i)): Expression)
               valid.reduceOption(And(_, _)).fold(ids)(Filter(_, ids))
             }
-            union(affected(j.left, pair.left), right).map { ids =>
-              val keys = share(ids)
-              Union(Seq(true, false).map { old =>
-                val l = replay(j.left, Domain(pair.left, keys), old, allowPeers = true)
-                // Extra matches on a nullable side can remove a null-extended row.
-                val r = replay(j.right, Domain(pair.right, keys, pair.ordinary), old, allowPeers = j.joinType == Inner)
-                project(j.copy(left = l, right = r), terms)
-              })
-            }
+            val ordinary = pair.ordinary.toSeq.sorted
+            if (
+              ordinary.nonEmpty && (j.joinType == LeftOuter || j.joinType == Inner) && nullableKeys(j.left, pair.left)
+            )
+              splitNullKeys(j, pair, terms, ordinary, right)
+            else
+              union(affected(j.left, pair.left), right).map { ids =>
+                val keys = share(ids)
+                Union(Seq(true, false).map { old =>
+                  val l = replay(j.left, Domain(pair.left, keys), old, allowPeers = true)
+                  // Extra matches on a nullable side can remove a null-extended row.
+                  val r =
+                    replay(j.right, Domain(pair.right, keys, pair.ordinary), old, allowPeers = j.joinType == Inner)
+                  project(j.copy(left = l, right = r), terms)
+                })
+              }
           case _ => throw new Unproven(s"Untracked window input: ${node.nodeName}")
         }
+    }
+
+    // Keys taken only from the nullable side of a nested LEFT JOIN over ranked input
+    // cannot restrict its preserved side while they may be NULL.
+    private def nullableKeys(node: LogicalPlan, terms: Terms): Boolean = node match {
+      case p: Project => nullableKeys(p.child, terms.map(through(_, p.output, p.projectList)))
+      case _: SubqueryAlias | _: Filter | _: Distinct | _: Sort => nullableKeys(node.children.head, terms)
+      case j: Join if j.joinType == LeftOuter =>
+        terms.forall(e => e.references.nonEmpty && e.references.subsetOf(j.right.outputSet)) &&
+        j.exists(_.isInstanceOf[Window])
+      case _ => false
+    }
+
+    // A NULL ordinary key never matches above, so its left rows reach the output
+    // null-extended. Take those from the changed rows' own images; replay only
+    // non-NULL keys, which the nested lookup can restrict first.
+    private def splitNullKeys(
+        j: Join,
+        pair: Link,
+        terms: Terms,
+        ordinary: Seq[Int],
+        right: Option[LogicalPlan]
+    ): Option[LogicalPlan] = {
+      val needed = j.left.output.filter(a => terms.exists(_.references.contains(a)))
+      val images = affected(j.left, needed ++ pair.left).map(share)
+      val n      = needed.size
+      union(images.map(i => project(i, i.output.drop(n))), right).map { ids =>
+        val keys    = share(ids)
+        val present = Filter(ordinary.map(i => IsNotNull(keys.output(i)): Expression).reduce(And(_, _)), keys)
+        val matched: LogicalPlan = Union(Seq(true, false).map { old =>
+          val l = replay(j.left, Domain(pair.left, present, pair.ordinary), old, allowPeers = true)
+          val r = replay(j.right, Domain(pair.right, present, pair.ordinary), old, allowPeers = j.joinType == Inner)
+          project(j.copy(left = l, right = r), terms)
+        })
+        images.filter(_ => j.joinType == LeftOuter).fold(matched) { i =>
+          val missing = Filter(ordinary.map(k => IsNull(i.output(n + k)): Expression).reduce(Or(_, _)), i)
+          val extended = Project(
+            needed.zip(i.output).map { case (a, c) => Alias(c, a.name)(exprId = a.exprId, qualifier = a.qualifier) } ++
+              j.right.output
+                .map(a => Alias(Literal.create(null, a.dataType), a.name)(exprId = a.exprId, qualifier = a.qualifier)),
+            missing
+          )
+          Union(Seq(matched, project(extended, terms)))
+        }
+      }
     }
 
     private def union(a: Option[LogicalPlan], b: Option[LogicalPlan]): Option[LogicalPlan] =
