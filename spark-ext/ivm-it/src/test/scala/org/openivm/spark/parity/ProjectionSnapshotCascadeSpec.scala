@@ -1,6 +1,6 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("projection-snapshot-cascade") {
@@ -92,5 +92,32 @@ abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("pro
   }
 }
 
-class ProjectionSnapshotCascadeSpec    extends ProjectionSnapshotCascadeScenarios with InterceptMode
+class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios with InterceptMode {
+  it("cascades a live lookup's first and last matches across consecutive pinned refreshes") {
+    sql("CREATE TABLE psc_pin_fact (id INT, code INT) USING DELTA")
+    sql("CREATE TABLE psc_pin_labels (code INT, tag STRING) USING DELTA")
+    sql("INSERT INTO psc_pin_fact VALUES (1,10),(1,10),(2,20)")
+    val pin = DeltaTableVersion.requireLatest(spark, "psc_pin_fact")
+    sql("INSERT INTO psc_pin_fact VALUES (3,10)")
+    sql("INSERT INTO psc_pin_labels VALUES (20,'stable')")
+    val body = s"""SELECT f.id, d.tag FROM psc_pin_fact VERSION AS OF $pin f
+                  |LEFT JOIN psc_pin_labels d ON f.code=d.code""".stripMargin
+    val policy = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE MATERIALIZED VIEW psc_pin_parent $policy AS $body")
+    sql(s"CREATE MATERIALIZED VIEW psc_pin_copy $policy AS SELECT id, tag FROM psc_pin_parent")
+
+    def check(): Unit = {
+      refreshMv("psc_pin_parent")
+      refreshMv("psc_pin_copy")
+      assertMvCorrect("psc_pin_parent", body)
+      assertMvCorrect("psc_pin_copy", body)
+    }
+
+    sql("INSERT INTO psc_pin_labels VALUES (10,'late')")
+    check()
+    sql("DELETE FROM psc_pin_labels WHERE code=10")
+    check()
+  }
+}
+
 class ProjectionSnapshotCascadeCdfSpec extends ProjectionSnapshotCascadeScenarios with CdfMode

@@ -9788,6 +9788,16 @@ case class RefreshMaterializedViewCommand(
             forgetDeltaLog(pathStr)
           }
 
+          // Pinned inputs need the compiler's path-bound replacement. Its key probe can
+          // omit retractions, so publish the public row diff after the pin identity check.
+          val keyedLookupCascade = propagation.requiresDmlInterception && batchTouchesOuterNullableSource &&
+            meta.emitsCascadeViewDelta && !provenTerminal && preparedSourceAdvance.isEmpty && leftJoinSource.nonEmpty
+          val publicSnapshotCascadeVersion = publicWrapperVersionBeforeRefresh.orElse {
+            if (keyedLookupCascade && preRefreshMvVersionForPinGuard >= 0L) Some(preRefreshMvVersionForPinGuard)
+            else None
+          }
+          val signedLookupCascade = keyedLookupCascade && publicSnapshotCascadeVersion.isEmpty
+
           val recomputeSnapshotPaths = scala.collection.mutable.ArrayBuffer.empty[String]
           // Planning can still reject a pinned window. Guard only the accepted
           // program, before its advance journal or first source-consuming write.
@@ -10230,8 +10240,6 @@ case class RefreshMaterializedViewCommand(
                   }
               } else None
 
-            val signedLookupCascade = propagation.requiresDmlInterception && batchTouchesOuterNullableSource &&
-              meta.emitsCascadeViewDelta && !provenTerminal && publicWrapperVersionBeforeRefresh.isEmpty && preparedSourceAdvance.isEmpty
             val leftJoinRepair =
               if (
                 appendOnlyProjection.isEmpty &&
@@ -10348,7 +10356,7 @@ case class RefreshMaterializedViewCommand(
                 }
               } else None
             require(
-              !signedLookupCascade || leftJoinSource.isEmpty || leftJoinRepair.nonEmpty,
+              !signedLookupCascade || leftJoinRepair.nonEmpty,
               "Cannot prove a signed outer join cascade from the affected-key probe"
             )
 
@@ -12792,7 +12800,7 @@ case class RefreshMaterializedViewCommand(
               propagation.requiresDmlInterception &&
               meta.emitsCascadeViewDelta &&
               cascadeProducedChanges &&
-              publicProjectionCascadeVersion.isEmpty && publicWrapperVersionBeforeRefresh.isEmpty &&
+              publicProjectionCascadeVersion.isEmpty && publicSnapshotCascadeVersion.isEmpty &&
               (preparedSourceAdvance.isEmpty || filteredBackingCascade)
             ) {
               profile.timeStep("metadata_post_sql", "phase=record_cascade") {
@@ -12851,7 +12859,7 @@ case class RefreshMaterializedViewCommand(
             }
 
             val exactCascadeOldVersion =
-              publicProjectionCascadeVersion.orElse(publicWrapperVersionBeforeRefresh).orElse {
+              publicProjectionCascadeVersion.orElse(publicSnapshotCascadeVersion).orElse {
                 preparedSourceAdvance.filter(_ => !filteredBackingCascade).map(_.preRefreshMvVersion)
               }
             exactCascadeOldVersion.foreach { oldVersion =>
@@ -12862,9 +12870,9 @@ case class RefreshMaterializedViewCommand(
                 val triggerKeys = downstreamSourceKeysForThisMv
                 if (triggerKeys.nonEmpty) {
                   val userSchema = spark.table(sqlIdent(name)).schema
-                  if (publicWrapperVersionBeforeRefresh.nonEmpty) {
+                  if (publicSnapshotCascadeVersion.nonEmpty) {
                     profile.timeStep(
-                      "public_wrapper_cascade",
+                      if (filteredBackingCascade) "public_wrapper_cascade" else "pinned_lookup_cascade",
                       s"pre_version=$oldVersion;consumers=${triggerKeys.size}"
                     ) {
                       val names   = PublicOutputNames.of(meta.properties)

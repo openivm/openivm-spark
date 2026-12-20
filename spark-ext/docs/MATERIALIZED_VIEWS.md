@@ -111,11 +111,15 @@ ahead of the view's committed cut is rejected even on a quiet refresh.
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
-qualified names, aliases and CTEs. The default STRICT CDF repair checks the
-same SQL settings and committed cut, then follows both change images to the
-preserved keys and replaces only changed bags. A lookup joined only on
-composite keys keeps its tuple scope even with
-`spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
+qualified names, aliases and CTEs. In intercept mode, a keyed refresh with
+a pinned input uses the pinned snapshot to replace affected keys. After
+rechecking the pin, Spark sends downstream views the signed difference
+between old and new public rows instead of forwarding the key probe.
+
+The default STRICT CDF repair checks the same SQL settings and committed
+cut, then follows both change images to the preserved keys and replaces
+only changed bags. A lookup joined only on composite keys keeps its tuple
+scope even with `spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
