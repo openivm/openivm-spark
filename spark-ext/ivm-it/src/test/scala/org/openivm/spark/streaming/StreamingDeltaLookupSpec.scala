@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import org.apache.hadoop.fs.Path
 import org.apache.spark.OpenIvmCostCountBus
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
-import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.streaming.StreamingQueryException
@@ -170,6 +170,19 @@ class StreamingDeltaLookupSpec extends AnyFunSpec with StreamingSqlTestSupport {
     stopStreamingSql(target)
     assertBagEqual(target, "SELECT * FROM VALUES ('second', 2, 3L), ('second', 2, 3L)")
     intercept[AnalysisException](lookup.buildScan(Array("unused"))).getMessage should include("approved retained")
+
+    val file     = lookupCut(target)
+    val fs       = file.getFileSystem(spark.sessionState.newHadoopConf())
+    val cut      = StreamingTableMetadata.readText(fs, file).split("\n", -1)
+    val sc       = spark.sparkContext
+    val context  = Seq("sql.streaming.queryId" -> cut(1), "streaming.sql.batchId" -> cut(2))
+    val previous = context.map { case (key, _) => key -> sc.getLocalProperty(key) }
+    try {
+      context.foreach { case (key, value) => sc.setLocalProperty(key, value) }
+      val rows = lookup.buildScan(Array("label.text", "id")).collect().toSeq
+      rows should contain theSameElementsAs Seq(Row("first", 1), Row("second", 2), Row("second", 2))
+      lookup.buildScan(Array.empty[String]).collect().toSeq shouldBe Seq.fill(3)(Row())
+    } finally previous.foreach { case (key, value) => sc.setLocalProperty(key, value) }
   }
 
   it("advances the lookup cursor without empty segments and replays the same native batch before a late append") {

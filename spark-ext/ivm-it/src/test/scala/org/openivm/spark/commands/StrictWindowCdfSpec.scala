@@ -1,9 +1,11 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.OpenIvmCostCountBus
-import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent, SparkListenerStageCompleted}
-import org.apache.spark.sql.execution.SparkPlanInfo
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlan, SparkPlanInfo}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
 import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
@@ -19,47 +21,64 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
   // A filter on the result can keep CDF sparse while still ranking every input group.
   private def refresh(view: String, query: String, stable: String, limit: Long = 5L, windows: Int = 1): Unit = {
     val version     = mvDataVersion(view)
-    val inputs      = mutable.Set.empty[Vector[Long]]
+    val plans       = mutable.Map.empty[Long, SparkPlanInfo]
     val observed    = mutable.Map.empty[Long, Long]
     val rowMetrics  = Set("number of output rows", "shuffle records written")
     var largestPlan = 0
-    val listener = new SparkListener {
-      def input(n: SparkPlanInfo): Vector[Long] = {
-        n.metrics.find(m => rowMetrics(m.name)) match {
-          case Some(metric)                                          => Vector(metric.accumulatorId)
-          case None if n.children.size == 1 || n.nodeName == "Union" => n.children.toVector.flatMap(input)
-          case _                                                     => Vector.empty
-        }
+    val listener = new SparkListener with QueryExecutionListener {
+      // Stage events can omit zero-valued accumulators. Read the actual SQL
+      // metrics and match their IDs against the last plan for each execution.
+      private def measure(node: SparkPlan): Unit = node match {
+        case a: AdaptiveSparkPlanExec => measure(a.executedPlan)
+        case s: QueryStageExec        => measure(s.plan)
+        case other =>
+          other.metrics.values.filter(_.name.exists(rowMetrics)).foreach(m => observed(m.id) = m.value)
+          other.children.foreach(measure)
+          other.subqueries.foreach(measure)
       }
-      def visit(n: SparkPlanInfo): Unit = {
-        if (n.nodeName == "Window") inputs += n.children.toVector.flatMap(input)
-        n.children.foreach(visit)
-      }
+      override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit = measure(qe.executedPlan)
+      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
       override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
         case s: SparkListenerSQLExecutionStart =>
           largestPlan = math.max(largestPlan, s.physicalPlanDescription.length)
-          visit(s.sparkPlanInfo)
+          plans(s.executionId) = s.sparkPlanInfo
         case s: SparkListenerSQLAdaptiveExecutionUpdate =>
           largestPlan = math.max(largestPlan, s.physicalPlanDescription.length)
-          visit(s.sparkPlanInfo)
+          plans(s.executionId) = s.sparkPlanInfo
         case _ => ()
       }
-      override def onStageCompleted(event: SparkListenerStageCompleted): Unit =
-        event.stageInfo.accumulables.foreach { case (id, info) =>
-          if (info.name.exists(rowMetrics)) info.value.foreach(n => observed(id) = n.toString.toLong)
-        }
     }
     val sc = spark.sparkContext
     OpenIvmCostCountBus.drain(sc)
     sc.addSparkListener(listener)
+    spark.listenerManager.register(listener)
     val result =
       try {
         val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
         OpenIvmCostCountBus.drain(sc)
         row
-      } finally sc.removeSparkListener(listener)
+      } finally {
+        spark.listenerManager.unregister(listener)
+        sc.removeSparkListener(listener)
+      }
     assertMvCorrect(view, query)
-    val counts    = inputs.toVector.map(_.flatMap(observed.get).sum)
+    def inputRows(n: SparkPlanInfo): Long =
+      n.metrics.find(m => rowMetrics(m.name)) match {
+        case Some(m) =>
+          observed.getOrElse(m.accumulatorId, fail(s"Missing ${m.name} for ${n.simpleString} in $view"))
+        case None if n.children.size == 1 || (n.nodeName == "Union" && n.children.nonEmpty) =>
+          n.children.iterator.map(inputRows).sum
+        case _ => fail(s"No input row metric for ${n.simpleString} in $view")
+      }
+    def windowRows(n: SparkPlanInfo): Vector[Long] = {
+      val below = n.children.toVector.flatMap(windowRows)
+      if (n.nodeName != "Window") below
+      else {
+        n.children.size shouldBe 1
+        inputRows(n.children.head) +: below
+      }
+    }
+    val counts    = plans.valuesIterator.flatMap(windowRows).toVector
     val refreshId = result.getAs[String]("refresh_id")
     val steps =
       RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId).filter(_.stepName.startsWith("window"))
@@ -184,7 +203,8 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql("CREATE TABLE sw_codes (code STRING, moment INT, amount INT) USING DELTA")
     sql("INSERT INTO sw_events SELECT id,'e',1,concat('k',id) FROM range(16)")
     sql("INSERT INTO sw_codes SELECT concat(' K',id),1,5 FROM range(16)")
-    val query = """WITH grouped AS (
+    sql("INSERT INTO sw_codes VALUES ('k1',1,8)")
+    def intervals(order: String) = s"""WITH grouped AS (
       | SELECT entity,region,moment,COUNT(DISTINCT ref) AS n,MIN(ref) AS v
       | FROM sw_events GROUP BY entity,region,moment
       |), ordered AS (
@@ -196,7 +216,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |), prices AS (
       | SELECT LOWER(TRIM(code)) AS k,moment,amount FROM sw_codes
       |), transitions AS (
-      | SELECT *,LAG(amount) OVER(PARTITION BY k ORDER BY moment) AS prev FROM prices
+      | SELECT *,LAG(amount) OVER(PARTITION BY k ORDER BY $order) AS prev FROM prices
       |), periods AS (
       | SELECT *,LEAD(moment) OVER(PARTITION BY k ORDER BY moment) AS finish
       | FROM transitions WHERE NOT (amount <=> prev)
@@ -204,7 +224,16 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |SELECT s.entity,s.region,s.moment,COALESCE(p.k,s.ref) AS k,p.moment AS started,p.amount
       |FROM spans s LEFT JOIN periods p ON s.n=1 AND s.ref=p.k AND s.moment<COALESCE(p.finish,99)
       |AND p.moment<COALESCE(s.finish,99)""".stripMargin
+    val query      = intervals("moment")
+    val orderedLag = intervals("moment,amount")
     sql(s"CREATE MATERIALIZED VIEW sw_intervals $strict AS $query")
+    sql(s"CREATE MATERIALIZED VIEW sw_ordered_lag $strict AS $orderedLag")
+    sql("INSERT INTO sw_events VALUES (17,'e',1,'k1')")
+    rejectWithoutProgress("sw_intervals").getMessage should include("shared")
+    rejectWithoutProgress("sw_ordered_lag").getMessage should include("shared")
+    sql("DELETE FROM sw_codes WHERE code='k1' AND amount=8")
+    refresh("sw_intervals", query, "entity NOT IN (1,17)", windows = 4)
+    refresh("sw_ordered_lag", orderedLag, "entity NOT IN (1,17)", windows = 4)
     sql("INSERT INTO sw_events VALUES (1,'e',5,'k2'),(1,'e',5,'k2')")
     refresh("sw_intervals", query, "entity <> 1", windows = 4)
     sql("INSERT INTO sw_codes VALUES ('k2 ',6,8)")
@@ -216,7 +245,103 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_intervals", query, "entity <> 1")
   }
 
-  it("refuses an unanchored window join before changing target or cursors") {
+  it("distinguishes position-sensitive lookups from whole and RANGE frames across tied peers") {
+    sql("CREATE TABLE sw_frame_facts(owner INT, item INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_frame_values(g INT, item INT, rev INT, amount INT) USING DELTA")
+    sql("INSERT INTO sw_frame_facts SELECT id,id,1 FROM range(1,17) WHERE id<>2")
+    sql("INSERT INTO sw_frame_values SELECT id,id,1,5 FROM range(1,17) WHERE id<>2")
+    sql("INSERT INTO sw_frame_values VALUES (1,2,1,8)")
+    def balances(value: String) = s"""WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY rev DESC) rn FROM sw_frame_facts
+      |), balances AS (
+      | SELECT item,$value AS balance FROM sw_frame_values
+      |)
+      |SELECT f.owner,b.balance FROM ranked f LEFT JOIN balances b ON f.item=b.item WHERE f.rn=1""".stripMargin
+    val order   = "PARTITION BY g ORDER BY rev"
+    val running = balances(s"SUM(amount) OVER ($order ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)")
+    val last    = balances(s"LAST_VALUE(amount) OVER ($order)")
+    val whole = balances(
+      s"SUM(amount) OVER ($order RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) + " +
+        s"SUM(amount) OVER ($order ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+    )
+    sql(s"CREATE MATERIALIZED VIEW sw_running $strict AS $running")
+    sql(s"CREATE MATERIALIZED VIEW sw_last $strict AS $last")
+    sql(s"CREATE MATERIALIZED VIEW sw_whole $strict AS $whole")
+    sql("INSERT INTO sw_frame_facts VALUES (2,2,1)")
+    rejectWithoutProgress("sw_running").getMessage should include("shared")
+    rejectWithoutProgress("sw_last").getMessage should include("shared")
+    refresh("sw_whole", whole, "owner<>2", windows = 2)
+    sql("UPDATE sw_frame_values SET rev=2 WHERE item=2")
+    refresh("sw_running", running, "owner>2", windows = 2)
+    refresh("sw_last", last, "owner>2", windows = 2)
+  }
+
+  it("matches grouped extrema from different rows of a ranked owner's lookup") {
+    sql("CREATE TABLE sw_bounds (id INT,lo INT,hi INT,rev INT) USING DELTA")
+    sql("INSERT INTO sw_bounds SELECT id,id*10+1,id*10+3,1 FROM range(16)")
+    sql("CREATE TABLE sw_samples (g INT,x INT) USING DELTA")
+    sql("INSERT INTO sw_samples VALUES (1,11),(1,13),(2,21),(2,23),(3,11),(3,17)")
+    val query = """WITH a AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC) rn FROM sw_bounds
+      |), b AS (SELECT g,MIN(x) lo,MAX(x) hi FROM sw_samples GROUP BY g)
+      |SELECT a.id,a.rev,b.g FROM a LEFT JOIN b ON a.lo=b.lo AND a.hi=b.hi WHERE a.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_bound_matches $strict AS $query")
+    sql("INSERT INTO sw_bounds VALUES (1,11,13,2)")
+    refresh("sw_bound_matches", query, "id<>1")
+    sql("DELETE FROM sw_samples WHERE x=13")
+    refresh("sw_bound_matches", query, "id<>1")
+  }
+
+  it("rejects a full join key that invents an owner on the null-extended side") {
+    sql("CREATE TABLE sw_open(k INT,t INT) USING DELTA")
+    sql("CREATE TABLE sw_close(k INT,t INT) USING DELTA")
+    sql("INSERT INTO sw_open VALUES (1,1),(2,2)")
+    sql("INSERT INTO sw_close VALUES (1,2),(7,3)")
+    val query = """WITH l AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t) rn FROM sw_open),
+      |r AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) rn FROM sw_close)
+      |SELECT COALESCE(COALESCE(l.k,-1),r.k) AS id,l.t AS opened,r.t AS closed
+      |FROM (SELECT * FROM l WHERE rn=1) l FULL JOIN (SELECT * FROM r WHERE rn=1) r
+      |ON COALESCE(l.k,-1)=r.k""".stripMargin
+    val view = "sw_unsafe_full"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    sql("DELETE FROM sw_close WHERE k=7")
+    rejectWithoutProgress(view)
+  }
+
+  private def rejectWithoutProgress(view: String): WindowPartitionKeys.Unproven = {
+    def meta  = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+    val before  = state
+    val failure = intercept[WindowPartitionKeys.Unproven](refreshMv(view))
+    state shouldBe before
+    failure
+  }
+
+  it("rejects a session zone change before consuming a date-keyed deletion") {
+    val zone = "spark.sql.session.timeZone"
+    MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+      sql("CREATE TABLE sw_moments(id INT, ts TIMESTAMP) USING DELTA")
+      sql("INSERT INTO sw_moments VALUES (1,'2026-01-01 12:00:00'),(2,'2026-01-01 00:30:00'),(3,'2026-01-03 12:00:00')")
+      sql("CREATE TABLE sw_labels(d DATE, label STRING) USING DELTA")
+      sql("INSERT INTO sw_labels VALUES (DATE '2026-01-01','first'),(DATE '2026-01-03','stable')")
+      val query = """WITH ranked AS (
+        | SELECT id,CAST(ts AS DATE) d,ROW_NUMBER() OVER(PARTITION BY CAST(ts AS DATE) ORDER BY id DESC) rn
+        | FROM sw_moments
+        |), labels AS (
+        | SELECT *,ROW_NUMBER() OVER(PARTITION BY d ORDER BY label) rn FROM sw_labels
+        |)
+        |SELECT COALESCE(r.d,l.d) AS d,r.id,l.label FROM (SELECT * FROM ranked WHERE rn=1) r
+        |FULL JOIN (SELECT * FROM labels WHERE rn=1) l ON r.d=l.d""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW sw_daily $strict AS $query")
+      sql("DELETE FROM sw_moments WHERE id=2")
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        rejectWithoutProgress("sw_daily").getMessage should include(zone)
+      }
+      refresh("sw_daily", query, "d <> DATE '2026-01-01'")
+    }
+  }
+
+  it("refuses an unanchored window join without repairing a lagging cursor") {
     sql("CREATE TABLE sw_input_rows (k INT, fk INT, t INT) USING DELTA")
     sql("CREATE TABLE sw_text (id INT, v STRING) USING DELTA")
     sql("INSERT INTO sw_input_rows VALUES (1,1,2),(2,2,3)")
@@ -225,13 +350,10 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       |SELECT a.k,b.v FROM a LEFT JOIN sw_text b ON a.fk<b.id WHERE a.r=1""".stripMargin
     val view = "sw_no_owner"
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $q")
-    def meta  = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-    def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
-    val before = state
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    meta.sourceTables.foreach(s => CdfWatermarkCatalog.put(spark, view, s, 0L))
     sql("UPDATE sw_text SET v='new' WHERE id=2")
-    val failure = intercept[WindowPartitionKeys.Unproven](refreshMv(view))
-    failure.getMessage should include("equality anchor")
-    state shouldBe before
+    rejectWithoutProgress(view).getMessage should include("equality anchor")
   }
 
   it("reconstructs complete MAX_BY child groups before using their winning parent keys") {
@@ -257,6 +379,52 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_totals", query, "id NOT IN (1,2)")
     sql("UPDATE sw_items SET account=3 WHERE item='p1'")
     refresh("sw_totals", query, "id NOT IN (1,3)")
+  }
+
+  it("keeps a lookup shared when a different union arm selects only one owner of a composite key") {
+    sql("CREATE TABLE sw_tuple_bids(owner STRING, ref INT, score INT) USING DELTA")
+    sql("CREATE TABLE sw_tuple_labels(ref INT, label STRING, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_tuple_extras(owner STRING, ref INT, label STRING) USING DELTA")
+    sql("INSERT INTO sw_tuple_bids VALUES ('east',1,7),('west',1,8)")
+    sql("INSERT INTO sw_tuple_bids SELECT concat('other',id),id,9 FROM range(2,17)")
+    sql("INSERT INTO sw_tuple_labels VALUES (1,'A',1),(1,'B',1)")
+    sql("INSERT INTO sw_tuple_labels SELECT id,'stable',1 FROM range(2,17)")
+    def combined(join: String) = s"""WITH bids AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM sw_tuple_bids
+      |), labels AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY rev DESC) rn FROM sw_tuple_labels
+      |)
+      |$join
+      |UNION ALL SELECT owner,ref,label FROM sw_tuple_extras""".stripMargin
+    val bids   = "(SELECT * FROM bids WHERE rn=1) b"
+    val labels = "(SELECT * FROM labels WHERE rn=1) l"
+    val right  = combined(s"SELECT b.owner,l.ref,l.label FROM $bids JOIN $labels ON b.ref=l.ref")
+    val left = combined(
+      s"SELECT b.owner,l.ref,MIN(l.label) AS label FROM $labels LEFT JOIN $bids ON b.ref=l.ref GROUP BY b.owner,l.ref"
+    )
+    sql(s"CREATE MATERIALIZED VIEW sw_tuple $strict AS $right")
+    sql(s"CREATE MATERIALIZED VIEW sw_left_tuple $strict AS $left")
+    sql("INSERT INTO sw_tuple_extras VALUES ('west',1,'extra')")
+    rejectWithoutProgress("sw_tuple").getMessage should include("ROW_NUMBER")
+    rejectWithoutProgress("sw_left_tuple").getMessage should include("ROW_NUMBER")
+    sql("INSERT INTO sw_tuple_labels VALUES (1,'C',2)")
+    refresh("sw_tuple", right, "ref<>1", windows = 2)
+    refresh("sw_left_tuple", left, "ref<>1", windows = 2)
+
+    sql("INSERT INTO sw_tuple_bids VALUES ('gone',17,7),('gone',18,7)")
+    sql("INSERT INTO sw_tuple_labels VALUES (17,'X',1),(18,'Y',1)")
+    // One extra at each possible old tuple makes incomplete discovery observable
+    // even when replay happens to pick the same winner as CREATE.
+    sql("INSERT INTO sw_tuple_extras VALUES ('gone',17,'extra'),('gone',18,'extra')")
+    sql(s"CREATE MATERIALIZED VIEW sw_removed $strict AS $right")
+    sql(s"CREATE MATERIALIZED VIEW sw_left_removed $strict AS $left")
+    sql("DELETE FROM sw_tuple_bids WHERE owner='gone'")
+    refresh("sw_removed", right, "ref<17", windows = 2)
+    val scopes = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(r => r.viewName.endsWith("sw_removed") && r.stepName == "window_execution_scope")
+    scopes.map(_.detail) shouldBe Seq("scope=affected_partitions;changed_keys=1;selected_rows=2")
+    rejectWithoutProgress("sw_left_removed").getMessage should include("ROW_NUMBER")
   }
 
   it("traces a changed lookup occurrence even when the same feed is filtered out of the ranked union") {

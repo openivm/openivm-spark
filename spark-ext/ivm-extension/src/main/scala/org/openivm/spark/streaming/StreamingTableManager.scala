@@ -266,6 +266,7 @@ object StreamingTableManager {
           )
         } else {
           inputs.foreach(_.verifyUnderLock(spark, interrupted))
+          interrupted.foreach(StreamingTableMetadata.verifyFirstCreation(spark, _, definition))
           if (plannedPath.isEmpty)
             StreamingTableErrors.invalid(
               "Cannot resolve a catalog-native target path before CREATE; specify LOCATION for this catalog"
@@ -401,7 +402,7 @@ object StreamingTableManager {
           }
           inputs.foreach(_.verifyAdmission(spark))
           val target =
-            try StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, interrupted)
+            try StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, definition, interrupted)
             catch {
               case NonFatal(error) if interrupted.isEmpty && recovery.isEmpty && spec.location.isEmpty =>
                 try discardUncommittedCreation(spark, spec.name, identity, plannedPath.get, definition, insight)
@@ -1414,7 +1415,7 @@ object StreamingTableManager {
       StreamingTableMetadata.updateResetIntent(spark, afterDescendants, upstreamDropped)
 
       inputs.foreach(_.verifyAdmission(spark))
-      val replacement = StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema)
+      val replacement = StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, definition)
       StreamingInsightEvents.action(
         spark,
         insight.operationId,

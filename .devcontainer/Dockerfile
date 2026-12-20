@@ -175,6 +175,7 @@ RUN if [ "${UBUNTU_MIRROR}" != "http://archive.ubuntu.com/ubuntu" ]; then \
       procps \
       python3 \
       python3-pip \
+      python3-venv \
       rsync \
       sudo \
       unzip \
@@ -285,10 +286,67 @@ RUN cd /opt/openivm \
     && gh --version \
     && sbt --script-version
 
+ARG MAVEN_VERSION
+ARG MAVEN_SHA256
+RUN curl -fsSL --retry 3 \
+      "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/${MAVEN_VERSION}/apache-maven-${MAVEN_VERSION}-bin.tar.gz" \
+      -o /tmp/maven.tgz \
+    && printf '%s  /tmp/maven.tgz\n' "${MAVEN_SHA256}" | sha256sum -c - \
+    && tar -xzf /tmp/maven.tgz -C /opt \
+    && rm /tmp/maven.tgz \
+    && ln -s "/opt/apache-maven-${MAVEN_VERSION}/bin/mvn" /usr/local/bin/mvn \
+    && install -d -o vscode -g vscode /opt/specular
+
+COPY --chmod=0755 <<'SH' /usr/local/bin/specular
+#!/bin/sh
+export JAVA_HOME=/opt/java/jdk-21
+export PATH="$JAVA_HOME/bin:$PATH"
+exec /opt/specular/bin/specular "$@"
+SH
+
 ENV HOME=/home/vscode
 
 USER vscode
 WORKDIR /workspaces/openivm-spark
+
+ARG COMMUNITY_MODULES_SHA256
+ARG COMMUNITY_MODULES_VERSION
+ARG SPECULAR_COMMIT
+ARG SPECULAR_SHA256
+ARG SPECULAR_VERSION
+ARG TLA2TOOLS_SHA256
+ARG TLA2TOOLS_VERSION
+COPY .devcontainer/requirements-specular.txt /opt/openivm-python/
+RUN --mount=type=cache,target=/home/vscode/.m2,uid=1000,gid=1000 <<'SH'
+set -eu
+work="$(mktemp -d)"
+cd "$work"
+curl -fsSL --retry 3 "https://codeload.github.com/mdrakiburrahman/Specular/tar.gz/${SPECULAR_COMMIT}" -o specular.tar.gz
+printf '%s  specular.tar.gz\n' "$SPECULAR_SHA256" | sha256sum -c -
+test "$(gzip -dc specular.tar.gz | git get-tar-commit-id)" = "$SPECULAR_COMMIT"
+
+# Build the wheel and all five tool environments from the same verified wheels.
+export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
+python3 -m pip download --only-binary=:all: --require-hashes -d wheels -r /opt/openivm-python/requirements-specular.txt
+export PIP_NO_INDEX=1 PIP_FIND_LINKS="$work/wheels"
+python3 -m venv /opt/specular
+/opt/specular/bin/pip install --no-deps ./specular.tar.gz
+test "$(specular --version)" = "specular $SPECULAR_VERSION"
+# The SDK wheel declares MIT but omits its license file. No agent CLI is installed.
+curl -fsSL --retry 3 https://raw.githubusercontent.com/microsoft/copilot-sdk/f13e4a2cc7e4e220974d2333142234e162a3252e/LICENSE \
+  -o /opt/specular/github-copilot-sdk.LICENSE
+echo '2510b446bc1f0cf9702453075d20cd88631e20e5642658edb7325d9c1eb534f7  /opt/specular/github-copilot-sdk.LICENSE' | sha256sum -c -
+
+# Use the installed bundle's runtime path, not a hard-coded per-install directory key.
+runtime="$(python3 -I /opt/specular/lib/python*/site-packages/specular_cli/_runtime/src/specular/layout.py)"
+mkdir -p "$runtime/lib"
+cd "$runtime/lib"
+curl -fsSL --retry 3 "https://github.com/tlaplus/tlaplus/releases/download/${TLA2TOOLS_VERSION}/tla2tools.jar" -o tla2tools.jar
+curl -fsSL --retry 3 "https://github.com/tlaplus/CommunityModules/releases/download/${COMMUNITY_MODULES_VERSION}/CommunityModules-deps.jar" -o CommunityModules-deps.jar
+printf '%s  tla2tools.jar\n%s  CommunityModules-deps.jar\n' "$TLA2TOOLS_SHA256" "$COMMUNITY_MODULES_SHA256" | sha256sum -c -
+specular setup --tools-only
+rm -r "$work"
+SH
 
 ENTRYPOINT ["/usr/local/bin/openivm-entrypoint"]
 CMD ["sleep", "infinity"]
