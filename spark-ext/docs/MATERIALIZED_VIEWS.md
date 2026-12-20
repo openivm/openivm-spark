@@ -87,7 +87,10 @@ complete affected partitions **before** evaluating each window, then compares
 only the selected output bags. Composite and large key sets stay distributed.
 Replacement preserves every copy in a changed output key. Its Delta feed can
 contain cancelling delete/insert pairs within that key; consumers apply the
-signed change, not a distinct set of values.
+signed change, not a distinct set of values. For a keyed `replaceWhere`
+write, refresh enables Delta's `spark.databricks.delta.replaceWhere.dataColumnsWithCDF.enabled`
+on the isolated writer so downstream views receive inserts as well as deletes.
+The caller's setting is unchanged.
 
 Lookup changes are traced to candidate partitions before ranking. When
 reconstructing composite keys from both source cuts, Spark includes every

@@ -7832,12 +7832,18 @@ case class RefreshMaterializedViewCommand(
                   profile.appendStep("grid_compact_writers", s"writers=$writers", 0L)
                 }
               }
-            withSessionConf(rows.sparkSession, overrides) {
+            // Without data-column CDF, Delta can publish only the deletes of a keyed overwrite.
+            val predicate = if (covered) "true" else filter
+            val cdf       = DeltaSQLConf.REPLACEWHERE_DATACOLUMNS_WITH_CDF_ENABLED
+            val writeConf =
+              if (predicate == "true" || output.sparkSession.sessionState.conf.getConf(cdf)) overrides
+              else overrides.updated(cdf.key, "true")
+            withSessionConf(output.sparkSession, writeConf) {
               output.write
                 .format("delta")
                 .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
                 .mode("overwrite")
-                .option("replaceWhere", if (covered) "true" else filter)
+                .option("replaceWhere", predicate)
                 .save(meta.location)
             }
           }
