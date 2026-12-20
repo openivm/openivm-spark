@@ -100,6 +100,10 @@ An offset ahead of it fails before even a no-change exit, since it could
 skip a winning row. `AUTO`, `FULL`, and native
 delta-derived window scopes are unchanged.
 
+Spark 4.1 can register `spark.sql.collation.allowInMapKeys` during `SHOW REFRESH SQL`.
+Scoped refresh treats the unset and default `false` forms as equivalent, including
+for existing baselines. Changing the setting to `true` still fails the settings check.
+
 Keyed `GROUP_RECOMPUTE` over a join without windows or unions checks the same
 SQL settings and committed cut. Instead of comparing complete results, Spark follows
 signed fact and lookup changes to the old and new group keys, then restricts

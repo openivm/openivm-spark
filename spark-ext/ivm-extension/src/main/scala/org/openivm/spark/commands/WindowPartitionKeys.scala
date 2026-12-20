@@ -61,14 +61,26 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   val Step        = "window_partition_keys"
   val SettingsKey = "_ivm_window_sql_settings"
 
-  private def settings(spark: SparkSession, ignoreBinaryStyle: Boolean): String =
-    FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = ignoreBinaryStyle, ignorePartitionSizing = true)
+  // Spark 4.1 registers this public default lazily, even during SHOW REFRESH SQL.
+  // Write the effective value; also recognize older cuts captured before registration.
+  private def settingsInputs(spark: SparkSession): List[Map[String, String]] = {
+    val input = SqlSettingsDigestInput(spark)
+    val key   = "spark.sql.collation.allowInMapKeys"
+    if (spark.version.startsWith("4.1.") && input.get(key).forall(_ == "false"))
+      List(input.updated(key, "false"), input - key)
+    else List(input)
+  }
+
+  private def digest(spark: SparkSession, input: Map[String, String], ignoreBinaryStyle: Boolean): String =
+    FullSourceSnapshot.settingsDigest(spark.version, input, ignoreBinaryStyle, ignorePartitionSizing = true)
 
   // The physical initial load may include a binary helper that the public
   // repair plan does not expose. The full digest is always sufficient.
   def matchesSettings(spark: SparkSession, baseline: String, query: => LogicalPlan): Boolean =
-    baseline == settings(spark, ignoreBinaryStyle = false) ||
-      (baseline == settings(spark, ignoreBinaryStyle = true) && !FullSourceSnapshot.usesBinary(query))
+    settingsInputs(spark).exists { input =>
+      baseline == digest(spark, input, ignoreBinaryStyle = false) ||
+      (baseline == digest(spark, input, ignoreBinaryStyle = true) && !FullSourceSnapshot.usesBinary(query))
+    }
 
   def baselineSettings(
       spark: SparkSession,
@@ -84,7 +96,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case _                                                    => false
         }))
     )
-      Some(SettingsKey -> settings(spark, ignoreBinaryStyle = !FullSourceSnapshot.usesBinary(query)))
+      Some(SettingsKey -> digest(spark, settingsInputs(spark).head, !FullSourceSnapshot.usesBinary(query)))
     else None
 
   def kind(refreshType: Int): String = refreshType match {

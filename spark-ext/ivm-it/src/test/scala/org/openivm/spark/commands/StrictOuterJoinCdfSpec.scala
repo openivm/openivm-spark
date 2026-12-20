@@ -27,6 +27,29 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
   private def metadata(view: String) =
     MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
 
+  it("accepts the Spark 4 map-key collation default but rejects a changed policy before consuming the lookup") {
+    val key  = "spark.sql.collation.allowInMapKeys"
+    val view = "sjo_collation"
+    sql("CREATE TABLE sjo_items (id INT) USING DELTA")
+    sql("CREATE TABLE sjo_names (id INT, name STRING) USING DELTA")
+    sql("INSERT INTO sjo_items VALUES (1),(2)")
+    val body = "SELECT i.id, n.name FROM sjo_items i LEFT JOIN sjo_names n ON i.id=n.id"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    sql("INSERT INTO sjo_names VALUES (1,'first')")
+    def meta  = metadata(view)
+    def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+    val before = state
+    MvCommandHelper.withSessionConf(spark, Map(key -> "true")) {
+      intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("Restore the baseline")
+      state shouldBe before
+    }
+    val defaults = if (spark.version.startsWith("4.")) Map(key -> "false") else Map.empty[String, String]
+    MvCommandHelper.withSessionConf(spark, defaults) {
+      guarded(view).getAs[String]("reason") shouldBe "left_join_affected_keys"
+      assertMvCorrect(view, body)
+    }
+  }
+
   it("retracts and restores null-extended copies on a qualified composite lookup without rewriting siblings") {
     val view = "sjo_enriched"
     sql("CREATE TABLE sjo_facts (k STRING, t TIMESTAMP) USING DELTA")
