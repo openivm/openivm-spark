@@ -713,7 +713,10 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
   }
 
-  def upsert(spark: SparkSession, meta: MvMetadata): Unit = {
+  def upsert(spark: SparkSession, meta: MvMetadata): Unit =
+    upsertWithConsumed(spark, meta, Nil)
+
+  def upsertWithConsumed(spark: SparkSession, meta: MvMetadata, paths: Seq[String]): Unit = {
     val serializedName = serializeName(meta.name)
     val perMvDb        = openPerMvDb(spark, serializedName)
     val oldSources = perMvDb.withSession {
@@ -732,6 +735,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       perMvDb.withBatch { batch =>
         writeMetadata(perMvDb, batch, meta)
         rewriteProperties(perMvDb, batch, meta.properties)
+        StagingCatalog.markConsumedInBatch(perMvDb, batch, paths)
         if (meta.properties.contains(DeltaSourcePolicy.Property)) {
           val versions = meta.changeWatermarks.collect { case (name, ChangeWatermark.DeltaVersion(v)) => name -> v }
           RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, versions)
@@ -811,6 +815,23 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
   }
 
+  def advanceWithConsumed(
+      spark: SparkSession,
+      name: TableIdentifier,
+      newVersion: Long,
+      paths: Seq[String]
+  ): Unit = {
+    val key = serializeName(name)
+    val db = openExistingPerMvDbAt(spark, perMvDbPath(spark, key)).getOrElse {
+      throw new IllegalStateException(s"Missing catalog shard for $key")
+    }
+    db.withBatch { batch =>
+      require(getUtf8(db, MetaCf, NameMetaKey).contains(key), s"Catalog identity mismatch for $key")
+      stageAdvance(db, batch, newVersion, Map.empty)
+      StagingCatalog.markConsumedInBatch(db, batch, paths)
+    }
+  }
+
   def advanceWithCdfWatermarks(
       spark: SparkSession,
       name: TableIdentifier,
@@ -819,7 +840,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   ): Unit = {
     val serializedName = serializeName(name)
     openExistingPerMvDbAt(spark, perMvDbPath(spark, serializedName)).foreach { perMvDb =>
-      perMvDb.withBatch(batch => stageCdfAdvance(perMvDb, batch, newVersion, watermarks))
+      perMvDb.withBatch(batch => stageAdvance(perMvDb, batch, newVersion, watermarks))
     }
   }
 
@@ -840,14 +861,14 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     else
       openExistingPerMvDbAt(spark, path).exists { perMvDb =>
         perMvDb.withBatch { batch =>
-          stageCdfAdvance(perMvDb, batch, newVersion, watermarks)
+          stageAdvance(perMvDb, batch, newVersion, watermarks)
           RocksDbCdfWatermarkBackend.putAllInBatch(perMvDb, batch, consumed)
         }
         true
       }
   }
 
-  private def stageCdfAdvance(
+  private def stageAdvance(
       perMvDb: OpenIvmRocksDB,
       batch: org.rocksdb.WriteBatch,
       newVersion: Long,
@@ -1210,6 +1231,24 @@ object MvCatalog {
 
   def advance(spark: SparkSession, name: TableIdentifier, newVersion: Long): Unit =
     backend(spark).advance(spark, lookup(spark, name).map(_.name).getOrElse(name), newVersion)
+
+  /** The persisted identity owns both the target version and the intercept receipts, even on a policy change. */
+  private[spark] def finalizeIntercept(
+      spark: SparkSession,
+      storedName: TableIdentifier,
+      newVersion: Long,
+      replacement: Option[MvMetadata],
+      batches: Seq[ChangeBatch]
+  ): Unit = OpenIvmStateBarrier.withMutation(spark) {
+    require(backend(spark) == RocksDbMvCatalogBackend, "Intercept receipt batching requires the RocksDB catalog")
+    val paths = InterceptChangePropagation.consumedPaths(batches)
+    replacement match {
+      case Some(updated) =>
+        require(updated.name == storedName, "Cannot move intercept receipts to another materialized view")
+        RocksDbMvCatalogBackend.upsertWithConsumed(spark, updated.copy(lastVersion = newVersion), paths)
+      case None => RocksDbMvCatalogBackend.advanceWithConsumed(spark, storedName, newVersion, paths)
+    }
+  }
 
   private[spark] def advanceWithInterceptWitness(
       spark: SparkSession,

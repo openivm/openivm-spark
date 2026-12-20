@@ -303,15 +303,20 @@ object StagingCatalog {
     }.toMap
   }
 
+  private[common] def markConsumedInBatch(
+      mvDb: OpenIvmRocksDB,
+      batch: org.rocksdb.WriteBatch,
+      paths: Seq[String]
+  ): Unit =
+    paths.distinct.foreach { path =>
+      OpenIvmRocksDBBatchOps.put(mvDb, batch, ConsumedCf, RocksDBCodec.utf8(path), Array.emptyByteArray)
+    }
+
   def markConsumed(spark: SparkSession, viewName: String, paths: Seq[String]): Unit = {
     if (paths.isEmpty) return
 
     def writeConsumed(mvDb: OpenIvmRocksDB): Unit =
-      mvDb.withBatch { batch =>
-        paths.distinct.foreach { path =>
-          OpenIvmRocksDBBatchOps.put(mvDb, batch, ConsumedCf, RocksDBCodec.utf8(path), Array.emptyByteArray)
-        }
-      }
+      mvDb.withBatch(batch => markConsumedInBatch(mvDb, batch, paths))
 
     if (FeatureGate.deltaCatalogEnabled(spark))
       consumptionLifecycleLock(spark, viewName).synchronized {
@@ -339,14 +344,25 @@ object StagingCatalog {
         mvDb.withBatch(batch => keys.foreach(key => OpenIvmRocksDBBatchOps.delete(mvDb, batch, ConsumedCf, key)))
     }
 
-  def pruneFullyConsumed(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit = {
+  def pruneFullyConsumed(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit =
+    pruneFullyConsumed(spark, viewsByTable, Map.empty)
+
+  private[common] def pruneFullyConsumed(
+      spark: SparkSession,
+      viewsByTable: Map[String, Seq[String]],
+      baselines: Map[(String, String), Timestamp]
+  ): Unit = {
     if (viewsByTable.isEmpty) return
     OpenIvmStateBarrier.withMutation(spark) {
-      pruneFullyConsumedUnderBarrier(spark, viewsByTable)
+      pruneFullyConsumedUnderBarrier(spark, viewsByTable, baselines)
     }
   }
 
-  private def pruneFullyConsumedUnderBarrier(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit = {
+  private def pruneFullyConsumedUnderBarrier(
+      spark: SparkSession,
+      viewsByTable: Map[String, Seq[String]],
+      baselines: Map[(String, String), Timestamp]
+  ): Unit = {
     val mvDbCache = mutable.HashMap.empty[String, Option[OpenIvmRocksDB]]
 
     def trackedMvDb(viewName: String): Option[OpenIvmRocksDB] =
@@ -360,8 +376,10 @@ object StagingCatalog {
         val toDelete = baseDb
           .prefixScan(StagingCf, Array.emptyByteArray)
           .flatMap { case (key, _) =>
-            val (_, stagingPath) = decodeStagingKey(key)
+            val (txnTsMillis, stagingPath) = decodeStagingKey(key)
             val consumedByAll = mvs.forall { mvName =>
+              // collectFor never returns a stage already included in this consumer's initial load.
+              baselines.get(mvName -> baseTable).exists(_.getTime >= txnTsMillis) ||
               trackedMvDb(mvName).exists(_.get(ConsumedCf, RocksDBCodec.utf8(stagingPath)).isDefined)
             }
             if (consumedByAll) Iterator.single(key.clone() -> stagingPath) else Iterator.empty

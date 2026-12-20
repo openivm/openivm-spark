@@ -242,8 +242,7 @@ collect staging
   -> execute SQL
   -> cleanup count-monoid zero rows
   -> record cascade view-delta if needed
-  -> MvCatalog.advance
-  -> StagingCatalog.markConsumed
+  -> commit the catalog advance and staging receipts (one RocksDB intercept batch)
   -> prune fully consumed staging
 ```
 
@@ -550,31 +549,15 @@ ______________________________________________________________________
 The success path is not one atomic transaction.
 It spans Delta commits and RocksDB writes.
 A process crash can leave those systems out of sync.
-The most important source ordering is in `postRefreshCleanup`:
+In intercept mode with the RocksDB catalog, `postRefreshCleanup` orders the work as follows:
 
-```scala
-val newVersion = DeltaTableVersion.requireLatest(spark, meta.location)
-MvCatalog.advance(spark, name, newVersion)
+1. Execute refresh SQL against the MV Delta table and remove zero-count rows where needed.
+1. Record a cascade view-delta if needed.
+1. Read the committed target version.
+1. Commit the target version and input staging receipts in one MV shard batch (`MvCatalog.finalizeIntercept`).
+1. List dependents and prune staging rows covered by their receipts or initial watermarks.
 
-val consumedPaths = stagingDeltas.map(_.stagingPath)
-StagingCatalog.markConsumed(spark, viewNameStr, consumedPaths)
-
-val allMvs = MvCatalog.list(spark)
-...
-StagingCatalog.pruneFullyConsumed(spark, viewsByTable)
-```
-
-The actual current order is therefore:
-
-1. execute refresh SQL against the MV Delta table,
-1. optionally delete zero-count rows for count-monoid paths,
-1. optionally record an upstream MV view-delta for cascades,
-1. read the latest Delta table version,
-1. write `MvCatalog.advance`,
-1. write `StagingCatalog.markConsumed`,
-1. list MVs, and
-1. prune fully consumed staging.
-   This order has known crash windows.
+The target Delta commit and the RocksDB batch are still separate.
 
 ### Window A: crash after execute, before `MvCatalog.advance`
 
@@ -595,16 +578,12 @@ Possible approaches include:
 - a two-phase protocol that can detect an already-applied MV Delta commit.
   Those mitigations are not implemented here.
 
-### Window B: crash after `MvCatalog.advance`, before `markConsumed`
+### Window B: interruption at the catalog commit
 
-The MV Delta table has changed.
-`lastVersion` has advanced.
-The staging paths are still not marked consumed.
-`StagingCatalog.collectFor` filters primarily by source watermarks and per-MV consumed keys.
-It does not treat MV `lastVersion` as proof that a staging path was consumed.
-Therefore the next refresh can still re-collect those paths.
-For count-monoid paths, this is also a duplicate-application window.
-This is arguably the sharpest current window because the metadata looks advanced but consumed-state is missing.
+The RocksDB intercept path writes `last_version` and the per-path `consumed` keys in one logical
+commit, including when the refresh replaces metadata. A restart from that committed local root
+cannot observe the advance without its receipts. Another reader can still consume the same stage.
+The Delta catalog uses a separate protocol; the RocksDB guarantee does not span stores.
 
 ### Window C: crash after `markConsumed`, before prune
 
@@ -614,7 +593,7 @@ The staging paths are marked consumed for this MV.
 A later refresh of this MV should skip those staging paths.
 The unpruned base-table staging rows may remain on disk.
 That is a space leak or delayed cleanup, not a same-MV double-apply.
-A later prune can remove them once all dependent MVs have consumed them.
+A later prune can remove them when each reader has consumed the stage or already included it at CREATE.
 
 ### Window D: crash during cascade view-delta recording
 
@@ -631,12 +610,8 @@ Downstream correctness then depends on its own refresh semantics.
 
 Some older designs describe the order as `markConsumed` followed by `putMeta(watermark)`.
 That is not the current refresh ordering in this source.
-Current `postRefreshCleanup` calls `MvCatalog.advance` before `StagingCatalog.markConsumed`.
-The per-source `_ivm_watermark:<src>` properties are create-time low-water marks.
-They are not advanced after every refresh in the shown code path.
-So the exact window "markConsumed succeeds but putMeta(watermark) fails" is not present as written.
-The closest current inverse window is Window B: metadata advance succeeds but consumed marking fails.
-The correctness consequence is still a possible replay of already-applied staging rows.
+The intercept `_ivm_watermark:<src>` properties describe the initial low-water marks, not
+per-refresh receipts. RocksDB finalization commits the version and receipts together (Window B).
 
 ______________________________________________________________________
 

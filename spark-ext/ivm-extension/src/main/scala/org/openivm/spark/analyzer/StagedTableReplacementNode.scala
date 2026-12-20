@@ -4,6 +4,7 @@ import org.apache.spark.sql.{DataFrame, Row, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
+import org.openivm.spark.commands.RefreshMutex
 import org.openivm.spark.common.{DeltaTableVersion, StagingDelta}
 import org.openivm.spark.insights.OpenIvmInsightsBroker
 
@@ -38,6 +39,9 @@ case class StagedTableReplacementNode(
   override lazy val output: Seq[Attribute] = command.output
 
   override def run(spark: SparkSession): Seq[Row] =
+    RefreshMutex.withLock(RefreshMutex.interceptSourceKey(baseTable))(runUnderLock(spark))
+
+  private def runUnderLock(spark: SparkSession): Seq[Row] =
     StagedDmlNode.withBaseTableMutationLock(baseTable) {
       val previousBypass = IvmDmlInterceptorRule.bypass.get()
       IvmDmlInterceptorRule.bypass.set(true)

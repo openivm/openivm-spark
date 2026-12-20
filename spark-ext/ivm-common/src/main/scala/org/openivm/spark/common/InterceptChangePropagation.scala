@@ -79,16 +79,18 @@ final class InterceptChangePropagation extends ChangePropagation {
     sql
   }
 
-  override def markConsumed(spark: SparkSession, viewName: String, batches: Seq[ChangeBatch]): Unit = {
-    val paths = batches.flatMap {
-      case StagingChangeBatch(_, ds, _) => ds.map(_.stagingPath)
-      case _                            => Seq.empty
-    }
-    StagingCatalog.markConsumed(spark, viewName, paths)
-  }
+  override def markConsumed(spark: SparkSession, viewName: String, batches: Seq[ChangeBatch]): Unit =
+    StagingCatalog.markConsumed(spark, viewName, InterceptChangePropagation.consumedPaths(batches))
 
   override def pruneConsumed(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit =
     StagingCatalog.pruneFullyConsumed(spark, viewsByTable)
+
+  override private[spark] def pruneConsumed(
+      spark: SparkSession,
+      viewsByTable: Map[String, Seq[String]],
+      baselines: Map[(String, String), java.sql.Timestamp]
+  ): Unit =
+    StagingCatalog.pruneFullyConsumed(spark, viewsByTable, baselines)
 
   override def removeForBaseTable(spark: SparkSession, baseTable: String): Unit =
     StagingCatalog.removeForBaseTable(spark, baseTable)
@@ -96,5 +98,13 @@ final class InterceptChangePropagation extends ChangePropagation {
   private def toTsMap(persisted: Map[String, ChangeWatermark]): Map[String, java.sql.Timestamp] =
     persisted.collect { case (src, ChangeWatermark.TxnTs(ts)) =>
       src -> ts
+    }
+}
+
+object InterceptChangePropagation {
+  private[common] def consumedPaths(batches: Seq[ChangeBatch]): Seq[String] =
+    batches.flatMap {
+      case StagingChangeBatch(_, ds, _) => ds.map(_.stagingPath)
+      case _                            => Seq.empty
     }
 }

@@ -34,8 +34,16 @@ object OpenIvmGarbageCollector {
     * @param tombstoned locations whose records were pruned
     * @param referenced locations referenced by staging records, MV metadata, or the cached view
     *                   deltas staging records reference
+    * @param scanStartedMs latest safe reference point for aging orphans, even if publication stalls
     */
-  final case class Plan(tombstoned: Set[String], referenced: Set[String])
+  final case class Plan(
+      tombstoned: Set[String],
+      referenced: Set[String],
+      scanStartedMs: Long = System.currentTimeMillis()
+  ) {
+    private[common] def orphanCutoff(spark: SparkSession, nowMs: Long): Long =
+      math.min(scanStartedMs, nowMs) - FeatureGate.gcOrphanGracePeriodMs(spark)
+  }
 
   private final case class GcTelemetryContext(operationId: Option[String]) {
     def contextStatus: String = if (operationId.isDefined) "present" else "missing"
@@ -107,6 +115,7 @@ object OpenIvmGarbageCollector {
       var status    = "success"
       var planned   = Option.empty[Plan]
       try {
+        val scanStartedMs = System.currentTimeMillis()
         planned = StagingCatalog.garbageCollectionPaths(spark, sweepDue).map { stagingPaths =>
           val metadataReferences = MvCatalog
             .list(spark)
@@ -117,7 +126,8 @@ object OpenIvmGarbageCollector {
           val recorded = stagingPaths.referenced
           Plan(
             stagingPaths.tombstoned,
-            recorded ++ metadataReferences ++ StagingDeltaView.CachedViewDeltaRef.inputsOf(recorded)
+            recorded ++ metadataReferences ++ StagingDeltaView.CachedViewDeltaRef.inputsOf(recorded),
+            scanStartedMs
           )
         }
         if (planned.isEmpty) status = "empty"
@@ -200,7 +210,7 @@ object OpenIvmGarbageCollector {
           new Path(spark.conf.get("spark.sql.warehouse.dir")),
           OpenIvmStateBarrier.root(spark).toString,
           candidates.referenced ++ candidates.tombstoned,
-          now - FeatureGate.gcOrphanGracePeriodMs(spark),
+          candidates.orphanCutoff(spark, now),
           FeatureGate
             .oneLakeTelemetryDir(spark)
             .map(dir => new Path(dir) -> (now - FeatureGate.telemetryOneLakeRetentionMs(spark))),
@@ -223,7 +233,7 @@ object OpenIvmGarbageCollector {
     *
     * @param spark active session
     * @param plan  candidates from [[prepare]], taken after the orphans were abandoned
-    * @param nowMs time the grace period and telemetry retention are measured from
+    * @param nowMs sweep time for telemetry retention; orphan age is capped at the reference scan
     */
   private[openivm] def sweepNow(spark: SparkSession, plan: Plan, nowMs: Long): Unit = {
     val sweep = Sweep(
@@ -231,7 +241,7 @@ object OpenIvmGarbageCollector {
       new Path(spark.conf.get("spark.sql.warehouse.dir")),
       OpenIvmStateBarrier.root(spark).toString,
       plan.referenced ++ plan.tombstoned,
-      nowMs - FeatureGate.gcOrphanGracePeriodMs(spark),
+      plan.orphanCutoff(spark, nowMs),
       FeatureGate
         .oneLakeTelemetryDir(spark)
         .map(dir => new Path(dir) -> (nowMs - FeatureGate.telemetryOneLakeRetentionMs(spark))),

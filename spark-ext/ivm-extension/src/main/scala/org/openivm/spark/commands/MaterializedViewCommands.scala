@@ -307,6 +307,10 @@ private[commands] object OpenIvmCompilers {
 // serialize on the same logical object while unrelated objects proceed independently.
 // ---------------------------------------------------------------------------
 private[spark] object RefreshMutex {
+  // Take this guard before the state barrier: a CREATE may wait for asynchronous shard preparation.
+  private val InterceptSourcePrefix = "intercept-source:"
+  def interceptSourceKey(source: String): String =
+    InterceptSourcePrefix + source.trim.toLowerCase(java.util.Locale.ROOT)
 
   private sealed trait LockMode
   private case object Read  extends LockMode
@@ -441,10 +445,21 @@ private[spark] object RefreshMutex {
       case Read  => lock.readLock()
       case Write => lock.writeLock()
     }
-    val reentrant = mode match {
-      case Read  => lock.getReadHoldCount > 0 || lock.isWriteLockedByCurrentThread
-      case Write => lock.isWriteLockedByCurrentThread
-    }
+    def acquire(operation: => A): A =
+      deadline match {
+        case Some(budget) =>
+          mode match {
+            case Read  => budget.withReadLock(lock, key)(operation)
+            case Write => budget.withWriteLock(lock, key)(operation)
+          }
+        case None =>
+          lockToAcquire.lock()
+          try operation
+          finally lockToAcquire.unlock()
+      }
+
+    // Source admission is not a same-MV wait or a managed target acquisition.
+    if (key.startsWith(InterceptSourcePrefix)) return acquire(body)
     OpenIvmMetrics.RefreshQueued.incrementAndGet()
     val waitStarted      = System.nanoTime()
     val requestedEpochMs = System.currentTimeMillis()
@@ -459,18 +474,7 @@ private[spark] object RefreshMutex {
       OpenIvmMetrics.updateTimer("refresh.lock.wait", acquiredAtNanos - waitStarted)
       body
     }
-    try
-      deadline match {
-        case Some(budget) =>
-          mode match {
-            case Read  => budget.withReadLock(lock, key)(entered)
-            case Write => budget.withWriteLock(lock, key)(entered)
-          }
-        case None =>
-          lockToAcquire.lock()
-          try entered
-          finally lockToAcquire.unlock()
-      }
+    try acquire(entered)
     finally {
       if (admitted) {
         val releasedAtNanos = System.nanoTime()
@@ -1535,6 +1539,11 @@ private[commands] object MvCommandHelper {
       .digest(s.getBytes(java.nio.charset.StandardCharsets.UTF_8))
       .map("%02x".format(_))
       .mkString
+
+  // The dot keeps both forms disjoint from legacy flattened directories, which may have multiple owners.
+  def viewDeltaNamespace(id: TableIdentifier): String =
+    if (id.database.isEmpty && id.table.matches("[A-Za-z0-9_]{1,240}")) s"mv.${id.table}"
+    else s"id.${sha256Hex(serializeGuardIdentity(id))}"
 
   /** Per-MV guard path = SHA-256 of the exact serialized identity (collision-
     * verifiable; no lossy underscore sanitization), under openivm-owned MV state. */
@@ -2770,7 +2779,7 @@ private[commands] object MvCommandHelper {
     }
 
     val warehouse       = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
-    val safeMvName      = mvQual.replace(".", "_").replace(" ", "_")
+    val safeMvName      = viewDeltaNamespace(name)
     val viewDeltaNsPath = new Path(s"$warehouse/_ivm/view_deltas/$safeMvName")
     try {
       val vdFs = viewDeltaNsPath.getFileSystem(spark.sessionState.newHadoopConf())
@@ -3468,6 +3477,17 @@ case class CreateMaterializedViewCommand(
         runStatement(spark, approval)
       }
 
+  private def createSourceLockKeys(spark: SparkSession, plan: LogicalPlan, sources: Seq[String]): Set[String] = {
+    val paths = MvCommandHelper.deltaPathLockKeys(spark, plan)
+    if (
+      sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full && ChangePropagationFactory
+        .forSession(spark)
+        .requiresDmlInterception
+    )
+      paths ++ sources.map(RefreshMutex.interceptSourceKey)
+    else paths
+  }
+
   private def runStatement(spark: SparkSession, approval: Option[String]): Seq[Row] = {
     import MvCommandHelper._
 
@@ -3528,7 +3548,7 @@ case class CreateMaterializedViewCommand(
           if (OpenIvmStateSync.publicationBinding(spark) != required)
             throw new java.io.IOException("CREATE publication retry binding does not match the failed publication")
         }
-        val (createUpstreamReadKeys, createSourcePathKeys) = profile.timeObservedStep("create_guard_discovery") {
+        val (createUpstreamReadKeys, createSourceKeys) = profile.timeObservedStep("create_guard_discovery") {
           org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
             MvCatalog.ensureTables(isolated)
             if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
@@ -3542,7 +3562,7 @@ case class CreateMaterializedViewCommand(
                   .toSeq
                   .distinct
                   .sorted,
-                deltaPathLockKeys(isolated, analyzed).toSeq.sorted
+                createSourceLockKeys(isolated, analyzed, sourceNames).toSeq.sorted
               )
             }
           }
@@ -3555,7 +3575,7 @@ case class CreateMaterializedViewCommand(
           )
         val lockWaitT0 = System.nanoTime()
         val outcome = RefreshMutex.withLocks(
-          createUpstreamReadKeys ++ createSourcePathKeys,
+          createUpstreamReadKeys ++ createSourceKeys,
           createLockKeys ++ replacedDataPath.map(deltaPathLockKey),
           createLockKeys,
           metaName(MvCatalog.qualifiedName(spark, name))
@@ -3592,7 +3612,7 @@ case class CreateMaterializedViewCommand(
                   profile,
                   sqlLog,
                   createUpstreamReadKeys.toSet,
-                  createSourcePathKeys.toSet,
+                  createSourceKeys.toSet,
                   replacedDataPath,
                   approval,
                   classification => createInsightClassification = Some(classification),
@@ -3644,7 +3664,7 @@ case class CreateMaterializedViewCommand(
       profile: RefreshProfile,
       sqlLog: RefreshSqlLog,
       expectedUpstreamMvLockKeys: Set[String],
-      lockedSourcePathKeys: Set[String],
+      lockedSourceKeys: Set[String],
       lockedReplacedPath: Option[String],
       approval: Option[String],
       recordInsightClassification: OpenIvmMaterializedViewInsightEvents.Classification => Unit,
@@ -3717,17 +3737,17 @@ case class CreateMaterializedViewCommand(
     val analyzed = profile.timeStep("create_analyze_query") {
       spark.sql(originalQueryText).queryExecution.analyzed
     }
-    if (!deltaPathLockKeys(spark, analyzed).subsetOf(lockedSourcePathKeys))
-      throw new AnalysisException(
-        "_LEGACY_ERROR_TEMP_2273",
-        Map("message" -> s"Delta sources for '${metaName(name)}' changed during CREATE admission")
-      )
 
     // Resolve source schemas without issuing duplicate catalog lookups.
     val (qualNames, qualSchemas, compileSchemas, shortToQual) =
       profile.timeStep("create_resolve_sources") {
         collectSourceSchemas(analyzed)
       }
+    if (!createSourceLockKeys(spark, analyzed, qualNames).subsetOf(lockedSourceKeys))
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map("message" -> s"Delta sources for '${metaName(name)}' changed during CREATE admission")
+      )
 
     // Resolve the body's snapshot pins to their operational sources by physical
     // Delta identity ONCE, and reuse the result for the compiler overlay and
@@ -6228,8 +6248,10 @@ case class RefreshMaterializedViewCommand(
         emitsCascadeViewDelta = meta.emitsCascadeViewDelta
       )
 
-      val viewNameStr      = metaName(name)
-      val propagation      = ChangePropagationFactory.forSession(spark)
+      val propagation = ChangePropagationFactory.forSession(spark)
+      val viewNameStr =
+        if (propagation.requiresDmlInterception && !FeatureGate.deltaCatalogEnabled(spark)) metaName(meta.name)
+        else metaName(name)
       val sourceWatermarks = meta.changeWatermarks
       val watermarksBySource =
         sourceWatermarks.collect { case (source, ChangeWatermark.DeltaVersion(version)) =>
@@ -7911,7 +7933,7 @@ case class RefreshMaterializedViewCommand(
           // Write-ahead guard BEFORE the recompute INSERT OVERWRITE (the first
           // source-consuming MV write); abort before mutation if it can't be set.
           val warehouse   = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
-          val safeMvName  = metaName(name).replace(".", "_").replace(" ", "_")
+          val safeMvName  = viewDeltaNamespace(meta.name)
           val cascadePath = s"$warehouse/_ivm/view_deltas/$safeMvName/${UUID.randomUUID()}"
           CommandConcurrencyInjection.maybePauseBeforeRefreshCapture()
           fullSourceSnapshot =
@@ -9345,7 +9367,7 @@ case class RefreshMaterializedViewCommand(
       // name) so two MVs with the same short name in different databases
       // don't collide on disk.
       val warehouse     = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
-      val safeMvName    = metaName(name).replace(".", "_").replace(" ", "_")
+      val safeMvName    = viewDeltaNamespace(meta.name)
       val viewDeltaPath = s"$warehouse/_ivm/view_deltas/$safeMvName/${java.util.UUID.randomUUID()}"
       preparedSourceAdvance.foreach(_.trackPath(viewDeltaPath))
       // Delta caches the log of every path it opens, with the latest snapshot and through it this
@@ -14811,6 +14833,9 @@ case class RefreshMaterializedViewCommand(
     var consumedWithAdvance = false
     profile.timeObservedStep("finalize_catalog_advance") {
       replacementMeta match {
+        case _ if propagation.requiresDmlInterception && !FeatureGate.deltaCatalogEnabled(spark) =>
+          MvCatalog.finalizeIntercept(spark, meta.name, newVersion, replacementMeta, changeBatches)
+          consumedWithAdvance = true
         case Some(updated) =>
           MvCatalog.upsert(
             spark,
@@ -14876,7 +14901,7 @@ case class RefreshMaterializedViewCommand(
         (all, byTable)
       }
       profile.timeObservedStep("finalize_prune_consumed") {
-        propagation.pruneConsumed(spark, viewsByTable)
+        propagation.pruneConsumed(spark, viewsByTable, stagingBaselines(allMvs))
         StagingCatalog.forgetConsumed(
           spark,
           viewNameStr,
@@ -14948,6 +14973,11 @@ case class RefreshMaterializedViewCommand(
     if (!sourceLocal) recordWitness()
   }
 
+  private def stagingBaselines(views: Seq[MvMetadata]): Map[(String, String), Timestamp] =
+    views.iterator.flatMap { view =>
+      view.sourceWatermarks.iterator.map { case (source, ts) => (MvCommandHelper.metaName(view.name), source) -> ts }
+    }.toMap
+
   /** Consume source changes after proving their materialized runtime delta views
     * are empty. Unlike [[postRefreshCleanup]], this intentionally does not
     * advance the MV Delta version or synthesize downstream cascade triggers,
@@ -14964,13 +14994,13 @@ case class RefreshMaterializedViewCommand(
     val propagation = ChangePropagationFactory.forSession(spark)
     propagation.markConsumed(spark, viewNameStr, changeBatches)
     if (propagation.requiresDmlInterception) {
-      val viewsByTable = MvCatalog
-        .list(spark)
+      val allMvs = MvCatalog.list(spark)
+      val viewsByTable = allMvs
         .filterNot(_.refreshPolicy == RefreshPolicy.Full)
         .flatMap(m => m.sourceTables.map(t => t -> metaName(m.name)))
         .groupBy(_._1)
         .map { case (t, pairs) => t -> pairs.map(_._2) }
-      propagation.pruneConsumed(spark, viewsByTable)
+      propagation.pruneConsumed(spark, viewsByTable, stagingBaselines(allMvs))
       StagingCatalog.forgetConsumed(
         spark,
         viewNameStr,
@@ -15303,7 +15333,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     )
 
     val warehouse       = spark.conf.get("spark.sql.warehouse.dir").stripSuffix("/")
-    val safeMvName      = metaName(meta.name).replace(".", "_").replace(" ", "_")
+    val safeMvName      = viewDeltaNamespace(meta.name)
     val viewDeltaNsPath = new Path(s"$warehouse/_ivm/view_deltas/$safeMvName")
     try {
       val vdFs             = viewDeltaNsPath.getFileSystem(spark.sessionState.newHadoopConf())

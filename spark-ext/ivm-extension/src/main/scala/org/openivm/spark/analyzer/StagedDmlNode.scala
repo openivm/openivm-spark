@@ -9,6 +9,7 @@ import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.types.{StructField, StructType}
+import org.openivm.spark.commands.RefreshMutex
 import org.openivm.spark.common.{StagingCatalog, StagingDelta}
 import org.openivm.spark.common.rocksdb.OpenIvmStateBarrier
 import org.openivm.spark.insights.{OpenIvmInsightJson, OpenIvmInsightsBroker, OpenIvmInsightsContract}
@@ -59,6 +60,9 @@ case class StagedDmlNode(
   override lazy val output: Seq[Attribute] = dml.output
 
   override def run(spark: SparkSession): Seq[Row] =
+    RefreshMutex.withLock(RefreshMutex.interceptSourceKey(baseTable))(runUnderLock(spark))
+
+  private def runUnderLock(spark: SparkSession): Seq[Row] =
     OpenIvmStateBarrier.withMutation(spark) {
       StagedDmlNode.withBaseTableMutationLock(baseTable) {
         val previousBypass = IvmDmlInterceptorRule.bypass.get()
