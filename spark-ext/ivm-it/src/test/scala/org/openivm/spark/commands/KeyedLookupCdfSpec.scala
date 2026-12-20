@@ -225,4 +225,49 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
     supports(query.replace("a.part = p.part", "a.stamp = p.part")) shouldBe false
     supports(query.replace("WHERE t.uid > 0", "WHERE s.stamp > 0")) shouldBe false
   }
+
+  it("keeps latest winners and partitions whose strings are not valid UTF-8") {
+    val view = "latest_bytes"
+    sql("CREATE TABLE stamped (part STRING, stamp STRING, id INT) USING DELTA")
+    sql("INSERT INTO stamped VALUES ('p', 'a', 1)")
+    val query = """WITH p AS (SELECT max(part) AS part FROM default.stamped),
+      | s AS (SELECT a.part, max(a.stamp) AS stamp FROM default.stamped a
+      | JOIN p ON a.part = p.part GROUP BY a.part)
+      | SELECT DISTINCT t.id, hex(t.part) AS part, hex(t.stamp) AS stamp
+      | FROM default.stamped t JOIN s ON t.part = s.part AND t.stamp = s.stamp
+      | WHERE t.id > 0""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $query")
+    def check(dml: String): Unit = {
+      sql(dml)
+      refreshMv(view)
+      assertMvCorrect(view, query)
+    }
+    check("INSERT INTO stamped VALUES ('p', CAST(X'80' AS STRING), 2)")
+    check("INSERT INTO stamped VALUES ('p', CAST(X'80' AS STRING), 3), ('p', CAST(X'81' AS STRING), 4)")
+    check("INSERT INTO stamped VALUES (CAST(X'FF' AS STRING), CAST(X'C0' AS STRING), 5)")
+    check("INSERT INTO stamped VALUES (CAST(X'FF' AS STRING), CAST(X'C0' AS STRING), 6)")
+    check("DELETE FROM stamped WHERE id >= 5")
+    checkProfile(view, "latest_distinct_snapshot", 5)
+
+    // Integer keys still need the other strings in the change batch byte for byte.
+    val notes = "latest_notes"
+    val noteQuery = """WITH p AS (SELECT max(part) AS part FROM default.noted),
+      | s AS (SELECT a.part, max(a.stamp) AS stamp FROM default.noted a
+      | JOIN p ON a.part = p.part GROUP BY a.part)
+      | SELECT DISTINCT hex(t.note) AS note
+      | FROM default.noted t JOIN s ON t.part = s.part AND t.stamp = s.stamp
+      | WHERE t.part > 0""".stripMargin
+    sql("CREATE TABLE noted (part INT, stamp INT, note STRING) USING DELTA")
+    sql("INSERT INTO noted VALUES (1, 1, 'a')")
+    sql(s"CREATE MATERIALIZED VIEW $notes REFRESH POLICY INCREMENTAL STRICT AS $noteQuery")
+    Seq(
+      "INSERT INTO noted VALUES (1, 1, CAST(X'80' AS STRING))",
+      "INSERT INTO noted VALUES (1, 1, CAST(X'81' AS STRING)), (1, 1, CAST(X'80' AS STRING))"
+    ).foreach { dml =>
+      sql(dml)
+      refreshMv(notes)
+      assertMvCorrect(notes, noteQuery)
+    }
+    checkProfile(notes, "latest_distinct_snapshot", 2)
+  }
 }
