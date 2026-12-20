@@ -6836,6 +6836,16 @@ case class RefreshMaterializedViewCommand(
         val active  = changeBatches.iterator.map(_.baseTable).toSet
         val peers   = meta.sourceTables.distinct.filterNot(active)
         val offsets = CdfWatermarkCatalog.getAll(spark, viewNameStr, peers)
+        def preservesCut(log: DeltaLog, id: String, batch: CdfChangeBatch): Boolean =
+          try unchangedCdfInterval(spark, log, id, batch)
+          catch {
+            case _: CdfCreateSnapshots.UnverifiedHistory if !publishing => false
+            case error: org.apache.spark.SparkThrowable
+                if !publishing && SparkCommandCompat
+                  .errorCondition(error)
+                  .exists(CdfChangeAvailability.isMissingDeltaHistory) =>
+              false
+          }
         def verified(source: String): Boolean =
           watermarksBySource.get(source).exists { saved =>
             val offset  = offsets.getOrElse(source, saved)
@@ -6848,12 +6858,7 @@ case class RefreshMaterializedViewCommand(
                 head.version >= through &&
                 CdfCreateSnapshots
                   .trackedAtCreate(meta.properties, source, log.dataPath.toString, head.metadata.id, saved) &&
-                (through == saved || unchangedCdfInterval(
-                  spark,
-                  log,
-                  head.metadata.id,
-                  CdfChangeBatch(source, saved, through)
-                ))
+                (through == saved || preservesCut(log, head.metadata.id, CdfChangeBatch(source, saved, through)))
               }
           }
         peers.find(source => !verified(source)) match {
@@ -6867,8 +6872,10 @@ case class RefreshMaterializedViewCommand(
       // On a non-empty refresh a peer repair is optional. Its identity may have
       // changed at the finalization gate, even when its version number did not.
       def repairQuietCursors(): Unit =
-        if (quietCdfRepair.nonEmpty)
-          CdfWatermarkCatalog.putAll(spark, viewNameStr, checkedQuietRepairs(publishing = false))
+        if (quietCdfRepair.nonEmpty) {
+          val repairs = checkedQuietRepairs(publishing = false)
+          if (repairs.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, repairs)
+        }
 
       def finalizeNoPending(): Unit = {
         enforcePinnedSourceIdentityGate(meta)

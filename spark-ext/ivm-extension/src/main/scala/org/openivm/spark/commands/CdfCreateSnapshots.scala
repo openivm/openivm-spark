@@ -221,6 +221,8 @@ private[spark] object CdfCreateSnapshots {
     }
   }
 
+  private[commands] final class UnverifiedHistory(reason: String) extends IllegalArgumentException(reason)
+
   // CDF can resolve its columns against a later schema. Endpoint schemas
   // alone cannot prove there was no intervening rename or column remap.
   // Only the contiguous maintenance prefix is interchangeable with the
@@ -233,16 +235,19 @@ private[spark] object CdfCreateSnapshots {
       allowMaintenance: Boolean = false
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
+    def verify(condition: Boolean, reason: => String): Unit =
+      if (!condition) throw new UnverifiedHistory(reason)
     val base = log.getSnapshotAt(start)
-    require(base.version == start && base.metadata.id == id && start <= end)
+    verify(base.version == start && base.metadata.id == id && start <= end, s"Invalid Delta baseline at version $start")
     var equivalent = start
     if (end > start) {
       val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
       for (v <- start + 1L to end) {
+        verify(commits.hasNext, s"Missing Delta version $v")
         val (observed, actions) = commits.next()
-        require(observed == v, s"Expected Delta version $v, found $observed")
+        verify(observed == v, s"Expected Delta version $v, found $observed")
         val maintenance = allowMaintenance && DeltaSourceChanges.preservesSnapshot(base.metadata, actions)
-        require(
+        verify(
           maintenance || !actions.exists {
             case _: Metadata | _: Protocol => true
             case _                         => false

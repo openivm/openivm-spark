@@ -42,7 +42,10 @@ receipts keep their original versions and require those files.
 
 An ahead cursor alone cannot certify a newer input version. A quiet
 promotion must prove that the intervening source history preserved the
-rows. A replaced peer does not inherit the old input's cursor. Ordinary
+rows. After a batch commits, repairing a lagging cursor on another input
+is optional. If the history of a quiet input cannot be verified, the
+refresh keeps its success receipt and leaves the lagging cursor alone.
+A replaced peer does not inherit the old input's cursor. Ordinary
 `REFRESH` can retain its existing version without repairing cursors when
 legacy identity records are absent or a clocked no-op verified a benign
 target property update. Guarded refresh still requires the physical ID.
