@@ -1,8 +1,10 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.DataFrame
+import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Count, Sum}
+import org.apache.spark.sql.catalyst.optimizer.{CollapseProject, PushProjectionThroughUnion}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Join,
@@ -46,25 +48,62 @@ private[commands] final case class OrdinalSuffix(
     )
   }
 
+  private def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
+    val sort     = order.map(k => col(quote(k)).asc_nulls_first)
+    val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
+    val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
+    suffix.withColumn(
+      rank,
+      (row_number()
+        .over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType).cast(changed.schema(rank).dataType)
+    )
+  }
+
+  def suffix(
+      keys: DataFrame,
+      rows: DataFrame,
+      previous: => DataFrame,
+      scope: => Option[String] = None,
+      repairGroups: Option[String => DataFrame] = None
+  ): Option[(DataFrame, DataFrame, Long)] = {
+    require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
+    // The earliest changed leading key bounds the untouched prefix,
+    // including when the affected cells have a composite key. A clock
+    // tick may also change the labels in the prefix.
+    // Keep binary-collated strings byte-exact on both sides of the comparison.
+    // A JVM String round-trip can change invalid UTF-8 bytes and move the boundary.
+    val key     = col(quote(order.head))
+    val leading = if (rows.schema(order.head).dataType == StringType) key.cast(BinaryType) else key
+    val prefix = if (clock.isEmpty && keys.columns.contains(order.head)) {
+      keys.orderBy(key.asc_nulls_first).select(leading).take(1).headOption.map(first => Option(first.get(0)))
+    } else Some(None)
+    prefix.map { first =>
+      val old    = if (hasConstant) previous.where(col(quote(rank)) > 0) else previous
+      val before = first.fold(lit(false))(v => key.isNull || leading < lit(v))
+      val offset = if (first.isEmpty) 0L else old.where(before).count()
+      val tail   = old.where(!before)
+      // A hash collision can widen the suffix repair, but cannot pull a row
+      // out of the untouched prefix. A scoped aggregate must be widened too.
+      val updated = scope match {
+        case Some(filter) =>
+          val saved   = tail.where(s"NOT coalesce(($filter), false)")
+          val current = repairGroups.fold(rows)(_(filter))
+          numbered(saved, current.where(!before).where(filter), offset)
+        case None =>
+          val saved = UnionRepairKeys.restrict(tail, keys, exclude = true)
+          numbered(saved, UnionRepairKeys.restrict(rows, keys), offset)
+      }
+      (tail, updated, offset)
+    }
+  }
+
   def write(
       input: ClockedCdf.Inputs,
       keys: DataFrame,
       rows: DataFrame,
       repairGroups: Option[String => DataFrame] = None
   ): Unit = {
-    val sort = order.map(k => col(quote(k)).asc_nulls_first)
-    val key  = col(quote(order.head))
     require(keys.columns.nonEmpty && keys.columns.forall(order.contains))
-    def numbered(saved: DataFrame, changed: DataFrame, offset: Long): DataFrame = {
-      val combined = clock.fold(saved)(_.update(saved)).unionByName(changed)
-      val suffix   = if (clock.isEmpty) CompactCdfWrite.forRankedSuffix(combined) else combined
-      suffix.withColumn(
-        rank,
-        (row_number()
-          .over(Ordered.orderBy(sort: _*)) + lit(offset)).cast(IntegerType).cast(rows.schema(rank).dataType)
-      )
-    }
-
     // Clock labels can change even in the prefix. Use the same filter to
     // remove and recompute whole groups, so hash collisions only add work.
     // Avoid joining both the old rows and the new query to the key relation.
@@ -86,43 +125,21 @@ private[commands] final case class OrdinalSuffix(
       else keys
     probe.persist()
     try {
-      // The earliest changed leading key bounds the untouched prefix,
-      // including when the affected cells have a composite key. A clock
-      // tick may also change the labels in the prefix.
-      // Keep binary-collated strings byte-exact on both sides of the comparison.
-      // A JVM String round-trip can change invalid UTF-8 bytes and move the boundary.
-      val leading = if (rows.schema(order.head).dataType == StringType) key.cast(BinaryType) else key
-      val prefix = if (clock.isEmpty && keys.columns.contains(order.head)) {
-        probe.orderBy(sort.head).select(leading).take(1).headOption.map(first => Option(first.get(0)))
-      } else Some(None)
-      prefix.foreach { first =>
-        val prior  = StatementClockProjection.previousRows(input.spark, input.meta)
-        val local  = input.spark.sparkContext.isLocal && (clock.isEmpty || repairGroups.nonEmpty)
-        val target = if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
-        val old    = if (hasConstant) target.where(col(quote(rank)) > 0) else target
-        val before = first.fold(lit(false))(v => key.isNull || leading < lit(v))
-        val offset = if (first.isEmpty) 0L else old.where(before).count()
-        // A hash collision can widen the suffix repair, but cannot pull a row
-        // out of the untouched prefix. A scoped aggregate must be widened too.
-        // A lookup may determine only part of the order. Recompute the
-        // whole bucket on that subset. Project the cached distinct result
-        // so predicate generation does not re-read the lookup join.
-        val scope =
-          if (local) input.keyPredicate(probe.select(probe.columns.toSeq.map(k => col(quote(k))): _*)) else None
-        val updated = scope match {
-          case Some(filter) =>
-            val saved   = old.where(!before).where(s"NOT coalesce(($filter), false)")
-            val current = repairGroups.fold(rows)(_(filter))
-            numbered(saved, current.where(!before).where(filter), offset)
-          case None =>
-            val saved = UnionRepairKeys.restrict(old.where(!before), probe, exclude = true)
-            numbered(saved, UnionRepairKeys.restrict(rows, probe), offset)
-        }
+      val local = input.spark.sparkContext.isLocal && (clock.isEmpty || repairGroups.nonEmpty)
+      def target = {
+        val prior = StatementClockProjection.previousRows(input.spark, input.meta)
+        if (local) LockedDeltaScan.pinned(prior, input.meta.lastVersion) else prior
+      }
+      // Project the cached distinct result so predicate generation does not
+      // re-read the lookup join.
+      def scope =
+        if (local) input.keyPredicate(probe.select(probe.columns.toSeq.map(k => col(quote(k))): _*)) else None
+      suffix(probe, rows, target, scope, repairGroups).foreach { case (_, updated, offset) =>
         // A global ROW_NUMBER already has a single writer. For a small
         // pinned target, carry the prefix without publishing it as changes.
-        val suffix = s"${quote(rank)} > $offset"
-        if (!CompactCdfWrite.trySlice(updated, input.meta, suffix, singleWriter = true))
-          publish(updated, input, suffix)
+        val filter = s"${quote(rank)} > $offset"
+        if (!CompactCdfWrite.trySlice(updated, input.meta, filter, singleWriter = true))
+          publish(updated, input, filter)
       }
     } finally probe.unpersist()
   }
@@ -134,7 +151,8 @@ private[commands] object OrdinalSuffix {
   def analyze(
       root: LogicalPlan,
       clock: Option[RetainedClock] = None,
-      composite: Boolean = false
+      composite: Boolean = false,
+      scopedInputs: Boolean = false
   ): Option[OrdinalSuffix] = scala.util.Try {
     // A UNION ALL may append a fixed dimension member. Its rank must be
     // disjoint from ROW_NUMBER, even if its order key also occurs in the data.
@@ -148,7 +166,19 @@ private[commands] object OrdinalSuffix {
       case _: Literal => true
       case _          => false
     }
-    val (branch, extra) = root match {
+    // The physical CREATE query can rename the UNION and widen its rank.
+    // Expose the member without folding any clock or session expression.
+    val projected =
+      if (
+        scopedInputs && root.exists(_.isInstanceOf[Union]) && root.exists {
+          case w: Window => w.partitionSpec.isEmpty
+          case _         => false
+        }
+      ) {
+        val flat = CollapseProject(EliminateSubqueryAliases(root))
+        CollapseProject(PushProjectionThroughUnion(flat))
+      } else root
+    val (branch, extra) = projected match {
       case Union(Seq(q, Project(cols, _: OneRowRelation)), false, false)
           if clock.isEmpty && composite && cols.forall(fixed) =>
         q -> Some(cols)
@@ -241,7 +271,7 @@ private[commands] object OrdinalSuffix {
     // A streak may be formed by a partitioned ROW_NUMBER followed by a
     // count. The repair key must cover whole partitions at both stages.
     val nested = win.child.collect { case w: Window => w }
-    require(clock.nonEmpty || plainProjection || nested.isEmpty || (composite && nested.forall { w =>
+    require(scopedInputs || clock.nonEmpty || plainProjection || nested.isEmpty || (composite && nested.forall { w =>
       w.partitionSpec.nonEmpty && w.windowExpressions.forall {
         case Alias(WindowExpression(_: RowNumber, _), _) => true
         case Alias(WindowExpression(a: AggregateExpression, _), _) =>

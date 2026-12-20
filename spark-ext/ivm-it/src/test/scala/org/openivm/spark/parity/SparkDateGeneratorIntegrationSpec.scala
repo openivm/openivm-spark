@@ -2,7 +2,7 @@ package org.openivm.spark.parity
 
 import org.apache.logging.log4j.{Level, LogManager}
 import org.apache.logging.log4j.core.config.Configurator
-import org.openivm.spark.common.{FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, InterceptMode, IvmParityMode, IvmParitySpecBase}
 
 abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-generator") {
@@ -224,10 +224,12 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
       sql(s"CREATE TABLE $source (k INT, ts TIMESTAMP) USING DELTA")
       sql(s"CREATE TABLE $peer (k INT, ts TIMESTAMP, v INT, removed BOOLEAN) USING DELTA")
       sql(s"""INSERT INTO $source VALUES (1, TIMESTAMP '2024-01-01 09:00:00'),
-        |(1, TIMESTAMP '2024-01-04 10:00:00'), (2, TIMESTAMP '2024-01-04 10:00:00')""".stripMargin)
+        |(1, TIMESTAMP '2024-01-04 10:00:00'), (2, TIMESTAMP '2024-01-04 10:00:00'),
+        |(9, TIMESTAMP '2024-01-04 10:00:00')""".stripMargin)
       sql(s"""INSERT INTO $peer VALUES (1, TIMESTAMP '2024-01-01 09:00:00', 10, false),
         |(1, TIMESTAMP '2024-01-02 12:00:00', 20, true),
-        |(1, TIMESTAMP '2024-01-04 15:00:00', 30, false)""".stripMargin)
+        |(1, TIMESTAMP '2024-01-04 15:00:00', 30, false),
+        |(9, TIMESTAMP '2024-01-04 12:00:00', 90, false)""".stripMargin)
       val pick =
         if (kind == "grouped") "SELECT k, d, MAX(v) AS v FROM peer_rows GROUP BY k, d"
         else """SELECT k, d, v FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k, d ORDER BY ts DESC, v DESC) AS rn
@@ -250,7 +252,11 @@ abstract class SparkDateGeneratorScenarios extends IvmParitySpecBase("date-gener
         |(1, TIMESTAMP '2024-01-05 13:15:00', 50, true)""".stripMargin)
       RefreshProfileCatalog.removeAll(spark)
       refreshMv(mv)
-      RefreshProfileCatalog.scanAll(spark).map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+      val steps = RefreshProfileCatalog.scanAll(spark)
+      steps.map(_.detail).mkString("\n") should include("outcome=incremental_executed")
+      if (changeFeedMode == ChangeFeedMode.Cdf)
+        steps.filter(_.stepName == "window_execution_scope").map(_.detail) shouldBe
+          Seq("scope=affected_partitions;changed_keys=2;selected_rows=6")
       assertMvCorrect(mv, query)
     }
   }
