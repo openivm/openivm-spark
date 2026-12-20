@@ -723,6 +723,33 @@ object SparkRefreshRewriter {
     }
   }
 
+  /** Only fold a delete on this target and a positional identity insert into its backing path.
+    * Keep the native row query, including the collected input snapshots and the final key restriction.
+    */
+  private[spark] def nativeLeftJoinRows(
+      statements: Seq[String],
+      viewDeltaPath: String,
+      target: TableIdentifier,
+      location: String,
+      columns: Seq[String],
+      preservedSnapshots: Set[String]
+  ): Option[String] = {
+    val names  = columns.map(quoteColumnName)
+    val values = names.map(c => s"d.$c").mkString(", ")
+    val header = s"MERGE INTO delta.${quoteColumnName(location)} AS v\nUSING ("
+    val action = s"AS d\nON false\nWHEN NOT MATCHED THEN INSERT (${names.mkString(", ")}) VALUES ($values)"
+    for {
+      source <- leftJoinRepairSource(statements, viewDeltaPath)
+      left   <- source.lineage if preservedSnapshots(left.relation)
+      if stripExecutionMarker(statements(1)).startsWith(s"MERGE INTO ${backtickMvName(target)} AS v\nUSING (")
+      insert = stripExecutionMarker(statements(2))
+      if insert.startsWith(header)
+      close = findMatchingCloseParen(insert, header.length - 1)
+      if close >= 0 && insert.substring(close + 1).trim == action
+      current <- source.scopedBy(left.column, "openivm_left_key")
+    } yield current
+  }
+
   private val NativeRefreshStageName   = "openivm_(?:affected|current|recompute)___openivm_mv_[0-9a-f_]+"
   private val NativeRefreshStageRef    = s"(?:`?memory`?\\.`?main`?\\.)?`?($NativeRefreshStageName)`?"
   private val NativeRefreshStageCreate = s"(?is)^\\s*CREATE\\s+TABLE\\s+$NativeRefreshStageRef\\s+AS\\s+(.+)$$".r

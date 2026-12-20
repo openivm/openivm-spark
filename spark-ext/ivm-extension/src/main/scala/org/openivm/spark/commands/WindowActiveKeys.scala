@@ -917,7 +917,17 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
   }
 
-  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame, clock: Option[(String, Long)] = None): Unit = {
+  def replaceKeys(target: String, keys: DataFrame, rows: DataFrame, clock: Option[(String, Long)] = None): Unit =
+    withKeyedReplace(target, keys, rows, clock) { merge =>
+      rows.sparkSession.sql(merge).collect()
+    }
+
+  def withKeyedReplace(
+      target: String,
+      keys: DataFrame,
+      rows: DataFrame,
+      clock: Option[(String, Long)] = None
+  )(execute: String => Unit): Unit = {
     val spark    = rows.sparkSession
     val suffix   = java.util.UUID.randomUUID().toString.replace("-", "_")
     val affected = s"openivm_keys_$suffix"
@@ -944,7 +954,7 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
           Map("spark.databricks.delta.merge.deletionVectors.persistent" -> "false")
         else Map.empty[String, String]
       MvCommandHelper.withSessionConf(spark, overrides) {
-        spark.sql(merge).collect()
+        execute(merge)
       }
     } finally {
       spark.catalog.dropTempView(current)

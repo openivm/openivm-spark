@@ -35,6 +35,40 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
     ) shouldBe None
   }
 
+  it("checks both targets, snapshot binding and insert mapping before folding a left-join replacement") {
+    val path   = "/delta/probe"
+    val pin    = "`openivm_source_snapshot_orders`"
+    val create = s"CREATE OR REPLACE TABLE delta.`$path` USING DELTA AS SELECT * FROM changes"
+    val keys   = s"WITH openivm_affected AS (SELECT DISTINCT openivm_left_key FROM delta.`$path`)"
+    val delete = s"""MERGE INTO `target` AS v
+                    |USING ($keys SELECT * FROM openivm_affected) AS d
+                    |ON d.openivm_left_key <=> v.openivm_left_key WHEN MATCHED THEN DELETE""".stripMargin
+    val rows = s"""SELECT * FROM (SELECT openivm_lj_src.id, openivm_lj_src.k AS openivm_left_key
+                  |FROM $pin openivm_lj_src INNER JOIN openivm_affected openivm_lj_aff ON
+                  |openivm_lj_src.k <=> openivm_lj_aff.openivm_left_key) openivm_lj
+                  |WHERE EXISTS (SELECT 1 FROM openivm_affected _d
+                  |WHERE _d.openivm_left_key <=> openivm_lj.openivm_left_key)""".stripMargin
+    val mapping = "(`id`, `openivm_left_key`) VALUES (d.`id`, d.`openivm_left_key`)"
+    val insert = s"""MERGE INTO delta.`/delta/mv` AS v
+                    |USING ($keys $rows) AS d
+                    |ON false
+                    |WHEN NOT MATCHED THEN INSERT $mapping""".stripMargin
+    def fold(d: String, i: String) = SparkRefreshRewriter.nativeLeftJoinRows(
+      Seq(create, d, i),
+      path,
+      TableIdentifier("target"),
+      "/delta/mv",
+      Seq("id", "openivm_left_key"),
+      Set(pin)
+    )
+    fold(delete, insert) shouldBe Some(rows)
+    fold(delete.replace("`target`", "`other`"), insert) shouldBe None
+    fold(delete, insert.replace("/delta/mv", "/delta/other")) shouldBe None
+    fold(delete, insert.replace(pin, "orders")) shouldBe None
+    fold(delete, insert.replace("d.`id`", "d.`openivm_left_key`")) shouldBe None
+    fold(delete, insert.replace("FROM openivm_affected _d", "FROM other _d")) shouldBe None
+  }
+
   it("encodes target string keys as exact binary literals and refuses invalid UTF-8") {
     for (key <- Seq("", "quote'key", "back\\slash\\n", "München☃")) {
       val bytes   = key.getBytes(java.nio.charset.StandardCharsets.UTF_8)

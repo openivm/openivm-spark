@@ -8798,16 +8798,15 @@ case class RefreshMaterializedViewCommand(
           meta.sourceTables.contains(batch.baseTable) && nullableInputs.get(batch.baseTable).forall(_ == 1)
         })
       lazy val strictLookup = requireCommittedCut && batchTouchesOuterNullableSource && !leftJoinKeysEnabled
+      lazy val completeSignedCut = cdfAppendAllowed && !filteredBackingCascade && wrapperResets.isEmpty &&
+        !staticSettingsChanged && !spark.sessionState.conf.ignoreMissingFiles &&
+        !spark.sessionState.conf.ignoreCorruptFiles && !replaceBatch && meta.lastVersion >= 0L &&
+        changedInputs.nonEmpty && changedInputs.size == changeBatches.size &&
+        cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable))
 
       def applyScopedKeys(target: String, feeds: Map[String, DataFrame], strategy: Option[String] = None): Seq[Row] = {
         val kind = WindowPartitionKeys.kind(meta.refreshType)
-        if (
-          !cdfAppendAllowed || filteredBackingCascade || wrapperResets.nonEmpty || staticSettingsChanged ||
-          spark.sessionState.conf.ignoreMissingFiles || spark.sessionState.conf.ignoreCorruptFiles ||
-          replaceBatch || meta.lastVersion < 0L || changedInputs.isEmpty || changedInputs.size != changeBatches.size ||
-          feeds.keySet != changedInputs.keySet ||
-          !cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable))
-        ) {
+        if (!completeSignedCut || feeds.keySet != changedInputs.keySet) {
           emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
           throw new IllegalStateException(s"INCREMENTAL STRICT requires a complete signed $kind input cut")
         }
@@ -10025,15 +10024,9 @@ case class RefreshMaterializedViewCommand(
               path == viewDeltaPath || rewritten.aggregateInputPath.contains(path) || recomputeSnapshotPaths.contains(
                 path
               )
-            val bareNullProjection = "(?i)(?:\\bSELECT\\s+|,\\s*)NULL\\s*(?=,|AS\\b|FROM\\b)".r
-            lazy val targetStageTypes = spark
-              .table(sqlIdent(mergeTargetId))
-              .schema
-              .fields
-              .map { field =>
-                field.name -> field.dataType
-              }
-              .toMap
+            val bareNullProjection     = "(?i)(?:\\bSELECT\\s+|,\\s*)NULL\\s*(?=,|AS\\b|FROM\\b)".r
+            lazy val targetStageSchema = spark.table(sqlIdent(mergeTargetId)).schema
+            lazy val targetStageTypes  = targetStageSchema.fields.map(field => field.name -> field.dataType).toMap
             // A scalar aggregate can leave derived outputs blank in its raw stage. The
             // signed old/new rows appended later carry the backing table's actual types.
             def typeScalarDeltaStage(sql: String): Option[String] = {
@@ -10784,6 +10777,8 @@ case class RefreshMaterializedViewCommand(
                 else None
 
               val fusedView = fusedScratch.map(_.viewName)
+              lazy val projectionDeltaRef =
+                fusedView.fold(s"delta.${quoteCol(viewDeltaPath)}")(StagingDeltaView.CachedViewDeltaRef.sqlRef)
               lazy val hasNonAppendRowsHere =
                 fusedScratch.fold(hasNonAppendSimpleProjectionRows(spark, viewDeltaPath))(_.hasNonAppendRows)
 
@@ -10816,10 +10811,6 @@ case class RefreshMaterializedViewCommand(
                 ) None
                 else
                   try {
-                    val src = fusedView match {
-                      case Some(view) => StagingDeltaView.CachedViewDeltaRef.sqlRef(view)
-                      case None       => s"delta.`${viewDeltaPath.replace("`", "``")}`"
-                    }
                     val deltaRows =
                       fusedView match {
                         case Some(view) => spark.table(s"global_temp.$view")
@@ -10842,7 +10833,7 @@ case class RefreshMaterializedViewCommand(
                       val marker  = if (reusePositiveBag) "/* openivm_positive_projection */ " else ""
                       Some(
                         s"""|INSERT INTO ${sqlIdent(mergeTargetId)} ($colList)
-                        |SELECT $hint$marker$colList FROM $src
+                        |SELECT $hint$marker$colList FROM $projectionDeltaRef
                         |LATERAL VIEW EXPLODE(SEQUENCE(CAST(1 AS BIGINT), CAST(`openivm_multiplicity` AS BIGINT)))
                         |  _ivm_lv AS _ivm_i
                         |WHERE `openivm_multiplicity` > 0""".stripMargin
@@ -10860,6 +10851,41 @@ case class RefreshMaterializedViewCommand(
                 withPlanTimeBroadcastDisabled {
                   executeSqlAt(insertOnlyInsertSql.get, 1)
                 }
+              } else if (
+                requireCommittedCut && !batchTouchesOuterNullableSource && !bagProjection &&
+                rewritten.statements.size > 2 && targetStageTypes.contains("openivm_left_key")
+              ) {
+                if (!completeSignedCut || currentRelations.keySet != meta.sourceTables.toSet)
+                  throw new IllegalStateException("INCREMENTAL STRICT requires a complete signed left_join input cut")
+                val current = SparkRefreshRewriter
+                  .nativeLeftJoinRows(
+                    rewritten.statements,
+                    viewDeltaPath,
+                    mergeTargetId,
+                    meta.location,
+                    targetStageSchema.fieldNames.toSeq,
+                    (currentRelations -- nullableInputs.keySet).values.toSet
+                  )
+                  .getOrElse(
+                    throw new IllegalStateException("Cannot prove an atomic preserved-side LEFT JOIN replacement")
+                  )
+                // Retain the native net probe: raw source keys also include changes that cancelled.
+                val affected = s"SELECT DISTINCT openivm_left_key FROM $projectionDeltaRef"
+                withPlanTimeBroadcastDisabled {
+                  val keys = spark.sql(affected)
+                  val rows = spark.sql(s"WITH openivm_affected AS ($affected) $current")
+                  require(
+                    keys.schema("openivm_left_key").dataType == targetStageTypes("openivm_left_key") &&
+                      rows.schema.fields.map(f => f.name -> f.dataType).toMap == targetStageTypes,
+                    "LEFT JOIN replacement columns do not match the target"
+                  )
+                  WindowActiveKeys.withKeyedReplace(sqlIdent(mergeTargetId), keys, rows) { merge =>
+                    executeSqlAt(merge, 1)
+                  }
+                }
+                logSkippedStmt(2, "left_join_atomic_insert_skipped")
+                cascadeProducedChanges = false
+                profile.appendStep("left_join_keyed_replace", "scope=preserved;cascade=cdf", 0L)
               } else {
                 var atomicApplyInsertIdx = Option.empty[Int]
                 rewritten.statements.tail.zipWithIndex.foreach { case (stmt, idx) =>

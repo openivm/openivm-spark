@@ -92,6 +92,14 @@ scope even with `spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
+When only the preserved side changes, a STRICT CDF projection that needs
+native left-key replacement removes and reinserts the affected groups in
+one Delta `MERGE`. Readers and CDF consumers see both signs at the same
+target version. Spark rejects a replacement it cannot verify before changing
+the target or cursors. Replacement rows use the collected source snapshots;
+a later append waits for the next refresh and still uses the insert-only
+path. Catalog publication remains separate from the Delta write.
+
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
 this for every commit up to a newer snapshot, refresh can read that
