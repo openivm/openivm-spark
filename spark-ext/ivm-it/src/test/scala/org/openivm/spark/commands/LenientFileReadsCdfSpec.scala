@@ -316,4 +316,40 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       mvDataVersion(lenient.name) shouldBe before
     } finally Seq(Corrupt, Missing).foreach(spark.conf.unset)
   }
+
+  it("records target maintenance under lenient reads only when no quiet cursor needs repair") {
+    val src  = "lfr_maintenance_src"
+    val view = View("lfr_maintenance", "INCREMENTAL STRICT", s"SELECT k, v FROM $src")
+    sql(s"CREATE TABLE $src (k INT, v BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1, 10)")
+    view.create()
+    val source        = meta(view.name).sourceTables.head
+    def cursor        = CdfWatermarkCatalog.get(spark, view.name, source)
+    def quiet(): Unit = attempt(view.refresh) shouldBe ((None, Some("no_pending_deltas")))
+
+    Seq(false, true).foreach { lagging =>
+      sql(s"INSERT INTO $src VALUES (2, 20)")
+      refreshMv(view.name)
+      val before = meta(view.name)
+      val head   = DeltaTableVersion.requireLatest(spark, src)
+      before.changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(head)
+      cursor shouldBe Some(head)
+      spark.newSession().sql(s"OPTIMIZE delta.`${before.location}`").collect()
+      val compacted = mvDataVersion(view.name)
+      compacted should be > before.lastVersion
+      if (lagging) CdfWatermarkCatalog.put(spark, view.name, source, head - 1L)
+      MvCommandHelper.withSessionConf(spark, Map(Corrupt -> "true")) {
+        if (lagging) {
+          refused(view.refresh, view.policy)
+          meta(view.name) shouldBe before
+          cursor shouldBe Some(head - 1L)
+        } else quiet()
+      }
+      if (lagging) quiet()
+      meta(view.name) shouldBe before.copy(lastVersion = compacted)
+      mvDataVersion(view.name) shouldBe compacted
+      cursor shouldBe Some(head)
+      assertMvCorrect(view.name, view.expected)
+    }
+  }
 }

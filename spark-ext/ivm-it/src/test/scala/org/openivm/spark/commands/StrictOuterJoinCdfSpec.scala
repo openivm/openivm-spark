@@ -2,9 +2,11 @@ package org.openivm.spark.commands
 
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
+  ChangeWatermark,
   DeltaTableVersion,
   FeatureGate,
   MvCatalog,
+  RefreshPolicy,
   RefreshProfileCatalog,
   RefreshTypeCode
 }
@@ -14,12 +16,16 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.ProfileRefreshKey -> "true")
 
-  private val hash = "0123456789abcdef0123456789abcdef"
-  private val strict =
-    s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT"
+  private val hash   = "0123456789abcdef0123456789abcdef"
+  private val props  = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"
+  private val strict = s"$props REFRESH POLICY INCREMENTAL STRICT"
+  private val zone   = "spark.sql.session.timeZone"
 
   private def guarded(view: String) =
     sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+
+  private def metadata(view: String) =
+    MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
 
   it("retracts and restores null-extended copies on a qualified composite lookup without rewriting siblings") {
     val view = "sjo_enriched"
@@ -37,8 +43,7 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
                  |LEFT JOIN sjo_codes b ON f.k=b.k AND f.t=b.t
                  |LEFT JOIN `spark_catalog`.`default`.sjo_labels c ON f.k=c.k AND f.t=c.t""".stripMargin
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
-    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
-    meta.refreshType shouldBe RefreshTypeCode.SimpleProjection
+    metadata(view).refreshType shouldBe RefreshTypeCode.SimpleProjection
     assertMvCorrect(view, body)
 
     def changesAfter(version: Long) = spark.read
@@ -98,7 +103,7 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     sql("INSERT INTO sjo_left VALUES (1),(2)")
     val body = "SELECT f.id, r.v FROM sjo_left f LEFT JOIN `default`.`sjo_right` r ON f.id=r.id"
     sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
-    def meta  = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    def meta  = metadata(view)
     def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
     val source = meta.sourceTables.find(_.endsWith(".sjo_right")).get
     spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
@@ -119,5 +124,86 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
       intercept[IllegalStateException](guarded(view)).getMessage should include("INCREMENTAL STRICT")
       state shouldBe gap
     } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
+  }
+
+  private def autoLookup(view: String, writeZone: String): String = {
+    sql(s"CREATE TABLE ${view}_items (id INT, stamp TIMESTAMP) USING DELTA")
+    sql(s"CREATE TABLE ${view}_tags (id INT, tag STRING) USING DELTA")
+    sql(s"""INSERT INTO ${view}_items VALUES
+           |(1,TIMESTAMP '2026-01-01 12:00:00Z'),(2,TIMESTAMP '2026-01-03 00:30:00Z')""".stripMargin)
+    sql(s"INSERT INTO ${view}_tags VALUES (1,'unchanged')")
+    val body = s"""SELECT f.id, CAST(f.stamp AS DATE) AS d, r.tag FROM ${view}_items f
+                  |LEFT JOIN `default`.`${view}_tags` r ON f.id=r.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $props AS $body")
+    val initial = metadata(view)
+    initial.refreshType shouldBe RefreshTypeCode.SimpleProjection
+    initial.refreshPolicy shouldBe RefreshPolicy.Auto
+    initial.properties should contain key (WindowPartitionKeys.SettingsKey)
+    sql(s"INSERT INTO ${view}_tags VALUES (2,'late')")
+    MvCommandHelper.withSessionConf(spark, Map(zone -> writeZone)) {
+      guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(view, body)
+    }
+    body
+  }
+
+  Seq(false, true).foreach { optIn =>
+    it(s"rejects a promoted outer projection after an incompatible AUTO lookup write (key probe: $optIn)") {
+      restartSpark(extraSparkConf + (LeftJoinAffectedKeys.EnabledKey -> optIn.toString))
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+        val view = s"sjo_mixed_$optIn"
+        autoLookup(view, "America/Los_Angeles")
+        val written = metadata(view)
+        written.properties.get(WindowPartitionKeys.SettingsKey) shouldBe None
+        sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
+        sql(s"DELETE FROM ${view}_tags WHERE id=${if (optIn) 1 else 2}")
+        def cut = (
+          mvDataVersion(view),
+          metadata(view).changeWatermarks,
+          CdfWatermarkCatalog.getAll(spark, view, written.sourceTables)
+        )
+        val before = cut
+        intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include(
+          "Missing outer join SQL settings"
+        )
+        cut shouldBe before
+      }
+    }
+  }
+
+  it("records skipped outer lookup cuts without invalidating a compatible AUTO baseline before promotion") {
+    restartSpark(
+      extraSparkConf ++ Map(
+        FeatureGate.NoopFastExitEnabledKey          -> "true",
+        FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true"
+      )
+    )
+    MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+      val view    = "sjo_kept"
+      val body    = autoLookup(view, "UTC")
+      val written = metadata(view)
+      val source  = written.sourceTables.find(_.endsWith(s".${view}_tags")).get
+      def aligned(): Unit = {
+        val end = DeltaTableVersion.requireLatest(spark, source)
+        metadata(view).changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(end)
+        CdfWatermarkCatalog.get(spark, view, source) shouldBe Some(end)
+      }
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+        sql(s"INSERT INTO ${view}_tags VALUES (3,'transient')")
+        sql(s"DELETE FROM ${view}_tags WHERE id=3")
+        guarded(view).getAs[String]("outcome") shouldBe "cdf_net_zero_skip"
+        aligned()
+        sql(s"ALTER TABLE ${view}_tags SET TBLPROPERTIES ('sjo.marker'='unchanged')")
+        guarded(view).getAs[String]("outcome") shouldBe "noop_fast_exit"
+        aligned()
+      }
+      sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view $strict AS $body")
+      mvDataVersion(view) shouldBe written.lastVersion
+      sql(s"DELETE FROM ${view}_tags WHERE id=2")
+      val receipt = guarded(view)
+      receipt.getAs[String]("reason") shouldBe "left_join_affected_keys"
+      assertMvCorrect(view, body)
+    }
   }
 }

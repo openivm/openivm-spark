@@ -435,6 +435,14 @@ Before a destructive cascade, OpenIVM checks each visited parent's markers
 against the recovered graph. A valid but older snapshot can omit a child
 entirely, even when the parent record is intact.
 
+For a synchronized streaming table, first CREATE stages its definition as
+`_openivm-pending-definition-v1.json` in the new target before binding the
+Delta ID. A retry must match that exact declaration and physical generation.
+The owner marker precedes binding; a bound retry requires the original marker.
+Publishing the checkpoint manifest consumes the pending file. If creation
+stops before staging, or the evidence is missing or inconsistent, verify the
+original target and recover manually. An empty table is not proof of ownership.
+
 Before a streaming DROP or a materialized DROP with streaming dependents,
 OpenIVM synchronously publishes the dependency graph. It removes each
 child's exact parent markers before retiring the local edges. A retry can
@@ -459,6 +467,11 @@ table ID for the replacement. Its sibling file stays beside the old path;
 the warehouse index points back to it. A surviving copy can resume the same
 operation. Conflicting copies, an unverified path or a changed dependency
 generation stop recovery rather than authorizing cleanup.
+
+With state synchronization, a replacement stages its definition separately,
+bound to this reset. The journal alone cannot authorize binding a copied
+Delta table. A staged replacement is not evidence of a first CREATE, and a
+first-CREATE definition cannot stand in for a replacement.
 
 While the journal is pending, do not create new dependents. CREATE checks
 resolved streaming sources under the lifecycle locks, including Delta aliases

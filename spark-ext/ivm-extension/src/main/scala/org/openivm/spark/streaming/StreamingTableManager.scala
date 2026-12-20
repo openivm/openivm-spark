@@ -275,6 +275,14 @@ object StreamingTableManager {
           )
         } else {
           inputs.foreach(_.verifyUnderLock(spark, interrupted))
+          val knownPath = interrupted.map(_.dataPath).orElse(plannedPath)
+          val recovery = StreamingTableMetadata.pendingResetIntent(spark, identity, knownPath).map { intent =>
+            if (!rebuildAdmission.contains(intent.descendants))
+              StreamingTableErrors.invalid("Reset dependencies changed during CREATE admission")
+            intent
+          }
+          if (recovery.isEmpty)
+            interrupted.foreach(StreamingTableMetadata.verifyFirstCreation(spark, _, definition))
           interrupted.foreach(StreamingCheckpointProgress.verify(spark, _))
           if (plannedPath.isEmpty)
             StreamingTableErrors.invalid(
@@ -286,12 +294,6 @@ object StreamingTableManager {
               .orElse(StreamingTableMetadata.plannedTargetPath(spark, spec.name, spec.location))
               .getOrElse(StreamingTableErrors.invalid("Cannot verify the streaming checkpoint path"))
             approved.verifyTarget(spark, StreamingTableMetadata.canonicalIdentity(spark, spec.name), current)
-          }
-          val knownPath = interrupted.map(_.dataPath).orElse(plannedPath)
-          val recovery = StreamingTableMetadata.pendingResetIntent(spark, identity, knownPath).map { intent =>
-            if (!rebuildAdmission.contains(intent.descendants))
-              StreamingTableErrors.invalid("Reset dependencies changed during CREATE admission")
-            intent
           }
           val ready: Option[StreamingTableResetIntent] = recovery match {
             case Some(intent) =>
@@ -306,6 +308,7 @@ object StreamingTableManager {
                 StreamingTableErrors.invalid(
                   s"Reset recovery does not match the journaled replacement at '${intent.destination}'"
                 )
+              interrupted.foreach(StreamingTableMetadata.verifyStagedReplacement(spark, _, definition, intent))
               StreamingTableMetadata.validateRebuildDestination(
                 spark,
                 intent.targetPath,
@@ -432,14 +435,7 @@ object StreamingTableManager {
           }
           inputs.foreach(_.verifyAdmission(spark))
           val target =
-            try
-              StreamingTableMetadata.createOwnedTarget(
-                spark,
-                spec,
-                frame.schema,
-                interrupted,
-                ready.flatMap(_.replacementTableId)
-              )
+            try StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, definition, interrupted, ready)
             catch {
               case NonFatal(error) if interrupted.isEmpty && recovery.isEmpty && spec.location.isEmpty =>
                 try discardUncommittedCreation(spark, spec.name, identity, plannedPath.get, definition, insight)
@@ -489,7 +485,7 @@ object StreamingTableManager {
           inputs.foreach(_.verifyTarget(spark, target.identity, target.dataPath))
           DeltaInputPlan.bindTarget(expectedScope, StreamingDeltaReset.generation(target))
           inputs.foreach(_.verifyAdmission(spark))
-          val manifest = StreamingTableMetadata.writeManifest(spark, target, definition)
+          val manifest = StreamingTableMetadata.writeManifest(spark, target, definition, ready)
           publishDependencyTarget(spark, target, definition, verifiedDependencySources)
           val status =
             startNative(spark, frame, spec, runtime, target, manifest, "initializing", insight.operationId, inputs)
@@ -1467,12 +1463,8 @@ object StreamingTableManager {
       StreamingTableMetadata.updateResetIntent(spark, afterDescendants, upstreamDropped)
 
       inputs.foreach(_.verifyAdmission(spark))
-      val replacement = StreamingTableMetadata.createOwnedTarget(
-        spark,
-        spec,
-        frame.schema,
-        replacementTableId = upstreamDropped.replacementTableId
-      )
+      val replacement =
+        StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, definition, reset = Some(upstreamDropped))
       StreamingInsightEvents.action(
         spark,
         insight.operationId,
@@ -1495,7 +1487,8 @@ object StreamingTableManager {
       )
       inputs.foreach(_.verifyTarget(spark, replacement.identity, replacement.dataPath))
       inputs.foreach(_.verifyAdmission(spark))
-      val replacementManifest = StreamingTableMetadata.writeManifest(spark, replacement, definition)
+      val replacementManifest =
+        StreamingTableMetadata.writeManifest(spark, replacement, definition, Some(upstreamDropped))
       publishDependencyTarget(spark, replacement, definition)
       val status =
         startNative(

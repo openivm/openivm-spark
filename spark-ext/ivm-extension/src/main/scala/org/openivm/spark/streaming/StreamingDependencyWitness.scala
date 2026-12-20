@@ -40,6 +40,26 @@ private[spark] object StreamingDependencyWitness {
       mark(marker.getFileSystem(spark.sessionState.newHadoopConf()), marker)
     }
 
+  private[streaming] def verifyFirstCreation(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      bound: Boolean
+  ): Unit = {
+    val dir     = directory(target.dataPath)
+    val fs      = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    val entries = if (fs.exists(dir)) fs.listStatus(dir).toSeq else Seq.empty
+    val expected = entries match {
+      case Seq() => !bound
+      case Seq(marker) =>
+        marker.isFile && marker.getLen == 0L && marker.getPath.getName == owner(target.deltaTableId)
+      case _ => false
+    }
+    if (!expected)
+      StreamingTableErrors.invalid(
+        s"Cannot finish first CREATE of ${target.sqlIdentifier}: restore the original dependency markers"
+      )
+  }
+
   private def withMarkers(spark: SparkSession, target: StreamingDependencyTarget)(
       action: (FileSystem, Path, StreamingDependencySource) => Unit
   ): Unit =

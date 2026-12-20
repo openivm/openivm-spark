@@ -60,8 +60,13 @@ final class CdfChangePropagation extends ChangePropagation {
       viewName: String,
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark]
-  ): Seq[ChangeBatch] = collectChangesAt(spark, viewName, sources, persisted, Map.empty)
+  ): Seq[ChangeBatch] = {
+    val (pending, lagging) = collectChangesAt(spark, viewName, sources, persisted, Map.empty)
+    if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
+    pending
+  }
 
+  // REFRESH must verify source identities and the target before publishing any repair, even under AUTO.
   private[spark] def collectChangesAt(
       spark: SparkSession,
       viewName: String,
@@ -69,9 +74,8 @@ final class CdfChangePropagation extends ChangePropagation {
       persisted: Map[String, ChangeWatermark],
       resolved: Map[String, CdfChangePropagation.ResolvedSource],
       onRead: (String, Snapshot) => Unit = (_, _) => (),
-      requireCommittedCut: Boolean = false,
-      beforeRepair: () => Unit = () => ()
-  ): Seq[ChangeBatch] = {
+      requireCommittedCut: Boolean = false
+  ): (Seq[ChangeBatch], Map[String, Long]) = {
     val live  = CdfWatermarkCatalog.getAll(spark, viewName, sources)
     val saved = persisted.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
     // Check the whole vector before repairing a lagging entry or returning an
@@ -98,13 +102,8 @@ final class CdfChangePropagation extends ChangePropagation {
         else None
       }
     }
-    // An absent entry may be an untouched CREATE baseline. Only repair existing entries.
     val lagging = saved.filter { case (source, v) => live.get(source).exists(_ < v) }
-    if (lagging.nonEmpty) {
-      beforeRepair()
-      CdfWatermarkCatalog.putAll(spark, viewName, lagging)
-    }
-    pending
+    pending -> lagging
   }
 
   override def buildSourceDeltaViewSql(
