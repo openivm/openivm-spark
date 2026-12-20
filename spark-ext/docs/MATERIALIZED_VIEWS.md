@@ -507,10 +507,12 @@ upload leaves its staging files intact and is logged in the background.
 Set `spark.openivm.stateSync.async.enabled=false` to wait for remote publication
 and cleanup before the command returns, with upload failures failing the command.
 
-DROP publishes the catalog after removing the view and its managed dependents.
-A failed upload does not undo the local deletion. On the same driver, retry
-`DROP MATERIALIZED VIEW IF EXISTS` to publish it. If no deletion is pending,
-dropping a missing view with `IF EXISTS` does not create a snapshot.
+DROP resolves the state-sync destination before removing the view and its managed
+dependents, then publishes the catalog. A failed upload does not undo the local
+deletion. On the same driver, retry `DROP MATERIALIZED VIEW IF EXISTS` to publish
+it unless a later snapshot has already covered the deletion. After restore, if no
+deletion is pending, dropping a missing view with `IF EXISTS` neither opens the
+state-sync destination nor creates a snapshot.
 
 In async mode, `state_backup_enqueue` measures submission, replacing `state_backup`.
 `command_span` excludes the later remote upload and cleanup. The state-sync log
