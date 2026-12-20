@@ -9259,6 +9259,7 @@ case class RefreshMaterializedViewCommand(
       // from the stored ones (RecomputeDiff) instead of running its program.
       lazy val recomputeDiffEligible =
         meta.refreshType == RefreshTypeCode.SimpleProjection && meta.queryHasJoin && canBindCdf &&
+          meta.refreshPolicy != RefreshPolicy.IncrementalStrict &&
           !filteredBackingCascade && policyChange.isEmpty && propagation.requiresMvCdf &&
           !propagation.requiresDmlInterception && preparedSourceAdvance.isEmpty &&
           executionSnapshotPinsByQualified.isEmpty && layoutBatches.isEmpty && cdfRebaselineReasons.isEmpty &&
