@@ -46,21 +46,62 @@ Replacement preserves every copy in a changed output key. Its Delta feed can
 contain cancelling delete/insert pairs within that key; consumers apply the
 signed change, not a distinct set of values.
 
-Only a clock-independent, constant calendar is fixed. For a generated calendar
-with changing bounds, Spark compares the referenced endpoints or generated
-dates at both source cuts. A projected global `ROW_NUMBER` above scoped groups
+Lookup changes are traced to candidate partitions before ranking. When
+reconstructing composite keys from both source cuts, Spark includes every
+possible first-place tuple where additional matches cannot hide another key.
+Otherwise it requires an unambiguous replay, for example on the nullable
+side of a left join or when rereading a complete group whose minimum or
+maximum determines its owner. The output still uses the original ranking. A tied
+`ROW_NUMBER`, `MIN_BY` or `MAX_BY` can choose a different winner when evaluated again.
+STRICT refuses a partial repair if a tie can move a row across the repair
+boundary or give a shared lookup different values for repaired and retained
+owners. Spark compares floating-point bits even inside arrays and structs.
+Identical copies agree for comparable payloads; other payloads need a unique
+winner. Use a stable tie-breaker to resolve ambiguity.
+For a proven `ROW_NUMBER = 1`, `MIN_BY` or `MAX_BY` lookup, a unique new winner
+can supersede a conflicting tie. Spark checks each window's own ordering, not
+a preceding sort. Ties can change `LAG`, `LEAD` or a running `ROWS` sum. A
+whole-partition or `RANGE` sum consumes complete peer groups, but an
+order-dependent value such as `LAST_VALUE` can still vary within a peer group.
+
+If projecting a composite key drops an independent owner field, the remaining
+lookup can be shared. A shared grouped `SUM` or `AVG` with a floating-point
+accumulator must have at most one non-null contributor per selected group:
+merging partial sums in another order can change the result. This includes
+`AVG` of integers. The check does not apply to exact sums or to a fact
+aggregate whose entire output group is being repaired.
+
+Only a clock-independent, constant calendar is fixed. A single-row parameter
+or calendar bound must also be stable: Spark checks nested aggregates even
+when that input has no changes. For a generated calendar with changing bounds,
+Spark compares the referenced endpoints or generated dates at both source
+cuts. A projected global `ROW_NUMBER` above scoped groups
 can also shift later rows. Spark numbers that suffix using retained rows and
 the repaired groups, without reevaluating the earlier partitions.
 
 An unprovable scope fails before the target or its consumption cursors change.
+If a snapshot-pinned lookup precludes keyed repair, the rejection does not
+leave a pending pinned operation.
+
+Keyed repair checks the Spark version and a digest of the baseline `spark.sql.*`
+settings, including defaults. For example, the session time zone can change
+`CAST(ts AS DATE)`, and ANSI mode or `spark.sql.legacy.sizeOfNull` can change
+`size(NULL)`. The check is conservative: even a reader setting such as
+`spark.sql.parquet.enableVectorizedReader` can invalidate it. File and shuffle
+partition sizing can change. Restore the baseline settings before retrying.
+After a Spark version change (including a patch), or if the settings record
+is missing or cannot be reproduced, recreate the view on the new runtime.
+
 An ordinary STRICT CDF window records consumed versions in the view metadata
 even when no target write is needed. A missing or lagging secondary watermark
-uses that committed cut. An offset ahead of it fails before even a no-change
-exit, since it could skip a winning row. `AUTO`, `FULL`, and native
+uses that committed cut. A quiet refresh repairs a lagging offset only after
+checking source identities, since a recreated table can have the same version.
+An offset ahead of it fails before even a no-change exit, since it could
+skip a winning row. `AUTO`, `FULL`, and native
 delta-derived window scopes are unchanged.
 
-The same rule applies to `GROUP_RECOMPUTE` over a join without windows or
-unions. When the compiler would compare two complete results, Spark follows
+Keyed `GROUP_RECOMPUTE` over a join without windows or unions checks the same
+SQL settings and committed cut. Instead of comparing complete results, Spark follows
 signed fact and lookup changes to the old and new group keys, then restricts
 the input **before** aggregating. A lookup change can move unchanged facts
 between groups. This bounds aggregation by the affected keys, not the number
@@ -70,12 +111,35 @@ ahead of the view's committed cut is rejected even on a quiet refresh.
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
-qualified names, aliases and CTEs. The default STRICT CDF repair follows both
-change images to the preserved keys, compares the affected bags and replaces
-only changed keys. A lookup joined only on composite keys keeps its tuple
-scope even with `spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
+qualified names, aliases and CTEs. The default STRICT CDF repair checks the
+same SQL settings and committed cut, then follows both change images to the
+preserved keys and replaces only changed bags. A lookup joined only on
+composite keys keeps its tuple scope even with
+`spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
+
+**Upgrading joined CDF groups and outer projections.** Views created before
+the SQL settings record was introduced lack that record. A metadata-only or
+net-zero cut records the consumed versions without changing the stored rows
+or their settings. An `AUTO` or `INCREMENTAL` write under incompatible
+settings invalidates the record: retained and updated rows may
+use different dates for the same timestamp. Restoring the old settings cannot
+repair those rows. Without a valid record, scoped `INCREMENTAL STRICT` repair
+fails before writing the target or advancing its cursors. Restating the same
+definition and policy with `CREATE OR REPLACE` does not rebuild it.
+
+Under the intended settings, use `DROP MATERIALIZED VIEW` followed by
+`CREATE MATERIALIZED VIEW` with the original definition. If the view supports
+both policy transitions, you can instead rebuild it in place:
+
+```sql
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY FULL;
+ALTER MATERIALIZED VIEW sales_summary SET REFRESH POLICY INCREMENTAL STRICT;
+```
+
+These are explicit recomputations. The second captures the source versions
+and SQL settings for subsequent incremental refreshes.
 
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
@@ -212,9 +276,11 @@ view, so an omitted policy clause means `AUTO`. It cannot be combined with
 `IF NOT EXISTS`. If the view does not exist, it behaves exactly like `CREATE`.
 
 If the view exists with the same definition, only its refresh policy changes, in
-place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table,
-its identity and its data are kept, and restating the current policy commits
-nothing. The definition is the same only when all of these match the
+place, through the same path as `ALTER ... SET REFRESH POLICY`. The Delta table
+and its identity are kept. Restating the current policy commits nothing.
+Switching between `AUTO`, `INCREMENTAL` and `INCREMENTAL STRICT` normally
+retains the rows; switching to or from `FULL` rebuilds them.
+The definition is the same only when all of these match the
 registration:
 
 - the query, compared as Spark SQL tokens: whitespace and comments between tokens

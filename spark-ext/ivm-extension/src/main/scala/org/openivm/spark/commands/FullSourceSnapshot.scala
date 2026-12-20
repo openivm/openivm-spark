@@ -54,16 +54,27 @@ private[commands] object FullSourceSnapshot {
   // Execution tuning, which OpenIVM overrides inside a refresh, cannot change a query's rows.
   private val tuningPrefixes =
     Seq("spark.sql.adaptive.", "spark.sql.autoBroadcastJoinThreshold", "spark.sql.optimizer.runtime")
+  private val partitionSizing = Set(
+    "spark.sql.files.openCostInBytes",
+    "spark.sql.files.maxPartitionBytes",
+    "spark.sql.files.minPartitionNum",
+    "spark.sql.files.maxPartitionNum",
+    "spark.sql.shuffle.partitions"
+  )
 
   /** Digest of every SQL setting, defaulted or set, that a recompute's rows can depend on (the
     * session time zone, ANSI mode, parser and datetime policies, ...), so changing any of them
     * forces a recompute.
     */
-  def settings(spark: SparkSession, ignoreBinaryOutputStyle: Boolean = false): String = {
+  def settings(
+      spark: SparkSession,
+      ignoreBinaryOutputStyle: Boolean = false,
+      ignorePartitionSizing: Boolean = false
+  ): String = {
     val sql = SqlSettingsDigestInput(spark).toVector
       .filter { case (key, _) =>
         key.startsWith("spark.sql.") && !tuningPrefixes.exists(key.startsWith) &&
-        (!ignoreBinaryOutputStyle || key != BinaryOutputStyleKey)
+        (!ignoreBinaryOutputStyle || key != BinaryOutputStyleKey) && (!ignorePartitionSizing || !partitionSizing(key))
       }
       .sortBy(_._1)
     val encoded = json.writeValueAsBytes(sql.map { case (key, value) => Array(key, value) }.toArray)

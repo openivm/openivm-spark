@@ -9,17 +9,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from ivm_bench.adapters import process
 from ivm_bench.adapters.docker import Docker
 from ivm_bench.adapters.storage import canonical_etag, strong
 from ivm_bench.cli import log
-from ivm_bench.domain.comparison import Comparison
+from ivm_bench.domain.comparison import Comparison, is_digest
 from ivm_bench.domain.documents import canonical_json, decode_json, read_bounded
 from ivm_bench.domain.errors import IvmBenchError, require
 from ivm_bench.services.engine import PREVIEW
+from ivm_bench.services.markdown import diff_url
 
 EXPORTS = {"diff.png", "diff.json"}
 # The public container's CORS rules admit browser reads only from this preview origin and the live site.
@@ -96,7 +96,8 @@ class PngExport:
     receipt_sha256: str
 
     @classmethod
-    def load(cls, exports: Path, comparison: Comparison, parquet_sha256: str, etag: str) -> "PngExport":
+    def load(cls, exports: Path, comparison: Comparison, parquet_sha256: str, etag: str,
+             history_sha256: str | None = None) -> "PngExport":
         data = read_bounded(exports / "diff.png", 32 << 20)
         receipt = decode_json(read_bounded(exports / "diff.json", 64 << 10).decode("utf-8"))
         width, height = png_dimensions(data)
@@ -106,6 +107,9 @@ class PngExport:
                         pr_execution_id=comparison.execution_id("pr"), pr_sha=comparison.head_sha,
                         comparison_id=comparison.id, parquet_etag=etag, parquet_sha256=parquet_sha256,
                         png_sha256=digest, width=width, height=height, renderer_commit_sha=comparison.renderer.commit)
+        if history_sha256 is not None:
+            require(is_digest(history_sha256), "Invalid expected history digest")
+            expected["history_sha256"] = history_sha256
         require(isinstance(receipt, dict), "The diff renderer receipt is not a JSON object")
         fields = sorted(receipt.keys() ^ expected.keys())
         require(not fields, f"The diff renderer receipt has missing or unexpected fields: {', '.join(fields)}")
@@ -116,11 +120,12 @@ class PngExport:
         return cls("diff", data, digest, hashlib.sha256(canonical_json(expected).encode()).hexdigest())
 
 
-def verified_exports(exports: Path, comparison: Comparison, parquet_sha256: str, etag: str) -> list[PngExport]:
+def verified_exports(exports: Path, comparison: Comparison, parquet_sha256: str, etag: str,
+                     history_sha256: str | None = None) -> list[PngExport]:
     require(strong(etag), "Invalid snapshot ETag")
     require(not exports.is_symlink() and exports.is_dir() and {p.name for p in exports.iterdir()} == EXPORTS,
             "Expected exactly one flat diff PNG/receipt pair")
-    return [PngExport.load(exports, comparison, parquet_sha256, etag)]
+    return [PngExport.load(exports, comparison, parquet_sha256, etag, history_sha256)]
 
 
 class SiteExporter:
@@ -135,7 +140,7 @@ class SiteExporter:
             process.run(argv, cwd=self.site, timeout=1200)
 
     def export(self, comparison: Comparison, report: dict[str, Any], data_url: str, etag: str,
-               out: Path) -> list[PngExport]:
+               out: Path, history_sha256: str | None = None) -> list[PngExport]:
         """Export the diff, then prove its receipt names both executions and the served snapshot version.
 
         Exports land in a staging sibling that replaces `out` only once verified, so a failed render can be retried.
@@ -164,12 +169,8 @@ class SiteExporter:
                         "--strictPort")
         try:
             self._await(origin, name)
-            query = urlencode({"data": data_url})
             log("exporting the native main-to-PR diff")
-            selection = urlencode({"a": f"execution:{comparison.execution_id('main')}",
-                                   "b": f"execution:{comparison.execution_id('pr')}", "sf": comparison.scale_factor,
-                                   "layout": "compact"})
-            url = f"{origin}/benchmark/?{query}#openivm/diff?{selection}"
+            url = diff_url(origin, data_url, comparison, history_sha256)
             self.docker.run("exec", "--workdir", "/work/site", name, "node", "tools/render-benchmark.mjs",
                             "--view", "diff", "--layout", "compact", "--url", url,
                             "--expected-main-execution-id", comparison.execution_id("main"),
@@ -177,11 +178,12 @@ class SiteExporter:
                             "--expected-pr-execution-id", comparison.execution_id("pr"),
                             "--expected-pr-sha", comparison.head_sha,
                             "--expected-parquet-sha256", report["parquet_sha256"],
+                            *(["--expected-history-sha256", history_sha256] if history_sha256 else []),
                             "--output", "/work/out/diff.png", "--receipt", "/work/out/diff.json",
                             capture=False, timeout=600)
         finally:
             self.docker.discard("container", name)
-        exports = verified_exports(staging, comparison, report["parquet_sha256"], etag)
+        exports = verified_exports(staging, comparison, report["parquet_sha256"], etag, history_sha256)
         if out.exists():
             out.rmdir()
         staging.rename(out)

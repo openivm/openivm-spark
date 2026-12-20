@@ -12,9 +12,9 @@ import scala.collection.mutable
 class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
     Map(FeatureGate.ProfileRefreshKey -> "true", FeatureGate.StateSyncAsyncEnabledKey -> "false")
-  private val hash = "0123456789abcdef0123456789abcdef"
-  private val strict =
-    s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') REFRESH POLICY INCREMENTAL STRICT"
+  private val hash   = "0123456789abcdef0123456789abcdef"
+  private val props  = s"TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash')"
+  private val strict = s"$props REFRESH POLICY INCREMENTAL STRICT"
   private def query(items: String): String = s"""WITH codes AS (
     | SELECT DISTINCT NULLIF(LOWER(TRIM(label)), '') AS k FROM ${items}_codes WHERE NULLIF(TRIM(label), '') IS NOT NULL
     |), enriched AS (
@@ -163,6 +163,61 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     refresh("sg_mixed", body, 3L, "area='north' OR (code IS NOT NULL AND code NOT IN ('k1','k2','k4'))")
   }
 
+  it("rejects changed date semantics before repairing a lagging grouped cursor") {
+    val zone = "spark.sql.session.timeZone"
+    MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+      seed("sg_zone", "sg_zone")
+      val view = "sg_days"
+      val body = query("sg_zone")
+      sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+      val source = metadata(view).sourceTables.find(_.endsWith(".sg_zone")).get
+      CdfWatermarkCatalog.put(spark, view, source, 0L)
+      sql("UPDATE sg_zone SET active=false WHERE code='k1'")
+      val before = state(view)
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include(zone)
+      }
+      state(view) shouldBe before
+      refresh(view, body, 1L, "NOT(code <=> 'k1')")
+    }
+  }
+
+  it("requires a fresh baseline after an AUTO write under different date semantics") {
+    val zone = "spark.sql.session.timeZone"
+    MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+      val view = "sg_promoted"
+      val body = query("sg_promo")
+      seed("sg_promo", "sg_promo")
+      sql("UPDATE sg_promo SET stamp=TIMESTAMP '2026-01-01 12:00:00'")
+      sql(s"CREATE MATERIALIZED VIEW $view $props AS $body")
+      metadata(view).properties should contain key (WindowPartitionKeys.SettingsKey)
+      sql("INSERT INTO sg_promo VALUES (TIMESTAMP '2026-01-03 00:30:00Z','west','order','k1',true,9,'late')")
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+        assertMvCorrect(view, body)
+      }
+      val written = metadata(view)
+      val before  = state(view)
+      written.properties.get(WindowPartitionKeys.SettingsKey) shouldBe None
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
+      sql("DELETE FROM sg_promo WHERE area='west'")
+      intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("Missing grouped SQL settings")
+      state(view) shouldBe before
+      metadata(view).lastVersion shouldBe written.lastVersion
+
+      val unchanged = metadata(view)
+      sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view $strict AS $body")
+      metadata(view) shouldBe unchanged
+      state(view) shouldBe before
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL")
+      assertMvCorrect(view, body)
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
+      assertMvCorrect(view, body)
+      sql("INSERT INTO sg_promo VALUES ('2026-01-01 12:00:00','east','order','k1',true,1,'sample')")
+      refresh(view, body, 1L, "NOT(code <=> 'k1')")
+    }
+  }
+
   it("refuses a missing source identity proof without writing or advancing either cursor") {
     seed("sg_lost", "sg_lost")
     val view = "sg_incomplete"
@@ -206,6 +261,39 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
       intercept[IllegalStateException](guarded(view)).getMessage should include("INCREMENTAL STRICT")
       state(view) shouldBe before
     } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
+  }
+
+  it("keeps a compatible baseline through an INCREMENTAL write, a quiet cut and promotion by replacement") {
+    restartSpark(
+      extraSparkConf ++ Map(
+        FeatureGate.NoopFastExitEnabledKey          -> "true",
+        FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true"
+      )
+    )
+    val view = "sg_kept"
+    val body = query("sg_compatible")
+    val zone = "spark.sql.session.timeZone"
+    MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+      seed("sg_compatible", "sg_compatible")
+      sql(s"CREATE MATERIALIZED VIEW $view $props REFRESH POLICY INCREMENTAL AS $body")
+      sql("INSERT INTO sg_compatible VALUES ('2026-01-01','east','order','k1',true,2,'extra')")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+      val written = metadata(view)
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+        sql("INSERT INTO sg_compatible VALUES ('2026-01-01','east','order','k1',true,3,'transient')")
+        sql("DELETE FROM sg_compatible WHERE note='transient'")
+        guarded(view).getAs[String]("outcome") shouldBe "cdf_net_zero_skip"
+        sql("ALTER TABLE sg_compatible SET TBLPROPERTIES ('sg.marker'='unchanged')")
+        guarded(view).getAs[String]("outcome") shouldBe "noop_fast_exit"
+      }
+      sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view $strict AS $body")
+      metadata(view).location shouldBe written.location
+      mvDataVersion(view) shouldBe written.lastVersion
+      sql("DELETE FROM sg_compatible WHERE note='extra'")
+      refresh(view, body, 1L, "NOT(code <=> 'k1')")
+    }
   }
 
   it("rejects an ahead watermark before either a quiet exit or an opt-in grouped repair") {
