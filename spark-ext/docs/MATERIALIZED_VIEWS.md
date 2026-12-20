@@ -36,6 +36,70 @@ see [Guarded refresh](GUARDED_REFRESH.md). `EXPLAIN CREATE MATERIALIZED VIEW` an
 `SHOW REFRESH SQL FOR CREATE MATERIALIZED VIEW` describe the default compiler
 strategy and do not accept an explicit policy clause or `OR REPLACE`.
 
+For partitioned windows in CDF mode, `INCREMENTAL STRICT` does not treat a
+whole-target replacement or a diff of the entire new and old results as an
+incremental program. When the compiler selects either, Spark traces both change
+images to stored keys, including owners reached through lookup joins. It reads
+complete affected partitions **before** evaluating each window, then compares
+only the selected output bags. Composite and large key sets stay distributed.
+Replacement preserves every copy in a changed output key. Its Delta feed can
+contain cancelling delete/insert pairs within that key; consumers apply the
+signed change, not a distinct set of values.
+
+Lookup changes are traced to candidate partitions before ranking. When
+reconstructing composite keys from both source cuts, Spark includes every
+possible first-place tuple where additional matches cannot hide another key.
+Otherwise it requires an unambiguous replay, for example on the nullable
+side of a left join or when rereading a complete group whose minimum or
+maximum determines its owner. The output still uses the original ranking. A tied
+`ROW_NUMBER`, `MIN_BY` or `MAX_BY` can choose a different winner when evaluated again.
+STRICT refuses a partial repair if a tie can move a row across the repair
+boundary or give a shared lookup different values for repaired and retained
+owners. Spark compares floating-point bits even inside arrays and structs.
+Identical copies agree for comparable payloads; other payloads need a unique
+winner. Use a stable tie-breaker to resolve ambiguity.
+For a proven `ROW_NUMBER = 1`, `MIN_BY` or `MAX_BY` lookup, a unique new winner
+can supersede a conflicting tie. Spark checks each window's own ordering, not
+a preceding sort. Ties can change `LAG`, `LEAD` or a running `ROWS` sum. A
+whole-partition or `RANGE` sum consumes complete peer groups, but an
+order-dependent value such as `LAST_VALUE` can still vary within a peer group.
+
+If projecting a composite key drops an independent owner field, the remaining
+lookup can be shared. A shared grouped `SUM` or `AVG` with a floating-point
+accumulator must have at most one non-null contributor per selected group:
+merging partial sums in another order can change the result. This includes
+`AVG` of integers. The check does not apply to exact sums or to a fact
+aggregate whose entire output group is being repaired.
+
+Only a clock-independent, constant calendar is fixed. A single-row parameter
+or calendar bound must also be stable: Spark checks nested aggregates even
+when that input has no changes. For a generated calendar with changing bounds,
+Spark compares the referenced endpoints or generated dates at both source
+cuts. A projected global `ROW_NUMBER` above scoped groups
+can also shift later rows. Spark numbers that suffix using retained rows and
+the repaired groups, without reevaluating the earlier partitions.
+
+An unprovable scope fails before the target or its consumption cursors change.
+If a snapshot-pinned lookup precludes keyed repair, the rejection does not
+leave a pending pinned operation.
+
+Keyed repair checks the Spark version and a digest of the baseline `spark.sql.*`
+settings, including defaults. For example, the session time zone can change
+`CAST(ts AS DATE)`, and ANSI mode or `spark.sql.legacy.sizeOfNull` can change
+`size(NULL)`. The check is conservative: even a reader setting such as
+`spark.sql.parquet.enableVectorizedReader` can invalidate it. File and shuffle
+partition sizing can change. Restore the baseline settings before retrying.
+After a Spark version change (including a patch), or if the settings record
+is missing or cannot be reproduced, recreate the view on the new runtime.
+
+An ordinary STRICT CDF window records consumed versions in the view metadata
+even when no target write is needed. A missing or lagging secondary watermark
+uses that committed cut. A quiet refresh repairs a lagging offset only after
+checking source identities, since a recreated table can have the same version.
+An offset ahead of it fails before even a no-change exit, since it could
+skip a winning row. `AUTO`, `FULL`, and native
+delta-derived window scopes are unchanged.
+
 For clock-dependent CDF views, `OPTIMIZE`, `VACUUM` and ordinary table
 property updates can leave the rows unchanged. When the Delta log proves
 this for every commit up to a newer snapshot, refresh can read that
@@ -97,7 +161,10 @@ plans and unproved state lag fail instead of advancing the cursor.
 
 ### Opt-in STRICT correctness repair
 
-This legacy option does not apply to relation-local subscriptions.
+This legacy option does not apply to relation-local subscriptions. For an
+ordinary partitioned `INCREMENTAL STRICT` window it permits only a verified
+whole-source overwrite, not a missing watermark or feed, a changed identity,
+or a predicate or dynamic overwrite.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.

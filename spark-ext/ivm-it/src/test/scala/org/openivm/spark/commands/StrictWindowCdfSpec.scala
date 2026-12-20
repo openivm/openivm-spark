@@ -1,0 +1,493 @@
+package org.openivm.spark.commands
+
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
+import org.apache.spark.sql.execution.{QueryExecution, SparkPlan, SparkPlanInfo}
+import org.apache.spark.sql.execution.adaptive.{AdaptiveSparkPlanExec, QueryStageExec}
+import org.apache.spark.sql.execution.ui.{SparkListenerSQLAdaptiveExecutionUpdate, SparkListenerSQLExecutionStart}
+import org.apache.spark.sql.util.QueryExecutionListener
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.collection.mutable
+
+class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMode {
+  override protected def extraSparkConf: Map[String, String] =
+    Map(FeatureGate.ProfileRefreshKey -> "true", FeatureGate.StateSyncAsyncEnabledKey -> "false")
+  private val hash = "0123456789abcdef0123456789abcdef"
+  private val strict =
+    s"TBLPROPERTIES ('dbt.fabricspark.materialized_view.query_hash'='$hash') REFRESH POLICY INCREMENTAL STRICT"
+
+  // A filter on the result can keep CDF sparse while still ranking every input group.
+  private def refresh(view: String, query: String, stable: String, limit: Long = 5L, windows: Int = 1): Unit = {
+    val version     = mvDataVersion(view)
+    val plans       = mutable.Map.empty[Long, SparkPlanInfo]
+    val observed    = mutable.Map.empty[Long, Long]
+    val rowMetrics  = Set("number of output rows", "shuffle records written")
+    var largestPlan = 0
+    val listener = new SparkListener with QueryExecutionListener {
+      // Stage events can omit zero-valued accumulators. Read the actual SQL
+      // metrics and match their IDs against the last plan for each execution.
+      private def measure(node: SparkPlan): Unit = node match {
+        case a: AdaptiveSparkPlanExec => measure(a.executedPlan)
+        case s: QueryStageExec        => measure(s.plan)
+        case other =>
+          other.metrics.values.filter(_.name.exists(rowMetrics)).foreach(m => observed(m.id) = m.value)
+          other.children.foreach(measure)
+          other.subqueries.foreach(measure)
+      }
+      override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit = measure(qe.executedPlan)
+      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+      override def onOtherEvent(event: SparkListenerEvent): Unit = event match {
+        case s: SparkListenerSQLExecutionStart =>
+          largestPlan = math.max(largestPlan, s.physicalPlanDescription.length)
+          plans(s.executionId) = s.sparkPlanInfo
+        case s: SparkListenerSQLAdaptiveExecutionUpdate =>
+          largestPlan = math.max(largestPlan, s.physicalPlanDescription.length)
+          plans(s.executionId) = s.sparkPlanInfo
+        case _ => ()
+      }
+    }
+    val sc = spark.sparkContext
+    OpenIvmCostCountBus.drain(sc)
+    sc.addSparkListener(listener)
+    spark.listenerManager.register(listener)
+    val result =
+      try {
+        val row = sql(s"REFRESH MATERIALIZED VIEW $view EXPECT QUERY HASH '$hash' IF EXISTS").head()
+        OpenIvmCostCountBus.drain(sc)
+        row
+      } finally {
+        spark.listenerManager.unregister(listener)
+        sc.removeSparkListener(listener)
+      }
+    assertMvCorrect(view, query)
+    def inputRows(n: SparkPlanInfo): Long =
+      n.metrics.find(m => rowMetrics(m.name)) match {
+        case Some(m) =>
+          observed.getOrElse(m.accumulatorId, fail(s"Missing ${m.name} for ${n.simpleString} in $view"))
+        case None if n.children.size == 1 || (n.nodeName == "Union" && n.children.nonEmpty) =>
+          n.children.iterator.map(inputRows).sum
+        case _ => fail(s"No input row metric for ${n.simpleString} in $view")
+      }
+    def windowRows(n: SparkPlanInfo): Vector[Long] = {
+      val below = n.children.toVector.flatMap(windowRows)
+      if (n.nodeName != "Window") below
+      else {
+        n.children.size shouldBe 1
+        inputRows(n.children.head) +: below
+      }
+    }
+    val counts    = plans.valuesIterator.flatMap(windowRows).toVector
+    val refreshId = result.getAs[String]("refresh_id")
+    val steps =
+      RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == refreshId).filter(_.stepName.startsWith("window"))
+    val cdf = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", version + 1)
+      .load(mvDataLocation(view))
+      .where(stable)
+      .count()
+    withClue(s"window inputs=$counts, stable CDF=$cdf, ${steps.map(s => s.stepName -> s.detail)}") {
+      counts.count(_ > 0) should be >= windows
+      counts.max should be <= limit
+      largestPlan should be < 1024 * 1024
+      cdf shouldBe 0L
+      result.getAs[String]("outcome") shouldBe "incremental_executed"
+      result.getAs[String]("reason") shouldBe "window_partition_keys"
+      steps.exists(_.stepName == "window_partition_keys") shouldBe true
+      RefreshEvidence.evidence(spark, view, refreshId) should include("\"reason\":\"window_partition_keys\"")
+    }
+  }
+
+  it("bounds every ranking and follows a changed lookup back to unchanged winners") {
+    sql("CREATE TABLE sw_bids (slot INT, item INT, ts INT) USING DELTA")
+    sql("CREATE TABLE sw_rates (item INT, since INT, until INT, category INT) USING DELTA")
+    sql("CREATE TABLE sw_tags (category INT, team INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_teams (team INT, label STRING, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_names (item INT, label STRING, rev INT) USING DELTA")
+    sql("INSERT INTO sw_bids SELECT id,id,10 FROM range(16)")
+    sql("INSERT INTO sw_bids VALUES (NULL,40,10),(-1,41,10)")
+    sql("INSERT INTO sw_rates SELECT id,0,NULL,id FROM range(16)")
+    sql("INSERT INTO sw_tags SELECT id,id,1 FROM range(16)")
+    sql("INSERT INTO sw_teams SELECT id,concat('T',id),1 FROM range(16)")
+    sql("INSERT INTO sw_names SELECT id,concat('N',id),1 FROM range(16)")
+    val query = """WITH bids AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY slot ORDER BY ts DESC,item) rn FROM sw_bids
+      |), matches AS (
+      | SELECT b.slot,b.item,r.category,ROW_NUMBER() OVER(PARTITION BY b.slot ORDER BY r.since DESC,r.category) rn
+      | FROM bids b LEFT JOIN sw_rates r ON b.item=r.item AND b.ts>=r.since AND b.ts<COALESCE(r.until,100)
+      | WHERE b.rn=1
+      |), tags AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY category ORDER BY rev DESC,team) rn FROM sw_tags
+      |), teams AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY team ORDER BY rev DESC,label) rn FROM sw_teams
+      |), names AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY item ORDER BY rev DESC,label) rn FROM sw_names
+      |)
+      |SELECT COALESCE(CAST(m.slot AS STRING),'-1') AS id,t.label AS team,n.label AS item_name
+      |FROM matches m LEFT JOIN tags g ON g.category=m.category AND g.rn=1
+      |LEFT JOIN teams t ON t.team=g.team AND t.rn=1
+      |LEFT JOIN names n ON n.item=m.item AND n.rn=1 WHERE m.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_prices $strict AS $query")
+    val child = "SELECT id,team FROM sw_prices WHERE item_name IS NOT NULL"
+    sql(s"CREATE MATERIALIZED VIEW sw_price_copy $strict AS $child")
+    sql("UPDATE sw_rates SET category=3 WHERE item=1")
+    refresh("sw_prices", query, "id <> '1'", windows = 5)
+    refreshMv("sw_price_copy")
+    assertMvCorrect("sw_price_copy", child)
+    val version = mvDataVersion("sw_prices")
+    sql("INSERT INTO sw_bids VALUES (1,9,5)")
+    refreshMv("sw_prices")
+    mvDataVersion("sw_prices") shouldBe version
+    refreshMv("sw_prices")
+    mvDataVersion("sw_prices") shouldBe version
+    sql("UPDATE sw_teams SET label='changed' WHERE team=3")
+    refresh("sw_prices", query, "id NOT IN ('1','3')")
+    sql("UPDATE sw_bids SET slot=17 WHERE slot=1")
+    sql("DELETE FROM sw_tags WHERE category=3")
+    refresh("sw_prices", query, "id NOT IN ('1','3','17')")
+    refreshMv("sw_price_copy")
+    assertMvCorrect("sw_price_copy", child)
+
+    // Two partitions share the same projected key and identical old rows. The
+    // signed CDF must cancel exactly one copy when only one gets a match.
+    val start = mvDataVersion("sw_prices")
+    sql("INSERT INTO sw_rates VALUES (40,0,NULL,4)")
+    refresh("sw_prices", query, "id <> '-1'")
+    val path     = mvDataLocation("sw_prices")
+    val previous = spark.read.format("delta").option("versionAsOf", start).load(path)
+    val current  = spark.read.format("delta").load(path)
+    val feed =
+      spark.read.format("delta").option("readChangeFeed", "true").option("startingVersion", start + 1).load(path)
+    def images(kinds: String) = feed.where(s"_change_type IN ($kinds)").selectExpr(current.columns.toSeq: _*)
+    val added                 = previous.union(images("'insert','update_postimage'"))
+    val removed               = current.union(images("'delete','update_preimage'"))
+    added.exceptAll(removed).count() shouldBe 0L
+    removed.exceptAll(added).count() shouldBe 0L
+  }
+
+  it("expands a hidden partition to both old and new rollups, including unchanged contributors") {
+    sql("CREATE TABLE sw_measures (meter INT, site INT, zone STRING, ts TIMESTAMP, n INT) USING DELTA")
+    sql("CREATE TABLE sw_periods (site INT, zone STRING, owner INT, start_at DATE, end_at DATE) USING DELTA")
+    sql("INSERT INTO sw_measures SELECT id,id,'west',TIMESTAMP '2026-01-01',1 FROM range(16)")
+    sql("INSERT INTO sw_measures VALUES (20,20,'west','2026-01-01',2)")
+    sql("INSERT INTO sw_periods SELECT id,'west',id,DATE '2025-10-01',NULL FROM range(16)")
+    sql("INSERT INTO sw_periods VALUES (20,'west',1,'2025-10-01',NULL)")
+    sql(s"CREATE MATERIALIZED VIEW sw_observed $strict AS SELECT * FROM sw_measures")
+    val query = """WITH daily AS (
+      | SELECT meter,site,zone,CAST(ts AS DATE) AS d,SUM(n) AS units
+      | FROM sw_observed GROUP BY meter,site,zone,CAST(ts AS DATE)
+      |), candidates AS (
+      | SELECT a.*,b.owner,COUNT(b.owner) OVER(PARTITION BY SHA2(CONCAT_WS('|',a.meter,a.d),256)) AS matches
+      | FROM daily a LEFT JOIN sw_periods b ON a.site=b.site AND a.zone=b.zone
+      | AND a.d>=b.start_at AND (b.end_at IS NULL OR a.d<b.end_at)
+      |)
+      |SELECT owner,zone,d,SUM(units) AS total FROM candidates
+      |WHERE matches=1 AND owner IS NOT NULL GROUP BY owner,zone,d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_rollup $strict AS $query")
+    sql("INSERT INTO sw_measures VALUES (1,2,'west','2026-01-01',4)")
+    refreshMv("sw_observed")
+    refresh("sw_rollup", query, "owner <> 1")
+    sql("DELETE FROM sw_measures WHERE meter=1 AND site=2")
+    sql("UPDATE sw_periods SET owner=4 WHERE site=1")
+    refreshMv("sw_observed")
+    refresh("sw_rollup", query, "owner NOT IN (1,4)")
+    sql("UPDATE sw_periods SET end_at='2025-12-31' WHERE site=1")
+    refresh("sw_rollup", query, "owner <> 4")
+  }
+
+  it("restricts both ordered interval histories before LAG and LEAD, including lookup-only changes") {
+    sql("CREATE TABLE sw_events (entity INT, region STRING, moment INT, ref STRING) USING DELTA")
+    sql("CREATE TABLE sw_codes (code STRING, moment INT, amount INT) USING DELTA")
+    sql("INSERT INTO sw_events SELECT id,'e',1,concat('k',id) FROM range(16)")
+    sql("INSERT INTO sw_codes SELECT concat(' K',id),1,5 FROM range(16)")
+    sql("INSERT INTO sw_codes VALUES ('k1',1,8)")
+    def intervals(order: String) = s"""WITH grouped AS (
+      | SELECT entity,region,moment,COUNT(DISTINCT ref) AS n,MIN(ref) AS v
+      | FROM sw_events GROUP BY entity,region,moment
+      |), ordered AS (
+      | SELECT *,CASE WHEN n=1 THEN v END AS ref,LAG(v) OVER(PARTITION BY entity,region ORDER BY moment) AS prev
+      | FROM grouped
+      |), spans AS (
+      | SELECT *,LEAD(moment) OVER(PARTITION BY entity,region ORDER BY moment) AS finish
+      | FROM ordered WHERE NOT (v <=> prev) OR n<>1
+      |), prices AS (
+      | SELECT LOWER(TRIM(code)) AS k,moment,amount FROM sw_codes
+      |), transitions AS (
+      | SELECT *,LAG(amount) OVER(PARTITION BY k ORDER BY $order) AS prev FROM prices
+      |), periods AS (
+      | SELECT *,LEAD(moment) OVER(PARTITION BY k ORDER BY moment) AS finish
+      | FROM transitions WHERE NOT (amount <=> prev)
+      |)
+      |SELECT s.entity,s.region,s.moment,COALESCE(p.k,s.ref) AS k,p.moment AS started,p.amount
+      |FROM spans s LEFT JOIN periods p ON s.n=1 AND s.ref=p.k AND s.moment<COALESCE(p.finish,99)
+      |AND p.moment<COALESCE(s.finish,99)""".stripMargin
+    val query      = intervals("moment")
+    val orderedLag = intervals("moment,amount")
+    sql(s"CREATE MATERIALIZED VIEW sw_intervals $strict AS $query")
+    sql(s"CREATE MATERIALIZED VIEW sw_ordered_lag $strict AS $orderedLag")
+    sql("INSERT INTO sw_events VALUES (17,'e',1,'k1')")
+    rejectWithoutProgress("sw_intervals").getMessage should include("shared")
+    rejectWithoutProgress("sw_ordered_lag").getMessage should include("shared")
+    sql("DELETE FROM sw_codes WHERE code='k1' AND amount=8")
+    refresh("sw_intervals", query, "entity NOT IN (1,17)", windows = 4)
+    refresh("sw_ordered_lag", orderedLag, "entity NOT IN (1,17)", windows = 4)
+    sql("INSERT INTO sw_events VALUES (1,'e',5,'k2'),(1,'e',5,'k2')")
+    refresh("sw_intervals", query, "entity <> 1", windows = 4)
+    sql("INSERT INTO sw_codes VALUES ('k2 ',6,8)")
+    refresh("sw_intervals", query, "entity NOT IN (1,2)")
+    sql("INSERT INTO sw_events VALUES (1,'e',5,'k3')")
+    sql("UPDATE sw_codes SET code=' K4' WHERE moment=6")
+    refresh("sw_intervals", query, "entity NOT IN (1,2,4)")
+    sql("DELETE FROM sw_events WHERE ref='k3' AND entity=1")
+    refresh("sw_intervals", query, "entity <> 1")
+  }
+
+  it("distinguishes position-sensitive lookups from whole and RANGE frames across tied peers") {
+    sql("CREATE TABLE sw_frame_facts(owner INT, item INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_frame_values(g INT, item INT, rev INT, amount INT) USING DELTA")
+    sql("INSERT INTO sw_frame_facts SELECT id,id,1 FROM range(1,17) WHERE id<>2")
+    sql("INSERT INTO sw_frame_values SELECT id,id,1,5 FROM range(1,17) WHERE id<>2")
+    sql("INSERT INTO sw_frame_values VALUES (1,2,1,8)")
+    def balances(value: String) = s"""WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY rev DESC) rn FROM sw_frame_facts
+      |), balances AS (
+      | SELECT item,$value AS balance FROM sw_frame_values
+      |)
+      |SELECT f.owner,b.balance FROM ranked f LEFT JOIN balances b ON f.item=b.item WHERE f.rn=1""".stripMargin
+    val order   = "PARTITION BY g ORDER BY rev"
+    val running = balances(s"SUM(amount) OVER ($order ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)")
+    val last    = balances(s"LAST_VALUE(amount) OVER ($order)")
+    val whole = balances(
+      s"SUM(amount) OVER ($order RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) + " +
+        s"SUM(amount) OVER ($order ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)"
+    )
+    sql(s"CREATE MATERIALIZED VIEW sw_running $strict AS $running")
+    sql(s"CREATE MATERIALIZED VIEW sw_last $strict AS $last")
+    sql(s"CREATE MATERIALIZED VIEW sw_whole $strict AS $whole")
+    sql("INSERT INTO sw_frame_facts VALUES (2,2,1)")
+    rejectWithoutProgress("sw_running").getMessage should include("shared")
+    rejectWithoutProgress("sw_last").getMessage should include("shared")
+    refresh("sw_whole", whole, "owner<>2", windows = 2)
+    sql("UPDATE sw_frame_values SET rev=2 WHERE item=2")
+    refresh("sw_running", running, "owner>2", windows = 2)
+    refresh("sw_last", last, "owner>2", windows = 2)
+  }
+
+  it("matches grouped extrema from different rows of a ranked owner's lookup") {
+    sql("CREATE TABLE sw_bounds (id INT,lo INT,hi INT,rev INT) USING DELTA")
+    sql("INSERT INTO sw_bounds SELECT id,id*10+1,id*10+3,1 FROM range(16)")
+    sql("CREATE TABLE sw_samples (g INT,x INT) USING DELTA")
+    sql("INSERT INTO sw_samples VALUES (1,11),(1,13),(2,21),(2,23),(3,11),(3,17)")
+    val query = """WITH a AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id ORDER BY rev DESC) rn FROM sw_bounds
+      |), b AS (SELECT g,MIN(x) lo,MAX(x) hi FROM sw_samples GROUP BY g)
+      |SELECT a.id,a.rev,b.g FROM a LEFT JOIN b ON a.lo=b.lo AND a.hi=b.hi WHERE a.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_bound_matches $strict AS $query")
+    sql("INSERT INTO sw_bounds VALUES (1,11,13,2)")
+    refresh("sw_bound_matches", query, "id<>1")
+    sql("DELETE FROM sw_samples WHERE x=13")
+    refresh("sw_bound_matches", query, "id<>1")
+  }
+
+  it("rejects a full join key that invents an owner on the null-extended side") {
+    sql("CREATE TABLE sw_open(k INT,t INT) USING DELTA")
+    sql("CREATE TABLE sw_close(k INT,t INT) USING DELTA")
+    sql("INSERT INTO sw_open VALUES (1,1),(2,2)")
+    sql("INSERT INTO sw_close VALUES (1,2),(7,3)")
+    val query = """WITH l AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t) rn FROM sw_open),
+      |r AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) rn FROM sw_close)
+      |SELECT COALESCE(COALESCE(l.k,-1),r.k) AS id,l.t AS opened,r.t AS closed
+      |FROM (SELECT * FROM l WHERE rn=1) l FULL JOIN (SELECT * FROM r WHERE rn=1) r
+      |ON COALESCE(l.k,-1)=r.k""".stripMargin
+    val view = "sw_unsafe_full"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $query")
+    sql("DELETE FROM sw_close WHERE k=7")
+    rejectWithoutProgress(view)
+  }
+
+  private def rejectWithoutProgress(view: String): WindowPartitionKeys.Unproven = {
+    def meta  = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    def state = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+    val before  = state
+    val failure = intercept[WindowPartitionKeys.Unproven](refreshMv(view))
+    state shouldBe before
+    failure
+  }
+
+  it("rejects a session zone change before consuming a date-keyed deletion") {
+    val zone = "spark.sql.session.timeZone"
+    MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
+      sql("CREATE TABLE sw_moments(id INT, ts TIMESTAMP) USING DELTA")
+      sql("INSERT INTO sw_moments VALUES (1,'2026-01-01 12:00:00'),(2,'2026-01-01 00:30:00'),(3,'2026-01-03 12:00:00')")
+      sql("CREATE TABLE sw_labels(d DATE, label STRING) USING DELTA")
+      sql("INSERT INTO sw_labels VALUES (DATE '2026-01-01','first'),(DATE '2026-01-03','stable')")
+      val query = """WITH ranked AS (
+        | SELECT id,CAST(ts AS DATE) d,ROW_NUMBER() OVER(PARTITION BY CAST(ts AS DATE) ORDER BY id DESC) rn
+        | FROM sw_moments
+        |), labels AS (
+        | SELECT *,ROW_NUMBER() OVER(PARTITION BY d ORDER BY label) rn FROM sw_labels
+        |)
+        |SELECT COALESCE(r.d,l.d) AS d,r.id,l.label FROM (SELECT * FROM ranked WHERE rn=1) r
+        |FULL JOIN (SELECT * FROM labels WHERE rn=1) l ON r.d=l.d""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW sw_daily $strict AS $query")
+      sql("DELETE FROM sw_moments WHERE id=2")
+      MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
+        rejectWithoutProgress("sw_daily").getMessage should include(zone)
+      }
+      refresh("sw_daily", query, "d <> DATE '2026-01-01'")
+    }
+  }
+
+  it("refuses an unanchored window join without repairing a lagging cursor") {
+    sql("CREATE TABLE sw_input_rows (k INT, fk INT, t INT) USING DELTA")
+    sql("CREATE TABLE sw_text (id INT, v STRING) USING DELTA")
+    sql("INSERT INTO sw_input_rows VALUES (1,1,2),(2,2,3)")
+    sql("INSERT INTO sw_text VALUES (1,'old'),(2,'same')")
+    val q = """WITH a AS (SELECT k,fk,ROW_NUMBER() OVER(PARTITION BY k ORDER BY t) r FROM sw_input_rows)
+      |SELECT a.k,b.v FROM a LEFT JOIN sw_text b ON a.fk<b.id WHERE a.r=1""".stripMargin
+    val view = "sw_no_owner"
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $q")
+    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    meta.sourceTables.foreach(s => CdfWatermarkCatalog.put(spark, view, s, 0L))
+    sql("UPDATE sw_text SET v='new' WHERE id=2")
+    rejectWithoutProgress(view).getMessage should include("equality anchor")
+  }
+
+  it("reconstructs complete MAX_BY child groups before using their winning parent keys") {
+    sql("CREATE TABLE sw_accounts (account INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_items (item STRING, account INT, amount INT, ts INT, seq INT) USING DELTA")
+    sql("INSERT INTO sw_accounts SELECT id,1 FROM range(16)")
+    sql("INSERT INTO sw_items SELECT concat('p',id),id,1,1,0 FROM range(16)")
+    sql("INSERT INTO sw_items VALUES ('P1',2,4,2,0)")
+    val query = """WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY account ORDER BY rev DESC) AS rn FROM sw_accounts
+      |), chosen AS (
+      | SELECT MAX_BY(STRUCT(account,amount),STRUCT(ts,seq)) AS entry FROM sw_items GROUP BY LOWER(item)
+      |), totals AS (
+      | SELECT entry.account AS parent,SUM(CASE WHEN entry.amount>0 THEN entry.amount END) AS units,
+      | COUNT(CASE WHEN entry.amount>0 THEN 1 END) AS n FROM chosen GROUP BY entry.account
+      |)
+      |SELECT a.account AS id,a.rev,b.units,b.n FROM ranked a LEFT JOIN totals b ON a.account=b.parent
+      |WHERE a.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_totals $strict AS $query")
+    sql("INSERT INTO sw_accounts VALUES (1,2)")
+    refresh("sw_totals", query, "id <> 1")
+    sql("DELETE FROM sw_items WHERE item='P1'")
+    refresh("sw_totals", query, "id NOT IN (1,2)")
+    sql("UPDATE sw_items SET account=3 WHERE item='p1'")
+    refresh("sw_totals", query, "id NOT IN (1,3)")
+  }
+
+  it("keeps a lookup shared when a different union arm selects only one owner of a composite key") {
+    sql("CREATE TABLE sw_tuple_bids(owner STRING, ref INT, score INT) USING DELTA")
+    sql("CREATE TABLE sw_tuple_labels(ref INT, label STRING, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_tuple_extras(owner STRING, ref INT, label STRING) USING DELTA")
+    sql("INSERT INTO sw_tuple_bids VALUES ('east',1,7),('west',1,8)")
+    sql("INSERT INTO sw_tuple_bids SELECT concat('other',id),id,9 FROM range(2,17)")
+    sql("INSERT INTO sw_tuple_labels VALUES (1,'A',1),(1,'B',1)")
+    sql("INSERT INTO sw_tuple_labels SELECT id,'stable',1 FROM range(2,17)")
+    def combined(join: String) = s"""WITH bids AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY owner ORDER BY score DESC) rn FROM sw_tuple_bids
+      |), labels AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY ref ORDER BY rev DESC) rn FROM sw_tuple_labels
+      |)
+      |$join
+      |UNION ALL SELECT owner,ref,label FROM sw_tuple_extras""".stripMargin
+    val bids   = "(SELECT * FROM bids WHERE rn=1) b"
+    val labels = "(SELECT * FROM labels WHERE rn=1) l"
+    val right  = combined(s"SELECT b.owner,l.ref,l.label FROM $bids JOIN $labels ON b.ref=l.ref")
+    val left = combined(
+      s"SELECT b.owner,l.ref,MIN(l.label) AS label FROM $labels LEFT JOIN $bids ON b.ref=l.ref GROUP BY b.owner,l.ref"
+    )
+    sql(s"CREATE MATERIALIZED VIEW sw_tuple $strict AS $right")
+    sql(s"CREATE MATERIALIZED VIEW sw_left_tuple $strict AS $left")
+    sql("INSERT INTO sw_tuple_extras VALUES ('west',1,'extra')")
+    rejectWithoutProgress("sw_tuple").getMessage should include("ROW_NUMBER")
+    rejectWithoutProgress("sw_left_tuple").getMessage should include("ROW_NUMBER")
+    sql("INSERT INTO sw_tuple_labels VALUES (1,'C',2)")
+    refresh("sw_tuple", right, "ref<>1", windows = 2)
+    refresh("sw_left_tuple", left, "ref<>1", windows = 2)
+
+    sql("INSERT INTO sw_tuple_bids VALUES ('gone',17,7),('gone',18,7)")
+    sql("INSERT INTO sw_tuple_labels VALUES (17,'X',1),(18,'Y',1)")
+    // One extra at each possible old tuple makes incomplete discovery observable
+    // even when replay happens to pick the same winner as CREATE.
+    sql("INSERT INTO sw_tuple_extras VALUES ('gone',17,'extra'),('gone',18,'extra')")
+    sql(s"CREATE MATERIALIZED VIEW sw_removed $strict AS $right")
+    sql(s"CREATE MATERIALIZED VIEW sw_left_removed $strict AS $left")
+    sql("DELETE FROM sw_tuple_bids WHERE owner='gone'")
+    refresh("sw_removed", right, "ref<17", windows = 2)
+    val scopes = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(r => r.viewName.endsWith("sw_removed") && r.stepName == "window_execution_scope")
+    scopes.map(_.detail) shouldBe Seq("scope=affected_partitions;changed_keys=1;selected_rows=2")
+    rejectWithoutProgress("sw_left_removed").getMessage should include("ROW_NUMBER")
+  }
+
+  it("traces a changed lookup occurrence even when the same feed is filtered out of the ranked union") {
+    sql("CREATE TABLE sw_routes (code STRING, lane INT, ts INT, shown BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sw_spares (code STRING, lane INT, ts INT) USING DELTA")
+    sql("INSERT INTO sw_routes SELECT concat(' P',id),id,1,true FROM range(16)")
+    sql("INSERT INTO sw_spares SELECT concat('p',id),id,0 FROM range(16)")
+    val q = """WITH pool AS (
+      | SELECT code,lane,ts FROM sw_routes WHERE shown UNION ALL SELECT code,lane,ts FROM sw_spares
+      |), best AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY lower(trim(code)) ORDER BY ts DESC) AS rn FROM pool
+      |), latest AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY lane ORDER BY ts DESC) AS rn FROM sw_routes
+      |)
+      |SELECT lower(trim(b.code)) AS k, l.code AS marker FROM best b
+      |LEFT JOIN latest l ON b.lane=l.lane AND l.rn=1 WHERE b.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_routed $strict AS $q")
+    sql("INSERT INTO sw_routes VALUES ('side',1,3,false)")
+    refresh("sw_routed", q, "k <> 'p1'", windows = 2)
+    sql("UPDATE sw_routes SET lane=3 WHERE NOT shown")
+    refresh("sw_routed", q, "k NOT IN ('p1','p3')")
+
+    spark.conf.set(FeatureGate.StrictRepairEnabledKey, "true")
+    try {
+      sql("INSERT OVERWRITE sw_spares VALUES ('new',6,1)")
+      val reset = sql(s"REFRESH MATERIALIZED VIEW sw_routed EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      reset.getAs[String]("reason") shouldBe "strict_repair:source_replaced"
+      assertMvCorrect("sw_routed", q)
+      sql("DROP TABLE sw_spares")
+      sql("CREATE TABLE sw_spares (code STRING, lane INT, ts INT) USING DELTA")
+      val start = mvDataVersion("sw_routed")
+      intercept[IllegalStateException](refreshMv("sw_routed")).getMessage should include("INCREMENTAL STRICT")
+      mvDataVersion("sw_routed") shouldBe start
+    } finally spark.conf.unset(FeatureGate.StrictRepairEnabledKey)
+  }
+
+  it("restricts all repeated union arms beyond the literal limit after restart without losing null keys or copies") {
+    val conf = extraSparkConf ++ Map(
+      "spark.sql.catalogImplementation"             -> "hive",
+      "spark.hadoop.javax.jdo.option.ConnectionURL" -> s"jdbc:derby:;databaseName=$warehouseDir/metastore;create=true",
+      "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true",
+      FeatureGate.WindowSinglePassReplaceEnabledKey               -> "false"
+    )
+    restartSpark(conf)
+    Seq("sw_red", "sw_blue").foreach { table =>
+      sql(s"CREATE TABLE $table (k STRING, ts INT) USING DELTA")
+      sql(s"INSERT INTO $table SELECT IF(id=0,NULL,CAST(id AS STRING)),1 FROM range(2501)")
+      sql(s"CREATE MATERIALIZED VIEW ${table}_feed $strict AS SELECT * FROM $table")
+    }
+    def arm(feed: String, order: String) =
+      s"""SELECT k,ts FROM (
+         | SELECT *, ROW_NUMBER() OVER(PARTITION BY k ORDER BY ts $order) AS rn FROM $feed
+         |) r WHERE rn=1""".stripMargin
+    val q =
+      Seq(arm("sw_red_feed", "ASC"), arm("sw_red_feed", "DESC"), arm("sw_blue_feed", "DESC")).mkString(" UNION ALL ")
+    sql(s"CREATE MATERIALIZED VIEW sw_colors $strict AS $q")
+    sql("INSERT INTO sw_red SELECT IF(id=0,NULL,CAST(id AS STRING)),2 FROM range(1001)")
+    refreshMv("sw_red_feed")
+    restartSpark(conf)
+    refresh("sw_colors", q, "CAST(k AS INT) >= 1001", limit = 2002L, windows = 3)
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("sw_colors"))
+    steps.map(_.stepName) should contain("union_rank_keys_merge")
+    steps.filter(_.stepName == "window_execution_scope").map(_.detail) shouldBe
+      Seq("scope=affected_partitions;changed_keys=1001;selected_rows=3003")
+  }
+}

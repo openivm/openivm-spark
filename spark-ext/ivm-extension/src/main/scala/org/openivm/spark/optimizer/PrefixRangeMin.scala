@@ -29,7 +29,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   WindowSpecDefinition
 }
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, Max, Min}
-import org.apache.spark.sql.catalyst.plans.Inner
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Filter,
@@ -178,9 +178,10 @@ private[spark] object PrefixRangeMin extends PredicateHelper {
         case Some(from: Attribute)           => origin(p.child, from)
         case _                               => plan -> attr
       }
-    case f: Filter        => origin(f.child, attr)
-    case s: SubqueryAlias => origin(s.child, attr)
-    case _                => plan -> attr
+    case f: Filter                     => origin(f.child, attr)
+    case s: SubqueryAlias              => origin(s.child, attr)
+    case Join(left, _, LeftSemi, _, _) => origin(left, attr)
+    case _                             => plan -> attr
   }
 
   private def rankedMaximum(plan: LogicalPlan, attr: Attribute): Boolean = origin(plan, attr) match {
