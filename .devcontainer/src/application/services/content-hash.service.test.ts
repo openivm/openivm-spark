@@ -46,7 +46,9 @@ test('declared image inputs mirror build/runtime assets and exclude host automat
   for (const expected of [
     'package-lock.json',
     '.devcontainer/Dockerfile',
+    '.devcontainer/requirements-specular.txt',
     '.devcontainer/scripts/post-create.sh',
+    '.devcontainer/toolchain.env',
     'spark-ext/build.sbt',
     'spark-ext/dev/pins.env',
     'spark-ext/dev/requirements-py4j-spark-3.5.txt',
@@ -69,5 +71,6 @@ test('scripts contains only runtime-executed hooks', () => {
   assert.deepEqual(readdirSync(join(workspaceRoot, '.devcontainer/scripts')).sort(), [
     'post-create.sh',
     'validate-metals.sh',
+    'validate-specular.sh',
   ]);
 });
