@@ -41,7 +41,10 @@ collecting changes, including inputs with no new rows. A later commit waits
 for the next refresh. For example, if a new order is collected before its
 customer arrives, the inner join first emits no match, then emits the match
 once when it consumes the customer change. These per-refresh versions do
-not freeze the inputs or change explicit time-travel pins.
+not freeze the inputs or change explicit time-travel pins. Joined window
+refreshes bind the generated snapshot names to those same collected inputs
+for both the single-reader replacement and the locked timestamp check.
+An unrelated temporary view cannot supply a locked input.
 
 For partitioned windows in CDF mode, `INCREMENTAL STRICT` does not treat a
 whole-target replacement or a diff of the entire new and old results as an
@@ -503,9 +506,11 @@ For views with both pinned and live CDF inputs, a refresh that proves no
 rows changed records the live versions without moving the pins or writing
 the MV. If an older refresh advanced only the secondary cursor, refresh
 rechecks the interval from the version recorded in the MV catalog.
-An empty feed still requires a valid lookup and target. A failed check
-leaves the cut unchanged and does not create a recovery guard. An interrupted
-publication remains guarded.
+
+Even an empty delta requires a committed target before refresh can consume
+staging or advance cursors. A failed preflight leaves the cut unchanged and
+does not create a recovery guard. An interrupted guarded publication remains
+protected.
 
 DML on a tracked base table (INSERT / DELETE / UPDATE / MERGE) is intercepted
 by `IvmDmlInterceptorRule`, which tees the change set to a per-base-table Delta

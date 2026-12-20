@@ -7155,12 +7155,14 @@ case class RefreshMaterializedViewCommand(
       lazy val consumedCut = MvMetadata.changeWatermarkProperties(
         CdfChangePropagation.consumedVersions(changeBatches).map { case (s, v) => s -> ChangeWatermark.DeltaVersion(v) }
       )
-      def verifyMixedPinnedSkip(): Unit = {
+      def verifySkippedCut(): Long = {
         // No MV mutation to roll back. Reject a stale cut before taking the publication guard.
         CommandConcurrencyInjection.maybePauseBeforeRefreshFinalize()
         MvCommandHelper.verifyPinnedSourceIdentitiesAtPath(spark, name, refreshPinnedIdentities)
-        joinedCut.verify()
-        MvStateLag.maintenanceVersion(spark, name, meta)
+        if (mixedPinnedCdf) {
+          joinedCut.verify()
+          MvStateLag.maintenanceVersion(spark, name, meta).getOrElse(meta.lastVersion)
+        } else DeltaTableVersion.requireLatest(spark, meta.location)
       }
 
       def publishSkippedCut(properties: Map[String, String]): Unit =
@@ -7169,8 +7171,7 @@ case class RefreshMaterializedViewCommand(
 
       if (noWriteOutcome.nonEmpty) {
         val outcome = noWriteOutcome.get
-        if (mixedPinnedCdf) verifyMixedPinnedSkip()
-        else enforcePinnedSourceIdentityGate(meta)
+        verifySkippedCut()
         consumeFrozenSourceDeltas()
         publishSkippedCut(meta.properties)
         propagation.markConsumed(spark, viewNameStr, changeBatches)
@@ -9656,9 +9657,8 @@ case class RefreshMaterializedViewCommand(
               )
               // Gate on pinned identity before consuming changes or publishing
               // any (source-advance) metadata for this no-MV-write skip.
-              if (mixedPinnedCdf) verifyMixedPinnedSkip()
+              val unchangedVersion = verifySkippedCut()
               beginPinnedGuardBeforeMutation()
-              if (!mixedPinnedCdf) enforcePinnedSourceIdentityGate(meta)
               // Mark the point past which this no-MV-write skip begins durable
               // publication (frozen-delta consume, source-advance metadata/version
               // publish, change-consume): a failure from here keeps the write-ahead
@@ -9668,7 +9668,6 @@ case class RefreshMaterializedViewCommand(
               consumeFrozenSourceDeltas()
               preparedSourceAdvance match {
                 case Some(advance) =>
-                  val unchangedVersion = DeltaTableVersion.requireLatest(spark, meta.location)
                   MvCatalog.upsert(
                     spark,
                     advance.updatedMeta(meta.copy(properties = refreshProperties), unchangedVersion)
@@ -11606,6 +11605,11 @@ case class RefreshMaterializedViewCommand(
                   Some(mergeTargetId)
                 else None
 
+              // Resolve only this refresh's generated aliases, directly to the verified
+              // end-version frames. A catalog temp view is not proof of a locked input.
+              def collectedWindow(sql: String): Option[LogicalPlan] =
+                AppendOnlyProjection.analyzeWithResolvedSources(spark, sql, currentSourceRelations, currentRelations)
+
               // A single-reader window can register the analyzed SELECT so
               // looking up the snapshot and executing the replacement do not each
               // re-resolve the same sources. Keep the normal SQL path for any other form.
@@ -11615,7 +11619,9 @@ case class RefreshMaterializedViewCommand(
                 if (!sql.startsWith(prefix) || lockedInputs.isEmpty || SparkTimeTravelSql.hasSnapshotPin(sql))
                   return false
                 val body = sql.substring(prefix.length).trim
-                val plan = AppendOnlyProjection.analyzeWithResolvedSources(spark, body, lockedInputs)
+                val plan =
+                  if (currentRelations.nonEmpty) collectedWindow(body)
+                  else AppendOnlyProjection.analyzeWithResolvedSources(spark, body, lockedInputs)
                 plan.filter(stableWindowSnapshot).exists { query =>
                   val ranked = if (groupRepairEnabled) UnionKeyLookups.ranked(query) else None
                   if (ranked.isDefined) profile.appendStep("window_union_rank_lookup", "", 0L)
@@ -11974,19 +11980,25 @@ case class RefreshMaterializedViewCommand(
                     }
                     current <- profile.timeStep("window_upstream_disjoint_probe") {
                       Try {
-                        val rows    = spark.sql(shared.query)
-                        val current = rows.queryExecution.analyzed
-                        val stored  = spark.sql(previous._1)
-                        val disjoint = current.output.map(a => a.name -> a.dataType) ==
-                          stored.schema.fields.toSeq.map(f => f.name -> f.dataType) &&
-                          stableWindowSnapshot(current) &&
-                          WindowActiveKeys.disjointUpstreamTimestamps(
-                            spark,
-                            current,
-                            stored,
-                            lockedUpstreams.map(_.deltaLogDataPath).toSet
-                          )
-                        if (disjoint) Some(rows) else None
+                        val rows =
+                          if (currentRelations.isEmpty) Some(spark.sql(shared.query))
+                          else
+                            collectedWindow(shared.query).map { plan =>
+                              org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan)
+                            }
+                        rows.filter { input =>
+                          val current = input.queryExecution.analyzed
+                          val stored  = spark.sql(previous._1)
+                          current.output.map(a => a.name -> a.dataType) ==
+                            stored.schema.fields.toSeq.map(f => f.name -> f.dataType) &&
+                            stableWindowSnapshot(current) &&
+                            WindowActiveKeys.disjointUpstreamTimestamps(
+                              spark,
+                              current,
+                              stored,
+                              lockedUpstreams.map(_.deltaLogDataPath).toSet
+                            )
+                        }
                       }.toOption.flatten
                     }
                   } yield (shared.query, stages, current)

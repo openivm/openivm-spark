@@ -43,13 +43,16 @@ class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-ex
     }
   }
 
-  private final class MixedCut(suffix: String, nested: Boolean = false) {
-    val mv                     = s"rn_mixed_$suffix"
-    val fact                   = s"${mv}_fact"
-    val dim                    = s"${mv}_dim"
-    val hash                   = "0123456789abcdef0123456789abcdef"
-    def query(v: Long): String = s"SELECT f.id, d.label FROM $fact VERSION AS OF $v f JOIN $dim d ON f.id=d.id"
-    def meta                   = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+  private final class MixedCut(suffix: String, nested: Boolean = false, pinned: Boolean = true) {
+    val mv   = s"rn_mixed_$suffix"
+    val fact = s"${mv}_fact"
+    val dim  = s"${mv}_dim"
+    val hash = "0123456789abcdef0123456789abcdef"
+    def query(v: Long): String = {
+      val pin = if (pinned) s" VERSION AS OF $v" else ""
+      s"SELECT f.id, d.label FROM $fact$pin f JOIN $dim d ON f.id=d.id"
+    }
+    def meta = MvCatalog.lookup(spark, TableIdentifier(mv)).get
     def refresh(): String =
       sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
     def advance(): Unit = sql(s"ALTER MATERIALIZED VIEW $mv ADVANCE SOURCE VERSIONS ($fact = 2)").collect()
@@ -63,7 +66,7 @@ class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-ex
     sql(
       s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') AS ${query(1)}"
     )
-    sql(s"INSERT INTO $fact VALUES (2)")
+    if (pinned) sql(s"INSERT INTO $fact VALUES (2)")
     val lookup  = s"default.$dim"
     val initial = meta
     initial.changeWatermarks(lookup) shouldBe ChangeWatermark.DeltaVersion(1L)
@@ -99,7 +102,7 @@ class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-ex
     }
   }
 
-  private def runtimeCut(label: String): MixedCut = {
+  private def runtimeCut(label: String, pinned: Boolean = true): MixedCut = {
     restartSpark(
       Map(
         FeatureGate.StateSyncAsyncEnabledKey        -> "false",
@@ -107,10 +110,26 @@ class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-ex
         FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true"
       )
     )
-    val cut = new MixedCut(label, nested = true)
+    val cut = new MixedCut(label, nested = true, pinned = pinned)
     sql(s"OPTIMIZE ${cut.dim}").collect()
     cut.end shouldBe 2L
     cut
+  }
+
+  it("retains both CDF cursors when the runtime-empty target is unavailable") {
+    val cut     = runtimeCut("missing_target", pinned = false)
+    def cursors = CdfWatermarkCatalog.getAll(spark, cut.mv, cut.initial.sourceTables)
+    val before  = cursors
+    intercept[IllegalStateException] {
+      RuntimeEmptyTarget.unavailableAtFinalize(cut.initial.location)(cut.refresh())
+    }.getMessage should include("no committed Delta version")
+    cut.meta shouldBe cut.initial
+    cursors shouldBe before
+    mvDataVersion(cut.mv) shouldBe cut.initial.lastVersion
+    cut.refresh() shouldBe "runtime_empty_delta_skip"
+    CdfWatermarkCatalog.get(spark, cut.mv, cut.lookup) shouldBe Some(cut.end)
+    mvDataVersion(cut.mv) shouldBe cut.initial.lastVersion
+    assertMvCorrect(cut.mv, cut.query(1))
   }
 
   Seq("lookup", "target").foreach { changed =>
