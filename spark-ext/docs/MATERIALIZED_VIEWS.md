@@ -503,6 +503,9 @@ For views with both pinned and live CDF inputs, a refresh that proves no
 rows changed records the live versions without moving the pins or writing
 the MV. If an older refresh advanced only the secondary cursor, refresh
 rechecks the interval from the version recorded in the MV catalog.
+An empty feed still requires a valid lookup and target. A failed check
+leaves the cut unchanged and does not create a recovery guard. An interrupted
+publication remains guarded.
 
 DML on a tracked base table (INSERT / DELETE / UPDATE / MERGE) is intercepted
 by `IvmDmlInterceptorRule`, which tees the change set to a per-base-table Delta

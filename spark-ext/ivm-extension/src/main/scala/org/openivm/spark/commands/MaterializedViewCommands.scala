@@ -7155,18 +7155,22 @@ case class RefreshMaterializedViewCommand(
       lazy val consumedCut = MvMetadata.changeWatermarkProperties(
         CdfChangePropagation.consumedVersions(changeBatches).map { case (s, v) => s -> ChangeWatermark.DeltaVersion(v) }
       )
+      def verifyMixedPinnedSkip(): Unit = {
+        // No MV mutation to roll back. Reject a stale cut before taking the publication guard.
+        CommandConcurrencyInjection.maybePauseBeforeRefreshFinalize()
+        MvCommandHelper.verifyPinnedSourceIdentitiesAtPath(spark, name, refreshPinnedIdentities)
+        joinedCut.verify()
+        MvStateLag.maintenanceVersion(spark, name, meta)
+      }
+
       def publishSkippedCut(properties: Map[String, String]): Unit =
-        if (recordCommittedCut && consumedCut.nonEmpty) {
-          if (mixedPinnedCdf) {
-            joinedCut.verify()
-            MvStateLag.maintenanceVersion(spark, name, meta)
-          }
+        if (recordCommittedCut && consumedCut.nonEmpty)
           MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
-        }
 
       if (noWriteOutcome.nonEmpty) {
         val outcome = noWriteOutcome.get
-        enforcePinnedSourceIdentityGate(meta)
+        if (mixedPinnedCdf) verifyMixedPinnedSkip()
+        else enforcePinnedSourceIdentityGate(meta)
         consumeFrozenSourceDeltas()
         publishSkippedCut(meta.properties)
         propagation.markConsumed(spark, viewNameStr, changeBatches)
@@ -9652,8 +9656,9 @@ case class RefreshMaterializedViewCommand(
               )
               // Gate on pinned identity before consuming changes or publishing
               // any (source-advance) metadata for this no-MV-write skip.
+              if (mixedPinnedCdf) verifyMixedPinnedSkip()
               beginPinnedGuardBeforeMutation()
-              enforcePinnedSourceIdentityGate(meta)
+              if (!mixedPinnedCdf) enforcePinnedSourceIdentityGate(meta)
               // Mark the point past which this no-MV-write skip begins durable
               // publication (frozen-delta consume, source-advance metadata/version
               // publish, change-consume): a failure from here keeps the write-ahead
@@ -9661,9 +9666,9 @@ case class RefreshMaterializedViewCommand(
               // a clean revert.
               preparedSourceAdvance.foreach(_.markFinalizeStarted())
               consumeFrozenSourceDeltas()
-              val unchangedVersion = DeltaTableVersion.requireLatest(spark, meta.location)
               preparedSourceAdvance match {
                 case Some(advance) =>
+                  val unchangedVersion = DeltaTableVersion.requireLatest(spark, meta.location)
                   MvCatalog.upsert(
                     spark,
                     advance.updatedMeta(meta.copy(properties = refreshProperties), unchangedVersion)

@@ -1,10 +1,10 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.commands.MaterializedViewLifecycle
+import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle}
 import org.openivm.spark.common.{CdfWatermarkCatalog, ChangeWatermark, DeltaCommitClassifier, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-import org.apache.spark.sql.Row
+import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 
 class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-exit") with CdfMode {
@@ -97,6 +97,69 @@ class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-ex
       cut.advance()
       assertMvCorrect(cut.mv, cut.query(2))
     }
+  }
+
+  private def runtimeCut(label: String): MixedCut = {
+    restartSpark(
+      Map(
+        FeatureGate.StateSyncAsyncEnabledKey        -> "false",
+        FeatureGate.NoopFastExitEnabledKey          -> "false",
+        FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true"
+      )
+    )
+    val cut = new MixedCut(label, nested = true)
+    sql(s"OPTIMIZE ${cut.dim}").collect()
+    cut.end shouldBe 2L
+    cut
+  }
+
+  Seq("lookup", "target").foreach { changed =>
+    it(s"rejects a late $changed change before taking the runtime-empty pin guard") {
+      val cut     = runtimeCut(s"guard_$changed")
+      def cursors = CdfWatermarkCatalog.getAll(spark, cut.mv, cut.initial.sourceTables)
+      val before  = cursors
+      val target  = s"delta.`${cut.initial.location}`"
+      val failure = intercept[IllegalArgumentException] {
+        CommandConcurrencyInjection.withBeforeRefreshFinalize {
+          if (changed == "lookup") {
+            sql(s"DROP TABLE ${cut.dim}")
+            sql(s"CREATE TABLE ${cut.dim} USING DELTA AS SELECT 1 AS id, 'new' AS label, array(1) AS unused")
+            sql(s"INSERT INTO ${cut.dim} VALUES (2,'b',array(1)),(2,'b',array(1))")
+          } else spark.sql(s"ALTER TABLE $target SET TBLPROPERTIES ('test.guard'='changed')").collect()
+        }(cut.refresh())
+      }
+      val reason =
+        if (changed == "lookup") "changed physical identity after collection" else "Unproven target maintenance"
+      failure.getMessage should include(reason)
+      cut.meta shouldBe cut.initial
+      cursors shouldBe before
+      mvDataVersion(cut.mv) shouldBe cut.initial.lastVersion + (if (changed == "lookup") 0L else 1L)
+      assertMvCorrect(cut.mv, "SELECT 1 AS id, 'a' AS label")
+      if (changed == "lookup") {
+        refreshMv(cut.mv)
+        assertMvCorrect(cut.mv, cut.query(1))
+        cut.advance()
+        assertMvCorrect(cut.mv, cut.query(2))
+      } else {
+        intercept[IllegalArgumentException](cut.refresh()).getMessage should include(reason)
+        cut.meta shouldBe cut.initial
+        cursors shouldBe before
+      }
+    }
+  }
+
+  it("keeps a partial runtime-empty pin guard when acquisition fails after validation") {
+    val cut     = runtimeCut("guard_interrupted")
+    def cursors = CdfWatermarkCatalog.getAll(spark, cut.mv, cut.initial.sourceTables)
+    val before  = cursors
+    intercept[IllegalStateException] {
+      CommandConcurrencyInjection.withForcedOperationGuardWriteFailure(cut.refresh())
+    }.getMessage should include("cannot acquire the durable pinned-operation guard")
+    intercept[AnalysisException](cut.refresh()).getMessage should include("repair-required")
+    intercept[AnalysisException](cut.advance()).getMessage should include("repair-required")
+    cut.meta shouldBe cut.initial
+    cursors shouldBe before
+    mvDataVersion(cut.mv) shouldBe cut.initial.lastVersion
   }
 
   it("rechecks a historical secondary-only mixed pinned CDF skip and never advances across unconsumed rows") {
