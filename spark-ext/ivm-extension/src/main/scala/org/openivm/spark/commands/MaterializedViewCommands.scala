@@ -2868,6 +2868,31 @@ private[commands] object MvCommandHelper {
     (qualNames, qualSchemas, compileSchemas, shortToQual)
   }
 
+  // The native compiler and openivm_delta_<table> share a case-insensitive, unqualified namespace.
+  def requireDistinctCdfSourceNames(
+      spark: SparkSession,
+      sources: Seq[String],
+      usesCompiler: => Boolean = true
+  ): Unit =
+    if (sources.size > 1 && FeatureGate.changeFeedMode(spark) == ChangeFeedMode.Cdf) {
+      val conflicts = sources.distinct
+        .groupBy(_.split("\\.").last.toLowerCase(java.util.Locale.ROOT))
+        .valuesIterator
+        .filter(_.size > 1)
+        .flatten
+        .toSeq
+        .sorted
+      if (conflicts.nonEmpty && usesCompiler)
+        throw new AnalysisException(
+          "_LEGACY_ERROR_TEMP_2273",
+          Map(
+            "message" -> ("Incremental CDF refresh requires distinct source table names across schemas. " +
+              s"Sources with duplicate short names: ${conflicts.mkString(", ")}. " +
+              "Rename the conflicting tables; SQL aliases do not change the generated feed names.")
+          )
+        )
+    }
+
   /** Extract the GROUP BY key column names from an analyzed LogicalPlan. */
   def extractGroupKeys(analyzed: LogicalPlan): Seq[String] =
     analyzed
@@ -3475,13 +3500,27 @@ case class CreateMaterializedViewCommand(
     statementHash: String = ""
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] =
+  override def run(spark: SparkSession): Seq[Row] = {
+    // On the first Delta-backed CREATE even the existence and replacement probes initialize the catalog.
+    if (
+      sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full &&
+      FeatureGate.changeFeedMode(spark) == ChangeFeedMode.Cdf && MvCatalog.mayInitializeDeltaCatalog(spark)
+    ) {
+      val plan    = spark.sessionState.executePlan(query).analyzed
+      val sources = MvCommandHelper.collectSourceSchemas(plan)._1
+      MvCommandHelper.requireDistinctCdfSourceNames(
+        spark,
+        sources,
+        usesCompiler = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, plan, sources).isEmpty
+      )
+    }
     if (orReplace) MaterializedViewReplacement.run(spark, this)
     else
       DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         runStatement(spark, approval)
       }
+  }
 
   private def createSourceLockKeys(spark: SparkSession, plan: LogicalPlan, sources: Seq[String]): Set[String] = {
     // Resolve twice: discovery takes each streaming writer's read lock, then admission rechecks under those locks.
@@ -3694,7 +3733,6 @@ case class CreateMaterializedViewCommand(
     profile.timeStep("create_mv_system_tables", "scope=mv_and_staging") {
       MvCatalog.ensureTables(spark)
       if (propagation.requiresDmlInterception) StagingCatalog.ensureTables(spark)
-      CdfWatermarkCatalog.ensureTables(spark)
     }
 
     // Existence guard
@@ -3739,11 +3777,6 @@ case class CreateMaterializedViewCommand(
       case None => None
     }
 
-    // A fresh CREATE (the view did not exist above) deterministically FORCE-clears
-    // any stale pinned-operation guard for this name (the explicit DROP+recreate
-    // recovery), regardless of a prior op's token.
-    if (replaced.isEmpty) MvCommandHelper.forceClearPinnedOperationGuard(spark, name)
-
     // Analyze once and reuse the resolved relation nodes for source discovery,
     // query-shape extraction, and full source schemas.
     val analyzed = profile.timeStep("create_analyze_query") {
@@ -3760,6 +3793,16 @@ case class CreateMaterializedViewCommand(
         "_LEGACY_ERROR_TEMP_2273",
         Map("message" -> s"Delta sources for '${metaName(name)}' changed during CREATE admission")
       )
+
+    lazy val clockedCdf = ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames)
+    if (sourceOptions.isEmpty && refreshPolicy != RefreshPolicy.Full)
+      requireDistinctCdfSourceNames(spark, qualNames, usesCompiler = clockedCdf.isEmpty)
+    CdfWatermarkCatalog.ensureTables(spark)
+
+    // A fresh CREATE (the view did not exist above) deterministically FORCE-clears
+    // any stale pinned-operation guard for this name (the explicit DROP+recreate
+    // recovery), regardless of a prior op's token.
+    if (replaced.isEmpty) MvCommandHelper.forceClearPinnedOperationGuard(spark, name)
 
     // Resolve the body's snapshot pins to their operational sources by physical
     // Delta identity ONCE, and reuse the result for the compiler overlay and
@@ -3879,7 +3922,7 @@ case class CreateMaterializedViewCommand(
     var authoritativeClassification = Option.empty[EffectiveClassification]
     val clocked =
       if (sourceRules.nonEmpty) Some(DeltaInputs.program(spark, originalQueryText, analyzed, qualNames))
-      else ClockedCdf.admit(spark, refreshPolicy, originalQueryText, analyzed, qualNames)
+      else clockedCdf
     val compiled = if (clocked.isDefined) {
       authoritativeClassification = clocked.map(_.classification)
       clocked.get.compiled

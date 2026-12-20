@@ -7,6 +7,15 @@ A qualified source can share the MV's unqualified name when it lives in a
 different schema. OpenIVM keeps the input and MV separate without changing the
 view definition or its Spark table names.
 
+In CDF mode, the native incremental plan uses the unqualified table name for
+each source's change feed. For example, `east.orders` and `west.orders` would
+both use `openivm_delta_orders`. `CREATE` rejects the conflicting sources
+before writing the view. Rename one table, for example to `west.west_orders`;
+SQL aliases do not change the feed names. A self-join of a single source
+does not conflict. `EXPLAIN CREATE` and `SHOW REFRESH SQL` check the same
+rule. An explicit `REFRESH POLICY FULL` uses the defining query, but switching
+to a policy that needs the native plan requires distinct source names.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its

@@ -313,6 +313,7 @@ private[commands] object RefreshPolicyTransition {
     } else {
       val (sources, schemas, compileSchemas, shortToQual) = collectSourceSchemas(plan)
       require(sources.toSet == meta.sourceTables.toSet, "Source bindings changed since CREATE")
+      requireDistinctCdfSourceNames(spark, sources)
       ChangePropagationFactory.forSession(spark).validateSources(spark, sources)
       val binding = requirePinBinding(
         spark,
