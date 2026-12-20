@@ -303,9 +303,16 @@ In Delta CDF mode, `INCREMENTAL STRICT` publishes grouped MIN/MAX replacements
 in one target `MERGE` for a single source or an `INNER JOIN` of two locked
 managed inputs when OpenIVM can verify the affected keys and unique output
 rows per key. Readers see the old or new groups, never a gap between deletion
-and reinsertion. Children consume the target's CDF. This covers the row
-changes, not catalog publication, `state_lag` recovery, or zero-count cleanup
-for additive aggregates.
+and reinsertion.
+
+For single-source `GROUP BY` with non-distinct `COUNT` and `SUM`, a normal
+STRICT CDF refresh folds empty-group cleanup into the signed aggregate `MERGE`
+when it recognizes the native upsert and can verify the `COUNT(*)` alias or
+hidden `openivm_count_star`. Retracting the last row deletes the group without
+publishing a zero-count row. A NULL or zero sum or a zero conditional count
+does not remove a nonempty group. Other programs retain their existing cleanup.
+Children consume the target's CDF. These guarantees cover row changes, not
+catalog publication or `state_lag` recovery.
 
 ## Opt-in running-window refresh
 

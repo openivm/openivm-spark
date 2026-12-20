@@ -7431,27 +7431,29 @@ case class RefreshMaterializedViewCommand(
           !filteredBackingCascade && targetHasCdf
       val strictCdf = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         propagation.requiresMvCdf && !propagation.requiresDmlInterception
-      // CDF children consume the target commit, not a separate signed cascade. Request the
-      // same keyed recompute as a terminal MIN/MAX so both can use the verified one-MERGE apply.
-      lazy val cdfGroupedExtrema: Boolean =
+      lazy val cdfGrouped: Boolean =
         strictCdf && meta.refreshType == RefreshTypeCode.AggregateGroup && !clocked && !insertOnlyAggregate &&
           meta.lastVersion >= 0L && cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
           cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable)) &&
-          cdfAppendAllowed && !filteredBackingCascade && wrapperResets.isEmpty && (originalAnalyzed match {
-            case group: Aggregate if group.groupingExpressions.nonEmpty =>
-              val eligibleInputs =
-                if (!meta.queryHasJoin) meta.sourceTables.size == 1
-                else
-                  meta.sourceTables.size == 2 && resolvedCdf.keySet == meta.sourceTables.toSet &&
-                  joinedCut.snapshots.keySet == resolvedCdf.keySet &&
-                  group.child.collect { case join: Join => join.joinType } == Seq(Inner)
-              eligibleInputs && group.groupingExpressions.forall(k => CdfNetChangeGrouping.lossless(k.dataType)) &&
-              group.aggregateExpressions.exists(_.exists {
-                case AggregateExpression(_: Min | _: Max, _, false, None, _) => true
-                case _                                                       => false
-              })
-            case _ => false
-          })
+          cdfAppendAllowed && !filteredBackingCascade && wrapperResets.isEmpty
+      // CDF children consume the target commit, not a separate signed cascade. Request the
+      // same keyed recompute as a terminal MIN/MAX so both can use the verified one-MERGE apply.
+      lazy val cdfGroupedExtrema: Boolean =
+        cdfGrouped && (originalAnalyzed match {
+          case group: Aggregate if group.groupingExpressions.nonEmpty =>
+            val eligibleInputs =
+              if (!meta.queryHasJoin) meta.sourceTables.size == 1
+              else
+                meta.sourceTables.size == 2 && resolvedCdf.keySet == meta.sourceTables.toSet &&
+                joinedCut.snapshots.keySet == resolvedCdf.keySet &&
+                group.child.collect { case join: Join => join.joinType } == Seq(Inner)
+            eligibleInputs && group.groupingExpressions.forall(k => CdfNetChangeGrouping.lossless(k.dataType)) &&
+            group.aggregateExpressions.exists(_.exists {
+              case AggregateExpression(_: Min | _: Max, _, false, None, _) => true
+              case _                                                       => false
+            })
+          case _ => false
+        })
       lazy val cacheTierFacts = WorkloadFacts(
         // Delta CDF supplies pre/post images to downstream consumers of these grouped aggregates.
         forceViewDeltaCascade =
@@ -10226,8 +10228,9 @@ case class RefreshMaterializedViewCommand(
                     }
                   } yield rows
               } else None
-            val appendRows       = appendOnlyProjection.orElse(appendDistinctUnion)
-            var stagedInsertOnly = false
+            val appendRows          = appendOnlyProjection.orElse(appendDistinctUnion)
+            var stagedInsertOnly    = false
+            var appliedCountCleanup = false
 
             val countedDistinctWrites =
               if (
@@ -11233,6 +11236,23 @@ case class RefreshMaterializedViewCommand(
                     .headOption
                 } else None
               var atomicAggregateApplied = Option.empty[Int]
+              val atomicCountMerge =
+                if (
+                  cdfGrouped && !cdfGroupedExtrema && !distinctPresence && !meta.queryHasJoin && meta.sourceTables.size == 1
+                )
+                  for {
+                    column <- countMonoidColumn(targetStageTypes.keySet, meta)
+                    if targetStageTypes(column) == LongType
+                    aliases <- additiveCountAliases(originalAnalyzed, column)
+                    merge <- EmptyGroupDelete.atomicMerge(
+                      rewrittenSql,
+                      sqlIdent(mergeTargetId),
+                      viewDeltaPath,
+                      column,
+                      aliases
+                    )
+                  } yield merge
+                else None
 
               val allowKeyedMaxBy = spark.sparkContext.getConf
                 .getBoolean(SharedMaxByAggregateRule.KeyedRecomputeEnabledKey, false)
@@ -12345,6 +12365,13 @@ case class RefreshMaterializedViewCommand(
                   } else if (signedGroupApply.exists(_.writeIndex + 2 == idx)) {
                     // The signed stage was written before the target MERGE.
                     ()
+                  } else if (atomicCountMerge.exists(_._1 == idx)) {
+                    withPlanTimeBroadcastDisabled {
+                      executeSqlAt(atomicCountMerge.get._2, idx)
+                    }
+                    appliedCountCleanup = true
+                  } else if (appliedCountCleanup && atomicCountMerge.exists(_._1 + 1 == idx)) {
+                    logSkippedStmt(idx, "empty_group_delete_folded")
                   } else if (atomicApply.isDefined) {
                     withPlanTimeBroadcastDisabled {
                       executeSqlAt(atomicApply.get.sql, idx, sourceDispatchRule = "atomic-group-recompute-apply@1")
@@ -12763,7 +12790,7 @@ case class RefreshMaterializedViewCommand(
             // used as the bookkeeping count is either openivm_count_star
             // (added by openivm when the user query has no COUNT(*)) or the
             // user's COUNT(*) alias (extracted at CREATE time).
-            if (!distinctPresence && isCountMonoid(meta.refreshType) && !insertOnlyAggregate) {
+            if (!appliedCountCleanup && !distinctPresence && isCountMonoid(meta.refreshType) && !insertOnlyAggregate) {
               // Keep the cleanup when the compiled program has no equivalent delete.
               val programDeleted = (col: String) =>
                 EmptyGroupDelete.programDeletesEmptyGroups(rewritten.statements, mergeTargetId.table, col)
@@ -15011,6 +15038,32 @@ case class RefreshMaterializedViewCommand(
       refreshType == RefreshTypeCode.AggregateHaving ||
       refreshType == RefreshTypeCode.DistinctIncremental
 
+  private def additiveCountAliases(plan: LogicalPlan, cardinality: String): Option[Set[String]] = {
+    import org.apache.spark.sql.catalyst.expressions.Literal
+    import org.apache.spark.sql.catalyst.expressions.aggregate.{Complete, Count, Sum}
+    plan match {
+      case group: Aggregate if group.groupingExpressions.nonEmpty && cardinality != "openivm_distinct_count" =>
+        val additive = group.aggregateExpressions.forall {
+          case Alias(AggregateExpression(_: Count | _: Sum, Complete, false, None, _), _) => true
+          case a: Alias => group.groupingExpressions.exists(_.semanticEquals(a.child))
+          case key      => group.groupingExpressions.exists(_.semanticEquals(key))
+        }
+        if (!additive || !group.aggregateExpressions.exists(_.exists(_.isInstanceOf[AggregateExpression]))) return None
+        val counts = group.aggregateExpressions.collect {
+          case Alias(AggregateExpression(c: Count, Complete, false, None, _), name) => name -> c
+        }.toMap
+        // COUNT(expr) can be zero in a live group. Only a hidden count or an unfiltered
+        // count of a non-null literal measures the number of input rows.
+        val hidden = cardinality == "openivm_count_star" && !group.output.exists(_.name.equalsIgnoreCase(cardinality))
+        val explicit = counts.get(cardinality).exists {
+          case Count(Seq(l: Literal)) => l.value != null
+          case _                      => false
+        }
+        if (hidden || explicit) Some(counts.keySet) else None
+      case _ => None
+    }
+  }
+
   /** Resolve the column that tracks group cardinality for an incremental
     * aggregate refresh:
     *  - Prefer `openivm_count_star` when openivm emitted it (no user COUNT(*)
@@ -15030,6 +15083,10 @@ case class RefreshMaterializedViewCommand(
     val cols: Set[String] =
       try spark.table(sqlIdent(name)).schema.fieldNames.toSet
       catch { case _: Throwable => Set.empty[String] }
+    countMonoidColumn(cols, meta)
+  }
+
+  private def countMonoidColumn(cols: Set[String], meta: MvMetadata): Option[String] = {
     // openivm injects `openivm_count_star` for AGGREGATE_GROUP / AGGREGATE_HAVING, and
     // `openivm_distinct_count` for views compiled from SELECT DISTINCT (which OpenIVM also
     // classifies as AGGREGATE_GROUP with a different hidden-column name).
