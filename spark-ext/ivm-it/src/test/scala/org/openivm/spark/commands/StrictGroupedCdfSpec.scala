@@ -118,6 +118,100 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     }
   }
 
+  private def refreshExtrema(view: String, expected: String, stable: String, child: Option[String]): Unit = {
+    val path  = mvDataLocation(view)
+    val start = mvDataVersion(view)
+    guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+    val end = mvDataVersion(view)
+    metadata(view).lastVersion shouldBe end
+    assertMvCorrect(view, expected)
+
+    val feed = spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start + 1)
+      .option("endingVersion", end)
+      .load(path)
+    val writes = feed.select("_commit_version").distinct().collect()
+    writes should have length 1
+    feed.where(stable).count() shouldBe 0L
+    val previous              = spark.read.format("delta").option("versionAsOf", start).load(path)
+    val current               = spark.read.format("delta").option("versionAsOf", writes.head.getLong(0)).load(path)
+    def images(kinds: String) = feed.where(s"_change_type IN ($kinds)").selectExpr(current.columns.toSeq: _*)
+    val added                 = previous.union(images("'insert','update_postimage'"))
+    val removed               = current.union(images("'delete','update_preimage'"))
+    added.exceptAll(removed).count() shouldBe 0L
+    removed.exceptAll(added).count() shouldBe 0L
+    child.foreach { name =>
+      refreshMv(name)
+      assertMvCorrect(name, expected)
+    }
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+    mvDataVersion(view) shouldBe end
+  }
+
+  private def checkExtrema(view: String, child: Option[String]): Unit = {
+    val source = s"${view}_src"
+    val body   = s"SELECT k, MIN(v) AS lo, MAX(v) AS hi FROM $source GROUP BY k"
+    sql(s"CREATE TABLE $source (k INT, v INT) USING DELTA")
+    sql(s"INSERT INTO $source VALUES (1,10),(1,15),(2,30),(3,50),(3,55),(5,70),(5,NULL)")
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    metadata(view).refreshTypeName shouldBe "AGGREGATE_GROUP"
+    child.foreach(name => sql(s"CREATE MATERIALIZED VIEW $name $strict AS SELECT k, lo, hi FROM $view"))
+
+    sql(s"DELETE FROM $source WHERE k=2 OR (k=5 AND v IS NOT NULL) OR (k=1 AND v=10)")
+    sql(s"UPDATE $source SET v=25 WHERE k=1 AND v=15")
+    sql(s"INSERT INTO $source VALUES (1,5),(4,12),(4,NULL),(4,18),(NULL,NULL),(NULL,NULL)")
+    refreshExtrema(view, body, "k = 3", child)
+    sql(s"UPDATE $source SET k=2 WHERE k=4")
+    sql(s"DELETE FROM $source WHERE k IS NULL")
+    refreshExtrema(view, body, "k = 3", child)
+  }
+
+  it("publishes terminal grouped extrema in one target commit") {
+    checkExtrema("sg_terminal", None)
+  }
+
+  it("publishes grouped extrema in one target commit with a STRICT CDF child") {
+    checkExtrema("sg_consumed", Some("sg_copy"))
+  }
+
+  it("publishes three-key extrema over two managed inputs on an append, remap and retraction") {
+    def totals(events: String, owners: String) =
+      s"""SELECT o.zone, e.bucket, e.code, COUNT(*) AS n, MAX(e.v) AS high,
+         | MAX(e.id) AS last_id, MAX(e.note) AS last_note, MAX(o.grade) AS max_grade,
+         | MAX(CASE WHEN e.v > 8 THEN e.note END) AS flagged
+         | FROM $events e INNER JOIN $owners o ON e.ref=o.ref
+         | GROUP BY o.zone, e.bucket, e.code""".stripMargin
+    sql("CREATE TABLE sg_src(id INT, ref INT, bucket INT, code STRING, v INT, note STRING) USING DELTA")
+    sql("CREATE TABLE sg_dim(ref INT, zone STRING, grade INT) USING DELTA")
+    sql("""INSERT INTO sg_src VALUES (1,1,100,'alpha',10,'a'),(2,1,100,'alpha',20,'b'),
+          | (3,2,100,'beta',30,'c'),(4,3,200,'steady',40,'d'),(5,4,NULL,NULL,5,NULL)""".stripMargin)
+    sql("INSERT INTO sg_dim VALUES (1,'east',1),(2,'east',2),(3,'west',3),(4,NULL,4),(5,'north',5)")
+    sql(s"CREATE MATERIALIZED VIEW sg_events $strict AS SELECT * FROM sg_src")
+    sql(s"CREATE MATERIALIZED VIEW sg_owners $strict AS SELECT * FROM sg_dim")
+    sql(s"CREATE MATERIALIZED VIEW sg_totals $strict AS ${totals("sg_events", "sg_owners")}")
+    sql(s"CREATE MATERIALIZED VIEW sg_totals_copy $strict AS SELECT * FROM sg_totals")
+    metadata("sg_totals").refreshTypeName shouldBe "AGGREGATE_GROUP"
+    def check(): Unit =
+      refreshExtrema("sg_totals", totals("sg_src", "sg_dim"), "code = 'steady'", Some("sg_totals_copy"))
+
+    sql("INSERT INTO sg_src VALUES (6,1,100,'alpha',25,'f'),(7,5,100,'gamma',7,'g')")
+    refreshMv("sg_events")
+    check()
+    sql("DELETE FROM sg_src WHERE id=3")
+    sql("UPDATE sg_src SET v=50 WHERE id=1")
+    sql("INSERT INTO sg_src VALUES (8,4,NULL,NULL,60,'x'),(9,6,100,'new',10,'z')")
+    sql("UPDATE sg_dim SET zone='north', grade=10 WHERE ref=1")
+    sql("INSERT INTO sg_dim VALUES (6,'south',6)")
+    refreshMv("sg_events")
+    refreshMv("sg_owners")
+    check()
+    sql("UPDATE sg_dim SET zone='south' WHERE ref=5")
+    refreshMv("sg_owners")
+    check()
+  }
+
   it("bounds stream appends and both sides of a lookup-only remap, preserving unrelated groups") {
     seed("sg_items", "sg_input")
     def ingest(): Unit = {

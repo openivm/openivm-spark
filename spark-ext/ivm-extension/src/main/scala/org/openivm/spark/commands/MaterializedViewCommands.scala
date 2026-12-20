@@ -25,9 +25,10 @@ import org.apache.spark.sql.catalyst.expressions.{
   RowOrdering,
   SubqueryExpression
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Max, Min}
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
+import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Filter,
@@ -7428,9 +7429,33 @@ case class RefreshMaterializedViewCommand(
         groupSnapshotMergeEnabled && !propagation.requiresDmlInterception && propagation.requiresMvCdf &&
           cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size && cdfRebaselineReasons.isEmpty &&
           !filteredBackingCascade && targetHasCdf
+      val strictCdf = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
+        propagation.requiresMvCdf && !propagation.requiresDmlInterception
+      // CDF children consume the target commit, not a separate signed cascade. Request the
+      // same keyed recompute as a terminal MIN/MAX so both can use the verified one-MERGE apply.
+      lazy val cdfGroupedExtrema: Boolean =
+        strictCdf && meta.refreshType == RefreshTypeCode.AggregateGroup && !clocked && !insertOnlyAggregate &&
+          meta.lastVersion >= 0L && cdfChangeBatches.nonEmpty && cdfChangeBatches.size == changeBatches.size &&
+          cdfChangeBatches.forall(b => b.hasBaseline && meta.sourceTables.contains(b.baseTable)) &&
+          cdfAppendAllowed && !filteredBackingCascade && wrapperResets.isEmpty && (originalAnalyzed match {
+            case group: Aggregate if group.groupingExpressions.nonEmpty =>
+              val eligibleInputs =
+                if (!meta.queryHasJoin) meta.sourceTables.size == 1
+                else
+                  meta.sourceTables.size == 2 && resolvedCdf.keySet == meta.sourceTables.toSet &&
+                  joinedCut.snapshots.keySet == resolvedCdf.keySet &&
+                  group.child.collect { case join: Join => join.joinType } == Seq(Inner)
+              eligibleInputs && group.groupingExpressions.forall(k => CdfNetChangeGrouping.lossless(k.dataType)) &&
+              group.aggregateExpressions.exists(_.exists {
+                case AggregateExpression(_: Min | _: Max, _, false, None, _) => true
+                case _                                                       => false
+              })
+            case _ => false
+          })
       lazy val cacheTierFacts = WorkloadFacts(
         // Delta CDF supplies pre/post images to downstream consumers of these grouped aggregates.
-        forceViewDeltaCascade = !insertOnlyAggregate && !unconsumedCascade && !cdfCurrentDiffMerge,
+        forceViewDeltaCascade =
+          !insertOnlyAggregate && !unconsumedCascade && !cdfCurrentDiffMerge && !cdfGroupedExtrema,
         runningWindowIncremental = FeatureGate.windowRunningIncrementalEnabled(spark),
         assumeInsertOnly = insertOnlyAggregate ||
           (FeatureGate.windowRunningIncrementalEnabled(spark) &&
@@ -8758,10 +8783,8 @@ case class RefreshMaterializedViewCommand(
       // Only fully locked feeds may supply a repair without direct source pins.
       lazy val feedRepairAllowed = groupRepairEnabled && wrapperResets.isEmpty &&
         resolvedCdf.keySet == meta.sourceTables.toSet
-      lazy val hasUnion     = AppendOnlyProjection.hasUnionAll(meta.querySql)
-      val partitionedWindow = meta.refreshType == RefreshTypeCode.WindowPartition
-      val strictCdf = meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
-        propagation.requiresMvCdf && !propagation.requiresDmlInterception
+      lazy val hasUnion            = AppendOnlyProjection.hasUnionAll(meta.querySql)
+      val partitionedWindow        = meta.refreshType == RefreshTypeCode.WindowPartition
       lazy val strictWindow        = partitionedWindow && strictCdf && WindowPartitionKeys.partitioned(signedPlan)
       lazy val strictGroup         = strictCdf && joinedGroup
       lazy val strictDistinctUnion = requireCommittedCut && distinctUnion
@@ -11192,9 +11215,9 @@ case class RefreshMaterializedViewCommand(
                 else None
               val atomicAggregateApply =
                 if (
-                  meta.refreshType == RefreshTypeCode.AggregateGroup && propagation.requiresDmlInterception &&
-                  preparedSourceAdvance.isEmpty &&
-                  spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.atomicGroupRecompute.enabled", false)
+                  meta.refreshType == RefreshTypeCode.AggregateGroup && preparedSourceAdvance.isEmpty &&
+                  (cdfGroupedExtrema || (propagation.requiresDmlInterception &&
+                    spark.sparkContext.getConf.getBoolean("spark.openivm.refresh.atomicGroupRecompute.enabled", false)))
                 ) {
                   rewrittenSql
                     .sliding(3)

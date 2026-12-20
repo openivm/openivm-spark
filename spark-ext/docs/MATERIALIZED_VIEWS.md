@@ -299,6 +299,14 @@ MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 AGGREGATE_GROUP or SIMPLE_PROJECTION path (`JoinsSpec`). MV-over-MV chains are
 supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
 
+In Delta CDF mode, `INCREMENTAL STRICT` publishes grouped MIN/MAX replacements
+in one target `MERGE` for a single source or an `INNER JOIN` of two locked
+managed inputs when OpenIVM can verify the affected keys and unique output
+rows per key. Readers see the old or new groups, never a gap between deletion
+and reinsertion. Children consume the target's CDF. This covers the row
+changes, not catalog publication, `state_lag` recovery, or zero-count cleanup
+for additive aggregates.
+
 ## Opt-in running-window refresh
 
 Set `spark.openivm.refresh.windowRunningIncremental.enabled=true` before starting

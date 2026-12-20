@@ -613,8 +613,10 @@ object SparkRefreshRewriter {
     val delta                           = s"delta.`${deltaPath.replace("`", "``")}`"
     val deltaPattern                    = java.util.regex.Pattern.quote(delta)
     val id                              = "[A-Za-z_][A-Za-z0-9_]*"
+    val column                          = s"(?:$id|`$id`)"
+    val columnList                      = s"$column(?:, $column)*"
     val deletePattern = (
-      s"(?i)^MERGE INTO $targetPattern AS v USING \\( select distinct ($id(?:, $id)*) from $deltaPattern \\) " +
+      s"(?i)^MERGE INTO $targetPattern AS v USING \\( select distinct ($columnList) from $deltaPattern \\) " +
         "AS d ON (.+) WHEN MATCHED THEN DELETE$"
     ).r
     val (keys, deleteOn) = normalized(delete) match {
@@ -623,22 +625,23 @@ object SparkRefreshRewriter {
     }
     val upsertPattern = (
       s"(?i)^MERGE INTO $targetPattern v USING (openivm_recompute_$id) d ON (.+?) " +
-        s"WHEN MATCHED THEN UPDATE SET (.+?) WHEN NOT MATCHED THEN INSERT \\(($id(?:, $id)*)\\) VALUES \\((.+)\\)$$"
+        s"WHEN MATCHED THEN UPDATE SET (.+?) WHEN NOT MATCHED THEN INSERT \\(($columnList)\\) VALUES \\((.+)\\)$$"
     ).r
     val (name, upsertOn, updates, columns, values) = normalized(upsert) match {
       case upsertPattern(name, on, updates, cols, values) => (name, on, updates, cols.split(", ").toSeq, values)
       case _                                              => return None
     }
+    val keyNames    = keys.map(stripBackticks)
+    val columnNames = columns.map(stripBackticks)
     val upsertMatch = keys.map(k => s"v.$k <=> d.$k").mkString(" AND ")
     val deleteMatch = keys.map(k => s"d.$k <=> v.$k").mkString(" AND ")
     if (
-      deleteOn != deleteMatch || upsertOn != upsertMatch || keys.distinct != keys ||
-      columns.distinct != columns || !keys.forall(columns.contains) ||
+      deleteOn != deleteMatch || upsertOn != upsertMatch || keyNames.distinct != keyNames ||
+      columnNames.distinct != columnNames || !keys.forall(columns.contains) ||
       updates != columns.filterNot(keys.contains).map(c => s"$c = d.$c").mkString(", ") ||
       values != columns.map(c => s"d.$c").mkString(", ")
     ) return None
-    val keyNames = keys.mkString(", ")
-    val affected = s"select distinct $keyNames from $delta"
+    val affected = s"select distinct ${keys.mkString(", ")} from $delta"
     // Native refresh stages arrive as backticked temp views; older compilers emit a bare name.
     val prefixes      = Seq(name, s"`$name`").map(n => s"CREATE OR REPLACE TEMPORARY VIEW $n AS ")
     val scope         = keys.map(k => s"openivm_aff.$k <=> openivm_recompute.$k").mkString(" AND ")
@@ -647,7 +650,7 @@ object SparkRefreshRewriter {
     if (!prefixes.exists(snapshot.startsWith) || !snapshot.endsWith(expectedScope)) return None
 
     val marker = "__openivm_aggregate_present"
-    if (columns.exists(_.equalsIgnoreCase(marker))) return None
+    if (columnNames.exists(_.equalsIgnoreCase(marker))) return None
     val sourceColumns = columns.map(c => if (keys.contains(c)) s"a.$c" else s"n.$c").mkString(", ")
     val scopeJoin     = keys.map(k => s"a.$k <=> n.$k").mkString(" AND ")
     val sql = s"""MERGE INTO $target v USING (
@@ -659,7 +662,7 @@ object SparkRefreshRewriter {
                  |WHEN MATCHED THEN UPDATE SET $updates
                  |WHEN NOT MATCHED AND d.$marker IS NOT NULL THEN INSERT (${columns.mkString(", ")}) VALUES ($values)
                  |""".stripMargin
-    Some(AtomicGroupApply(sql, name, keys))
+    Some(AtomicGroupApply(sql, name, keyNames))
   }
 
   /** Recognize the native three-statement left-join replacement program. */
