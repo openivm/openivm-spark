@@ -36,6 +36,7 @@ import org.apache.spark.sql.functions.{max, min}
 import org.apache.spark.sql.openivm.StreamingDatasetAccess
 import org.apache.spark.sql.types.{
   ArrayType,
+  BinaryType,
   BooleanType,
   DataType,
   DoubleType,
@@ -1143,16 +1144,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       f.name.equalsIgnoreCase("openivm_active_sign") || f.name.equalsIgnoreCase("openivm_active_net")
     )
 
+  // Determinism alone does not make a predicate safe on transient change images.
+  private def safeProbe(e: Expression): Boolean = e match {
+    case _: Attribute | _: Literal => true
+    case c: Cast =>
+      (c.isTryCast || Cast.canUpCast(c.child.dataType, c.dataType) ||
+        (c.child.dataType == StringType && c.dataType == BinaryType)) && safeProbe(c.child)
+    case _: BinaryComparison | _: And | _: Or | _: Not | _: In | _: InSet | _: IsNull | _: IsNotNull | _: If |
+        _: CaseWhen | _: Coalesce | _: NullIf | _: Lower | _: Upper | _: StringTrim | _: GetStructField =>
+      e.children.forall(safeProbe)
+    case other if SparkExpressionCompat.isCommonExpressionBinding(other) => other.children.forall(safeProbe)
+    case _                                                               => false
+  }
+
   // The existing key proof can replace a whole output bucket. Pushing that key below
   // every aggregate additionally requires one inherited owner shared by all lookups.
   def groupedInput(root: LogicalPlan): Option[ClockedCdf.Plan] = {
-    def aligned(node: LogicalPlan, key: Expression, belowGroup: Boolean): Boolean =
+    def aligned(node: LogicalPlan, key: Expression, belowGroup: Boolean, probes: Terms = Nil): Boolean =
       key.references.nonEmpty && key.references.subsetOf(node.outputSet) && (node match {
-        case p: Project => aligned(p.child, through(key, p.output, p.projectList), belowGroup)
-        case _: Filter | _: SubqueryAlias | _: Sort => aligned(node.children.head, key, belowGroup)
+        case p: Project =>
+          def expand(e: Expression) = through(e, p.output, p.projectList)
+          aligned(p.child, expand(key), belowGroup, probes.map(expand))
+        case f: Filter if belowGroup                => aligned(f.child, key, belowGroup, f.condition +: probes)
+        case _: Filter | _: SubqueryAlias | _: Sort => aligned(node.children.head, key, belowGroup, probes)
         case g: Generate if belowGroup && !g.outer && g.generator.isInstanceOf[Stack] =>
-          aligned(g.child, key, belowGroup)
-        case _ if belowGroup => WindowRefreshSources.identifier(node).isDefined
+          // Generated filters stay above STACK, but the owner moves below them.
+          aligned(g.child, key, belowGroup, Seq(key))
+        case _ if belowGroup => WindowRefreshSources.identifier(node).isDefined && probes.forall(safeProbe)
         case a: Aggregate if a.groupingExpressions.size == 1 =>
           val group = a.groupingExpressions.head
           group.semanticEquals(through(key, a.output, a.aggregateExpressions)) && aligned(

@@ -22,7 +22,9 @@ private[commands] object DeltaInputs {
   import DistinctPresence.quote
   import RewriteLineage.sha256Utf8
 
-  private val json = new ObjectMapper()
+  private val json        = new ObjectMapper()
+  private val TextDecoder = "cdf_text_decoder"
+  private val RawBytes    = "raw_bytes_v1"
 
   final case class Rule(policy: DeltaSourcePolicy, managed: Boolean, projection: Option[RetainedProjection]) {
     def columns: Seq[String] = projection.toSeq.flatMap(_.columns)
@@ -127,6 +129,9 @@ private[commands] object DeltaInputs {
 
   private final case class Point(source: Source, rule: Rule, baseline: Long, head: Option[RetainedDeltaRows.Head]) {
     val name: String = source.name
+    def signedText: Boolean =
+      !rule.policy.skip && rule.policy.mode == "cdf" && WindowPartitionKeys.containsText(source.schema)
+
     def signature: String = sha256Utf8(
       json.writeValueAsString(
         Array(
@@ -264,6 +269,20 @@ private[commands] object DeltaInputs {
     cut.sources.map(source => point(view, source, byName(source.name), rules(source.name)))
   }
 
+  // Legacy CDF appends could store replacement characters. A raw preimage cannot
+  // retract that projection. A snapshot-only cut never read CDF in the first place.
+  private def verifyDecoder(state: JsonNode, query: LogicalPlan, points: Seq[Point]): Unit = {
+    lazy val used = projections(query)
+    val compatible =
+      if (state.has(TextDecoder)) state.path(TextDecoder).asText() == RawBytes
+      else
+        !points.exists(p =>
+          p.signedText && p.source.version > p.baseline &&
+            WindowPartitionKeys.containsText(used(p.name).schema(p.source.schema))
+        )
+    require(compatible, "Incompatible Delta CDF text decoder; recreate the materialized view")
+  }
+
   def replay(
       spark: SparkSession,
       meta: MvMetadata,
@@ -325,7 +344,8 @@ private[commands] object DeltaInputs {
       query: LogicalPlan,
       captured: Captured,
       encoded: String,
-      digest: String
+      digest: String,
+      signedProjection: Boolean = true
   ): Captured = {
     val state    = json.readTree(encoded)
     val entries  = state.get("sources").elements().asScala.toVector
@@ -338,6 +358,7 @@ private[commands] object DeltaInputs {
     val cut    = captured.before(intervals)
     val points = vector(view, query, cut, entries)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
+    if (signedProjection) verifyDecoder(state, query, points)
     cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
   }
 
@@ -373,8 +394,10 @@ private[commands] object DeltaInputs {
       )
       if (start == source.version) None else Some(CdfChangeBatch(source.name, start, source.version))
     }
-    val prior     = captured.before(intervals)
-    val points    = vector(view, analyzed, prior, entries)
+    val prior            = captured.before(intervals)
+    val points           = vector(view, analyzed, prior, entries)
+    val signedProjection = meta.refreshType == RefreshTypeCode.SimpleProjection
+    if (signedProjection) verifyDecoder(state, analyzed, points)
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
     val logs = captured.sources.map { s =>
@@ -445,6 +468,7 @@ private[commands] object DeltaInputs {
     val after = current.flatMap(_.retained(spark, view)).toMap
     val next  = json.createObjectNode()
     next.put("definition", signature)
+    if (signedProjection && current.exists(_.signedText)) next.put(TextDecoder, RawBytes)
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
     current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name))))

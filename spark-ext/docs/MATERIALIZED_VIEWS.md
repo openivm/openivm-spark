@@ -227,6 +227,13 @@ rows, including inserts in the same commit. Appended business events (even
 ones called deletes) and proven insert-only MERGEs still count. Maintenance
 with `dataChange=false` only advances the source position.
 
+Signed projections record how CDF text was decoded. If an older projection
+reads text and its exact CDF cursor has advanced beyond its snapshot without
+that record, recreate the view before refreshing. Otherwise an update or
+delete could leave a row written with replacement characters. Snapshot-only
+cuts, `log` inputs, skipped-change inputs and unused text columns do not
+require this migration.
+
 Options belong to this definition, not to the table, session or downstream
 consumers. Every occurrence of a given input must agree. An annotation on a
 stored view applies to its physical inputs. For a CTE, annotate the table
@@ -253,8 +260,9 @@ column. The same restriction then applies before the rows expand.
 One atomic `MERGE` replaces only groups whose output bags changed. This
 bounds aggregation and join work, not the number of source files scanned.
 Queries with a separate proof for replacing whole output groups keep that
-plan when the key cannot be pushed through every lookup or the result
-contains nested values that cannot be compared by the scoped writer.
+plan when the key cannot be pushed through every lookup, the result contains
+nested values that cannot be compared by the scoped writer, or early
+evaluation could fail on a transient change or a row excluded by `STACK`.
 
 The only full recomputation allowed for these subscriptions is a proved
 whole-source overwrite (including an empty one). The operation, scope and
