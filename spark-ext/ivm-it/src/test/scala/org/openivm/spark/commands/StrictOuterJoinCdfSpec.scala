@@ -183,6 +183,70 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     mvDataVersion(view) shouldBe before + 1
   }
 
+  it("matches a null-safe lookup through a chain of optional joins without dropping a residual predicate") {
+    val view = "sjo_chain_owners"
+    sql("CREATE TABLE sjo_chain_roots (id INT) USING DELTA")
+    sql("CREATE TABLE sjo_chain_edges (id INT, dest INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sjo_chain_labels (id INT, label STRING) USING DELTA")
+    sql("INSERT INTO sjo_chain_roots VALUES (1),(1),(2),(3),(4),(5),(NULL)")
+    sql("""INSERT INTO sjo_chain_edges VALUES
+          |(2,20,2),(3,30,1),(4,40,1),(5,50,1),(NULL,30,1),
+          |(20,200,1),(30,300,2),(40,400,2),(50,500,2),
+          |(200,7,0),(300,7,0),(400,NULL,0),(500,8,0)""".stripMargin)
+    sql("INSERT INTO sjo_chain_labels VALUES (7,'Stable')")
+    val body = """SELECT i.id, q.label FROM sjo_chain_roots i
+                 |LEFT JOIN sjo_chain_edges a ON i.id <=> a.id
+                 |LEFT JOIN sjo_chain_edges b ON a.dest = b.id AND a.rev < b.rev
+                 |LEFT JOIN sjo_chain_edges c ON b.dest = c.id
+                 |LEFT JOIN sjo_chain_labels q ON c.dest <=> q.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    sql(s"CREATE MATERIALIZED VIEW sjo_chain_copy $strict AS SELECT id, label FROM $view")
+
+    def check(deleted: Long, inserted: Long): Unit = {
+      val before = mvDataVersion(view)
+      guarded(view).getAs[String]("reason") shouldBe "left_join_affected_keys"
+      guarded("sjo_chain_copy").getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(view, body)
+      assertMvCorrect("sjo_chain_copy", body)
+      val changes = changesAfter(view, before)
+      changes.where("id IS NULL OR id IN (3,5)").count() shouldBe 0L
+      changes.where("_change_type = 'delete'").count() shouldBe deleted
+      changes.where("_change_type = 'insert'").count() shouldBe inserted
+      guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+      guarded("sjo_chain_copy").getAs[String]("outcome") shouldBe "no_pending_deltas"
+      mvDataVersion(view) shouldBe before + 1
+    }
+
+    sql("INSERT INTO sjo_chain_labels VALUES (NULL,'Default'),(NULL,'Default')")
+    check(4, 8)
+    sql("DELETE FROM sjo_chain_labels WHERE id IS NULL")
+    check(8, 4)
+  }
+
+  it("carries a null-safe owner key into a filtered lookup with inner and optional joins") {
+    val view = "sjo_bucket_items"
+    sql("CREATE TABLE sjo_buckets (code STRING) USING DELTA")
+    sql("CREATE TABLE sjo_links (id INT, ref INT) USING DELTA")
+    sql("CREATE TABLE sjo_access (id INT, active BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sjo_codes_by_ref (ref INT, tag STRING) USING DELTA")
+    sql("INSERT INTO sjo_buckets VALUES (NULL),(NULL),('next'),('stable')")
+    sql("INSERT INTO sjo_links VALUES (1,10),(2,20),(3,30),(4,10),(5,10)")
+    sql("INSERT INTO sjo_access VALUES (1,true),(2,true),(3,true),(4,false)")
+    sql("INSERT INTO sjo_codes_by_ref VALUES (20,'next'),(30,'stable')")
+    val body = """SELECT b.code, r.item FROM sjo_buckets b LEFT JOIN (
+                 |  SELECT l.id AS item, t.tag AS code FROM sjo_links l
+                 |  INNER JOIN sjo_access a ON l.id = a.id
+                 |  LEFT JOIN sjo_codes_by_ref t ON l.ref = t.ref
+                 |  WHERE a.active OR t.tag IS NULL
+                 |) r ON b.code <=> r.code""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    val before = mvDataVersion(view)
+    sql("INSERT INTO sjo_codes_by_ref VALUES (10,'next'),(10,'next')")
+    guarded(view).getAs[String]("reason") shouldBe "left_join_affected_keys"
+    assertMvCorrect(view, body)
+    changesAfter(view, before).where("code = 'stable'").count() shouldBe 0L
+  }
+
   it("refuses an ahead lookup cursor and a feed gap even when strict overwrite repair is enabled") {
     val view = "sjo_guard"
     sql("CREATE TABLE sjo_left (id INT) USING DELTA")

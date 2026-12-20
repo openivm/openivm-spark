@@ -445,6 +445,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case _ => false
       })
 
+    // validate checked determinism and equality anchors. Unlike sourceRows this
+    // proves we can read a pinned prefix intact, not push filters through it.
+    private def rowLocalPrefix(node: LogicalPlan): Boolean =
+      sources.containsKey(node) || (node match {
+        case Join(l, r, LeftOuter | Inner, _, _) => rowLocalPrefix(l) && rowLocalPrefix(r)
+        case _: Project | _: Filter | _: SubqueryAlias | _: Distinct | _: Sort | _: Union =>
+          node.children.forall(rowLocalPrefix)
+        case _ => false
+      })
+
     // Compare only the singleton parameters actually used, or the dates they
     // generate. A moved lower bound must not invalidate every user of the upper bound.
     private def boundary(node: LogicalPlan, fields: Seq[Attribute]): Option[LogicalPlan] = {
@@ -924,11 +934,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val keys = Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
               d.restrict(j.copy(left = read(j.left, keys, old), right = r))
             } else if (
-              refreshType == RefreshTypeCode.SimpleProjection && d.sharedLookup && j.joinType == LeftOuter &&
-              left.isEmpty && sourceRows(j.left, j.left.output) && sourceRows(j.right, j.right.output)
+              refreshType == RefreshTypeCode.SimpleProjection && left.isEmpty &&
+              (rowLocalPrefix(j) || (d.sharedLookup && j.joinType == LeftOuter &&
+                sourceRows(j.left, j.left.output) && sourceRows(j.right, j.right.output)))
             ) {
-              // A lookup such as COALESCE(assignment, author) can use both inputs
-              // and match a null-extended row. Apply the whole domain after the join.
+              // A reverse lookup or a key carried into a lookup subtree can match
+              // a null-extended row. Restrict the complete tuple after the join.
               d.restrict(snapshot(j, old))
             } else {
               prove(left.nonEmpty, "Cannot restrict the preserved window input")

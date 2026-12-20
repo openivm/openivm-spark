@@ -124,9 +124,11 @@ The default STRICT CDF repair checks the same SQL settings and committed
 cut, then follows both change images to the preserved keys and replaces
 only changed bags. A lookup joined only on composite keys keeps its tuple
 scope even with `spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
-A later lookup can depend on both sides of an earlier join. Spark evaluates
-keys such as `COALESCE(assignee, author, 'missing')` on the joined rows,
-including rows without an assignment, before selecting the keys to repair.
+A later lookup can depend on several earlier `LEFT` or `INNER` joins.
+When Spark cannot safely filter one input, it tests the complete key on
+the joined rows at the captured versions. This preserves the original `ON`
+conditions and lets `COALESCE(assignee, author, 'missing')` or a null-safe
+equality (`<=>`) match a NULL-extended row without rewriting unrelated keys.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
