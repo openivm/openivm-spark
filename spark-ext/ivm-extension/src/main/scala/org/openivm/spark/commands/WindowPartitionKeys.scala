@@ -1118,6 +1118,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     case _                      => false
   }
 
+  // Key discovery needs one copy of each surviving image. Group by the source bytes
+  // (including floating-point bits), before Catalyst can push a partial filter or
+  // projection onto values that existed only between the two cuts.
+  private def netUnionImages(changes: DataFrame, schema: StructType): DataFrame = {
+    val columns = schema.fieldNames.toIndexedSeq.map(n => changes.col(DistinctPresence.quote(n)))
+    val signed  = changes.select(columns :+ NetProjection.changeWeight.cast("long"): _*)
+    val images = signed.queryExecution.toRdd.mapPartitions { rows =>
+      val image = UnsafeProjection.create(schema)
+      rows.map(row => image(row).copy() -> row.getLong(schema.size))
+    }
+    val net = images.reduceByKey((a, b) => Math.addExact(a, b)).filter(_._2 != 0L)
+    StreamingDatasetAccess.fromInternalRows(changes.sparkSession, net.map[InternalRow](_._1), schema)
+  }
+
   def requireSettings(spark: SparkSession, meta: MvMetadata, analyzed: => LogicalPlan): Unit = {
     // Preimages must reproduce the stored keys. A session can change the
     // meaning of deterministic expressions such as CAST(ts AS DATE) or size(NULL).
@@ -1266,15 +1280,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (meta.refreshType == RefreshTypeCode.WindowPartition)
         OrdinalSuffix.analyze(query, composite = true, scopedInputs = true)
       else None
+    val union = meta.refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union])
     // A string can determine a partition or a reverse lookup even if the
     // stored owner is numeric. Keep its bytes intact in both change images.
     val signed = cut.sources.flatMap { source =>
       batches.get(source.name).map { batch =>
+        val multiple = union && batch.endVersionInclusive - batch.startVersionExclusive > 1L
         val rows =
-          // A layout transition has a signed public snapshot diff, not a usable physical CDF.
-          if (containsText(source.schema) && !layouts.contains(source.name))
-            ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
-          else feeds(source.name)
+          // A registered layout diff already contains only endpoint images.
+          if (layouts.contains(source.name)) feeds(source.name)
+          else if (multiple || containsText(source.schema)) {
+            val changes = ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
+            if (multiple) netUnionImages(changes, source.schema) else changes
+          } else feeds(source.name)
         source.name -> rows
       }
     }.toMap

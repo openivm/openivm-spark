@@ -113,8 +113,11 @@ of rows Delta may scan or copy when it rewrites a file. A change-feed cursor
 ahead of the view's committed cut is rejected even on a quiet refresh.
 
 For a `GROUP_RECOMPUTE` view that stores `SELECT DISTINCT` over row-local
-`UNION ALL` projections and filters without hidden columns, STRICT CDF projects
-both change images through every occurrence of the changed sources. If an
+`UNION ALL` projections and filters without hidden columns, STRICT CDF uses
+both change images in every occurrence of each changed source. Across multiple
+commits, opposite images with identical source bytes cancel before filters or
+projections run. A corrected intermediate value cannot fail an ANSI cast, but
+an invalid surviving value still fails the refresh before any write. If an
 upstream policy switch preserves its public projection, Spark uses the signed
 difference between public snapshots instead of the backing table's change feed.
 A consumer may span several switches, including a round trip through `FULL`.
