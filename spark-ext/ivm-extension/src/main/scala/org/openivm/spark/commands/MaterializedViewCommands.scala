@@ -9634,6 +9634,46 @@ case class RefreshMaterializedViewCommand(
             if (fkTermPruneEnabled) constraintFacts
             else WorkloadConstraintFacts()
 
+          // Even a preserved-only append reads the optional side. Verify the entire
+          // staged cut before choosing a writer, then bind every unlocked scan to it.
+          def lockedLookup(s: CdfCreateSnapshots.Source): Boolean =
+            lockedUpstreams.exists(dep =>
+              dep.deltaTableMetadataId == s.tableId &&
+                dep.deltaLogDataPath == normalizeDeltaPath(new Path(s.dataPath))
+            )
+          val lookupCut =
+            if (interceptProjection && preparedSourceAdvance.isEmpty && nullableInputs.nonEmpty) {
+              WindowPartitionKeys.requireSettings(spark, meta, joinQuery)
+              val live = changeFeedSources.filterNot(executionSnapshotPinsByQualified.contains)
+              val cut = PolicyBaselineLocks.withLocks(live) {
+                val captured =
+                  CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, refreshResolvedPins, joinQuery)
+                val pending = propagation.collectChanges(spark, viewNameStr, live, sourceWatermarks)
+                val covered = captured.sources.forall { s =>
+                  s.tracked && (executionSnapshotPinsByQualified.contains(s.name) || lockedLookup(s) ||
+                    StagingCatalog.ledger(spark, s.name).contains(SourceLedgerEntry(s.tableId, s.version)))
+                }
+                require(
+                  covered && pending.groupBy(_.baseTable) == byTable,
+                  "Staged lookup cut changed after collection; retry REFRESH"
+                )
+                captured
+              }
+              Some(cut)
+            } else None
+          val lookupRelations = lookupCut.toSeq
+            .flatMap(_.sources)
+            .collect {
+              case s if !executionSnapshotPinsByQualified.contains(s.name) && !lockedLookup(s) =>
+                val short = s.name.split("\\.").last
+                val alias = s"openivm_source_snapshot_$short"
+                CdfCreateSnapshots.readSnapshot(spark, s).createTempView(alias)
+                sourceSnapshotTempViews += alias
+                short -> alias
+            }
+            .toMap
+          lookupCut.foreach(_.verify(spark))
+
           val rewrittenBase = profile.timeStep(
             "generate_refresh_sql.assembly",
             s"compiled_sql_bytes=${compiled.sql.length}"
@@ -9688,7 +9728,7 @@ case class RefreshMaterializedViewCommand(
                 // when the user's view body referenced a Hive-qualified table.
                 // Live-source refs would otherwise hit DELTA_TABLE_NOT_FOUND because
                 // Spark would resolve `<short>` against the current_schema.
-                sourceQualifiedNames = shortToQual,
+                sourceQualifiedNames = shortToQual ++ lookupRelations,
                 // Re-apply snapshot pins to openivm's live-source reads. A normal
                 // refresh uses the persisted user pin; source advancement uses
                 // the supplied target pin and passes the old version separately
@@ -9819,8 +9859,7 @@ case class RefreshMaterializedViewCommand(
 
           // Pinned inputs need the compiler's path-bound replacement. Its key probe can
           // omit retractions, so publish the public row diff after the pin identity check.
-          val keyedLookup = propagation.requiresDmlInterception && batchTouchesOuterNullableSource &&
-            preparedSourceAdvance.isEmpty && leftJoinSource.nonEmpty
+          val keyedLookup        = lookupCut.nonEmpty && batchTouchesOuterNullableSource && leftJoinSource.nonEmpty
           val keyedLookupCascade = keyedLookup && meta.emitsCascadeViewDelta && !provenTerminal
           val joinedLookup       = keyedLookup && hasJoinedLookup
           val publicSnapshotCascadeVersion = publicWrapperVersionBeforeRefresh.orElse {
@@ -10301,7 +10340,8 @@ case class RefreshMaterializedViewCommand(
                             source.lineage,
                             isCdf,
                             retractions,
-                            physicalProjection
+                            physicalProjection,
+                            lookupCut = lookupCut
                           )
                           .flatMap(r => source.scopedBy(quoteCol(r.baseKey), quoteCol(r.targetKey)).map(r -> _))
                       repair(publicRepair, physicalProjection = false).orElse {
@@ -10582,29 +10622,7 @@ case class RefreshMaterializedViewCommand(
                     SparkExpressionPrepass.RestoredInitialLoadProperty,
                     throw new WindowPartitionKeys.Unproven("Missing physical lookup definition")
                   )
-              val query = InlineCTE(alwaysInline = true)(analyzeForRepair(physical))
-              WindowPartitionKeys.requireSettings(spark, meta, query)
-              // Only base DML publishes a versioned stage ledger. Managed parents
-              // are already locked and explicit snapshot pins stay frozen.
-              val live = changeFeedSources.filterNot(executionSnapshotPinsByQualified.contains)
-              val cut = PolicyBaselineLocks.withLocks(live) {
-                val captured =
-                  CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, refreshResolvedPins, query)
-                val pending = propagation.collectChanges(spark, viewNameStr, live, sourceWatermarks)
-                val covered = captured.sources.forall { s =>
-                  executionSnapshotPinsByQualified.contains(s.name) ||
-                  lockedUpstreams.exists(dep =>
-                    dep.deltaTableMetadataId == s.tableId &&
-                      dep.deltaLogDataPath == normalizeDeltaPath(new Path(s.dataPath))
-                  ) ||
-                  StagingCatalog.ledger(spark, s.name).contains(SourceLedgerEntry(s.tableId, s.version))
-                }
-                require(
-                  covered && pending.groupBy(_.baseTable) == byTable,
-                  "Staged lookup cut changed after collection; retry REFRESH"
-                )
-                captured
-              }
+              val query  = InlineCTE(alwaysInline = true)(analyzeForRepair(physical))
               val schema = spark.table(sqlIdent(name)).schema
               if (signedLookupCascade) {
                 RefreshPolicyTransition.requireSignedColumns(schema)
@@ -10618,7 +10636,7 @@ case class RefreshMaterializedViewCommand(
               WindowPartitionKeys.withStagedLookupKeys(
                 spark,
                 meta,
-                cut,
+                lookupCut.get,
                 byTable.keySet,
                 refreshResolvedPins,
                 query,

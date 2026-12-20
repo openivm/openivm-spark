@@ -47,6 +47,48 @@ abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("pro
     check()
   }
 
+  Seq("LEFT", "INNER").foreach { join =>
+    it(s"filters both $join lookup images before evaluating an ANSI cast") {
+      val ansi     = "spark.sql.ansi.enabled"
+      val previous = spark.conf.get(ansi)
+      val prefix   = s"psc_${join.toLowerCase(java.util.Locale.ROOT)}"
+      val view     = s"${prefix}_items"
+      val tags     = s"${prefix}_tags"
+      try {
+        spark.conf.set(ansi, "true")
+        sql(s"CREATE TABLE ${prefix}_buckets (code INT) USING DELTA")
+        sql(s"CREATE TABLE ${prefix}_links (item INT, ref INT, active BOOLEAN) USING DELTA")
+        sql(s"CREATE TABLE $tags (ref INT, tag STRING) USING DELTA")
+        sql(s"INSERT INTO ${prefix}_buckets VALUES (NULL),(7)")
+        sql(s"INSERT INTO ${prefix}_links VALUES (1,10,false)")
+        if (join == "INNER") sql(s"INSERT INTO $tags VALUES (10,NULL)")
+        val body = s"""SELECT b.code,r.item FROM ${prefix}_buckets b LEFT JOIN (
+                     |  SELECT l.item, CAST(t.tag AS INT) AS code
+                     |  FROM ${prefix}_links l $join JOIN $tags t ON l.ref=t.ref
+                     |  WHERE l.active OR t.tag IS NULL
+                     |) r ON b.code <=> r.code""".stripMargin
+        sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body")
+        def check(change: String): Unit = {
+          sql(change)
+          refreshMv(view)
+          assertMvCorrect(view, body)
+        }
+        if (join == "LEFT") {
+          check(s"INSERT INTO $tags VALUES (10,'bad')")
+          check(s"DELETE FROM $tags WHERE ref=10")
+        } else {
+          check(s"UPDATE $tags SET tag='bad' WHERE ref=10")
+          check(s"UPDATE $tags SET tag=NULL WHERE ref=10")
+        }
+        val before = mvDataVersion(view)
+        sql(s"INSERT INTO ${prefix}_links VALUES (2,20,true)")
+        sql(s"INSERT INTO $tags VALUES (20,'bad')")
+        intercept[Exception](refreshMv(view)).getMessage should include("CAST_INVALID_INPUT")
+        mvDataVersion(view) shouldBe before
+      } finally spark.conf.set(ansi, previous)
+    }
+  }
+
   it("replaces affected projection rows before publishing the signed cascade") {
     sql("CREATE DATABASE psc_views")
     sql("CREATE TABLE psc_facts (id INT, dim_id INT, amount INT) USING DELTA")
@@ -171,19 +213,19 @@ class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios w
                     |) r ON b.code <=> r.tag""".stripMargin
       sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
 
-      def splitInsert(tag: String): Unit = {
-        val change = s"INSERT INTO $tags VALUES (10,'$tag',map('unused',1))"
+      def splitInsert(first: String, late: String): Unit = {
         val before = mvDataVersion(view)
-        sql(change)
+        sql(first)
         val failure = intercept[RuntimeException] {
-          CommandConcurrencyInjection.withAfterRefreshCollect(sql(change).collect())(refreshMv(view))
+          CommandConcurrencyInjection.withAfterRefreshCollect(sql(late).collect())(refreshMv(view))
         }
         failure.getMessage should include("Staged lookup cut changed after collection")
         mvDataVersion(view) shouldBe before
-        refreshMv(view)
       }
 
-      splitInsert("outside")
+      def insertTag(tag: String): String = s"INSERT INTO $tags VALUES (10,'$tag',map('unused',1))"
+      splitInsert(insertTag("outside"), insertTag("outside"))
+      refreshMv(view)
       assertMvCorrect(view, body)
       sql(s"CREATE MATERIALIZED VIEW $copy $strict AS SELECT code,item FROM $view")
       sql(s"DELETE FROM $tags WHERE ref=10")
@@ -192,7 +234,17 @@ class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios w
       assertMvCorrect(view, body)
       assertMvCorrect(copy, body)
 
-      splitInsert("next")
+      if (!pinned) {
+        splitInsert(s"INSERT INTO $buckets VALUES ('mid')", insertTag("mid"))
+        sql(s"DELETE FROM $tags WHERE ref=10")
+        refreshMv(view)
+        refreshMv(copy)
+        assertMvCorrect(view, body)
+        assertMvCorrect(copy, body)
+      }
+
+      splitInsert(insertTag("next"), insertTag("next"))
+      refreshMv(view)
       val stage = signedStage(copy)
       stage.columns.toSeq shouldBe Seq("code", "item", "openivm_multiplicity")
       stage.where("code='stable'").count() shouldBe 0L

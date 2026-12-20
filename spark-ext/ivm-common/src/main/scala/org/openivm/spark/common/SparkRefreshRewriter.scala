@@ -1153,8 +1153,8 @@ object SparkRefreshRewriter {
     * @param postProcess      Final dialect translation applied to each
     *                         surviving statement (e.g. [[org.openivm.spark.compiler.LptsSparkDialect.translate]]).
     * @param sourceQualifiedNames Map from short source-table name to its
-    *                         fully-qualified Spark name, used to expand
-    *                         `memory.main.<short>` references.
+    *                         qualified Spark name or captured snapshot view,
+    *                         used to expand `memory.main.<short>` references.
     * @param sourceSnapshotPins Map from short source-table name to the Spark
     *                         `temporalClause` the MV body pinned it to
     *                         (`VERSION AS OF 366`). Re-applied to every
@@ -3085,6 +3085,7 @@ object SparkRefreshRewriter {
   /** Replace `memory.main.<identifier>` (bare or backticked) → either
     *   - ``delta.`<verified path>` <clause>`` if `<identifier>` is a
     *     snapshot-PINNED source (registered in [[activeSnapshotPins]]); OR
+    *   - a session-local snapshot view for a captured intercept input; OR
     *   - `` `<db>`.`<table>` `` if `<identifier>` is an UNPINNED tracked source
     *     whose fully-qualified name is registered in [[activeQualifiedNames]]; OR
     *   - `` `<identifier>` `` otherwise (the default openivm internal name
@@ -3139,11 +3140,10 @@ object SparkRefreshRewriter {
           }
         case None =>
           val relation = qualifiedMap.get(short) match {
-            case Some(qual) if qual.contains(".") =>
+            case Some(qual) =>
               val parts = qual.split("\\.")
-              // Wrap each segment in backticks so Spark resolves the table
-              // against the specific database in the qualified name, not the
-              // current session schema.
+              // A captured intercept source names a session-local snapshot;
+              // live catalog relations retain their database qualifier.
               parts.map(p => s"`$p`").mkString(".")
             case _ =>
               s"`$short`"

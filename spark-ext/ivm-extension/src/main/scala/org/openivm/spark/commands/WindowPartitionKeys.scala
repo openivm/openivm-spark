@@ -576,7 +576,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       else
         node match {
           case p: Project => affected(p.child, terms.map(through(_, p.output, p.projectList)))
-          case f: Filter if sourceRows(f, terms) =>
+          case f: Filter
+              if sourceRows(f, terms) ||
+                (refreshType == RefreshTypeCode.SimpleProjection && rowLocalPrefix(f)) =>
             val needed = f.references ++ AttributeSet(terms.flatMap(_.references))
             val attrs  = f.output.filter(needed.contains)
             affected(f.child, attrs).map { images =>
@@ -843,6 +845,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         node match {
           case p: Project                          => p.copy(child = throughChild(p.child, p.projectList, allowPeers))
           case f: Filter if sourceRows(f, d.terms) => read(f.child, d, old, f.condition :: guards)
+          case f: Filter if refreshType == RefreshTypeCode.SimpleProjection && rowLocalPrefix(f) =>
+            // A projected key may only be defined on rows that survive the join filter.
+            // Keep the guard on the probe too, even if Catalyst pushes it below the filter.
+            val guarded = d.terms.map {
+              case a: Attribute => a
+              case term         => If(f.condition, term, Literal.create(null, term.dataType))
+            }
+            f.copy(child = read(f.child, d.copy(terms = guarded), old, allowPeers = allowPeers))
           case f: Filter =>
             val present  = splitConjunctivePredicates(f.condition).collect { case IsNotNull(e) => e }
             val required = d.terms.indices.filter(i => present.exists(_.semanticEquals(d.terms(i))))
