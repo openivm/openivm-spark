@@ -7121,7 +7121,7 @@ case class RefreshMaterializedViewCommand(
               else
                 try
                   profile.timeObservedStep("cdf_commit_classify", s"source=$source") {
-                    inputCut.get(source).orElse(resolvedCdf.get(source).map(_.log.update())) match {
+                    collectedCut.get(source).orElse(resolvedCdf.get(source).map(_.log.update())) match {
                       case Some(end) => DeltaCommitClassifier.classify(end, startVersion)
                       case None      => DeltaCommitClassifier.classify(spark, source, startVersion)
                     }

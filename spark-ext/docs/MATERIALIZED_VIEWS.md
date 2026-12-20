@@ -192,11 +192,12 @@ signed changes and evaluates the clock. Missing history or a change to
 table identity, schema, partitions, protocol or CDF is not a maintenance
 proof.
 
-A clock-dependent refresh evaluates each unlocked CDF input at the version that
-ended its change range, including quiet inputs. A commit that lands after the
-ranges are collected waits for the next refresh. The refresh first proves that
-those later commits keep the same table identity, schema, protocol and CDF;
-otherwise it refuses without moving the target or the cursors.
+A clock-dependent refresh classifies and reads each unlocked CDF input through
+the version collected for it, including quiet inputs. Later commits wait for
+the next refresh, so a data-only overwrite cannot turn an already collected
+append into a replacement. The refresh first verifies that those commits
+preserve the table identity, schema, protocol and CDF. Otherwise it refuses
+without moving the target or the cursors.
 
 ### Relation-local Delta inputs
 
