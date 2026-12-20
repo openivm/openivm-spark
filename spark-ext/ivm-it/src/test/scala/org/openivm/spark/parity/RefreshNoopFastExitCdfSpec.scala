@@ -1,6 +1,7 @@
 package org.openivm.spark.parity
 
-import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaCommitClassifier, FeatureGate, MvCatalog}
+import org.openivm.spark.commands.MaterializedViewLifecycle
+import org.openivm.spark.common.{CdfWatermarkCatalog, ChangeWatermark, DeltaCommitClassifier, FeatureGate, MvCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import org.apache.spark.sql.Row
@@ -40,6 +41,83 @@ class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-ex
       assertMvCorrect("rn_mv", "SELECT id, name FROM rn_users")
       CdfWatermarkCatalog.get(spark, "rn_mv", source) shouldBe Some(insertSourceVersion)
     }
+  }
+
+  private final class MixedCut(suffix: String, nested: Boolean = false) {
+    val mv                     = s"rn_mixed_$suffix"
+    val fact                   = s"${mv}_fact"
+    val dim                    = s"${mv}_dim"
+    val hash                   = "0123456789abcdef0123456789abcdef"
+    def query(v: Long): String = s"SELECT f.id, d.label FROM $fact VERSION AS OF $v f JOIN $dim d ON f.id=d.id"
+    def meta                   = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+    def refresh(): String =
+      sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$hash' IF EXISTS").head().getAs[String]("outcome")
+    def advance(): Unit = sql(s"ALTER MATERIALIZED VIEW $mv ADVANCE SOURCE VERSIONS ($fact = 2)").collect()
+
+    sql(s"CREATE TABLE $fact (id INT) USING DELTA")
+    sql(s"INSERT INTO $fact VALUES (1)")
+    val extra = if (nested) ", array(1) AS unused" else ""
+    val value = if (nested) ", array(1)" else ""
+    sql(s"CREATE TABLE $dim USING DELTA AS SELECT 1 AS id, 'a' AS label$extra")
+    sql(s"INSERT INTO $dim VALUES (2,'b'$value),(2,'b'$value)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') AS ${query(1)}"
+    )
+    sql(s"INSERT INTO $fact VALUES (2)")
+    val lookup  = s"default.$dim"
+    val initial = meta
+    initial.changeWatermarks(lookup) shouldBe ChangeWatermark.DeltaVersion(1L)
+    def end: Long = DeltaCommitClassifier.latestVersion(spark, lookup)
+    def aligned(): Unit = {
+      mvDataVersion(mv) shouldBe initial.lastVersion
+      meta.changeWatermarks shouldBe initial.changeWatermarks.updated(lookup, ChangeWatermark.DeltaVersion(end))
+      CdfWatermarkCatalog.get(spark, mv, lookup) shouldBe Some(end)
+      assertMvCorrect(mv, query(1))
+    }
+  }
+
+  Seq("noop_fast_exit", "cdf_net_zero_skip", "runtime_empty_delta_skip").foreach { outcome =>
+    it(s"publishes a mixed pinned CDF cut on $outcome before ADVANCE") {
+      restartSpark(
+        Map(
+          FeatureGate.StateSyncAsyncEnabledKey        -> "false",
+          FeatureGate.NoopFastExitEnabledKey          -> (outcome == "noop_fast_exit").toString,
+          FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true"
+        )
+      )
+      val cut = new MixedCut(outcome, nested = outcome == "runtime_empty_delta_skip")
+      if (outcome == "cdf_net_zero_skip") {
+        sql(s"INSERT INTO ${cut.dim} VALUES (9,'temporary')")
+        sql(s"DELETE FROM ${cut.dim} WHERE id = 9")
+      } else sql(s"OPTIMIZE ${cut.dim}").collect()
+      cut.end shouldBe (if (outcome == "cdf_net_zero_skip") 3L else 2L)
+      cut.refresh() shouldBe outcome
+      cut.aligned()
+      cut.refresh() shouldBe "no_pending_deltas"
+      cut.advance()
+      assertMvCorrect(cut.mv, cut.query(2))
+    }
+  }
+
+  it("rechecks a historical secondary-only mixed pinned CDF skip and never advances across unconsumed rows") {
+    restartSpark(extraSparkConf + (FeatureGate.StateSyncAsyncEnabledKey -> "false"))
+    val cut = new MixedCut("gap")
+    sql(s"OPTIMIZE ${cut.dim}").collect()
+    cut.end shouldBe 2L
+    CdfWatermarkCatalog.put(spark, cut.mv, cut.lookup, cut.end)
+    cut.refresh() shouldBe "noop_fast_exit"
+    cut.aligned()
+    val before = cut.meta
+    sql(s"UPDATE ${cut.dim} SET label = 'new' WHERE id = 1")
+    CdfWatermarkCatalog.put(spark, cut.mv, cut.lookup, cut.end)
+    intercept[IllegalStateException](cut.advance()).getMessage should include("run REFRESH MATERIALIZED VIEW first")
+    cut.meta shouldBe before
+    mvDataVersion(cut.mv) shouldBe before.lastVersion
+    assertMvCorrect(cut.mv, "SELECT 1 AS id, 'a' AS label")
+    cut.refresh() shouldBe "incremental_executed"
+    assertMvCorrect(cut.mv, cut.query(1))
+    cut.advance()
+    assertMvCorrect(cut.mv, cut.query(2))
   }
 
   private def mvRows(): Seq[Row] =

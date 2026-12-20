@@ -60,6 +60,13 @@ also identify the published generation they descend from. This protects
 unpublished additions and commits after manifest pruning without accepting
 a dropped shard or a higher version from another branch.
 
+If a store still has transaction records awaiting cleanup, startup runs
+normal recovery on a temporary copy, not the live files. A store with no
+first commit is safe only if recovery leaves no catalog rows. Every
+registered MV must also be present in the reverse index for each of its
+sources. An extra index entry written before an interrupted registration
+does not make the view visible.
+
 If the first upload was interrupted and there is no published or legacy
 snapshot, an intact local catalog can retry. An empty root cannot recover
 from an unfinished upload. A `.pending` marker is never a restore source.

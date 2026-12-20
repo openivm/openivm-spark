@@ -3,7 +3,7 @@ package org.openivm.spark.common.rocksdb
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, OpenIvmStatePaths, RocksDbMvCatalogBackend}
 import org.openivm.spark.telemetry.{BoundedTelemetryRuntime, OpenIvmExecutionSpan}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 import org.slf4j.LoggerFactory
@@ -1358,19 +1358,54 @@ object OpenIvmStateSync {
             name == "CURRENT" || name.startsWith("MANIFEST-")
           case _ => false
         }
-        (live ++ stores).foreach { store =>
+        val (views, others) = (live ++ stores).partition(_.startsWith("mvs/"))
+        val required        = scala.collection.mutable.Map.empty[String, Set[String]]
+        def missingEdge(): Nothing =
+          throw new java.io.IOException("openivm state-sync: incomplete local state for an MV dependency")
+        // Edges precede the registration. Extra entries from an interrupted CREATE are
+        // harmless, but every registered view must be reachable through every source.
+        (views.iterator ++ others.iterator).foreach { store =>
           OpenIvmSnapshotArchive.checkInterrupted()
           OpenIvmRocksDB.verifyLocalStore(
             if (stores(store)) Some(proof.resolve(store)) else None,
             local.toPath,
             store,
             generation,
-            hasBaseline
-          )
+            hasBaseline,
+            recoverCopy(new File(local, store), proof)
+          ) { read =>
+            if (views(store))
+              RocksDbMvCatalogBackend.registration(read).foreach { case (name, sources) =>
+                sources.foreach { source =>
+                  val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, source)
+                  required(path) = required.getOrElse(path, Set.empty[String]) + name
+                }
+              }
+            else
+              required.remove(new File(local, store).getPath).foreach { names =>
+                if (!names.forall(name => RocksDbMvCatalogBackend.hasDependent(read, name))) missingEdge()
+              }
+          }
         }
+        if (required.nonEmpty) missingEdge()
       } finally deleteStagedTree(proof.toFile)
     }
     OpenIvmStateBarrier.verifiedPublication(spark, generation)
+  }
+
+  // Reuse normal undo/commit recovery only for dirty stores and only on private bytes.
+  private def recoverCopy(live: File, scratch: java.nio.file.Path): java.nio.file.Path = {
+    val copy = Files.createTempDirectory(scratch, "recovery-")
+    backupFiles(live).foreach { file =>
+      OpenIvmSnapshotArchive.checkInterrupted()
+      val target = copy.resolve(live.toPath.relativize(file.toPath))
+      Files.createDirectories(target.getParent)
+      Files.copy(file.toPath, target)
+    }
+    val db = new OpenIvmRocksDB(copy.toString, OpenIvmRocksDBConf.default, Seq.empty)
+    try db.load()
+    finally db.close()
+    copy
   }
 
   private def readSnapshot(

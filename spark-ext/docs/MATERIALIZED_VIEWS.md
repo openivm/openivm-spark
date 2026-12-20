@@ -499,6 +499,10 @@ published together only after the data apply succeeds. Repeating the same map is
 a no-op. Before advancing a pin, refresh any changed unpinned CDF inputs.
 Their paths, table IDs and versions must still match the consumed cut, even
 when a replacement table has the same version as its predecessor.
+For views with both pinned and live CDF inputs, a refresh that proves no
+rows changed records the live versions without moving the pins or writing
+the MV. If an older refresh advanced only the secondary cursor, refresh
+rechecks the interval from the version recorded in the MV catalog.
 
 DML on a tracked base table (INSERT / DELETE / UPDATE / MERGE) is intercepted
 by `IvmDmlInterceptorRule`, which tees the change set to a per-base-table Delta

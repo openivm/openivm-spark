@@ -76,14 +76,27 @@ object OpenIvmRocksDB {
     txn.textValue()
   }
 
+  private[common] type ReadKey = (String, Array[Byte]) => Option[Array[Byte]]
+
+  private def hasRows(db: RocksDB, family: ColumnFamilyHandle, skipHead: Boolean = false): Boolean = {
+    val it = db.newIterator(family)
+    try {
+      it.seekToFirst()
+      if (skipHead && it.isValid && java.util.Arrays.equals(it.key(), NativeHead)) it.next()
+      it.status()
+      it.isValid
+    } finally it.close()
+  }
+
   /** Preflight must not create a missing family or run transaction recovery on the live store. */
   private[rocksdb] def verifyLocalStore(
       checkpoint: Option[Path],
       root: Path,
       store: String,
       generation: Option[String],
-      hasBaseline: Boolean
-  ): Unit = {
+      hasBaseline: Boolean,
+      recoveredCopy: => Path
+  )(inspect: ReadKey => Unit): Unit = {
     val local = root.resolve(store)
     if (!Files.isRegularFile(local.resolve("CURRENT"))) throw new IOException(Incomplete)
     val actual   = local.resolve("openivm-manifests")
@@ -106,42 +119,58 @@ object OpenIvmRocksDB {
       version
     }
 
+    def verify(path: Path): Boolean = readOnly(path, checkpoint) { (db, families) =>
+      val internal = families.getOrElse(InternalTxnColumnFamilyName, throw new IOException(Incomplete))
+      if (hasRows(db, internal, skipHead = true)) false
+      else {
+        val head = Option(db.get(internal, NativeHead))
+        retained.lastOption match {
+          case Some(version) =>
+            val txn = manifestTxn(actual, version)
+            // A pre-witness installation can be the only copy after its first backup fails.
+            val legacy =
+              head.isEmpty && !hasBaseline && txn.matches("[0-9]+--?[0-9]+") && db.getLatestSequenceNumber > 0L
+            if (!legacy) {
+              val parts = RocksDBCodec
+                .splitComposite(head.getOrElse(throw new IOException(Incomplete)))
+                .map(RocksDBCodec.fromUtf8)
+              if (parts.take(3) != Seq(version.toString, txn, store)) throw new IOException(Incomplete)
+              if (hasBaseline && !published.contains(version) && !generation.exists(parts.drop(3).contains(_)))
+                throw new IOException(Incomplete)
+            }
+          case None =>
+            // A first-batch rollback leaves tombstones and a nonzero sequence, not committed rows.
+            if (head.nonEmpty || (store != "refresh_profile/rocksdb" && families.values.exists(hasRows(db, _))))
+              throw new IOException(Incomplete)
+        }
+        inspect((family, key) => families.get(family).flatMap(handle => Option(db.get(handle, key))))
+        true
+      }
+    }
+
+    if (!verify(local) && !verify(recoveredCopy)) throw new IOException(Incomplete)
+  }
+
+  private def readOnly[A](path: Path, checkpoint: Option[Path])(
+      inspect: (RocksDB, Map[String, ColumnFamilyHandle]) => A
+  ): A = {
     val options       = new Options()
     val familyOptions = new ColumnFamilyOptions()
     val handles       = new java.util.ArrayList[ColumnFamilyHandle]()
     var db: RocksDB   = null
     try {
-      val families = RocksDB.listColumnFamilies(options, checkpoint.getOrElse(local).toString)
-      if (families.isEmpty) throw new IOException("openivm state-sync: invalid committed RocksDB manifest")
-      val descriptors = families.asScala.map(name => new ColumnFamilyDescriptor(name, familyOptions))
-      db = RocksDB.openReadOnly(local.toString, descriptors.asJava, handles)
-      val index = families.asScala.indexWhere(name => RocksDBCodec.fromUtf8(name) == InternalTxnColumnFamilyName)
-      if (index < 0) throw new IOException(Incomplete)
-      val internal = handles.get(index)
-      val head     = Option(db.get(internal, NativeHead))
-      retained.lastOption match {
-        case Some(version) =>
-          val txn   = manifestTxn(actual, version)
-          val proof = Option(db.get(internal, pendingHead(txn))).orElse(head)
-          // A pre-witness installation can be the only copy after its very first backup fails.
-          // Never treat those old markers alone as proof against an existing publication.
-          if (proof.isEmpty && !hasBaseline && txn.matches("[0-9]+--?[0-9]+") && db.getLatestSequenceNumber > 0L)
-            return
-          val parts = RocksDBCodec
-            .splitComposite(proof.getOrElse(throw new IOException(Incomplete)))
-            .map(RocksDBCodec.fromUtf8)
-          if (parts.take(3) != Seq(version.toString, txn, store)) throw new IOException(Incomplete)
-          // A local addition or a newer, possibly pruned head must descend from this publication.
-          if (hasBaseline && !published.contains(version) && !generation.exists(parts.drop(3).contains(_)))
-            throw new IOException(Incomplete)
-        case None =>
-          // Append-only diagnostics have no logical commits and never supply catalog state.
-          if (
-            head.nonEmpty || (checkpoint.isEmpty && hasBaseline && db.getLatestSequenceNumber != 0L &&
-              store != "refresh_profile/rocksdb")
-          )
-            throw new IOException(Incomplete)
+      val families = RocksDB.listColumnFamilies(options, path.toString)
+      if (families.isEmpty) throw new IOException(Incomplete)
+      val names = families.asScala.map(RocksDBCodec.fromUtf8)
+      checkpoint.foreach { published =>
+        val required = RocksDB.listColumnFamilies(options, published.toString)
+        if (required.isEmpty) throw new IOException("openivm state-sync: invalid committed RocksDB manifest")
+        if (!required.asScala.forall(name => names.contains(RocksDBCodec.fromUtf8(name))))
+          throw new IOException(Incomplete)
       }
+      val descriptors = families.asScala.map(name => new ColumnFamilyDescriptor(name, familyOptions))
+      db = RocksDB.openReadOnly(path.toString, descriptors.asJava, handles)
+      inspect(db, names.zip(handles.asScala).toMap)
     } catch {
       case error: RocksDBException => throw new IOException(Incomplete, error)
     } finally {

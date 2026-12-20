@@ -6583,7 +6583,11 @@ case class RefreshMaterializedViewCommand(
         )
           meta.properties.get(WindowPartitionKeys.SettingsKey)
         else None
-      val recordCommittedCut = requireCommittedCut || promotableSettings.nonEmpty
+      // ADVANCE needs an authoritative cut for live peers, even when REFRESH writes no MV rows.
+      val mixedPinnedCdf = propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy && !forcedFull &&
+        stateLag.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh &&
+        preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.nonEmpty && changeFeedSources.nonEmpty
+      val recordCommittedCut = requireCommittedCut || promotableSettings.nonEmpty || mixedPinnedCdf
       var quietCdfRepair     = Map.empty[String, Long]
       val unionLogs          = Map.newBuilder[String, DeltaLog]
       def collectRegular(): Seq[ChangeBatch] = propagation match {
@@ -6613,7 +6617,8 @@ case class RefreshMaterializedViewCommand(
                 )
               ) verifiedLookups += source
             },
-            requireCommittedCut = requireCommittedCut
+            requireCommittedCut = requireCommittedCut,
+            replayFromCommittedCut = mixedPinnedCdf
           )
           if (preparedSourceAdvance.nonEmpty)
             changeFeedSources.find(s => !verifiedLookups.contains(s)).foreach { source =>
@@ -7151,8 +7156,13 @@ case class RefreshMaterializedViewCommand(
         CdfChangePropagation.consumedVersions(changeBatches).map { case (s, v) => s -> ChangeWatermark.DeltaVersion(v) }
       )
       def publishSkippedCut(properties: Map[String, String]): Unit =
-        if (recordCommittedCut && consumedCut.nonEmpty)
+        if (recordCommittedCut && consumedCut.nonEmpty) {
+          if (mixedPinnedCdf) {
+            joinedCut.verify()
+            MvStateLag.maintenanceVersion(spark, name, meta)
+          }
           MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
+        }
 
       if (noWriteOutcome.nonEmpty) {
         val outcome = noWriteOutcome.get

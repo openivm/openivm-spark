@@ -542,6 +542,17 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
   private def dependentMvKey(serializedName: String): Array[Byte] = RocksDBCodec.utf8(serializedName)
 
+  // Startup runs before the registry can open stores. Read only the keys that define the reverse index.
+  def registration(read: OpenIvmRocksDB.ReadKey): Option[(String, Seq[String])] =
+    (read(MetaCf, NameMetaKey), read(MetaCf, SourceTablesMetaKey)) match {
+      case (Some(name), Some(sources)) => Some(RocksDBCodec.fromUtf8(name) -> decodeSourceTables(sources))
+      case (None, None)                => None
+      case _ => throw new java.io.IOException("openivm state-sync: incomplete local state for an MV registration")
+    }
+
+  def hasDependent(read: OpenIvmRocksDB.ReadKey, name: String): Boolean =
+    read(DependentMvsCf, dependentMvKey(name)).nonEmpty
+
   private def readProperties(db: OpenIvmRocksDB): Map[String, String] =
     collectPrefix(db, PropertiesCf, EmptyBytes).map { case (key, value) =>
       RocksDBCodec.fromUtf8(key) -> RocksDBCodec.fromUtf8(value)
