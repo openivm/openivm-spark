@@ -495,7 +495,8 @@ object SparkRefreshRewriter {
   private[spark] final case class LeftJoinRepairSource(
       body: String,
       lineage: Option[LeftJoinLineage],
-      affectedRelation: String
+      affectedRelation: String,
+      insertFrom: String => String
   ) {
     def scopedBy(baseKey: String, targetKey: String): Option[String] = {
       val relation = java.util.regex.Pattern.quote(affectedRelation)
@@ -701,16 +702,18 @@ object SparkRefreshRewriter {
       s"(?is)\\bFROM\\s+($qualified)\\s+openivm_lj_src\\s+INNER JOIN\\s+openivm_affected\\s+openivm_lj_aff\\s+ON\\s+" +
         s"openivm_lj_src\\.($identifier)\\s*<=>\\s*openivm_lj_aff\\.openivm_left_key\\b"
     ).r
+    def repair(key: Option[LeftJoinLineage]) = Some(
+      LeftJoinRepairSource(
+        body,
+        key,
+        affectedRelation,
+        relation => insert.substring(0, insertUsing) + relation + insert.substring(insertClose + 1)
+      )
+    )
     lineage.findAllMatchIn(body).toSeq match {
       case Seq(m) if !direct =>
-        Some(
-          LeftJoinRepairSource(
-            body,
-            Some(LeftJoinLineage(m.group(1), m.group(2), m.start(2), m.end(2))),
-            affectedRelation
-          )
-        )
-      case Seq() => Some(LeftJoinRepairSource(body, None, affectedRelation))
+        repair(Some(LeftJoinLineage(m.group(1), m.group(2), m.start(2), m.end(2))))
+      case Seq() => repair(None)
       case _     => None
     }
   }

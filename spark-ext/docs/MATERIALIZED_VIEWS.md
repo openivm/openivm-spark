@@ -127,6 +127,13 @@ comparison distinguishes the two signs of floating-point zero. An unsafe
 lookup preimage or an unsupported public comparison (such as a `MAP` in
 the unstaged result) stops the repair before either target write.
 
+Intercept lookup repair also checks the SQL settings recorded at CREATE
+and matches the collected stages to the source snapshots. If a write
+arrives between collection and capture, retry `REFRESH` to include it.
+Both replacement statements use the verified snapshots, so later changes
+remain pending. Restore incompatible settings before retrying; recreate
+a view that lacks the settings record.
+
 The default STRICT CDF repair checks the same SQL settings and committed
 cut, then follows both change images to the preserved keys and replaces
 only changed bags. Across a policy transition that preserves the public

@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
   DeltaTableVersion,
   FeatureGate,
@@ -169,8 +170,20 @@ class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios w
                     |  WHERE l.active OR t.tag IS NULL
                     |) r ON b.code <=> r.tag""".stripMargin
       sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
-      sql(s"INSERT INTO $tags VALUES (10,'outside',map('unused',1))")
-      refreshMv(view)
+
+      def splitInsert(tag: String): Unit = {
+        val change = s"INSERT INTO $tags VALUES (10,'$tag',map('unused',1))"
+        val before = mvDataVersion(view)
+        sql(change)
+        val failure = intercept[RuntimeException] {
+          CommandConcurrencyInjection.withAfterRefreshCollect(sql(change).collect())(refreshMv(view))
+        }
+        failure.getMessage should include("Staged lookup cut changed after collection")
+        mvDataVersion(view) shouldBe before
+        refreshMv(view)
+      }
+
+      splitInsert("outside")
       assertMvCorrect(view, body)
       sql(s"CREATE MATERIALIZED VIEW $copy $strict AS SELECT code,item FROM $view")
       sql(s"DELETE FROM $tags WHERE ref=10")
@@ -179,8 +192,7 @@ class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios w
       assertMvCorrect(view, body)
       assertMvCorrect(copy, body)
 
-      sql(s"INSERT INTO $tags VALUES (10,'next',NULL),(10,'next',NULL)")
-      refreshMv(view)
+      splitInsert("next")
       val stage = signedStage(copy)
       stage.columns.toSeq shouldBe Seq("code", "item", "openivm_multiplicity")
       stage.where("code='stable'").count() shouldBe 0L
@@ -190,6 +202,33 @@ class ProjectionSnapshotCascadeSpec extends ProjectionSnapshotCascadeScenarios w
       assertMvCorrect(view, body)
       assertMvCorrect(copy, body)
     }
+  }
+
+  it("rejects a joined lookup deletion under a different time zone before consuming it") {
+    val zone     = "spark.sql.session.timeZone"
+    val previous = spark.conf.get(zone)
+    try {
+      spark.conf.set(zone, "UTC")
+      sql("CREATE TABLE psc_days (day DATE) USING DELTA")
+      sql("CREATE TABLE psc_day_links (item INT, ref INT) USING DELTA")
+      sql("CREATE TABLE psc_times (ref INT, stamp TIMESTAMP) USING DELTA")
+      sql("INSERT INTO psc_days VALUES (NULL),(DATE '2026-01-03')")
+      sql("INSERT INTO psc_day_links VALUES (1,10)")
+      sql("INSERT INTO psc_times VALUES (10,TIMESTAMP '2026-01-03 00:30:00Z')")
+      val body = """SELECT b.day,r.item FROM psc_days b LEFT JOIN (
+                   |  SELECT l.item,CAST(t.stamp AS DATE) AS tag
+                   |  FROM psc_day_links l LEFT JOIN psc_times t ON l.ref=t.ref
+                   |) r ON b.day <=> r.tag""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW psc_day_items $strict AS $body")
+      val before = mvDataVersion("psc_day_items")
+      sql("DELETE FROM psc_times WHERE ref=10")
+      spark.conf.set(zone, "America/Los_Angeles")
+      intercept[RuntimeException](refreshMv("psc_day_items")).getMessage should include("Restore the baseline")
+      mvDataVersion("psc_day_items") shouldBe before
+      spark.conf.set(zone, "UTC")
+      refreshMv("psc_day_items")
+      assertMvCorrect("psc_day_items", body)
+    } finally spark.conf.set(zone, previous)
   }
 
   it("cascades a live lookup's first and last matches across consecutive pinned refreshes") {

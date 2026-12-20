@@ -4337,7 +4337,13 @@ case class CreateMaterializedViewCommand(
           } else {
             val tracked = qualNames.filterNot(pinnedVersions.contains)
             if (!forceFull && propagation.requiresDmlInterception) SourceChangeLedger.reconcile(spark, tracked)
-            MvMetadata.changeWatermarkProperties(propagation.currentWatermarks(spark, tracked)) ++ pinnedWatermarks
+            val settings =
+              if (effectiveRefreshType == RefreshTypeCode.SimpleProjection)
+                WindowPartitionKeys.baselineSettings(spark, effectiveRefreshType, clocked.nonEmpty, physicalInitialPlan)
+              else None
+            MvMetadata.changeWatermarkProperties(
+              propagation.currentWatermarks(spark, tracked)
+            ) ++ pinnedWatermarks ++ settings
           }
       }
     }
@@ -6514,14 +6520,16 @@ case class RefreshMaterializedViewCommand(
       val requireCommittedCut = ordinaryCdfCut && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || nullableInputs.nonEmpty)
       // A later STRICT promotion keeps the current rows and source versions.
+      val interceptProjection =
+        propagation.requiresDmlInterception && meta.refreshType == RefreshTypeCode.SimpleProjection
       val promotableSettings =
         if (
-          ordinaryCdfCut && meta.refreshPolicy != RefreshPolicy.IncrementalStrict &&
-          (meta.refreshType == RefreshTypeCode.GroupRecompute || meta.refreshType == RefreshTypeCode.SimpleProjection)
+          interceptProjection || (ordinaryCdfCut && meta.refreshPolicy != RefreshPolicy.IncrementalStrict &&
+            (meta.refreshType == RefreshTypeCode.GroupRecompute || meta.refreshType == RefreshTypeCode.SimpleProjection))
         )
           meta.properties.get(WindowPartitionKeys.SettingsKey)
         else None
-      val recordCommittedCut = requireCommittedCut || promotableSettings.nonEmpty
+      val recordCommittedCut = requireCommittedCut || (ordinaryCdfCut && promotableSettings.nonEmpty)
       var quietCdfRepair     = Map.empty[String, Long]
       val unionLogs          = Map.newBuilder[String, DeltaLog]
       val collectedChangeBatches = profile.timeStep("metadata_pre_sql", "phase=collect_staging") {
@@ -7109,7 +7117,7 @@ case class RefreshMaterializedViewCommand(
             }
         )
         val replacementMeta = preparedSourceAdvance.map(_.updatedMeta(snapshotMeta, dataVersion)).orElse {
-          if (policyChange.isDefined || forcedFull || policyBaselineProperties.nonEmpty)
+          if (policyChange.isDefined || forcedFull || invalidateSettings || policyBaselineProperties.nonEmpty)
             Some(snapshotMeta.copy(properties = snapshotMeta.properties ++ policyBaselineProperties))
           else None
         }
@@ -7912,7 +7920,7 @@ case class RefreshMaterializedViewCommand(
             else Map.empty
           }
           policyBaselineProperties ++= rangeRebaseline.map(update => RangeAggregateState.Property -> update.stamp)
-          if (snapshotBoundRecompute)
+          if (snapshotBoundRecompute || interceptProjection)
             policyBaselineProperties ++= WindowPartitionKeys.baselineSettings(
               spark,
               meta.refreshType,
@@ -10574,6 +10582,29 @@ case class RefreshMaterializedViewCommand(
                     SparkExpressionPrepass.RestoredInitialLoadProperty,
                     throw new WindowPartitionKeys.Unproven("Missing physical lookup definition")
                   )
+              val query = InlineCTE(alwaysInline = true)(analyzeForRepair(physical))
+              WindowPartitionKeys.requireSettings(spark, meta, query)
+              // Only base DML publishes a versioned stage ledger. Managed parents
+              // are already locked and explicit snapshot pins stay frozen.
+              val live = changeFeedSources.filterNot(executionSnapshotPinsByQualified.contains)
+              val cut = PolicyBaselineLocks.withLocks(live) {
+                val captured =
+                  CdfCreateSnapshots.capture(spark, meta.sourceTables, freshSchemas, refreshResolvedPins, query)
+                val pending = propagation.collectChanges(spark, viewNameStr, live, sourceWatermarks)
+                val covered = captured.sources.forall { s =>
+                  executionSnapshotPinsByQualified.contains(s.name) ||
+                  lockedUpstreams.exists(dep =>
+                    dep.deltaTableMetadataId == s.tableId &&
+                      dep.deltaLogDataPath == normalizeDeltaPath(new Path(s.dataPath))
+                  ) ||
+                  StagingCatalog.ledger(spark, s.name).contains(SourceLedgerEntry(s.tableId, s.version))
+                }
+                require(
+                  covered && pending.groupBy(_.baseTable) == byTable,
+                  "Staged lookup cut changed after collection; retry REFRESH"
+                )
+                captured
+              }
               val schema = spark.table(sqlIdent(name)).schema
               if (signedLookupCascade) {
                 RefreshPolicyTransition.requireSignedColumns(schema)
@@ -10587,28 +10618,38 @@ case class RefreshMaterializedViewCommand(
               WindowPartitionKeys.withStagedLookupKeys(
                 spark,
                 meta,
-                freshSchemas,
+                cut,
                 byTable.keySet,
                 refreshResolvedPins,
-                analyzeForRepair(physical)
-              ) { keys =>
+                query,
+                spark.table(sqlIdent(mergeTargetId)).schema
+              ) { (keys, current) =>
                 def visible(): DataFrame = {
                   val version = DeltaTableVersion.requireLatest(spark, meta.location)
                   val raw     = spark.read.format("delta").option("versionAsOf", version).load(meta.location)
                   MvProjectionSource.project(UnionRepairKeys.restrict(raw, keys), schema, names = names)
                 }
-                val old = if (signedLookupCascade) Some(visible()) else None
-                keys.createOrReplaceTempView(probe)
+                val old         = if (signedLookupCascade) Some(visible()) else None
+                val replacement = s"${probe}_rows"
+                val delete = SparkRefreshRewriter.substituteViewDeltaPath(
+                  SparkRefreshRewriter.stripExecutionMarker(rewritten.statements(1)),
+                  viewDeltaPath,
+                  probe
+                )
+                val insert = leftJoinSource.get.insertFrom(quoteCol(replacement))
                 try
                   withPlanTimeBroadcastDisabled {
+                    keys.createOrReplaceTempView(probe)
+                    current.createOrReplaceTempView(replacement)
                     logSkippedStmt(0, "left_join_owner_keys")
                     if (joinedLookup) beginPinnedGuardBeforeMutation()
-                    rewritten.statements.tail.zipWithIndex.foreach { case (stmt, i) =>
-                      val sql = SparkRefreshRewriter.stripExecutionMarker(stmt)
-                      executeSqlAt(SparkRefreshRewriter.substituteViewDeltaPath(sql, viewDeltaPath, probe), i + 1)
-                    }
+                    executeSqlAt(delete, 1)
+                    executeSqlAt(insert, 2)
                   }
-                finally spark.catalog.dropTempView(probe)
+                finally {
+                  spark.catalog.dropTempView(replacement)
+                  spark.catalog.dropTempView(probe)
+                }
                 old.foreach { before =>
                   profile.timeStep("public_lookup_cascade") {
                     writeDeltaStage(RefreshPolicyTransition.signedRows(before, visible()), viewDeltaPath)

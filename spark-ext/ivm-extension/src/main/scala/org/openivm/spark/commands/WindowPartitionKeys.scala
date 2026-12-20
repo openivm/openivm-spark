@@ -980,9 +980,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       fields -> share(rows(affectedKeys).toDF(fields.map(_.name): _*).distinct().queryExecution.analyzed)
     }
 
-    def lookupKeys(): DataFrame = {
+    def lookupRows(target: StructType): (DataFrame, DataFrame) = {
       prove(rowLocalPrefix(root), "Cannot trace staged changes through a non-local lookup")
-      rows(ownerKeys(Some("openivm_left_key"))._2)
+      scoped(target, Some("openivm_left_key"))
     }
 
     def scoped(target: StructType, leading: Option[String]): (DataFrame, DataFrame) = {
@@ -999,17 +999,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   def withStagedLookupKeys(
       spark: SparkSession,
       meta: MvMetadata,
-      schemas: Map[String, StructType],
+      cut: CdfCreateSnapshots.Captured,
       active: Set[String],
       pins: Seq[SparkTimeTravelSql.ResolvedSnapshotPin],
-      analyzed: LogicalPlan
-  )(apply: DataFrame => Unit): Unit = {
+      query: LogicalPlan,
+      target: StructType
+  )(apply: (DataFrame, DataFrame) => Unit): Unit = {
     import org.apache.spark.sql.functions.col
     import CdfChangePropagation.SignColumn
     import DistinctPresence.quote
 
-    val query = InlineCTE(alwaysInline = true)(analyzed)
-    val cut   = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, pins, query)
     val sourceOf = WindowRefreshSources
       .resolve(spark, meta.sourceTables)
       .getOrElse(throw new Unproven("Ambiguous staged lookup source"))
@@ -1052,9 +1051,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }.toMap)
     val planner = new Planner(spark, query, cut, prior, feeds, RefreshTypeCode.SimpleProjection)
     try {
-      val keys = planner.lookupKeys()
+      val (keys, current) = planner.lookupRows(target)
       cut.verify(spark)
-      apply(keys)
+      apply(keys, current)
     } finally planner.release()
   }
 
