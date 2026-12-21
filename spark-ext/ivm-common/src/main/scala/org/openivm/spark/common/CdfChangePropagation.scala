@@ -60,8 +60,13 @@ final class CdfChangePropagation extends ChangePropagation {
       viewName: String,
       sources: Seq[String],
       persisted: Map[String, ChangeWatermark]
-  ): Seq[ChangeBatch] = collectChangesAt(spark, viewName, sources, persisted, Map.empty)._1
+  ): Seq[ChangeBatch] = {
+    val (pending, lagging) = collectChangesAt(spark, viewName, sources, persisted, Map.empty)
+    if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
+    pending
+  }
 
+  // REFRESH must verify source identities and the target before publishing any repair, even under AUTO.
   private[spark] def collectChangesAt(
       spark: SparkSession,
       viewName: String,
@@ -96,14 +101,8 @@ final class CdfChangePropagation extends ChangePropagation {
         else None
       }
     }
-    // Equal version numbers do not prove a quiet cut: a recreated table can
-    // have the same version. Defer STRICT repairs until identity checks pass.
     val lagging = saved.filter { case (source, v) => live.get(source).exists(_ < v) }
-    if (requireCommittedCut) pending -> lagging
-    else {
-      if (lagging.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewName, lagging)
-      pending -> Map.empty[String, Long]
-    }
+    pending -> lagging
   }
 
   override def buildSourceDeltaViewSql(

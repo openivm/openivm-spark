@@ -10,6 +10,7 @@ import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.analysis.{
   NoSuchDatabaseException,
   NoSuchTableException,
+  ResolvedPersistentView,
   ResolvedTable,
   UnresolvedAttribute,
   UnresolvedTableOrView
@@ -47,7 +48,7 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -1084,9 +1085,9 @@ private[commands] object MvStateLag {
     *
     * @param spark active session
     * @param meta  the MV's recorded state
+    * @param live  target version observed before collecting inputs
     */
-  def detect(spark: SparkSession, meta: MvMetadata): Option[MvStateLag] = {
-    val live = DeltaTableVersion.requireLatest(spark, meta.location)
+  def detect(spark: SparkSession, meta: MvMetadata, live: Long): Option[MvStateLag] = {
     val lagging =
       live != meta.lastVersion && (
         live < meta.lastVersion || meta.lastVersion < 0L ||
@@ -1094,6 +1095,36 @@ private[commands] object MvStateLag {
           catch { case NonFatal(_) => true })
       )
     if (lagging) Some(MvStateLag(live)) else None
+  }
+
+  // The lag check precedes source collection and tolerates rollbacks. A new receipt needs a
+  // stricter proof for its exact target cut, without reading files that OPTIMIZE retired.
+  def maintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] = {
+    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val id   = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
+    require(id.forall(_ == head.metadata.id), s"Materialized view $name changed Delta identity")
+    if (head.version == meta.lastVersion) None
+    else {
+      require(
+        meta.lastVersion >= 0L && head.version > meta.lastVersion && id.exists(_.nonEmpty),
+        s"Missing target baseline for $name"
+      )
+      val log  = head.deltaLog
+      val base = log.getSnapshotAt(meta.lastVersion)
+      require(
+        base.version == meta.lastVersion && base.metadata == head.metadata && base.protocol == head.protocol &&
+          DeltaInputRefresh.provesTargetInterval(log, meta.lastVersion, head.version, None),
+        s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
+      )
+      val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
+      val confirmed = log.update()
+      require(
+        owner.owned && owner.dataTableId == id && confirmed.version == head.version &&
+          confirmed.metadata.id == head.metadata.id,
+        s"Target changed for $name"
+      )
+      Some(head.version)
+    }
   }
 }
 
@@ -6459,11 +6490,12 @@ case class RefreshMaterializedViewCommand(
 
       // A restarted driver restores the newest published state snapshot, which can predate a
       // refresh that already committed MV data; incremental apply would then replay its deltas.
+      lazy val initialTarget = DeltaTableVersion.requireSnapshot(spark, meta.location)
       val stateLag: Option[MvStateLag] =
         profile.timeObservedStep("state_lag_check") {
           if (preparedSourceAdvance.nonEmpty) None
           else
-            MvStateLag.detect(spark, meta).orElse {
+            MvStateLag.detect(spark, meta, initialTarget.version).orElse {
               staleWitness.map(_ => MvStateLag(DeltaTableVersion.requireLatest(spark, meta.location)))
             }
         }
@@ -6639,7 +6671,7 @@ case class RefreshMaterializedViewCommand(
                 advance.changeBatches
               case None =>
                 propagation match {
-                  case cdf: CdfChangePropagation if resolvedCdf.nonEmpty || collectUnion || requireCommittedCut =>
+                  case cdf: CdfChangePropagation =>
                     if (resolvedCdf.nonEmpty)
                       profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
                     val (pending, lagging) = cdf.collectChangesAt(
@@ -6651,7 +6683,8 @@ case class RefreshMaterializedViewCommand(
                       (source, log) => if (collectUnion) { unionLogs += source -> log; () },
                       requireCommittedCut = requireCommittedCut
                     )
-                    quietCdfRepair = lagging
+                    // A consumed batch publishes its own end. Never overwrite it with an older repair.
+                    if (lagging.nonEmpty) quietCdfRepair = lagging -- pending.map(_.baseTable)
                     pending
                   case _ => propagation.collectChanges(spark, viewNameStr, changeFeedSources, sourceWatermarks)
                 }
@@ -6868,6 +6901,202 @@ case class RefreshMaterializedViewCommand(
         !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
       }
 
+      // The receipt uses max(saved, secondary). A higher offset alone isn't proof
+      // that this MV consumed the missing interval, even on an otherwise quiet input.
+      // None: a peer this proof cannot cover, so nothing may be advanced.
+      def checkedQuietRepairs(publishing: Boolean): Option[Map[String, Long]] = {
+        val active  = changeBatches.iterator.map(_.baseTable).toSet
+        val peers   = meta.sourceTables.distinct.filterNot(active)
+        val offsets = CdfWatermarkCatalog.getAll(spark, viewNameStr, peers)
+        // Peers whose generated layout the stored row could not be bound to prove.
+        val unproved = scala.collection.mutable.Set.empty[String]
+        // The backing log a peer's name resolves to now, whatever object carries it. A bare stored key says
+        // nothing about the database of its view, so the recorded identity places the peer, not its name.
+        val identities = scala.collection.mutable.Map.empty[String, Option[(String, String)]]
+        def currentIdentity(source: String): Option[(String, String)] =
+          identities.getOrElseUpdate(
+            source,
+            try {
+              val plan    = spark.table(source).queryExecution.analyzed
+              val backing = MvProjectionSource.projection(plan).fold(plan)(_.child)
+              DeltaTableVersion
+                .registeredDeltaLogOption(backing)
+                .map(log => (normalizeDeltaPath(log.dataPath), log.update().metadata.id))
+            } catch { case NonFatal(_) => None }
+          )
+        def boundUpstreams(source: String): Seq[DirectMvDependency] =
+          currentIdentity(source).fold(Seq.empty[DirectMvDependency]) { identity =>
+            lockedUpstreams.filter(dep => (dep.deltaLogDataPath, dep.deltaTableMetadataId) == identity)
+          }
+        // Two locked upstreams on one backing log leave the peer without a proven owner.
+        def ambiguous(source: String): Boolean = boundUpstreams(source).size > 1
+        // A peer whose backing log changed, such as after a refresh policy switch, still matches by name; its
+        // layout and identity are checked against the recorded row before anything is credited.
+        def lockedUpstream(source: String): Option[DirectMvDependency] =
+          boundUpstreams(source) match {
+            case Seq(bound) => Some(bound)
+            case Seq() =>
+              val key = qualifiedSourceKey(spark, source)
+              lockedUpstreams.find(dep => qualifiedSourceKey(spark, dep.key) == key)
+            case _ => None
+          }
+        // The row is read under the key it was stored with. A name lookup may expand the peer's view, which
+        // has not been checked and can fail after the refresh already committed.
+        def upstreamRow(dep: DirectMvDependency): Option[MvMetadata] =
+          MvCatalog.lookupStored(spark, spark.sessionState.sqlParser.parseTableIdentifier(dep.key))
+        // A HAVING or Top-K view applies its filter or limit when read, which the generated-layout proof omits.
+        def filteredPublicView(source: String): Boolean =
+          lockedUpstream(source).flatMap(upstreamRow).exists { upstream =>
+            upstream.usesBackingDataTable && RefreshPolicyTransition.wrapper(upstream) != ((None, None))
+          }
+        // A pinned body binds no input before collection, so a public projection has no earlier lookup to
+        // compare with. The stored catalog row of the locked upstream proves its layout instead.
+        def peerLayoutProven(source: String, view: Option[View], head: Snapshot): Boolean =
+          lockedUpstream(source) match {
+            case None => view.isEmpty
+            case Some(dep) =>
+              normalizeDeltaPath(head.deltaLog.dataPath) == dep.deltaLogDataPath &&
+              head.metadata.id == dep.deltaTableMetadataId &&
+              upstreamRow(dep).exists { upstream =>
+                mvBackingIdentity(spark, upstream).contains((dep.deltaLogDataPath, dep.deltaTableMetadataId)) &&
+                view.fold(!upstream.usesBackingDataTable) { projection =>
+                  PublicProjectionLayout.verdict(spark, projection, upstream) match {
+                    case PublicProjectionLayout.Generated   => true
+                    case PublicProjectionLayout.Unproved    => unproved += source; true
+                    case PublicProjectionLayout.Substituted => false
+                  }
+                }
+              }
+          }
+        def resolvePeer(source: String): Option[(DataFrame, Snapshot)] = {
+          // The locked upstream's catalog row, not the object found now, says whether the peer is a view,
+          // so a substitute is rejected before Spark expands its SQL.
+          val expectsView =
+            lockedUpstream(source).fold(Option(false))(dep => upstreamRow(dep).map(_.usesBackingDataTable))
+          val started = resolvedCdf.get(source)
+          val previous =
+            started.flatMap(s => MvProjectionSource.projection(s.rows.queryExecution.analyzed))
+          var expanded = false
+          val (rows, plan) =
+            try {
+              val state = spark.sessionState
+              val parts = state.sqlParser.parseMultipartIdentifier(source)
+              state.executePlan(UnresolvedTableOrView(parts, "REFRESH MATERIALIZED VIEW", true)).analyzed match {
+                case _: ResolvedTable if expectsView.contains(false) && previous.isEmpty => ()
+                case _: ResolvedPersistentView
+                    if expectsView.contains(true) && (previous.nonEmpty || started.isEmpty) =>
+                  expanded = true
+                case _ => return None
+              }
+              val current = spark.table(source)
+              current -> current.queryExecution.analyzed
+            } catch {
+              // A view whose inputs changed under it can fail analysis in any way, none of which proves it.
+              case e: AnalysisException if expanded || peerBindingFailure(e) => return None
+            }
+          val view = MvProjectionSource.projection(plan)
+          val backing = view match {
+            case Some(projection) if previous.forall(_.desc == projection.desc) => projection.child
+            case None if previous.isEmpty && !plan.exists(_.isInstanceOf[View]) => plan
+            case _                                                              => return None
+          }
+          DeltaTableVersion
+            .registeredDeltaLogOption(backing)
+            .map(log => rows -> log.update())
+            .filter { case (_, head) => peerLayoutProven(source, view, head) }
+        }
+        def preservesCut(rows: DataFrame, head: Snapshot, batch: CdfChangeBatch): Boolean =
+          try unchangedCdfInterval(spark, rows, head, batch)
+          catch {
+            case _: CdfCreateSnapshots.UnverifiedHistory if !publishing => false
+            case error: org.apache.spark.SparkThrowable
+                if !publishing && SparkCommandCompat
+                  .errorCondition(error)
+                  .exists(CdfChangeAvailability.isMissingDeltaHistory) =>
+              false
+          }
+        def verified(source: String): Boolean =
+          watermarksBySource.get(source).exists { saved =>
+            val offset  = offsets.getOrElse(source, saved)
+            val through = math.max(saved, offset)
+            if (offset < 0L || saved < 0L) false
+            else if (frozenSources.contains(source.toLowerCase)) through == saved
+            else if (ambiguous(source)) { unproved += source; true }
+            else
+              resolvePeer(source).exists { case (rows, head) =>
+                head.version >= through &&
+                CdfCreateSnapshots
+                  .trackedAtCreate(meta.properties, source, head.deltaLog.dataPath.toString, head.metadata.id, saved) &&
+                (through == saved || preservesCut(rows, head, CdfChangeBatch(source, saved, through)))
+              }
+          }
+        def covered(source: String): Boolean =
+          frozenSources.contains(source.toLowerCase) || !filteredPublicView(source)
+        peers.find(source => covered(source) && !verified(source)) match {
+          case Some(source) if publishing =>
+            throw new IllegalArgumentException(s"Cannot verify the committed CDF source $source for $viewLabel")
+          case Some(_) => None
+          case None if peers.exists(source => !covered(source) || unproved(source)) =>
+            logInfo(s"[openivm-mv] refresh view='${sqlIdent(name)}' quiet_peer='uncovered' state='unchanged'")
+            None
+          case None => Some(quietCdfRepair.filter { case (source, version) => offsets.get(source).exists(_ < version) })
+        }
+      }
+
+      // On a non-empty refresh a peer repair is optional. Its identity may have
+      // changed at the finalization gate, even when its version number did not.
+      def repairQuietCursors(): Unit =
+        if (quietCdfRepair.nonEmpty)
+          checkedQuietRepairs(publishing = false).filter(_.nonEmpty).foreach { repairs =>
+            CdfWatermarkCatalog.putAll(spark, viewNameStr, repairs)
+          }
+
+      def finalizeNoPending(): Unit = {
+        enforcePinnedSourceIdentityGate(meta)
+        val cdf      = propagation.mode == ChangeFeedMode.Cdf
+        val targetId = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
+        val legacy   = targetId.isEmpty || (cdf && !meta.properties.contains(CdfCreateSnapshots.Property))
+        // A clocked Unchanged result already proved row equivalence, including ordinary
+        // property updates. Those can retain the old pin, but cannot promote it.
+        def keepClockPin: Boolean = clocked && initialTarget.version > meta.lastVersion &&
+          !DeltaInputRefresh.provesTargetInterval(initialTarget.deltaLog, meta.lastVersion, initialTarget.version, None)
+        if (expectedQueryHash.isEmpty && (legacy || keepClockPin)) {
+          val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
+          require(
+            head.version == initialTarget.version && head.metadata.id == initialTarget.metadata.id &&
+              targetId.forall(_ == head.metadata.id),
+            s"Target changed for $viewLabel"
+          )
+          consumeFrozenSourceDeltas()
+          return
+        }
+        val maintenance = MvStateLag.maintenanceVersion(spark, name, meta)
+        // A peer the proof cannot cover leaves the ordinary no-op: no promotion and no repair.
+        val repairs =
+          if (cdf && (maintenance.nonEmpty || quietCdfRepair.nonEmpty)) checkedQuietRepairs(publishing = true)
+          else Some(Map.empty[String, Long])
+        consumeFrozenSourceDeltas()
+        repairs.foreach { cursors =>
+          maintenance.foreach { version =>
+            postRefreshCleanup(
+              spark,
+              name,
+              meta,
+              Nil,
+              viewNameStr,
+              profile,
+              committedDataVersion = Some(version),
+              suppressNonCascadeTrigger = true
+            )
+            require(
+              MvCatalog.lookupStored(spark, meta.name).exists(_.lastVersion == version),
+              s"Catalog did not commit target maintenance for $viewLabel"
+            )
+          }
+          if (cursors.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, cursors)
+        }
+      }
+
       // Defensive backstop: the cheap existence probe above and the full collect
       // can diverge if another refresh consumes the same rows before we collect.
       if (
@@ -6877,9 +7106,7 @@ case class RefreshMaterializedViewCommand(
         // No source-consuming mutation, but the frozen deltas are still consumed
         // here: gate on pinned identity first so a rebound pinned MV never reports
         // a clean no-op or consumes frozen state.
-        enforcePinnedSourceIdentityGate(meta)
-        consumeFrozenSourceDeltas()
-        if (quietCdfRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, quietCdfRepair)
+        finalizeNoPending()
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
             "outcome='no_pending_deltas'"
@@ -6905,6 +7132,7 @@ case class RefreshMaterializedViewCommand(
       ) {
         enforcePinnedSourceIdentityGate(meta)
         consumeFrozenSourceDeltas()
+        repairQuietCursors()
         decisionReason = Some("policy_full")
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
@@ -7104,6 +7332,7 @@ case class RefreshMaterializedViewCommand(
         consumeFrozenSourceDeltas()
         publishSkippedCut(meta.properties)
         propagation.markConsumed(spark, viewNameStr, changeBatches)
+        repairQuietCursors()
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
             s"outcome='$outcome'"
@@ -7211,6 +7440,7 @@ case class RefreshMaterializedViewCommand(
           replacementMeta,
           suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty
         )
+        repairQuietCursors()
         preparedSourceAdvance.foreach(_.markCommitted())
       }
 
@@ -7836,6 +8066,7 @@ case class RefreshMaterializedViewCommand(
         if (stableDateBaseline && changeBatches.isEmpty) {
           enforcePinnedSourceIdentityGate(meta)
           consumeFrozenSourceDeltas()
+          repairQuietCursors()
           decisionReason = Some("calendar_filter_unchanged")
           emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
           return Seq.empty
@@ -8251,8 +8482,10 @@ case class RefreshMaterializedViewCommand(
             .filter(_ => propagation.mode == ChangeFeedMode.Cdf && preparedSourceAdvance.isEmpty)
             .toSeq
             .flatMap(b => CdfCreateSnapshots.changedIdentities(previous.properties, b.capture))
-          if (resetSources.nonEmpty)
+          if (resetSources.nonEmpty) {
+            quietCdfRepair --= resetSources
             CdfWatermarkCatalog.removeSources(spark, viewNameStr, resetSources.toSeq.sorted)
+          }
           identityResetSources = resetSources.map(_.toLowerCase(java.util.Locale.ROOT))
           profile.timeStep("metadata_post_sql", "phase=post_cleanup") {
             RefreshPerf.timePhase(refreshId, viewLabel, "post_cleanup") {
@@ -8398,8 +8631,7 @@ case class RefreshMaterializedViewCommand(
           else None
         result match {
           case Some(ClockedCdf.Unchanged) =>
-            enforcePinnedSourceIdentityGate(meta)
-            consumeFrozenSourceDeltas()
+            finalizeNoPending()
             emitEnd("no_pending_deltas", meta.refreshTypeName, 0)
             return Seq.empty
           case Some(update: ClockedCdf.Update) =>
@@ -9612,6 +9844,7 @@ case class RefreshMaterializedViewCommand(
                 case None =>
                   publishSkippedCut(refreshProperties)
                   consumeRefreshChangesWithoutMvWrite(spark, viewNameStr, changeBatches)
+                  repairQuietCursors()
               }
               profile.appendObservedSkip(
                 "execute_refresh_sql_attempt",
@@ -13468,6 +13701,64 @@ case class RefreshMaterializedViewCommand(
         logWarning("[openivm-mv] CDF insert-only probe failed; using the conservative refresh path", error)
         false
     }
+
+  private def peerBindingFailure(error: AnalysisException): Boolean =
+    SparkCommandCompat.errorCondition(error).exists { condition =>
+      condition.takeWhile(_ != '.') match {
+        case "TABLE_OR_VIEW_NOT_FOUND" | "VIEW_NOT_FOUND" | "SCHEMA_NOT_FOUND" | "INCOMPATIBLE_VIEW_SCHEMA_CHANGE" |
+            "UNRESOLVED_COLUMN" | "UNRESOLVED_FIELD" | "UNRESOLVED_MAP_KEY" | "UNRESOLVED_USING_COLUMN_FOR_JOIN" |
+            "AMBIGUOUS_REFERENCE" | "AMBIGUOUS_REFERENCE_TO_FIELDS" | "AMBIGUOUS_COLUMN_OR_FIELD" |
+            "AMBIGUOUS_COLUMN_REFERENCE" | "COLUMN_NOT_FOUND" | "FIELD_NOT_FOUND" =>
+          true
+        case _ => false
+      }
+    }
+
+  // Older no-write refreshes advanced only the secondary cursor. Accept either
+  // a maintenance-only prefix covering the cut or a complete, byte-exact cancelling feed.
+  private def unchangedCdfInterval(
+      spark: SparkSession,
+      rows: DataFrame,
+      head: Snapshot,
+      batch: CdfChangeBatch
+  ): Boolean = {
+    val log     = head.deltaLog
+    val tableId = head.metadata.id
+    val start   = batch.startVersionExclusive
+    val end     = batch.endVersionInclusive
+    val prefix  = CdfCreateSnapshots.verifyChanges(log, tableId, start, end, allowMaintenance = true)
+    val bounded = if (head.version == end) head else log.getSnapshotAt(end)
+    val schema  = rows.schema
+    // The byte-exact reader uses the end snapshot, not the latest schema. A later append is fine,
+    // but projecting a new column or casting an old type could fail or hide a real change.
+    if (bounded.version != end || bounded.metadata.id != tableId || bounded.schema != head.schema) return false
+    val compatible = MvProjectionSource.projection(rows.queryExecution.analyzed) match {
+      case None => DataType.equalsIgnoreNullability(schema, bounded.schema)
+      case Some(view) =>
+        val names = PublicOutputNames.of(view.desc.properties)
+        schema.fields.forall(f => bounded.schema.fields.count(_.name.equalsIgnoreCase(names.physical(f.name))) == 1)
+    }
+    if (!compatible) false
+    else if (prefix == end) true
+    else {
+      val conf = spark.sessionState.conf
+      val path = log.dataPath.toString
+      val sign = CdfChangePropagation.SignColumn
+      if (
+        conf.ignoreMissingFiles || conf.ignoreCorruptFiles ||
+        schema.fieldNames.exists(n => n.equalsIgnoreCase(sign) || n.equalsIgnoreCase("_change_type")) ||
+        CdfChangeAvailability.unavailableReason(spark, path, start, end).nonEmpty
+      ) false
+      else {
+        val input = CdfCreateSnapshots.Source(batch.baseTable, path, tableId, end, schema, tracked = true)
+        val peer  = CdfChangePropagation.ResolvedSource(rows, log, head.version)
+        val signed = ClockedCdf
+          .readChanges(spark, input, batch, Map(batch.baseTable -> peer), byteExact = true)
+          .withColumn(sign, NetProjection.changeWeight)
+        CdfNetChangeGrouping.projectionUnchanged(signed, schema.fieldNames.toSet)
+      }
+    }
+  }
 
   /** Whether the signed change feed of the given source batches nets to any row change. */
   private def cdfSourceBatchesHaveNetChanges(
