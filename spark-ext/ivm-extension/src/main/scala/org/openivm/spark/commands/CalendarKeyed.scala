@@ -296,7 +296,10 @@ private[commands] object CalendarKeyed extends PredicateHelper {
     build(spark, query, sources, now, staticKeys = false)
 
   def sourceKeys(spark: SparkSession, query: LogicalPlan, sources: Seq[String], now: Instant): Option[Plan] =
-    build(spark, query, sources, now, staticKeys = true)
+    build(spark, query, sources, now, staticKeys = true).map { plan =>
+      if (sources.size == 1) WindowPartitionKeys.groupedInput(plan.frozen).getOrElse(plan)
+      else plan
+    }
 
   private def build(
       spark: SparkSession,
