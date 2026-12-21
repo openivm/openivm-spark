@@ -270,6 +270,15 @@ Restoring the old settings cannot repair those rows. Without a valid record,
 This also applies to direct appends to projected DISTINCT unions. Restating the
 same definition and policy with `CREATE OR REPLACE` does not rebuild it.
 
+Older `WINDOW_PARTITION` views can have a matching settings digest even if
+an `AUTO` or `INCREMENTAL` write used a different time zone. Non-clocked
+windows now require a versioned settings record from a fresh CREATE or a
+complete rebuild. Without it, even a quiet STRICT refresh refuses before
+advancing any cursor. Changing policy, restarting, or reusing an existing
+Delta path does not establish the record. Rebuild these windows explicitly,
+even on the same Spark version. Existing settings records for grouped views
+and outer projections remain valid under the same settings.
+
 Under the intended settings, use `DROP MATERIALIZED VIEW` followed by
 `CREATE MATERIALIZED VIEW` with the original definition. If the view supports
 both policy transitions, you can instead rebuild it in place:

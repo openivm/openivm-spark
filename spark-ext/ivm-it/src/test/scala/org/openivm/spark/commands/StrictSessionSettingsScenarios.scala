@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, MvCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, ChangeFeedMode, FeatureGate, MvCatalog, StagingCatalog}
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
 /** Stored rows keep the session settings they were computed under, such as the time zone
@@ -113,6 +113,52 @@ abstract class StrictSessionSettingsScenarios extends IvmParitySpecBase("strict-
           "SELECT CAST(ts AS DATE) AS d, COUNT(*) AS n, SUM(amt) AS s FROM sss_promo GROUP BY CAST(ts AS DATE)"
       )
     )
+  }
+
+  it("refuses a legacy window digest after a partial write and policy-only replacement") {
+    inZone("UTC") {
+      val view = "sss_legacy_window"
+      val body =
+        "SELECT id, amt, CAST(ts AS DATE) AS d, COUNT(*) OVER (PARTITION BY CAST(ts AS DATE)) AS n FROM sss_legacy"
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      def meta = MvCatalog.lookup(spark, id).get
+      def cut = {
+        val m       = meta
+        val offsets = CdfWatermarkCatalog.getAll(spark, view, m.sourceTables)
+        val pending = StagingCatalog.collectFor(spark, view, m.sourceTables, m.sourceWatermarks)
+        (mvDataVersion(view), m.lastVersion, m.changeWatermarks, offsets, pending)
+      }
+      def refuse(): Unit = {
+        val before = cut
+        intercept[WindowPartitionKeys.Unproven](refreshMv(view)).getMessage should include("window SQL settings")
+        cut shouldBe before
+      }
+      seed("sss_legacy")
+      sql(s"CREATE MATERIALIZED VIEW $view AS $body")
+      val utc = meta.properties(settingsRecords(view).head)
+      inZone("America/Los_Angeles") {
+        sql("INSERT INTO sss_legacy VALUES (4, TIMESTAMP '2026-03-04 02:00:00Z', 2, 11)")
+        refreshMv(view)
+      }
+      // Old AUTO windows kept the UTC digest even after writing rows in another zone.
+      MvCatalog.updateProperties(spark, id, meta.properties.updated(WindowPartitionKeys.SettingsKey, utc))
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL")
+      sql("INSERT INTO sss_legacy VALUES (5, TIMESTAMP '2026-03-05 12:00:00', 2, 13)")
+      refreshMv(view)
+      val written = cut
+      sql(s"CREATE OR REPLACE MATERIALIZED VIEW $view $strict AS $body")
+      cut shouldBe written
+      if (changeFeedMode == ChangeFeedMode.Cdf) CdfWatermarkCatalog.put(spark, view, meta.sourceTables.head, 0L)
+      refuse()
+      sql("INSERT INTO sss_legacy VALUES (6, TIMESTAMP '2026-03-06 12:00:00', 2, 17)")
+      refuse()
+      sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY FULL")
+      sql(s"ALTER MATERIALIZED VIEW $view SET $strict")
+      assertMvCorrect(view, body)
+      sql("DELETE FROM sss_legacy WHERE id = 4")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+    }
   }
 
   itCdf("drops the settings record of a ranked window joined to a ranked lookup") {

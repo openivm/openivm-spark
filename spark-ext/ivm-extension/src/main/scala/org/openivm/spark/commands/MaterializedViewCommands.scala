@@ -4739,10 +4739,8 @@ case class CreateMaterializedViewCommand(
       MvMetadata.RefreshPolicyKey,
       DistinctPresence.Property,
       ClockedCdf.Property,
-      WindowPartitionKeys.SettingsKey,
-      WindowPartitionKeys.IncrementalSettingsKey,
       RangeAggregateState.Property
-    )
+    ) -- WindowPartitionKeys.SettingsKeys
     // Authoritative direct managed-MV dependency map: resolve which sources are
     // managed MVs by PHYSICAL Delta identity (never lexical name matching) and
     // persist a strict, versioned map so REFRESH/ADVANCE can take the upstream
@@ -4843,7 +4841,9 @@ case class CreateMaterializedViewCommand(
            !propagation.requiresMvCdf
          ) Map("delta.enableChangeDataFeed" -> "true")
          else Map.empty[String, String]) ++
-        watermarkProps +
+        // The CREATE recipe on Delta outlives changes to the rows. A retry that merely registers
+        // an existing path must not recover an invalidated window proof from that recipe.
+        (watermarkProps - WindowPartitionKeys.WindowSettingsKey) +
         (CreateRecoveryWatermarksMarker -> "true") ++
         staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
         nonce.map(StreamingDependencyWitness.CreateKey -> _)
@@ -6594,6 +6594,22 @@ case class RefreshMaterializedViewCommand(
         )
       )
       refreshTypeForFailure = meta.refreshTypeName
+      def checkSqlSettings(check: => Unit): Unit =
+        try check
+        catch {
+          case e: WindowPartitionKeys.Unproven =>
+            decisionReason = Some("sql_settings_unproven")
+            emitEnd("incremental_strict_rejected", meta.refreshTypeName, pendingDeltasForFailure)
+            throw e
+        }
+
+      // Even a quiet cut can advance an offset. Check provenance before collection, but compare
+      // session settings only when merging rows. FULL -> STRICT establishes a new baseline below.
+      if (
+        meta.refreshPolicy == RefreshPolicy.IncrementalStrict && meta.refreshType == RefreshTypeCode.WindowPartition &&
+        !clocked && !initializingPolicy
+      ) checkSqlSettings(WindowPartitionKeys.requireWindowBaseline(meta))
+
       preparedSourceAdvance = sourceVersionAdvance.map(prepareSourceVersionAdvance(spark, meta, _))
       val sourceVersionsAlreadyApplied =
         preparedSourceAdvance.exists(_.changeBatches.isEmpty)
@@ -9268,13 +9284,7 @@ case class RefreshMaterializedViewCommand(
       // Every incremental writer below merges retained rows with rows evaluated now.
       // STRICT refuses unless both use the same SQL settings, such as the session time zone.
       if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
-        try WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)
-        catch {
-          case e: WindowPartitionKeys.Unproven =>
-            decisionReason = Some("sql_settings_unproven")
-            emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
-            throw e
-        }
+        checkSqlSettings(WindowPartitionKeys.requireSettings(spark, meta, scopeQuery))
 
       // A row-local CDF projection writes its signed append directly to the
       // public backing Delta table. No native program or scratch CDF is required.
