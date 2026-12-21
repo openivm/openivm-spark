@@ -9352,7 +9352,10 @@ case class RefreshMaterializedViewCommand(
           else meta.querySql
         profile
           .timeStep("recompute_diff_analysis", detail) {
-            Try(InlineCTE(alwaysInline = true)(analyzeForRepair(physical))).toOption
+            Try {
+              val plan = InlineCTE(alwaysInline = true)(analyzeForRepair(physical))
+              RecomputeDiff.atCollectedCut(spark, meta, viewNameStr, plan, freshSchemas, resolvedCdf, changedInputs)
+            }.toOption
           }
           .filter { plan =>
             plan.output.map(a => a.name -> a.dataType) == target.fields.toSeq.map(f => f.name -> f.dataType) &&

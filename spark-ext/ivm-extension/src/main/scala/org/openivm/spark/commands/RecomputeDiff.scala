@@ -1,6 +1,7 @@
 package org.openivm.spark.commands
 
 import org.apache.spark.sql.{Column, DataFrame, SparkSession}
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.commands.DeletionVectorUtils
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.functions.{
@@ -17,7 +18,14 @@ import org.apache.spark.sql.functions.{
   when
 }
 import org.apache.spark.sql.types.{DoubleType, FloatType, StringType, StructType}
-import org.openivm.spark.common.DeltaTableVersion
+import org.openivm.spark.common.{
+  CdfChangeBatch,
+  CdfChangePropagation,
+  CdfWatermarkCatalog,
+  ChangeWatermark,
+  DeltaTableVersion,
+  MvMetadata
+}
 
 /** Refreshes a projection by recomputing it and writing only the rows that differ.
   *
@@ -37,6 +45,36 @@ import org.openivm.spark.common.DeltaTableVersion
   * the recomputation is cheaper and the program is not run.
   */
 private[commands] object RecomputeDiff {
+
+  // A commit can land after CDF collection. Neither a changed nor a quiet
+  // direct table is protected by the dependency locks. Reuse the same input
+  // cut for the measured and the planning-cost branches.
+  def atCollectedCut(
+      spark: SparkSession,
+      meta: MvMetadata,
+      view: String,
+      plan: LogicalPlan,
+      schemas: Map[String, StructType],
+      locked: Map[String, CdfChangePropagation.ResolvedSource],
+      changes: Map[String, CdfChangeBatch]
+  ): LogicalPlan = {
+    if (meta.sourceTables.forall(locked.contains)) return plan
+    val snapshot = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan, locked)
+    val live     = CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables)
+    val versions = snapshot.sources.map { s =>
+      val saved = meta.changeWatermarks.get(s.name).collect { case ChangeWatermark.DeltaVersion(v) => v }
+      val start = (live.get(s.name).toSeq ++ saved).max
+      val batch = changes.get(s.name)
+      val end   = batch.fold(start)(_.endVersionInclusive)
+      require(
+        s.tracked && start >= 0L && end <= s.version && batch.forall(_.startVersionExclusive == start) &&
+          CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, start),
+        "Missing collected snapshot for recompute"
+      )
+      s.name -> end
+    }.toMap
+    snapshot.atVersions(versions).bind(spark, plan, (_, _) => ())
+  }
 
   /** Milliseconds of the CREATE's data write, stored with the view's metadata. */
   val LoadMsProperty = "_ivm_create_load_ms"

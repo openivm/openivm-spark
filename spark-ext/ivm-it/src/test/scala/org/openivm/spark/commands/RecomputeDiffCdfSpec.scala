@@ -145,6 +145,35 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     appended should (be > 0L and be < sql("SELECT count(*) FROM star_rows").head().getLong(0))
   }
 
+  it("reads changed and quiet direct inputs at the collected versions during a measured recompute") {
+    sql("CREATE TABLE cut_fact(k INT, v INT) USING DELTA")
+    sql("CREATE TABLE cut_labels(k INT, label STRING) USING DELTA")
+    sql("INSERT INTO cut_fact VALUES (1,10)")
+    sql("INSERT INTO cut_labels VALUES (1,'one')")
+    val view = "cut_projection"
+    val body = "SELECT f.k, f.v, d.label FROM cut_fact f JOIN cut_labels d ON f.k=d.k"
+    sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL AS $body")
+    val stored = MvCatalog.lookup(spark, id(view)).get
+    MvCatalog.upsert(
+      spark,
+      stored.copy(properties =
+        stored.properties ++ Map(
+          RecomputeDiff.ProgramMsProperty -> "50000@1",
+          RecomputeDiff.LoadMsProperty    -> "1"
+        )
+      )
+    )
+    sql("INSERT INTO cut_fact VALUES (1,20),(2,30)")
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      sql("INSERT INTO cut_fact VALUES (1,40)")
+      sql("INSERT INTO cut_labels VALUES (2,'two')")
+    }(refreshMv(view))
+    steps(view) should contain("recompute_diff_measured")
+    assertMvCorrect(view, "SELECT * FROM VALUES (1,10,'one'),(1,20,'one') AS v(k,v,label)")
+    refreshMv(view)
+    assertMvCorrect(view, body)
+  }
+
   it("counts running the program as well as planning it") {
     // int_customer_status_transaction on SF100: analysis under 2.5 s, a 10.2 s load, an 87 s program.
     RecomputeDiff.worthwhile(analysisMs = 1500L, loadMs = 10153L) shouldBe true
