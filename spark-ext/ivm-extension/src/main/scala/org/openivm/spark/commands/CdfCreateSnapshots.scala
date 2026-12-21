@@ -235,15 +235,17 @@ private[spark] object CdfCreateSnapshots {
       allowMaintenance: Boolean = false,
       layout: Option[ProjectedLayout] = None
   ): Long = {
-    import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
+    import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
     val base = log.getSnapshotAt(start)
     require(base.version == start && base.metadata.id == id && start <= end)
-    // The registered public diff can cross a policy commit that changes
-    // hidden columns, but not the backing identity or a public field binding.
-    def projectedChange(v: Long, next: Metadata): Boolean = layout.exists { change =>
-      val prior = base.metadata
-      change.version == v && prior.id == next.id && prior.format == next.format &&
-      prior.partitionColumns == next.partitionColumns && prior.configuration == next.configuration &&
+    // Only the latest switch is recorded. Earlier layout overwrites in the
+    // registered public diff must preserve every binding and all non-schema metadata.
+    def projectedChange(v: Long, next: Metadata, actions: Seq[Action]): Boolean = layout.exists { change =>
+      val prior                = base.metadata
+      def visible(m: Metadata) = m.schema.fields.filterNot(_.name.startsWith("openivm_"))
+      val covered = v == change.version || (v < change.version && prior.partitionColumns.isEmpty &&
+        DeltaSourceChanges.isLayoutOverwrite(actions) && visible(prior).sameElements(visible(next)))
+      covered && change.version <= end && prior.copy(schemaString = next.schemaString) == next &&
       change.columns.nonEmpty && change.columns.forall { name =>
         val old = prior.schema.fields.filter(_.name.equalsIgnoreCase(name))
         old.length == 1 && next.schema.fields.filter(_.name.equalsIgnoreCase(name)).sameElements(old)
@@ -258,7 +260,7 @@ private[spark] object CdfCreateSnapshots {
         val maintenance = allowMaintenance && DeltaSourceChanges.preservesSnapshot(base.metadata, actions)
         require(
           maintenance || !actions.exists {
-            case m: Metadata => !projectedChange(v, m)
+            case m: Metadata => !projectedChange(v, m, actions)
             case _: Protocol => true
             case _           => false
           },

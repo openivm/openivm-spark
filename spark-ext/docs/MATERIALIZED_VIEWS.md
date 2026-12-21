@@ -112,6 +112,26 @@ between groups. This bounds aggregation by the affected keys, not the number
 of rows Delta may scan or copy when it rewrites a file. A change-feed cursor
 ahead of the view's committed cut is rejected even on a quiet refresh.
 
+For a `GROUP_RECOMPUTE` view that stores `SELECT DISTINCT` over row-local
+`UNION ALL` projections and filters without hidden columns, STRICT CDF uses
+both change images in every occurrence of each changed source. Across multiple
+commits, opposite images with identical source bytes cancel before filters or
+projections run. A corrected intermediate value cannot fail an ANSI cast, but
+an invalid surviving value still fails the refresh before any write. If an
+upstream policy switch preserves its public projection, Spark uses the signed
+difference between public snapshots instead of the backing table's change feed.
+A consumer may span several switches, including a round trip through `FULL`.
+Spark checks the intervening commits, not just the endpoint schemas. Hidden
+columns may disappear and return, but a changed public binding, table identity
+or protocol stops the refresh.
+
+Spark matches every lossless output field, including derived and nullable
+fields, against all current arms **before** `DISTINCT`. `FLOAT` and `DOUBLE`
+values remain in the result, not the key. At least one lossless field is
+required. Spark compares the full slice for each key, replacing it only if
+membership changes. Removing one of several identical copies alone does
+not rewrite the slice.
+
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
@@ -155,15 +175,16 @@ equality (`<=>`) match a NULL-extended row without rewriting unrelated keys.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
-**Upgrading joined CDF groups and outer projections.** Views created before
-the SQL settings record was introduced lack that record. A metadata-only or
-net-zero cut records the consumed versions without changing the stored rows
-or their settings. An `AUTO` or `INCREMENTAL` write under incompatible
-settings invalidates the record: retained and updated rows may
+**Upgrading joined CDF groups, projected DISTINCT unions and outer projections.**
+Views created before the SQL settings record was introduced lack that record.
+A metadata-only or net-zero cut records the consumed versions without changing
+the stored rows or their settings. An `AUTO` or `INCREMENTAL` write under
+incompatible settings invalidates the record: retained and updated rows may
 use different dates for the same timestamp. Restoring the old settings cannot
 repair those rows. Without a valid record, scoped `INCREMENTAL STRICT` repair
-fails before writing the target or advancing its cursors. Restating the same
-definition and policy with `CREATE OR REPLACE` does not rebuild it.
+fails before writing the target or advancing its cursors. This also applies
+to direct appends to projected DISTINCT unions. Restating the same definition
+and policy with `CREATE OR REPLACE` does not rebuild it.
 
 Under the intended settings, use `DROP MATERIALIZED VIEW` followed by
 `CREATE MATERIALIZED VIEW` with the original definition. If the view supports
@@ -239,10 +260,10 @@ plans and unproved state lag fail instead of advancing the cursor.
 ### Opt-in STRICT correctness repair
 
 This legacy option does not apply to relation-local subscriptions. For
-ordinary `INCREMENTAL STRICT` partitioned windows, joined `GROUP_RECOMPUTE`
-and outer-join projections described above, it permits only a verified whole-source
-overwrite, not a missing watermark or feed, a changed identity, or a predicate
-or dynamic overwrite.
+the ordinary `INCREMENTAL STRICT` partitioned windows, joined `GROUP_RECOMPUTE`,
+DISTINCT-over-UNION and outer-join projections described above, it permits only
+a verified whole-source overwrite, not a missing watermark or feed, a changed
+identity, or a predicate or dynamic overwrite.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.

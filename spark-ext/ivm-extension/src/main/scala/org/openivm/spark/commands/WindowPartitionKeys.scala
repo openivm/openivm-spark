@@ -87,11 +87,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       spark: SparkSession,
       refreshType: Int,
       clocked: Boolean,
-      query: => LogicalPlan
+      query: => LogicalPlan,
+      projectedUnion: => Boolean
   ): Option[(String, String)] =
+    // The compiled initial load need not retain the public DISTINCT projection.
     if (
       !clocked && (refreshType == RefreshTypeCode.WindowPartition ||
-        (refreshType == RefreshTypeCode.GroupRecompute && joinedGroup(query)) ||
+        (refreshType == RefreshTypeCode.GroupRecompute && (projectedUnion || joinedGroup(query))) ||
         (refreshType == RefreshTypeCode.SimpleProjection && query.exists {
           case Join(_, _, LeftOuter | RightOuter | FullOuter, _, _) => true
           case _                                                    => false
@@ -124,6 +126,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _            => false
     }
   }
+
+  def projectedDistinctUnion(query: LogicalPlan): Boolean =
+    AppendOnlyProjection.distinctUnionInput(InlineCTE(alwaysInline = true)(query)).exists(_.isInstanceOf[Project])
 
   def overwritten(spark: SparkSession, meta: MvMetadata, batches: Seq[CdfChangeBatch], source: String): Boolean =
     batches.filter(_.baseTable == source) match {
@@ -1088,6 +1093,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    // Use every lossless field from both images. Floating payloads stay in the
+    // matching slice so DISTINCT can see every current owner of each tuple.
+    private def distinctUnion(target: StructType): (DataFrame, DataFrame) = {
+      validate(root, root.outputSet)
+      def input(plan: LogicalPlan) =
+        AppendOnlyProjection.distinctInput(plan).getOrElse(throw new Unproven("Missing DISTINCT projection"))
+      val images = AppendOnlyProjection
+        .projectCdfUnionAppends(spark, input(query), cut.sources.map(_.name), feeds, Nil)
+        .getOrElse(throw new Unproven("Incomplete DISTINCT UNION input coverage"))
+      val current  = rows(input(root))
+      val complete = images.schema.size == current.schema.size && UnionRepairKeys.matches(images, current, target)
+      val plan     = images.queryExecution.analyzed
+      val fields   = plan.output.filter(a => CdfNetChangeGrouping.lossless(a.dataType))
+      prove(
+        complete && fields.nonEmpty && plan.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)),
+        "Unsafe DISTINCT UNION key"
+      )
+      val domain                = if (fields.size == plan.output.size) images else rows(Project(fields, plan))
+      val Staged(keys, size, _) = stage(domain.distinct(), s"${kind}_domain")
+      keys -> (if (size == 0L) current.limit(0) else UnionRepairKeys.restrict(current, keys).distinct())
+    }
+
     private def ownerKeys(leading: Option[String]): (Seq[Attribute], LogicalPlan) = {
       validate(root, root.outputSet)
       val candidates = root.output.filter(a => leading.forall(_ == a.name) && CdfNetChangeGrouping.lossless(a.dataType))
@@ -1105,6 +1132,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
 
     def scoped(target: StructType, leading: Option[String]): (DataFrame, DataFrame) = {
+      if (refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union]))
+        return distinctUnion(target)
       val (fields, keys) = ownerKeys(leading)
       val current        = rows(read(root, Domain(fields, keys), old = false))
       require(UnionRepairKeys.matches(rows(keys), current, target), "Window output schema changed")
@@ -1184,6 +1213,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     case MapType(key, value, _) => containsText(key) || containsText(value)
     case s: StructType          => s.fields.exists(f => containsText(f.dataType))
     case _                      => false
+  }
+
+  // Key discovery needs one copy of each surviving image. Group by the source bytes
+  // (including floating-point bits), before Catalyst can push a partial filter or
+  // projection onto values that existed only between the two cuts.
+  private def netUnionImages(changes: DataFrame, schema: StructType): DataFrame = {
+    val columns = schema.fieldNames.toIndexedSeq.map(n => changes.col(DistinctPresence.quote(n)))
+    val signed  = changes.select(columns :+ NetProjection.changeWeight.cast("long"): _*)
+    val images = signed.queryExecution.toRdd.mapPartitions { rows =>
+      val image = UnsafeProjection.create(schema)
+      rows.map(row => image(row).copy() -> row.getLong(schema.size))
+    }
+    val net = images.reduceByKey((a, b) => Math.addExact(a, b)).filter(_._2 != 0L)
+    StreamingDatasetAccess.fromInternalRows(changes.sparkSession, net.map[InternalRow](_._1), schema)
   }
 
   def requireSettings(spark: SparkSession, meta: MvMetadata, analyzed: => LogicalPlan): Unit = {
@@ -1270,15 +1313,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     )
     val window  = meta.refreshType == RefreshTypeCode.WindowPartition
     val ordinal = if (window) OrdinalSuffix.analyze(query, composite = true, scopedInputs = true) else None
+    val union   = meta.refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union])
     // A string can determine a partition or a reverse lookup even if the
     // stored owner is numeric. Keep its bytes intact in both change images.
     val signed = cut.sources.flatMap { source =>
       batches.get(source.name).map { batch =>
+        val multiple = union && batch.endVersionInclusive - batch.startVersionExclusive > 1L
         val rows =
-          // A layout transition has a signed public snapshot diff, not a usable physical CDF.
-          if (containsText(source.schema) && !layouts.contains(source.name))
-            ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
-          else feeds(source.name)
+          // A registered layout diff already contains only endpoint images.
+          if (layouts.contains(source.name)) feeds(source.name)
+          else if (multiple || containsText(source.schema)) {
+            val changes = ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
+            if (multiple) netUnionImages(changes, source.schema) else changes
+          } else feeds(source.name)
         source.name -> rows
       }
     }.toMap
