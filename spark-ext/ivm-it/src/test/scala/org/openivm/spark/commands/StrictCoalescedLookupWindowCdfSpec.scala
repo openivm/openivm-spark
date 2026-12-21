@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.FeatureGate
+import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class StrictCoalescedLookupWindowCdfSpec extends IvmParitySpecBase("strict-coalesced-lookup") with CdfMode {
@@ -60,15 +60,16 @@ class StrictCoalescedLookupWindowCdfSpec extends IvmParitySpecBase("strict-coale
        |LEFT JOIN ${p}_policy AS llc ON ei.cpath = llc.cpath_norm
        |LEFT JOIN ${p}_channel AS ms ON lis.akey = ms.akey""".stripMargin
 
-  private def refreshDim(p: String): org.apache.spark.sql.Row = {
-    inputs.foreach(n => refreshMv(s"${p}_$n"))
+  private def refreshDim(p: String, names: Seq[String]): org.apache.spark.sql.Row = {
+    names.foreach(n => refreshMv(s"${p}_$n"))
     sql(s"REFRESH MATERIALIZED VIEW ${p}_dim EXPECT QUERY HASH '$hash' IF EXISTS").head()
   }
 
-  private def refresh(p: String, query: String): Unit = {
+  /** Refresh incrementally, compare the view and its signed CDF, and return its profile steps. */
+  private def refresh(p: String, query: String, names: Seq[String] = inputs): Map[String, String] = {
     val view  = s"${p}_dim"
     val start = mvDataVersion(view)
-    val row   = refreshDim(p)
+    val row   = refreshDim(p, names)
     row.getAs[String]("outcome") shouldBe "incremental_executed"
     row.getAs[String]("reason") shouldBe "window_partition_keys"
     assertMvCorrect(view, query)
@@ -87,6 +88,11 @@ class StrictCoalescedLookupWindowCdfSpec extends IvmParitySpecBase("strict-coale
       previous.exceptAll(current).count() shouldBe 0L
       current.exceptAll(previous).count() shouldBe 0L
     }
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(_.refreshId == row.getAs[String]("refresh_id"))
+      .map(s => s.stepName -> s.detail)
+      .toMap
   }
 
   private def time(seconds: String) = s"timestamp_seconds(1706000000 + $seconds)"
@@ -175,15 +181,80 @@ class StrictCoalescedLookupWindowCdfSpec extends IvmParitySpecBase("strict-coale
     refresh(p, q)
   }
 
-  it("refuses when the changed lookup key is the value a missing lookup row evaluates to") {
+  it("refreshes when the changed lookup key is the value a missing lookup row evaluates to") {
     val p = "scolu"
-    setup(p)
-    val start = mvDataVersion(s"${p}_dim")
-    // Every engagement without a version row maps to this key, so no bounded owner set exists.
+    val q = setup(p)
+    // Every engagement without a version row or tier maps to this key.
     sql(s"UPDATE ${p}_tier_dim_raw SET tier_key = 18 WHERE tier = 'UNKNOWN'")
-    val error = intercept[Exception](refreshDim(p))
-    Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString(" | ") should
-      include("Cannot restrict the preserved window input")
-    mvDataVersion(s"${p}_dim") shouldBe start
+    refresh(p, q)
+  }
+
+  private val nullInputs = Seq("events", "eligible", "cohort", "tier_dim")
+
+  // The latest event per engagement, then a lookup on an ordinary and a null-safe key.
+  private def nullSetup(p: String): String = {
+    sql(s"CREATE TABLE ${p}_events_raw (erk INT, ingest_time TIMESTAMP, akey INT) USING DELTA")
+    sql(s"CREATE TABLE ${p}_eligible_raw (erk INT, path STRING, cpath STRING) USING DELTA")
+    sql(s"CREATE TABLE ${p}_cohort_raw (path_norm STRING, cpath STRING, tier STRING) USING DELTA")
+    sql(s"CREATE TABLE ${p}_tier_dim_raw (tier STRING, tier_key INT) USING DELTA")
+    sql(s"INSERT INTO ${p}_events_raw SELECT id % 12, ${time("id * 60")}, id FROM range(36)")
+    sql(
+      s"""INSERT INTO ${p}_eligible_raw SELECT id, CASE WHEN id % 4 = 0 THEN NULL ELSE concat('p', id % 3) END,
+         | CASE WHEN id % 5 = 0 THEN NULL ELSE concat('c', id % 2) END FROM range(12)""".stripMargin
+    )
+    // A NULL path never matches, not even a NULL lookup path; a NULL cpath matches a NULL lookup cpath.
+    sql(s"""INSERT INTO ${p}_cohort_raw VALUES ('p1', NULL, 'T1'), ('p1', 'c1', NULL), ('p2', 'c0', 'T2'),
+           | ('p2', 'c1', 'T1'), ('p0', 'c1', 'T0'), ('p0', 'c0', 'T1'), (NULL, NULL, 'T0'),
+           | (NULL, 'c0', 'T0')""".stripMargin)
+    sql(s"INSERT INTO ${p}_tier_dim_raw VALUES ('T0', 10), ('T1', 11), ('T2', 12), ('UNKNOWN', 19)")
+    nullInputs.foreach { n =>
+      val columns = spark.table(s"${p}_${n}_raw").columns.mkString(", ")
+      sql(s"CREATE MATERIALIZED VIEW ${p}_$n AS SELECT $columns FROM ${p}_${n}_raw")
+    }
+    val q =
+      s"""SELECT lis.erk, lis.akey, ei.path, ei.cpath, COALESCE(iv.tier, 'UNKNOWN') AS tier,
+         |  COALESCE(die.tier_key, 1) AS tier_key
+         |FROM (
+         |  SELECT x.erk, x.akey FROM (
+         |    SELECT e.erk, e.akey,
+         |      ROW_NUMBER() OVER (PARTITION BY e.erk ORDER BY e.ingest_time DESC, e.akey DESC) AS rn
+         |    FROM ${p}_events AS e
+         |  ) AS x WHERE x.rn = 1
+         |) AS lis
+         |INNER JOIN ${p}_eligible AS ei ON lis.erk = ei.erk
+         |LEFT JOIN ${p}_cohort AS iv ON ei.path = iv.path_norm AND ei.cpath IS NOT DISTINCT FROM iv.cpath
+         |LEFT JOIN ${p}_tier_dim AS die ON COALESCE(iv.tier, 'UNKNOWN') = die.tier""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW ${p}_dim $strict AS $q")
+    q
+  }
+
+  it("reads the owners without a lookup row through NULL ordinary and null-safe keys") {
+    val p = "scnul"
+    val q = nullSetup(p)
+    // Without a cohort row: NULL paths (0, 4, 8, one beside a NULL lookup path) and an unmatched NULL
+    // cpath (5). With one: a NULL tier (1, 7). A NULL cpath that matches through IS NOT DISTINCT FROM
+    // (10) and every other match keep their tier.
+    def owners = spark.table(s"${p}_dim").where("tier = 'UNKNOWN'").select("erk").collect().map(_.getInt(0)).toSet
+    owners shouldBe Set(0, 1, 4, 5, 7, 8)
+    sql(s"UPDATE ${p}_tier_dim_raw SET tier_key = 18 WHERE tier = 'UNKNOWN'")
+    val steps = refresh(p, q, nullInputs)
+    steps.get("window_execution_scope").getOrElse("") should endWith(";selected_rows=6")
+    steps.get("window_lookup_net") shouldBe Some(s"ranked=default.${p}_events;netted=default.${p}_tier_dim")
+
+    // Ownership moves through NULL keys while the default changes again: 5 gains a NULL-cpath row,
+    // 10 loses one and 3's path becomes NULL.
+    sql(s"INSERT INTO ${p}_cohort_raw VALUES ('p2', NULL, 'T2')")
+    sql(s"DELETE FROM ${p}_cohort_raw WHERE path_norm = 'p1' AND cpath IS NULL")
+    sql(s"UPDATE ${p}_eligible_raw SET path = NULL WHERE erk = 3")
+    sql(s"UPDATE ${p}_tier_dim_raw SET tier_key = 17 WHERE tier = 'UNKNOWN'")
+    refresh(p, q, nullInputs)
+    owners shouldBe Set(0, 1, 3, 4, 7, 8, 10)
+
+    // Duplicate lookup rows, including a second NULL key, while the default is removed and restored.
+    sql(s"INSERT INTO ${p}_cohort_raw VALUES ('p0', 'c1', 'T0'), (NULL, NULL, 'T0')")
+    sql(s"DELETE FROM ${p}_tier_dim_raw WHERE tier = 'UNKNOWN'")
+    refresh(p, q, nullInputs)
+    sql(s"INSERT INTO ${p}_tier_dim_raw VALUES ('UNKNOWN', 16)")
+    refresh(p, q, nullInputs)
   }
 }
