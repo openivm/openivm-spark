@@ -190,6 +190,18 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     refuses(mv, peer, guarded = true, db)
   }
 
+  // A peer the proof cannot cover completes the ordinary no-op: no promotion and no cursor repair.
+  private def staysOrdinary(mv: String, peer: String, cut: Long, db: String = "default"): Unit = {
+    val before = state(mv)
+    maintain(mv)
+    lag(mv, peer, cut, db)
+    Seq(false, true).foreach { guarded =>
+      refresh(mv, guarded, pinned = false)
+      meta(mv) shouldBe before._1
+      cursors(mv) shouldBe before._3 + (s"$db.$peer" -> (cut - 1L))
+    }
+  }
+
   // The substitute exists before the first refresh and still marks itself as a projection.
   Seq("filter", "expression", "mapping", "dropped", "nested", "layered", "unmarked", "table", "pinned")
     .foreach { change =>
@@ -273,6 +285,70 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     refresh(mv, guarded = true, pinned = false)
     meta(mv) shouldBe before.copy(lastVersion = end)
     assertMvCorrect(mv, query)
+  }
+
+  // `pub.facts` is a persistent view that CREATE did not read, over the table it did read.
+  private def redirected(mv: String): (String, Long) = {
+    val (src, pub) = createAcrossDatabases(mv)
+    consumer(mv, s"$pub.u")
+    sql(s"CREATE VIEW $pub.facts AS SELECT CAST(id AS FLOAT) AS id FROM $src.facts")
+    (pub, mvDataVersion(s"$pub.u"))
+  }
+
+  it("keeps the ordinary no-op when a persistent view could stand in for the source CREATE read") {
+    val (pub, cut) = redirected("mpp_redirect")
+    staysOrdinary("mpp_redirect", "u", cut, pub)
+  }
+
+  it("does not certify a lossy cast that a persistent view of the source's name would justify") {
+    val (pub, cut) = redirected("mpp_redirect_cast")
+    sql(s"ALTER VIEW $pub.u AS SELECT CAST(id AS FLOAT) AS id FROM $pub.u__ivm_data")
+    staysOrdinary("mpp_redirect_cast", "u", cut, pub)
+  }
+
+  it("does not certify a lossy cast after a source was recreated with other types") {
+    val mv         = "mpp_recreated"
+    val (src, pub) = createAcrossDatabases(mv)
+    consumer(mv, s"$pub.u")
+    val cut = mvDataVersion(s"$pub.u")
+    sql(s"DROP TABLE $src.facts")
+    sql(s"CREATE TABLE $src.facts (id FLOAT) USING DELTA")
+    sql(s"ALTER VIEW $pub.u AS SELECT CAST(id AS FLOAT) AS id FROM $pub.u__ivm_data")
+    staysOrdinary(mv, "u", cut, pub)
+  }
+
+  // CREATE stored the key without a database, so only the recorded backing identity ties `prod.<peer>` to it.
+  private def bareUpstream(mv: String): (String, String) = {
+    val (prod, peer) = (s"${mv}_prod", s"${mv}_u")
+    sql(s"CREATE DATABASE IF NOT EXISTS $prod")
+    sql(s"CREATE TABLE $prod.facts (id INT) USING DELTA")
+    sql(s"INSERT INTO $prod.facts VALUES (1),(2)")
+    inDatabase(prod)(sql(s"CREATE MATERIALIZED VIEW $peer REFRESH POLICY FULL AS SELECT id FROM facts"))
+    sql(s"INSERT INTO $prod.facts VALUES (3)")
+    inDatabase(prod)(refreshMv(peer))
+    MvProjectionSource.isProjection(spark, s"$prod.$peer") shouldBe true
+    (prod, peer)
+  }
+
+  private def bareConsumer(mv: String): (String, String, Long) = {
+    val (prod, peer) = bareUpstream(mv)
+    consumer(mv, s"$prod.$peer")
+    (prod, peer, mvDataVersion(s"$prod.$peer"))
+  }
+
+  it("keeps the ordinary no-op for a peer whose stored key carries no database") {
+    val mv                = "mpp_bare"
+    val (prod, peer, cut) = bareConsumer(mv)
+    staysOrdinary(mv, peer, cut, prod)
+  }
+
+  it("rejects a table over the backing log of a peer whose stored key carries no database") {
+    val mv                = "mpp_bare_table"
+    val (prod, peer, cut) = bareConsumer(mv)
+    val dataDir           = mvDataLocation(s"$prod.$peer")
+    sql(s"DROP VIEW $prod.$peer")
+    spark.sql(s"CREATE TABLE $prod.$peer USING DELTA LOCATION '$dataDir'").collect()
+    refusesAfterLagAndMaintenance(mv, peer, cut, prod)
   }
 
   Seq("table", "view").foreach { decoy =>

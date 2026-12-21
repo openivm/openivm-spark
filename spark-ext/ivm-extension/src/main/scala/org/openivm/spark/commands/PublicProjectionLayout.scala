@@ -17,9 +17,10 @@ import scala.util.control.NonFatal
 
 /** Whether a registered public view is the row-local projection that CREATE and policy publication generate over
   * a materialized view's backing table. The expectation comes from the stored catalog row: its layout, its
-  * public output names and the columns of its analyzed query. The query is analyzed only where it binds to the
-  * source tables the row recorded at CREATE, with no session-local view in the way. Neither the view's own
-  * marker nor an earlier lookup of the same view can vouch for it.
+  * public output names and the columns of its analyzed query. The query counts only where it binds to the
+  * sources the row recorded at CREATE, by name and by the schema fingerprint stored with them, with no
+  * session-local view in the way. A name that two namespaces resolve to different outputs proves nothing.
+  * Neither the view's own marker nor an earlier lookup of the same view can vouch for it.
   */
 private[commands] object PublicProjectionLayout {
 
@@ -31,48 +32,71 @@ private[commands] object PublicProjectionLayout {
   /** The row is sound and the view is something else, so the peer is a substitute. */
   case object Substituted extends Verdict
 
-  /** The row cannot be bound to the sources it was created over, so it proves nothing about the view. */
+  /** The row cannot be bound to the schema CREATE published, or to the name it published it under, so it proves
+    * nothing about the view.
+    */
   case object Unproved extends Verdict
 
   def verdict(spark: SparkSession, view: View, upstream: MvMetadata): Verdict =
     if (
       !upstream.usesBackingDataTable || RefreshPolicyTransition.wrapper(upstream) != ((None, None)) ||
-      !sameName(spark, view.desc.identifier, upstream.name) ||
       view.desc.properties.get(PublicOutputNames.CatalogProperty) !=
         upstream.properties.get(PublicOutputNames.CatalogProperty)
     ) Substituted
     else
-      decode(upstream).flatMap(names => publicColumns(spark, upstream, names).map(names -> _)) match {
-        case Some((names, columns)) => if (projects(spark, view, columns, names)) Generated else Substituted
-        case None                   => Unproved
+      sameName(spark, view.desc.identifier, upstream.name) match {
+        case Some(false) => Substituted
+        case None        => Unproved
+        case Some(true) =>
+          decode(upstream).flatMap(names => publicColumns(spark, upstream, names).map(names -> _)) match {
+            case None => Unproved
+            case Some((names, outputs)) =>
+              if (!outputs.exists(projects(spark, view, _, names))) Substituted
+              else if (outputs.size == 1) Generated
+              else Unproved
+          }
       }
 
-  private def sameName(spark: SparkSession, left: TableIdentifier, right: TableIdentifier): Boolean = {
+  /** `None` when the row cannot say which database it was published in: it was created without one, so the
+    * name it resolves to is only the current database's.
+    */
+  private def sameName(spark: SparkSession, view: TableIdentifier, row: TableIdentifier): Option[Boolean] = {
     val resolver = spark.sessionState.conf.resolver
-    val (a, b)   = (MvCatalog.qualifiedName(spark, left), MvCatalog.qualifiedName(spark, right))
-    resolver(a.table, b.table) && a.database.zip(b.database).exists { case (x, y) => resolver(x, y) }
+    val (a, b)   = (MvCatalog.qualifiedName(spark, view), MvCatalog.qualifiedName(spark, row))
+    if (!resolver(a.table, b.table)) Some(false)
+    else if (a.database.zip(b.database).exists { case (x, y) => resolver(x, y) }) Some(true)
+    else if (row.database.isEmpty) None
+    else Some(false)
   }
 
   private def decode(upstream: MvMetadata): Option[PublicOutputNames] =
     try Some(PublicOutputNames.of(upstream.properties))
     catch { case _: IllegalArgumentException | _: JsonProcessingException => None }
 
-  /** The columns CREATE exposes, in order: the analyzed query output under its public names. CREATE resolved the
-    * query in the current database of its caller, which the row does not record. The namespace of the view and
-    * those of its stored sources are the candidates, and the first one that resolves the query to exactly the
-    * stored sources is the binding CREATE used.
+  /** The distinct columns CREATE could have exposed, in order: the analyzed query output under its public
+    * names. CREATE resolved the query in the current database of its caller, which the row does not record. The
+    * namespace of the view and those of its stored sources are the candidates, and each one that resolves the
+    * query to exactly the stored sources and their stored schemas is a binding CREATE may have used. A name that
+    * a persistent view can redirect makes two candidates differ, and then nothing says which one was published.
     */
   private def publicColumns(
       spark: SparkSession,
       upstream: MvMetadata,
       names: PublicOutputNames
-  ): Option[Seq[(String, DataType)]] = {
+  ): Option[Seq[Seq[(String, DataType)]]] = {
     val sourceDatabases = upstream.sourceTables.map(_.split('.')).collect { case Array(database, _) => Some(database) }
     val candidates = (if (upstream.name.database.isEmpty) Seq(None) else Seq(upstream.name.database)) ++ sourceDatabases
-    candidates.distinct.iterator.map(columnsIn(spark, upstream, names, _)).collectFirst { case Some(columns) =>
-      columns
+    val outputs    = candidates.distinct.flatMap(columnsIn(spark, upstream, names, _))
+    val distinct = outputs.foldLeft(Seq.empty[Seq[(String, DataType)]]) { (kept, columns) =>
+      if (kept.exists(sameColumns(_, columns))) kept else kept :+ columns
     }
+    Some(distinct).filter(_.nonEmpty)
   }
+
+  private def sameColumns(left: Seq[(String, DataType)], right: Seq[(String, DataType)]): Boolean =
+    left.length == right.length && left.zip(right).forall { case ((a, x), (b, y)) =>
+      a == b && DataType.equalsIgnoreNullability(x, y)
+    }
 
   private def columnsIn(
       spark: SparkSession,
@@ -94,10 +118,18 @@ private[commands] object PublicProjectionLayout {
       }
     catch { case NonFatal(_) => None }
 
+  /** The same sources, and the same schemas and upstream definitions, that CREATE fingerprinted. A table that
+    * was dropped and recreated with other types keeps its name but not the fingerprint.
+    */
   private def boundTo(spark: SparkSession, analyzed: LogicalPlan, upstream: MvMetadata): Boolean = {
     def key(name: String): String =
       if (spark.sessionState.conf.caseSensitiveAnalysis) name else name.toLowerCase(java.util.Locale.ROOT)
-    MvCommandHelper.collectSourceSchemas(analyzed)._1.map(key).toSet == upstream.sourceTables.map(key).toSet
+    val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(analyzed)
+    sources.map(key).toSet == upstream.sourceTables.map(key).toSet && {
+      val upstreams = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, MvCatalog.list(spark))
+      MvCatalog.schemaFingerprint(schemas, upstreams.map { case (s, m) => s -> MvCatalog.mvIdentity(m) }) ==
+        upstream.sourceSchemaFingerprint
+    }
   }
 
   /** The public names are the resolver's concern, because consumers bind through it; the backing columns keep

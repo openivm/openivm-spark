@@ -6910,10 +6910,36 @@ case class RefreshMaterializedViewCommand(
         val offsets = CdfWatermarkCatalog.getAll(spark, viewNameStr, peers)
         // Peers whose generated layout the stored row could not be bound to prove.
         val unproved = scala.collection.mutable.Set.empty[String]
-        def lockedUpstream(source: String): Option[DirectMvDependency] = {
-          val key = qualifiedSourceKey(spark, source)
-          lockedUpstreams.find(dep => qualifiedSourceKey(spark, dep.key) == key)
-        }
+        // The backing log a peer's name resolves to now, whatever object carries it. A bare stored key says
+        // nothing about the database of its view, so the recorded identity places the peer, not its name.
+        val identities = scala.collection.mutable.Map.empty[String, Option[(String, String)]]
+        def currentIdentity(source: String): Option[(String, String)] =
+          identities.getOrElseUpdate(
+            source,
+            try {
+              val plan    = spark.table(source).queryExecution.analyzed
+              val backing = MvProjectionSource.projection(plan).fold(plan)(_.child)
+              DeltaTableVersion
+                .registeredDeltaLogOption(backing)
+                .map(log => (normalizeDeltaPath(log.dataPath), log.update().metadata.id))
+            } catch { case NonFatal(_) => None }
+          )
+        def boundUpstreams(source: String): Seq[DirectMvDependency] =
+          currentIdentity(source).fold(Seq.empty[DirectMvDependency]) { identity =>
+            lockedUpstreams.filter(dep => (dep.deltaLogDataPath, dep.deltaTableMetadataId) == identity)
+          }
+        // Two locked upstreams on one backing log leave the peer without a proven owner.
+        def ambiguous(source: String): Boolean = boundUpstreams(source).size > 1
+        // A peer whose backing log changed, such as after a refresh policy switch, still matches by name; its
+        // layout and identity are checked against the recorded row before anything is credited.
+        def lockedUpstream(source: String): Option[DirectMvDependency] =
+          boundUpstreams(source) match {
+            case Seq(bound) => Some(bound)
+            case Seq() =>
+              val key = qualifiedSourceKey(spark, source)
+              lockedUpstreams.find(dep => qualifiedSourceKey(spark, dep.key) == key)
+            case _ => None
+          }
         // The row is read under the key it was stored with. A name lookup may expand the peer's view, which
         // has not been checked and can fail after the refresh already committed.
         def upstreamRow(dep: DirectMvDependency): Option[MvMetadata] =
@@ -6995,6 +7021,7 @@ case class RefreshMaterializedViewCommand(
             val through = math.max(saved, offset)
             if (offset < 0L || saved < 0L) false
             else if (frozenSources.contains(source.toLowerCase)) through == saved
+            else if (ambiguous(source)) { unproved += source; true }
             else
               resolvePeer(source).exists { case (rows, head) =>
                 head.version >= through &&

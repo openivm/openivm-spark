@@ -54,13 +54,21 @@ input must still be the projection CREATE generates for its locked upstream:
 the stored catalog row, its public output names and its analyzed query fix the
 columns, and each one copies a backing column or casts it once, directly, to
 its public type. The locked upstream row is read by its stored key, not through
-the live view. The query is analyzed where CREATE analyzed it: in the database
-that owns the MV or, for an unqualified source CREATE read from the caller's
-current database, in a database of one of its stored sources. An analysis
-counts only when it binds exactly the stored source tables, and the caller's
-temporary views are set aside, so a same-named table or view cannot stand in
-for the source. When no namespace binds them, the peer is unproved and the
-refresh returns its ordinary no-op. Nested nullability, which Delta does not
+the live view, and it is bound to the peer by its recorded backing Delta path
+and table ID before any name: a peer whose stored key has no database, or that
+is read under another database, is still the same peer, a table over the same
+backing log is refused, and an ambiguous binding is unproved. A peer whose
+backing log no longer matches is found by name only, and is then refused. The
+query is analyzed where CREATE analyzed it: in the database that owns the MV
+or, for an unqualified source CREATE read from the caller's current database,
+in a database of one of its stored sources. An analysis counts only when it
+binds exactly the stored source tables and reproduces the source schema
+fingerprint stored at CREATE,
+and the caller's temporary views are set aside, so a same-named table or view
+cannot stand in for the source. When no namespace binds them, when the stored
+public name cannot be tied to the view's database, or when namespaces that
+bind give different public outputs, the peer is unproved and the refresh
+returns its ordinary no-op. Nested nullability, which Delta does not
 keep, is not compared. Public names
 follow the session resolver, so a case-only difference is refused when
 `spark.sql.caseSensitive` is `true`. The view must read the whole backing table
