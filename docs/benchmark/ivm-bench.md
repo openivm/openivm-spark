@@ -32,7 +32,7 @@ Every stage is one command of the Python CLI in [`tools/ivm-bench`](../../tools/
 
 | Command | Stage |
 |---|---|
-| `test` | Run offline history, receipt and storage checks |
+| `test` | Run offline admission, history, receipt and storage checks |
 | `resolve` | Resolve `main` once and verify every pinned revision |
 | `measure` / `cleanup` | Paired measurement on one machine; release its containers and state |
 | `report` | Validate the Parquet; write `report.json` and, locally, a comment preview |
@@ -49,7 +49,13 @@ npx --no-install nx run ivm-bench:run
 npx --no-install nx run ivm-bench:run -- --scale-factor 100 --main <sha>
 ```
 
-Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/diff.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. The same `CommentRenderer` generates local previews and the posted Markdown. `comparison.json` records the ivm-bench, website and browser-image pins, so `report` and `render` reuse them for a saved run even after `pins.json` moves on; a measurement the current CLI refuses, such as one with another dbt thread count or batch set, can still be reported from its recorded `tooling_sha`. `measure`, `cleanup` and `render` share one lease per Docker engine: while another holds it, or a paired measurement is still running there, the command exits with code 75 and touches nothing. `measure` reclaims what this workspace's own dead run left behind once its workspace lock is free, but refuses a live harness or another run's containers. A holder that died releases the lease, and the next holder removes the site previews it left. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
+Results stay on disk under `target/ivm-bench/runs/<comparison>/` (Parquet, `report/comment.md`, `exports/diff.png`). A local run never publishes or comments; GitHub reads go through your `gh` login. The same `CommentRenderer` generates local previews and the posted Markdown. `comparison.json` records the ivm-bench, website and browser-image pins, so `report` and `render` reuse them for a saved run even after `pins.json` moves on; a measurement the current CLI refuses, such as one with another dbt thread count or batch set, can still be reported from its recorded `tooling_sha`. Add commands by registering a `Command` in a module under `ivm_bench/commands`.
+
+`measure`, `cleanup` and `render` share one lease per Docker engine. A live or unverified owner means busy (exit 75). Local measurements reclaim only their own leftovers once the workspace lock is free. The next lease holder removes abandoned site previews.
+
+The measurement job's `always()` cleanup step can race the cancelled command. It waits for its own labelled lease holder to exit, then takes the lease before stopping its harness and removing its run-labelled containers and networks. It cannot evict a live holder or clean a different attempt.
+
+If cancellation interrupts cleanup, the next CI `measure` checks the workspace's `.paired-owner` against the harness name, checkout and Docker run labels. GitHub must confirm the exact measurement job on this runner and its workflow attempt have finished. The CLI can wait for the attempt to finish after the job exits (nine 10-second waits); elapsed time is never proof. A surviving lease also needs matching ownership labels and an absent controller container. A lease without that evidence is never forcibly reclaimed. The CLI checks for survivors before admitting a new measurement.
 
 ## Artifacts and trust boundary
 

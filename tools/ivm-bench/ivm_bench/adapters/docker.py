@@ -6,7 +6,7 @@ import re
 import subprocess
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -88,6 +88,12 @@ class Docker:
         survivors = [name for name in names if self.exists(kind, name)]
         require(not survivors, f"Could not remove {kind} {', '.join(survivors)}")
 
+    def stop_and_remove(self, *ids: str) -> None:
+        """Give a proven orphan a chance to clean up. An --rm container can disappear during stop."""
+        if ids:
+            self.run("container", "stop", "--time", "10", *ids, check=False, timeout=60)
+            self.discard("container", *ids)
+
     def inspect(self, kind: str, name: str, template: str) -> str | None:
         """The formatted inspection, or None only when Docker says the resource does not exist."""
         result = process.run([*self.prefix, kind, "inspect", "--format", template, name],
@@ -106,23 +112,26 @@ class Docker:
         return self.inspect("container", container, f'{{{{index .Config.Labels "{key}"}}}}')
 
     @contextmanager
-    def lease(self, name: str) -> Iterator[None]:
+    def lease(self, name: str, *, labels: tuple[str, ...] = (),
+              on_contention: Callable[[str], None] | None = None) -> Iterator[None]:
         """Hold `name` on this engine while this process lives; Docker keeps container names unique.
 
         The holder container echoes nothing and exits when its stdin, open only in this process, closes, so a
-        killed process releases the lease. A running holder means busy; only an exited one is reclaimed.
+        killed process normally releases the lease. A running holder needs independent proof of abandonment.
         Release touches only the container carrying this lease's random ID, never whatever now holds the name.
         """
         lease_id = uuid.uuid4().hex
-        holder = self._hold(name, lease_id)
+        holder = self._hold(name, lease_id, labels, on_contention)
         try:
             yield
         finally:
             self._release(holder, lease_id)
 
-    def _hold(self, name: str, lease_id: str) -> "subprocess.Popen[bytes]":
+    def _hold(self, name: str, lease_id: str, labels: tuple[str, ...],
+              on_contention: Callable[[str], None] | None) -> "subprocess.Popen[bytes]":
         argv = [*self.prefix, "run", "--rm", "--interactive", "--name", name, "--network", "none",
                 "--log-driver", "none", "--label", f"{LEASE_ID}={lease_id}",
+                *[arg for label in labels for arg in ("--label", label)],
                 "--entrypoint", "cat", self.container["image"]]
         for _ in range(3):
             holder = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -136,13 +145,16 @@ class Docker:
             self._release(holder, lease_id)
             held = self.inspect("container", name, "{{.Id}} {{.State.Status}} " + HOLDER)
             if held is not None:
-                ident, status, holder_id = (held.split(" ") + ["", ""])[:3]
-                require(re.fullmatch(r"[0-9a-f]{32}", holder_id),
-                        f"A container ivm-bench did not start holds the name {name}; remove it to continue")
-                if status not in ("exited", "dead", "removing"):
+                if not re.fullmatch(r"[0-9a-f]{64} [a-z]+ [0-9a-f]{32}", held):
+                    raise IvmBenchError(f"Cannot verify the holder of {name} on this Docker engine", BUSY)
+                ident, status, _ = held.split(" ")
+                if on_contention is not None:
+                    on_contention(ident)
+                elif status in ("exited", "dead", "removing"):
+                    self.discard("container", ident)
+                else:
                     raise IvmBenchError(f"Another ivm-bench command holds {name} on this Docker engine", BUSY)
-                self.discard("container", ident)
-        raise IvmBenchError(f"Could not take the {name} lease on this Docker engine")
+        raise IvmBenchError(f"Could not take the {name} lease on this Docker engine", BUSY)
 
     def _started(self, holder: "subprocess.Popen[bytes]", name: str, lease_id: str) -> bool:
         """True once our holder runs under `name`; False if it exited, which means the name was taken."""
@@ -165,8 +177,8 @@ class Docker:
         self.discard("container", *self.labelled("container", f"{LEASE_ID}={lease_id}"))
 
     def labelled(self, kind: str, label: str) -> list[str]:
-        listing = self.run(kind, "ls", "--all", "--quiet", "--filter", f"label={label}") if kind == "container" \
-            else self.run(kind, "ls", "--quiet", "--filter", f"label={label}")
+        scope = ["--all"] if kind == "container" else []
+        listing = self.run(kind, "ls", *scope, "--quiet", "--no-trunc", "--filter", f"label={label}")
         return listing.split()
 
     def root_remove(self, path: Path) -> None:

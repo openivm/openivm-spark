@@ -8,8 +8,7 @@ from ivm_bench.adapters.docker import Docker
 from ivm_bench.cli import CommandRegistry, comparison_option, log, main_option, scale_option
 from ivm_bench.context import RunLayout, Workspace
 from ivm_bench.domain.comparison import SOURCE_REPO, Comparison, is_sha, parse_comparison_id
-from ivm_bench.domain.errors import IvmBenchError, require
-from ivm_bench.services import engine
+from ivm_bench.domain.errors import BUSY, IvmBenchError, require
 from ivm_bench.services.delivery import CommentDelivery
 from ivm_bench.services.harness import PairedHarness, RunMetadata
 
@@ -69,8 +68,7 @@ def measure(workspace: Workspace, comparison: Comparison) -> RunLayout:
     """One paired measurement; the machine is released whether it succeeds, fails or is cancelled."""
     docker = Docker()
     harness = PairedHarness(docker, workspace.work_dir)
-    with engine.exclusive(docker):
-        harness.admit()
+    with harness.admission(comparison.id, workspace.github() if workspace.actions else None):
         layout = workspace.save_comparison(comparison)
         if workspace.actions:
             workspace.actions.output("comparison", comparison.id)
@@ -139,11 +137,10 @@ class Cleanup:
         if not cid and workspace.actions:
             cid = f"{workspace.actions.run_id}.{workspace.actions.attempt}"
         run_id, attempt = parse_comparison_id(cid)
-        docker = Docker()
-        with engine.exclusive(docker):
-            # A live harness, even one under this ID, belongs to a controller that may still run: leave it alone.
-            engine.require_idle(docker, (engine.HARNESS,))
-            PairedHarness(docker, workspace.work_dir).cleanup(f"{run_id}.{attempt}")
+        if workspace.actions and (workspace.env.get("GITHUB_JOB") != "measure"
+                                  or (run_id, attempt) != (workspace.actions.run_id, workspace.actions.attempt)):
+            raise IvmBenchError("Only the owning measurement job can release this attempt", BUSY)
+        PairedHarness(Docker(), workspace.work_dir).release(f"{run_id}.{attempt}", ci=workspace.actions is not None)
         log(f"released {run_id}.{attempt}")
         return 0
 
