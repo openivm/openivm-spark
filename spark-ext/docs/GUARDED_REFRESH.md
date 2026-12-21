@@ -100,12 +100,18 @@ projection reads CDF bytes before evaluating expressions or retaining
 appends. Its source entry binds `latest_distinct_cdf_decoder` to that cut.
 Log inputs already read file bytes directly. An older unmarked CDF cut
 can continue from a snapshot seed (including a retained seed with only
-skipped changes), but not from an unverified decoded history. Ordinary
-projection and intercept readers keep their existing decoding. If an
-incremental child exists, a latest-distinct parent using text refuses a
-change when its prior or proposed result contains a string that cannot
-round-trip through UTF-8. This protects both inserted and retracted rows;
-projecting `hex(note)` instead exposes the original bytes as valid text.
+skipped changes), but not from an unverified decoded history. An unmarked
+exact cut that an older engine moved past its seed, for example across
+source maintenance or a whole-source reset, continues only after the stored
+target matches the query at that cut under strict file reads. A refresh with
+nothing to collect keeps it as recorded. Ordinary projection and intercept
+readers keep their existing decoding. If an incremental child exists, a
+latest-distinct parent with a text result refuses a change when its prior or
+proposed result contains a string that cannot round-trip through UTF-8. The
+check follows the result, not the reader, so it covers ordinary CDF refreshes
+and subscription resets and runs before the target, retained rows or cursors
+change. This protects both inserted and retracted rows; projecting
+`hex(note)` instead exposes the original bytes as valid text.
 
 The loaded engine also advertises `ensure_refresh_eligibility_v1`. Before a
 strict guard, clients may run:

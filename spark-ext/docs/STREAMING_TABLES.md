@@ -328,9 +328,11 @@ the archive and managed data directories disjoint and on the same filesystem
 as the streaming checkpoints so the move can use a directory rename. Cascade
 preflight also resolves each complete per-target archive destination, including
 qualified namespace segments and filesystem symlinks, and checks it against all
-paths that the operation can delete before stopping writers. This includes
-fresh rebuilds and retries using a saved reset plan. Archive writes repeat
-the destination check. A leaf materialized view can be dropped or replaced
+paths that the operation can delete before stopping writers. For DROP this
+includes each stream's private retirement directory, even when the archive
+belongs to a different stream or materialized view. The destination checks
+also cover fresh rebuilds and retries using a saved reset plan. Archive writes
+repeat the destination check. A leaf materialized view can be dropped or replaced
 without a streaming archive setting.
 
 If a DROP is interrupted, keep the same warehouse and archive root and retry
@@ -345,6 +347,13 @@ definition fingerprint. For an external `LOCATION`,
 DROP first renames the verified data into a private sibling directory before
 recursive deletion. A retry never treats a replacement at the old location as
 leftover data. An absent table alone is not evidence of a completed DROP.
+
+If a rebuild fails while moving a checkpoint, retry the exact replacement
+`CREATE` with `onQueryChange='rebuild'`. DROP checks live archive events across
+the plan before issuing a receipt, so a rebuild event cannot trap the stream
+between the two operations. Conversely, a rebuild cannot resume cleanup of an
+unfinished child with a pending DROP or delete a different generation that
+has taken over its location.
 
 For a SQL client or dbt integration, successful `CREATE` statement completion
 means that the declaration was accepted, not that the query finished. Capture
@@ -454,11 +463,20 @@ Before a streaming DROP or a materialized DROP with streaming dependents,
 OpenIVM synchronously publishes the dependency graph. It removes each
 child's exact parent markers before retiring the local edges. A retry can
 reconcile a restored edge after its marker was removed only for a verified,
-archived child. Materialized DROP cascades archive a generation-bound witness
+archived child. Without an archive URI, a missing materialized child has no
+archive proof and must still pass the generation check. A nonempty cascade
+requires an archive before retirement.
+
+Materialized DROP cascades archive a generation-bound witness
 for the root before retiring any descendant. That witness records intent, not
-removal: a still-live root must include its current readers on retry. A shared
-descendant needs one archive proving every planned parent generation. If an
-earlier DROP recorded only part of a diamond, finish that narrower DROP first.
+removal: a still-live root must include its current readers on retry. After
+restore, an unqualified root whose registration is gone requires that exact
+witness in the requested catalog and namespace, with both binding and data
+absent. For qualified sources sharing a short name, a saved path and Delta ID
+can rule out an unrelated parent, but cannot replace the actual edge's archive
+proof. A shared descendant needs one archive proving every planned parent
+generation. If an earlier DROP recorded only part of a diamond, finish that
+narrower DROP first.
 A receipt-less v1 event in a live checkpoint must match the target generation,
 action and root. Nested v1 cascades may name that same root instead of the
 immediate parent as the cause. Unexplained markers still prevent the cascade.

@@ -570,6 +570,17 @@ system drops it with the driver, so drivers that share the state root see which 
 running, without a timeout. Publication then reduces the edges to plain entries: the bound cut
 takes over, and a later DROP leaves no proof to adopt.
 
+A FULL view promoted to incremental is no reader until its new registration commits. Before it
+captures its baseline it holds a lock under a fresh load ID and writes a non-adoptable load
+edge to each source. It reduces the edges to plain entries and releases the lock once the
+promotion commits or rolls back. A lost promotion's journal rolls the view back to FULL.
+
+No other reverse-index write overwrites another command's edge. Each reads a source's entry and
+writes it in one RocksDB session of that source. A dependency lookup or a preparation that
+backfills a legacy source adds only missing entries. A rollback or DROP deletes an entry only
+while it still holds the value that command wrote or read, so a CREATE of the same name that
+prepares in the meantime keeps its edge.
+
 After selecting deletion candidates, write and runtime-empty refreshes and unconsumed-parent
 cleanup re-read each source's edges and its readers' current metadata. Every registered
 incremental reader must still cover a candidate with its cut or a receipt, whatever the catalog
@@ -577,11 +588,14 @@ listing saw. Any other edge keeps every stage of the source while its load is ru
 the view is unregistered and a retry could adopt the load: a committed Delta table at its
 location carries its load ID and each of its sources still carries the same edge. Otherwise the
 edge is retired before its stages are pruned, in the RocksDB session that compares it, so no later
-retry adopts the load. It is deleted, or reduced to a plain entry while a registration still reads
-the source. This covers reclaimed, rolled-back, restored, superseded, FULL and replacement loads,
-and fragments a DROP leaves behind.
+retry adopts the load. The retired edge is deleted, or reduced to a plain entry while a
+registration still reads the source. The prune takes the load's lock without waiting before it
+reads the registration and holds it until the edge is retired. It keeps every stage if the lock
+is taken or the edge changed in the meantime. This covers reclaimed, rolled-back, restored,
+superseded, FULL and replacement loads, and fragments a DROP leaves behind.
 
-A retry checks every original edge **before** preparation. If a restore predates those edges,
+A retry checks every original edge **before** preparation, and again once it holds the load's
+lock, so it refuses an edge a prune retired in between. If a restore predates those edges,
 or an older load lacks this proof, CREATE refuses to adopt the rows. Recreating an edge cannot
 recover a stage already pruned. The Delta catalog has no such proof and uses only receipts for
 pruning.

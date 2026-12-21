@@ -65,11 +65,14 @@ older registration even if it recorded mixed-case boolean strings. The
 query, other signed settings, source identities and subscription scope must
 still match. `CREATE IF NOT EXISTS` and interrupted CREATE recovery use the
 stored subscription identity, not a new one derived from the retry session.
+Recovery accepts only a stamp signed for the view being created, so another
+view whose name matches its backing table is ignored.
 
 A settings match does not prove that CREATE read every file. Before using
 a lenient baseline for incremental progress or cursor repair, OpenIVM
 compares the stored target with the query at the recorded versions and
-clock under strict reads. For a skipping subscription it also checks the
+clock under strict reads. Maps compare by their sorted entries and floating
+point values by their bits. For a skipping subscription it also checks the
 retained rows, including duplicates, against the last seed or reset plus
 accepted changes. This can require historical files even after later
 deletes. Incomplete rows, unavailable evidence or unverified range state
