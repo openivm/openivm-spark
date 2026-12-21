@@ -408,6 +408,17 @@ private[commands] object CalendarHistory extends PredicateHelper {
       }
       (proof.slice.period.name +: fields).distinct
     }
+    // The two pinned copies share CTE ids. Inline each side before
+    // combining them, or one version can shadow the other.
+    private def relationPlan(tree: WithCTE, id: Long): LogicalPlan = {
+      val body    = tree.cteDefs.find(_.id == id).get.child
+      val depends = closure(tree, refs(body))
+      InlineCTE(alwaysInline = true)(tree.copy(plan = body, cteDefs = tree.cteDefs.filter(c => depends(c.id))))
+    }
+
+    override def beforeImagePlans: Seq[LogicalPlan] =
+      (proof.collapsed + proof.anchor).toSeq.map(id => relationPlan(frozen, id))
+
     private def refresh(input: ClockedCdf.Inputs): Unit = {
       val spark                           = input.spark
       val spec                            = proof.slice
@@ -415,18 +426,10 @@ private[commands] object CalendarHistory extends PredicateHelper {
       class Snapshot(sources: CdfCreateSnapshots.Captured, plan: WithCTE) {
         val raw           = mutable.Map.empty[String, LogicalPlan]
         private val bound = sources.bind(spark, plan, (p, s) => raw.update(s.name, p)).asInstanceOf[WithCTE]
-        lazy val tree     = shareCalendar(spark, bound, proof.anchor)(from(bound, proof.anchor))
+        lazy val tree     = shareCalendar(spark, bound, proof.anchor)(rows(relationPlan(bound, proof.anchor)))
         def source(name: String): DataFrame = rows(raw(name))
-        def relation(id: Long): DataFrame   = from(tree, id)
-        private def from(tree: WithCTE, id: Long): DataFrame = {
-          val body    = tree.cteDefs.find(_.id == id).get.child
-          val depends = closure(tree, refs(body))
-          // The two pinned copies share CTE ids. Inline each side before
-          // combining them, or one version can shadow the other.
-          val subplan = tree.copy(plan = body, cteDefs = tree.cteDefs.filter(c => depends(c.id)))
-          rows(InlineCTE(alwaysInline = true)(subplan))
-        }
-        lazy val calendar: DataFrame = relation(proof.anchor)
+        def relation(id: Long): DataFrame   = rows(relationPlan(tree, id))
+        lazy val calendar: DataFrame        = relation(proof.anchor)
       }
 
       val old = new Snapshot(input.before, freeze(root, input.previous))

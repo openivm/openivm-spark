@@ -114,6 +114,9 @@ private[commands] object ClockedLookupWindows extends PredicateHelper {
     val reason          = "clocked_lookup_windows"
     val refreshType     = RefreshTypeCode.WindowPartition
     val refreshTypeName = "WINDOW_PARTITION"
+    override def beforeImagePlans: Seq[LogicalPlan] =
+      path.sides.collect { case side if side.direct.isEmpty => side.at(frozen).right }
+
     def changes(input: Inputs): Option[Update] = Some(
       Update(
         reason,

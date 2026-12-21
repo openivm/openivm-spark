@@ -34,6 +34,8 @@ private[commands] object ClockedCdf {
     def unchanged(previous: Instant): Boolean = false
     // Only plans that cannot emit a row without this input can name a driver.
     def drivingTable: Option[String] = None
+    // Only plans declaring their prior reads can relocate them past maintenance.
+    def beforeImagePlans: Seq[LogicalPlan] = Nil
     def changes(input: Inputs): Option[Result]
   }
 

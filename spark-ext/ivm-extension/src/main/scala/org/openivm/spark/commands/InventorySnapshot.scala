@@ -192,6 +192,9 @@ private[commands] object InventorySnapshot extends PredicateHelper {
 
     override def drivingTable: Option[String] = Some(source)
 
+    override def beforeImagePlans: Seq[LogicalPlan] =
+      Iterator.iterate(frozen)(_.children.head).take(window).collect { case j: Join => j.right }.toList
+
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = {
       val local = for {
         scalar <- scalars.headOption if scalars.size == 1

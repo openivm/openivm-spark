@@ -1,26 +1,49 @@
 package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, LocalFileSystem, Path}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
+import org.apache.spark.sql.delta.actions.AddFile
 import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
   DeltaSourcePolicy,
   DeltaTableVersion,
   FeatureGate,
   MvCatalog,
   RefreshProfileCatalog,
-  RefreshTypeCode
+  RefreshTypeCode,
+  RetainedDeltaRows
 }
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-import java.net.URI
-import java.nio.file.{Files, Paths}
+import java.io.FileNotFoundException
 import java.time.{Instant, LocalDate, ZoneOffset}
 import scala.jdk.CollectionConverters._
 
+class InventoryLookupFileSystem extends LocalFileSystem {
+  private def check(path: Path): Unit =
+    if (path.getName == getConf.get("inventory.retired.file")) throw new FileNotFoundException(path.toString)
+
+  override def getFileStatus(path: Path): FileStatus          = { check(path); super.getFileStatus(path) }
+  override def open(path: Path, size: Int): FSDataInputStream = { check(path); super.open(path, size) }
+}
+
 class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") with CdfMode {
-  override protected def extraSparkConf: Map[String, String] =
-    Map("spark.sql.session.timeZone" -> "UTC", FeatureGate.ProfileRefreshKey -> "true")
+  override protected def extraSparkConf: Map[String, String] = Map(
+    "spark.sql.session.timeZone"              -> "UTC",
+    FeatureGate.ProfileRefreshKey             -> "true",
+    FeatureGate.StrictRepairEnabledKey        -> "false",
+    "spark.hadoop.fs.file.impl"               -> classOf[InventoryLookupFileSystem].getName,
+    "spark.hadoop.fs.file.impl.disable.cache" -> "true"
+  )
+
+  private def withoutFile(path: String)(body: => Unit): Unit = {
+    val conf = spark.sparkContext.hadoopConfiguration
+    conf.set("inventory.retired.file", new Path(path).getName)
+    try body
+    finally conf.unset("inventory.retired.file")
+  }
 
   private val query = """
     |WITH cutoff AS (SELECT current_timestamp() AS ts),
@@ -111,12 +134,16 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
   }
 
   it("reads the compacted lookup before a correction without moving the subscription cut or losing skipped rows") {
-    val body = inventory("invsub_")
-    val mv   = "invsub_kept"
-    val policy = body
-      .replace("invsub_events", "invsub_events WITH ('changeFeedMode'='log','skipChangeCommits'='true')")
-      .replace("invsub_owners", "invsub_owners WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')")
-    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $policy")
+    val body    = inventory("invsub_")
+    val mv      = "invsub_kept"
+    val grouped = body.replace("invsub_owners", "(SELECT id, min(tag) tag FROM invsub_owners GROUP BY id)")
+    val views   = Seq(mv -> body, "invsub_min" -> grouped)
+    views.foreach { case (name, text) =>
+      val policy = text
+        .replace("invsub_events", "invsub_events WITH ('changeFeedMode'='log','skipChangeCommits'='true')")
+        .replace("invsub_owners", "invsub_owners WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')")
+      sql(s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS $policy")
+    }
     def files    = spark.table("invsub_owners").inputFiles.toSet
     val original = files
     sql("OPTIMIZE invsub_owners").collect()
@@ -126,13 +153,13 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     maintenance.sql(s"VACUUM invsub_owners$lite RETAIN 168 HOURS").collect()
     val obsolete = original -- files
     obsolete should not be empty
-    Files.move(Paths.get(new URI(obsolete.head)), Paths.get(warehouseDir, "retired.parquet"))
-
     sql("DELETE FROM invsub_events")
     sql("UPDATE invsub_owners SET tag='revised' WHERE id='one'")
     sql("ALTER TABLE invsub_owners SET TBLPROPERTIES ('owner.note'='after correction')")
-    refreshMv(mv)
-    assertMvCorrect(mv, body.replace("invsub_events", "invsub_events VERSION AS OF 1"))
+    views.foreach { case (name, text) =>
+      withoutFile(obsolete.head)(refreshMv(name))
+      assertMvCorrect(name, text.replace("invsub_events", "invsub_events VERSION AS OF 1"))
+    }
     val meta   = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
     val cut    = new ObjectMapper().readTree(meta.properties(DeltaSourcePolicy.Property))
     val lookup = cut.get("sources").elements().asScala.find(_.get("name").asText().endsWith("invsub_owners")).get
@@ -140,6 +167,112 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     lookup.get("maintenance_ranges").toString shouldBe "[[3,5],[7,7]]"
     lookup.get("accepted_ranges").toString shouldBe "[[6,6]]"
     lookup.get("version").asLong() shouldBe 7L
+  }
+
+  private val orderedEvents = """WITH cutoff AS (SELECT current_timestamp() ts),
+    |events AS (SELECT e.* FROM drivers e CROSS JOIN cutoff WHERE e.occurred <= cutoff.ts),
+    |states AS (SELECT *, lead(n) OVER (PARTITION BY resource ORDER BY n) AS following FROM events)
+    |""".stripMargin
+
+  private def reorder(
+      mv: String,
+      mode: String,
+      values: String,
+      deleted: String,
+      body: String,
+      split: Boolean = false
+  ): Unit = {
+    val drivers = s"${mv}_events"
+    val owners  = s"${mv}_owners"
+    sql(s"CREATE TABLE $drivers(resource STRING,n INT,occurred TIMESTAMP,owner STRING) USING DELTA")
+    sql(s"INSERT INTO $drivers VALUES ('r',1,TIMESTAMP '2024-01-01','x'),('r',2,TIMESTAMP '2024-01-02','x')")
+    sql(s"CREATE TABLE $owners(id STRING,tag STRING,pos INT) USING DELTA")
+    sql(s"INSERT INTO $owners VALUES $values")
+    val text   = body.replace("drivers", drivers).replace("owners", owners)
+    val policy = text.replace(owners, s"$owners WITH ('changeFeedMode'='$mode','skipChangeCommits'='false')")
+    sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY INCREMENTAL STRICT AS $policy")
+    val table   = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    def meta    = MvCatalog.lookup(spark, table).get
+    val name    = MvCommandHelper.metaName(meta.name)
+    def cursors = CdfWatermarkCatalog.getAll(spark, name, meta.sourceTables)
+    def progress =
+      (mvDataVersion(mv), meta.lastVersion, meta.properties, cursors, RetainedDeltaRows.pending(spark, name))
+    def check(version: Long): Unit = {
+      val micros   = DateTimeUtils.instantToMicros(ClockedCdf.recordedInstant(meta).get)
+      val expected = text.replace("current_timestamp()", s"timestamp_micros($micros)")
+      cursors(s"default.$owners") shouldBe version
+      spark.table(mv).schema.map(f => f.name -> f.dataType) shouldBe sql(expected).schema.map(f => f.name -> f.dataType)
+      assertMvCorrect(mv, expected)
+    }
+    check(1)
+
+    // A single file on each side gives the same bag in two known scan orders.
+    val log = DeltaTableVersion.deltaLogOption(spark, owners).get
+    val old = log.update().allFiles.collect().toList
+    val txn = log.startTransaction(None, None)
+    val added = txn.writeFiles(spark.table(owners).coalesce(1).sortWithinPartitions("pos")).collect { case f: AddFile =>
+      f.copy(dataChange = false)
+    }
+    old.size shouldBe 1
+    added.size shouldBe 1
+    txn.commit(old.map(_.removeWithTimestamp(dataChange = false)) ++ added, DeltaOperations.Optimize(Nil))
+    if (split) {
+      refreshMv(mv)
+      check(2)
+      val cut    = new ObjectMapper().readTree(meta.properties(DeltaSourcePolicy.Property))
+      val source = cut.get("sources").elements().asScala.find(_.get("name").asText().endsWith(owners)).get
+      source.get("maintenance_ranges").toString shouldBe "[[2,2]]"
+      source.get("accepted_ranges").size() shouldBe 0
+    }
+    sql(s"DELETE FROM $owners WHERE tag='$deleted'")
+    if (!split) {
+      val before = progress
+      withoutFile(old.head.path) {
+        intercept[FileNotFoundException](refreshMv(mv)).getMessage should include(old.head.path)
+      }
+      progress shouldBe before
+    }
+    refreshMv(mv)
+    check(3)
+  }
+
+  private val firstLookup = orderedEvents +
+    """SELECT coalesce(resource,'-') k, n, following, o.tag FROM states s
+      |LEFT JOIN (SELECT id, first(tag) tag FROM owners GROUP BY id) o ON s.owner=o.id""".stripMargin
+
+  it("keeps the recorded FIRST lookup across a reordered compaction and log deletion") {
+    reorder("invfirst", "log", "('x','A',2),('x','B',1)", "A", firstLookup)
+  }
+
+  it("compares the reordered FIRST lookup before advancing a maintenance-only cut") {
+    reorder("invsplit", "cdf", "('x','A',2),('x','B',1)", "A", firstLookup, split = true)
+  }
+
+  it("keeps a shared scalar sum across a reordered compaction and CDF deletion") {
+    reorder(
+      "invscalar",
+      "cdf",
+      "('x','1e16',3),('x','-1e16',1),('x','1',2)",
+      "1",
+      orderedEvents +
+        """, amounts AS (SELECT * FROM owners)
+        |SELECT coalesce(resource,'-') k, n, following, o.tag, b.total FROM states s
+        |LEFT JOIN amounts o ON s.resource=o.id
+        |CROSS JOIN (SELECT CAST(SUM(CAST(tag AS DOUBLE)) AS BIGINT) total FROM amounts) b""".stripMargin
+    )
+  }
+
+  it("keeps the tied clocked lookup winner across a reordered compaction and CDF deletion") {
+    reorder(
+      "invtied",
+      "cdf",
+      "('x','A',2),('x','B',1)",
+      "A",
+      """WITH ranked AS (SELECT *, row_number() OVER (PARTITION BY resource ORDER BY n) AS pos FROM drivers),
+        |names AS (SELECT *, row_number() OVER (PARTITION BY length(tag) ORDER BY id) AS rn FROM owners)
+        |SELECT d.resource, d.pos, o.tag, current_timestamp() AS checked FROM ranked d
+        |LEFT JOIN (SELECT id,tag FROM names WHERE rn=1) o ON d.owner=o.id""".stripMargin
+    )
   }
 
   it("skips a clocked lookup only when both the driving input and the stored result are empty") {
@@ -195,7 +328,8 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     val previous = program.previous(meta.properties)
     val schemas  = MvCommandHelper.collectSourceSchemas(analyzed)._2
     val physical = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, program.plan.frozen)
-    val cut      = DeltaInputs.collect(spark, meta, analyzed, physical, Some(DateTimeUtils.instantToMicros(previous)))
+    val cut =
+      DeltaInputs.collect(spark, meta, analyzed, physical, Some(DateTimeUtils.instantToMicros(previous)), program.plan)
     cut.intervals shouldBe empty
     val target = DeltaLog.forTable(spark, meta.location).update()
     target.numOfFiles shouldBe 0L

@@ -57,12 +57,20 @@ object DeltaSourceChanges {
       cdf: Boolean,
       changes: Vector[Change],
       private[spark] val beforeImageVersion: Long,
+      retired: Vector[AddFile],
       val accepted: Vector[(Long, Long)],
       val skipped: Vector[(Long, Long)],
       val maintenance: Vector[(Long, Long)],
       val overwrites: Vector[Overwrite]
   ) {
     val insertOnly: Boolean = overwrites.isEmpty && changes.nonEmpty && changes.forall(_.insertOnly)
+
+    private[spark] def retiresOriginalFiles: Boolean = retired.nonEmpty
+
+    private[spark] def verifyOriginalFiles(): Unit = {
+      val checks = new FileChecks(log)
+      retired.foreach(checks.data)
+    }
 
     /** The caller supplies the last overwrite snapshot. Replay only the accepted commits following that snapshot. */
     def read(spark: SparkSession): DataFrame = read(spark, byteExact = false)
@@ -190,6 +198,10 @@ object DeltaSourceChanges {
         require(active.put(file.path, file).isEmpty, s"Ambiguous active Delta file ${file.path}")
       }
     }
+    // Only files present at the recorded cut can be required by a prior scan.
+    // An intermediate compaction may itself have been compacted and vacuumed.
+    val retired =
+      if (skip) Vector.empty else actions.collect { case f: RemoveFile if !f.dataChange => f.path }.flatMap(active.get)
     var equivalent  = start
     var fileCount   = if (needCoverage && start >= 0) base.numOfFiles else 0L
     val accepted    = Vector.newBuilder[Long]
@@ -258,6 +270,7 @@ object DeltaSourceChanges {
       cdf,
       changes.result(),
       equivalent,
+      retired,
       ranges(accepted.result()),
       ranges(skipped.result()),
       ranges(maintenance.result()),
