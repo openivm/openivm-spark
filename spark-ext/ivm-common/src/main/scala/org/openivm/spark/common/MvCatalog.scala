@@ -1306,7 +1306,8 @@ object MvCatalog {
 
   /** The shared Delta catalog at its latest committed version. Every call lists the Delta log, so a commit by any
     * driver is visible to the next read; only a strict row scan is shared by reads of the same (table id, version).
-    * `None` sends the caller down the backend path, which also creates a missing catalog table.
+    * Each scan reads that version's files, never rows another query cached. `None` sends the caller down the backend
+    * path, which also creates a missing catalog table.
     */
   private def committedCatalog(spark: SparkSession): Option[CatalogVersion] =
     if (!FeatureGate.deltaCatalogEnabled(spark)) None
@@ -1328,7 +1329,7 @@ object MvCatalog {
                   // A lenient scan can silently omit a view. Never let a later strict reader reuse it.
                   val conf   = spark.sessionState.conf
                   val strict = !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
-                  val rows   = spark.read.format("delta").load(path).collect()
+                  val rows   = DeltaMvCatalogBackend.committedRows(spark).collect()
                   val entry  = new CatalogVersion(current._1, current._2, rows)
                   if (strict && latest().contains(current)) catalogVersions.put(path, entry)
                   entry
