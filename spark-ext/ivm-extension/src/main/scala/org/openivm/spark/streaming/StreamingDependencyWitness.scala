@@ -37,8 +37,9 @@ private[spark] object StreamingDependencyWitness {
   def configured(spark: SparkSession): Boolean =
     FeatureGate.stateSyncUri(spark).isDefined || OpenIvmStateSync.guardedSqlEnabled(spark)
 
-  private def directory(path: String): Path  = new Path(path, "_openivm-streaming-children-v1")
-  private def owner(deltaId: String): String = s"owner-${sha256(deltaId)}"
+  private def directory(path: String): Path     = new Path(path, "_openivm-streaming-children-v1")
+  private def owner(deltaId: String): String    = s"owner-${sha256(deltaId)}"
+  private def upgraded(deltaId: String): String = s"upgraded-${sha256(deltaId)}"
   private def child(identity: String, tableId: String, deltaId: String): String =
     "child-" + sha256(s"$identity\n$tableId\n$deltaId")
 
@@ -52,22 +53,34 @@ private[spark] object StreamingDependencyWitness {
         StreamingTableErrors.invalid(s"Cannot retire streaming dependency for '$identity'")
     }
 
-  private def requireOwner(spark: SparkSession, identity: String, path: String, deltaId: String): Unit = {
+  private def requireOwner(
+      spark: SparkSession,
+      identity: String,
+      path: String,
+      deltaId: String,
+      tableId: Option[String] = None
+  ): Unit = {
     if (!configured(spark)) return
     val dir    = directory(path)
     val fs     = dir.getFileSystem(spark.sessionState.newHadoopConf())
     val marker = new Path(dir, owner(deltaId))
-    if (!fs.exists(marker) || !fs.getFileStatus(marker).isFile || fs.getFileStatus(marker).getLen != 0L)
+    val valid =
+      if (fs.exists(marker)) fs.getFileStatus(marker).isFile && fs.getFileStatus(marker).getLen == 0L
+      else validUpgrade(spark, identity, path, deltaId, tableId)
+    if (!valid)
       StreamingTableErrors.invalid(
         s"Cannot prove complete streaming dependencies for '$identity': missing generation witness; " +
           "verify legacy dependents before manual cleanup"
       )
   }
 
+  private def requireParent(spark: SparkSession, source: StreamingDependencySource): Unit =
+    requireOwner(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId, Some(source.parentTableId))
+
   private[streaming] def hasOwnerWitness(spark: SparkSession, path: String, deltaId: String): Boolean = {
     val dir = directory(path)
     val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
-    fs.exists(new Path(dir, owner(deltaId)))
+    fs.exists(new Path(dir, owner(deltaId))) || fs.exists(new Path(dir, upgraded(deltaId)))
   }
 
   def witnessed(spark: SparkSession, path: String): Boolean = {
@@ -97,6 +110,115 @@ private[spark] object StreamingDependencyWitness {
   private def matches(spark: SparkSession, path: Path, digest: String): Boolean = {
     val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
     fs.exists(path) && StreamingTableMetadata.readText(fs, path) == digest
+  }
+
+  private def upgradeReceipt(spark: SparkSession, phase: String): Path =
+    receipt(spark, s"mv-upgrade-v1-$phase", "warehouse")
+
+  private def upgradeDigest(meta: MvMetadata): String =
+    sha256(
+      Seq(
+        meta.name.table,
+        meta.location,
+        meta.properties(MvMetadata.TargetDeltaTableIdKey),
+        MvCatalog.mvIdentity(meta),
+        meta.querySql,
+        meta.properties(SourcesKey)
+      ).map(v => s"${v.length}:$v").mkString
+    )
+
+  // A restored pre-upgrade row must not use an activated marker with different or missing parents.
+  private def validUpgrade(
+      spark: SparkSession,
+      identity: String,
+      path: String,
+      deltaId: String,
+      parentId: Option[String] = None
+  ): Boolean = {
+    val proof = new Path(directory(path), upgraded(deltaId))
+    val fs    = proof.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!identity.startsWith("materialized:") || !fs.exists(proof)) return false
+    val committed = upgradeReceipt(spark, "active")
+    fs.exists(committed) && MvCatalog
+      .lookupStored(spark, TableIdentifier(identity.stripPrefix("materialized:")))
+      .exists { meta =>
+        meta.name.database.isEmpty && meta.properties.contains(SourcesKey) && parentId.forall(
+          _ == MvCatalog.mvIdentity(meta)
+        ) &&
+        meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(deltaId) &&
+        StreamingTableMetadata.normalizePath(spark, meta.location) == path &&
+        matches(spark, proof, sha256(StreamingTableMetadata.readText(fs, committed) + upgradeDigest(meta)))
+      }
+  }
+
+  /** One offline upgrade per warehouse. The only authorization is the last, single-file rename. */
+  private[spark] def publishUpgrade(
+      spark: SparkSession,
+      rows: Seq[MvMetadata],
+      destination: String,
+      wrappers: Seq[String]
+  )(
+      publishAndRecheck: => Unit
+  ): Unit = {
+    val pending = upgradeReceipt(spark, "pending")
+    val active  = upgradeReceipt(spark, "active")
+    val fs      = pending.getFileSystem(spark.sessionState.newHadoopConf())
+    val batch   = sha256(sha256(destination) + rows.map(upgradeDigest).mkString + wrappers.map(sha256).mkString)
+    require(!fs.exists(active), "This warehouse already has an activated MV upgrade")
+    val retry = fs.exists(pending)
+    if (retry) require(matches(spark, pending, batch), "Interrupted MV upgrade inventory or destination changed")
+    val children = rows
+      .flatMap { meta =>
+        val marker = child(
+          StreamingDependencyCatalog.materializedIdentity(meta.name.table),
+          MvCatalog.mvIdentity(meta),
+          meta.properties(MvMetadata.TargetDeltaTableIdKey)
+        )
+        storedSources(meta).get.map(_.parentPath -> marker)
+      }
+      .groupBy(_._1)
+    val plans = rows.map { meta =>
+      val path = StreamingTableMetadata.normalizePath(spark, meta.location)
+      val dir  = directory(path)
+      require(!fs.exists(receipt(spark, "create", path)), s"Cannot upgrade a synchronized CREATE at $path")
+      require(retry || !fs.exists(dir), s"Existing dependency evidence at $path")
+      val proof = new Path(dir, upgraded(meta.properties(MvMetadata.TargetDeltaTableIdKey)))
+      (proof, sha256(batch + upgradeDigest(meta)), children.getOrElse(path, Seq.empty).map(_._2).toSet)
+    }
+    def check(complete: Boolean): Unit = plans.foreach { case (proof, digest, edges) =>
+      val dir = proof.getParent
+      val files =
+        if (fs.exists(dir)) fs.listStatus(dir).filterNot(_.getPath.getName.startsWith(".")).toSeq else Seq.empty
+      files.foreach { file =>
+        val name = file.getPath.getName
+        require(
+          file.isFile && (if (name == proof.getName) matches(spark, proof, digest)
+                          else edges.contains(name) && file.getLen == 0L),
+          s"Unrecognized MV upgrade witness at ${file.getPath}"
+        )
+      }
+      require(
+        !complete || files.map(_.getPath.getName).toSet == edges + proof.getName,
+        s"Incomplete MV upgrade at $dir"
+      )
+    }
+    check(complete = false)
+    if (!retry) StreamingTableMetadata.writeNewAtomically(fs, pending, batch.getBytes(StandardCharsets.UTF_8))
+    plans.foreach { case (proof, digest, edges) =>
+      if (!fs.exists(proof))
+        StreamingTableMetadata.writeNewAtomically(fs, proof, digest.getBytes(StandardCharsets.UTF_8))
+      edges.foreach(name => mark(fs, new Path(proof.getParent, name)))
+    }
+    publishAndRecheck
+    check(complete = true)
+    require(
+      matches(spark, pending, batch) && !fs.exists(active) && fs.rename(pending, active) && matches(
+        spark,
+        active,
+        batch
+      ),
+      "Could not activate MV upgrade"
+    )
   }
 
   // The fresh CTAS commits a one-use nonce with its Delta metadata. Recovery requires both halves.
@@ -226,7 +348,7 @@ private[spark] object StreamingDependencyWitness {
       meta.name.database.fold(meta.name.table)(database => s"$database.${meta.name.table}")
     )
     val tableId = MvCatalog.mvIdentity(meta)
-    requireOwner(spark, identity, path, deltaId)
+    requireOwner(spark, identity, path, deltaId, Some(tableId))
     StreamingDependencySource(identity, path, deltaId, tableId, formatVersion = 1)
   }
 
@@ -326,9 +448,9 @@ private[spark] object StreamingDependencyWitness {
         meta.name.database.fold(meta.name.table)(database => s"$database.${meta.name.table}")
       )
       val tableId = MvCatalog.mvIdentity(meta)
-      requireOwner(spark, identity, path, deltaId)
+      requireOwner(spark, identity, path, deltaId, Some(tableId))
       materializedSources(spark, meta).foreach { source =>
-        requireOwner(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId)
+        requireParent(spark, source)
         val dir    = directory(source.parentPath)
         val fs     = dir.getFileSystem(spark.sessionState.newHadoopConf())
         val marker = new Path(dir, child(identity, tableId, deltaId))
@@ -357,8 +479,15 @@ private[spark] object StreamingDependencyWitness {
     val fs          = dir.getFileSystem(spark.sessionState.newHadoopConf())
     val ownerMarker = new Path(dir, owner(source.parentDeltaTableId))
     val marker      = new Path(dir, childMarker)
-    val owned       = fs.exists(ownerMarker)
-    val recorded    = fs.exists(marker)
+    val native      = fs.exists(ownerMarker)
+    val owned = native || validUpgrade(
+      spark,
+      parentIdentity,
+      source.parentPath,
+      source.parentDeltaTableId,
+      Some(source.parentTableId)
+    )
+    val recorded = fs.exists(marker)
     if (!owned && !configured(spark)) {
       if (recorded) StreamingTableErrors.invalid(s"Unverified streaming dependency owner '$parentIdentity'")
       return
@@ -372,7 +501,7 @@ private[spark] object StreamingDependencyWitness {
     }
     if (!owned)
       StreamingTableErrors.invalid(s"Cannot prove parent generation '$parentIdentity' during dependency retirement")
-    if (!fs.getFileStatus(ownerMarker).isFile || fs.getFileStatus(ownerMarker).getLen != 0L)
+    if (native && (!fs.getFileStatus(ownerMarker).isFile || fs.getFileStatus(ownerMarker).getLen != 0L))
       StreamingTableErrors.invalid(s"Invalid generation witness for '$parentIdentity'")
     if (recorded) {
       val status     = fs.getFileStatus(marker)
@@ -409,7 +538,7 @@ private[spark] object StreamingDependencyWitness {
   }
 
   def requireParents(spark: SparkSession, sources: Seq[StreamingDependencySource]): Unit =
-    sources.foreach(source => requireOwner(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId))
+    sources.foreach(requireParent(spark, _))
 
   def record(spark: SparkSession, target: StreamingDependencyTarget): Unit =
     if (configured(spark)) {
@@ -520,7 +649,7 @@ private[spark] object StreamingDependencyWitness {
   private def verifyIncoming(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
     val marker = child(target.identity, target.tableId, target.deltaTableId)
     target.dependencySources.foreach { source =>
-      requireOwner(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId)
+      requireParent(spark, source)
       val snapshot = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
       if (snapshot.version < 0L || snapshot.metadata.id != source.parentDeltaTableId)
         StreamingTableErrors.invalid(s"Changed parent generation '${source.parentIdentity}' before retirement")
@@ -825,22 +954,25 @@ private[spark] object StreamingDependencyWitness {
       required: Set[String],
       complete: Boolean
   ): Unit = {
-    val dir = directory(path)
-    val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    val dir      = directory(path)
+    val fs       = dir.getFileSystem(spark.sessionState.newHadoopConf())
+    val migrated = upgraded(deltaId)
     val markers =
       if (fs.exists(dir))
         fs.listStatus(dir)
           .iterator
           .filterNot(_.getPath.getName.startsWith("."))
           .map { status =>
-            if (!status.isFile || status.getLen != 0L)
+            val name  = status.getPath.getName
+            val valid = if (name == migrated) validUpgrade(spark, identity, path, deltaId) else status.getLen == 0L
+            if (!status.isFile || !valid)
               StreamingTableErrors.invalid(s"Invalid streaming dependency witness for '$identity'")
-            status.getPath.getName
+            name
           }
           .toSet
       else Set.empty[String]
     if (markers.isEmpty && !configured(spark)) return
-    val generation = owner(deltaId)
+    val generation = if (markers.contains(migrated)) migrated else owner(deltaId)
     if (!markers.contains(generation))
       StreamingTableErrors.invalid(
         s"Cannot prove complete streaming dependencies for '$identity': missing generation witness; " +

@@ -561,8 +561,9 @@ co-parent to retain the old generation's witness.
 An unchanged legacy streaming declaration can resume with its original
 registered edges. This does not certify new edges or prove that all its
 children are known. Without a generation marker,
-synchronized deployments refuse automatic destructive cleanup; verify the
-dependents and perform a controlled migration instead.
+synchronized deployments refuse automatic destructive cleanup. The
+[offline MV upgrade](#offline-upgrade-for-legacy-cdf-materialized-views)
+below does not certify streaming tables.
 
 The cascade does not recreate descendants. After an upstream streaming rebuild,
 an orchestrator must resubmit all dropped streaming-table and materialized-view
@@ -674,6 +675,66 @@ The implementation uses native append/complete output modes and native
 processing-time or `AvailableNow` triggers. It does not provide continuous
 processing, an update-mode MERGE sink, arbitrary Scala state callbacks, or a
 pipeline scheduler.
+
+### Offline upgrade for legacy CDF materialized views
+
+Use `LegacyMvMigration` **once per warehouse**, before admitting new
+declarations, for completed MVs created before dependency witnesses or
+before enabling sync. REFRESH success, a readable checkpoint and an empty
+list of children cannot prove there are no other dependents.
+
+1. Stop all drivers, writers, DDL and maintenance. Preserve the metastore,
+   Delta data and logs, warehouse metadata and state snapshots together.
+   Independently audit the complete set of generations and all direct MV
+   parents against deployment records, including late and shared children.
+   Do **not** generate the inventory from the restored RocksDB listing alone.
+2. Use a single enabled OpenIVM driver with the original warehouse and
+   metastore. If [startup verification](STATE_SYNCHRONIZATION.md) rejects
+   an old local RocksDB store without native transaction proof, preserve it.
+   Only if the latest committed snapshot covers the audited deployment,
+   restart with a separate empty `spark.openivm.statePath` to restore it.
+   Do not overwrite the old root or bypass startup verification.
+   Set `spark.openivm.stateSync.uri`
+   to the intended destination and `spark.openivm.stateSync.async.enabled=false`
+   at startup. Configure `spark.openivm.streaming.checkpointArchive.uri` for
+   subsequent cascades. Use the Scala API with the audited values:
+
+   ```scala
+   import org.openivm.spark.commands.LegacyMvMigration
+   import LegacyMvMigration.View
+
+   LegacyMvMigration.migrate(spark, Set(
+     View("totals", totalsPath, totalsDeltaId, totalsDefinitionId, Set.empty, Some(totalsViewSql)),
+     View("summary", summaryPath, summaryDeltaId, summaryDefinitionId, Set("totals"))
+   ))
+   ```
+
+   Use the exact backing location and Delta metadata ID (including
+   `__ivm_data` for a wrapper), `MvCatalog.mvIdentity` of the audited
+   `MvMetadata`, and the names of **all** direct MV parents, not base tables.
+   Supply the metastore's exact `viewText` for a public Spark VIEW, otherwise
+   leave `publicViewSql` at `None`.
+3. The call verifies the registrations, Delta version-zero CREATE vectors,
+   resolved source generations and parent maps. It stages owner and child
+   proofs, publishes the bound state checkpoint, rechecks the entire graph,
+   then activates it with one warehouse receipt rename. Keep both
+   `_openivm-streaming-children-v1` and `_openivm-streaming-reset-index`.
+   After an interruption, keep writers stopped, restore the original evidence
+   and retry the **same** inventory and destination. An active warehouse
+   rejects another migration; never delete receipts to retry. Verify the
+   graph from a fresh restore before resuming writers. A witnessed child
+   still requires explicit DROP followed by CREATE to change its definition.
+
+This deliberately narrow route requires atomic rename (`file` or HDFS), a
+dedicated `spark_catalog.default` warehouse with only unqualified legacy MVs
+and their local Delta sources, simple lowercase names, standard paths, and
+retained CREATE history and dependency maps. It excludes guarded sync,
+streaming catalogs, partial or stream-only dependency markers,
+mixed/new synchronized generations, aliases, pins,
+custom identities, subscriptions and unresolved replacements. If a generation,
+wrapper, edge or independent inventory cannot be proved, recover the original
+evidence instead. Never manufacture markers or use this procedure to repair
+a lost witness or an interrupted synchronized CREATE.
 
 ### Expired committed-batch replay
 
