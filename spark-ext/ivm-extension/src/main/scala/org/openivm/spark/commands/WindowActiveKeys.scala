@@ -14,6 +14,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   Exists,
   ExprId,
   Expression,
+  InSubquery,
   Literal,
   NamedExpression,
   Not,
@@ -131,16 +132,20 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     }
   } catch { case NonFatal(e) => Left(s"analysis_failed:${e.getClass.getSimpleName}") }
 
-  def decorrelateLookup(query: LogicalPlan): LogicalPlan = {
-    val hasNotExists = query.exists {
-      case filter: Filter =>
-        filter.condition.exists {
-          case Not(_: Exists) => true
-          case _              => false
-        }
+  def decorrelateLookup(query: LogicalPlan): LogicalPlan = decorrelateLookup(query, membership = false)
+
+  def decorrelateLookup(query: LogicalPlan, membership: Boolean): LogicalPlan = {
+    val hasLookup = query.exists {
+      case n @ (_: Project | _: Filter) =>
+        n.expressions.exists(_.exists {
+          case Not(_: Exists) if n.isInstanceOf[Filter] => true
+          case _: Exists if membership                  => true
+          case InSubquery(_, q) if membership           => !q.isCorrelated && FullSourceSnapshot.isConstant(q.plan)
+          case _                                        => false
+        })
       case _ => false
     }
-    if (hasNotExists) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
+    if (hasLookup) RewritePredicateSubquery(PullupCorrelatedPredicates(query)) else query
   }
 
   def antiJoinEquality(join: Join): Option[(Expression, Expression)] =

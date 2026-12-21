@@ -296,6 +296,55 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_bound_matches", query, "id<>1")
   }
 
+  it("retains a constant UNION member even when it shares a key with a ranked row") {
+    sql("CREATE TABLE sw_nodes(k STRING,t INT) USING DELTA")
+    sql("INSERT INTO sw_nodes VALUES ('unknown',1),('kept',2)")
+    val q = """WITH r AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) rn FROM sw_nodes)
+      |SELECT k,t FROM r WHERE rn=1 UNION ALL SELECT 'unknown',1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_members $strict AS $q")
+    sql("INSERT INTO sw_nodes VALUES ('unknown',3)")
+    refresh("sw_members", q, "k='kept'")
+    sql("DELETE FROM sw_nodes WHERE k='unknown'")
+    refreshMv("sw_members")
+    assertMvCorrect("sw_members", q)
+  }
+
+  it("restricts the ranked dimension before crossing its rows with an unchanged date grid") {
+    sql("CREATE TABLE sw_days(d INT) USING DELTA")
+    sql("INSERT INTO sw_days VALUES (1),(2),(3),(4)")
+    sql("CREATE TABLE sw_readings(k INT,d INT,v INT) USING DELTA")
+    sql("INSERT INTO sw_readings SELECT CAST(id AS INT),1,10 FROM range(30)")
+    val q = """WITH days AS (SELECT d FROM sw_days WHERE d IN (SELECT EXPLODE(SEQUENCE(1,3)))),
+      |ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k,d ORDER BY v DESC) rn FROM sw_readings),
+      |latest AS (SELECT k,d,v FROM ranked WHERE rn=1),
+      |keys AS (SELECT DISTINCT k FROM latest)
+      |SELECT days.d,keys.k,l.v FROM days CROSS JOIN keys
+      |LEFT JOIN latest l ON keys.k=l.k AND days.d=l.d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_grid $strict AS $q")
+    sql("INSERT INTO sw_readings VALUES (3,1,20),(31,2,4)")
+    refresh("sw_grid", q, "k NOT IN (3,31)")
+    sql("DELETE FROM sw_readings WHERE k=31 OR (k=3 AND v=20)")
+    refresh("sw_grid", q, "k NOT IN (3,31)")
+  }
+
+  it("repairs every spelling of a normalized full join key without changing the join predicate") {
+    sql("CREATE TABLE sw_arrivals(k STRING,t INT) USING DELTA")
+    sql("CREATE TABLE sw_departures(k STRING,t INT) USING DELTA")
+    sql("INSERT INTO sw_arrivals VALUES ('X',1),('x',2),(NULL,3)")
+    sql("INSERT INTO sw_departures VALUES ('X',4),(NULL,5)")
+    sql("INSERT INTO sw_arrivals SELECT CAST(id AS STRING), 6 FROM range(30)")
+    val q = """WITH l AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t) rn FROM sw_arrivals),
+      |r AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY t DESC) rn FROM sw_departures)
+      |SELECT LOWER(COALESCE(r.k,l.k)) AS id,l.t AS arrived,r.t AS departed
+      |FROM (SELECT * FROM l WHERE rn=1) l FULL JOIN (SELECT * FROM r WHERE rn=1) r
+      |ON l.k=r.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_timeline $strict AS $q")
+    sql("INSERT INTO sw_departures VALUES ('x',7)")
+    refresh("sw_timeline", q, "id IS NULL OR id <> 'x'", windows = 2)
+    sql("DELETE FROM sw_arrivals WHERE k='X'")
+    refresh("sw_timeline", q, "id IS NULL OR id <> 'x'", windows = 2)
+  }
+
   it("rejects a full join key that invents an owner on the null-extended side") {
     sql("CREATE TABLE sw_open(k INT,t INT) USING DELTA")
     sql("CREATE TABLE sw_close(k INT,t INT) USING DELTA")

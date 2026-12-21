@@ -163,6 +163,24 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     refresh("sg_mixed", body, 3L, "area='north' OR (code IS NOT NULL AND code NOT IN ('k1','k2','k4'))")
   }
 
+  it("tracks the parent group when a generated sequence expands and shrinks") {
+    sql("CREATE TABLE sg_events(k INT,y INT,t INT) USING DELTA")
+    sql("INSERT INTO sg_events VALUES (1,2025,2),(2,2024,5),(NULL,2025,7)")
+    val body = """WITH bounds AS (SELECT k,MIN(y) AS first_year FROM sg_events GROUP BY k),
+      |periods AS (SELECT *,EXPLODE(SEQUENCE(first_year,2026)) AS yr FROM bounds)
+      |SELECT p.k,p.first_year,p.yr,MAX(e.t) AS last_seen FROM periods p
+      |LEFT JOIN sg_events e ON p.k <=> e.k AND e.y <= p.yr GROUP BY p.k,p.first_year,p.yr""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sg_years $strict AS $body")
+    def check(): Unit = {
+      guarded("sg_years").getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect("sg_years", body)
+    }
+    sql("INSERT INTO sg_events VALUES (1,2023,1),(NULL,2024,8)")
+    check()
+    sql("DELETE FROM sg_events WHERE y=2023 OR (k IS NULL AND y=2024)")
+    check()
+  }
+
   it("rejects changed date semantics before repairing a lagging grouped cursor") {
     val zone = "spark.sql.session.timeZone"
     MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {

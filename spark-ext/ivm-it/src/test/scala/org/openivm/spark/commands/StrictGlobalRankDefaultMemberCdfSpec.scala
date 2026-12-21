@@ -71,6 +71,19 @@ class StrictGlobalRankDefaultMemberCdfSpec extends IvmParitySpecBase("strict-glo
     cdfExact("sgr_child", childStart)
   }
 
+  it("keeps an outer presentation sort separate from the rank order") {
+    sql("CREATE TABLE sgs_hist (preference_type STRING, preference_sku STRING) USING DELTA")
+    sql("INSERT INTO sgs_hist VALUES ('email','A'),('sms','B')")
+    sql("CREATE MATERIALIZED VIEW sgs_stage AS SELECT * FROM sgs_hist")
+    val ordered = define("sgs", "DESC") + " SORT BY preference_key DESC"
+    sql(s"CREATE MATERIALIZED VIEW sgs_dim $strict AS $ordered")
+    sql("INSERT INTO sgs_hist VALUES ('chat','X')")
+    refreshMv("sgs_stage")
+    val row = sql(s"REFRESH MATERIALIZED VIEW sgs_dim EXPECT QUERY HASH '$hash' IF EXISTS").head()
+    row.getAs[String]("reason") shouldBe "window_partition_keys"
+    assertMvCorrect("sgs_dim", ordered)
+  }
+
   it("keeps the default member first while keys enter, leave and change winners") {
     sql("CREATE TABLE sgr_hist (preference_type STRING, preference_sku STRING) USING DELTA")
     sql("""INSERT INTO sgr_hist VALUES ('email','A'),('email','B'),('phone','A'),('sms','C'),('sms','C'),

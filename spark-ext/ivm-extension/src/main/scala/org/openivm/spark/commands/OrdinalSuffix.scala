@@ -11,6 +11,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Join,
   LogicalPlan,
   Project,
+  Sort,
   SubqueryAlias,
   OneRowRelation,
   Union,
@@ -231,6 +232,8 @@ private[commands] object OrdinalSuffix extends PredicateHelper {
         def origin(a: Attribute) = aliases.getOrElse(a.exprId, a.exprId)
         keys.map(k => AttributeSet(win.child.output.filter(a => origin(a) == origin(k)))) -> AttributeSet(Seq(rank))
       case a: SubqueryAlias => exposed(a.child)
+      // A presentation sort only permutes the published rows. It cannot change rank membership.
+      case s: Sort if scopedInputs && s.order.forall(_.child.isInstanceOf[Attribute]) => exposed(s.child)
       // Independent rolling totals are repaired by complete partition.
       // UnionRepairKeys proves the repair key is constant in each partition.
       case w: Window if composite && w.partitionSpec.nonEmpty && w.windowExpressions.forall {
