@@ -25,7 +25,11 @@ private[commands] object RefreshPolicyTransition {
   /** A CDF range that the source's own change feed cannot describe: it crosses a policy transition of a
     * projected upstream, or it is read through `wrapped`'s filtered or limited public view.
     */
-  final case class LayoutBatch(batch: CdfChangeBatch, wrapped: Option[MvMetadata])
+  final case class LayoutBatch(
+      batch: CdfChangeBatch,
+      wrapped: Option[MvMetadata],
+      projectedVersion: Option[Long] = None
+  )
 
   private def crosses(b: CdfChangeBatch, version: Long): Boolean =
     b.startVersionExclusive < version && version <= b.endVersionInclusive
@@ -54,16 +58,18 @@ private[commands] object RefreshPolicyTransition {
     sources
       .filter(_.hasBaseline)
       .flatMap { b =>
-        val projected = changed.exists { case (upstream, version) =>
-          crosses(b, version) && !wrapperCrossed(upstream, b) &&
-          (!upstream.usesBackingDataTable || MvProjectionSource.isProjection(spark, b.baseTable)) &&
-          feeds(spark, b, upstream)
+        val projected = changed.collectFirst {
+          case (upstream, version)
+              if crosses(b, version) && !wrapperCrossed(upstream, b) &&
+                (!upstream.usesBackingDataTable || MvProjectionSource.isProjection(spark, b.baseTable)) &&
+                feeds(spark, b, upstream) =>
+            b.baseTable -> LayoutBatch(b, None, Some(version))
         }
-        if (projected) Some(b.baseTable -> LayoutBatch(b, None))
-        else
+        projected.orElse {
           wrapped
             .find(upstream => !wrapperCrossed(upstream, b) && readsPublicView(spark, b, upstream))
             .map(upstream => b.baseTable -> LayoutBatch(b, Some(upstream)))
+        }
       }
       .toMap
   }
@@ -81,33 +87,42 @@ private[commands] object RefreshPolicyTransition {
         .toSet
     }
 
+  def requireSignedColumns(schema: StructType): Unit =
+    require(
+      !schema.fieldNames.exists(c =>
+        c.equalsIgnoreCase("openivm_multiplicity") || c.equalsIgnoreCase("openivm_timestamp")
+      ),
+      "Public source columns conflict with reserved signed-delta metadata"
+    )
+
   def signedRows(oldRows: DataFrame, newRows: DataFrame): DataFrame = {
     require(
       org.apache.spark.sql.types.DataType.equalsIgnoreNullability(oldRows.schema, newRows.schema),
       "Public materialized-view schema changed across a policy transition"
     )
-    require(
-      !newRows.columns.exists(c =>
-        c.equalsIgnoreCase("openivm_multiplicity") || c.equalsIgnoreCase("openivm_timestamp")
-      ),
-      "Public source columns conflict with reserved signed-delta metadata"
-    )
+    requireSignedColumns(newRows.schema)
     val exact   = supportsExactDiffCascade(newRows.schema)
-    val removed = if (exact) oldRows.exceptAll(newRows) else oldRows
-    val added   = if (exact) newRows.exceptAll(oldRows) else newRows
+    val removed = if (exact) FloatingPointBits.exceptAll(oldRows, newRows) else oldRows
+    val added   = if (exact) FloatingPointBits.exceptAll(newRows, oldRows) else newRows
     import org.apache.spark.sql.functions.lit
     removed.withColumn("openivm_multiplicity", lit(-1)).unionByName(added.withColumn("openivm_multiplicity", lit(1)))
   }
 
-  def registerLayoutDelta(spark: SparkSession, layout: LayoutBatch, schema: StructType): Unit = {
+  def registerLayoutDelta(
+      spark: SparkSession,
+      layout: LayoutBatch,
+      schema: StructType
+  ): CdfChangePropagation.RegisteredDeltaView = {
     val b = layout.batch
     def snapshot(version: Long) = layout.wrapped match {
       case Some(upstream) => publicSnapshot(spark, upstream, schema, PublicOutputNames.of(upstream.properties), version)
       case None           => MvProjectionSource.read(spark, b.baseTable, Map("versionAsOf" -> version.toString))
     }
+    val name = StagingDeltaView.deltaViewName(b.baseTable)
     signedRows(snapshot(b.startVersionExclusive), snapshot(b.endVersionInclusive))
       .withColumn("openivm_timestamp", org.apache.spark.sql.functions.current_timestamp())
-      .createOrReplaceTempView(StagingDeltaView.deltaViewName(b.baseTable))
+      .createOrReplaceTempView(name)
+    CdfChangePropagation.RegisteredDeltaView(b, name, schema)
   }
 
   def consumers(spark: SparkSession, meta: MvMetadata, views: Seq[MvMetadata]): Set[String] = {

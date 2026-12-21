@@ -320,6 +320,88 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
     archives(old) should have size 1
   }
 
+  (if (sync) Seq("mv", "root") else Seq("stream", "deep", "alias")).foreach { change =>
+    it(s"rechecks live readers of an interrupted alias cascade before stopping writers ($change)") {
+      val name  = s"${prefix}_closure_$change"
+      val alias = s"${name}_alias"
+      val mv    = s"${name}_mv"
+      val child = s"${name}_child"
+      val late  = s"${name}_late"
+      root(name).stop()
+      val parent = target(name)
+      spark.sql(s"CREATE TABLE $alias USING DELTA LOCATION '${parent.dataPath}'").collect()
+      sql(s"CREATE MATERIALIZED VIEW $mv REFRESH POLICY FULL AS SELECT id FROM $alias")
+      start(child, mv).stop()
+      val original = target(child)
+      val rebuild = s"CREATE STREAMING TABLE $name OPTIONS ('onQueryChange'='rebuild') " +
+        s"AS SELECT id + 1 AS id FROM STREAM ${name}_src"
+      StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => throw new IllegalStateException("journal cut"))
+      try {
+        intercept[IllegalStateException](sql(rebuild).collect()).getMessage should include("journal cut")
+        val pending = StreamingTableMetadata.pendingResetIntent(spark, parent).get
+        pending.descendants.map(_.name.last) shouldBe Seq(child, mv)
+        val writer = start(child, mv)
+        try {
+          if (change == "root") {
+            val create = s"CREATE MATERIALIZED VIEW $late REFRESH POLICY FULL AS SELECT id FROM $alias"
+            intercept[AnalysisException](sql(create).collect()).getMessage should include("has a pending rebuild")
+            // An older binary admitted root readers while the journal was pending; hide it to model that.
+            val copies = Seq(
+              StreamingTableMetadata.resetIntentPath(spark, parent),
+              StreamingTableMetadata.resetIndexPath(spark, parent.identity)
+            )
+            val fs = copies.head.getFileSystem(spark.sessionState.newHadoopConf())
+            copies.foreach(copy => fs.rename(copy, copy.suffix(".held")) shouldBe true)
+            try sql(create).collect()
+            finally copies.foreach(copy => fs.rename(copy.suffix(".held"), copy) shouldBe true)
+          }
+          StreamingTableManager.setAfterRebuildPlanHookForTesting { () =>
+            change match {
+              case "stream" => start(late, mv).stop()
+              case "deep"   => start(late, child).stop()
+              case "mv"     => sql(s"CREATE MATERIALIZED VIEW $late AS SELECT id FROM $mv").collect()
+              case "root"   => ()
+              case "alias" =>
+                spark.sql(s"DROP TABLE $alias").collect()
+                sql(s"CREATE TABLE $alias USING DELTA AS SELECT 88 AS id").collect()
+            }
+            ()
+          }
+          val problem = intercept[AnalysisException](sql(rebuild).collect())
+          // Configured generation markers expose the late reader before the closure walk.
+          val expected =
+            if (change == "alias") "stale or unverified source"
+            else if (sync) "Incomplete streaming dependencies"
+            else "changed during rebuild"
+          problem.getMessage should include(expected)
+          writer.isActive shouldBe true
+          target(child) shouldBe original
+          archives(original) shouldBe empty
+          StreamingTableMetadata.pendingResetIntent(spark, parent) shouldBe Some(pending)
+          assertMvCorrect(mv, "SELECT 1 AS id")
+          if (change == "alias") assertMvCorrect(alias, "SELECT 88 AS id")
+          else assertMvCorrect(late, "SELECT 1 AS id")
+          if (change == "stream") {
+            StreamingTableManager.setAfterRebuildPlanHookForTesting(() => ())
+            StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())
+            drop(late) shouldBe "dropped"
+            val replacement = spark.streams.get(sql(rebuild).head().getAs[String]("query_id"))
+            try replacement.processAllAvailable()
+            finally replacement.stop()
+            writer.isActive shouldBe false
+            spark.catalog.tableExists(child) shouldBe false
+            spark.catalog.tableExists(mv) shouldBe false
+            StreamingTableMetadata.pendingResetIntent(spark, parent.identity) shouldBe empty
+            assertMvCorrect(name, "SELECT 2 AS id")
+          }
+        } finally writer.stop()
+      } finally {
+        StreamingTableManager.setAfterRebuildPlanHookForTesting(() => ())
+        StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())
+      }
+    }
+  }
+
   if (!sync) {
     it("protects streaming and materialized destinations from a parked sibling before retirement") {
       val name  = s"${prefix}_parked"
@@ -410,9 +492,12 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
             if (cut == "parked") interrupt(child)(removing(old)) else drop(child) shouldBe "dropped"
             sql(s"CREATE TABLE ${name}_other USING DELTA LOCATION '${old.dataPath}' AS SELECT 88 AS id")
           }
-          intercept[AnalysisException](sql(rebuild).collect()).getMessage should include(
-            if (cut == "reused") "not marked as OpenIVM-owned" else "pending"
-          )
+          // Local recovery refuses a reused path in its journaled-residue check.
+          val refused =
+            if (cut != "reused") "pending"
+            else if (sync) "not marked as OpenIVM-owned"
+            else "Cannot prove the journaled generation"
+          intercept[AnalysisException](sql(rebuild).collect()).getMessage should include(refused)
           StreamingTableMetadata.pendingResetIntent(spark, parent) shouldBe Some(pending)
           if (cut == "rename") target(child) shouldBe old else assertMvCorrect(s"${name}_other", "SELECT 88 AS id")
         } finally StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())

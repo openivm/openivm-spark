@@ -13,7 +13,7 @@ import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.delta.stats.SkippingEligibleDataType
 import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, StreamingDependencyCatalog}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, StreamingDependencyCatalog, StreamingDependencySource}
 
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -97,24 +97,26 @@ final case class StreamingTableResetIntent(
     descendants: Seq[StreamingTableCascadeTarget] = Seq.empty,
     completedDescendantIdentities: Seq[String] = Seq.empty,
     upstreamDropped: Boolean = false,
+    oldTableId: String = "",
     replacementPath: Option[String] = None,
-    oldTableId: Option[String] = None,
     replacementTableId: Option[String] = None
 ) {
   def destination: String = replacementPath.getOrElse(targetPath)
 
   def original(target: StreamingTableTarget): Boolean =
     !upstreamDropped && target.identity == targetIdentity && target.dataPath == targetPath &&
-      target.deltaTableId == oldDeltaTableId && target.tableId.nonEmpty && !oldTableId.exists(_ != target.tableId)
+      target.deltaTableId == oldDeltaTableId && target.tableId.nonEmpty &&
+      (oldTableId.isEmpty || oldTableId == target.tableId)
 
-  // A v1 reset predating ID reservations must choose the same ID on every retry, even
+  // A reset predating ID reservations must choose the same ID on every retry, even
   // across a torn journal write. Do not change the immutable binding of either copy.
   private[streaming] lazy val reservedReplacementId: String = replacementTableId.getOrElse {
     UUID.nameUUIDFromBytes(StreamingTableMetadata.resetBinding(this).getBytes(StandardCharsets.UTF_8)).toString
   }
 
+  // Both v1 journals and base-layer journals that record only the old table ID reserve nothing.
   private[streaming] def legacySamePath: Boolean =
-    oldTableId.isEmpty && replacementTableId.isEmpty && replacementPath.isEmpty && operationId.trim.nonEmpty &&
+    replacementTableId.isEmpty && replacementPath.isEmpty && operationId.trim.nonEmpty &&
       oldDeltaTableId.trim.nonEmpty && replacementDefinitionHash.matches("[0-9a-f]{64}") &&
       rebuildDecision.exists(_.requestedFingerprint == replacementDefinitionHash)
 
@@ -123,6 +125,7 @@ final case class StreamingTableResetIntent(
   private[streaming] def newGeneration(target: StreamingTableTarget): Boolean =
     target.identity == targetIdentity && target.dataPath == destination &&
       target.deltaTableId.trim.nonEmpty && target.deltaTableId != oldDeltaTableId && target.tableId.trim.nonEmpty &&
+      target.tableId != oldTableId &&
       (upstreamDropped || (legacySamePath && completedDescendantIdentities == descendants.map(_.identity) &&
         target.tableId != reservedReplacementId))
 
@@ -151,7 +154,8 @@ final case class StreamingTableCascadeTarget(
     deltaTableId: String,
     tableId: String,
     sourcePaths: Seq[String],
-    causedBy: Option[String] = None
+    causedBy: Option[String] = None,
+    dependencySources: Seq[StreamingDependencySource] = Seq.empty
 )
 
 /** Catalog and Hadoop-filesystem ownership contract for one streaming table. */
@@ -197,11 +201,15 @@ object StreamingTableMetadata {
 
   @volatile private var afterTargetCreatedHookForTesting: Seq[String] => Unit = (_: Seq[String]) => ()
   @volatile private var afterTargetBoundHookForTesting: Seq[String] => Unit   = (_: Seq[String]) => ()
+  @volatile private var beforeReplaceForTesting: Path => Unit                 = (_: Path) => ()
+
+  private[spark] def setBeforeReplaceHookForTesting(hook: Path => Unit): Unit =
+    beforeReplaceForTesting = hook
 
   private[streaming] def setAfterTargetCreatedHookForTesting(hook: Seq[String] => Unit): Unit =
     afterTargetCreatedHookForTesting = hook
 
-  private[streaming] def setAfterTargetBoundHookForTesting(hook: Seq[String] => Unit): Unit =
+  private[spark] def setAfterTargetBoundHookForTesting(hook: Seq[String] => Unit): Unit =
     afterTargetBoundHookForTesting = hook
 
   def canonicalIdentity(spark: SparkSession, name: Seq[String]): String = {
@@ -741,11 +749,27 @@ object StreamingTableMetadata {
 
     val pending = pendingDefinition(target, reset)
     val fs      = pending.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(pending) || !fs.getFileStatus(pending).isFile)
+      refuse("missing pending definition")
+    val stagedJson         = readText(fs, pending)
+    val staged             = parseManifest(stagedJson, target.sqlIdentifier)
+    val expected           = manifestFor(target, definition)
+    val stagedNode         = Mapper.readTree(stagedJson)
+    val expectedNode       = Mapper.readTree(manifestJson(expected))
+    val stagedDefinition   = stagedNode.path("definition")
+    val expectedDefinition = expectedNode.path("definition")
     if (
-      !fs.exists(pending) || !fs.getFileStatus(pending).isFile ||
-      readText(fs, pending) != manifestJson(manifestFor(target, definition))
+      staged.lookupVersions.keySet != expected.lookupVersions.keySet ||
+      !stagedDefinition.isObject || !expectedDefinition.isObject
     )
-      refuse("missing or mismatched pending definition")
+      refuse("mismatched pending definition")
+    val stagedDefinitionObject   = stagedDefinition.asInstanceOf[ObjectNode]
+    val expectedDefinitionObject = expectedDefinition.asInstanceOf[ObjectNode]
+    stagedDefinitionObject.remove("lookupVersions")
+    stagedDefinitionObject.remove("lookupVersionsHash")
+    expectedDefinitionObject.remove("lookupVersions")
+    expectedDefinitionObject.remove("lookupVersionsHash")
+    if (stagedNode != expectedNode) refuse("mismatched pending definition")
     val bound = pristineGeneration(spark, target, refuse)
     StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
     bound
@@ -1124,7 +1148,7 @@ object StreamingTableMetadata {
       )
         StreamingTableErrors.invalid(s"Cannot publish $operation for ${target.sqlIdentifier}; check its checkpoint")
     } else writeNewAtomically(fs, path, manifestJson(manifest).getBytes(StandardCharsets.UTF_8))
-    manifest
+    if (StreamingDependencyWitness.configured(spark)) readManifest(spark, target) else manifest
   }
 
   def replaceManifest(
@@ -1201,8 +1225,8 @@ object StreamingTableMetadata {
       operationId = operationId,
       rebuildDecision = Some(rebuildDecision),
       descendants = descendants,
+      oldTableId = target.tableId,
       replacementPath = replacementPath.filter(_ != target.dataPath),
-      oldTableId = Some(target.tableId),
       replacementTableId = Some(UUID.randomUUID().toString)
     )
     val pending = pendingResetIntent(spark, target)
@@ -1413,18 +1437,22 @@ object StreamingTableMetadata {
     val qualified = qualifiedNameParts(spark, name)
     val identity  = canonicalIdentity(spark, qualified)
     if (intent.targetIdentity != identity) StreamingTableErrors.invalid("Reset journal identity changed")
-    val oldId = intent.oldTableId.getOrElse {
-      StreamingDependencyCatalog
-        .lookup(spark, identity)
-        .filter(r =>
-          !intent.upstreamDropped && r.name == qualified && r.dataPath == intent.targetPath &&
-            r.deltaTableId == intent.oldDeltaTableId && r.tableId.trim.nonEmpty &&
-            intent.rebuildDecision.exists(_.previousFingerprint == r.definitionHash) &&
-            StreamingDependencyCatalog.isCurrent(spark, r)
-        )
-        .map(_.tableId)
-        .getOrElse(StreamingDropRecovery.legacyOriginalId(spark, qualified, intent))
-    }
+    val oldId =
+      if (intent.oldTableId.nonEmpty) intent.oldTableId
+      else {
+        // A restored dependency snapshot can predate a v1 ordinary DROP. Its row cannot
+        // substitute for the archived predecessor when recovering the old location.
+        StreamingDependencyCatalog
+          .lookup(spark, identity)
+          .filter(r =>
+            !intent.legacySamePath && !intent.upstreamDropped && r.name == qualified && r.dataPath == intent.targetPath &&
+              r.deltaTableId == intent.oldDeltaTableId && r.tableId.trim.nonEmpty &&
+              intent.rebuildDecision.exists(_.previousFingerprint == r.definitionHash) &&
+              StreamingDependencyCatalog.isCurrent(spark, r)
+          )
+          .map(_.tableId)
+          .getOrElse(StreamingDropRecovery.legacyOriginalId(spark, qualified, intent))
+      }
     StreamingTableTarget(
       qualified,
       identity,
@@ -1595,6 +1623,7 @@ object StreamingTableMetadata {
     assertSafeForDeletion(spark, target, sourcePaths)
     if (registeredTarget(spark, target.name) != target)
       StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} changed before rebuild archival")
+    StreamingDependencyWitness.beforeStreamingDeletion(spark, target)
     val archived = StreamingDropRecovery.archiveForRebuild(spark, target, archiveContext)
     unlink(spark, target)
     deleteRebuildResidue(spark, target)
@@ -2105,6 +2134,39 @@ object StreamingTableMetadata {
         )
     }
 
+  private[streaming] def dependencyEdges(sources: Seq[StreamingDependencySource]): JsonNode = {
+    val edges = Mapper.createArrayNode()
+    sources.sortBy(_.parentIdentity).foreach { source =>
+      val edge = edges.addObject()
+      edge.put("parentIdentity", source.parentIdentity)
+      edge.put("parentPath", source.parentPath)
+      edge.put("parentDeltaTableId", source.parentDeltaTableId)
+      edge.put("parentTableId", source.parentTableId)
+      edge.put("formatVersion", source.formatVersion)
+    }
+    edges
+  }
+
+  private[streaming] def parseDependencyEdges(json: String, targetName: String): Seq[StreamingDependencySource] =
+    parseDependencyEdges(Mapper.readTree(json), targetName)
+
+  private def parseDependencyEdges(edges: JsonNode, targetName: String): Seq[StreamingDependencySource] = {
+    if (edges == null || !edges.isArray)
+      StreamingTableErrors.invalid(s"Corrupt dependencySources for $targetName")
+    val sources = edges.elements().asScala.toVector.map { edge =>
+      StreamingDependencySource(
+        parentIdentity = requiredText(edge, "parentIdentity", targetName),
+        parentPath = requiredText(edge, "parentPath", targetName),
+        parentDeltaTableId = requiredText(edge, "parentDeltaTableId", targetName),
+        parentTableId = requiredText(edge, "parentTableId", targetName),
+        formatVersion = requiredInt(edge, "formatVersion", targetName)
+      )
+    }
+    if (sources.map(_.parentIdentity).distinct.size != sources.size)
+      StreamingTableErrors.invalid(s"Duplicate dependency source for $targetName")
+    sources
+  }
+
   private def resetIntentJson(intent: StreamingTableResetIntent): String = {
     val root = Mapper.createObjectNode()
     root.put("format", "openivm-streaming-table-reset")
@@ -2112,6 +2174,7 @@ object StreamingTableMetadata {
     root.put("targetIdentity", intent.targetIdentity)
     root.put("targetPath", intent.targetPath)
     root.put("oldDeltaTableId", intent.oldDeltaTableId)
+    if (intent.oldTableId.nonEmpty) root.put("oldTableId", intent.oldTableId)
     root.put("replacementDefinitionHash", intent.replacementDefinitionHash)
     if (intent.operationId.nonEmpty) root.put("operationId", intent.operationId)
     intent.rebuildDecision.foreach(decision => writeRebuildDecision(root.putObject("rebuildDecision"), decision))
@@ -2130,12 +2193,12 @@ object StreamingTableMetadata {
       descendant.causedBy.foreach(node.put("causedBy", _))
       val sourcePaths = node.putArray("sourcePaths")
       descendant.sourcePaths.sorted.foreach(sourcePaths.add)
+      node.set[JsonNode]("dependencySources", dependencyEdges(descendant.dependencySources))
     }
     val completed = root.putArray("completedDescendantIdentities")
     intent.completedDescendantIdentities.foreach(completed.add)
     root.put("upstreamDropped", intent.upstreamDropped)
     intent.replacementPath.foreach(root.put("replacementPath", _))
-    intent.oldTableId.foreach(root.put("oldTableId", _))
     intent.replacementTableId.foreach(root.put("replacementTableId", _))
     Mapper.writeValueAsString(root)
   }
@@ -2184,7 +2247,10 @@ object StreamingTableMetadata {
               }
               .distinct
               .sorted,
-            causedBy = Option(descendant.get("causedBy")).filter(_.isTextual).map(_.asText())
+            causedBy = Option(descendant.get("causedBy")).filter(_.isTextual).map(_.asText()),
+            dependencySources = Option(descendant.get("dependencySources"))
+              .map(edges => parseDependencyEdges(edges, targetName))
+              .getOrElse(Seq.empty)
           )
         }
       }
@@ -2223,8 +2289,9 @@ object StreamingTableMetadata {
         Option(root.get(field)).map(_ => requiredText(root, field, targetName))
       val oldId = optionalText("oldTableId")
       val newId = optionalText("replacementTableId")
+      // A base-layer journal records only the old table ID; it reserves no replacement.
       if (
-        oldId.isDefined != newId.isDefined || (newId.isEmpty && root.has("replacementPath")) ||
+        (newId.isDefined && oldId.isEmpty) || (newId.isEmpty && root.has("replacementPath")) ||
         oldId.exists(id => id.trim.isEmpty || newId.contains(id)) ||
         newId.exists(_.trim.isEmpty)
       )
@@ -2241,6 +2308,7 @@ object StreamingTableMetadata {
         targetIdentity = requiredText(root, "targetIdentity", targetName),
         targetPath = requiredText(root, "targetPath", targetName),
         oldDeltaTableId = requiredText(root, "oldDeltaTableId", targetName),
+        oldTableId = oldId.getOrElse(""),
         replacementDefinitionHash = requiredText(root, "replacementDefinitionHash", targetName),
         sourcePaths = sourcePaths
           .elements()
@@ -2259,7 +2327,6 @@ object StreamingTableMetadata {
         completedDescendantIdentities = completed.distinct,
         upstreamDropped = upstreamDropped,
         replacementPath = optionalText("replacementPath"),
-        oldTableId = oldId,
         replacementTableId = newId
       )
     } catch {
@@ -2375,6 +2442,7 @@ object StreamingTableMetadata {
     var stream: StreamingCheckpointFileManager.CancellableOutputStream = null
     var closed                                                         = false
     try {
+      beforeReplaceForTesting(path)
       stream = manager.createAtomic(path, overwriteIfPossible = true)
       stream.write(bytes)
       stream.hflush()

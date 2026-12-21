@@ -3,6 +3,7 @@ package org.openivm.spark.common
 import io.delta.tables.DeltaTable
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
+import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.functions.{
   array,
   array_contains,
@@ -19,7 +20,7 @@ import org.apache.spark.sql.functions.{
   when
 }
 import org.apache.spark.sql.types._
-import org.apache.spark.sql.{Column, Row, SparkSession}
+import org.apache.spark.sql.{Column, DataFrame, Row, SparkSession}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
 
 import scala.jdk.CollectionConverters._
@@ -59,6 +60,18 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
   )
 
   private def path(spark: SparkSession): String = FeatureGate.catalogPath(spark).stripSuffix("/") + "/mv_metadata"
+
+  /** The catalog's rows at its latest committed version, read from that version's files under the session's file
+    * settings. Each read gets a relation of its own, so Spark never answers it with rows another query cached: a
+    * lenient read may have cached them without a view.
+    */
+  private[common] def committedRows(spark: SparkSession): DataFrame = {
+    val log      = DeltaLog.forTable(spark, new org.apache.hadoop.fs.Path(path(spark)))
+    val snapshot = log.update()
+    // A path without a committed version has no rows to cache; keep Delta's own error for it.
+    if (snapshot.version < 0L) spark.read.format("delta").load(path(spark))
+    else log.createDataFrame(snapshot, snapshot.allFiles.collect().toList, isStreaming = false)
+  }
 
   private def serializedName(id: TableIdentifier): String =
     id.database.fold(id.identifier)(db => s"$db.${id.identifier}")
@@ -121,9 +134,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
 
   override def lookup(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
     ensureTables(spark)
-    spark.read
-      .format("delta")
-      .load(path(spark))
+    committedRows(spark)
       .filter(col(Name) === lit(serializedName(name)))
       .take(1)
       .headOption
@@ -135,9 +146,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
     val fs          = catalogPath.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(catalogPath)) None
     else {
-      val rows = spark.read
-        .format("delta")
-        .load(path(spark))
+      val rows = committedRows(spark)
         .filter(col(Name) === lit(serializedName(name)))
         .take(2)
       if (rows.length > 1)
@@ -151,14 +160,12 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
 
   override def list(spark: SparkSession): Seq[MvMetadata] = {
     ensureTables(spark)
-    spark.read.format("delta").load(path(spark)).orderBy(col(Name)).collect().toSeq.map(decode)
+    committedRows(spark).orderBy(col(Name)).collect().toSeq.map(decode)
   }
 
   override def viewsForSource(spark: SparkSession, table: String): Seq[MvMetadata] = {
     ensureTables(spark)
-    spark.read
-      .format("delta")
-      .load(path(spark))
+    committedRows(spark)
       .filter(array_contains(col(SourceTables), table))
       .orderBy(col(Name))
       .collect()
@@ -198,9 +205,7 @@ private[common] object DeltaMvCatalogBackend extends MvCatalogBackend with Delta
   /** After a failed batch, re-applies the guarded single advance unless this row already carries the batch's token. */
   private def recoverWitness(spark: SparkSession, request: CatalogAdvance): Unit = {
     val token = request.witness.get
-    val committed = spark.read
-      .format("delta")
-      .load(path(spark))
+    val committed = committedRows(spark)
       .filter(col(Name) === lit(request.name))
       .select(col(LastVersion), col(Properties).getItem(StagingCatalog.CompletedRefreshTokenKey))
       .collect()

@@ -42,6 +42,16 @@ private[streaming] abstract class LegacyResetUpgradeCases extends AnyFunSpec wit
   protected def drop(name: String): Unit =
     spark.sql(s"DROP STREAMING TABLE $name").head().getAs[String]("status") shouldBe "dropped"
 
+  protected def interruptAfterTicket(name: String): Unit = {
+    spark.conf.set("fs.file.impl", classOf[StreamingDropTestFs].getName)
+    StreamingDropTestFs.cut = Some(((p: Path) => p.toString.contains("_openivm-streaming-drops-v1/")) -> true)
+    try intercept[Exception](drop(name)).getMessage should include("Interrupted test DROP")
+    finally {
+      StreamingDropTestFs.cut = None
+      StreamingPathFault.install(spark)
+    }
+  }
+
   protected def delayedMove(old: StreamingTableTarget, context: StreamingArchiveContext): Path = {
     val live = new Path(old.checkpointLocation, ArchiveEventFile)
     val fs   = live.getFileSystem(spark.sessionState.newHadoopConf())
@@ -206,6 +216,190 @@ class StreamingLegacyResetUpgradeSpec extends LegacyResetUpgradeCases {
       if (action == "drop" || which == "child") spark.catalog.tableExists(old.sqlIdentifier) shouldBe false
       archivedCheckpoints(old) shouldBe Seq(moved)
       checkpointArchiveEvent(moved) shouldBe proof
+    }
+  }
+}
+
+class StreamingDropHandbackSpec extends LegacyResetUpgradeCases {
+  import StreamingTableMetadata._
+
+  Seq("original", "published", "abandoned", "child").foreach { cut =>
+    it(s"resumes the DROP handback after the ticket delete but before reverse edge retirement ($cut)") {
+      val root   = s"sdhb_$cut"
+      val parent = seed(root)
+      val name   = if (cut == "child") s"${root}_child" else root
+      val old =
+        if (cut == "published") resumeBase(parent, "published", delayed = false, progress = false).get
+        else {
+          val target         = if (cut == "child") start(name, root, "") else parent
+          val (_, _, intent) = LegacyRebuildFixture.begin(spark, target, rebuild(name, s"${root}_src"))
+          if (cut == "abandoned")
+            archiveCheckpoint(
+              spark,
+              target,
+              StreamingArchiveContext(
+                "rebuild",
+                intent.operationId,
+                target.identity,
+                rebuildDecision = intent.rebuildDecision
+              )
+            )
+          target
+        }
+      val record = StreamingDependencyCatalog.lookup(spark, old.identity).get
+      if (cut == "abandoned") {
+        StreamingPathFault.failNextRename(_.endsWith("_openivm-drop-retirement-v1.json"))
+        intercept[Exception](drop(root)).getMessage should include("Injected failure")
+        pendingResetIntent(spark, old) shouldBe None
+        intercept[AnalysisException](StreamingDropRecovery.requireNoPendingDrop(spark, old.identity))
+        StreamingDependencyCatalog.lookup(spark, old.identity) shouldBe Some(record)
+      }
+      interruptAfterTicket(root)
+      val data = new Path(old.dataPath)
+      val fs   = data.getFileSystem(spark.sessionState.newHadoopConf())
+      val dir = archivedCheckpoints(old)
+        .find(a => checkpointArchiveEvent(a).path("target").path("deltaTableId").asText() == old.deltaTableId)
+        .get
+      val file  = new Path(dir, ArchiveEventFile)
+      val event = readText(fs, file)
+      val retry = s"DROP STREAMING TABLE IF EXISTS $root"
+      def preserved(): Unit = {
+        StreamingDropRecovery.requireNoPendingDrop(spark, old.identity)
+        pendingResetIntent(spark, old) shouldBe None
+        StreamingDependencyCatalog.lookup(spark, old.identity) shouldBe Some(record)
+        if (cut == "child") StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe Seq(record)
+      }
+      preserved()
+      fs.mkdirs(data) shouldBe true
+      intercept[AnalysisException](spark.sql(retry).collect())
+      preserved()
+      fs.delete(data, false) shouldBe true
+      val changed = event.replace(checkpointArchiveEvent(dir).path("operationId").asText(), "other")
+      writeReplacingAtomically(spark, file, changed.getBytes(StandardCharsets.UTF_8))
+      intercept[AnalysisException](spark.sql(retry).collect())
+      preserved()
+      writeReplacingAtomically(spark, file, event.getBytes(StandardCharsets.UTF_8))
+      val proof = new Path(dir, "_openivm-drop-retirement-v1.json")
+      val held  = proof.suffix(".held")
+      fs.rename(proof, held) shouldBe true
+      intercept[AnalysisException](spark.sql(retry).collect())
+      preserved()
+      fs.rename(held, proof) shouldBe true
+      spark.sql(retry).head().getAs[String]("status") shouldBe "dropped"
+      StreamingDependencyCatalog.lookup(spark, old.identity) shouldBe None
+      StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe empty
+      readText(fs, file) shouldBe event
+    }
+  }
+}
+
+class StreamingLegacyDropPredecessorSpec extends LegacyResetUpgradeCases {
+  import StreamingTableMetadata._
+
+  for {
+    child <- Seq(false, true)
+    cut   <- Seq("empty", "unbound", "bound", "published", "ticketless")
+  } {
+    it(s"recovers the ordinary v1 DROP predecessor handback at $cut (child=$child)") {
+      val root                       = s"sldp_${cut}_$child"
+      val parent                     = seed(root)
+      val name                       = if (child) s"${root}_child" else root
+      val location                   = if (child && cut == "published") s"LOCATION '${scratchPath(name)}'" else ""
+      val old                        = if (child) start(name, root, location) else parent
+      val record                     = StreamingDependencyCatalog.lookup(spark, old.identity).get
+      val request                    = rebuild(name, s"${root}_src", location)
+      val (spec, definition, intent) = LegacyRebuildFixture.begin(spark, old, request)
+      val sibling                    = resetIntentPath(spark, old)
+      val index                      = resetIndexPath(spark, old.identity)
+      val fs                         = sibling.getFileSystem(spark.sessionState.newHadoopConf())
+      val saved                      = readText(fs, sibling)
+      // v1 DROP did not see the reset: produce its real archive and preserve the two unchanged copies.
+      clearResetIntent(spark, intent)
+      if (cut == "ticketless") interruptAfterTicket(root) else drop(root)
+      Seq(index, sibling).foreach(p => writeNewAtomically(fs, p, saved.getBytes(StandardCharsets.UTF_8)))
+      val archive = archivedCheckpoints(old).head
+      val event   = new Path(archive, ArchiveEventFile)
+      val proof   = readText(fs, event)
+      if (cut == "ticketless") {
+        StreamingDependencyCatalog.lookup(spark, old.identity) shouldBe Some(record)
+        if (child) StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe Seq(record)
+        drop(root)
+        StreamingDependencyCatalog.lookup(spark, old.identity) shouldBe None
+      } else {
+        if (cut == "empty") {
+          if (child) {
+            val stale = record.copy(sources = record.sources.map(_.copy(parentTableId = "different-parent")))
+            StreamingDependencyCatalog.publish(spark, stale)
+            intercept[AnalysisException](createStreamingSql(request))
+            StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe Seq(stale)
+            StreamingDependencyCatalog.publish(spark, record)
+          }
+          val occupied = new Path(old.dataPath)
+          val other    = new Path(archive.getParent, s"$CheckpointDirectory-1")
+          writeNewAtomically(fs, new Path(other, ArchiveEventFile), proof.getBytes(StandardCharsets.UTF_8))
+          intercept[AnalysisException](createStreamingSql(request))
+          fs.rename(other, other.suffix(".held")) shouldBe true
+          fs.rename(archive, archive.suffix(".held")) shouldBe true
+          intercept[AnalysisException](createStreamingSql(request))
+          fs.rename(archive.suffix(".held"), archive) shouldBe true
+          fs.mkdirs(occupied) shouldBe true
+          intercept[AnalysisException](createStreamingSql(request))
+          fs.exists(occupied) shouldBe true
+          fs.delete(occupied, false) shouldBe true
+          val bad = proof.replace(checkpointArchiveEvent(archive).path("dropReceipt").asText(), "0" * 64)
+          writeReplacingAtomically(spark, event, bad.getBytes(StandardCharsets.UTF_8))
+          intercept[AnalysisException](createStreamingSql(request))
+          fs.exists(occupied) shouldBe false
+          Seq(index, sibling).foreach(p => readText(fs, p) shouldBe saved)
+          writeReplacingAtomically(spark, event, proof.getBytes(StandardCharsets.UTF_8))
+        }
+        val next =
+          if (cut == "empty") None
+          else {
+            val schema = StreamingDatasetAccess.ofRows(spark, StreamingViewResolver.expand(spark, spec.query)).schema
+            if (cut == "unbound") {
+              setAfterTargetCreatedHookForTesting(_ => throw new IllegalStateException("unbound"))
+              try
+                intercept[Exception](createOwnedTarget(spark, spec, schema, definition)).getMessage should include(
+                  "unbound"
+                )
+              finally setAfterTargetCreatedHookForTesting(_ => ())
+              interruptedCreation(spark, old.name)
+            } else {
+              val t = createOwnedTarget(spark, spec, schema, definition)
+              if (cut == "published") {
+                writeManifest(spark, t, definition)
+                StreamingDependencyCatalog.publish(
+                  spark,
+                  record.copy(
+                    tableId = t.tableId,
+                    deltaTableId = t.deltaTableId,
+                    definitionHash = definition.fingerprint,
+                    sources = Seq.empty
+                  )
+                )
+              }
+              Some(t)
+            }
+          }
+        if (cut == "published" && child) {
+          StreamingPathFault.failNextRename(_.contains("/_openivm-streaming-retire-"))
+          intercept[Exception](drop(name)).getMessage should include("Injected failure")
+          spark.catalog.tableExists(name) shouldBe false
+          pathExists(old.dataPath) shouldBe true
+          pendingResetIntent(spark, old) shouldBe Some(intent)
+          drop(name)
+          pathExists(old.dataPath) shouldBe false
+        } else {
+          process(createStreamingSql(request))
+          val result = registeredTarget(spark, old.name)
+          result.deltaTableId should not be old.deltaTableId
+          next.foreach(t => result shouldBe t)
+          assertBagEqual(name, "SELECT 11 AS id")
+        }
+      }
+      pendingResetIntent(spark, old) shouldBe None
+      readText(fs, event) shouldBe proof
     }
   }
 }

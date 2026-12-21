@@ -973,7 +973,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
     }
 
-    (oldSources -- newSources).toSeq.sorted.foreach { sourceTable =>
+    val removed = (oldSources -- newSources).toSeq.sorted
+    if (removed.nonEmpty) ReverseIndexWriteInjection.beforeWrite()
+    removed.foreach { sourceTable =>
       val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
       if (OpenIvmStatePaths.isExistingDb(path)) {
         val db = openSourceDependencyDb(spark, sourceTable)
@@ -1309,7 +1311,8 @@ object MvCatalog {
 
   /** The shared Delta catalog at its latest committed version. Every call lists the Delta log, so a commit by any
     * driver is visible to the next read; only a strict row scan is shared by reads of the same (table id, version).
-    * `None` sends the caller down the backend path, which also creates a missing catalog table.
+    * Each scan reads that version's files, never rows another query cached. `None` sends the caller down the backend
+    * path, which also creates a missing catalog table.
     */
   private def committedCatalog(spark: SparkSession): Option[CatalogVersion] =
     if (!FeatureGate.deltaCatalogEnabled(spark)) None
@@ -1331,7 +1334,7 @@ object MvCatalog {
                   // A lenient scan can silently omit a view. Never let a later strict reader reuse it.
                   val conf   = spark.sessionState.conf
                   val strict = !conf.ignoreMissingFiles && !conf.ignoreCorruptFiles
-                  val rows   = spark.read.format("delta").load(path).collect()
+                  val rows   = DeltaMvCatalogBackend.committedRows(spark).collect()
                   val entry  = new CatalogVersion(current._1, current._2, rows)
                   if (strict && latest().contains(current)) catalogVersions.put(path, entry)
                   entry
@@ -1431,6 +1434,19 @@ object MvCatalog {
       OpenIvmStateBarrier.withMutation(spark) {
         RocksDbMvCatalogBackend.expirePreparation(spark, name, sources, proof)
       }
+
+  /** Hold `name`'s lifecycle against a CREATE, replacement, promotion or DROP of that name on another
+    * driver that shares the state root, see [[CreateLoadLease.acquireView]]. The Delta catalog keeps no
+    * reverse index.
+    */
+  private[spark] def holdLifecycle(spark: SparkSession, name: TableIdentifier): Option[CreateLoadLease.Lease] =
+    if (FeatureGate.deltaCatalogEnabled(spark)) None else Some(CreateLoadLease.acquireView(spark, name.table))
+
+  private[spark] def withLifecycle[A](spark: SparkSession, name: TableIdentifier)(body: => A): A = {
+    val lease = holdLifecycle(spark, name)
+    try body
+    finally lease.foreach(_.release())
+  }
 
   /** Publish load edge `edge` for the registered view `name` on `sources`, as a CREATE's preparation does. */
   private[spark] def protectLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], edge: String): Unit =

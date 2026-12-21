@@ -84,7 +84,7 @@ object DeltaSourceChanges {
         )
         val rows = ranges(changes.map(_.version))
           .map { case (first, last) =>
-            // Ordinary subscriptions and intercept stages must match earlier DeltaCDFRelation images.
+            // Ordinary subscriptions, retained appends and intercept stages must match earlier DeltaCDFRelation images.
             val frame =
               if (byteExact) CDCReader.changesToBatchDF(log, first, last, spark, readSchemaSnapshot = Some(snapshot))
               else
@@ -346,14 +346,15 @@ object DeltaSourceChanges {
     info.operation.equalsIgnoreCase("TRUNCATE") ||
       (info.operation.equalsIgnoreCase("WRITE") && parameters(info).get("mode").contains("overwrite"))
 
-  private def wholeSource(
-      base: Snapshot,
-      info: CommitInfo,
-      previous: Long,
-      removed: Vector[AddFile],
-      added: Vector[AddFile]
-  ): Boolean = {
-    val params = parameters(info)
+  private[spark] def isLayoutOverwrite(actions: Seq[Action]): Boolean =
+    actions.collect { case info: CommitInfo => info } match {
+      case Seq(info) if info.operation == "WRITE" =>
+        val params = parameters(info)
+        params.get("mode").contains("overwrite") && !scopedOverwrite(params)
+      case _ => false
+    }
+
+  private def scopedOverwrite(params: Map[String, String]): Boolean = {
     require(
       params.get("isdynamicpartitionoverwrite").forall(Set("true", "false")) &&
         params.get("partitionoverwritemode").forall(Set("static", "dynamic")),
@@ -363,8 +364,19 @@ object DeltaSourceChanges {
       Seq("predicate", "partitionpredicate", "replacewhere", "replaceon", "replaceusing").exists(params.contains)
     val dynamic = params.get("isdynamicpartitionoverwrite").contains("true") ||
       params.get("partitionoverwritemode").contains("dynamic")
+    scoped || dynamic
+  }
+
+  private def wholeSource(
+      base: Snapshot,
+      info: CommitInfo,
+      previous: Long,
+      removed: Vector[AddFile],
+      added: Vector[AddFile]
+  ): Boolean = {
+    val params   = parameters(info)
     val oldPaths = removed.iterator.map(_.path).toSet
-    if (scoped || dynamic || added.exists(f => f.deletionVector != null || oldPaths.contains(f.path))) false
+    if (scopedOverwrite(params) || added.exists(f => f.deletionVector != null || oldPaths.contains(f.path))) false
     else if (removed.size.toLong != previous) {
       require(base.metadata.partitionColumns.nonEmpty, "Incomplete unscoped Delta overwrite")
       false

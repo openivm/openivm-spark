@@ -235,6 +235,10 @@ private[spark] object CdfCreateSnapshots {
     }
   }
 
+  private[commands] final class UnverifiedHistory(reason: String) extends IllegalArgumentException(reason)
+
+  final case class ProjectedLayout(version: Long, columns: Seq[String])
+
   // CDF can resolve its columns against a later schema. Endpoint schemas
   // alone cannot prove there was no intervening rename or column remap.
   // Only the contiguous maintenance prefix is interchangeable with the
@@ -244,22 +248,40 @@ private[spark] object CdfCreateSnapshots {
       id: String,
       start: Long,
       end: Long,
-      allowMaintenance: Boolean = false
+      allowMaintenance: Boolean = false,
+      layout: Option[ProjectedLayout] = None
   ): Long = {
-    import org.apache.spark.sql.delta.actions.{Metadata, Protocol}
+    import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
+    def verify(condition: Boolean, reason: => String): Unit =
+      if (!condition) throw new UnverifiedHistory(reason)
     val base = log.getSnapshotAt(start)
-    require(base.version == start && base.metadata.id == id && start <= end)
+    verify(base.version == start && base.metadata.id == id && start <= end, s"Invalid Delta baseline at version $start")
+    // Only the latest switch is recorded. Earlier layout overwrites in the
+    // registered public diff must preserve every binding and all non-schema metadata.
+    def projectedChange(v: Long, next: Metadata, actions: Seq[Action]): Boolean = layout.exists { change =>
+      val prior                = base.metadata
+      def visible(m: Metadata) = m.schema.fields.filterNot(_.name.startsWith("openivm_"))
+      val covered = v == change.version || (v < change.version && prior.partitionColumns.isEmpty &&
+        DeltaSourceChanges.isLayoutOverwrite(actions) && visible(prior).sameElements(visible(next)))
+      covered && change.version <= end && prior.copy(schemaString = next.schemaString) == next &&
+      change.columns.nonEmpty && change.columns.forall { name =>
+        val old = prior.schema.fields.filter(_.name.equalsIgnoreCase(name))
+        old.length == 1 && next.schema.fields.filter(_.name.equalsIgnoreCase(name)).sameElements(old)
+      }
+    }
     var equivalent = start
     if (end > start) {
       val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
       for (v <- start + 1L to end) {
+        verify(commits.hasNext, s"Missing Delta version $v")
         val (observed, actions) = commits.next()
-        require(observed == v, s"Expected Delta version $v, found $observed")
+        verify(observed == v, s"Expected Delta version $v, found $observed")
         val maintenance = allowMaintenance && DeltaSourceChanges.preservesSnapshot(base.metadata, actions)
-        require(
+        verify(
           maintenance || !actions.exists {
-            case _: Metadata | _: Protocol => true
-            case _                         => false
+            case m: Metadata => !projectedChange(v, m, actions)
+            case _: Protocol => true
+            case _           => false
           },
           s"Unverified Delta metadata or protocol change at version $v"
         )
