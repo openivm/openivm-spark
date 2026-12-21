@@ -1648,7 +1648,25 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       keys -> (if (size == 0L) current.limit(0) else UnionRepairKeys.restrict(current, keys).distinct())
     }
 
-    private def ownerKeys(leading: Option[String]): (Seq[Attribute], LogicalPlan) = {
+    // An empty target implies an empty preserved side of a final LEFT JOIN.
+    // Every new row must have a changed owner on that side. The right
+    // inputs still participate in the scoped read. Stop at any operator
+    // that can hide a row, including filters on optional columns.
+    private def preservedPrefix(node: LogicalPlan, terms: Terms): Option[(LogicalPlan, Terms)] =
+      if (sources.containsKey(node)) None
+      else
+        node match {
+          case p: Project if p.outputSet.size == p.output.size =>
+            preservedPrefix(p.child, terms.map(through(_, p.output, p.projectList)))
+          case _: SubqueryAlias | _: Sort => preservedPrefix(node.children.head, terms)
+          case Join(l, _, LeftOuter, _, _)
+              if terms.exists(_.references.nonEmpty) &&
+                terms.forall(_.references.subsetOf(l.outputSet)) =>
+            preservedPrefix(l, terms).orElse(Some(l -> terms))
+          case _ => None
+        }
+
+    private def ownerKeys(leading: Option[String], emptyOrdinal: => Boolean): (Seq[Attribute], LogicalPlan) = {
       validate(root, root.outputSet)
       // A folded extremum looks constant within each partition. It changes
       // between versions, so it must never become part of the repair key.
@@ -1677,8 +1695,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         else if (localKeys.nonEmpty) localKeys
         else candidates.filter(owner(root, _, allowPeer = true))
       prove(fields.nonEmpty, "No stored window owner")
-      val affectedKeys =
-        affected(root, fields).getOrElse(throw new Unproven("No tracked window changes"))
+      val preserved = leading.flatMap(_ => preservedPrefix(root, fields)).filter(_ => emptyOrdinal)
+      val affectedKeys = preserved match {
+        case Some((input, keys)) => affected(input, keys).getOrElse(LocalRelation(fields))
+        case None                => affected(root, fields).getOrElse(throw new Unproven("No tracked window changes"))
+      }
       // Only the owner domain is a set. Common CTE prefixes in separate UNION
       // arms often yield the same change plan. Read each such key source once,
       // without changing the multiplicities of any rows in the defining query.
@@ -1723,7 +1744,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       keys -> rows(scoped)
     }
 
-    def scoped(target: StructType, leading: Option[String]): (DataFrame, DataFrame) = {
+    def scoped(
+        target: StructType,
+        leading: Option[String],
+        emptyOrdinal: => Boolean = false
+    ): (DataFrame, DataFrame) = {
       if (refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union]))
         return distinctUnion(target)
       val scope =
@@ -1733,7 +1758,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val (keys, current) = scope match {
         case Some(proof) => numberWithinOwners(proof)
         case None =>
-          val (fields, domain) = ownerKeys(leading)
+          val (fields, domain) = ownerKeys(leading, emptyOrdinal)
           rows(domain) -> rows(read(root, Domain(fields, domain), old = false))
       }
       require(UnionRepairKeys.matches(keys, current, target), "Window output schema changed")
@@ -2074,8 +2099,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val window = meta.refreshType == RefreshTypeCode.WindowPartition
     val kind   = planner.kind
     try {
-      val (keys, scoped) = planner.scoped(table.schema, groupedOwner.orElse(ordinal.map(_.order.head)))
-      planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       val previous = spark.read
         .format("delta")
         .option("ignoreMissingFiles", "false")
@@ -2083,6 +2106,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         .option("versionAsOf", head.version)
         .load(meta.location)
       val stored = if (spark.sparkContext.isLocal) LockedDeltaScan.pinned(previous, head.version) else previous
+      // Empty CTAS can still have a Parquet file. Limit this extra check to
+      // targets small enough to read for the cost of opening a file.
+      lazy val emptyOrdinal = ordinal.exists(o => !o.hasConstant && o.clock.isEmpty) &&
+        (head.numOfFiles == 0L || (head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes && stored.isEmpty))
+      val (keys, scoped) = planner.scoped(table.schema, groupedOwner.orElse(ordinal.map(_.order.head)), emptyOrdinal)
+      planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, keys.columns.toSeq), "Unsupported window result schema")
       val optimized =
         if (window && FeatureGate.windowSnapshotCacheEnabled(spark)) PrefixRangeMin(scoped).map { rows =>
@@ -2091,6 +2120,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
         else None
       val fresh = planner.stage(optimized.getOrElse(scoped), s"${kind}_selected_rows", forWrite = ordinal.isEmpty)
+      def verifyTarget(): Unit = {
+        planner.cut.verify(spark)
+        require(
+          MvCommandHelper.deltaPhysicalIdentity(spark, target).contains(identity) &&
+            log.update().version == head.version,
+          "Window target changed before write"
+        )
+      }
+      // Neither a stored ordinal nor an arriving row can shift the suffix.
+      if (fresh.size == 0L && emptyOrdinal) {
+        verifyTarget()
+        profile.appendStep(s"${kind}_execution_scope", "scope=affected_partitions;changed_keys=0;selected_rows=0", 0L)
+        return
+      }
       val (current, prior) = ordinal.flatMap(_.suffix(keys, fresh.rows, stored)) match {
         case Some((tail, numbered, offset)) =>
           val staged = planner.stage(numbered, "window_ordinal_suffix", forWrite = true)
@@ -2108,12 +2151,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           planner.stage(extrema.retained(stored, keys), "window_retained_extrema")
         }
         .filter(_.size > 0L)
-      planner.cut.verify(spark)
-      require(
-        MvCommandHelper.deltaPhysicalIdentity(spark, target).contains(identity) &&
-          log.update().version == head.version,
-        "Window target changed before write"
-      )
+      verifyTarget()
       lazy val updated = UnionRepairKeys.restrict(current.rows, changed)
       retained match {
         case Some(extra) =>

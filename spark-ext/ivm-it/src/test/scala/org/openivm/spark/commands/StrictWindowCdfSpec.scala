@@ -728,4 +728,45 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     steps.filter(_.stepName == "window_execution_scope").map(_.detail) shouldBe
       Seq("scope=affected_partitions;changed_keys=1001;selected_rows=3003")
   }
+
+  it("tracks the first qualifying group without resolving lookups against an empty ordinal target") {
+    sql("CREATE TABLE sw_events(g INT, n INT) USING DELTA")
+    sql("CREATE TABLE sw_labels(g INT, v INT) USING DELTA")
+    sql("INSERT INTO sw_events VALUES (41,1),(42,1)")
+    sql("INSERT INTO sw_labels VALUES (1,10)")
+    sql("CREATE TABLE sw_groups(id INT, code INT) USING DELTA")
+    sql("INSERT INTO sw_groups VALUES (41,1),(42,2)")
+    val q = """WITH events AS (
+        | SELECT x.n,m.code AS g FROM sw_events x JOIN sw_groups m ON x.g=m.id
+        |), r AS (
+        | SELECT g,n,n-ROW_NUMBER() OVER (PARTITION BY g ORDER BY n) AS start FROM events
+        |), a AS (SELECT g,start,MAX(n) AS last_n FROM r GROUP BY g,start HAVING COUNT(*) >= 3),
+        | candidates AS (
+        | SELECT a.g,a.start,l.v,ROW_NUMBER() OVER (PARTITION BY a.g,a.start ORDER BY l.v) AS pos
+        | FROM a LEFT JOIN sw_labels l ON l.g=a.g AND l.v>a.last_n
+        |), resolved AS (SELECT * FROM candidates WHERE pos=1)
+        | SELECT ROW_NUMBER() OVER (ORDER BY a.g,a.start) AS ord,a.g,a.start,a.last_n,r.v,end_label.v AS end_v
+        | FROM a LEFT JOIN resolved r ON a.g=r.g AND a.start=r.start
+        | LEFT JOIN sw_labels end_label ON a.last_n=end_label.g""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_first $strict AS $q")
+    val initial = mvDataVersion("sw_first")
+    def check(): Unit = {
+      val result = sql(s"REFRESH MATERIALIZED VIEW sw_first EXPECT QUERY HASH '$hash' IF EXISTS").head()
+      withClue(result) {
+        result.getAs[String]("outcome") shouldBe "incremental_executed"
+        result.getAs[String]("reason") shouldBe "window_partition_keys"
+      }
+      assertMvCorrect("sw_first", q)
+    }
+    sql("INSERT INTO sw_events VALUES (41,2)")
+    sql("INSERT INTO sw_labels VALUES (2,20)")
+    check()
+    mvDataVersion("sw_first") shouldBe initial
+    sql("INSERT INTO sw_events VALUES (42,2),(42,3)")
+    check()
+    sql("INSERT INTO sw_labels VALUES (3,30)")
+    check()
+    sql("DELETE FROM sw_events WHERE n=3")
+    check()
+  }
 }
