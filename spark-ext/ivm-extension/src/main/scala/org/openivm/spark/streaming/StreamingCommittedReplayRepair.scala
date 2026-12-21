@@ -36,12 +36,6 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
       case other => other.children.nonEmpty
     }
 
-  def statelessInputs(frame: DataFrame, width: Int): Boolean = {
-    val plan   = InlineCTE(alwaysInline = true)(frame.queryExecution.analyzed)
-    val leaves = plan.collectLeaves()
-    leaves.size == width && leaves.forall(_.isStreaming) && stateless(plan)
-  }
-
   // Spark calls getBatch(None, committedEnd) on restart and discards the frame.
   // When one data commit makes up the entire initial snapshot, replay that
   // commit instead of reconstructing and sorting the snapshot. A real batch has

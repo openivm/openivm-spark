@@ -29,7 +29,9 @@ package org.openivm.spark.streaming {
   import org.apache.hadoop.fs.local.AdmissionReadFs
   import org.apache.spark.sql.AnalysisException
   import org.apache.spark.sql.delta.DeltaLog
+  import org.apache.spark.sql.openivm.StreamingDatasetAccess
   import org.apache.spark.sql.streaming.{StreamingQueryException, Trigger}
+  import org.openivm.spark.commands.CreateStreamingTableCommand
   import org.scalatest.funspec.AnyFunSpec
 
   import java.nio.charset.StandardCharsets.UTF_8
@@ -201,29 +203,41 @@ package org.openivm.spark.streaming {
       }
     }
 
-    private final class UnionFiles(val target: String) {
+    private final class UnionFiles(val target: String, shape: String = "plain") {
       val left  = Files.createDirectories(Paths.get(scratchPath("idle-left")))
       val right = Files.createDirectories(Paths.get(scratchPath("idle-right")))
+      private def read(dir: java.nio.file.Path): String =
+        s"SELECT admission_check(cast(value as int)) AS id FROM STREAM(text.`$dir`) WITH ('maxFilesPerTrigger'='1')"
+      private val union = s"${read(left)} UNION ALL ${read(right)}"
       val ddl = statement(
         target,
-        Seq(left, right)
-          .map { dir =>
-            s"SELECT admission_check(cast(value as int)) AS id FROM STREAM(text.`$dir`) WITH ('maxFilesPerTrigger'='1')"
-          }
-          .mkString(" UNION ALL ")
+        shape match {
+          case "plain"       => union
+          case "repartition" => s"SELECT /*+ REPARTITION(1) */ id FROM ($union) u"
+          case "inline"      => s"SELECT inline(array(named_struct('id', id))) FROM ($union) u"
+          case "shared_cte" =>
+            s"""WITH events AS ($union)
+               |SELECT id FROM events WHERE id = 1 UNION ALL SELECT id FROM events WHERE id <> 1""".stripMargin
+          case "lookup" | "lookup_arm" =>
+            val labels = s"${target}_labels"
+            createDeltaSource(labels, "id INT")
+            insertRows(labels, "(1),(2),(3)")
+            if (shape == "lookup") s"SELECT u.id FROM ($union) u JOIN $labels l ON u.id = l.id"
+            else
+              s"""WITH keys AS (SELECT id FROM $labels GROUP BY id)
+                 |SELECT u.id FROM keys k JOIN (${read(left)}) u ON k.id = u.id
+                 |UNION ALL ${read(right)}""".stripMargin
+        }
       )
       def appendLeft(): Unit        = Files.write(left.resolve("two.txt"), "2\n2\n".getBytes(UTF_8))
       def appendRight(i: Int): Unit = Files.write(right.resolve(s"$i.txt"), "1\n".getBytes(UTF_8))
       def run(): SqlStreamingStatus = createStreamingSqlToCompletion(ddl).status
 
-      def raw = Seq(left, right)
-        .map { path =>
-          spark.readStream
-            .option("maxFilesPerTrigger", 1L)
-            .text(path.toString)
-            .selectExpr("admission_check(cast(value as int)) AS id")
-        }
-        .reduce(_.union(_))
+      def raw = spark.sessionState.sqlParser.parsePlan(ddl) match {
+        case CreateStreamingTableCommand(spec, _) =>
+          StreamingDatasetAccess.ofRows(spark, StreamingViewResolver.expand(spark, spec.query))
+        case other => fail(s"Expected a streaming declaration, got ${other.nodeName}")
+      }
 
       // Before input receipts, the same two sources wrote directly through Delta's table sink.
       def legacy(first: SqlStreamingStatus): Unit = {
@@ -343,10 +357,14 @@ package org.openivm.spark.streaming {
       }
     }
 
-    Seq("committed", "post_sink", "pre_sink").foreach { cut =>
-      it(s"requires Delta to have written a late legacy UNION end after cleanup ($cut)") {
+    for {
+      cut   <- Seq("committed", "post_sink", "pre_sink")
+      shape <- Seq("plain", "lookup", "lookup_arm", "repartition", "inline", "shared_cte")
+      if cut != "pre_sink" || shape == "plain"
+    } {
+      it(s"requires Delta to have written a late legacy UNION end after cleanup ($cut, $shape)") {
         withOneRetainedBatch {
-          val inputs     = new UnionFiles(s"admit_late_$cut")
+          val inputs     = new UnionFiles(s"admit_late_${cut}_$shape", shape)
           val first      = inputs.run()
           val checkpoint = first.checkpointLocation
           inputs.appendRight(0)
@@ -383,17 +401,20 @@ package org.openivm.spark.streaming {
           offsets.get(2L).get.offsets.map(_.isDefined) shouldBe Seq(true, true)
           if (cut == "pre_sink") refused(inputs.ddl, inputs.target, first, "SELECT * FROM VALUES (1),(1)")
           else {
-            val manifest = StreamingTableMetadata.readOwnedManifest(spark, Seq(inputs.target))
-            val before   = checkpointSnapshot(checkpoint)
-            intercept[AnalysisException] {
-              StreamingCheckpointProgress.verify(
-                spark,
-                manifest.target,
-                manifest.semanticJson,
-                Some(inputs.raw.groupBy("id").count())
-              )
-            }.getMessage should include("cannot prove absent")
-            checkpointSnapshot(checkpoint) shouldBe before
+            if (shape == "plain") {
+              val before   = checkpointSnapshot(checkpoint)
+              val manifest = StreamingTableMetadata.readOwnedManifest(spark, Seq(inputs.target))
+              val raw      = inputs.raw
+              val joined =
+                spark.readStream.text(inputs.left.toString).join(spark.readStream.text(inputs.right.toString), "value")
+              val nested = raw.dropDuplicates("id").join(spark.range(3), "id")
+              Seq(raw.groupBy("id").count(), nested, raw.limit(1), joined, raw.union(raw)).foreach { plan =>
+                intercept[AnalysisException] {
+                  StreamingCheckpointProgress.verify(spark, manifest.target, manifest.semanticJson, Some(plan))
+                }.getMessage should include("cannot prove absent")
+              }
+              checkpointSnapshot(checkpoint) shouldBe before
+            }
             substitute(new Path(checkpoint, "offsets/2"), new Path(checkpoint, "offsets/1")) {
               refused(inputs.ddl, inputs.target, first, "SELECT * FROM VALUES (1),(1),(2),(2)")
             }

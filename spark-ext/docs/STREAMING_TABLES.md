@@ -372,8 +372,11 @@ positions still prevent a restart. Without a receipt, a write that depends
 on an absent start needs complete native offset history. A source-local file
 number is not proof.
 
-An older stateless stream can resume after cleanup if every input now has
-an end offset and Delta has already committed that exact writer epoch.
+An older stateless stream can resume after cleanup if every streaming input
+now has an end offset and Delta has already committed that exact writer epoch.
+Static lookups and repeated references to a CTE do not add offset slots.
+A lookup can aggregate static rows, but a streaming aggregate or a join
+between two streams needs state and cannot use this exception.
 Spark discards the replay or Delta skips the duplicate epoch. This exception
 does not reconstruct the missing start or write an idle receipt. An unwritten
 batch, missing end position or stateful replay still requires the original proof.

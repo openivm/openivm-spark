@@ -2,6 +2,7 @@ package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession, SQLContext}
+import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.connector.read.streaming.Offset
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSink}
@@ -31,6 +32,25 @@ private[streaming] object StreamingCheckpointProgress {
   private def incomplete(start: Positions, end: Positions): Boolean =
     start.size != end.size || start.forall(_.isEmpty) ||
       start.indices.exists(i => start(i).isDefined && end(i).isEmpty)
+
+  private def statelessInputs(frame: DataFrame, width: Int): Boolean = {
+    // Spark assigns offsets in analyzed source order, before CTE inlining. A streaming CTE
+    // reference consumes its definition's inputs, not another set of checkpoint slots.
+    val plan = frame.queryExecution.analyzed
+    val inputs = plan.collectLeaves().count {
+      case _: CTERelationRef => false
+      case leaf              => leaf.isStreaming
+    }
+    def stateless(node: LogicalPlan): Boolean =
+      !node.isStreaming || (node match {
+        case j: Join if j.left.isStreaming && j.right.isStreaming => false
+        case _: Project | _: Filter | _: SubqueryAlias | _: View | _: Union | _: Join | _: Generate | _: Expand |
+            _: RepartitionOperation | _: RebalancePartitions | _: ResolvedHint | _: WithCTE | _: CTERelationDef =>
+          node.children.forall(stateless)
+        case other => other.children.isEmpty
+      })
+    inputs == width && stateless(plan)
+  }
 
   // One sealed window per multi-input query. Its end authenticates the next start even if
   // Spark purges the prefix and stops before invoking the sink for that next batch.
@@ -184,7 +204,7 @@ private[streaming] object StreamingCheckpointProgress {
         // of a missing start: a later restore might actually have to write this batch.
         if (
           window.waiting || !txn.contains(batch) || manager.exists(new Path(root, "state")) ||
-          !frame.exists(StreamingCommittedReplayRepair.statelessInputs(_, end.offsets.size))
+          !frame.exists(statelessInputs(_, end.offsets.size))
         )
           refuse(s"cannot prove absent source positions ($progress)")
         Some(window.digest)
