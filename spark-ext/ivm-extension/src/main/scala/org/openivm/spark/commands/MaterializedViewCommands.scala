@@ -2196,7 +2196,15 @@ private[commands] object MvCommandHelper {
           mvDependencyMapFailClosed(viewMeta, s"upstream managed materialized view '${dep.key}' no longer exists")
         case Some(meta) =>
           mvBackingIdentity(spark, meta) match {
-            case Some((path, id)) if path == dep.deltaLogDataPath && id == dep.deltaTableMetadataId => ()
+            case Some((path, id)) if path == dep.deltaLogDataPath && id == dep.deltaTableMetadataId =>
+              // A dependent reads the upstream's live table. Past the published cut,
+              // only commits that leave its rows unchanged may be visible.
+              require(
+                meta.lastVersion < 0L || DeltaCommitClassifier
+                  .rowsUnchangedSince(spark, meta.location, meta.lastVersion),
+                s"Materialized view '$viewMeta' cannot read upstream '${dep.key}': its table has unpublished " +
+                  s"changes after version ${meta.lastVersion}. Refresh the upstream first."
+              )
             case Some((path, id)) =>
               mvDependencyMapFailClosed(
                 viewMeta,
