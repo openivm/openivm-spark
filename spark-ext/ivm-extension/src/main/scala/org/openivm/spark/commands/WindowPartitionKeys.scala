@@ -1531,13 +1531,43 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       scoped(target, Some("openivm_left_key"))
     }
 
+    private def numberWithinOwners(scope: PrivateOrdinal.Scope): (DataFrame, DataFrame) = {
+      def field(n: LogicalPlan): Attribute = {
+        val name   = scope.inputs(sources.get(n))
+        val fields = n.output.filter(a => a.name == name && a.dataType == scope.output.dataType)
+        prove(fields.size == 1, "Ambiguous private ordinal key")
+        fields.head
+      }
+      // ROW_NUMBER uses an Int. The input to DISTINCT is a projection/filter
+      // of one pinned source, so its row count bounds the largest ordinal.
+      prove(rows(scope.numbered).count() <= Int.MaxValue, "Private ordinal can overflow")
+      val inputs = root.collect { case n if sources.containsKey(n) => n }.groupBy(n => sources.get(n))
+      val images = inputs.values.toSeq.flatMap(ns => affected(ns.head, Seq(field(ns.head))))
+      prove(images.nonEmpty, "Missing private ordinal input")
+      val keys = stage(
+        rows(images.reduce((l, r) => Union(l, r))).toDF(scope.output.name).distinct(),
+        "window_ordinal_owners"
+      ).rows
+      val domain = keys.queryExecution.analyzed
+      val scoped = root.transformUp { case n if sources.containsKey(n) => Domain(Seq(field(n)), domain).restrict(n) }
+      keys -> rows(scoped)
+    }
+
     def scoped(target: StructType, leading: Option[String]): (DataFrame, DataFrame) = {
       if (refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union]))
         return distinctUnion(target)
-      val (fields, keys) = ownerKeys(leading)
-      val current        = rows(read(root, Domain(fields, keys), old = false))
-      require(UnionRepairKeys.matches(rows(keys), current, target), "Window output schema changed")
-      rows(keys) -> current
+      val scope =
+        if (refreshType == RefreshTypeCode.WindowPartition && leading.isEmpty)
+          PrivateOrdinal.analyze(root, n => Option(sources.get(n)), stableInput)
+        else None
+      val (keys, current) = scope match {
+        case Some(proof) => numberWithinOwners(proof)
+        case None =>
+          val (fields, domain) = ownerKeys(leading)
+          rows(domain) -> rows(read(root, Domain(fields, domain), old = false))
+      }
+      require(UnionRepairKeys.matches(keys, current, target), "Window output schema changed")
+      keys -> current
     }
   }
 

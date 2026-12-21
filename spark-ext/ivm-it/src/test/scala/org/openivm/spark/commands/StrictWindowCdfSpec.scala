@@ -296,6 +296,30 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_bound_matches", query, "id<>1")
   }
 
+  it("renumbers distinct tuples only within changed owners when no ordinal escapes") {
+    sql("CREATE TABLE sw_events(team INT, event INT) USING DELTA")
+    sql("CREATE TABLE sw_fixes(team INT, ts INT) USING DELTA")
+    sql("INSERT INTO sw_events SELECT id,10 FROM range(18)")
+    sql("INSERT INTO sw_fixes SELECT id,20 FROM range(18)")
+    val body = """WITH failures AS (
+      | SELECT *,ROW_NUMBER() OVER (ORDER BY team,event) id FROM (SELECT DISTINCT team,event FROM sw_events)
+      |), matches AS (
+      | SELECT f.id,b.ts,ROW_NUMBER() OVER (PARTITION BY f.id ORDER BY b.ts) rn
+      | FROM failures f JOIN sw_fixes b ON f.team=b.team AND b.ts>f.event
+      |)
+      |SELECT f.team,f.event,m.ts FROM failures f LEFT JOIN matches m ON f.id=m.id AND m.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_repairs $strict AS $body")
+    val leaks = body.replace("SELECT f.team", "SELECT f.id,f.team")
+    sql(s"CREATE MATERIALIZED VIEW sw_exposed $strict AS $leaks")
+    sql("INSERT INTO sw_events VALUES (1,1),(1,1)")
+    refresh("sw_repairs", body, "team<>1", limit = 3)
+    rejectWithoutProgress("sw_exposed")
+    sql("UPDATE sw_fixes SET ts=7 WHERE team=1")
+    refresh("sw_repairs", body, "team<>1", limit = 3)
+    sql("DELETE FROM sw_events WHERE team=1 AND event=1")
+    refresh("sw_repairs", body, "team<>1", limit = 3)
+  }
+
   it("patches global extrema without reranking untouched partitions") {
     sql("CREATE TABLE sw_jobs(k INT,ts INT,t INT) USING DELTA")
     sql("INSERT INTO sw_jobs SELECT id,10, NULL FROM range(18)")
