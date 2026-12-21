@@ -1,8 +1,9 @@
 package org.openivm.spark.common.rocksdb
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.RawLocalFileSystem
+import org.apache.hadoop.fs.{FileSystem, Path, RawLocalFileSystem}
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.commands.MaterializedViewLifecycle
 import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 import org.scalatest.concurrent.Eventually.{eventually, timeout}
@@ -10,6 +11,7 @@ import org.scalatest.time.{Seconds, Span}
 
 import java.io.{File, IOException}
 import java.net.URI
+import java.nio.file.{Files, Path => NioPath}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -50,6 +52,16 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
     OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw error)
     try statement
     finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+  }
+
+  private def committedSnapshots(destination: NioPath): Long = {
+    val commits = destination.resolve(".openivm-state-sync").resolve("commits")
+    if (!Files.isDirectory(commits)) 0L
+    else {
+      val files = Files.list(commits)
+      try files.filter(_.getFileName.toString.endsWith(".commit")).count()
+      finally files.close()
+    }
   }
 
   it("keeps a dropped view out of the restored catalog and allows the name to be reused") {
@@ -205,5 +217,93 @@ class StateSyncRecoverySpec extends IvmParitySpecBase("state-sync-recovery") wit
       "state_sync_recovery_down",
       "SELECT id, SUM(amount) AS total FROM state_sync_recovery_src GROUP BY id"
     )
+  }
+
+  it("retains a failed DROP when a destination alias rebinds and another DROP publishes") {
+    val older      = "state_sync_alias_older"
+    val other      = "state_sync_alias_other"
+    val source     = "state_sync_alias_src"
+    val first      = Files.createDirectory(new File(warehouseDir, "alias-first").toPath)
+    val second     = Files.createDirectory(new File(warehouseDir, "alias-second").toPath)
+    val alias      = new File(warehouseDir, "alias-active").toPath
+    val configured = alias.toUri.toString
+    def bind(target: NioPath): Unit = {
+      Files.deleteIfExists(alias)
+      Files.createSymbolicLink(alias, target)
+    }
+
+    bind(first)
+    OpenIvmStateSync.setStateSyncUriHookForTesting(_ => Some(configured))
+    try {
+      sql(s"CREATE TABLE $source USING DELTA AS SELECT 1 AS id")
+      Seq(older, other).foreach(view => sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM $source").collect())
+      val storedName      = MvCatalog.lookup(spark, TableIdentifier(older)).get.name
+      val firstBeforeDrop = committedSnapshots(first)
+      firstBeforeDrop should be > 0L
+      val error = new IOException("injected first-destination commit failure")
+      failBeforeCommit(error) { expectFailure(error) { sql(s"DROP MATERIALIZED VIEW $older").collect() } }
+
+      bind(second)
+      sql(s"DROP MATERIALIZED VIEW $other").collect()
+      committedSnapshots(second) shouldBe 1L
+      bind(first)
+      sql(s"DROP MATERIALIZED VIEW IF EXISTS $older").collect()
+      withClue("the first destination must still be retryable: ") {
+        committedSnapshots(first) shouldBe firstBeforeDrop + 1L
+      }
+
+      restoreFromRemote()
+      OpenIvmStateSync.setStateSyncUriHookForTesting(_ => Some(first.toUri.toString))
+      OpenIvmStateSync.maybeRestore(spark)
+      MvCatalog.lookupStored(spark, storedName) shouldBe empty
+    } finally {
+      OpenIvmStateSync.setStateSyncUriHookForTesting(null)
+      Files.deleteIfExists(alias)
+    }
+  }
+
+  it("refuses a deferred DROP when its relative destination rebinds") {
+    val older    = "state_sync_relative_older"
+    val other    = "state_sync_relative_other"
+    val source   = "state_sync_relative_src"
+    val first    = Files.createDirectory(new File(warehouseDir, "relative-first").toPath)
+    val second   = Files.createDirectory(new File(warehouseDir, "relative-second").toPath)
+    val relative = "state-sync-remote"
+    val fs       = FileSystem.getLocal(spark.sessionState.newHadoopConf())
+    val original = fs.getWorkingDirectory
+    fs.setWorkingDirectory(new Path(first.toUri))
+    OpenIvmStateSync.setStateSyncUriHookForTesting(_ => Some(relative))
+    try {
+      sql(s"CREATE TABLE $source USING DELTA AS SELECT 1 AS id")
+      Seq(older, other).foreach(view => sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM $source").collect())
+      val id              = TableIdentifier(older)
+      val meta            = MvCatalog.lookup(spark, id).get
+      val firstBeforeDrop = committedSnapshots(first.resolve(relative))
+      firstBeforeDrop should be > 0L
+      val (recordRemoval, publishOlder) = OpenIvmStateSync.prepareDropBackup(spark)
+      MaterializedViewLifecycle.dropOne(spark, id, meta, "deferred-drop", onCatalogRemoved = recordRemoval)
+
+      fs.setWorkingDirectory(new Path(second.toUri))
+      val error = new IOException("injected second-destination commit failure")
+      failBeforeCommit(error) { expectFailure(error) { sql(s"DROP MATERIALIZED VIEW $other").collect() } }
+      spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "true")
+      intercept[IOException](publishOlder()).getMessage should include("publication binding changed")
+      committedSnapshots(second.resolve(relative)) shouldBe 0L
+
+      sql(s"DROP MATERIALIZED VIEW IF EXISTS $other").collect()
+      eventually(timeout(Span(15, Seconds))) { OpenIvmStateSync.allBackupStatesIdleForTesting shouldBe true }
+      committedSnapshots(second.resolve(relative)) shouldBe 1L
+      fs.setWorkingDirectory(new Path(first.toUri))
+      spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+      publishOlder()
+      committedSnapshots(first.resolve(relative)) shouldBe firstBeforeDrop + 1L
+    } finally {
+      spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+      try eventually(timeout(Span(15, Seconds))) { OpenIvmStateSync.allBackupStatesIdleForTesting shouldBe true }
+      finally {
+        OpenIvmStateSync.setStateSyncUriHookForTesting(null)
+        fs.setWorkingDirectory(original)
+      }
+    }
   }
 }
