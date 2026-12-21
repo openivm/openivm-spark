@@ -64,6 +64,15 @@ also identify the published generation they descend from. This protects
 unpublished additions and commits after manifest pruning without accepting
 a dropped shard or a higher version from another branch.
 
+An empty-root restore records missing native commit evidence for versioned
+pre-witness stores, including source dependencies, in a private staging
+directory. Packed, V1 and legacy flat snapshots become visible in one rename
+only after this step succeeds. A read-only session can therefore restart
+without a backup. The remote snapshot, transaction IDs and versions do not
+change. When sync is enabled after local writes, the first synchronized
+backup records this evidence for unchanged stores. A matching manifest alone
+still cannot admit an unverified retained store against a published snapshot.
+
 If a store still has transaction records awaiting cleanup, startup runs
 normal recovery on a temporary copy, not the live files. A store with no
 first commit is safe only if recovery leaves no catalog rows. Every

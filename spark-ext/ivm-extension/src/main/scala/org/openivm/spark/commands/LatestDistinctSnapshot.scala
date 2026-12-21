@@ -131,6 +131,7 @@ private[commands] object LatestDistinctSnapshot {
     val refreshType                                    = RefreshTypeCode.GroupRecompute
     val refreshTypeName                                = "GROUP_RECOMPUTE"
     override def unchanged(previous: Instant): Boolean = true
+    override def beforeImagePlans: Seq[LogicalPlan]    = Seq(raw)
     // DeltaCDFRelation decodes change rows through JVM strings, so every batch is read byte-exactly.
     override val byteExactOrder: Boolean = true
 

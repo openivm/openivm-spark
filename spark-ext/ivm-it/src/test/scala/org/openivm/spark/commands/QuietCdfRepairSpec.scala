@@ -3,7 +3,7 @@ package org.openivm.spark.commands
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, MvProjectionSource, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfMode {
@@ -194,6 +194,69 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
           include(unbound(s"${mv}_b")))
         state(mv) shouldBe before
       }
+  }
+
+  private def peerOverMv(mv: String, generated: Boolean): String = {
+    val dim = s"${mv}_dim"
+    sql(s"CREATE TABLE $dim (id INT) USING DELTA")
+    sql(s"INSERT INTO $dim VALUES (1),(2),(3)")
+    sql(s"CREATE TABLE ${mv}_facts (id INT, amount DECIMAL(10,2)) USING DELTA")
+    sql(s"INSERT INTO ${mv}_facts VALUES (1,2.50),(2,5.00)")
+    val body = if (generated) "SELECT id, SUM(amount) AS total FROM" else "SELECT id, amount FROM"
+    val tail = if (generated) " GROUP BY id" else ""
+    sql(s"CREATE MATERIALIZED VIEW ${mv}_p AS $body ${mv}_facts$tail")
+    MvProjectionSource.isProjection(spark, s"${mv}_p") shouldBe generated
+    val query = s"SELECT d.id FROM $dim d JOIN ${mv}_p p ON d.id=p.id"
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY AUTO AS $query"
+    )
+    query
+  }
+
+  private def unanalyzablePeerView(mv: String, generated: Boolean): Unit = {
+    val peer = s"${mv}_p"
+    sql(s"CREATE TABLE ${mv}_h (xs ARRAY<INT>) USING DELTA")
+    if (generated) sql(s"ALTER VIEW $peer AS SELECT xs[0] AS id, 1 AS total FROM ${mv}_h")
+    else {
+      sql(s"DROP TABLE $peer")
+      sql(s"CREATE VIEW $peer AS SELECT xs[0] AS id, 1 AS amount FROM ${mv}_h")
+    }
+    sql(s"DROP TABLE ${mv}_h")
+    sql(s"CREATE TABLE ${mv}_h (xs INT) USING DELTA")
+    intercept[AnalysisException](spark.table(peer).queryExecution.analyzed)
+  }
+
+  // The bare registration key is the one a name lookup expands the peer's view for.
+  Seq(true, false).foreach { generated =>
+    val shape = if (generated) "generated" else "direct"
+
+    it(s"keeps a committed receipt when a locked $shape peer view stops analyzing") {
+      val mv   = s"qcr_lookup_$shape"
+      val peer = s"${mv}_p"
+      peerOverMv(mv, generated)
+      val cut = mvDataVersion(peer)
+      CdfWatermarkCatalog.put(spark, mv, s"default.$peer", cut - 1L)
+      sql(s"ALTER TABLE ${mv}_dim SET TBLPROPERTIES ('note'='ok')")
+      val before = mvDataVersion(mv)
+      val result =
+        CommandConcurrencyInjection.withBeforeRefreshFinalize(unanalyzablePeerView(mv, generated))(guarded(mv))
+      assertReceipt(mv, "noop_fast_exit", before, result)
+      cursors(mv) shouldBe Map(s"default.${mv}_dim" -> 2L, s"default.$peer" -> (cut - 1L))
+    }
+
+    it(s"refuses to promote maintenance when a locked $shape peer view stops analyzing") {
+      val mv   = s"qcr_lookup_${shape}_maintenance"
+      val peer = s"${mv}_p"
+      peerOverMv(mv, generated)
+      maintain(mv)
+      val before = state(mv)
+      val failure = intercept[IllegalArgumentException] {
+        CommandConcurrencyInjection.withBeforeRefreshFinalize(unanalyzablePeerView(mv, generated))(guarded(mv))
+      }
+      failure.getMessage should include(s"Cannot verify the committed CDF source default.$peer")
+      state(mv) shouldBe before
+    }
   }
 
   it("rejects the same unverified peer before promoting a maintained target or repairing any cursor") {

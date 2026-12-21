@@ -62,6 +62,9 @@ private[spark] object CdfCreateSnapshots {
 
     private[commands] def hasLogicalInputs: Boolean = previous.nonEmpty
 
+    private[commands] def emptyExactInput(spark: SparkSession, name: String): Boolean =
+      !retained.contains(name) && sources.find(_.name == name).exists(s => readSnapshot(spark, s).isEmpty)
+
     def before(batches: Seq[CdfChangeBatch]): Captured =
       previous.getOrElse(atVersions(batches.map(b => b.baseTable -> b.startVersionExclusive).toMap))
 
