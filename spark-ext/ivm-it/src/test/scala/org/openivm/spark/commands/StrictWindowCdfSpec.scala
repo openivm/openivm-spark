@@ -319,12 +319,12 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
   }
 
   it("ignores unprojected winner fields unless a predicate observes them") {
-    sql("CREATE TABLE sw_items(k INT, ref INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_winner_items(k INT, ref INT, rev INT) USING DELTA")
     sql("CREATE TABLE sw_prices(ref INT, price INT, seller INT) USING DELTA")
-    sql("INSERT INTO sw_items VALUES (1,9,1),(2,9,1),(3,7,1)")
+    sql("INSERT INTO sw_winner_items VALUES (1,9,1),(2,9,1),(3,7,1)")
     sql("INSERT INTO sw_prices VALUES (9,10,1),(9,10,2),(7,8,1)")
     def query(filter: String) = s"""WITH items AS (
-      | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY rev DESC) rn FROM sw_items
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY rev DESC) rn FROM sw_winner_items
       |), quotes AS (
       | SELECT *,ROW_NUMBER() OVER (PARTITION BY ref ORDER BY price) pos FROM sw_prices
       |), prices AS (
@@ -334,18 +334,18 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     val projected = query("")
     sql(s"CREATE MATERIALIZED VIEW sw_projected $strict AS $projected")
     sql(s"CREATE MATERIALIZED VIEW sw_filtered $strict AS ${query("AND seller=1")}")
-    sql("INSERT INTO sw_items VALUES (1,9,2)")
+    sql("INSERT INTO sw_winner_items VALUES (1,9,2)")
     refresh("sw_projected", projected, "k<>1")
     rejectWithoutProgress("sw_filtered").getMessage should include("ROW_NUMBER")
   }
 
   it("renumbers distinct tuples only within changed owners when no ordinal escapes") {
-    sql("CREATE TABLE sw_events(team INT, event INT) USING DELTA")
+    sql("CREATE TABLE sw_team_events(team INT, event INT) USING DELTA")
     sql("CREATE TABLE sw_fixes(team INT, ts INT) USING DELTA")
-    sql("INSERT INTO sw_events SELECT id,10 FROM range(18)")
+    sql("INSERT INTO sw_team_events SELECT id,10 FROM range(18)")
     sql("INSERT INTO sw_fixes SELECT id,20 FROM range(18)")
     val body = """WITH failures AS (
-      | SELECT *,ROW_NUMBER() OVER (ORDER BY team,event) id FROM (SELECT DISTINCT team,event FROM sw_events)
+      | SELECT *,ROW_NUMBER() OVER (ORDER BY team,event) id FROM (SELECT DISTINCT team,event FROM sw_team_events)
       |), matches AS (
       | SELECT f.id,b.ts,ROW_NUMBER() OVER (PARTITION BY f.id ORDER BY b.ts) rn
       | FROM failures f JOIN sw_fixes b ON f.team=b.team AND b.ts>f.event
@@ -354,12 +354,12 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql(s"CREATE MATERIALIZED VIEW sw_repairs $strict AS $body")
     val leaks = body.replace("SELECT f.team", "SELECT f.id,f.team")
     sql(s"CREATE MATERIALIZED VIEW sw_exposed $strict AS $leaks")
-    sql("INSERT INTO sw_events VALUES (1,1),(1,1)")
+    sql("INSERT INTO sw_team_events VALUES (1,1),(1,1)")
     refresh("sw_repairs", body, "team<>1", limit = 3)
     rejectWithoutProgress("sw_exposed")
     sql("UPDATE sw_fixes SET ts=7 WHERE team=1")
     refresh("sw_repairs", body, "team<>1", limit = 3)
-    sql("DELETE FROM sw_events WHERE team=1 AND event=1")
+    sql("DELETE FROM sw_team_events WHERE team=1 AND event=1")
     refresh("sw_repairs", body, "team<>1", limit = 3)
   }
 

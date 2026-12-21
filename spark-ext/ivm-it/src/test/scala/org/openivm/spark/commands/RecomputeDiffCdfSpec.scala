@@ -44,7 +44,18 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
       .filter(_.getAs[String]("view_name").endsWith(view))
       .map(_.getAs[String]("step_name"))
 
+  private def setProperties(view: String, values: (String, String)*): Unit = {
+    val stored = MvCatalog.lookup(spark, id(view)).get
+    MvCatalog.upsert(spark, stored.copy(properties = stored.properties ++ values))
+  }
+
   private def setUp(p: String, view: String): Unit = {
+    seed(p)
+    sources.foreach { case (name, _) => sql(s"CREATE MATERIALIZED VIEW ${p}_$name AS SELECT * FROM ${p}_${name}_raw") }
+    sql(s"CREATE MATERIALIZED VIEW $view AS ${query(p, "")}")
+  }
+
+  private def seed(p: String): Unit = {
     sources.foreach { case (name, schema) => sql(s"CREATE TABLE ${p}_${name}_raw($schema) USING DELTA") }
     sql(s"INSERT INTO ${p}_events_raw SELECT id % 7, id % 12, CAST(id % 3 AS DOUBLE) FROM range(60)")
     sql(s"INSERT INTO ${p}_events_raw SELECT 1, 3, 2D FROM range(3)")
@@ -55,8 +66,6 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     )
     sql(s"INSERT INTO ${p}_tiers_raw VALUES ('t0', 10), ('t1', 11), ('none', 9)")
     sql(s"INSERT INTO ${p}_households_raw VALUES (0, 100, 0.5D), (1, 101, 0.0D), (3, 103, NULL), (-2, 99, 1.5D)")
-    sources.foreach { case (name, _) => sql(s"CREATE MATERIALIZED VIEW ${p}_$name AS SELECT * FROM ${p}_${name}_raw") }
-    sql(s"CREATE MATERIALIZED VIEW $view AS ${query(p, "")}")
   }
 
   private def change(p: String): Unit = {
@@ -172,6 +181,48 @@ class RecomputeDiffCdfSpec extends IvmParitySpecBase("recompute-diff") with CdfM
     assertMvCorrect(view, "SELECT * FROM VALUES (1,10,'one'),(1,20,'one') AS v(k,v,label)")
     refreshMv(view)
     assertMvCorrect(view, body)
+  }
+
+  it("reads direct sources at the consumed cut when commits land after collection") {
+    seed("d")
+    val view  = "star_direct"
+    val query = this.query("d", "_raw")
+    sql(s"CREATE MATERIALIZED VIEW $view AS $query")
+    // Only an actual diff write records this step, not a recompute that fell back.
+    def recomputes = steps(view).count(_ == "recompute_diff")
+    // One changed and one quiet input commit after collection. The view must not
+    // contain them yet, and the next refresh, by the program, must apply them once.
+    def refreshWithLateCommits(units: Double, household: Long): Unit = {
+      val before = recomputes
+      CommandConcurrencyInjection.withAfterRefreshCollect {
+        sql(s"INSERT INTO d_events_raw VALUES (0, 0, ${units}D), (0, 0, ${units}D)")
+        sql(s"INSERT INTO d_households_raw VALUES (0, $household, 2.0D)")
+      }(refreshMv(view))
+      val written = recomputes
+      written should be > before
+      sql(s"SELECT * FROM $view WHERE units = ${units}D OR household_key = $household").count() shouldBe 0L
+      setProperties(
+        view,
+        RecomputeDiff.ProgramMsProperty   -> "1@1",
+        RecomputeDiff.RecomputeMsProperty -> Long.MaxValue.toString,
+        RecomputeDiff.LoadMsProperty      -> (Long.MaxValue / 8).toString
+      )
+      refreshMv(view)
+      recomputes shouldBe written
+      assertMvCorrect(view, query)
+    }
+
+    // The recompute chosen because planning the program costs more than the load.
+    setLoadMs(view, 0L)
+    sql("INSERT INTO d_events_raw VALUES (6, 2, 1D)")
+    sql("UPDATE d_accounts_raw SET offer = 'o7' WHERE account_id = 3")
+    refreshWithLateCommits(7.0, 200L)
+
+    // The recompute chosen by the recorded costs.
+    setProperties(view, RecomputeDiff.ProgramMsProperty -> "50000@1", RecomputeDiff.RecomputeMsProperty -> "1")
+    sql("INSERT INTO d_events_raw VALUES (5, 3, 1D)")
+    sql("UPDATE d_accounts_raw SET offer = 'o8' WHERE account_id = 1")
+    refreshWithLateCommits(8.0, 201L)
   }
 
   it("counts running the program as well as planning it") {
