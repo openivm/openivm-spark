@@ -17,6 +17,7 @@ import org.openivm.spark.common.rocksdb.OpenIvmStateSync
 import org.openivm.spark.streaming.StreamingTableManager
 
 import scala.collection.mutable
+import scala.util.Try
 
 /** Read-only inspection and statement admission for clients that cannot change the submitted SQL.
   * Only fingerprints and physical cuts, never rows or predicates, survive the inspection call.
@@ -194,10 +195,14 @@ object DeltaInputPlan {
 
   // A retry can precede catalog publication. Inspect only a committed CREATE stamp, never
   // reclaim a pending target or infer a different subscription from the current session.
-  private def createRegistration(spark: SparkSession, name: TableIdentifier): Option[Map[String, String]] = {
+  // Either layout's path can hold another view's target, so a stamp is this CREATE's
+  // evidence only when its recorded subscription was signed for this view.
+  private def createScope(spark: SparkSession, name: TableIdentifier)(
+      scoped: Option[Map[String, String]] => Scope
+  ): Scope = {
     import MvCommandHelper._
     MvCatalog.lookupReadOnly(spark, name) match {
-      case Some(meta) => Some(meta.properties).filter(_.contains(DeltaSourcePolicy.Property))
+      case Some(meta) => scoped(Some(meta.properties).filter(_.contains(DeltaSourcePolicy.Property)))
       case None =>
         val recovered = Seq(name, dataTableId(name)).flatMap { id =>
           deltaIdentityAt(spark, mvLocation(spark, id)).collect {
@@ -207,8 +212,11 @@ object DeltaInputPlan {
               props.updated(MvMetadata.TargetDeltaTableIdKey, table)
           }
         }
-        require(recovered.size <= 1, "Ambiguous Delta input CREATE recovery")
-        recovered.headOption
+        val owned = recovered.flatMap { props =>
+          Try(scoped(Some(props))).toOption.filter(s => Try(DeltaInputs.definition(props)).toOption.contains(s.digest))
+        }
+        require(owned.size <= 1, "Ambiguous Delta input CREATE recovery")
+        owned.headOption.getOrElse(scoped(None))
     }
   }
 
@@ -219,7 +227,7 @@ object DeltaInputPlan {
       val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
       val rules                    = DeltaInputs.resolve(spark, query, c.sourceOptions, sources)
       val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
-      Some(batch(spark, c.name, sql, query, cut, rules, createRegistration(spark, c.name)))
+      Some(createScope(spark, c.name)(batch(spark, c.name, sql, query, cut, rules, _)))
     case c: RefreshMaterializedViewCommand =>
       MvCatalog.lookupReadOnly(spark, c.name).filter(_.properties.contains(DeltaSourcePolicy.Property)).map { meta =>
         val query                    = spark.sql(meta.querySql).queryExecution.analyzed

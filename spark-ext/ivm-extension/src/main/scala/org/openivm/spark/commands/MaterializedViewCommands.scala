@@ -8692,7 +8692,10 @@ case class RefreshMaterializedViewCommand(
                   batchInsertOnly,
                   writeSlice,
                   resolvedCdf,
-                  keys => profile.timeStep("ordinal_scope_keys") { hashedKeyPredicate(keys) }
+                  keys => profile.timeStep("ordinal_scope_keys") { hashedKeyPredicate(keys) },
+                  // Without a catalog listing, assume a consumer may decode this change feed.
+                  clockedProgram.exists(p => LatestDistinctSnapshot.textOutput(p.plan)) &&
+                    allMvsListing.forall(views => RefreshPolicyTransition.consumers(spark, meta, views).nonEmpty)
                 )
               )
             }

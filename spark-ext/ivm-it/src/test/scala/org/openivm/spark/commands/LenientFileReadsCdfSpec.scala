@@ -489,4 +489,35 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       }
     }
   }
+
+  it("proves lenient MAP baselines by value before repairing their cursors") {
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.CatalogBackendKey -> "delta")) {
+      val src = "lfr_map"
+      sql(s"CREATE TABLE $src (d DATE, m MAP<STRING,INT>, s STRUCT<m:MAP<STRING,INT>>) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (DATE '2001-01-01', map('k',3,'j',1), named_struct('m', map('k',2,'j',1)))")
+      def retained(mode: String) =
+        s"SELECT s.m['k'] AS v FROM default.$src WITH ('changeFeedMode'='$mode','skipChangeCommits'='true')"
+      val shapes = Seq(
+        "lfr_map_log"      -> retained("log"),
+        "lfr_map_cdf"      -> retained("cdf"),
+        "lfr_map_calendar" -> s"SELECT d, m FROM $src WHERE d <= current_date()"
+      )
+      MvCommandHelper.withSessionConf(spark, Map(Missing -> "true")) {
+        shapes.foreach { case (name, query) => View(name, "INCREMENTAL STRICT", query).create() }
+      }
+      shapes.foreach { case (name, _) =>
+        val saved = meta(name)
+        CdfWatermarkCatalog.removeForView(spark, name)
+        refreshMv(name)
+        mvDataVersion(name) shouldBe saved.lastVersion
+        if (name != "lfr_map_calendar")
+          CdfWatermarkCatalog.get(spark, name, saved.sourceTables.head) shouldBe
+            Some(DeltaTableVersion.requireLatest(spark, src))
+      }
+      sql(s"INSERT INTO $src VALUES (DATE '2001-01-02', map('j',5,'k',4), named_struct('m', map('j',2,'k',7)))")
+      shapes.foreach { case (name, _) => refreshMv(name) }
+      Seq("lfr_map_log", "lfr_map_cdf").foreach(assertMvCorrect(_, s"SELECT s.m['k'] AS v FROM $src"))
+      assertMvCorrect("lfr_map_calendar", s"SELECT d, m FROM $src", Set("m"))
+    }
+  }
 }

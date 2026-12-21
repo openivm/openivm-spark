@@ -1,8 +1,8 @@
 package org.openivm.spark.common
 
 import org.apache.spark.sql.{Column, DataFrame}
-import org.apache.spark.sql.functions.{col, struct, transform, udf, when}
-import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, StructType}
+import org.apache.spark.sql.functions.{col, map_entries, sort_array, struct, transform, udf, when}
+import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, MapType, StructType}
 
 /** Spark groups the signs of zero and all NaN payloads together. Keep raw bits until a
   * downstream projection can observe the original value, including inside arrays and structs.
@@ -39,6 +39,39 @@ private[spark] object FloatingPointBits {
       val difference = project(left, encode = true).exceptAll(project(right, encode = true))
       project(difference, encode = false)
     }
+  }
+
+  /** Rows that a set operation compares exactly as the originals. Spark rejects maps at any depth,
+    * so each map becomes its entries ordered by encoded key: NULL and empty maps stay distinct.
+    */
+  def comparable(rows: DataFrame): DataFrame =
+    rows.select(rows.schema.fields.toIndexedSeq.map { field =>
+      val value = col(s"`${field.name.replace("`", "``")}`")
+      if (needsKey(field.dataType)) key(value, field.dataType).as(field.name) else value
+    }: _*)
+
+  private def needsKey(dataType: DataType): Boolean = dataType match {
+    case DoubleType | FloatType | _: MapType => true
+    case ArrayType(element, _)               => needsKey(element)
+    case schema: StructType                  => schema.fields.exists(f => needsKey(f.dataType))
+    case _                                   => false
+  }
+
+  private def key(value: Column, original: DataType): Column = original match {
+    case DoubleType => doubleBits(value)
+    case FloatType  => floatBits(value)
+    case MapType(k, v, _) =>
+      sort_array(
+        transform(
+          map_entries(value),
+          entry => struct(key(entry.getField("key"), k).as("key"), key(entry.getField("value"), v).as("value"))
+        )
+      )
+    case ArrayType(element, _) if needsKey(element) => transform(value, item => key(item, element))
+    case schema: StructType if needsKey(schema) =>
+      val children = schema.fields.toIndexedSeq.map(f => key(value.getField(f.name), f.dataType).as(f.name))
+      when(value.isNotNull, struct(children: _*))
+    case _ => value
   }
 
   private def containsFloat(dataType: DataType): Boolean = dataType match {

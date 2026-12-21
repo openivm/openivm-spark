@@ -270,7 +270,14 @@ private[commands] object DeltaInputs {
     }.toMap
   }
 
-  private def point(view: String, source: Source, node: JsonNode, rule: Rule, winner: Option[String]): Point = {
+  private def point(
+      view: String,
+      source: Source,
+      node: JsonNode,
+      rule: Rule,
+      winner: Option[String],
+      provenExact: Boolean
+  ): Point = {
     require(
       node.path("name").asText == source.name && node.path("path").asText == source.dataPath &&
         node.path("table_id").asText == source.tableId && node.path("version").isIntegralNumber &&
@@ -299,8 +306,9 @@ private[commands] object DeltaInputs {
     else if (raw) {
       // CREATE and reset snapshots never crossed DeltaCDFRelation. Skipped commits do not
       // append to a retained chain, so the head (not the source cursor) proves a pure seed.
+      // An exact input keeps no rows; its caller compares the target with the pinned cut.
       require(
-        state.fold(source.version)(_.version) == result.baseline,
+        state.fold(source.version)(_.version) == result.baseline || (provenExact && !policy.skip),
         "Unverified latest-distinct CDF history; cannot mix decoded and byte-exact input"
       )
     }
@@ -320,7 +328,8 @@ private[commands] object DeltaInputs {
       query: LogicalPlan,
       cut: Captured,
       nodes: Seq[JsonNode],
-      winner: Option[String]
+      winner: Option[String],
+      provenExact: Boolean = false
   ): Seq[Point] = {
     val byName = nodes.map(n => n.get("name").asText() -> n).toMap
     val rules  = rulesFor(query, nodes)
@@ -328,8 +337,18 @@ private[commands] object DeltaInputs {
       nodes.size == byName.size && byName.keySet == cut.versions.keySet && cut.sources.forall(_.tracked),
       "Delta input vector does not cover the defining query"
     )
-    cut.sources.map(source => point(view, source, byName(source.name), rules(source.name), winner))
+    cut.sources.map(source => point(view, source, byName(source.name), rules(source.name), winner, provenExact))
   }
+
+  /** Whether an older engine advanced an exact latest-distinct CDF cursor past its snapshot
+    * baseline without marking it, e.g. across source maintenance or a whole-source reset.
+    */
+  def unmarkedExact(encoded: String, winner: Option[String]): Boolean =
+    json.readTree(encoded).get("sources").elements().asScala.exists { node =>
+      winner.contains(node.path("name").asText()) && node.path("change_feed_mode").asText() == "cdf" &&
+      !node.path("skip_change_commits").asBoolean(true) && !node.has(WinnerDecoder) &&
+      node.path("version").asLong(-1L) != node.path("baseline_version").asLong(-1L)
+    }
 
   def replay(
       spark: SparkSession,
@@ -400,8 +419,10 @@ private[commands] object DeltaInputs {
       encoded: String,
       digest: String,
       winner: Option[String] = None,
-      proveRetained: Boolean = false
-  ): Captured = validateRecorded(spark, view, query, captured, encoded, digest, winner, proveRetained)()
+      proveRetained: Boolean = false,
+      provenExact: Boolean = false
+  ): Captured =
+    validateRecorded(spark, view, query, captured, encoded, digest, winner, proveRetained, provenExact)()
 
   // Validate the vector eagerly. Only a committed cut owns the retained segments it references.
   def validateRecorded(
@@ -412,7 +433,8 @@ private[commands] object DeltaInputs {
       encoded: String,
       digest: String,
       winner: Option[String],
-      proveRetained: Boolean
+      proveRetained: Boolean,
+      provenExact: Boolean = false
   ): () => Captured = {
     val state = json.readTree(encoded)
     if (winner.nonEmpty) require(!state.has("cdf_text_decoder"), "Incompatible latest-distinct CDF decoder")
@@ -424,7 +446,7 @@ private[commands] object DeltaInputs {
       CdfChangeBatch(source.name, version, source.version)
     }
     val cut    = captured.before(intervals)
-    val points = vector(view, query, cut, entries, winner)
+    val points = vector(view, query, cut, entries, winner, provenExact)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
     () => cut.withInputs(points.flatMap(_.retained(spark, view, proveRetained)).toMap)
   }
@@ -454,7 +476,8 @@ private[commands] object DeltaInputs {
       captured: Captured,
       previousClock: Option[Long],
       winner: Option[String] = None,
-      checkWinner: Option[Captured => Unit] = None
+      checkWinner: Option[Captured => Unit] = None,
+      provenExact: Boolean = false
   ): Cut = {
     val view     = MvCommandHelper.metaName(meta.name)
     val state    = json.readTree(meta.properties(Property))
@@ -471,7 +494,7 @@ private[commands] object DeltaInputs {
       if (start == source.version) None else Some(CdfChangeBatch(source.name, start, source.version))
     }
     val prior     = captured.before(intervals)
-    val points    = vector(view, analyzed, prior, entries, winner)
+    val points    = vector(view, analyzed, prior, entries, winner, provenExact)
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
     val logs = captured.sources.map { s =>
@@ -533,9 +556,10 @@ private[commands] object DeltaInputs {
         case _ => None
       }
     }.toMap
+    // The check follows the result, not the reader: binary input can still project text.
     for {
       check <- checkWinner
-      name  <- winner if overwrite || feeds.contains(name)
+      name  <- captured.sources.map(_.name) if overwrite || feeds.contains(name)
     } {
       val proposed = additions.get(name).fold(captured) { case (restart, rows, _) =>
         val projection = restart.rule.projection.get

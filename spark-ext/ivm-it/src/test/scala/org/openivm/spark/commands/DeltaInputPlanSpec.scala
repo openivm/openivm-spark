@@ -279,4 +279,23 @@ class DeltaInputPlanSpec extends IvmParitySpecBase("delta-scope") with CdfMode {
     expected.exceptAll(retained).count() shouldBe 0L
     assertMvCorrect("dip_regions", "SELECT 1 AS id")
   }
+
+  it("approves a direct view beside an unrelated view named like its backing table") {
+    val src = "dip_twin_src"
+    spark.sql(s"CREATE TABLE $src (id INT) USING DELTA")
+    sql(s"INSERT INTO $src VALUES (1)")
+    def create(name: String, columns: String) =
+      s"CREATE MATERIALIZED VIEW $name REFRESH POLICY INCREMENTAL STRICT AS SELECT $columns FROM $src $options"
+    val sibling = create("dip_twin__ivm_data", "id")
+    authorized(sibling)(spark.sql(sibling).collect())
+    inspect(create("dip_twin", "id + 1 AS id")).get("owner").asText() shouldBe "dip_twin"
+    val twin = create("dip_twin", "id")
+    authorized(twin)(spark.sql(twin).collect())
+    sql(s"INSERT INTO $src VALUES (2)")
+    Seq("dip_twin", "dip_twin__ivm_data").foreach { name =>
+      val refresh = s"REFRESH MATERIALIZED VIEW $name"
+      authorized(refresh)(spark.sql(refresh).collect())
+      assertMvCorrect(name, s"SELECT id FROM $src")
+    }
+  }
 }

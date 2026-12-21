@@ -48,7 +48,10 @@ private[commands] object ClockedCdf {
       insertOnly: Boolean,
       writeSlice: SliceWriter,
       keyPredicate: DataFrame => Option[String] = _ => None,
-      profile: RefreshProfile = RefreshProfile.NoOp
+      profile: RefreshProfile = RefreshProfile.NoOp,
+      // An incremental consumer may read this target's change feed. The plan checks the
+      // previous and proposed result before the caller starts any target write.
+      checkOutput: Boolean = false
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
@@ -147,11 +150,8 @@ private[commands] object ClockedCdf {
   def requireComplete(actual: DataFrame, expected: DataFrame): Unit = {
     def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
     require(columns(actual) == columns(expected), "Cannot verify a changed clocked baseline schema")
-    val difference = FloatingPointBits
-      .exceptAll(actual, expected)
-      .union(FloatingPointBits.exceptAll(expected, actual))
-      .select()
-      .limit(1)
+    val (left, right) = (FloatingPointBits.comparable(actual), FloatingPointBits.comparable(expected))
+    val difference    = left.exceptAll(right).union(right.exceptAll(left)).select().limit(1)
     require(
       difference.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
       "Cannot prove a clocked baseline from cached rows"
@@ -233,7 +233,8 @@ private[commands] object ClockedCdf {
         insertOnly: => Boolean,
         writeSlice: (MvMetadata, KeySlice) => Boolean = (_, _) => false,
         locked: Map[String, CdfChangePropagation.ResolvedSource] = Map.empty,
-        keyPredicate: DataFrame => Option[String] = _ => None
+        keyPredicate: DataFrame => Option[String] = _ => None,
+        checkOutput: => Boolean = false
     ): Option[Result] = {
       val last    = previous(meta.properties)
       val pinned  = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, plan.frozen, locked)
@@ -308,7 +309,8 @@ private[commands] object ClockedCdf {
           batch => readChanges(spark, inputs(batch.baseTable), batch, locked, plan.byteExactOrder),
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
-          keyPredicate
+          keyPredicate,
+          checkOutput = checkOutput
         ),
         head
       )
