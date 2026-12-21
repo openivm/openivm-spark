@@ -70,15 +70,23 @@ private[commands] object FullSourceSnapshot {
       spark: SparkSession,
       ignoreBinaryOutputStyle: Boolean = false,
       ignorePartitionSizing: Boolean = false
+  ): String =
+    settingsDigest(spark.version, SqlSettingsDigestInput(spark), ignoreBinaryOutputStyle, ignorePartitionSizing)
+
+  def settingsDigest(
+      version: String,
+      input: Map[String, String],
+      ignoreBinaryOutputStyle: Boolean,
+      ignorePartitionSizing: Boolean
   ): String = {
-    val sql = SqlSettingsDigestInput(spark).toVector
+    val sql = input.toVector
       .filter { case (key, _) =>
         key.startsWith("spark.sql.") && !tuningPrefixes.exists(key.startsWith) &&
         (!ignoreBinaryOutputStyle || key != BinaryOutputStyleKey) && (!ignorePartitionSizing || !partitionSizing(key))
       }
       .sortBy(_._1)
     val encoded = json.writeValueAsBytes(sql.map { case (key, value) => Array(key, value) }.toArray)
-    spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
+    version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
   }
 
   // The Spark SQL CLI lazily sets this display knob, but CSV/XML expressions can use it to produce rows.

@@ -489,6 +489,21 @@ object StreamingTableDefinition {
   private[streaming] def semanticallyEquivalent(left: String, right: String): Boolean =
     normalizeSemanticJson(left) == normalizeSemanticJson(right)
 
+  private[streaming] def inputOrder(semanticJson: String): Option[String] = {
+    val semantic = Mapper.readTree(normalizeSemanticJson(semanticJson))
+    val ordered = semantic
+      .path("sources")
+      .elements()
+      .asScala
+      .collect {
+        case source: ObjectNode if source.path("streaming").asBoolean() =>
+          source.remove("schema") // Unread additive columns do not move a checkpoint slot.
+          source.toString
+      }
+      .toVector
+    if (ordered.size < 2) None else Some(sha256((semantic.path("declarationPlan").toString +: ordered).mkString("\n")))
+  }
+
   private[streaming] def rebuildDecision(
       previousFingerprint: String,
       previousSemanticJson: String,

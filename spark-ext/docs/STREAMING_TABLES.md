@@ -346,6 +346,9 @@ ID, streaming-table ID and definition fingerprint. For an external `LOCATION`,
 DROP first renames the verified data into a private sibling directory before
 recursive deletion. A retry never treats a replacement at the old location as
 leftover data. An absent table alone is not evidence of a completed DROP.
+When only marker retirement remains, so the binding, checkpoint and data are
+already gone, `CREATE` of the same name finishes that DROP through the same
+retry first. Otherwise `CREATE` refuses until the DROP is retried.
 
 If a rebuild fails while moving a checkpoint, retry the exact replacement
 `CREATE` with `onQueryChange='rebuild'`. DROP checks live archive events across
@@ -390,6 +393,29 @@ durable. An [empty replay repair](#expired-committed-batch-replay) can advance
 both Spark logs without a sink write. If the writer identity or progress cannot
 be reconciled, restore a matching pair before retrying. OpenIVM does not reset
 the stream or reconstruct a lost offset.
+
+A retained epoch from an older query is not enough if the target also records
+another streaming writer. OpenIVM refuses conflicting writer IDs and missing
+source positions before persisting a changed definition on restart. For multiple
+streaming inputs, OpenIVM keeps one rolling receipt under
+`_openivm/idle-sources-v1` in the checkpoint. Before Delta writes, it binds the
+start and end positions to the query, ordered inputs and target generation.
+The receipt stops advancing once all inputs have reported an offset. It lets
+an idle branch start after Spark purges older offsets. Contradictory retained
+positions still prevent a restart. Without a receipt, a write that depends
+on an absent start needs complete native offset history. A source-local file
+number is not proof.
+
+An older stateless stream can resume after cleanup if every streaming input
+now has an end offset and Delta has already committed that exact writer epoch.
+The number of offset slots must match the analyzed streaming inputs before
+OpenIVM records either receipt or hands a multi-input batch to Delta.
+Static lookups and repeated references to a CTE do not add offset slots.
+A lookup can aggregate static rows, but a streaming aggregate or a join
+between two streams needs state and cannot use this exception.
+Spark discards the replay or Delta skips the duplicate epoch. This exception
+does not reconstruct the missing start or write an idle receipt. An unwritten
+batch, missing end position or stateful replay still requires the original proof.
 
 A column added upstream that the declaration cannot read does not change the
 definition. When every previously recorded source column is unchanged, the
@@ -444,19 +470,48 @@ verify the source registrations before retrying the cascade.
 
 With [state synchronization](STATE_SYNCHRONIZATION.md), new streaming and
 materialized parents keep a generation marker and one marker per managed
-streaming child under `_openivm-streaming-children-v1` in the parent's Delta
-directory. Keep these files with the table, outside the local state tree.
-Before a destructive cascade, OpenIVM checks each visited parent's markers
-against the recovered graph. A valid but older snapshot can omit a child
-entirely, even when the parent record is intact.
+streaming-table or materialized-view child under
+`_openivm-streaming-children-v1` in the parent's Delta directory. Child markers
+bind the child's catalog identity, table identity and Delta generation. Keep
+these files with the table, outside the local state tree. Before a destructive
+cascade, OpenIVM checks each visited parent's markers against the recovered
+graph. A valid but older snapshot can omit a child entirely, even when the
+parent record is intact. Reset journals retain exact parent-generation bindings
+for materialized descendants so recovery can retire only the completed child
+generation; a missing or mismatched catalog entry fails closed rather than
+being inferred from a reused name.
+
+MV creation records the analyzed parents by qualified Delta path, Delta ID
+and managed generation, including aliases, even without state synchronization.
+For older local records, an existing qualified source takes precedence over
+a same-named object in the current database. If an unowned Delta table has
+replaced a local MV, cleanup follows the original MV's dependents without
+removing the replacement or its data.
+
+With synchronization, an interrupted initial load can initialize its owner
+marker only when the nonce committed by that load matches its pending CREATE
+receipt. Before registration, OpenIVM seals the receipt to the Delta ID,
+declaration, effective MV identity and parent generations. After a lost
+catalog publication, retry the exact declaration. A sealed receipt cannot
+recreate a missing owner.
+Redefining an MV from or to a query with managed parents requires explicit
+DROP and CREATE; a policy-only change does not replace the generation.
+
+First CREATE publishes the checkpoint manifest before starting Spark. If
+native offsets exist without `definition-v1.json`, restore the original
+manifest before retrying. A new declaration cannot claim those offsets,
+even when the original stream produced no rows.
 
 For a synchronized streaming table, first CREATE stages its definition as
 `_openivm-pending-definition-v1.json` in the new target before binding the
-Delta ID. A retry must match that exact declaration and physical generation.
-The owner marker precedes binding; a bound retry requires the original marker.
-Publishing the checkpoint manifest consumes the pending file. If creation
-stops before staging, or the evidence is missing or inconsistent, verify the
-original target and recover manually. An empty table is not proof of ownership.
+Delta ID. A retry must match the declaration, source identities, lookup set and
+physical generation. If a static lookup advances after the failed attempt, the
+retry preserves the original staged lookup version instead of silently
+changing the initial snapshot. The owner marker precedes binding; a bound retry
+requires the original marker. Publishing the checkpoint manifest consumes the
+pending file. If creation stops before staging, or the evidence is missing or
+inconsistent, verify the original target and recover manually. An empty table
+is not proof of ownership.
 
 Before a streaming DROP or a materialized DROP with streaming dependents,
 OpenIVM synchronously publishes the dependency graph. It removes each
@@ -473,7 +528,13 @@ restore, an unqualified root whose registration is gone requires that exact
 witness in the requested catalog and namespace, with both binding and data
 absent. For qualified sources sharing a short name, a snapshot or version pin
 with one consistent path and Delta ID can rule out an unrelated parent. Neither
-replaces the actual edge's archive proof. A shared descendant needs one
+replaces the actual edge's archive proof. An MV's recorded managed-parent
+generation proves its edge only when its path, Delta ID and streaming-table ID
+all match. An MV dependency bound to a different generation rules that source
+out. An MV created before those records may follow its qualified source only
+when that live registration and table predate it and no replacement is pending.
+Children of a local replacement at a materialized parent's location still bind
+the managed generation, and the replacement table is kept. A shared descendant needs one
 archive proving every planned parent generation. If an earlier DROP recorded
 only part of a diamond, finish that narrower DROP first.
 A receipt-less v1 event in a live checkpoint must match the target generation,
@@ -481,10 +542,26 @@ action and root. Nested v1 cascades may name that same root instead of the
 immediate parent as the cause. Unexplained markers still prevent the cascade.
 
 If the graph is incomplete, restore a current snapshot or resubmit the
-missing declarations in source order before retrying. Resuming a legacy
-generation cannot prove that all its children are known. Without a generation
-marker, synchronized deployments refuse automatic destructive cleanup; verify
-the dependents and perform a controlled migration instead.
+missing declarations in source order before retrying. A failed child-marker
+retirement keeps its dependency record. OpenIVM records the last authorized
+deletion for each target in `_openivm-streaming-reset-index` under the
+warehouse. Keep this directory with the warehouse. Retry DROP (use `IF
+EXISTS` for a streaming table) or resubmit the exact interrupted rebuild.
+Recovery requires the matching generation and parent bindings, absent data
+and no replacement registration. A missing registration alone never
+authorizes deletion. A replacement that completes a reset publishes its
+catalog synchronously before clearing the journal, even with asynchronous
+backups enabled. Reusing a dropped streaming name also publishes the
+retirement synchronously before staging the new generation. A restored
+subtree with missing data needs separate retirement proof for every node.
+Once a shared child is retired, replay no longer requires its surviving
+co-parent to retain the old generation's witness.
+
+An unchanged legacy streaming declaration can resume with its original
+registered edges. This does not certify new edges or prove that all its
+children are known. Without a generation marker,
+synchronized deployments refuse automatic destructive cleanup; verify the
+dependents and perform a controlled migration instead.
 
 The cascade does not recreate descendants. After an upstream streaming rebuild,
 an orchestrator must resubmit all dropped streaming-table and materialized-view
@@ -528,6 +605,12 @@ rows and source positions are unchanged. Normal incremental ingestion resumes.
 This does not extend source retention or recover unread data. A successful repair
 logs a WARN and emits the `streaming_committed_replay_repaired` insight event
 with the committed/replay batch IDs and per-source version ranges.
+
+Before the next batch can purge the original records, OpenIVM saves a single
+receipt under `_openivm/committed-replay-v1` in the checkpoint. It binds the
+verified copy to the target generation, writer, epoch, offsets and commit.
+If Spark retains only the copy and a pending batch, that receipt must still
+match. Missing proof or contradictory surviving records stop the retry.
 
 The repair requires matching Delta source identities/counts, both adjacent offset
 records, a matching latest commit, no initial-snapshot offsets, an explicitly
