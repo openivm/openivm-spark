@@ -522,6 +522,14 @@ MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 AGGREGATE_GROUP or SIMPLE_PROJECTION path (`JoinsSpec`). MV-over-MV chains are
 supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
 
+Adding signed changes to a stored floating-point sum can give a different
+result from summing the rows, even without deletes. `AGGREGATE_GROUP` and
+`SIMPLE_AGGREGATE` views therefore recompute `SUM` and `AVG` over `FLOAT` or
+`DOUBLE` from the source for every group a refresh changes. Such a refresh
+reads the source again, joined to the changed groups, and rewrites their rows
+a second time; insert-only batches take the same path. Integer and `DECIMAL`
+sums keep the additive update.
+
 A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
 separately, so each stored copy keeps the sign of its source value.
 

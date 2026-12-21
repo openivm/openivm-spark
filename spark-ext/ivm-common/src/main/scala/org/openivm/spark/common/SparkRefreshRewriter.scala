@@ -388,6 +388,32 @@ object SparkRefreshRewriter {
       .replace(RunningWindowSuffixMarker, "")
       .trim
 
+  /** OpenIVM recomputes a floating-point SUM or AVG group from its source only after the
+    * group becomes NaN or infinite. Adding signed changes in another order also changes
+    * finite sums, so the repair must cover every group the refresh changed. Returns the
+    * repair-rows view with that scope, or None for any other statement.
+    */
+  private[spark] def repairChangedFloatingGroups(sql: String): Option[String] = {
+    if (!sql.startsWith("CREATE OR REPLACE TEMP VIEW openivm_repair_rows_")) return None
+    val cte = "WITH openivm_repair_scope AS "
+    val at  = sql.indexOf(cte)
+    if (at < 0 || !sql.startsWith("(", at + cte.length)) return None
+    val open  = at + cte.length
+    val close = findMatchingCloseParen(sql, open)
+    val where = sql.indexOf(" openivm_bad WHERE ", open)
+    if (close < 0 || where < 0 || where > close) return None
+    val start  = where + " openivm_bad WHERE ".length
+    val exists = sql.indexOf(" AND EXISTS (SELECT 1 FROM ", start)
+    if (exists < 0 || exists > close) return None
+    val ident = "(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"
+    val nonFinite = sql
+      .substring(start, exists)
+      .replaceAll(s"isnan\\(openivm_bad\\.$ident\\)", "")
+      .replaceAll(s"abs\\(openivm_bad\\.$ident\\)\\s*=\\s*CAST\\('Infinity' AS DOUBLE\\)", "")
+    if (sql.substring(start, exists).trim.isEmpty || nonFinite.replaceAll("\\bOR\\b|[()\\s]", "").nonEmpty) None
+    else Some(sql.substring(0, start) + "true" + sql.substring(exists))
+  }
+
   private[spark] def injectSelectiveBroadcastHints(
       sql: String,
       tables: Seq[SelectiveBroadcastTable]

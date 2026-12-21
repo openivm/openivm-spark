@@ -26,7 +26,7 @@ import org.apache.spark.sql.catalyst.expressions.{
   RowOrdering,
   SubqueryExpression
 }
-import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Average, Sum}
 import org.apache.spark.sql.catalyst.expressions.WindowExpression
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.logical.{
@@ -8071,6 +8071,7 @@ case class RefreshMaterializedViewCommand(
 
       // Row-local UNION ALL branches preserve inserts from each input.
       // Appends to one side of an outer join can retract NULL-padded input rows.
+      // The insert-only program omits the source repair that keeps floating-point sums exact.
       lazy val insertOnlyAggregateShapeCandidate: Boolean =
         (!propagation.requiresDmlInterception || provenTerminal || appendPublicAggregate) &&
           meta.refreshType == RefreshTypeCode.AggregateGroup &&
@@ -8081,7 +8082,8 @@ case class RefreshMaterializedViewCommand(
               wrapperResets.isEmpty && cdfChangeBatches
                 .forall(b => b.hasBaseline && cdfBatchVerdicts.get(b.baseTable).contains(BatchVerdict.InsertOnly)) &&
               AppendOnlyProjection.hasUnionAll(meta.querySql) &&
-              Try(AppendOnlyProjection.appendAggregate(originalAnalyzed)).getOrElse(false)))
+              Try(AppendOnlyProjection.appendAggregate(originalAnalyzed)).getOrElse(false))) &&
+          !floatingSums(originalAnalyzed)
 
       // Commit metrics classify most insert-only MERGEs without reading CDF.
       // For an otherwise eligible aggregate, retain a bounded fallback
@@ -10686,7 +10688,7 @@ case class RefreshMaterializedViewCommand(
             meta.refreshType == RefreshTypeCode.AggregateHaving
           )
           var literalPruneApplied = false
-          val rewrittenLiteral =
+          val rewrittenPruned =
             if (FeatureGate.regularNtermLiteralPruneEnabled(spark)) {
               val pruning  = rewrittenBase.statements.map(SparkRefreshRewriter.planRegularNtermPruning)
               val requests = pruning.flatMap(_.requests).distinct
@@ -10700,6 +10702,16 @@ case class RefreshMaterializedViewCommand(
                 rewrittenBase.copy(statements = pruning.map(_.withLiteralKeys(literals)))
               } else rewrittenBase
             } else rewrittenBase
+          // Recompute every changed group of a floating-point SUM or AVG from its source,
+          // not only the NaN and infinite ones. Each such refresh rereads those groups' rows.
+          val floatingRepair        = rewrittenPruned.statements.map(SparkRefreshRewriter.repairChangedFloatingGroups)
+          val floatingRepairApplied = floatingRepair.exists(_.isDefined)
+          val rewrittenLiteral =
+            if (!floatingRepairApplied) rewrittenPruned
+            else
+              rewrittenPruned.copy(statements = rewrittenPruned.statements.zip(floatingRepair).map {
+                case (statement, repair) => repair.getOrElse(statement)
+              })
           lazy val groupedWindowRefresh =
             if (
               FeatureGate.groupedWindowStateEnabled(spark) && meta.refreshType == RefreshTypeCode.WindowPartition &&
@@ -10847,6 +10859,8 @@ case class RefreshMaterializedViewCommand(
                     lineage.outputs.lift(index).map { source =>
                       val pipeline = source.additionalRewriteRules.map(rule => s"${rule.name}@${rule.version}") ++
                         (if (literalPruneApplied) Seq("regular-nterm-literal-prune@1") else Seq.empty) ++
+                        (if (floatingRepair.lift(index).exists(_.isDefined)) Seq("floating-sum-repair-scope@1")
+                         else Seq.empty) ++
                         Seq(dispatchRule) ++ extraRules
                       s";compiler_program_digest=${lineage.compilerProgramDigest};" +
                         s"compiler_program_digest_kind=${lineage.compilerProgramDigestKind};" +
@@ -16054,6 +16068,14 @@ case class RefreshMaterializedViewCommand(
     refreshType == RefreshTypeCode.AggregateGroup ||
       refreshType == RefreshTypeCode.AggregateHaving ||
       refreshType == RefreshTypeCode.DistinctIncremental
+
+  /** SUM and AVG over FLOAT or DOUBLE add values in an order the definition does not fix. */
+  private def floatingSums(plan: LogicalPlan): Boolean =
+    plan.exists(_.expressions.exists(_.exists {
+      case s: Sum     => s.child.dataType == DoubleType || s.child.dataType == FloatType
+      case a: Average => a.child.dataType == DoubleType || a.child.dataType == FloatType
+      case _          => false
+    }))
 
   /** Resolve the column that tracks group cardinality for an incremental
     * aggregate refresh:
