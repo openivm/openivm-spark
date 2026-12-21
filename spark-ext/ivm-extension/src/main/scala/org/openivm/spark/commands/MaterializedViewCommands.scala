@@ -48,7 +48,7 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.{DeltaLog, RowId, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -1097,33 +1097,94 @@ private[commands] object MvStateLag {
     if (lagging) Some(MvStateLag(live)) else None
   }
 
-  // The lag check precedes source collection and tolerates rollbacks. A new receipt needs a
-  // stricter proof for its exact target cut, without reading files that OPTIMIZE retired.
-  def maintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] = {
-    val head = DeltaTableVersion.requireSnapshot(spark, meta.location)
-    val id   = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
+  // The lag check precedes source collection and tolerates rollbacks. Rebinding a target
+  // read or receipt needs a stricter proof, without reading files that OPTIMIZE retired.
+  def maintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] =
+    checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), projection = false)
+
+  private def checkedVersion(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      head: Snapshot,
+      projection: Boolean
+  ): Option[Long] = {
+    val id = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
     require(id.forall(_ == head.metadata.id), s"Materialized view $name changed Delta identity")
     if (head.version == meta.lastVersion) None
     else {
       require(
-        meta.lastVersion >= 0L && head.version > meta.lastVersion && id.exists(_.nonEmpty),
+        meta.lastVersion >= 0L && head.version > meta.lastVersion && (id.exists(_.nonEmpty) || projection),
         s"Missing target baseline for $name"
       )
       val log  = head.deltaLog
       val base = log.getSnapshotAt(meta.lastVersion)
+      def maintainedFrom(start: Long): Boolean = {
+        val snapshot =
+          if (projection && start < head.version && RowId.isSupported(head.protocol))
+            Some(if (start == meta.lastVersion) base else log.getSnapshotAt(start))
+          else None
+        DeltaInputRefresh.provesTargetInterval(log, start, head.version, None, snapshot)
+      }
+      lazy val maintained = maintainedFrom(meta.lastVersion)
+      // A rollback can leave a newer commit than the restored catalog. It permits
+      // the original read, never a rebind or a maintenance-only publication.
+      def rolledBack: Boolean =
+        DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, head.version).exists { restored =>
+          restored > meta.lastVersion && maintainedFrom(restored)
+        }
       require(
         base.version == meta.lastVersion && base.metadata == head.metadata && base.protocol == head.protocol &&
-          DeltaInputRefresh.provesTargetInterval(log, meta.lastVersion, head.version, None),
+          (maintained || (projection && rolledBack)),
         s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
       )
       val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
       val confirmed = log.update()
       require(
-        owner.owned && owner.dataTableId == id && confirmed.version == head.version &&
+        owner.owned && owner.dataTableId.contains(head.metadata.id) && confirmed.version == head.version &&
           confirmed.metadata.id == head.metadata.id,
         s"Target changed for $name"
       )
-      Some(head.version)
+      if (maintained && id.nonEmpty) Some(head.version) else None
+    }
+  }
+
+  // A rollback or a legacy ordinary refresh may read the old pin, but the
+  // output proof must start at the actual verified head, not that older pin.
+  final class ProjectionTarget(spark: SparkSession, name: TableIdentifier, meta: MvMetadata) {
+    private val head     = DeltaTableVersion.requireSnapshot(spark, meta.location)
+    val readVersion      = checkedVersion(spark, name, meta, head, projection = true).getOrElse(meta.lastVersion)
+    private var verified = head
+
+    private def prove(expected: Option[String]): Snapshot = {
+      val after = head.deltaLog.update()
+      require(
+        after.metadata == head.metadata && after.protocol == head.protocol &&
+          DeltaInputRefresh
+            .provesTargetInterval(head.deltaLog, verified.version, after.version, expected, Some(verified)),
+        s"Unproven projection output for $name from ${verified.version} to ${after.version}"
+      )
+      after
+    }
+
+    // Split DELETE/INSERT programs need distinct transactions. Reusing a
+    // marker would cause Delta to silently suppress the second statement.
+    def write(body: => Unit): Unit = {
+      val appId = s"openivm.projection.${UUID.randomUUID()}"
+      DeltaInputRefresh.withTransaction(spark, appId)(body)
+      verified = prove(Some(appId))
+    }
+
+    def publication(): Snapshot = {
+      val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
+      val after     = prove(None)
+      val confirmed = head.deltaLog.update()
+      require(
+        owner.owned && owner.dataTableId.contains(head.metadata.id) &&
+          confirmed.version == after.version && confirmed.metadata.id == head.metadata.id,
+        s"Unproven projection target for $name"
+      )
+      after
     }
   }
 }
@@ -7356,6 +7417,7 @@ case class RefreshMaterializedViewCommand(
       var calendarSet              = Option.empty[RollingSetAppend.Plan]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
+      var projectionOutput         = Option.empty[MvStateLag.ProjectionTarget]
 
       def finalizeRefresh(): Unit = {
         // A partial refresh can leave rows from both sessions. Only a captured
@@ -7372,6 +7434,7 @@ case class RefreshMaterializedViewCommand(
         // Mark the point past which publication may leak durable cascade/marker
         // state: a failure from here on keeps the write-ahead guard set, since an
         // in-process advance rollback can no longer prove a clean revert.
+        val verifiedProjection = projectionOutput.map(_.publication())
         preparedSourceAdvance.foreach(_.markFinalizeStarted())
         profile.timeObservedStep("finalize_consume_frozen_sources") {
           consumeFrozenSourceDeltas()
@@ -7379,7 +7442,7 @@ case class RefreshMaterializedViewCommand(
         // The commit lookup already has the checksum. Never scan a table to report file counts.
         val dataVersion = profile
           .timeObservedStepWith("finalize_data_version", "") {
-            DeltaTableVersion.requireSnapshot(spark, cleanupMeta.location)
+            verifiedProjection.getOrElse(DeltaTableVersion.requireSnapshot(spark, cleanupMeta.location))
           } { snapshot =>
             snapshot.checksumOpt.fold("")(crc => s"target_files=${crc.numFiles};target_bytes=${crc.tableSizeBytes}")
           }
@@ -8762,6 +8825,16 @@ case class RefreshMaterializedViewCommand(
         }
       }
 
+      // Both projection writers count surviving copies in the pre-delete bag. Pin only
+      // that read, not the catalog or source cut. Inserts into a join can retract rows.
+      lazy val projectionTarget =
+        if (
+          canBindCdf && meta.refreshType == RefreshTypeCode.SimpleProjection && cdfChangeBatches.nonEmpty &&
+          (meta.queryHasJoin || !batchInsertOnly)
+        ) Some(new MvStateLag.ProjectionTarget(spark, name, meta))
+        else None
+      lazy val preApplyVersion = projectionTarget.fold(meta.lastVersion)(_.readVersion)
+
       // The CDF can contain retractions even when the projected bag only grows.
       lazy val changedInputs = cdfChangeBatches.map(batch => batch.baseTable -> batch).toMap
       // Reuse resolved schema inputs for analysis only. A direct Delta source
@@ -8822,12 +8895,14 @@ case class RefreshMaterializedViewCommand(
                   CompactCdfWrite.publishTerminal(next, meta, profile)
                 }
               case None =>
+                projectionOutput = projectionTarget
                 NetProjection.write(
                   NetProjection.consolidateChanges(signed.get, recordSmallGroup),
                   sqlIdent(name),
                   meta.location,
-                  meta.lastVersion,
-                  snapshot
+                  preApplyVersion,
+                  snapshot,
+                  projectionOutput
                 ) { (keys, size) =>
                   if (size > MaxHashedRepairKeys) None
                   else
@@ -10074,7 +10149,7 @@ case class RefreshMaterializedViewCommand(
                 sourceSnapshotPinnedPaths = MvCommandHelper.pinnedPathByShort(refreshBinding),
                 sourceSnapshotVersions = snapshotVersions,
                 sourceSnapshotAdvanceOldVersions = sourceSnapshotAdvanceOldVersions,
-                mvVersionBeforeRefresh = Some(meta.lastVersion),
+                mvVersionBeforeRefresh = Some(preApplyVersion),
                 sourceSnapshotRelations = snapshotRelations,
                 // Keep the signed old/new cascade recognizable so the CDF path can
                 // replace it with the target's single Delta commit.
@@ -10357,8 +10432,17 @@ case class RefreshMaterializedViewCommand(
                 fusedAggregateSources: Seq[Int] = Seq.empty,
                 sourceDispatchRule: String = "strip-execution-marker@1"
             ): Unit = {
-              executeSqlRowsAt(sql, stmtIdx, sourceIndex, fusedAggregateSources, sourceDispatchRule)
-              ()
+              def run(): Unit = {
+                executeSqlRowsAt(sql, stmtIdx, sourceIndex, fusedAggregateSources, sourceDispatchRule)
+                ()
+              }
+              // The projection program also creates a signed scratch table and
+              // a temporary net view. Neither is a target transaction.
+              projectionOutput match {
+                case Some(output) if SparkRefreshRewriter.isMergeStatement(sql) || sql.startsWith("INSERT INTO ") =>
+                  output.write(run())
+                case _ => run()
+              }
             }
             def executeSqlRowsAt(
                 plannedSql: String,
@@ -10694,7 +10778,7 @@ case class RefreshMaterializedViewCommand(
                 } yield {
                   val columns       = spark.table(sqlIdent(mergeTargetId)).columns.map(quoteCol).toSeq
                   val select        = columns.mkString(", ")
-                  val prior         = s"delta.${quoteCol(meta.location)} VERSION AS OF ${meta.lastVersion}"
+                  val prior         = s"delta.${quoteCol(meta.location)} VERSION AS OF $preApplyVersion"
                   val delta         = s"delta.${quoteCol(viewDeltaPath)}"
                   val probeViewName = s"openivm_left_join_probe_${UUID.randomUUID().toString.replace("-", "")}"
                   if (nested.exists(_._1.compactedLookups))
@@ -10911,6 +10995,7 @@ case class RefreshMaterializedViewCommand(
               }
               profile.appendStep("counted_distinct_writes", "", 0L)
             } else if (leftJoinRepair.isDefined) {
+              projectionOutput = projectionTarget
               val (stage, delete, insert, probe, atomic) = leftJoinRepair.get
               probe.foreach { case (name, keys) => keys.createOrReplaceTempView(name) }
               try
@@ -10998,6 +11083,7 @@ case class RefreshMaterializedViewCommand(
                 if (provenTerminal) cascadeProducedChanges = false
               }
             } else if (leadingProjectionDelta.isDefined) {
+              projectionOutput = projectionTarget
               // ── Scratch-CTAS fuse fast path ────────────────────────────────────
               //
               // openivm emits stmt[0] as `CREATE OR REPLACE TABLE delta.\`<path>\`

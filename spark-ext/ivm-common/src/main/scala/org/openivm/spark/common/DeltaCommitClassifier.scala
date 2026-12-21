@@ -69,19 +69,23 @@ object DeltaCommitClassifier {
     */
   def rowsUnchangedSince(spark: SparkSession, tableNameOrPath: String, version: Long): Boolean = {
     val deltaLog = deltaLogFor(spark, tableNameOrPath)
-    val latest   = deltaLog.update().version
-    if (latest <= version) latest == version
-    else {
-      val commits = deltaLog
-        .getChanges(version + 1L, failOnDataLoss = false)
-        .takeWhile(_._1 <= latest)
-        .map { case (commitVersion, actions) => commitVersion -> actions.toVector }
-        .toVector
-      commits.map(_._1) == (version + 1L to latest) && {
-        val restored = commits.lastIndexWhere { case (_, actions) => restoresTo(actions, version) }
-        commits.drop(restored + 1).forall { case (_, actions) => classifyCommit(actions) == Noop }
-      }
-    }
+    unchangedSuffixStart(deltaLog, version, deltaLog.update().version).isDefined
+  }
+
+  // The suffix starts at the recorded version or the last RESTORE back to it.
+  private[spark] def unchangedSuffixStart(deltaLog: DeltaLog, version: Long, latest: Long): Option[Long] = {
+    if (latest < version) return None
+    if (latest == version) return Some(version)
+    val commits = deltaLog
+      .getChanges(version + 1L, failOnDataLoss = false)
+      .takeWhile(_._1 <= latest)
+      .map { case (commitVersion, actions) => commitVersion -> actions.toVector }
+      .toVector
+    if (commits.map(_._1) != (version + 1L to latest)) return None
+    val restored = commits.lastIndexWhere { case (_, actions) => restoresTo(actions, version) }
+    if (commits.drop(restored + 1).forall { case (_, actions) => classifyCommit(actions) == Noop })
+      Some(if (restored < 0) version else commits(restored)._1)
+    else None
   }
 
   private def restoresTo(actions: Seq[Action], version: Long): Boolean =
