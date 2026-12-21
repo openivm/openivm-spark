@@ -6,6 +6,7 @@ import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDB,
   OpenIvmRocksDBBatchOps,
   OpenIvmRocksDBRegistry,
+  OpenIvmStateBarrier,
   OpenIvmStateSync,
   RocksDBCodec
 }
@@ -30,7 +31,12 @@ final case class StreamingDependencyTarget(
     definitionHash: String,
     formatVersion: Int,
     sources: Seq[StreamingDependencySource]
-)
+) {
+  private[openivm] def matchesName(spark: SparkSession, other: Seq[String]): Boolean = {
+    val resolve = spark.sessionState.conf.resolver
+    name.size == other.size && name.zip(other).forall { case (left, right) => resolve(left, right) }
+  }
+}
 
 /** Durable target registry and reverse dependency index for managed streaming tables. */
 object StreamingDependencyCatalog {
@@ -58,7 +64,9 @@ object StreamingDependencyCatalog {
     exists(spark) && {
       val db = open(spark)
       db.withSession {
-        readTarget(db, target.identity).contains(target) &&
+        readTarget(db, target.identity).exists(stored =>
+          stored.matchesName(spark, target.name) && stored.copy(name = target.name) == target
+        ) &&
         target.sources.forall(source => db.get(ChildrenCf, childKey(source.parentIdentity, target.identity)).isDefined)
       }
     }
@@ -69,7 +77,8 @@ object StreamingDependencyCatalog {
   private[openivm] def publish(
       spark: SparkSession,
       target: StreamingDependencyTarget,
-      afterPublish: () => Unit
+      afterPublish: () => Unit,
+      completingReset: Boolean = false
   ): Unit = {
     validateTarget(target)
     val db = open(spark)
@@ -103,7 +112,10 @@ object StreamingDependencyCatalog {
       }
     }
     // Capture needs the exclusive root barrier, so it must run after the RocksDB session closes.
-    OpenIvmStateSync.backupForCommand(spark, afterPublish)
+    if (completingReset) {
+      OpenIvmStateSync.backupNow(spark)
+      afterPublish()
+    } else OpenIvmStateSync.backupForCommand(spark, afterPublish)
   }
 
   def lookup(spark: SparkSession, identity: String): Option[StreamingDependencyTarget] =
@@ -139,8 +151,15 @@ object StreamingDependencyCatalog {
     }
   }
 
-  def remove(spark: SparkSession, childIdentity: String): Unit =
-    OpenIvmStateSync.prepareDropBackup(spark, removeLocal(spark, childIdentity).isDefined)()
+  def remove(spark: SparkSession, childIdentity: String): Unit = {
+    val (onRemoved, publish) = OpenIvmStateSync.prepareDropBackup(spark)
+    val removed = OpenIvmStateBarrier.withMutation(spark) {
+      val result = removeLocal(spark, childIdentity)
+      result.foreach(_ => onRemoved())
+      result
+    }
+    if (removed.isDefined) publish()
+  }
 
   /** Cascades publish once at the enclosing DROP or replacement CREATE, not once per descendant. */
   private[openivm] def removeLocal(

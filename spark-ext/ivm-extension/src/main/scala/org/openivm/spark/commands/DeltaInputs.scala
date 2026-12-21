@@ -303,12 +303,19 @@ private[commands] object DeltaInputs {
     Map(Property -> json.writeValueAsString(state))
   }
 
+  private def readCut(encoded: String): JsonNode = {
+    val state = json.readTree(encoded)
+    // Preview cuts could persist raw text that standard CDF negatives cannot retract.
+    require(!state.has("cdf_text_decoder"), "Incompatible Delta CDF text decoder; recreate the materialized view")
+    state
+  }
+
   def definition(properties: Map[String, String]): String =
-    json.readTree(properties(Property)).get("definition").asText()
+    readCut(properties(Property)).get("definition").asText()
 
   def currentScope(spark: SparkSession, meta: MvMetadata, query: LogicalPlan, cut: Captured): DeltaInputPlan.Scope = {
     requireLiveInputs(query)
-    val state = json.readTree(meta.properties(Property))
+    val state = readCut(meta.properties(Property))
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector)
     val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules)
     require(
@@ -327,7 +334,7 @@ private[commands] object DeltaInputs {
       encoded: String,
       digest: String
   ): Captured = {
-    val state    = json.readTree(encoded)
+    val state    = readCut(encoded)
     val entries  = state.get("sources").elements().asScala.toVector
     val versions = entries.map(n => n.get("name").asText() -> n.get("version").asLong()).toMap
     val intervals = captured.sources.map { source =>
@@ -357,10 +364,11 @@ private[commands] object DeltaInputs {
       meta: MvMetadata,
       analyzed: LogicalPlan,
       captured: Captured,
-      previousClock: Option[Long]
+      previousClock: Option[Long],
+      byteExactOwnerProbes: Boolean = false
   ): Cut = {
     val view     = MvCommandHelper.metaName(meta.name)
-    val state    = json.readTree(meta.properties(Property))
+    val state    = readCut(meta.properties(Property))
     val entries  = state.get("sources").elements().asScala.toVector
     val versions = meta.changeWatermarks.collect { case (s, ChangeWatermark.DeltaVersion(v)) => s -> v }
     require(versions.keySet == captured.versions.keySet, "Missing Delta input baseline")
@@ -415,8 +423,11 @@ private[commands] object DeltaInputs {
     val feeds = changes.collect {
       case (name, change) if change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip) =>
         val p = old(name)
+        // Only transient owner discovery uses the raw images. Payloads come from the pinned snapshot.
+        val raw = byteExactOwnerProbes && !p.rule.policy.skip && p.rule.policy.mode == "cdf" &&
+          WindowPartitionKeys.containsText(p.source.schema)
         name -> MvProjectionSource.project(
-          change.read(spark),
+          if (raw) change.read(spark, byteExact = true) else change.read(spark),
           p.source.schema,
           Seq("_change_type"),
           MvProjectionSource.outputNames(spark, name)

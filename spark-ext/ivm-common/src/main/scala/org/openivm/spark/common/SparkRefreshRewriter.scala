@@ -495,7 +495,8 @@ object SparkRefreshRewriter {
   private[spark] final case class LeftJoinRepairSource(
       body: String,
       lineage: Option[LeftJoinLineage],
-      affectedRelation: String
+      affectedRelation: String,
+      insertFrom: String => String
   ) {
     def scopedBy(baseKey: String, targetKey: String): Option[String] = {
       val relation = java.util.regex.Pattern.quote(affectedRelation)
@@ -701,16 +702,18 @@ object SparkRefreshRewriter {
       s"(?is)\\bFROM\\s+($qualified)\\s+openivm_lj_src\\s+INNER JOIN\\s+openivm_affected\\s+openivm_lj_aff\\s+ON\\s+" +
         s"openivm_lj_src\\.($identifier)\\s*<=>\\s*openivm_lj_aff\\.openivm_left_key\\b"
     ).r
+    def repair(key: Option[LeftJoinLineage]) = Some(
+      LeftJoinRepairSource(
+        body,
+        key,
+        affectedRelation,
+        relation => insert.substring(0, insertUsing) + relation + insert.substring(insertClose + 1)
+      )
+    )
     lineage.findAllMatchIn(body).toSeq match {
       case Seq(m) if !direct =>
-        Some(
-          LeftJoinRepairSource(
-            body,
-            Some(LeftJoinLineage(m.group(1), m.group(2), m.start(2), m.end(2))),
-            affectedRelation
-          )
-        )
-      case Seq() => Some(LeftJoinRepairSource(body, None, affectedRelation))
+        repair(Some(LeftJoinLineage(m.group(1), m.group(2), m.start(2), m.end(2))))
+      case Seq() => repair(None)
       case _     => None
     }
   }
@@ -1150,8 +1153,8 @@ object SparkRefreshRewriter {
     * @param postProcess      Final dialect translation applied to each
     *                         surviving statement (e.g. [[org.openivm.spark.compiler.LptsSparkDialect.translate]]).
     * @param sourceQualifiedNames Map from short source-table name to its
-    *                         fully-qualified Spark name, used to expand
-    *                         `memory.main.<short>` references.
+    *                         qualified Spark name or captured snapshot view,
+    *                         used to expand `memory.main.<short>` references.
     * @param sourceSnapshotPins Map from short source-table name to the Spark
     *                         `temporalClause` the MV body pinned it to
     *                         (`VERSION AS OF 366`). Re-applied to every
@@ -3082,6 +3085,7 @@ object SparkRefreshRewriter {
   /** Replace `memory.main.<identifier>` (bare or backticked) → either
     *   - ``delta.`<verified path>` <clause>`` if `<identifier>` is a
     *     snapshot-PINNED source (registered in [[activeSnapshotPins]]); OR
+    *   - a session-local snapshot view for a captured intercept input; OR
     *   - `` `<db>`.`<table>` `` if `<identifier>` is an UNPINNED tracked source
     *     whose fully-qualified name is registered in [[activeQualifiedNames]]; OR
     *   - `` `<identifier>` `` otherwise (the default openivm internal name
@@ -3136,11 +3140,10 @@ object SparkRefreshRewriter {
           }
         case None =>
           val relation = qualifiedMap.get(short) match {
-            case Some(qual) if qual.contains(".") =>
+            case Some(qual) =>
               val parts = qual.split("\\.")
-              // Wrap each segment in backticks so Spark resolves the table
-              // against the specific database in the qualified name, not the
-              // current session schema.
+              // A captured intercept source names a session-local snapshot;
+              // live catalog relations retain their database qualifier.
               parts.map(p => s"`$p`").mkString(".")
             case _ =>
               s"`$short`"

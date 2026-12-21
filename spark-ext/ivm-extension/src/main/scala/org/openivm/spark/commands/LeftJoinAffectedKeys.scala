@@ -48,6 +48,13 @@ private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Loggi
       .map { case (source, uses) => source -> uses.map(_._2).min }
   }
 
+  def joinedLookup(analyzed: LogicalPlan): Boolean =
+    InlineCTE(alwaysInline = true)(analyzed).exists {
+      case Join(_, right, LeftOuter, _, _) => right.exists(_.isInstanceOf[Join])
+      case Join(left, _, RightOuter, _, _) => left.exists(_.isInstanceOf[Join])
+      case _                               => false
+    }
+
   /** A left-deep chain of lookups independent of one another can change only
     * when the preserved row changes or a signed lookup row joins it.
     */

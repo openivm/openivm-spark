@@ -1,6 +1,13 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{FeatureGate, RefreshProfileCatalog}
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  ChangeWatermark,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  RefreshProfileCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") with CdfMode {
@@ -8,18 +15,22 @@ class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") wit
     FeatureGate.ProfileRefreshKey               -> "true",
     DistinctPresence.SignedProjectionEnabledKey -> "true"
   )
+
+  private def combinedKeys(source: String): String =
+    s"""WITH all_keys AS (
+       |  SELECT k, x FROM $source
+       |  UNION ALL SELECT 'fixed' AS k, x FROM $source
+       |), combined AS (
+       |  SELECT DISTINCT k, x, COALESCE(k, 'unknown') AS value_label FROM all_keys
+       |) SELECT * FROM combined""".stripMargin
+
   it("counts signed projection rows and appends only new UNION members") {
     val policy = "REFRESH POLICY INCREMENTAL STRICT"
     sql("CREATE TABLE events (id INT, k STRING, x INT) USING DELTA")
     sql("INSERT INTO events VALUES (1, 'a', 1), (2, 'a', 1), (3, NULL, 3)")
     val counted = "SELECT DISTINCT k, x FROM events WHERE x > 0"
     sql(s"CREATE MATERIALIZED VIEW counted_events $policy AS $counted")
-    val union = """WITH all_keys AS (
-      |  SELECT k, x FROM counted_events
-      |  UNION ALL SELECT 'fixed' AS k, x FROM counted_events
-      |), combined AS (
-      |  SELECT DISTINCT k, x, COALESCE(k, 'unknown') AS value_label FROM all_keys
-      |) SELECT * FROM combined""".stripMargin
+    val union = combinedKeys("counted_events")
     sql(s"CREATE MATERIALIZED VIEW combined_keys $policy AS $union")
     sql(s"CREATE MATERIALIZED VIEW key_count $policy AS SELECT COUNT(*) AS n FROM combined_keys")
     def check(): Unit = {
@@ -118,5 +129,77 @@ class DirectCdfDistinctSpec extends IvmParitySpecBase("direct-cdf-distinct") wit
     check()
     sql("UPDATE documents SET items=NULL WHERE id=1")
     check()
+  }
+
+  for (full <- Seq(false, true); changed <- Seq(false, true)) {
+    val strict  = "INCREMENTAL STRICT"
+    val initial = if (full) "FULL" else strict
+    val middle  = if (full) strict else "FULL"
+    it(s"consumes a counted DISTINCT policy round trip from $initial (changed: $changed)") {
+      restartSpark(extraSparkConf + (FeatureGate.RuntimeEmptyDeltaSkipEnabledKey -> "true"))
+      val suffix   = s"${full}_$changed"
+      val events   = s"dcd_events_$suffix"
+      val counted  = s"counted_events_$suffix"
+      val combined = s"combined_keys_$suffix"
+      sql(s"CREATE TABLE $events (id INT, k STRING, x INT) USING DELTA")
+      sql(s"INSERT INTO $events VALUES (1,'a',1),(2,'a',1),(3,NULL,3)")
+      val input = s"SELECT DISTINCT k, x FROM $events WHERE x > 0"
+      sql(s"CREATE MATERIALIZED VIEW $counted REFRESH POLICY $initial AS $input")
+      val union = combinedKeys(counted)
+      sql(s"CREATE MATERIALIZED VIEW $combined REFRESH POLICY $strict AS $union")
+      val before = mvDataVersion(combined)
+      def hiddenCount =
+        spark.read.format("delta").load(mvDataLocation(counted)).columns.contains(DistinctPresence.CountColumn)
+      if (changed) sql(s"INSERT INTO $events VALUES (4,'b',1),(5,NULL,3)")
+      sql(s"ALTER MATERIALIZED VIEW $counted SET REFRESH POLICY $middle")
+      hiddenCount shouldBe full
+      sql(s"ALTER MATERIALIZED VIEW $counted SET REFRESH POLICY $initial")
+      hiddenCount shouldBe !full
+      assertMvCorrect(counted, input)
+      refreshMv(combined)
+      assertMvCorrect(combined, union)
+      val id     = spark.sessionState.sqlParser.parseTableIdentifier(combined)
+      val meta   = MvCatalog.lookup(spark, id).get
+      val source = meta.sourceTables.head
+      val end    = mvDataVersion(counted)
+      meta.changeWatermarks(source) shouldBe ChangeWatermark.DeltaVersion(end)
+      CdfWatermarkCatalog.get(spark, combined, source) shouldBe Some(end)
+      mvDataVersion(combined) shouldBe before + (if (changed) 1L else 0L)
+    }
+  }
+
+  it("rejects unrelated schema edits and restored public fields inside a projected layout interval") {
+    sql("CREATE TABLE dcd_history (k STRING, x INT) USING DELTA")
+    val log = DeltaTableVersion.deltaLogOption(spark, "dcd_history").get
+    def overwrite(columns: String): Unit =
+      sql(s"SELECT 'a' AS k, $columns").write
+        .format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .save(log.dataPath.toString)
+
+    def reject(change: => Unit): Unit = {
+      val start = log.update()
+      change
+      val invalid = log.update().version
+      overwrite("1 AS x")
+      val end = log.update()
+      end.metadata.schema shouldBe start.metadata.schema
+      val layout = CdfCreateSnapshots.ProjectedLayout(end.version, Seq("k", "x"))
+      val error = intercept[IllegalArgumentException] {
+        CdfCreateSnapshots.verifyChanges(
+          log,
+          start.metadata.id,
+          start.version,
+          end.version,
+          allowMaintenance = true,
+          layout = Some(layout)
+        )
+      }
+      error.getMessage should include(s"Unverified Delta metadata or protocol change at version $invalid")
+    }
+    reject(sql("ALTER TABLE dcd_history ADD COLUMNS (openivm_distinct_count BIGINT)").collect())
+    reject(overwrite("1 AS x, 0 AS unrelated"))
+    reject(overwrite("CAST(1 AS BIGINT) AS x"))
   }
 }
