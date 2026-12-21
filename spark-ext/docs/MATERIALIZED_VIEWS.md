@@ -509,10 +509,11 @@ and cleanup before the command returns, with upload failures failing the command
 
 DROP resolves the state-sync destination before removing the view and its managed
 dependents, then publishes the catalog. A failed upload does not undo the local
-deletion. On the same driver, retry `DROP MATERIALIZED VIEW IF EXISTS` to publish
-it unless a later snapshot has already covered the deletion. After restore, if no
-deletion is pending, dropping a missing view with `IF EXISTS` neither opens the
-state-sync destination nor creates a snapshot.
+deletion. On the same driver, retry `DROP MATERIALIZED VIEW IF EXISTS` with the
+same resolved destination to publish it unless a later snapshot there already
+covered the deletion. Publishing to another destination does not clear that
+retry. With no pending deletion, dropping a missing view with `IF EXISTS`
+neither opens the state-sync destination nor creates a snapshot.
 
 In async mode, `state_backup_enqueue` measures submission, replacing `state_backup`.
 `command_span` excludes the later remote upload and cleanup. The state-sync log

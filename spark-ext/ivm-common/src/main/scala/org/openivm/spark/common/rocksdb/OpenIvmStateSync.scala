@@ -123,7 +123,7 @@ object OpenIvmStateSync {
       noState: Boolean
   )
 
-  private final class LegacyDrop(val state: BackupState, val destination: String)
+  private final class LegacyDrop(val localRoot: String)
 
   private final class BackupState {
     val passLock                    = new ReentrantLock(true)
@@ -539,7 +539,7 @@ object OpenIvmStateSync {
 
   private val restoreStates = new ConcurrentHashMap[String, CompletableFuture[Unit]]()
   private val backupStates  = new ConcurrentHashMap[String, BackupState]()
-  private val legacyDrops   = new ConcurrentHashMap[String, LegacyDrop]()
+  private val legacyDrops   = new ConcurrentHashMap[BackupState, LegacyDrop]()
   @volatile private var backupPassHookForTesting: (String, SparkSession, String) => Unit = null
   @volatile private var stateSyncKeyHookForTesting: (SparkSession, String) => String     = null
   @volatile private var stateSyncUriHookForTesting: SparkSession => Option[String]       = null
@@ -1086,10 +1086,13 @@ object OpenIvmStateSync {
       case None =>
         configuredStateSyncUri(spark) match {
           case Some(configured) =>
-            val key     = effectiveStateSyncKey(spark, configured)
             val uri     = qualifyStateSyncUri(spark, configured)
-            val pending = new LegacyDrop(backupStateFor(effectiveStateSyncKey(spark, uri)), uri)
-            (() => { legacyDrops.put(key, pending); () }, () => publishLegacyDrop(spark, key))
+            val binding = PublicationBinding(spark.sparkContext, canonicalLocalRoot(spark), Some(uri), guarded = false)
+            val state   = backupStateFor(effectiveStateSyncKey(spark, uri))
+            (
+              () => { legacyDrops.put(state, new LegacyDrop(binding.localRoot)); () },
+              () => publishLegacyDrop(spark, state, binding)
+            )
           case None => (() => (), () => ())
         }
     }
@@ -1097,19 +1100,29 @@ object OpenIvmStateSync {
   private[openivm] def retryDropBackup(spark: SparkSession): () => Unit =
     guardedBinding(spark) match {
       case Some(binding) => () => publishGuardedDrop(spark, binding)
-      case None          =>
-        // Use the configured URI to locate the ticket without opening a filesystem on a miss.
-        val key = configuredStateSyncUri(spark).map(effectiveStateSyncKey(spark, _))
-        () => key.foreach(publishLegacyDrop(spark, _))
+      case None          => () => retryLegacyDrop(spark)
     }
 
   private def publishGuardedDrop(spark: SparkSession, binding: GuardedBinding): Unit =
     if (binding.backup.pendingDrop.get() != null) backupNow(spark)
 
-  private def publishLegacyDrop(spark: SparkSession, key: String): Unit =
-    Option(legacyDrops.get(key)).foreach { pending =>
-      val expected =
-        PublicationBinding(spark.sparkContext, canonicalLocalRoot(spark), Some(pending.destination), guarded = false)
+  private def retryLegacyDrop(spark: SparkSession): Unit =
+    if (!legacyDrops.isEmpty)
+      configuredStateSyncUri(spark).foreach { configured =>
+        val root = canonicalLocalRoot(spark)
+        // Only resolve the configured path if this local root has a DROP that could need retrying.
+        if (legacyDrops.values().iterator().asScala.exists(_.localRoot == root)) {
+          val uri      = qualifyStateSyncUri(spark, configured)
+          val expected = PublicationBinding(spark.sparkContext, root, Some(uri), guarded = false)
+          Option(backupStates.get(effectiveStateSyncKey(spark, uri))).foreach(publishLegacyDrop(spark, _, expected))
+        }
+      }
+
+  private def pendingLegacyDrop(state: BackupState, root: String): Option[LegacyDrop] =
+    Option(legacyDrops.get(state)).filter(_.localRoot == root)
+
+  private def publishLegacyDrop(spark: SparkSession, state: BackupState, expected: PublicationBinding): Unit =
+    if (pendingLegacyDrop(state, expected.localRoot).nonEmpty) {
       if (FeatureGate.stateSyncAsyncEnabled(spark)) backupAsync(spark, () => (), Some(expected))
       else backupNowImpl(spark, Some(expected))
     }
@@ -1474,7 +1487,7 @@ object OpenIvmStateSync {
     val reuse              = allowReuse && FeatureGate.stateSyncCheckpointReuseEnabled(spark)
     var outcomes           = Vector.empty[(String, OpenIvmCheckpointReuse.Capture)]
     var published          = false
-    var coveredDrops       = Vector.empty[(String, LegacyDrop)]
+    var coveredLegacyDrop  = Option.empty[(BackupState, LegacyDrop)]
     var coveredGuardedDrop = Option.empty[(BackupState, Object)]
     var capturedMutationGeneration = Option.empty[Long]
     try {
@@ -1489,13 +1502,7 @@ object OpenIvmStateSync {
           // Capture tickets with the tree, not at upload time. A newer removal must
           // remain pending even if this archive commits after that removal.
           backup.foreach { state =>
-            coveredDrops = legacyDrops
-              .entrySet()
-              .iterator()
-              .asScala
-              .map(entry => entry.getKey -> entry.getValue)
-              .filter(_._2.state eq state)
-              .toVector
+            coveredLegacyDrop = pendingLegacyDrop(state, local.getAbsolutePath).map(state -> _)
             coveredGuardedDrop = Option(state.pendingDrop.get()).map(state -> _)
           }
           val captured = trace.measure("spark.backup.capture", "durability") {
@@ -1567,7 +1574,7 @@ object OpenIvmStateSync {
       }
       val onCommitted = () => {
         published = true
-        coveredDrops.foreach { case (key, ticket) => legacyDrops.remove(key, ticket) }
+        coveredLegacyDrop.foreach { case (state, ticket) => legacyDrops.remove(state, ticket) }
         coveredGuardedDrop.foreach { case (state, ticket) => state.pendingDrop.compareAndSet(ticket, null) }
         val afterCommitHook = afterSnapshotCommitHookForTesting
         if (afterCommitHook != null) afterCommitHook()
