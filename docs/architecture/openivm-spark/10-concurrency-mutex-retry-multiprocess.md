@@ -558,8 +558,17 @@ In intercept mode with the RocksDB catalog, `postRefreshCleanup` orders the work
 1. List dependents and prune staging rows covered by their receipts or tagged initial instants.
 
 A fresh incremental intercept CREATE records a load ID in Delta and prepares RocksDB reverse
-edges before CTAS. Each edge identifies the load, query, sources and saved cuts. Both write and
-runtime-empty refreshes check for unpublished readers after selecting deletion candidates.
+edges before CTAS. Each edge holds a proof of the load, query, sources and saved cuts, plus the
+load ID and location. A preparation replaces the reader's own older edge. CREATE holds each
+intercept source lock until publication, so no newer stage appears on the same driver while it runs.
+
+After selecting deletion candidates, write and runtime-empty refreshes re-read each source's
+edges and its readers' current metadata. Every registered incremental reader must still cover a
+candidate with its cut or a receipt, whatever the catalog listing saw. An unpublished reader's
+edge keeps stages only while a committed Delta table at its location carries its load ID, so a
+retry could adopt it. Edges of reclaimed, rolled-back, restored, FULL and pre-upgrade loads, and
+edges to sources a registered reader no longer reads, keep nothing.
+
 A retry checks every original edge **before** preparation. If a restore predates those edges,
 or an older load lacks this proof, CREATE refuses to adopt the rows. Recreating an edge cannot
 recover a stage already pruned. The Delta catalog has no such proof and uses only receipts for

@@ -108,12 +108,12 @@ class InterceptLifecycleWitnessReproSpec extends IvmParitySpecBase("intercept-li
   }
 
   private def seedCommittedLoad(reader: String, pending: TableIdentifier, watermarks: Map[String, String]): Unit = {
-    val meta  = MvCatalog.lookup(spark, TableIdentifier(reader)).get
-    val saved = watermarks.updated(MvCommandHelper.InterceptLoadKey, java.util.UUID.randomUUID().toString)
-    val proof = MvCommandHelper.interceptLoadProof(meta.querySql, meta.sourceTables, saved)
-    MvCatalog.prepareCreateAsync(spark, pending, meta.sourceTables, proof).await()
+    val meta     = MvCatalog.lookup(spark, TableIdentifier(reader)).get
+    val saved    = watermarks.updated(MvCommandHelper.InterceptLoadKey, java.util.UUID.randomUUID().toString)
     val location = MvCommandHelper.mvLocation(spark, pending)
-    val props    = MvCommandHelper.createRecoveryTableProperties(saved).mkString(", ")
+    val edge     = MvCommandHelper.interceptLoadEdge(meta.querySql, meta.sourceTables, saved, location)
+    MvCatalog.prepareCreateAsync(spark, pending, meta.sourceTables, edge).await()
+    val props = MvCommandHelper.createRecoveryTableProperties(saved).mkString(", ")
     spark
       .sql(
         s"CREATE TABLE delta.`$location` USING DELTA TBLPROPERTIES ($props) " +

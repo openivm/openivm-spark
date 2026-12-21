@@ -329,7 +329,9 @@ entry, the engine binds the cut to the committed Delta target as `t:<millis>@<ta
 CREATE and replacement reject user-supplied watermark and recovery keys. Previously stored
 bare `t:` values or values bound to a different target cannot skip or retire stages.
 Legacy wall clocks still work for collection in the original driver zone, but neither reading
-them in another zone nor retrying CREATE can promote them to pruning evidence.
+them in another zone nor retrying CREATE can promote them to pruning evidence. FULL views never
+prune with their cuts. A FULL CREATE retry drops the `t:` cuts of the load it adopts. That load
+records no FULL source snapshot, so the next refresh recomputes.
 
 `currentWatermarks` scans each source staging DB and records the maximum staging timestamp already present:
 
@@ -356,8 +358,10 @@ properties.toSeq.sortBy(_._1).foreach { case (key, value) =>
 A runtime-empty refresh records receipts without advancing the target version.
 
 Both paths use `StagingCatalog.pruneAfterRefresh`. A late child with a tagged cut at or after
-the stage need not consume it. If the RocksDB reverse index includes a prepared child missing
-from the published catalog, the stage remains available for its CREATE retry.
+the stage need not consume it. Before deleting, the prune re-reads each reader's metadata, so a
+child that changed policy or definition during the listing must still cover the stage. If the
+RocksDB reverse index names a child missing from the published catalog, the stage remains
+while that child's committed initial load is available for its CREATE retry.
 
 So the precise current state model is:
 

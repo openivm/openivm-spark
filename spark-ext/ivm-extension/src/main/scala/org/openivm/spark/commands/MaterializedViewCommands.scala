@@ -757,8 +757,9 @@ private[spark] object CommandConcurrencyInjection {
 
   @volatile private var beforeReplacePublication: () => Unit = null
 
-  /** Fires after CREATE OR REPLACE detached the old registrations and published
-    * the new ones, but BEFORE the replacement metadata commit. Throwing
+  /** Fires after CREATE OR REPLACE detached the old registrations, published
+    * the new ones and prepared its reverse edges, but BEFORE the replacement
+    * metadata commit. Throwing
     * [[SimulatedReplaceCrash]] skips the in-process rollback so the next command
     * must recover the journaled swap. */
   def withBeforeReplacePublication[A](hook: => Unit)(body: => A): A = synchronized {
@@ -2355,8 +2356,8 @@ private[commands] object MvCommandHelper {
     s"CREATE TABLE IF NOT EXISTS ${sqlIdent(dataIdent)} USING DELTA " +
       s"LOCATION '${location.replace("'", "\\'")}'"
 
-  val CreateRecoveryWatermarksMarker: String = "_ivm_create_watermarks_v1"
-  val InterceptLoadKey: String               = "_ivm_create_intercept_load_v1"
+  val CreateRecoveryWatermarksMarker: String = InterceptLoadEdge.RecoveryMarkerKey
+  val InterceptLoadKey: String               = InterceptLoadEdge.LoadKey
 
   /** The Delta marker alone cannot prove that this load's reverse edges survived a state restore. */
   def interceptLoadProof(query: String, sources: Seq[String], properties: Map[String, String]): String = {
@@ -2368,6 +2369,15 @@ private[commands] object MvCommandHelper {
     )
     RewriteLineage.sha256Utf8(MvDependencyMapJson.writeValueAsString(fields))
   }
+
+  /** The reverse-edge value that lets a retry adopt this load at `location`. */
+  def interceptLoadEdge(
+      query: String,
+      sources: Seq[String],
+      properties: Map[String, String],
+      location: String
+  ): String =
+    InterceptLoadEdge.encode(interceptLoadProof(query, sources, properties), properties(InterceptLoadKey), location)
 
   def renderTableProperties(properties: Map[String, String]): Seq[String] = {
     def quoted(value: String): String = s"'${value.replace("'", "''")}'"
@@ -4363,7 +4373,15 @@ case class CreateMaterializedViewCommand(
     // round-trips both `intercept`-mode timestamps and `cdf`-mode versions.
     var cdfCreateSnapshots = Option.empty[CdfCreateSnapshots.Captured]
     val protectBeforeLoad  = propagation.requiresDmlInterception && !forceFull && qualNames.nonEmpty
-    val recoveredLoad      = recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent))
+    // FULL reads source snapshots, not intercept cuts, and a reused load records no FULL snapshot.
+    def reusableLoad(properties: Map[String, String]): Map[String, String] =
+      if (!forceFull) properties
+      else
+        properties.filterNot { case (key, value) =>
+          key.startsWith(MvMetadata.WatermarkKeyPrefix) && value.startsWith("t:")
+        }
+    val recoveredLoad =
+      recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent)).map(reusableLoad)
     val watermarkProps = profile.timeStep("create_capture_watermarks", s"sources=${qualNames.size}") {
       val pinnedVersions = SparkTimeTravelSql.resolvedVersionPins(pinBinding.resolvedPins)
       val pinnedWatermarks = MvMetadata.changeWatermarkProperties(
@@ -4386,7 +4404,7 @@ case class CreateMaterializedViewCommand(
                 spark,
                 name,
                 qualNames,
-                interceptLoadProof(originalQueryText, qualNames, recovered)
+                interceptLoadEdge(originalQueryText, qualNames, recovered, dataLocation)
               ))
           )
             throw new IllegalStateException(s"Refusing to reuse an unprotected intercept CREATE at $dataLocation")
@@ -4686,7 +4704,7 @@ case class CreateMaterializedViewCommand(
     val createClockMicros = EvaluationClock.now()
     var createClock       = EvaluationClock.NotEvaluated
     val preparationProof =
-      if (protectBeforeLoad) interceptLoadProof(originalQueryText, qualNames, watermarkProps)
+      if (protectBeforeLoad) interceptLoadEdge(originalQueryText, qualNames, watermarkProps, dataLocation)
       else UUID.randomUUID().toString
     def discardIfRolledBack(): Unit = {
       // Artifact deletion is best effort. Never unprotect a CTAS that could still be retried.
@@ -4721,7 +4739,7 @@ case class CreateMaterializedViewCommand(
               if (protectBeforeLoad && reusedDeltaPath != recoveredLoad.isDefined)
                 throw new IllegalStateException(s"Intercept CREATE data changed before load at $dataLocation")
               if (reusedDeltaPath) {
-                val recovered = recoverCreateWatermarkProperties(spark, dataLocation).getOrElse {
+                val recovered = recoverCreateWatermarkProperties(spark, dataLocation).map(reusableLoad).getOrElse {
                   throw new IllegalStateException(s"Existing CREATE data at $dataLocation disappeared")
                 }
                 if (recovered != watermarkProps)
@@ -5067,9 +5085,9 @@ case class CreateMaterializedViewCommand(
         if (replaced.isDefined) {
           // A replacement's unique path is never adopted on retry. Prepare at the swap,
           // retaining the same first-shard legacy dependency discovery as a fresh CREATE.
-          CommandConcurrencyInjection.maybeBeforeReplacePublication()
           startPreparation()
           awaitPreparation()
+          CommandConcurrencyInjection.maybeBeforeReplacePublication()
         }
         profile.timeStep("create_mv_publish_metadata", s"sources=${meta.sourceTables.size}") {
           // Publish complete metadata only after CTAS (and the optional HAVING

@@ -211,19 +211,29 @@ class StagingCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers
       remaining shouldBe Set(dPartial.stagingPath, dNone.stagingPath)
     }
 
-    it("retains a parent delta for a prepared child absent from the published inventory") {
-      val parent = "default.orders_prune_parent"
-      val child  = TableIdentifier("mv_pending_child", Some("default"))
-      val stage  = delta(parent, StagingDelta.OpTypes.MvViewDelta, s"$warehouseDir/stg/orders/child", 4000L)
-      MvCatalog.prepareCreateAsync(spark, child, Seq(parent), "live").await()
-      MvCatalog.discardPreparation(spark, child, Seq(parent), "other")
-      StagingCatalog.record(spark, stage)
-      StagingCatalog.pruneAfterRefresh(spark, parent, Seq.empty, pruneOwnDelta = true)
-      StagingCatalog.collectFor(spark, child.unquotedString, Seq(parent)) shouldBe Seq(stage)
-      StagingCatalog.pendingGarbage(spark) should not contain stage.stagingPath
-      MvCatalog.discardPreparation(spark, child, Seq(parent), "live")
-      StagingCatalog.pruneAfterRefresh(spark, parent, Seq.empty, pruneOwnDelta = true)
-      StagingCatalog.pendingGarbage(spark) should contain(stage.stagingPath)
+    it("retains a parent delta for an unpublished child only while its edge names the committed load") {
+      val parent   = "default.orders_prune_parent"
+      val child    = TableIdentifier("mv_pending_child", Some("default"))
+      val location = s"$warehouseDir/pending_child_load"
+      val loadId   = UUID.randomUUID().toString
+      spark.sql(
+        s"CREATE TABLE delta.`$location` USING DELTA TBLPROPERTIES (" +
+          s"'${InterceptLoadEdge.RecoveryMarkerKey}' = 'true', '${InterceptLoadEdge.LoadKey}' = '$loadId') " +
+          "AS SELECT 1 AS id"
+      )
+      def retained(edge: String, txnTsMillis: Long): Boolean = {
+        val path  = s"$warehouseDir/stg/orders/child-$txnTsMillis"
+        val stage = delta(parent, StagingDelta.OpTypes.MvViewDelta, path, txnTsMillis)
+        MvCatalog.prepareCreateAsync(spark, child, Seq(parent), edge).await()
+        StagingCatalog.record(spark, stage)
+        StagingCatalog.pruneAfterRefresh(spark, parent, Seq.empty, pruneOwnDelta = true)
+        !StagingCatalog.pendingGarbage(spark).contains(path)
+      }
+      retained(InterceptLoadEdge.encode("proof", loadId, location), 4000L) shouldBe true
+      retained(InterceptLoadEdge.encode("proof", "reclaimed", location), 4001L) shouldBe false
+      retained(InterceptLoadEdge.encode("proof", loadId, s"$warehouseDir/restored"), 4002L) shouldBe false
+      retained("", 4003L) shouldBe false
+      retained(UUID.randomUUID().toString, 4004L) shouldBe false
     }
 
     it("prunes only through the tagged CREATE instant across JVM time zones and preserves legacy text on rewrite") {

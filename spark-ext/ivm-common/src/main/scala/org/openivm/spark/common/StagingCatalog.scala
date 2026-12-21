@@ -350,13 +350,9 @@ object StagingCatalog {
       views: Seq[MvMetadata],
       pruneOwnDelta: Boolean
   ): Unit = OpenIvmStateBarrier.withMutation(spark) {
-    import RocksDbMvCatalogBackend.{indexedDependents, serializeName}
+    import RocksDbMvCatalogBackend.{currentReaders, serializeName}
 
-    val rocks      = !FeatureGate.deltaCatalogEnabled(spark)
-    val registered = views.iterator.flatMap(m => m.sourceTables.map(_ -> serializeName(m.name))).toSet
-    def inventoryComplete(source: String): Boolean =
-      !rocks || indexedDependents(spark, source).forall(reader => registered.contains(source -> reader))
-
+    val rocks = !FeatureGate.deltaCatalogEnabled(spark)
     val readers =
       views.filterNot(m => m.refreshPolicy == RefreshPolicy.Full || m.properties.contains(DeltaSourcePolicy.Property))
     val byTable = readers
@@ -372,23 +368,42 @@ object StagingCatalog {
             (serializeName(view.name), source) -> cut
           }
         }.toMap
-    pruneFullyConsumedUnderBarrier(spark, byTable, baselines, inventoryComplete)
+    val receipts = mutable.HashMap.empty[String, Option[OpenIvmRocksDB]]
+    def consumed(reader: String, stagingPath: String): Boolean =
+      receipts
+        .getOrElseUpdate(reader, openTrackedMvDb(spark, reader))
+        .exists(_.get(ConsumedCf, RocksDBCodec.utf8(stagingPath)).isDefined)
+    // The listing is not atomic: a reader can be created, redefined or switch policy during it. A
+    // reader registering after the scan captures a cut covering every stage the scan found.
+    def confirm(source: String, candidates: List[Candidate]): List[Candidate] =
+      if (!rocks || candidates.isEmpty) candidates
+      else
+        currentReaders(spark, source).fold(List.empty[Candidate]) { fresh =>
+          candidates.filter { case (_, stagingPath, txnTsMillis) =>
+            fresh.forall { case (reader, cut) =>
+              cut.exists(_.timestamp.getTime >= txnTsMillis) || consumed(reader, stagingPath)
+            }
+          }
+        }
+    pruneFullyConsumedUnderBarrier(spark, byTable, baselines, confirm)
     val sources = byTable.collect { case (source, names) if names.contains(viewName) => source }.toSeq
     forgetConsumedUnderBarrier(spark, viewName, sources)
     if (pruneOwnDelta && !byTable.contains(viewName))
-      pruneUnconsumed(spark, viewName, inventoryComplete(viewName))
+      pruneUnconsumed(spark, viewName, confirm)
   }
+
+  private type Candidate = (Array[Byte], String, Long)
 
   def pruneFullyConsumed(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit =
     if (viewsByTable.nonEmpty) OpenIvmStateBarrier.withMutation(spark) {
-      pruneFullyConsumedUnderBarrier(spark, viewsByTable, Map.empty, _ => true)
+      pruneFullyConsumedUnderBarrier(spark, viewsByTable, Map.empty, (_, candidates) => candidates)
     }
 
   private def pruneFullyConsumedUnderBarrier(
       spark: SparkSession,
       viewsByTable: Map[String, Seq[String]],
       baselines: Map[(String, String), ChangeWatermark.TxnTs],
-      inventoryComplete: String => Boolean
+      confirm: (String, List[Candidate]) => List[Candidate]
   ): Unit = {
     val mvDbCache = mutable.HashMap.empty[String, Option[OpenIvmRocksDB]]
 
@@ -409,12 +424,11 @@ object StagingCatalog {
               baselines.get(mvName -> baseTable).exists(_.timestamp.getTime >= txnTsMillis) ||
               trackedMvDb(mvName).exists(_.get(ConsumedCf, RocksDBCodec.utf8(stagingPath)).isDefined)
             }
-            if (consumedByAll) Iterator.single(key.clone() -> stagingPath) else Iterator.empty
+            if (consumedByAll) Iterator.single((key.clone(), stagingPath, txnTsMillis)) else Iterator.empty
           }
           .toList
 
-        // Read reverse edges after scanning: a reader may have prepared since the catalog snapshot.
-        if (toDelete.nonEmpty && inventoryComplete(baseTable)) deleteRecords(spark, baseDb, toDelete)
+        deleteRecords(spark, baseDb, confirm(baseTable, toDelete).map { case (key, path, _) => key -> path })
       }
     }
   }
@@ -427,17 +441,24 @@ object StagingCatalog {
     * @param baseTable staging key without dependents
     */
   def pruneUnconsumed(spark: SparkSession, baseTable: String): Unit =
-    pruneUnconsumed(spark, baseTable, true)
+    pruneUnconsumed(spark, baseTable, (_, candidates) => candidates)
 
-  private def pruneUnconsumed(spark: SparkSession, baseTable: String, inventoryComplete: => Boolean): Unit = {
+  private def pruneUnconsumed(
+      spark: SparkSession,
+      baseTable: String,
+      confirm: (String, List[Candidate]) => List[Candidate]
+  ): Unit = {
     val dbPath = baseTableDbPath(spark, baseTable)
     if (OpenIvmStatePaths.isExistingDb(dbPath)) {
       val baseDb = openBaseTableDb(spark, baseTable)
       val toDelete = baseDb
         .prefixScan(StagingCf, Array.emptyByteArray)
-        .map { case (key, _) => key.clone() -> decodeStagingKey(key)._2 }
+        .map { case (key, _) =>
+          val (txnTsMillis, stagingPath) = decodeStagingKey(key)
+          (key.clone(), stagingPath, txnTsMillis)
+        }
         .toList
-      if (toDelete.nonEmpty && inventoryComplete) deleteRecords(spark, baseDb, toDelete)
+      deleteRecords(spark, baseDb, confirm(baseTable, toDelete).map { case (key, path, _) => key -> path })
     }
   }
 
