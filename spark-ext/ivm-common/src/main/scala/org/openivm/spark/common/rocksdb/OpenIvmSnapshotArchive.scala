@@ -1,15 +1,18 @@
 package org.openivm.spark.common.rocksdb
 
 import java.io.{BufferedInputStream, BufferedOutputStream, File, FileInputStream, FileOutputStream, IOException}
-import java.nio.file.Files
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.{Files, LinkOption}
 import java.security.{DigestOutputStream, MessageDigest}
-import java.util.zip.{CRC32, ZipEntry, ZipFile, ZipOutputStream}
+import java.util.zip.{CRC32, Deflater, ZipEntry, ZipFile, ZipOutputStream}
 import scala.jdk.CollectionConverters._
 
 /** Bounded immutable state archives, verified before recovery is published. */
 private[rocksdb] object OpenIvmSnapshotArchive {
   val MaxEntries: Int = 100000
   val MaxBytes: Long  = 64L * 1024L * 1024L * 1024L
+
+  private val BlockBytes = 64 * 1024
 
   def checkInterrupted(): Unit =
     if (Thread.currentThread().isInterrupted)
@@ -22,13 +25,66 @@ private[rocksdb] object OpenIvmSnapshotArchive {
     )
       throw new IOException(s"openivm state-sync: unsafe archive entry '$name'")
 
+  private def hasCompressionHeadroom(files: Seq[File]): Boolean = {
+    // Keep the original compressor near the limit. Reserve 1% for DEFLATE framing and
+    // two maximum-length ZIP names plus ZIP64 headers per entry, even if nothing shrinks.
+    var remaining = MaxBytes - MaxBytes / 100 - files.size * 132L * 1024
+    files.forall { file =>
+      checkInterrupted()
+      remaining -= Files.readAttributes(file.toPath, classOf[BasicFileAttributes], LinkOption.NOFOLLOW_LINKS).size()
+      remaining >= 0
+    }
+  }
+
+  private final class AdaptiveZip(sink: java.io.OutputStream) extends ZipOutputStream(sink) {
+    // Drain a whole block on a level change, rather than feeding zlib in 512-byte slices.
+    buf = new Array[Byte](2 * BlockBytes)
+    private val probe      = new Deflater(Deflater.BEST_SPEED, true)
+    private val sample     = new Array[Byte](4096)
+    private val compressed = new Array[Byte](sample.length * 98 / 100)
+    private var level      = Deflater.DEFAULT_COMPRESSION
+
+    private def compressible(bytes: Array[Byte], offset: Int): Boolean = {
+      // Sample each quarter so a noisy prefix doesn't decide the whole block.
+      val stride = BlockBytes / 4
+      val part   = sample.length / 4
+      var i      = 0
+      while (i < 4) {
+        System.arraycopy(bytes, offset + (i + 1) * stride - part, sample, i * part, part)
+        i += 1
+      }
+      probe.reset()
+      probe.setInput(sample)
+      probe.finish()
+      probe.deflate(compressed)
+      probe.finished()
+    }
+
+    override def write(bytes: Array[Byte], offset: Int, length: Int): Unit = {
+      val next =
+        if (length == BlockBytes && !compressible(bytes, offset)) Deflater.NO_COMPRESSION
+        else Deflater.DEFAULT_COMPRESSION
+      if (next != level) {
+        setLevel(next)
+        deflate() // Apply the pending change before zlib sees the next input block.
+        level = next
+      }
+      super.write(bytes, offset, length)
+    }
+
+    override def close(): Unit =
+      try super.close()
+      finally probe.end()
+  }
+
   def pack(root: File, files: Seq[File], archive: File, beforeCopy: File => Unit): String = {
     if (files.size > MaxEntries) throw new IOException("openivm state-sync: archive entry limit exceeded")
-    val digest = MessageDigest.getInstance("SHA-256")
-    val output = new ZipOutputStream(
-      new BufferedOutputStream(new DigestOutputStream(new FileOutputStream(archive), digest))
-    )
-    var total = 0L
+    val adaptive = hasCompressionHeadroom(files)
+    val digest   = MessageDigest.getInstance("SHA-256")
+    val sink     = new BufferedOutputStream(new DigestOutputStream(new FileOutputStream(archive), digest))
+    val output   = if (adaptive) new AdaptiveZip(sink) else new ZipOutputStream(sink)
+    val buffer   = new Array[Byte](BlockBytes)
+    var total    = 0L
     try
       files.sortBy(_.toString).foreach { file =>
         checkInterrupted()
@@ -37,8 +93,7 @@ private[rocksdb] object OpenIvmSnapshotArchive {
         val name = root.toPath.relativize(file.toPath).iterator().asScala.map(_.toString).mkString("/")
         safeName(name)
         output.putNextEntry(new ZipEntry(name))
-        val input  = new BufferedInputStream(new FileInputStream(file))
-        val buffer = new Array[Byte](65536)
+        val input = new BufferedInputStream(new FileInputStream(file))
         try {
           var size = input.read(buffer)
           while (size >= 0) {
