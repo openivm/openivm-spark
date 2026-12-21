@@ -1458,18 +1458,20 @@ object StreamingTableMetadata {
         dropReceipt.foreach { binding =>
           val prior      = Mapper.readTree(readText(fs, eventPath))
           val sameTarget = prior.path("target") == event.path("target")
-          val sameContext = prior.path("action") == event.path("action") &&
-            prior.path("rootTarget") == event.path("rootTarget") &&
-            prior.path("causedBy") == event.path("causedBy")
-          val legacy = !prior.has("dropReceipt") &&
-            prior.path("format").asText() == "openivm-streaming-checkpoint-archive" &&
-            prior.path("formatVersion").asInt(-1) == 1 && !prior.has("decision") &&
-            sameTarget && sameContext && prior.path("archivedAtUtcEpochMillis").isIntegralNumber
-          if (
-            !sameTarget || !sameContext ||
-            (prior.has("dropReceipt") && prior.path("dropReceipt").asText() != binding) ||
-            (!prior.has("dropReceipt") && !legacy)
-          )
+          val sameAction = prior.path("action") == event.path("action") &&
+            prior.path("rootTarget") == event.path("rootTarget")
+          val sameCause = prior.path("causedBy") == event.path("causedBy")
+          // The v1 writer passed the root as the cause even for nested descendants.
+          val legacyCause = context.action == "cascade" && context.rootTarget != target.identity &&
+            context.causedBy.exists(_.nonEmpty) && prior.path("causedBy") == event.path("rootTarget")
+          val compatible =
+            if (prior.has("dropReceipt")) sameCause && prior.path("dropReceipt").asText() == binding
+            else
+              (sameCause || legacyCause) && prior.path("format") == event.path("format") &&
+              prior.path("formatVersion") == event.path("formatVersion") &&
+              Seq("eventId", "operationId").forall(k => prior.path(k).isTextual && prior.path(k).asText().nonEmpty) &&
+              prior.path("archivedAtUtcEpochMillis").isIntegralNumber
+          if (!sameTarget || !sameAction || prior.has("decision") || !compatible)
             StreamingTableErrors.invalid(s"Conflicting archive event for ${target.sqlIdentifier}")
           writeReplacingAtomically(spark, eventPath, bytes)
         }
@@ -1497,8 +1499,7 @@ object StreamingTableMetadata {
     val parents = (dropParent.toSeq ++ dropParents).groupBy(_.identity).values.map(_.head).toSeq.sortBy(_.identity)
     val previous =
       if (rootDrop) StreamingDropRecovery.materializedRootArchive(spark, target)
-      else
-        parents.iterator.flatMap(StreamingDropRecovery.materializedArchive(spark, target, _)).take(1).toSeq.headOption
+      else StreamingDropRecovery.materializedArchive(spark, target, parents)
     previous.foreach(path => return path.toString)
     val archiveRoot = FeatureGate
       .streamingCheckpointArchiveUri(spark)

@@ -127,6 +127,10 @@ private[commands] object DeltaInputs {
 
   private final case class Point(source: Source, rule: Rule, baseline: Long, head: Option[RetainedDeltaRows.Head]) {
     val name: String = source.name
+    require(
+      head.forall(h => baseline <= h.version && h.version <= source.version),
+      "Invalid accepted input cut"
+    )
     def signature: String = sha256Utf8(
       json.writeValueAsString(
         Array(
@@ -150,7 +154,6 @@ private[commands] object DeltaInputs {
       copy(head = Some(RetainedDeltaRows.append(rule.projection.get.select(rows), view, identity, version, head)))
 
     def retained(spark: SparkSession, view: String): Option[(String, () => DataFrame)] = head.map { state =>
-      require(baseline <= state.version && state.version <= source.version, "Invalid accepted input cut")
       RetainedDeltaRows.verify(spark, view, state, identity)
       lazy val frame = {
         val projection = rule.projection.get
@@ -326,7 +329,17 @@ private[commands] object DeltaInputs {
       captured: Captured,
       encoded: String,
       digest: String
-  ): Captured = {
+  ): Captured = validateRecorded(spark, view, query, captured, encoded, digest)()
+
+  // Validate the vector eagerly. Only a committed cut owns the retained segments it references.
+  def validateRecorded(
+      spark: SparkSession,
+      view: String,
+      query: LogicalPlan,
+      captured: Captured,
+      encoded: String,
+      digest: String
+  ): () => Captured = {
     val state    = json.readTree(encoded)
     val entries  = state.get("sources").elements().asScala.toVector
     val versions = entries.map(n => n.get("name").asText() -> n.get("version").asLong()).toMap
@@ -338,7 +351,7 @@ private[commands] object DeltaInputs {
     val cut    = captured.before(intervals)
     val points = vector(view, query, cut, entries)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
-    cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+    () => cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
   }
 
   final case class Cut(

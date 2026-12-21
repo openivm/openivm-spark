@@ -207,20 +207,31 @@ private[streaming] object StreamingDropRecovery {
       spark: SparkSession,
       target: StreamingTableCascadeTarget,
       parent: StreamingTableCascadeTarget
+  ): Option[Path] = materializedArchive(spark, target, Seq(parent))
+
+  def materializedArchive(
+      spark: SparkSession,
+      target: StreamingTableCascadeTarget,
+      parents: Seq[StreamingTableCascadeTarget]
   ): Option[Path] = {
+    if (parents.isEmpty) return None
     val dir = archivePath(spark, target.name, target.identity, archiveRoot(spark))
     uniqueArchive(spark, dir) { (event, path) =>
       val t = event.path("target")
-      validEvent(event, path, "openivm-materialized-view-archive") &&
-      event.path("action").asText() == "cascade" && hasParentGeneration(event, parent) &&
-      target.deltaTableId.nonEmpty &&
-      t.path("kind").asText() == "materialized" && t.path("identity").asText() == target.identity &&
-      t.path("path").asText() == target.dataPath && t.path("deltaTableId").asText() == target.deltaTableId &&
-      t.path("tableId").asText() == target.tableId
+      val matches = validEvent(event, path, "openivm-materialized-view-archive") &&
+        event.path("action").asText() == "cascade" && parents.exists(hasParentGeneration(event, _)) &&
+        target.deltaTableId.nonEmpty &&
+        t.path("kind").asText() == "materialized" && t.path("identity").asText() == target.identity &&
+        t.path("path").asText() == target.dataPath && t.path("deltaTableId").asText() == target.deltaTableId &&
+        t.path("tableId").asText() == target.tableId
+      if (matches && !parents.forall(hasParentGeneration(event, _)))
+        invalid(s"Partial parent generation proof for '${target.identity}'; retry the original narrower DROP")
+      matches
     }
   }
 
   def materializedRootArchive(spark: SparkSession, target: StreamingTableCascadeTarget): Option[Path] = {
+    if (FeatureGate.streamingCheckpointArchiveUri(spark).isEmpty) return None
     val dir = archivePath(spark, target.name, target.identity, archiveRoot(spark))
     uniqueArchive(spark, dir) { (event, path) =>
       val t       = event.path("target")
