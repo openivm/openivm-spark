@@ -1354,6 +1354,21 @@ object StreamingTableMetadata {
       case None => ()
     }
 
+  private[streaming] def checkArchiveDestination(
+      spark: SparkSession,
+      destination: String,
+      deletionPaths: Seq[String]
+  ): Unit = {
+    val protectedPaths = deletionPaths :+ StreamingDropRecovery.directory(spark).toString
+    protectedPaths.foreach { path =>
+      if (pathsOverlap(spark, destination, path))
+        StreamingTableErrors.invalid(
+          s"${FeatureGate.StreamingCheckpointArchiveUriKey} archive destination '$destination' " +
+            s"overlaps managed or recovery path '$path'"
+        )
+    }
+  }
+
   private[streaming] def unlink(spark: SparkSession, target: StreamingTableTarget): Unit = {
     if (registeredTarget(spark, target.name) != target)
       StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} changed before catalog removal")
@@ -1412,6 +1427,7 @@ object StreamingTableMetadata {
     if (!fs.exists(checkpoint)) None
     else {
       val tableArchive = archivePath(spark, target, archiveRoot)
+      checkArchiveDestination(spark, tableArchive.toString, Seq(target.dataPath))
       if (!fs.exists(tableArchive) && !fs.mkdirs(tableArchive))
         StreamingTableErrors.invalid(
           s"Failed to create checkpoint archive directory '$tableArchive' for ${target.sqlIdentifier}"
@@ -1440,8 +1456,20 @@ object StreamingTableMetadata {
       if (!fs.exists(eventPath)) writeNewAtomically(fs, eventPath, bytes)
       else
         dropReceipt.foreach { binding =>
-          val prior = Mapper.readTree(readText(fs, eventPath))
-          if (prior.path("dropReceipt").asText() != binding || prior.path("target") != event.path("target"))
+          val prior      = Mapper.readTree(readText(fs, eventPath))
+          val sameTarget = prior.path("target") == event.path("target")
+          val sameContext = prior.path("action") == event.path("action") &&
+            prior.path("rootTarget") == event.path("rootTarget") &&
+            prior.path("causedBy") == event.path("causedBy")
+          val legacy = !prior.has("dropReceipt") &&
+            prior.path("format").asText() == "openivm-streaming-checkpoint-archive" &&
+            prior.path("formatVersion").asInt(-1) == 1 && !prior.has("decision") &&
+            sameTarget && sameContext && prior.path("archivedAtUtcEpochMillis").isIntegralNumber
+          if (
+            !sameTarget || !sameContext ||
+            (prior.has("dropReceipt") && prior.path("dropReceipt").asText() != binding) ||
+            (!prior.has("dropReceipt") && !legacy)
+          )
             StreamingTableErrors.invalid(s"Conflicting archive event for ${target.sqlIdentifier}")
           writeReplacingAtomically(spark, eventPath, bytes)
         }
@@ -1461,13 +1489,17 @@ object StreamingTableMetadata {
       spark: SparkSession,
       target: StreamingTableCascadeTarget,
       context: StreamingArchiveContext,
-      dropParent: Option[StreamingTableCascadeTarget] = None
+      dropParent: Option[StreamingTableCascadeTarget] = None,
+      dropParents: Seq[StreamingTableCascadeTarget] = Seq.empty,
+      rootDrop: Boolean = false
   ): String = {
     checkArchiveRoot(spark, Seq(target.dataPath), required = true)
-    dropParent.flatMap(StreamingDropRecovery.materializedArchive(spark, target, _)) match {
-      case Some(previous) => return previous.toString
-      case None           => ()
-    }
+    val parents = (dropParent.toSeq ++ dropParents).groupBy(_.identity).values.map(_.head).toSeq.sortBy(_.identity)
+    val previous =
+      if (rootDrop) StreamingDropRecovery.materializedRootArchive(spark, target)
+      else
+        parents.iterator.flatMap(StreamingDropRecovery.materializedArchive(spark, target, _)).take(1).toSeq.headOption
+    previous.foreach(path => return path.toString)
     val archiveRoot = FeatureGate
       .streamingCheckpointArchiveUri(spark)
       .getOrElse(
@@ -1477,7 +1509,8 @@ object StreamingTableMetadata {
         )
       )
     val tableArchive = archivePath(spark, target.name, target.identity, archiveRoot)
-    val fs           = tableArchive.getFileSystem(spark.sessionState.newHadoopConf())
+    checkArchiveDestination(spark, tableArchive.toString, Seq(target.dataPath))
+    val fs = tableArchive.getFileSystem(spark.sessionState.newHadoopConf())
     if (!fs.exists(tableArchive) && !fs.mkdirs(tableArchive))
       StreamingTableErrors.invalid(
         s"Failed to create materialized-view archive directory '$tableArchive'"
@@ -1492,6 +1525,10 @@ object StreamingTableMetadata {
       StreamingTableErrors.invalid(
         s"Failed to create materialized-view archive '$archivedTarget'"
       )
+    val primaryParent = if (rootDrop) None else dropParent.orElse(parents.headOption)
+    val eventContext =
+      if (rootDrop) context.copy(causedBy = None)
+      else primaryParent.fold(context)(parent => context.copy(causedBy = Some(parent.identity)))
     val event = archiveEvent(
       format = "openivm-materialized-view-archive",
       targetKind = "materialized",
@@ -1499,10 +1536,18 @@ object StreamingTableMetadata {
       dataPath = target.dataPath,
       deltaTableId = target.deltaTableId,
       tableId = target.tableId,
-      context = context,
+      context = eventContext,
       archivedAt = archivedAt
     )
-    dropParent.foreach(p => event.put("parentGeneration", StreamingDropRecovery.generation(p)))
+    primaryParent.foreach(p => event.put("parentGeneration", StreamingDropRecovery.generation(p)))
+    if (parents.nonEmpty) {
+      val entries = event.putArray("parentGenerations")
+      parents.foreach { parent =>
+        val entry = entries.addObject()
+        entry.put("identity", parent.identity)
+        entry.put("generation", StreamingDropRecovery.generation(parent))
+      }
+    }
     val eventPath = new Path(archivedTarget, ArchiveEventFile)
     try {
       writeNewAtomically(

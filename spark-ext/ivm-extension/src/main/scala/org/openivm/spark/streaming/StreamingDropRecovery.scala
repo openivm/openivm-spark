@@ -212,11 +212,45 @@ private[streaming] object StreamingDropRecovery {
     uniqueArchive(spark, dir) { (event, path) =>
       val t = event.path("target")
       validEvent(event, path, "openivm-materialized-view-archive") &&
-      event.path("action").asText() == "cascade" && event.path("causedBy").asText() == parent.identity &&
-      event.path("parentGeneration").asText() == generation(parent) && target.deltaTableId.nonEmpty &&
+      event.path("action").asText() == "cascade" && hasParentGeneration(event, parent) &&
+      target.deltaTableId.nonEmpty &&
       t.path("kind").asText() == "materialized" && t.path("identity").asText() == target.identity &&
       t.path("path").asText() == target.dataPath && t.path("deltaTableId").asText() == target.deltaTableId &&
       t.path("tableId").asText() == target.tableId
+    }
+  }
+
+  def materializedRootArchive(spark: SparkSession, target: StreamingTableCascadeTarget): Option[Path] = {
+    val dir = archivePath(spark, target.name, target.identity, archiveRoot(spark))
+    uniqueArchive(spark, dir) { (event, path) =>
+      val t       = event.path("target")
+      val parents = event.path("parentGenerations")
+      validEvent(event, path, "openivm-materialized-view-archive") &&
+      event.path("action").asText() == "cascade" && event.path("rootTarget").asText() == target.identity &&
+      target.deltaTableId.nonEmpty && !event.has("causedBy") && !event.has(
+        "parentGeneration"
+      ) && (!parents.isArray || parents.isEmpty) &&
+      t.path("kind").asText() == "materialized" && t.path("identity").asText() == target.identity &&
+      t.path("path").asText() == target.dataPath && t.path("deltaTableId").asText() == target.deltaTableId &&
+      t.path("tableId").asText() == target.tableId
+    }
+  }
+
+  private def hasParentGeneration(event: JsonNode, parent: StreamingTableCascadeTarget): Boolean = {
+    val entries = event.path("parentGenerations")
+    if (!entries.isArray) {
+      event.path("causedBy").asText() == parent.identity &&
+      event.path("parentGeneration").asText() == generation(parent)
+    } else {
+      var index = 0
+      var found = false
+      while (index < entries.size() && !found) {
+        val entry = entries.get(index)
+        found = entry.path("identity").asText() == parent.identity &&
+          entry.path("generation").asText() == generation(parent)
+        index += 1
+      }
+      found
     }
   }
 

@@ -75,6 +75,114 @@ class ManagedTableCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
       ).foreach(name => spark.catalog.tableExists(name) shouldBe false)
     }
 
+    it("records every parent generation when a materialized descendant is shared by a streaming diamond") {
+      createDeltaSource("managed_stream_diamond_source", "id INT, value STRING")
+      insertRows("managed_stream_diamond_source", "(1, 'one')")
+      val root = createStreamingSql(
+        """CREATE STREAMING TABLE managed_stream_diamond_root
+          |AS SELECT id, value FROM STREAM managed_stream_diamond_source""".stripMargin
+      )
+      process(root)
+      val left = createStreamingSql(
+        """CREATE STREAMING TABLE managed_stream_diamond_left
+          |AS SELECT id, value FROM STREAM managed_stream_diamond_root""".stripMargin
+      )
+      process(left)
+      val right = createStreamingSql(
+        """CREATE STREAMING TABLE managed_stream_diamond_right
+          |AS SELECT id, value FROM STREAM managed_stream_diamond_root""".stripMargin
+      )
+      process(right)
+      spark
+        .sql(
+          "CREATE MATERIALIZED VIEW managed_stream_diamond_shared AS " +
+            "SELECT l.id, l.value FROM managed_stream_diamond_left l " +
+            "JOIN managed_stream_diamond_right r ON l.id = r.id"
+        )
+        .collect()
+      val sharedMeta = MvCatalog
+        .lookup(
+          spark,
+          org.apache.spark.sql.catalyst.TableIdentifier("managed_stream_diamond_shared")
+        )
+        .get
+      val sharedTarget = StreamingTableManager.resolveMaterializedCascadePlan(spark, sharedMeta).root
+      def cascadeTarget(name: String): StreamingTableCascadeTarget = {
+        val target = StreamingTableMetadata.resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
+        StreamingTableCascadeTarget(
+          "streaming",
+          target.name,
+          target.identity,
+          target.dataPath,
+          target.deltaTableId,
+          target.tableId,
+          StreamingTableMetadata.readManifest(spark, target).sourcePaths
+        )
+      }
+      val leftTarget  = cascadeTarget("managed_stream_diamond_left")
+      val rightTarget = cascadeTarget("managed_stream_diamond_right")
+      val expected = Map(
+        leftTarget.identity  -> StreamingDropRecovery.generation(leftTarget),
+        rightTarget.identity -> StreamingDropRecovery.generation(rightTarget)
+      )
+
+      spark.sql("DROP STREAMING TABLE managed_stream_diamond_root").collect()
+
+      val sharedArchives = archivedManagedTargets(
+        Seq("managed_stream_diamond_shared"),
+        StreamingDependencyCatalog.materializedIdentity("managed_stream_diamond_shared")
+      )
+      sharedArchives should have size 1
+      val parents = checkpointArchiveEvent(sharedArchives.head).path("parentGenerations")
+      parents.isArray shouldBe true
+      val entries = (0 until parents.size()).map { index =>
+        parents.get(index).path("identity").asText() -> parents.get(index).path("generation").asText()
+      }.toMap
+      entries shouldBe expected
+      StreamingDropRecovery.materializedArchive(spark, sharedTarget, leftTarget).isDefined shouldBe true
+      StreamingDropRecovery.materializedArchive(spark, sharedTarget, rightTarget).isDefined shouldBe true
+      Seq("managed_stream_diamond_root", "managed_stream_diamond_left", "managed_stream_diamond_right")
+        .foreach(name => spark.catalog.tableExists(name) shouldBe false)
+    }
+
+    it("refuses a live replacement of a materialized parent before dropping its dependent view") {
+      createDeltaSource("managed_mv_replacement_source", "id INT, value STRING")
+      insertRows("managed_mv_replacement_source", "(1, 'original')")
+      spark
+        .sql(
+          "CREATE MATERIALIZED VIEW managed_mv_replacement_parent AS " +
+            "SELECT id, value FROM managed_mv_replacement_source"
+        )
+        .collect()
+      spark
+        .sql(
+          "CREATE MATERIALIZED VIEW managed_mv_replacement_child AS " +
+            "SELECT id, value FROM managed_mv_replacement_parent"
+        )
+        .collect()
+      val parentId   = org.apache.spark.sql.catalyst.TableIdentifier("managed_mv_replacement_parent")
+      val childId    = org.apache.spark.sql.catalyst.TableIdentifier("managed_mv_replacement_child")
+      val parentMeta = MvCatalog.lookup(spark, parentId).get
+      val childMeta  = MvCatalog.lookup(spark, childId).get
+      spark.sessionState.catalog.dropTable(parentId, ignoreIfNotExists = false, purge = false)
+      val replacementLocation = new org.apache.hadoop.fs.Path(parentMeta.location + "_replacement").toString
+      spark
+        .sql(
+          s"CREATE TABLE managed_mv_replacement_parent USING DELTA LOCATION '$replacementLocation' AS " +
+            "SELECT 99 AS id, 'replacement' AS value"
+        )
+        .collect()
+
+      intercept[org.apache.spark.sql.AnalysisException] {
+        spark.sql("DROP MATERIALIZED VIEW managed_mv_replacement_parent").collect()
+      }
+
+      MvCatalog.lookup(spark, parentId) shouldBe None
+      MvCatalog.lookup(spark, childId) shouldBe Some(childMeta)
+      spark.sql("SELECT * FROM managed_mv_replacement_parent").collect().map(_.getInt(0)).toSeq shouldBe Seq(99)
+      spark.sql("SELECT * FROM managed_mv_replacement_child").collect().map(_.getInt(0)).toSeq shouldBe Seq(1)
+    }
+
     it("drops a materialized and streaming mixed chain before rebuilding its streaming root") {
       createDeltaSource("managed_mixed_rebuild_source", "id INT, value STRING")
       insertRows("managed_mixed_rebuild_source", "(1, 'one')")

@@ -173,7 +173,7 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
           // A restored edge can outlive both relations. For an unlinked parent the caller
           // also requires an archive event binding BOTH generations before retiring the row.
           if (
-            ((isView && direct.nonEmpty && original.isEmpty) || (unlinked && live.isEmpty)) &&
+            ((isView && direct.nonEmpty && original.isEmpty && live.isEmpty) || (unlinked && live.isEmpty)) &&
             (same || claimed) && staged.forall(_.tableId == id) &&
             saved.forall(s => exact(s.dataPath, s.tableId)) &&
             pins.forall(p => exact(p.deltaLogDataPath, p.deltaTableMetadataId))

@@ -5,7 +5,11 @@ import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.{FeatureGate, MvCatalog, StagingCatalog, StagingDelta, StreamingDependencyCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import java.io.{File, IOException}
+import java.net.URI
+import java.nio.file.{Files, Paths}
 import java.util.concurrent.atomic.AtomicBoolean
 
 object StreamingDropTestFs {
@@ -45,6 +49,12 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
 
   private def target(name: String) =
     StreamingTableMetadata.resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
+
+  private def materializedTarget(name: String): StreamingTableCascadeTarget = {
+    val ident = spark.sessionState.sqlParser.parseTableIdentifier(name)
+    val meta  = MvCatalog.lookup(spark, ident).getOrElse(fail(s"Missing materialized view $name"))
+    StreamingTableManager.resolveMaterializedCascadePlan(spark, meta).root
+  }
 
   private def start(name: String, source: String, external: Boolean = false) = {
     val location = if (external) s"LOCATION '${new File(warehouseDir, s"${name}_data").toURI}'" else ""
@@ -165,6 +175,13 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
       try intercept[AnalysisException](drop(name)).getMessage should include("Failed to archive")
       finally StreamingDropTestFs.rejectRename = None
       archives(old) shouldBe empty
+      val eventPath = new Path(old.checkpointLocation, StreamingTableMetadata.ArchiveEventFile)
+      val fs        = eventPath.getFileSystem(spark.sessionState.newHadoopConf())
+      val legacy    = new ObjectMapper().readTree(fs.open(eventPath)).asInstanceOf[ObjectNode]
+      legacy.remove("dropReceipt")
+      val output = fs.create(eventPath, true)
+      try output.write(new ObjectMapper().writeValueAsBytes(legacy))
+      finally output.close()
       intercept[AnalysisException](start(name, s"${name}_src")).getMessage should include("retry DROP")
       drop(name) shouldBe "dropped"
       gone(old)
@@ -271,6 +288,43 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
   }
 
   if (!sync) {
+    it("preflights the resolved archive destination before stopping the streaming writer") {
+      val name            = s"${prefix}_archive_destination"
+      val writer          = root(name)
+      val old             = target(name)
+      val destination     = StreamingTableMetadata.archivePath(spark, old, spark.conf.get(archive))
+      val destinationPath = Paths.get(destination.toUri)
+      val targetPath      = Paths.get(new URI(old.dataPath))
+      Files.createDirectories(destinationPath.getParent)
+      Files.createSymbolicLink(destinationPath, targetPath)
+      StreamingDropTestFs.rejectRename = Some(new Path(old.checkpointLocation))
+      try {
+        intercept[AnalysisException](drop(name)).getMessage should include("archive destination")
+        writer.isActive shouldBe true
+        target(name) shouldBe old
+        archives(old) shouldBe empty
+      } finally {
+        StreamingDropTestFs.rejectRename = None
+        Files.deleteIfExists(destinationPath)
+        writer.stop()
+      }
+    }
+
+    it("archives a materialized DROP root before root cleanup and reuses it on retry") {
+      val name  = s"${prefix}_materialized_root"
+      val child = s"${name}_child"
+      sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id").collect()
+      sql(s"CREATE MATERIALIZED VIEW $name AS SELECT id FROM ${name}_src").collect()
+      sql(s"CREATE MATERIALIZED VIEW $child AS SELECT id FROM $name").collect()
+      val rootTarget = materializedTarget(name)
+      sql(s"DROP MATERIALIZED VIEW $name").collect()
+
+      StreamingDropRecovery.materializedRootArchive(spark, rootTarget).isDefined shouldBe true
+      spark.catalog.tableExists(name) shouldBe false
+      spark.catalog.tableExists(child) shouldBe false
+      MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)) shouldBe empty
+    }
+
     it("preflights mixed cascades before streaming DROP, rebuild or materialized DROP") {
       val parent = s"${prefix}_mixed"
       val mv     = s"${parent}_mv"

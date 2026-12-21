@@ -15526,14 +15526,14 @@ case class DropMaterializedViewCommand(
         )
       )
       val preflight = MvCatalog.lookupForRelation(spark, name).map { meta =>
-        val descendants = StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta)
-        (meta, descendants, MvCatalog.mvIdentity(meta), mvBackingIdentity(spark, meta))
+        val plan = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta)
+        (meta, plan, MvCatalog.mvIdentity(meta), mvBackingIdentity(spark, meta))
       }
       val rootIdentity =
         StreamingDependencyCatalog.materializedIdentity(preflight.map(p => metaName(p._1.name)).getOrElse(viewName))
       val lockKeys =
         mvLockKeys(spark, name, preflight.map(_._1)) ++
-          Seq(name.table, rootIdentity) ++ preflight.toSeq.flatMap(_._2.map(_.identity))
+          Seq(name.table, rootIdentity) ++ preflight.toSeq.flatMap(_._2.descendants.map(_.identity))
       val publish = RefreshMutex.withLocks(lockKeys, admissionDeadline) {
         MvCatalog.lookupForRelation(spark, name) match {
           case None if ifExists =>
@@ -15545,7 +15545,7 @@ case class DropMaterializedViewCommand(
               Map("relationName" -> sqlIdent(name))
             )
           case Some(meta) =>
-            val (plannedMeta, descendants, plannedMvIdentity, plannedBackingIdentity) = preflight.getOrElse {
+            val (plannedMeta, plan, plannedMvIdentity, plannedBackingIdentity) = preflight.getOrElse {
               throw new AnalysisException(
                 "_LEGACY_ERROR_TEMP_2273",
                 Map("message" -> s"Materialized view '$viewName' appeared during DROP admission")
@@ -15560,8 +15560,8 @@ case class DropMaterializedViewCommand(
                 "_LEGACY_ERROR_TEMP_2273",
                 Map("message" -> s"Materialized view '$viewName' changed during DROP admission")
               )
-            val verified = StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta)
-            if (verified != descendants)
+            val verified = StreamingTableManager.resolveMaterializedCascadePlan(spark, meta)
+            if (verified != plan)
               throw new AnalysisException(
                 "_LEGACY_ERROR_TEMP_2273",
                 Map(
@@ -15580,8 +15580,8 @@ case class DropMaterializedViewCommand(
               status = "planned",
               details = Seq(
                 "reason"          -> cascadeReason,
-                "dependent_count" -> descendants.size,
-                "dependents" -> descendants.zipWithIndex.map { case (target, index) =>
+                "dependent_count" -> plan.descendants.size,
+                "dependents" -> plan.descendants.zipWithIndex.map { case (target, index) =>
                   Map(
                     "order"     -> index,
                     "kind"      -> target.kind,
@@ -15593,17 +15593,19 @@ case class DropMaterializedViewCommand(
                 }
               )
             )
-            StreamingTableManager.withCascadeLocks(spark, descendants, admissionDeadline) {
+            StreamingTableManager.withCascadeLocks(spark, plan.descendants, admissionDeadline) {
               StreamingTableManager.dropResolvedCascade(
                 spark,
-                descendants,
+                plan.descendants,
                 org.openivm.spark.streaming.StreamingArchiveContext(
                   action = "cascade",
                   operationId = operationId,
                   rootTarget = rootIdentity,
                   causedBy = Some(rootIdentity)
                 ),
-                stopDeadline
+                stopDeadline,
+                root = Some(plan.root),
+                parentsByIdentity = plan.parentsByIdentity
               )
               MaterializedViewLifecycle.dropOne(spark, name, meta, operationId)
               OpenIvmStateSync.prepareDropBackup(spark, removed = true)
