@@ -288,6 +288,96 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
   }
 
   if (!sync) {
+    it("protects streaming and materialized destinations from a parked sibling before retirement") {
+      val name  = s"${prefix}_parked"
+      val child = s"${name}_z"
+      val late  = s"${name}_a"
+      val mv    = s"${name}_mv"
+      sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id")
+      sql(s"CREATE MATERIALIZED VIEW $name AS SELECT id FROM ${name}_src")
+      start(child, name, external = true).stop()
+      val old = target(child)
+      interrupt(child)(removing(old))
+      val parked = StreamingDropRecovery.resolve(spark, Seq(child)).get.parked
+      val writer = start(late, name)
+      try {
+        sql(s"CREATE MATERIALIZED VIEW $mv AS SELECT id FROM $late")
+        val rootMeta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)).get
+        def plan     = StreamingTableManager.resolveMaterializedCascadePlan(spark, rootMeta)
+        Seq(late, mv).foreach { reader =>
+          val planned = plan.descendants.find(_.name.last == reader).get
+          val dir   = StreamingTableMetadata.archivePath(spark, planned.name, planned.identity, spark.conf.get(archive))
+          val route = Paths.get(dir.toUri)
+          Files.createDirectories(route.getParent)
+          Files.createSymbolicLink(route, Paths.get(parked.toUri))
+          try intercept[AnalysisException](plan).getMessage should include("archive destination")
+          finally Files.deleteIfExists(route)
+          writer.isActive shouldBe true
+          archives(old) should have size 1
+        }
+        sql(s"DROP MATERIALIZED VIEW $name")
+        gone(old)
+      } finally writer.stop()
+    }
+
+    Seq(false, true).foreach { cascade =>
+      it(s"rejects a live rebuild event before issuing any DROP receipt (cascade=$cascade)") {
+        val name  = s"${prefix}_event_$cascade"
+        val child = s"${name}_z"
+        root(name).stop()
+        if (cascade) start(child, name).stop()
+        val conflict = target(if (cascade) child else name)
+        val rebuild = s"CREATE STREAMING TABLE $name OPTIONS ('onQueryChange'='rebuild') " +
+          s"AS SELECT id + 1 AS id FROM STREAM ${name}_src"
+        StreamingDropTestFs.rejectRename = Some(new Path(conflict.checkpointLocation))
+        try intercept[AnalysisException](sql(rebuild).collect()).getMessage should include("Failed to archive")
+        finally StreamingDropTestFs.rejectRename = None
+        val pending = StreamingTableMetadata.pendingResetIntent(spark, target(name)).get
+        intercept[AnalysisException](drop(name, ifExists = true)).getMessage should include("Conflicting archive event")
+        if (cascade) intercept[AnalysisException](drop(child)).getMessage should include("Conflicting archive event")
+        StreamingDropRecovery.requireNoPendingDrop(spark, conflict.identity)
+        StreamingTableMetadata.pendingResetIntent(spark, target(name)) shouldBe Some(pending)
+        val query = spark.streams.get(sql(rebuild).head().getAs[String]("query_id"))
+        try query.processAllAvailable()
+        finally query.stop()
+        assertMvCorrect(name, "SELECT 2 AS id")
+        if (cascade) start(child, name).stop()
+      }
+    }
+
+    Seq("rename", "parked", "reused").foreach { cut =>
+      it(s"refuses an unfinished reset child with a pending DROP or a reused path ($cut)") {
+        val name  = s"${prefix}_journal_$cut"
+        val child = s"${name}_child"
+        root(name).stop()
+        val parent = target(name)
+        spark.sql(s"CREATE TABLE ${name}_alias USING DELTA LOCATION '${parent.dataPath}'").collect()
+        sql(s"CREATE MATERIALIZED VIEW ${name}_mv REFRESH POLICY FULL AS SELECT id FROM ${name}_alias")
+        start(child, s"${name}_mv", external = true).stop()
+        val old = target(child)
+        val rebuild = s"CREATE STREAMING TABLE $name OPTIONS ('onQueryChange'='rebuild') " +
+          s"AS SELECT id + 1 AS id FROM STREAM ${name}_src"
+        StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => throw new IllegalStateException("journal cut"))
+        try {
+          intercept[IllegalStateException](sql(rebuild).collect()).getMessage should include("journal cut")
+          val pending = StreamingTableMetadata.pendingResetIntent(spark, parent).get
+          if (cut == "rename") {
+            StreamingDropTestFs.rejectRename = Some(new Path(old.checkpointLocation))
+            try intercept[AnalysisException](drop(child)).getMessage should include("Failed to archive")
+            finally StreamingDropTestFs.rejectRename = None
+          } else {
+            if (cut == "parked") interrupt(child)(removing(old)) else drop(child) shouldBe "dropped"
+            sql(s"CREATE TABLE ${name}_other USING DELTA LOCATION '${old.dataPath}' AS SELECT 88 AS id")
+          }
+          intercept[AnalysisException](sql(rebuild).collect()).getMessage should include(
+            if (cut == "reused") "not marked as OpenIVM-owned" else "pending"
+          )
+          StreamingTableMetadata.pendingResetIntent(spark, parent) shouldBe Some(pending)
+          if (cut == "rename") target(child) shouldBe old else assertMvCorrect(s"${name}_other", "SELECT 88 AS id")
+        } finally StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())
+      }
+    }
+
     it("preflights the resolved archive destination before stopping the streaming writer") {
       val name            = s"${prefix}_archive_destination"
       val writer          = root(name)
@@ -478,6 +568,9 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
       val leaf     = start(child, mv)
       val original = spark.conf.get(archive)
       try {
+        spark.conf.unset(archive)
+        intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW $mv").collect()).getMessage should include(archive)
+        leaf.isActive shouldBe true
         spark.conf.set(archive, new Path(mvDataLocation(mv), "archive").toString)
         intercept[AnalysisException](drop(parent)).getMessage should include(archive)
         spark.conf.set(archive, new Path(delta.getParent, "archive").toString)

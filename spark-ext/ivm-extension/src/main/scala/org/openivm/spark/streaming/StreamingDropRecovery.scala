@@ -214,7 +214,7 @@ private[streaming] object StreamingDropRecovery {
       target: StreamingTableCascadeTarget,
       parents: Seq[StreamingTableCascadeTarget]
   ): Option[Path] = {
-    if (parents.isEmpty) return None
+    if (parents.isEmpty || FeatureGate.streamingCheckpointArchiveUri(spark).isEmpty) return None
     val dir = archivePath(spark, target.name, target.identity, archiveRoot(spark))
     uniqueArchive(spark, dir) { (event, path) =>
       val t = event.path("target")
@@ -279,14 +279,45 @@ private[streaming] object StreamingDropRecovery {
     t.path("tableId").asText() == target.tableId
   }
 
-  private def validEvent(event: JsonNode, dir: Path, format: String): Boolean =
+  private def validHeader(event: JsonNode, format: String): Boolean =
     event.path("format").asText() == format && event.path("formatVersion").isInt &&
       event.get("formatVersion").asInt() == 1 && !event.has("decision") &&
       Seq("eventId", "operationId", "rootTarget").forall(k =>
         event.path(k).isTextual && event.get(k).asText().nonEmpty
       ) &&
-      event.path("archivedAtUtcEpochMillis").isIntegralNumber &&
+      event.path("archivedAtUtcEpochMillis").isIntegralNumber
+
+  private def validEvent(event: JsonNode, dir: Path, format: String): Boolean =
+    validHeader(event, format) &&
       dir.getName == s"$CheckpointDirectory-${event.get("archivedAtUtcEpochMillis").asLong()}"
+
+  def verifyLiveEvent(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      binding: String,
+      action: String,
+      root: String,
+      cause: Option[String]
+  ): Unit = {
+    val path = new Path(target.checkpointLocation, ArchiveEventFile)
+    val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (fs.exists(path)) {
+      val prior     = parse(readText(fs, path), path)
+      val sameCause = Option(prior.get("causedBy")).map(_.textValue()) == cause
+      // Receipt-less v1 cascades recorded the root even for a nested child.
+      val compatible =
+        if (prior.has("dropReceipt")) sameCause && prior.path("dropReceipt").textValue() == binding
+        else
+          sameCause || (action == "cascade" && root != target.identity && cause.exists(_.nonEmpty) &&
+            prior.path("causedBy").textValue() == root)
+      val expected = archiveTarget("streaming", target.identity, target.dataPath, target.deltaTableId, target.tableId)
+      if (
+        !validHeader(prior, "openivm-streaming-checkpoint-archive") || prior.path("target") != expected ||
+        prior.path("action").textValue() != action || prior.path("rootTarget").textValue() != root || !compatible
+      )
+        invalid(s"Conflicting archive event for ${target.sqlIdentifier}")
+    }
+  }
 
   private def verifyArchive(spark: SparkSession, drop: Drop, dir: Path): Unit = {
     val fs     = dir.getFileSystem(spark.sessionState.newHadoopConf())
@@ -307,14 +338,8 @@ private[streaming] object StreamingDropRecovery {
   private def verifyResidue(spark: SparkSession, drop: Drop): Unit = {
     val target = drop.target
     val fs     = drop.data.getFileSystem(spark.sessionState.newHadoopConf())
-    if (fs.exists(drop.data)) {
-      DeltaLog.invalidateCache(spark, drop.data)
-      if (
-        fs.exists(drop.parked) || drop.retiring || !fs.exists(new Path(drop.data, "_delta_log")) ||
-        targetFromLog(spark, target.name, DeltaLog.forTable(spark, drop.data), requireTableIdMarker = true) != target
-      )
-        invalid(s"Residual streaming target ${target.sqlIdentifier} changed generation; refusing deletion")
-    }
+    if (verifyUnlinkedData(spark, target) && (fs.exists(drop.parked) || drop.retiring))
+      invalid(s"Residual streaming target ${target.sqlIdentifier} changed generation; refusing deletion")
     if (fs.exists(drop.parked)) {
       val path = drop.parked
       if (fs.getFileLinkStatus(path).isSymlink) invalid(s"Cannot retire a linked path '$path'")
@@ -364,6 +389,7 @@ private[streaming] object StreamingDropRecovery {
     val store  = ticket.getFileSystem(spark.sessionState.newHadoopConf())
     if (resolve(spark, target.name) != Some(drop))
       invalid(s"Target ${target.sqlIdentifier} changed during DROP cleanup")
+    verifyLiveEvent(spark, target, drop.binding, context.action, context.rootTarget, context.causedBy)
     if (!store.exists(ticket)) {
       val bytes = drop.receipt.getBytes(StandardCharsets.UTF_8)
       if (bytes.length > MaxJsonBytes) invalid(s"DROP receipt for ${target.sqlIdentifier} exceeds $MaxJsonBytes bytes")
