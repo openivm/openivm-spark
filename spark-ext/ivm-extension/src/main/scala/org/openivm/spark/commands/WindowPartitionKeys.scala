@@ -103,8 +103,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     case _ => false
   }
 
+  // A sort key orders by its child's bytes without materializing them. The child is still checked.
   private def producesBytes(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal | _: Encode | _: Unhex => true
+    case _: SortOrder                                     => true
     case c: Cast =>
       c.dataType == BinaryType && (c.child.dataType.isInstanceOf[StringType] || c.child.dataType == BinaryType)
     case _ => passesBytes(e)
@@ -113,7 +115,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private def readsBytes(e: Expression): Boolean = e match {
     case _: Md5 | _: Sha1 | _: Sha2 | _: Crc32 | _: HashExpression[_] | _: Base64 | _: Hex | _: Length |
         _: OctetLength | _: BitLength | _: BinaryComparison | _: In | _: InSet | _: IsNull | _: IsNotNull |
-        _: SortOrder | _: WindowSpecDefinition | _: Count =>
+        _: SortOrder | _: WindowSpecDefinition | _: RankLike | _: Count =>
       true
     // A top-level cast of bytes to text decodes them as UTF-8 under every output style. Only a constant
     // (the compiled spelling of a struct field name) is exempt; a column payload stays conservative.
