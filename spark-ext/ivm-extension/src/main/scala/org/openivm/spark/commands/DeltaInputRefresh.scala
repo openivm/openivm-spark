@@ -203,17 +203,17 @@ private[commands] object DeltaInputRefresh {
           (written || (lag.isEmpty && provesTargetInterval(target, start, base, None))),
         s"Unproven Delta input publication for $view"
       )
-      val encoded  = pending.get("cut").asText()
-      val restored = DeltaInputs.recorded(spark, view, query, pinned, encoded, scope.digest)
-      val clock    = pending.get("clock").asText()
+      val encoded = pending.get("cut").asText()
+      val restore = DeltaInputs.validateRecorded(spark, view, query, pinned, encoded, scope.digest)
+      val clock   = pending.get("clock").asText()
       program.previous(Map(ClockedCdf.Property -> clock))
-      // Only our transaction can publish the prepared cut. After maintenance alone,
-      // collect again from the catalog so reclaim can discard the unwritten segments.
+      // A prior reclaim may have removed unwritten segments before clearing the intent.
+      // Recollect from the committed vector unless our exact transaction needs finalizing.
       if (written) {
         val reason = pending.get("reason").asText()
         return result(
           meta,
-          restored,
+          restore(),
           base,
           encoded,
           clock,

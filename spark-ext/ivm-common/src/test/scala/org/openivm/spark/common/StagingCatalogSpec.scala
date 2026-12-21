@@ -11,7 +11,7 @@ import java.io.File
 import java.nio.file.Paths
 import java.sql.Timestamp
 import java.util.concurrent.CyclicBarrier
-import java.util.UUID
+import java.util.{TimeZone, UUID}
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
 
@@ -209,6 +209,61 @@ class StagingCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers
         StagingCatalog.collectFor(spark, "__probe_remaining__", Seq(baseTable)).map(_.stagingPath).toSet
 
       remaining shouldBe Set(dPartial.stagingPath, dNone.stagingPath)
+    }
+
+    it("retains a parent delta for a prepared child absent from the published inventory") {
+      val parent = "default.orders_prune_parent"
+      val child  = TableIdentifier("mv_pending_child", Some("default"))
+      val stage  = delta(parent, StagingDelta.OpTypes.MvViewDelta, s"$warehouseDir/stg/orders/child", 4000L)
+      MvCatalog.prepareCreateAsync(spark, child, Seq(parent)).await()
+      StagingCatalog.record(spark, stage)
+      StagingCatalog.pruneAfterRefresh(spark, parent, Seq.empty, pruneOwnDelta = true)
+      StagingCatalog.collectFor(spark, child.unquotedString, Seq(parent)) shouldBe Seq(stage)
+      StagingCatalog.pendingGarbage(spark) should not contain stage.stagingPath
+    }
+
+    it("prunes only through the tagged CREATE instant across JVM time zones and preserves legacy text on rewrite") {
+      StagingCatalog.ensureTables(spark)
+      val slowMv    = "mv_prune_zone_slow"
+      val fastMv    = "mv_prune_zone_fast"
+      val baseTable = "orders_prune_zone"
+      registerTrackedView(slowMv)
+      registerTrackedView(fastMv)
+
+      val baseline = ts(1000000L)
+      val covered  = delta(baseTable, "INSERT", s"$warehouseDir/stg/orders/covered", baseline.getTime)
+      val staged   = delta(baseTable, "INSERT", s"$warehouseDir/stg/orders/zone", baseline.getTime + 1)
+      Seq(covered, staged).foreach(StagingCatalog.record(spark, _))
+      StagingCatalog.markConsumed(spark, fastMv, Seq(covered.stagingPath, staged.stagingPath))
+
+      val previousZone = TimeZone.getDefault
+      try {
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+        val encoded = MvMetadata.changeWatermarkProperties(Map(baseTable -> ChangeWatermark.TxnTs(baseline)))
+        val legacy  = MvMetadata.watermarkProperties(Map(baseTable -> baseline))
+        TimeZone.setDefault(TimeZone.getTimeZone("GMT-08:00"))
+        val metadata = MvMetadata(
+          TableIdentifier(slowMv),
+          "SELECT 1",
+          0,
+          "SIMPLE_PROJECTION",
+          0L,
+          Seq(baseTable),
+          "",
+          warehouseDir,
+          baseline,
+          encoded
+        )
+        metadata.sourceWatermarks(baseTable) shouldBe baseline
+        val old = metadata.copy(properties = legacy)
+        MvMetadata.changeWatermarkProperties(old.changeWatermarks) shouldBe legacy
+        MvMetadata.watermarkProperties(old.sourceWatermarks) shouldBe legacy
+        val fast = metadata.copy(name = TableIdentifier(fastMv), properties = Map.empty)
+
+        StagingCatalog.pruneAfterRefresh(spark, fastMv, Seq(metadata, fast), pruneOwnDelta = false)
+        StagingCatalog.collectFor(spark, slowMv, Seq(baseTable)) shouldBe Seq(staged)
+        StagingCatalog.pendingGarbage(spark) should contain(covered.stagingPath)
+      } finally TimeZone.setDefault(previousZone)
     }
   }
 

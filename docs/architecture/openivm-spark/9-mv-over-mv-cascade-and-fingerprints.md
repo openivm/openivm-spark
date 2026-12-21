@@ -318,32 +318,17 @@ The current implementation has two related mechanisms:
 val WatermarkKeyPrefix: String = "_ivm_watermark:"
 ```
 
-Citation: `spark-ext/ivm-common/src/main/scala/org/openivm/spark/common/MvCatalog.scala:78-82`.
-The decoder reads those properties back into a `Map[String, Timestamp]`:
+Before CTAS, intercept CREATE captures the staging cut for each tracked source:
 
 ```scala
-def sourceWatermarks: Map[String, Timestamp] =
-  properties.iterator
-    .filter(_._1.startsWith(MvMetadata.WatermarkKeyPrefix))
-    .flatMap { case (k, v) =>
-      val src = k.stripPrefix(MvMetadata.WatermarkKeyPrefix)
-      scala.util.Try(Timestamp.valueOf(v)).toOption.map(ts => src -> ts)
-    }
-    .toMap
+MvMetadata.changeWatermarkProperties(propagation.currentWatermarks(spark, tracked)) ++ pinnedWatermarks
 ```
 
-Citation: `MvCatalog.scala:45-58`.
-At CREATE time the command captures current source watermarks before CTAS:
+`ChangeWatermark.TxnTs` encodes epoch milliseconds as `t:<millis>`. `MvMetadata.changeWatermarks`
+distinguishes these instants from legacy wall clocks. The latter still work for collection in the
+original driver zone, but neither reading them in another zone nor retrying CREATE can promote
+them to pruning evidence.
 
-```scala
-val watermarks     = StagingCatalog.currentWatermarks(spark, qualNames)
-val watermarkProps = MvMetadata.watermarkProperties(watermarks)
-val allProps =
-  properties ++ baseProps ++ countProp ++ havingProp ++ cascadeDeltaProps ++
-    compiledProps ++ watermarkProps
-```
-
-Citation: `MaterializedViewCommands.scala:665-673`.
 `currentWatermarks` scans each source staging DB and records the maximum staging timestamp already present:
 
 ```scala
@@ -363,60 +348,15 @@ properties.toSeq.sortBy(_._1).foreach { case (key, value) =>
 }
 ```
 
-Citation: `MvCatalog.scala:284-294`.
-At refresh time the command reads them:
+`InterceptChangePropagation.collectChanges` passes the decoded timestamps to
+`StagingCatalog.collectFor`, which also checks this reader's path receipts. After a write,
+`MvCatalog.finalizeIntercept` records `last_version` and the receipts in one per-MV RocksDB batch.
+A runtime-empty refresh records receipts without advancing the target version.
 
-```scala
-val sourceWatermarks = meta.sourceWatermarks
-```
+Both paths use `StagingCatalog.pruneAfterRefresh`. A late child with a tagged cut at or after
+the stage need not consume it. If the RocksDB reverse index includes a prepared child missing
+from the published catalog, the stage remains available for its CREATE retry.
 
-Citation: `MaterializedViewCommands.scala:793-795`.
-Then both the cheap pending-delta probe and the full collect use them:
-
-```scala
-!StagingCatalog.hasPendingDeltas(spark, viewNameStr, meta.sourceTables, sourceWatermarks)
-...
-StagingCatalog.collectFor(spark, viewNameStr, meta.sourceTables, sourceWatermarks)
-```
-
-Citation: `MaterializedViewCommands.scala:796-812`.
-Refresh completion is tracked by consumed markers.
-`postRefreshCleanup` marks every input staging path consumed:
-
-```scala
-val consumedPaths = stagingDeltas.map(_.stagingPath)
-StagingCatalog.markConsumed(spark, viewNameStr, consumedPaths)
-```
-
-Citation: `MaterializedViewCommands.scala:1273-1274`.
-`markConsumed` writes those paths into the downstream MV's per-MV RocksDB `consumed` column family:
-
-```scala
-OpenIvmRocksDBBatchOps.put(mvDb, batch, ConsumedCf, RocksDBCodec.utf8(path), Array.emptyByteArray)
-```
-
-Citation: `StagingCatalog.scala:270-279`.
-The MV's last Delta version is advanced separately in the per-MV `meta` column family under `last_version`:
-
-```scala
-OpenIvmRocksDBBatchOps.put(
-  perMvDb,
-  batch,
-  MetaCf,
-  LastVersionMetaKey,
-  RocksDBCodec.utf8(newVersion.toString)
-)
-```
-
-Citation: `MvCatalog.scala:485-503`.
-`postRefreshCleanup` calls that advance before marking consumed:
-
-```scala
-val newVersion = DeltaTableVersion.requireLatest(spark, meta.location)
-MvCatalog.advance(spark, name, newVersion)
-```
-
-Citation: `MaterializedViewCommands.scala:1269-1272`.
 So the precise current state model is:
 
 - staging rows carry monotonic-ish wall-clock `txnTs` keys;

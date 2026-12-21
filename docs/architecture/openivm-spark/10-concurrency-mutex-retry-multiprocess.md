@@ -555,8 +555,13 @@ In intercept mode with the RocksDB catalog, `postRefreshCleanup` orders the work
 1. Record a cascade view-delta if needed.
 1. Read the committed target version.
 1. Commit the target version and input staging receipts in one MV shard batch (`MvCatalog.finalizeIntercept`).
-1. List dependents and prune staging rows covered by their receipts or initial watermarks.
+1. List dependents and prune staging rows covered by their receipts or tagged initial instants.
 
+An incremental intercept CREATE publishes its RocksDB reverse dependencies before CTAS. Both
+write and runtime-empty refreshes check those edges after selecting deletion candidates. If
+a reader is absent from the catalog snapshot, its source stages survive for CREATE recovery.
+An abandoned edge can delay reclamation. The Delta catalog has no such early edges and does
+not use initial instants to retire stages.
 The target Delta commit and the RocksDB batch are still separate.
 
 ### Window A: crash after execute, before `MvCatalog.advance`
@@ -593,7 +598,8 @@ The staging paths are marked consumed for this MV.
 A later refresh of this MV should skip those staging paths.
 The unpruned base-table staging rows may remain on disk.
 That is a space leak or delayed cleanup, not a same-MV double-apply.
-A later prune can remove them when each reader has consumed the stage or already included it at CREATE.
+A later prune can remove them when every reader has a receipt or a proven CREATE cut for the stage.
+Legacy local timestamps remain readable but cannot establish that cut.
 
 ### Window D: crash during cascade view-delta recording
 

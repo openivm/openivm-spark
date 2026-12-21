@@ -68,8 +68,8 @@ final case class MvMetadata(
     * created downstream MV would double-apply upstream view-deltas it has
     * already absorbed via its initial CTAS).
     *
-    * Only `TxnTs`-encoded values (the intercept-mode default) round-trip to
-    * `Timestamp`.  CDF-mode `DeltaVersion` values are silently skipped here
+    * This compatibility view includes legacy local times and is not pruning evidence.
+    * CDF-mode `DeltaVersion` values are silently skipped here
     * because nothing inside the intercept path consumes them.  Use
     * [[changeWatermarks]] for the mode-agnostic form.
     */
@@ -78,7 +78,7 @@ final case class MvMetadata(
       .filter(_._1.startsWith(MvMetadata.WatermarkKeyPrefix))
       .flatMap { case (k, v) =>
         val src = k.stripPrefix(MvMetadata.WatermarkKeyPrefix)
-        scala.util.Try(Timestamp.valueOf(v)).toOption.map(ts => src -> ts)
+        ChangeWatermark.decodeTxnTs(v).map(txn => src -> txn.timestamp)
       }
       .toMap
 
@@ -86,8 +86,8 @@ final case class MvMetadata(
     * per-source watermark map.  Each value is dispatched to
     * [[ChangeWatermark.decodeDeltaVersion]] first (recognises the `v:` prefix
     * emitted by `CdfChangePropagation`) and then falls back to
-    * [[ChangeWatermark.decodeTxnTs]] (the historical `Timestamp.toString`
-    * shape emitted by the intercept path).  Values that decode to neither are
+    * [[ChangeWatermark.decodeTxnTs]] (explicit epoch-millisecond values and
+    * the historical `Timestamp.toString` shape). Values that decode to neither are
     * dropped — that is the safe default because the consumer
     * (`ChangePropagation`) handles a missing watermark by treating the source
     * as fully unconsumed.
@@ -284,7 +284,7 @@ object MvMetadata {
   private val CompileCacheRefreshTypeSuffix: String     = "refresh_type"
   private val CompileCacheRefreshTypeNameSuffix: String = "refresh_type_name"
 
-  /** Build the property-map entries for the given source-watermarks. */
+  /** Untyped timestamps may be decoded legacy values. Only fresh typed cuts can establish pruning evidence. */
   def watermarkProperties(watermarks: Map[String, Timestamp]): Map[String, String] =
     watermarks.map { case (src, ts) => s"$WatermarkKeyPrefix$src" -> ts.toString }
 
@@ -492,7 +492,7 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     }
   }
 
-  private def serializeName(id: TableIdentifier): String =
+  private[common] def serializeName(id: TableIdentifier): String =
     id.database.fold(id.identifier)(db => s"$db.${id.identifier}")
 
   private def deserializeName(s: String): TableIdentifier =
@@ -541,6 +541,17 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     else RocksDBCodec.splitComposite(encoded).map(RocksDBCodec.fromUtf8)
 
   private def dependentMvKey(serializedName: String): Array[Byte] = RocksDBCodec.utf8(serializedName)
+
+  // Startup runs before the registry can open stores. Read only the keys that define the reverse index.
+  def registration(read: OpenIvmRocksDB.ReadKey): Option[(String, Seq[String])] =
+    (read(MetaCf, NameMetaKey), read(MetaCf, SourceTablesMetaKey)) match {
+      case (Some(name), Some(sources)) => Some(RocksDBCodec.fromUtf8(name) -> decodeSourceTables(sources))
+      case (None, None)                => None
+      case _ => throw new java.io.IOException("openivm state-sync: incomplete local state for an MV registration")
+    }
+
+  def hasDependent(read: OpenIvmRocksDB.ReadKey, name: String): Boolean =
+    read(DependentMvsCf, dependentMvKey(name)).nonEmpty
 
   private def readProperties(db: OpenIvmRocksDB): Map[String, String] =
     collectPrefix(db, PropertiesCf, EmptyBytes).map { case (key, value) =>
@@ -599,12 +610,18 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     read(attemptsRemaining = 3)
   }
 
+  /** Includes reverse edges prepared by CREATE before its metadata is visible to viewsForSource. */
+  private[common] def indexedDependents(spark: SparkSession, sourceTable: String): Seq[String] =
+    if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable))) Nil
+    else
+      collectPrefix(openSourceDependencyDb(spark, sourceTable), DependentMvsCf, EmptyBytes).map { case (key, _) =>
+        RocksDBCodec.fromUtf8(key)
+      }
+
   private def dependentViewNames(spark: SparkSession, sourceTable: String): Seq[String] = {
     val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
     if (OpenIvmStatePaths.isExistingDb(path)) {
-      collectPrefix(openSourceDependencyDb(spark, sourceTable), DependentMvsCf, EmptyBytes).map { case (key, _) =>
-        RocksDBCodec.fromUtf8(key)
-      }.sorted
+      indexedDependents(spark, sourceTable).sorted
     } else {
       val names = list(spark)
         .filter(_.sourceTables.contains(sourceTable))
@@ -1134,7 +1151,7 @@ object MvCatalog {
     else backend(spark).prepareCreate(spark, name)
   }
 
-  /** A CREATE's metadata-shard preparation, running beside its initial data write. */
+  /** A CREATE's metadata-shard preparation and reverse-edge publication. */
   final class PreparedCreate private[MvCatalog] (task: java.util.concurrent.Future[Long]) {
 
     /** Waits for the preparation and returns how long it ran, in milliseconds.
@@ -1168,10 +1185,9 @@ object MvCatalog {
   }
 
   /** Starts [[prepareCreate]] plus early publication of the reverse-dependency
-    * entries on a background thread. Creating a RocksDB shard costs a dozen
-    * fsyncs, which stall for seconds behind the disk writeback of a large CTAS;
-    * started before the CTAS, that latency overlaps the data write instead of
-    * adding to it. Callers must [[PreparedCreate.await]] before publication or
+    * entries. Intercept readers need their edges before CTAS so pruning protects
+    * an interrupted initial load. Other loads can overlap the shard fsyncs with
+    * CTAS. Callers must [[PreparedCreate.await]] before publication or
     * cleanup, and must not hold the state barrier while waiting.
     */
   def prepareCreateAsync(spark: SparkSession, name: TableIdentifier, sources: Seq[String]): PreparedCreate = {

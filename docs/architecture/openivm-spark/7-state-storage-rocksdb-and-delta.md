@@ -106,9 +106,9 @@ trigger tables used to wake FullRefresh-demoted downstream MVs.
 | `_openivm/mvs/<safe>/rocksdb`                 | Per-MV metadata database.                      | `MvCatalog.upsert`.                                                    | `RefreshMaterializedViewCommand`.                                         | Removed by `MvCatalog.remove`; also closed in registry.                              |
 | `_openivm/mvs/<safe>/rocksdb` CF `meta`       | Fixed metadata keys for `MvMetadata`.          | `MvCatalog.writeMetadata`.                                             | `MvCatalog.readMetadata`.                                                 | Updated at CREATE and when `last_version` advances.                                  |
 | `_openivm/mvs/<safe>/rocksdb` CF `properties` | User and internal TBLPROPERTIES.               | `MvCatalog.rewriteProperties`.                                         | Refresh path, count cleanup, compile cache, watermarks.                   | Rewritten atomically as a map.                                                       |
-| `_openivm/mvs/<safe>/rocksdb` CF `consumed`   | Per-MV consumed staging paths.                 | `StagingCatalog.markConsumed`.                                         | `StagingCatalog.collectFor`, `hasPendingDeltas`, `pruneFullyConsumed`.    | Tombstone-like empty values; rows deleted only when all dependent MVs consumed.      |
+| `_openivm/mvs/<safe>/rocksdb` CF `consumed`   | Per-MV consumed staging paths.                 | `MvCatalog.finalizeIntercept` or `StagingCatalog.markConsumed`.         | `StagingCatalog.collectFor`, `hasPendingDeltas`, `pruneAfterRefresh`.     | Receipts are retained while their staging paths remain referenced.                   |
 | `_openivm/tables/<safe>/rocksdb`              | Per-source staging index database.             | `StagingCatalog.record`.                                               | `StagingCatalog.collectFor`.                                              | Created on first captured DML for a table.                                           |
-| `_openivm/tables/<safe>/rocksdb` CF `staging` | Pending staging delta index.                   | DML interception and MV cascade record.                                | Refresh collect path.                                                     | Rows pruned when all dependent MVs consumed them.                                    |
+| `_openivm/tables/<safe>/rocksdb` CF `staging` | Pending staging delta index.                   | DML interception and MV cascade record.                                | Refresh collect path.                                                     | Each reader needs a receipt or a proven CREATE cut before refresh can prune.         |
 | `_openivm/triggers/<safe>/<uuid>`             | Empty Delta trigger for non-cascade upstreams. | `postRefreshCleanup`.                                                  | Downstream FullRefresh-demoted MV only observes presence.                 | No central GC besides DROP/pruning paths.                                            |
 | `_ivm/views/<db>/<mvname>`                    | Physical materialized view Delta table.        | `CREATE MATERIALIZED VIEW`, refresh rewrite.                           | User queries and future refreshes.                                        | Deleted on DROP MV.                                                                  |
 | `_ivm/staging/<safe-table>/<op>/<ts>`         | Captured base-table DML rows.                  | `StagedDmlNode` or `DeltaStagingExec`.                                 | `StagingDeltaView.buildSourceDeltaViewSql`.                               | Data files may outlive index rows; index pruning is separate from file cleanup.      |
@@ -220,7 +220,7 @@ source name reconstructs the dependent MV list.
 | `_openivm/mvs/<safe>/rocksdb` | `meta`       | `location`                  | MV Delta path UTF-8         | CREATE MV                     | Refresh target path, DROP MV                           |
 | `_openivm/mvs/<safe>/rocksdb` | `meta`       | `created_at`                | epoch millis as UTF-8 long  | CREATE MV                     | Metadata listing and migration compatibility           |
 | `_openivm/mvs/<safe>/rocksdb` | `properties` | property key UTF-8          | property value UTF-8        | `MvCatalog.rewriteProperties` | Refresh path and debugging                             |
-| `_openivm/mvs/<safe>/rocksdb` | `consumed`   | staging path UTF-8          | empty bytes                 | `StagingCatalog.markConsumed` | `collectFor`, `hasPendingDeltas`, `pruneFullyConsumed` |
+| `_openivm/mvs/<safe>/rocksdb` | `consumed`   | staging path UTF-8          | empty bytes                 | `markConsumedInBatch`         | `collectFor`, `hasPendingDeltas`, `pruneAfterRefresh`  |
 
 The `consumed` CF is deliberately per MV.  That makes the idempotency question
 local: "has this MV already applied this path?"  The per-table staging index can
@@ -283,7 +283,7 @@ final case class MvMetadata(
 | `_ivm_emits_cascade_view_delta`  | boolean string                  | `MvMetadata.cascadeViewDeltaProperties` (`MvCatalog.scala:107-109`)                    | `MvMetadata.emitsCascadeViewDelta` (`MvCatalog.scala:65-73`)              | MV-over-MV cascade decisions                                                     |
 | `_ivm_compiled_sql`              | full OpenIVM refresh SQL string | CREATE MV compile cache (`MaterializedViewCommands.scala:658-664`) or refresh backfill | Cached incremental refresh (`MaterializedViewCommands.scala:908-918`)     | Incremental paths only; absent for FullRefresh                                   |
 | `_ivm_compiled_initial_load_sql` | OpenIVM initial-load SQL string | CREATE MV compile cache                                                                | Cached `CompiledRefresh` reconstruction                                   | Incremental paths; used with `_ivm_compiled_sql`                                 |
-| `_ivm_watermark:<source>`        | `Timestamp.toString`            | CREATE MV, before initial CTAS (`MaterializedViewCommands.scala:665-670`)              | `meta.sourceWatermarks` and `StagingCatalog.collectFor`                   | All paths that collect staging deltas                                            |
+| `_ivm_watermark:<source>`        | `t:<epochMillis>` or `v:<version>` | CREATE MV, before initial CTAS (`MvMetadata.changeWatermarkProperties`)               | `meta.changeWatermarks` and `StagingCatalog.collectFor`                   | New intercept instants or Delta versions; legacy timestamps remain readable      |
 | `_ivm_time_travel_pin_status`    | `APPLIED` / `NOT_APPLICABLE` / `COMPILE_FAILED` | CREATE MV (`MvMetadata.timeTravelPinProperties`)                      | `MvMetadata.timeTravelPinStatus`; REFRESH telemetry + fail-closed re-proof | All paths — reported on every REFRESH span and `[openivm-mv]` line               |
 | `_ivm_time_travel_pins`          | `;`-joined `<source>=<clause>`  | CREATE MV (`MvMetadata.timeTravelPinProperties`)                                       | `MvMetadata.timeTravelPins`; REFRESH pin-identity re-proof                 | All paths on a pinned view                                                       |
 | user TBLPROPERTIES               | string                          | `CREATE MATERIALIZED VIEW ... TBLPROPERTIES`                                           | Preserved and available for future behavior                               | Only if a future path reads them                                                 |
@@ -307,6 +307,9 @@ Watermarks live as properties with key prefix `_ivm_watermark:`.  They are
 captured before initial CTAS so a newly-created downstream MV does not consume
 staging rows it already absorbed in its initial load.  At refresh time,
 `StagingCatalog.collectFor` rejects staging rows with `txnTs <= watermark`.
+A legacy `Timestamp.toString` has no offset. Collection still interprets it in
+the driver's local zone, but recovery and typed rewrites preserve its original
+text. Only `t:` instants can prove timestamp coverage for RocksDB pruning.
 
 ______________________________________________________________________
 
@@ -700,9 +703,8 @@ flowchart TD
     AL --> AN
     AM --> AN
     AN --> AO[DeltaTable.history -> new version]
-    AO --> AP[MvCatalog.advance\nmeta.last_version]
-    AP --> AQ[StagingCatalog.markConsumed\nper-MV CF consumed]
-    AQ --> AR[StagingCatalog.pruneFullyConsumed]
+    AO --> AP[MvCatalog.finalizeIntercept\nlast_version and per-MV receipts]
+    AP --> AR[StagingCatalog.pruneAfterRefresh]
     AR --> AS[Drop temp source delta views]
     AS --> AT[Refresh returns]
 ```
@@ -712,9 +714,9 @@ Read path invariants:
 - `MvCatalog.lookup` is the source of truth for the MV row.
 - `StagingCatalog.collectFor` is the source of truth for pending deltas.
 - `properties/_ivm_compiled_sql` is trusted only after the fingerprint check.
-- `markConsumed` happens after the Delta refresh program succeeds.
-- `pruneFullyConsumed` deletes staging index rows only after every dependent MV
-  has a consumed marker.
+- RocksDB finalization records receipts after the Delta refresh program succeeds.
+- `pruneAfterRefresh` retains stages for unpublished RocksDB readers and for
+  any reader lacking both a receipt and a proven CREATE cut.
 
 ______________________________________________________________________
 

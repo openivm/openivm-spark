@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.openivm.spark.commands.CommandConcurrencyInjection
 import org.openivm.spark.common.{
   DeltaCommitClassifier,
   FeatureGate,
@@ -12,9 +13,31 @@ import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 
+import java.nio.file.{Files, Paths}
 import java.sql.Timestamp
 import java.util.UUID
+
+private[parity] object RuntimeEmptyTarget {
+  def unavailableAtFinalize(location: String)(refresh: => Unit): Unit = {
+    val log    = Paths.get(new org.apache.hadoop.fs.Path(location).toUri.getPath, "_delta_log")
+    val parked = log.resolveSibling("_parked_delta_log")
+    var moved  = false
+    try {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize {
+        Files.move(log, parked)
+        moved = true
+        DeltaLog.clearCache()
+      }(refresh)
+    } finally {
+      if (moved) {
+        Files.move(parked, log)
+        DeltaLog.clearCache()
+      }
+    }
+  }
+}
 
 class RuntimeEmptyDeltaSkipSpec extends IvmParitySpecBase("runtime-empty-delta-skip") with InterceptMode {
 
@@ -27,6 +50,64 @@ class RuntimeEmptyDeltaSkipSpec extends IvmParitySpecBase("runtime-empty-delta-s
     )
 
   describe("runtime empty-delta refresh skip") {
+    Seq("limit1_empty", "projected_union_net_zero").foreach { signal =>
+      it(s"retains pending stages when the runtime-empty target is unavailable ($signal)") {
+        restartSpark(extraSparkConf + ("spark.openivm.refresh.unionProjectedNetZero.enabled" -> "true"))
+        val mv        = s"rteds_missing_$signal"
+        val left      = s"${mv}_left"
+        val right     = s"${mv}_right"
+        val projected = signal == "projected_union_net_zero"
+        Seq(left, right).foreach { source =>
+          sql(s"CREATE TABLE $source (id INT, revision INT) USING DELTA")
+          sql(s"INSERT INTO $source VALUES (1,1)")
+        }
+        val query =
+          if (projected) s"SELECT id FROM $left UNION SELECT id FROM $right"
+          else s"SELECT l.id, r.revision FROM $left VERSION AS OF 1 l JOIN $right r ON l.id=r.id"
+        sql(s"CREATE MATERIALIZED VIEW $mv AS $query")
+        def meta   = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+        val before = meta
+        if (projected) sql(s"UPDATE $left SET revision = 2")
+        else {
+          sql(s"INSERT INTO $left VALUES (2,2)")
+          val path = s"$warehouseDir/rteds-empty-signed-${UUID.randomUUID()}"
+          spark.table(right).limit(0).selectExpr("*", "1 AS openivm_multiplicity").write.format("delta").save(path)
+          StagingCatalog.record(
+            spark,
+            StagingDelta(
+              s"default.$right",
+              StagingDelta.OpTypes.MvViewDelta,
+              path,
+              new Timestamp(System.currentTimeMillis()),
+              Seq.empty
+            )
+          )
+        }
+        def pending = StagingCatalog
+          .collectFor(spark, mv, before.sourceTables, before.sourceWatermarks)
+          .map(s => s.baseTable -> s.stagingPath)
+          .toSet
+        val staged = pending
+        staged should not be empty
+        if (!projected) staged.map(_._1) shouldBe before.sourceTables.toSet
+        intercept[IllegalStateException] {
+          RuntimeEmptyTarget.unavailableAtFinalize(before.location)(refreshMv(mv))
+        }.getMessage should include("no committed Delta version")
+        pending shouldBe staged
+        meta shouldBe before
+        refreshMv(mv)
+        pending shouldBe empty
+        mvDataVersion(mv) shouldBe before.lastVersion
+        assertMvCorrect(mv, query)
+        RefreshProfileCatalog
+          .scanAll(spark)
+          .exists(row =>
+            row.viewName.endsWith(mv) && row.stepName == "runtime_empty_delta_skip" && row.detail
+              .contains(s"signal=$signal")
+          ) shouldBe true
+      }
+    }
+
     it("consumes an actually empty staging batch without writing a new MV version") {
       sql("CREATE TABLE IF NOT EXISTS rteds_users(id INT, name STRING) USING DELTA")
       sql("INSERT INTO rteds_users VALUES (1, 'Alice'), (2, 'Bob')")

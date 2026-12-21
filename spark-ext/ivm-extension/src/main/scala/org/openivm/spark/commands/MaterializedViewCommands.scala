@@ -4639,10 +4639,19 @@ case class CreateMaterializedViewCommand(
     val createClockMicros = EvaluationClock.now()
     var createClock       = EvaluationClock.NotEvaluated
     try {
-      // Create the MV and source-dependency shards while CTAS runs, so their
-      // fsyncs overlap the data write instead of queueing behind its writeback.
-      // Publication remains after the data and catalog identity checks.
+      // A recoverable intercept CTAS must never precede its reverse edges. Other loads can overlap preparation.
+      val protectBeforeLoad = propagation.requiresDmlInterception && !forceFull
       preparedMetadata = Some(MvCatalog.prepareCreateAsync(spark, name, meta.sourceTables))
+      def awaitPreparation(): Unit = {
+        val preparationMs = profile.timeStep(
+          "create_prepare_metadata",
+          s"sources=${meta.sourceTables.size};overlapped_with_data_write=${!protectBeforeLoad}"
+        ) {
+          preparedMetadata.fold(0L)(_.await())
+        }
+        profile.appendStep("create_prepare_metadata_background", "", preparationMs)
+      }
+      if (protectBeforeLoad) awaitPreparation()
       CommandLocalState.withDmlBypass {
         try {
           try {
@@ -4837,13 +4846,7 @@ case class CreateMaterializedViewCommand(
           }
 
           CommandConcurrencyInjection.maybePauseAfterCreateDataWrite()
-          val preparationMs = profile.timeStep(
-            "create_prepare_metadata",
-            s"sources=${meta.sourceTables.size};overlapped_with_data_write=true"
-          ) {
-            preparedMetadata.fold(0L)(_.await())
-          }
-          profile.appendStep("create_prepare_metadata_background", "", preparationMs)
+          if (!protectBeforeLoad) awaitPreparation()
           MvColumnContract.verify(spark, dataLocation, requiredColumns, partitionColumns)
 
           // CREATE POST: strictly after the successful CTAS retry loop and before
@@ -6605,13 +6608,18 @@ case class RefreshMaterializedViewCommand(
         )
           meta.properties.get(WindowPartitionKeys.SettingsKey)
         else None
-      val recordCommittedCut = requireCommittedCut || promotableSettings.nonEmpty
+      // ADVANCE needs an authoritative cut for live peers, even when REFRESH writes no MV rows.
+      val mixedPinnedCdf = propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy && !forcedFull &&
+        stateLag.isEmpty && meta.refreshType != RefreshTypeCode.FullRefresh &&
+        preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.nonEmpty && changeFeedSources.nonEmpty
+      val recordCommittedCut = requireCommittedCut || promotableSettings.nonEmpty || mixedPinnedCdf
       var quietCdfRepair     = Map.empty[String, Long]
       val unionLogs          = Map.newBuilder[String, DeltaLog]
       def collectRegular(): Seq[ChangeBatch] = propagation match {
         case cdf: CdfChangePropagation =>
           if (resolvedCdf.nonEmpty)
             profile.appendStep("cdf_resolved_inputs", s"count=${resolvedCdf.size}", 0L)
+          var verifiedLookups = Set.empty[String]
           val (pending, lagging) = cdf.collectChangesAt(
             spark,
             viewNameStr,
@@ -6621,9 +6629,29 @@ case class RefreshMaterializedViewCommand(
             (source, snapshot) => {
               if (collectUnion) unionLogs += source    -> snapshot.deltaLog
               if (collectJoin) joinSnapshots += source -> snapshot
+              // ADVANCE applies only pinned deltas. A quiet live input must still be the
+              // table at the consumed cut, not a replacement with restarted versions.
+              if (
+                preparedSourceAdvance.nonEmpty && watermarksBySource.get(source).contains(snapshot.version) &&
+                CdfCreateSnapshots.trackedAtCreate(
+                  meta.properties,
+                  source,
+                  snapshot.deltaLog.dataPath.toString,
+                  snapshot.metadata.id,
+                  snapshot.version
+                )
+              ) verifiedLookups += source
             },
-            requireCommittedCut = requireCommittedCut
+            requireCommittedCut = requireCommittedCut,
+            replayFromCommittedCut = mixedPinnedCdf
           )
+          if (preparedSourceAdvance.nonEmpty)
+            changeFeedSources.find(s => !verifiedLookups.contains(s)).foreach { source =>
+              throw new IllegalStateException(
+                s"Cannot advance source versions for ${sqlIdent(name)}: unpinned source $source changed or " +
+                  "cannot be verified; run REFRESH MATERIALIZED VIEW first"
+              )
+            }
           // A consumed batch publishes its own end. Never overwrite it with an older repair.
           if (lagging.nonEmpty) quietCdfRepair = lagging -- pending.map(_.baseTable)
           pending
@@ -7152,13 +7180,23 @@ case class RefreshMaterializedViewCommand(
       lazy val consumedCut = MvMetadata.changeWatermarkProperties(
         CdfChangePropagation.consumedVersions(changeBatches).map { case (s, v) => s -> ChangeWatermark.DeltaVersion(v) }
       )
+      def verifySkippedCut(): Long = {
+        // No MV mutation to roll back. Reject a stale cut before taking the publication guard.
+        CommandConcurrencyInjection.maybePauseBeforeRefreshFinalize()
+        MvCommandHelper.verifyPinnedSourceIdentitiesAtPath(spark, name, refreshPinnedIdentities)
+        if (mixedPinnedCdf) {
+          joinedCut.verify()
+          MvStateLag.maintenanceVersion(spark, name, meta).getOrElse(meta.lastVersion)
+        } else DeltaTableVersion.requireLatest(spark, meta.location)
+      }
+
       def publishSkippedCut(properties: Map[String, String]): Unit =
         if (recordCommittedCut && consumedCut.nonEmpty)
           MvCatalog.updateProperties(spark, meta.name, properties ++ consumedCut)
 
       if (noWriteOutcome.nonEmpty) {
         val outcome = noWriteOutcome.get
-        enforcePinnedSourceIdentityGate(meta)
+        verifySkippedCut()
         consumeFrozenSourceDeltas()
         publishSkippedCut(meta.properties)
         propagation.markConsumed(spark, viewNameStr, changeBatches)
@@ -9644,8 +9682,8 @@ case class RefreshMaterializedViewCommand(
               )
               // Gate on pinned identity before consuming changes or publishing
               // any (source-advance) metadata for this no-MV-write skip.
+              val unchangedVersion = verifySkippedCut()
               beginPinnedGuardBeforeMutation()
-              enforcePinnedSourceIdentityGate(meta)
               // Mark the point past which this no-MV-write skip begins durable
               // publication (frozen-delta consume, source-advance metadata/version
               // publish, change-consume): a failure from here keeps the write-ahead
@@ -9653,7 +9691,6 @@ case class RefreshMaterializedViewCommand(
               // a clean revert.
               preparedSourceAdvance.foreach(_.markFinalizeStarted())
               consumeFrozenSourceDeltas()
-              val unchangedVersion = DeltaTableVersion.requireLatest(spark, meta.location)
               preparedSourceAdvance match {
                 case Some(advance) =>
                   MvCatalog.upsert(
@@ -11593,6 +11630,11 @@ case class RefreshMaterializedViewCommand(
                   Some(mergeTargetId)
                 else None
 
+              // Resolve only this refresh's generated aliases, directly to the verified
+              // end-version frames. A catalog temp view is not proof of a locked input.
+              def collectedWindow(sql: String): Option[LogicalPlan] =
+                AppendOnlyProjection.analyzeWithResolvedSources(spark, sql, currentSourceRelations, currentRelations)
+
               // A single-reader window can register the analyzed SELECT so
               // looking up the snapshot and executing the replacement do not each
               // re-resolve the same sources. Keep the normal SQL path for any other form.
@@ -11602,7 +11644,9 @@ case class RefreshMaterializedViewCommand(
                 if (!sql.startsWith(prefix) || lockedInputs.isEmpty || SparkTimeTravelSql.hasSnapshotPin(sql))
                   return false
                 val body = sql.substring(prefix.length).trim
-                val plan = AppendOnlyProjection.analyzeWithResolvedSources(spark, body, lockedInputs)
+                val plan =
+                  if (currentRelations.nonEmpty) collectedWindow(body)
+                  else AppendOnlyProjection.analyzeWithResolvedSources(spark, body, lockedInputs)
                 plan.filter(stableWindowSnapshot).exists { query =>
                   val ranked = if (groupRepairEnabled) UnionKeyLookups.ranked(query) else None
                   if (ranked.isDefined) profile.appendStep("window_union_rank_lookup", "", 0L)
@@ -11961,19 +12005,25 @@ case class RefreshMaterializedViewCommand(
                     }
                     current <- profile.timeStep("window_upstream_disjoint_probe") {
                       Try {
-                        val rows    = spark.sql(shared.query)
-                        val current = rows.queryExecution.analyzed
-                        val stored  = spark.sql(previous._1)
-                        val disjoint = current.output.map(a => a.name -> a.dataType) ==
-                          stored.schema.fields.toSeq.map(f => f.name -> f.dataType) &&
-                          stableWindowSnapshot(current) &&
-                          WindowActiveKeys.disjointUpstreamTimestamps(
-                            spark,
-                            current,
-                            stored,
-                            lockedUpstreams.map(_.deltaLogDataPath).toSet
-                          )
-                        if (disjoint) Some(rows) else None
+                        val rows =
+                          if (currentRelations.isEmpty) Some(spark.sql(shared.query))
+                          else
+                            collectedWindow(shared.query).map { plan =>
+                              org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan)
+                            }
+                        rows.filter { input =>
+                          val current = input.queryExecution.analyzed
+                          val stored  = spark.sql(previous._1)
+                          current.output.map(a => a.name -> a.dataType) ==
+                            stored.schema.fields.toSeq.map(f => f.name -> f.dataType) &&
+                            stableWindowSnapshot(current) &&
+                            WindowActiveKeys.disjointUpstreamTimestamps(
+                              spark,
+                              current,
+                              stored,
+                              lockedUpstreams.map(_.deltaLogDataPath).toSet
+                            )
+                        }
                       }.toOption.flatten
                     }
                   } yield (shared.query, stages, current)
@@ -14982,23 +15032,9 @@ case class RefreshMaterializedViewCommand(
     // the downstream MV's next REFRESH naturally sees the new MV-data Delta
     // version when changes are collected.
     if (propagation.requiresDmlInterception) {
-      val (allMvs, viewsByTable) = profile.timeObservedStep("finalize_dependency_inventory") {
-        val all = MvCatalog.list(spark)
-        val byTable = all
-          .filterNot(m => m.refreshPolicy == RefreshPolicy.Full || m.properties.contains(DeltaSourcePolicy.Property))
-          .flatMap(m => m.sourceTables.map(t => t -> metaName(m.name)))
-          .groupBy(_._1)
-          .map { case (t, pairs) => t -> pairs.map(_._2) }
-        (all, byTable)
-      }
+      val allMvs = profile.timeObservedStep("finalize_dependency_inventory") { MvCatalog.list(spark) }
       profile.timeObservedStep("finalize_prune_consumed") {
-        propagation.pruneConsumed(spark, viewsByTable, stagingBaselines(allMvs))
-        StagingCatalog.forgetConsumed(
-          spark,
-          viewNameStr,
-          viewsByTable.collect { case (table, views) if views.contains(viewNameStr) => table }.toSeq
-        )
-        if (!viewsByTable.contains(viewNameStr)) StagingCatalog.pruneUnconsumed(spark, viewNameStr)
+        StagingCatalog.pruneAfterRefresh(spark, viewNameStr, allMvs, pruneOwnDelta = true)
       }
 
       if (!meta.emitsCascadeViewDelta && !suppressNonCascadeTrigger) {
@@ -15064,11 +15100,6 @@ case class RefreshMaterializedViewCommand(
     if (!sourceLocal) recordWitness()
   }
 
-  private def stagingBaselines(views: Seq[MvMetadata]): Map[(String, String), Timestamp] =
-    views.iterator.flatMap { view =>
-      view.sourceWatermarks.iterator.map { case (source, ts) => (MvCommandHelper.metaName(view.name), source) -> ts }
-    }.toMap
-
   /** Consume source changes after proving their materialized runtime delta views
     * are empty. Unlike [[postRefreshCleanup]], this intentionally does not
     * advance the MV Delta version or synthesize downstream cascade triggers,
@@ -15080,24 +15111,10 @@ case class RefreshMaterializedViewCommand(
       viewNameStr: String,
       changeBatches: Seq[ChangeBatch]
   ): Unit = {
-    import MvCommandHelper._
-
     val propagation = ChangePropagationFactory.forSession(spark)
     propagation.markConsumed(spark, viewNameStr, changeBatches)
-    if (propagation.requiresDmlInterception) {
-      val allMvs = MvCatalog.list(spark)
-      val viewsByTable = allMvs
-        .filterNot(_.refreshPolicy == RefreshPolicy.Full)
-        .flatMap(m => m.sourceTables.map(t => t -> metaName(m.name)))
-        .groupBy(_._1)
-        .map { case (t, pairs) => t -> pairs.map(_._2) }
-      propagation.pruneConsumed(spark, viewsByTable, stagingBaselines(allMvs))
-      StagingCatalog.forgetConsumed(
-        spark,
-        viewNameStr,
-        viewsByTable.collect { case (table, views) if views.contains(viewNameStr) => table }.toSeq
-      )
-    }
+    if (propagation.requiresDmlInterception)
+      StagingCatalog.pruneAfterRefresh(spark, viewNameStr, MvCatalog.list(spark), pruneOwnDelta = false)
   }
 
   /** True for refresh types whose openivm-emitted MERGE preserves rows whose

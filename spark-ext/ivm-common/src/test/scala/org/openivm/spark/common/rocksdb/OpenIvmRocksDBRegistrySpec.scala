@@ -947,6 +947,242 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
   }
 
   describe("OpenIvmStateSync") {
+    final class Lineage {
+      val state  = newDir("lineage-local")
+      val local  = new File(state, "_openivm").getCanonicalFile
+      val remote = newDir("lineage-remote")
+      val spark = newSpark(
+        "state-lineage",
+        Seq(FeatureGate.StatePathKey -> state.getAbsolutePath, FeatureGate.StateSyncUriKey -> remote.toURI.toString)
+      )
+      val root = new org.apache.hadoop.fs.Path(remote.toURI)
+      def published =
+        OpenIvmStateSync.latestCommittedSnapshot(root.getFileSystem(spark.sessionState.newHadoopConf()), root)
+      def restart(): Unit = {
+        OpenIvmRocksDBRegistry.closeAll()
+        OpenIvmStateSync.resetForTesting()
+      }
+      def park(directory: File): File = {
+        restart()
+        Files.move(directory.toPath, new File(newDir("lineage-parked"), "copy").toPath).toFile
+      }
+      def reject(): Unit = {
+        val before = published
+        intercept[java.io.IOException](MvCatalog.list(spark)).getMessage should include("incomplete local state")
+        intercept[java.io.IOException](OpenIvmStateSync.backupNow(spark))
+        published shouldBe before
+      }
+    }
+
+    Seq("dependency", "MV").foreach { kind =>
+      it(s"admits a rolled back or interrupted first $kind batch without recovering the live store in preflight") {
+        val f      = new Lineage
+        val first  = sourceSharingMeta(1, "one")
+        val latest = first.copy(properties = Map("generation" -> "unpublished"))
+        val added  = sourceSharingMeta(2, "two").copy(sourceTables = Seq("lineage_fresh_source"))
+        MvCatalog.upsert(f.spark, first)
+        OpenIvmStateSync.backupNow(f.spark)
+        MvCatalog.updateProperties(f.spark, first.name, latest.properties)
+        val (path, families) =
+          if (kind == "dependency")
+            OpenIvmStatePaths.sourceDependencyDbPath(f.spark, added.sourceTables.head) ->
+              OpenIvmStatePaths.SourceDependencyColumnFamilies
+          else
+            OpenIvmStatePaths.perMvDbPath(f.spark, added.name.unquotedString) -> OpenIvmStatePaths.PerMvColumnFamilies
+        val db      = OpenIvmRocksDBRegistry.getOrOpen(f.spark, path, families)
+        val durable = new File(newDir("lineage-pre-commit"), "checkpoint")
+        val failure = new java.io.IOException("stop before first manifest")
+        db.setBeforeSyncWalHookForTesting { () =>
+          // Checkpoint the data and undo together, before the first logical commit.
+          db.checkpointTo(durable.toPath)
+          throw failure
+        }
+        intercept[java.io.IOException](MvCatalog.upsert(f.spark, added)) shouldBe failure
+        db.manifestVersions shouldBe empty
+        f.restart()
+        def check(): Unit = {
+          MvCatalog.list(f.spark) shouldBe Seq(latest)
+          MvCatalog.viewsForSource(f.spark, added.sourceTables.head) shouldBe empty
+        }
+        check()
+        val live = new File(path)
+        f.park(live)
+        Files.move(durable.toPath, live.toPath)
+        def image =
+          live.listFiles().filter(_.isFile).map(file => file.getName -> OpenIvmSnapshotArchive.sha256(file)).toMap
+        val before = image
+        OpenIvmStateSync.maybeRestore(f.spark)
+        image shouldBe before
+        check()
+        val retry = OpenIvmRocksDBRegistry.getOrOpen(f.spark, path, families)
+        retry.setAfterManifestHookForTesting(() => throw failure)
+        intercept[java.io.IOException](MvCatalog.upsert(f.spark, added)) shouldBe failure
+        f.restart()
+        if (kind == "dependency") {
+          // The edge committed first. It cannot expose the unfinished registration.
+          check()
+          MvCatalog.upsert(f.spark, added)
+        }
+        MvCatalog.viewsForSource(f.spark, added.sourceTables.head) shouldBe Seq(added)
+        OpenIvmStateSync.backupNow(f.spark)
+        f.park(f.local)
+        MvCatalog.list(f.spark).toSet shouldBe Set(latest, added)
+        MvCatalog.viewsForSource(f.spark, added.sourceTables.head) shouldBe Seq(added)
+      }
+    }
+
+    it("rejects a markerless local-only registration with no rollback proof") {
+      val f       = new Lineage
+      val dropped = sourceSharingMeta(2, "dropped").copy(sourceTables = Nil, querySql = "SELECT 2 AS id")
+      MvCatalog.upsert(f.spark, sourceSharingMeta(1, "one"))
+      MvCatalog.upsert(f.spark, dropped)
+      val path = OpenIvmStatePaths.perMvDbPath(f.spark, dropped.name.unquotedString)
+      val db   = OpenIvmRocksDBRegistry.getOrOpen(f.spark, path, Seq.empty)
+      val rows = db.prefixScan("meta", Array.emptyByteArray).toVector
+      MvCatalog.remove(f.spark, dropped.name)
+      OpenIvmStateSync.backupNow(f.spark)
+      val fresh = OpenIvmRocksDBRegistry.getOrOpen(f.spark, path, OpenIvmStatePaths.PerMvColumnFamilies)
+      fresh.appendUnsynced("meta", rows)
+      f.restart()
+      f.reject()
+    }
+
+    Seq("single", "multiple", "uncommitted").foreach { shape =>
+      it(s"checks every reverse edge of a local addition after logical recovery ($shape)") {
+        val f       = new Lineage
+        val sources = if (shape == "single") Seq(SourceSharingSource) else Seq(SourceSharingSource, "other_source")
+        val first   = sourceSharingMeta(1, "one").copy(sourceTables = sources)
+        val added   = sourceSharingMeta(2, "two").copy(sourceTables = sources)
+        MvCatalog.upsert(f.spark, first)
+        OpenIvmStateSync.backupNow(f.spark)
+        val path  = OpenIvmStatePaths.sourceDependencyDbPath(f.spark, sources.last)
+        val db    = OpenIvmRocksDBRegistry.getOrOpen(f.spark, path, Seq.empty)
+        val saved = new File(newDir("lineage-reverse"), "checkpoint")
+        if (shape == "uncommitted") db.setBeforeSyncWalHookForTesting(() => db.checkpointTo(saved.toPath))
+        else db.checkpointTo(saved.toPath)
+        MvCatalog.upsert(f.spark, added)
+        f.restart()
+        sources.foreach(s => MvCatalog.viewsForSource(f.spark, s).toSet shouldBe Set(first, added))
+        f.park(new File(path))
+        Files.move(saved.toPath, new File(path).toPath)
+        f.reject()
+      }
+    }
+
+    it("rejects a deleted whole shard but keeps a new local registration from the shared generation") {
+      val f     = new Lineage
+      val first = sourceSharingMeta(1, "one").copy(sourceTables = Nil, querySql = "SELECT 1 AS id")
+      val added = sourceSharingMeta(2, "new").copy(sourceTables = Nil, querySql = "SELECT 2 AS id")
+      MvCatalog.upsert(f.spark, first)
+      OpenIvmStateSync.backupNow(f.spark)
+      MvCatalog.upsert(f.spark, added)
+      f.restart()
+      MvCatalog.list(f.spark).toSet shouldBe Set(first, added)
+      MvCatalog.remove(f.spark, added.name)
+      val stale = f.park(f.local)
+      MvCatalog.list(f.spark) shouldBe Seq(first)
+      MvCatalog.remove(f.spark, first.name)
+      OpenIvmStateSync.backupNow(f.spark)
+      f.park(f.local)
+      Files.move(stale.toPath, f.local.toPath)
+      f.reject()
+    }
+
+    it("rejects a leftover MV store beside a current dependency index after DROP") {
+      val f     = new Lineage
+      val old   = sourceSharingMeta(1, "old")
+      val other = sourceSharingMeta(2, "also")
+      Seq(old, other).foreach(MvCatalog.upsert(f.spark, _))
+      OpenIvmStateSync.backupNow(f.spark)
+      val shard = new File(OpenIvmStatePaths.perMvDbPath(f.spark, old.name.unquotedString))
+      val stale = f.park(f.local)
+      MvCatalog.lookup(f.spark, old.name) shouldBe Some(old)
+      MvCatalog.remove(f.spark, old.name)
+      OpenIvmStateSync.backupNow(f.spark)
+      f.restart()
+      val saved = stale.toPath.resolve(f.local.toPath.relativize(shard.toPath))
+      Files.createDirectories(shard.toPath.getParent)
+      Files.move(saved, shard.toPath)
+      f.reject()
+    }
+
+    Seq("dependency", "MV").foreach { kind =>
+      it(s"rejects an older native $kind store paired with current transaction manifests") {
+        val f     = new Lineage
+        val first = sourceSharingMeta(1, "old")
+        val other = sourceSharingMeta(2, "new")
+        MvCatalog.upsert(f.spark, first)
+        OpenIvmStateSync.backupNow(f.spark)
+        val store =
+          if (kind == "dependency") OpenIvmStatePaths.sourceDependencyDbPath(f.spark, SourceSharingSource)
+          else OpenIvmStatePaths.perMvDbPath(f.spark, first.name.unquotedString)
+        val live  = new File(store)
+        val older = new File(newDir("native-old"), "checkpoint")
+        OpenIvmRocksDBRegistry.getOrOpen(f.spark, store, Seq.empty).checkpointTo(older.toPath)
+        if (kind == "dependency") MvCatalog.upsert(f.spark, other)
+        else MvCatalog.updateProperties(f.spark, first.name, other.properties)
+        OpenIvmStateSync.backupNow(f.spark)
+        val latest = f.park(live)
+        deleteRecursively(new File(older, "openivm-manifests"))
+        Files.move(new File(latest, "openivm-manifests").toPath, new File(older, "openivm-manifests").toPath)
+        Files.move(older.toPath, live.toPath)
+        f.reject()
+      }
+    }
+
+    it("rejects a pruned higher local version from a different publication branch") {
+      val f     = new Lineage
+      val first = sourceSharingMeta(1, "one")
+      MvCatalog.upsert(f.spark, first)
+      OpenIvmStateSync.backupNow(f.spark)
+      val path                    = OpenIvmStatePaths.perMvDbPath(f.spark, first.name.unquotedString)
+      def change(v: String): Unit = MvCatalog.updateProperties(f.spark, first.name, Map("generation" -> v))
+      change("local-2")
+      change("local-3")
+      val db = OpenIvmRocksDBRegistry.getOrOpen(f.spark, path, Seq.empty)
+      db.cleanup(0)
+      db.manifestVersions shouldBe Seq(3L)
+      val fork = f.park(f.local)
+      MvCatalog.lookup(f.spark, first.name) shouldBe Some(first)
+      change("published-2")
+      OpenIvmStateSync.backupNow(f.spark)
+      f.park(f.local)
+      Files.move(fork.toPath, f.local.toPath)
+      f.reject()
+    }
+
+    it("recovers a native transaction interrupted after its manifest and before undo cleanup") {
+      val f    = new Lineage
+      val meta = sourceSharingMeta(1, "before")
+      MvCatalog.upsert(f.spark, meta)
+      OpenIvmStateSync.backupNow(f.spark)
+      val path  = OpenIvmStatePaths.perMvDbPath(f.spark, meta.name.unquotedString)
+      val db    = OpenIvmRocksDBRegistry.getOrOpen(f.spark, path, Seq.empty)
+      val error = new java.io.IOException("after manifest")
+      db.setAfterManifestHookForTesting(() => throw error)
+      val next = meta.copy(properties = Map("generation" -> "after"))
+      intercept[java.io.IOException](MvCatalog.updateProperties(f.spark, meta.name, next.properties)) shouldBe error
+      f.restart()
+      MvCatalog.lookup(f.spark, meta.name) shouldBe Some(next)
+      f.restart()
+      MvCatalog.lookup(f.spark, meta.name) shouldBe Some(next)
+    }
+
+    it("retries an interrupted first publication from the intact local catalog after restart") {
+      val f     = new Lineage
+      val first = sourceSharingMeta(1, "local")
+      MvCatalog.upsert(f.spark, first)
+      OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw new java.io.IOException("first upload"))
+      intercept[java.io.IOException](OpenIvmStateSync.backupNow(f.spark)).getMessage shouldBe "first upload"
+      f.published shouldBe None
+      f.restart()
+      MvCatalog.viewsForSource(f.spark, SourceSharingSource) shouldBe Seq(first)
+      OpenIvmStateSync.backupNow(f.spark)
+      f.published should not be empty
+      f.park(f.local)
+      MvCatalog.lookup(f.spark, first.name) shouldBe Some(first)
+    }
+
     it("honours an explicit synchronous command backup and propagates upload failure") {
       val spark = newSpark(
         "state-sync-command-override",
@@ -1237,6 +1473,13 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       OpenIvmStateSync.backupNow(spark)
       copies.get() shouldBe 1
       db.get("meta", key).map(RocksDBCodec.fromUtf8) shouldBe Some("after")
+      db.cleanup(0)
+      OpenIvmRocksDBRegistry.closeAll()
+      OpenIvmStateSync.resetForTesting()
+      OpenIvmRocksDBRegistry
+        .getOrOpen(spark, dbPath, Seq("meta"))
+        .get("meta", key)
+        .map(RocksDBCodec.fromUtf8) shouldBe Some("after")
       OpenIvmRocksDBRegistry.closeAll()
       deleteRecursively(new File(stateRoot, "_openivm"))
       OpenIvmStateSync.resetForTesting()
@@ -1817,7 +2060,10 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       val restored = OpenIvmRocksDBRegistry.getOrOpen(spark, dbPath, Seq("meta"))
       restored.currentVersion shouldBe 1L
       restored.get("meta", RocksDBCodec.utf8("delta-key")).map(RocksDBCodec.fromUtf8) shouldBe Some("delta-value")
-      restored.prefixScan(OpenIvmRocksDB.InternalTxnColumnFamilyName, Array.emptyByteArray).toList shouldBe empty
+      restored
+        .prefixScan(OpenIvmRocksDB.InternalTxnColumnFamilyName, Array.emptyByteArray)
+        .map(row => RocksDBCodec.fromUtf8(row._1))
+        .toList shouldBe List("state-sync-head")
     }
 
     it("captures a complete cross-shard mutation and permits writes while packing") {

@@ -107,6 +107,40 @@ class CdfRecomputeSnapshotSpec extends IvmParitySpecBase("cdf-recompute-snapshot
     assertCut(mv, grouped("crs_areas"), collected)
   }
 
+  Seq(false, true).foreach { lower =>
+    it(s"refuses ADVANCE if a live CDF lookup changed identity at a quiet version (rewound: $lower)") {
+      val mv             = s"crs_advance_$lower"
+      val fact           = s"${mv}_fact"
+      val dim            = s"${mv}_dim"
+      def query(v: Long) = s"SELECT f.id, d.label FROM $fact VERSION AS OF $v f JOIN $dim d ON f.id=d.id"
+      sql(s"CREATE TABLE $fact (id INT) USING DELTA")
+      sql(s"INSERT INTO $fact VALUES (1)")
+      sql(s"CREATE TABLE $dim (id INT, label STRING) USING DELTA")
+      sql(s"INSERT INTO $dim VALUES (1,'old')")
+      if (lower) sql(s"INSERT INTO $dim VALUES (9,'unused')")
+      sql(s"CREATE MATERIALIZED VIEW $mv AS ${query(1)}")
+      sql(s"INSERT INTO $fact VALUES (2)")
+      def state = {
+        val meta = metadata(mv)
+        (meta, mvDataVersion(mv), CdfWatermarkCatalog.getAll(spark, mv, meta.sourceTables))
+      }
+      val before = state
+      sql(s"DROP TABLE $dim")
+      sql(s"CREATE TABLE $dim (id INT, label STRING) USING DELTA")
+      sql(s"INSERT INTO $dim VALUES (1,'new'),(2,'also')")
+      val advance = s"ALTER MATERIALIZED VIEW $mv ADVANCE SOURCE VERSIONS ($fact = 2)"
+      intercept[IllegalStateException](sql(advance).collect()).getMessage should include(
+        "run REFRESH MATERIALIZED VIEW first"
+      )
+      state shouldBe before
+      assertMvCorrect(mv, "SELECT 1 AS id, 'old' AS label")
+      refreshMv(mv)
+      assertMvCorrect(mv, query(1))
+      sql(advance).collect()
+      assertMvCorrect(mv, query(2))
+    }
+  }
+
   it("refuses a lookup rebound after collection before changing the view or its cursors") {
     val mv = "crs_guard"
     sql("CREATE TABLE crs_left USING DELTA AS SELECT 1 AS k")
