@@ -1201,7 +1201,7 @@ object StreamingTableManager {
           )
         }
         inputs.foreach(_.verifyAdmission(spark))
-        StreamingCheckpointProgress.verify(spark, target, definition.semanticJson)
+        val committedEnd = StreamingCheckpointProgress.verify(spark, target, definition.semanticJson, Some(frame))
         publishDependencyTarget(spark, target, definition)
         val status = startNative(
           spark,
@@ -1212,7 +1212,8 @@ object StreamingTableManager {
           effectiveManifest,
           if (changedTuning) "restarted" else "initializing",
           insight.operationId,
-          inputs
+          inputs,
+          committedEnd
         )
         completedReset.foreach(StreamingTableMetadata.clearResetIntent(spark, _))
         insight.observe(status)
@@ -2259,7 +2260,8 @@ object StreamingTableManager {
       manifest: StreamingTableManifest,
       status: String,
       operationId: String,
-      inputs: Option[StreamingInputScope]
+      inputs: Option[StreamingInputScope],
+      committedEnd: Option[String] = None
   ): StreamingTableStatus = {
     val key       = StreamingTableRegistry.targetKey(target)
     val queryName = target.queryName(runtime.displayName)
@@ -2276,7 +2278,11 @@ object StreamingTableManager {
       .getOrElse(resumed)
       .writeStream
       .outputMode(runtime.outputMode)
-      .options(runtime.sinkOptions)
+      .options(
+        (runtime.sinkOptions - StreamingCheckpointProgress.CommittedEnd) ++ committedEnd.map(
+          StreamingCheckpointProgress.CommittedEnd -> _
+        )
+      )
       .option("checkpointLocation", target.checkpointLocation)
       .queryName(queryName)
       .trigger(runtime.sparkTrigger)

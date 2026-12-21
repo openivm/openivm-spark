@@ -368,8 +368,15 @@ streaming inputs, OpenIVM keeps one rolling receipt under
 start and end positions to the query, ordered inputs and target generation.
 The receipt stops advancing once all inputs have reported an offset. It lets
 an idle branch start after Spark purges older offsets. Contradictory retained
-positions still prevent a restart. With no receipt, an absent start needs a
-complete native offset history; a source-local file number is not proof.
+positions still prevent a restart. Without a receipt, a write that depends
+on an absent start needs complete native offset history. A source-local file
+number is not proof.
+
+An older stateless stream can resume after cleanup if every input now has
+an end offset and Delta has already committed that exact writer epoch.
+Spark discards the replay or Delta skips the duplicate epoch. This exception
+does not reconstruct the missing start or write an idle receipt. An unwritten
+batch, missing end position or stateful replay still requires the original proof.
 
 A column added upstream that the declaration cannot read does not change the
 definition. When every previously recorded source column is unchanged, the

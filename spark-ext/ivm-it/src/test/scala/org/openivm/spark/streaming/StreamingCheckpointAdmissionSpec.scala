@@ -29,7 +29,7 @@ package org.openivm.spark.streaming {
   import org.apache.hadoop.fs.local.AdmissionReadFs
   import org.apache.spark.sql.AnalysisException
   import org.apache.spark.sql.delta.DeltaLog
-  import org.apache.spark.sql.streaming.Trigger
+  import org.apache.spark.sql.streaming.{StreamingQueryException, Trigger}
   import org.scalatest.funspec.AnyFunSpec
 
   import java.nio.charset.StandardCharsets.UTF_8
@@ -215,6 +215,28 @@ package org.openivm.spark.streaming {
       def appendLeft(): Unit        = Files.write(left.resolve("two.txt"), "2\n2\n".getBytes(UTF_8))
       def appendRight(i: Int): Unit = Files.write(right.resolve(s"$i.txt"), "1\n".getBytes(UTF_8))
       def run(): SqlStreamingStatus = createStreamingSqlToCompletion(ddl).status
+
+      def raw = Seq(left, right)
+        .map { path =>
+          spark.readStream
+            .option("maxFilesPerTrigger", 1L)
+            .text(path.toString)
+            .selectExpr("admission_check(cast(value as int)) AS id")
+        }
+        .reduce(_.union(_))
+
+      // Before input receipts, the same two sources wrote directly through Delta's table sink.
+      def legacy(first: SqlStreamingStatus): Unit = {
+        val native = track(
+          raw.writeStream
+            .format("delta")
+            .option("checkpointLocation", first.checkpointLocation)
+            .trigger(Trigger.AvailableNow())
+            .toTable(target)
+        )
+        native.id.toString shouldBe first.queryId
+        assert(native.awaitTermination(90000L))
+      }
     }
 
     Seq("committed", "pending", "post_sink").foreach { cut =>
@@ -305,23 +327,7 @@ package org.openivm.spark.streaming {
           val first  = inputs.run()
           val last   = if (purged) 2 else 1
           (0 to last).foreach(inputs.appendRight)
-          val raw = Seq(inputs.left, inputs.right)
-            .map { path =>
-              spark.readStream
-                .option("maxFilesPerTrigger", 1L)
-                .text(path.toString)
-                .selectExpr("admission_check(cast(value as int)) AS id")
-            }
-            .reduce(_.union(_))
-          val native = track(
-            raw.writeStream
-              .format("delta")
-              .option("checkpointLocation", first.checkpointLocation)
-              .trigger(Trigger.AvailableNow())
-              .toTable(inputs.target)
-          )
-          assert(native.awaitTermination(90000L))
-          native.id.toString shouldBe first.queryId
+          inputs.legacy(first)
           checkpointSnapshot(first.checkpointLocation).semantics.offsetBatches shouldBe Vector(last - 1L, last.toLong)
           if (purged) {
             inputs.appendLeft()
@@ -332,6 +338,74 @@ package org.openivm.spark.streaming {
             inputs.appendLeft()
             inputs.run().queryId shouldBe first.queryId
             assertBagEqual(inputs.target, "SELECT * FROM VALUES (1),(1),(1),(2),(2)")
+          }
+        }
+      }
+    }
+
+    Seq("committed", "post_sink", "pre_sink").foreach { cut =>
+      it(s"requires Delta to have written a late legacy UNION end after cleanup ($cut)") {
+        withOneRetainedBatch {
+          val inputs     = new UnionFiles(s"admit_late_$cut")
+          val first      = inputs.run()
+          val checkpoint = first.checkpointLocation
+          inputs.appendRight(0)
+          inputs.appendRight(1)
+          inputs.legacy(first)
+          inputs.appendLeft()
+          cut match {
+            case "committed" => inputs.legacy(first)
+            case "post_sink" =>
+              withFault {
+                AdmissionReadFs.failPublish = Some(new Path(checkpoint, "commits/2").toUri.getPath)
+                intercept[StreamingQueryException](inputs.legacy(first)).getMessage should include(
+                  "interrupted checkpoint publication"
+                )
+              }
+            case "pre_sink" =>
+              AdmissionBatch.fail = true
+              val failure =
+                try intercept[StreamingQueryException](inputs.legacy(first))
+                finally AdmissionBatch.fail = false
+              Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).exists { cause =>
+                Option(cause.getMessage).exists(_.contains("interrupted before sink commit"))
+              } shouldBe true
+          }
+          val log     = DeltaLog.forTable(spark, new Path(targetPath(inputs.target)))
+          val written = log.update()
+          val logs    = checkpointSnapshot(checkpoint).semantics
+          logs.offsetBatches shouldBe Vector(1L, 2L)
+          logs.commitBatches.last shouldBe (if (cut == "committed") 2L else 1L)
+          written.transactions(first.queryId) shouldBe (if (cut == "pre_sink") 1L else 2L)
+          pathExists(s"$checkpoint/_openivm/idle-sources-v1") shouldBe false
+          val offsets = new StreamingReplayCheckpointLog.Offsets(spark, new Path(checkpoint, "offsets").toString)
+          offsets.get(1L).get.offsets.map(_.isDefined) shouldBe Seq(false, true)
+          offsets.get(2L).get.offsets.map(_.isDefined) shouldBe Seq(true, true)
+          if (cut == "pre_sink") refused(inputs.ddl, inputs.target, first, "SELECT * FROM VALUES (1),(1)")
+          else {
+            val manifest = StreamingTableMetadata.readOwnedManifest(spark, Seq(inputs.target))
+            val before   = checkpointSnapshot(checkpoint)
+            intercept[AnalysisException] {
+              StreamingCheckpointProgress.verify(
+                spark,
+                manifest.target,
+                manifest.semanticJson,
+                Some(inputs.raw.groupBy("id").count())
+              )
+            }.getMessage should include("cannot prove absent")
+            checkpointSnapshot(checkpoint) shouldBe before
+            substitute(new Path(checkpoint, "offsets/2"), new Path(checkpoint, "offsets/1")) {
+              refused(inputs.ddl, inputs.target, first, "SELECT * FROM VALUES (1),(1),(2),(2)")
+            }
+            inputs.run().queryId shouldBe first.queryId
+            checkpointSnapshot(checkpoint).semantics.commitBatches.last shouldBe 2L
+            log.update().version shouldBe written.version
+            pathExists(s"$checkpoint/_openivm/idle-sources-v1") shouldBe false
+            Files.write(inputs.left.resolve("later.txt"), "3\n3\n".getBytes(UTF_8))
+            inputs.appendRight(2)
+            inputs.run().queryId shouldBe first.queryId
+            log.update().transactions(first.queryId) shouldBe 3L
+            assertBagEqual(inputs.target, "SELECT * FROM VALUES (1),(1),(1),(2),(2),(3),(3)")
           }
         }
       }
