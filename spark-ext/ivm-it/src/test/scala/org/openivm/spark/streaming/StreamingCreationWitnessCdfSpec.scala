@@ -112,6 +112,34 @@ class StreamingCreationWitnessCdfSpec extends IvmParitySpecBase("stream-creation
   }
 
   Seq(false, true).foreach { bound =>
+    it(s"retains the staged rebuild lookup baseline across an append ${if (bound) "after" else "before"} binding") {
+      val name = if (bound) "scw_dim_bound" else "scw_dim_new"
+      val dim  = s"${name}_dim"
+      createSource(name)
+      sql(s"INSERT INTO ${name}_source VALUES (2)").collect()
+      sql(s"CREATE TABLE $dim USING DELTA AS SELECT 1 AS id").collect()
+      drain(name, declaration(name))
+      val rebuild = s"CREATE STREAMING TABLE $name OPTIONS ('onQueryChange'='rebuild') " +
+        s"TBLPROPERTIES ('delta.enableChangeDataFeed'='true') AS SELECT e.id FROM STREAM(${name}_source) " +
+        s"WITH ('changeFeedMode'='cdf') e JOIN $dim WITH ('changeFeedMode'='log','skipChangeCommits'='true') d " +
+        "ON e.id = d.id"
+      val next   = interrupt(name, bound, Some(rebuild))
+      val intent = StreamingTableMetadata.pendingResetIntent(spark, next).get
+      val file =
+        new Path(next.dataPath, s"_openivm-pending-rebuild-${StreamingTableMetadata.resetBinding(intent)}.json")
+      val fs     = file.getFileSystem(spark.sessionState.newHadoopConf())
+      val staged = StreamingTableMetadata.parseManifest(StreamingTableMetadata.readText(fs, file), name)
+      staged.lookupVersions should have size 1
+      sql(s"INSERT INTO $dim VALUES (2)").collect()
+      drain(name, rebuild)
+      val live = StreamingTableMetadata.readOwnedManifest(spark, Seq(name))
+      live.lookupVersions shouldBe staged.lookupVersions
+      live.target.deltaTableId shouldBe next.deltaTableId
+      StreamingTableMetadata.pendingResetIntent(spark, next) shouldBe None
+      fs.exists(file) shouldBe false
+      assertMvCorrect(name, "SELECT 1 AS id UNION ALL SELECT 2 AS id")
+    }
+
     it(s"keeps an interrupted rebuild distinct from first CREATE ${if (bound) "after" else "before"} binding") {
       val name = if (bound) "scw_reset_bound" else "scw_reset_new"
       createSource(name)

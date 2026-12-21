@@ -20,6 +20,8 @@ private[streaming] object StreamingDropRecovery {
 
   private val json = new ObjectMapper()
 
+  final case class RebuildArchive(root: String, destination: Path, eventHash: String)
+
   final case class Drop(
       target: StreamingTableTarget,
       manifest: StreamingTableManifest,
@@ -28,10 +30,11 @@ private[streaming] object StreamingDropRecovery {
       archived: Option[Path],
       archiveRoot: String,
       retiring: Boolean,
-      reset: Option[String]
+      reset: Option[String],
+      rebuildArchive: Option[RebuildArchive]
   ) {
-    lazy val receipt: String = encode(record, archiveRoot, retiring, reset)
-    lazy val binding: String = sha256(encode(record, archiveRoot, retiring = false, reset = reset))
+    lazy val receipt: String = encode(record, archiveRoot, retiring, reset, rebuildArchive.map(_.eventHash))
+    lazy val binding: String = sha256(encode(record, archiveRoot, false, reset, rebuildArchive.map(_.eventHash)))
     val data: Path           = new Path(target.dataPath)
     def parked: Path         = new Path(data.getParent, s"_openivm-streaming-retire-$binding")
   }
@@ -52,13 +55,15 @@ private[streaming] object StreamingDropRecovery {
       record: StreamingDependencyTarget,
       archiveRoot: String,
       retiring: Boolean,
-      reset: Option[String]
+      reset: Option[String],
+      rebuildEvent: Option[String]
   ): String = {
     val root = json.createObjectNode()
     root.put("format", "openivm-streaming-drop-v1")
     root.put("retiring", retiring)
     root.put("archiveRoot", archiveRoot)
     reset.foreach(root.put("resetBinding", _))
+    rebuildEvent.foreach(root.put("rebuildEventHash", _))
     root.set[JsonNode]("dependency", json.readTree(StreamingDependencyCatalog.targetJson(record)))
     root.toString
   }
@@ -71,7 +76,12 @@ private[streaming] object StreamingDropRecovery {
     value
   }
 
-  private final case class Pending(record: StreamingDependencyTarget, retiring: Boolean, reset: Option[String])
+  private final case class Pending(
+      record: StreamingDependencyTarget,
+      retiring: Boolean,
+      reset: Option[String],
+      rebuildEvent: Option[String]
+  )
 
   private def pending(spark: SparkSession, identity: String): Option[Pending] = {
     val path = pendingPath(spark, identity)
@@ -83,12 +93,13 @@ private[streaming] object StreamingDropRecovery {
       val record   = StreamingDependencyCatalog.parseTarget(root.path("dependency").toString, identity)
       val retiring = root.path("retiring").asBoolean()
       val reset    = Option(root.get("resetBinding")).map(_.asText())
+      val event    = Option(root.get("rebuildEventHash")).map(_.asText())
       if (
-        record.identity != identity || reset.exists(!_.matches("[0-9a-f]{64}")) ||
-        content != encode(record, archiveRoot(spark), retiring, reset)
+        record.identity != identity || (reset ++ event).exists(!_.matches("[0-9a-f]{64}")) ||
+        content != encode(record, archiveRoot(spark), retiring, reset, event)
       )
         invalid(s"Pending DROP for '$identity' does not match its original archive root or dependency metadata")
-      Some(Pending(record, retiring, reset))
+      Some(Pending(record, retiring, reset, event))
     }
   }
 
@@ -180,10 +191,16 @@ private[streaming] object StreamingDropRecovery {
       )
     )
       invalid(s"Streaming DROP dependency metadata does not match the definition for ${target.sqlIdentifier}")
-    val reset = pendingResetIntent(spark, target).map { intent =>
+    val journal = pendingResetIntent(spark, target)
+    val reset = journal.map { intent =>
       val original = intent.original(target) && intent.sourcePaths == manifest.sourcePaths.distinct.sorted &&
         !intent.rebuildDecision.exists(_.previousFingerprint != manifest.definitionHash)
-      val replacement = intent.replacement(target) && intent.replacementDefinitionHash == manifest.definitionHash
+      val replacement = publishedReplacement(
+        spark,
+        intent,
+        target,
+        manifest
+      ) && intent.replacementDefinitionHash == manifest.definitionHash
       if (!original && !replacement)
         invalid(s"Reset journal does not belong to the DROP generation of ${target.sqlIdentifier}")
       val binding = resetBinding(intent)
@@ -191,6 +208,9 @@ private[streaming] object StreamingDropRecovery {
         invalid(s"Reset journal changed during DROP of ${target.sqlIdentifier}")
       binding
     }
+    val prior = rebuildArchive(spark, target, manifest, archived, root, journal, saved)
+    if (saved.flatMap(_.rebuildEvent).exists(hash => !prior.exists(_.eventHash == hash)))
+      invalid(s"Rebuild archive changed during DROP of ${target.sqlIdentifier}")
     val drop = Drop(
       target,
       manifest,
@@ -199,20 +219,144 @@ private[streaming] object StreamingDropRecovery {
       archived,
       root,
       saved.exists(_.retiring),
-      saved.flatMap(_.reset).orElse(reset)
+      saved.flatMap(_.reset).orElse(reset),
+      prior
     )
     StreamingDependencyWitness.checkParents(spark, record)
     assertSafeForDeletion(spark, target, manifest.sourcePaths)
     checkArchiveRoot(spark, Seq(drop.parked.toString), required = true)
     if ((drop.retiring || fs.exists(drop.parked)) && (saved.isEmpty || registered || fs.exists(drop.data)))
       invalid(s"Conflicting retirement paths for ${target.sqlIdentifier}; refusing deletion")
-    archived.foreach(verifyArchive(spark, drop, _))
+    if (prior.isEmpty) archived.foreach(verifyArchive(spark, drop, _))
     if (!registered) {
       if (spark.streams.active.exists(q => Option(q.name).exists(target.matchesQueryName)))
         invalid(s"Cannot verify an active writer for unlinked target ${target.sqlIdentifier}")
       verifyResidue(spark, drop)
     }
     Some(drop)
+  }
+
+  // A rebuild can leave its event on either side of the directory rename. Ownership
+  // of the table alone does not authorize taking over another operation's archive.
+  private def rebuildArchive(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      manifest: StreamingTableManifest,
+      archived: Option[Path],
+      root: String,
+      journal: Option[StreamingTableResetIntent],
+      saved: Option[Pending]
+  ): Option[RebuildArchive] = {
+    val file = new Path(archived.getOrElse(new Path(target.checkpointLocation)), ArchiveEventFile)
+    val fs   = file.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(file)) return None
+    val text              = readText(fs, file)
+    val event             = parse(text, file)
+    def refuse(): Nothing = invalid(s"Archive event does not prove a DROP or rebuild of ${target.sqlIdentifier}")
+    val owner             = event.path("rootTarget").asText()
+    if (!event.has("decision") && event.path("action").asText() != "rebuild") {
+      if (
+        event.path("action").asText() == "cascade" && owner.nonEmpty &&
+        pendingResetIntent(spark, owner).exists(_.operationId == event.path("operationId").asText())
+      ) refuse()
+      return None
+    }
+    val time = event.path("archivedAtUtcEpochMillis")
+    if (!time.isIntegralNumber || !time.canConvertToLong || time.asLong() <= 0L) refuse()
+    val dir    = archivePath(spark, target, root)
+    val dest   = new Path(dir, s"$CheckpointDirectory-${time.asLong()}")
+    val digest = sha256(text)
+    checkArchiveDestination(spark, dest.toString, Seq(target.dataPath))
+    if (
+      !sameGeneration(event, target) || archived.exists(_ != dest) ||
+      (archived.isEmpty && (fs.exists(dest) || uniqueArchive(spark, dir)((e, _) => sameGeneration(e, target)).nonEmpty))
+    ) refuse()
+
+    // Clearing the last journal copy precedes retiring the DROP ticket. Even in that
+    // window only the exact previously verified event can finish the handoff.
+    val handedOff = archived.nonEmpty && owner == target.identity && journal.isEmpty &&
+      saved.exists(ticket => ticket.reset.isDefined && ticket.rebuildEvent.contains(digest)) &&
+      !catalogTableExists(spark, target.name)
+    if (!handedOff) {
+      val intent =
+        if (owner == target.identity) journal.getOrElse(refuse())
+        else pendingResetIntent(spark, owner).getOrElse(refuse())
+      if (
+        intent.upstreamDropped || intent.operationId.isEmpty ||
+        !intent.rebuildDecision.exists(_.requestedFingerprint == intent.replacementDefinitionHash)
+      ) refuse()
+      val next = intent.descendants.lift(intent.completedDescendantIdentities.size)
+      val context =
+        if (owner == target.identity) {
+          if (!intent.original(target) || next.nonEmpty) refuse()
+          StreamingArchiveContext("rebuild", intent.operationId, owner, rebuildDecision = intent.rebuildDecision)
+        } else {
+          val child    = next.getOrElse(refuse())
+          val parent   = StreamingDependencyCatalog.lookup(spark, owner).getOrElse(refuse())
+          val original = targetOf(spark, parent)
+          val previous = readOwnedManifest(spark, parent.name)
+          verifyOwned(spark, original, previous)
+          if (
+            journal.nonEmpty || !intent.original(original) || registeredTarget(spark, parent.name) != original ||
+            !StreamingDependencyCatalog.isCurrent(spark, parent) || previous.definitionHash != parent.definitionHash ||
+            intent.sourcePaths != previous.sourcePaths.distinct.sorted ||
+            !intent.rebuildDecision.exists(_.previousFingerprint == parent.definitionHash) ||
+            child.kind != "streaming" || child.name != target.name || child.identity != target.identity ||
+            child.dataPath != target.dataPath || child.deltaTableId != target.deltaTableId || child.tableId != target.tableId ||
+            child.sourcePaths.distinct.sorted != manifest.sourcePaths.distinct.sorted
+          ) refuse()
+          StreamingArchiveContext(
+            "cascade",
+            intent.operationId,
+            owner,
+            child.causedBy.orElse(Some(owner)),
+            intent.rebuildDecision
+          )
+        }
+      if (!matchesRebuildEvent(event, target, context)) refuse()
+    }
+    Some(RebuildArchive(owner, dest, digest))
+  }
+
+  def verifyRebuildArchive(spark: SparkSession, target: StreamingTableTarget, root: String): Option[Drop] = {
+    val checkpoint = new Path(target.checkpointLocation)
+    val fs         = checkpoint.getFileSystem(spark.sessionState.newHadoopConf())
+    if (fs.exists(checkpoint) && !fs.exists(new Path(checkpoint, ArchiveEventFile))) None
+    else {
+      requireNoPendingDrop(spark, target.identity)
+      val verified = resolve(spark, target.name).filter(d =>
+        d.registered && d.target == target && d.rebuildArchive.exists(_.root == root)
+      )
+      if (verified.isEmpty) invalid(s"Cannot verify the interrupted rebuild of ${target.sqlIdentifier}")
+      verified
+    }
+  }
+
+  def rebuildManifest(spark: SparkSession, target: StreamingTableTarget, root: String): StreamingTableManifest =
+    verifyRebuildArchive(spark, target, root).fold(readManifest(spark, target))(_.manifest)
+
+  def archiveForRebuild(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      context: StreamingArchiveContext
+  ): Option[String] =
+    verifyRebuildArchive(spark, target, context.rootTarget) match {
+      case Some(drop) => Some(finishRebuildArchive(spark, drop, drop.rebuildArchive.get).toString)
+      case None       => archiveCheckpoint(spark, target, context)
+    }
+
+  private def finishRebuildArchive(spark: SparkSession, drop: Drop, prior: RebuildArchive): Path = {
+    val checkpoint = new Path(drop.target.checkpointLocation)
+    val fs         = checkpoint.getFileSystem(spark.sessionState.newHadoopConf())
+    def matches(dir: Path): Boolean =
+      sha256(readText(fs, new Path(dir, ArchiveEventFile))) == prior.eventHash &&
+        readArchived(spark, drop.target, dir) == drop.manifest
+    val dest = prior.destination
+    if (drop.archived.isEmpty && (!matches(checkpoint) || fs.exists(dest) || !fs.rename(checkpoint, dest)))
+      invalid(s"Cannot finish rebuild checkpoint move for ${drop.target.sqlIdentifier}")
+    if (fs.exists(checkpoint) || !matches(dest))
+      invalid(s"Rebuild archive changed for ${drop.target.sqlIdentifier}")
+    dest
   }
 
   private def uniqueArchive(spark: SparkSession, dir: Path)(matches: (JsonNode, Path) => Boolean): Option[Path] = {
@@ -237,6 +381,71 @@ private[streaming] object StreamingDropRecovery {
     uniqueArchive(spark, archivePath(spark, target, root))((event, _) => sameGeneration(event, target))
       .getOrElse(invalid(s"Missing $DefinitionFile and no unique DROP archive for ${target.sqlIdentifier}"))
 
+  // A pre-reservation journal identifies the retired Delta generation, not its streaming ID.
+  // Recover that ID only from that generation's unique archived checkpoint and owned definition.
+  // A resumed pre-upgrade retry stamped the archive with its own operation, not the journal's.
+  def legacyOriginalId(spark: SparkSession, name: Seq[String], intent: StreamingTableResetIntent): String = {
+    def refuse(): Nothing = invalid(s"Cannot verify original generation of legacy rebuild for ${quoteMultipart(name)}")
+    val decision          = intent.rebuildDecision.getOrElse(refuse())
+    if (decision.requestedFingerprint != intent.replacementDefinitionHash) refuse()
+    val dir = archivePath(spark, name, intent.targetIdentity, archiveRoot(spark))
+    val archived = uniqueArchive(spark, dir) { (event, _) =>
+      event.path("target").path("deltaTableId").asText() == intent.oldDeltaTableId
+    }.getOrElse(refuse())
+    val path  = new Path(archived, ArchiveEventFile)
+    val event = parse(readText(path.getFileSystem(spark.sessionState.newHadoopConf()), path), path)
+    val id    = event.path("target").path("tableId").asText()
+    val old = StreamingTableTarget(
+      name,
+      intent.targetIdentity,
+      quoteMultipart(name),
+      intent.targetPath,
+      intent.oldDeltaTableId,
+      id
+    )
+    val action    = event.path("action").asText()
+    val operation = event.path("operationId")
+    if (!operation.isTextual || operation.asText().trim.isEmpty) refuse()
+    val context = StreamingArchiveContext(action, operation.asText(), old.identity, rebuildDecision = Some(decision))
+    if (
+      id.trim.isEmpty || (action != "rebuild" && action != "reset-recovery") ||
+      archived.getName != s"$CheckpointDirectory-${event.path("archivedAtUtcEpochMillis").asLong()}" ||
+      !matchesRebuildEvent(event, old, context)
+    ) refuse()
+    val manifest = readArchived(spark, old, archived)
+    verifyOwned(spark, old, manifest)
+    if (
+      decision.previousFingerprint != manifest.definitionHash || intent.sourcePaths != manifest.sourcePaths.distinct.sorted
+    ) refuse()
+    id
+  }
+
+  def publishedReplacement(
+      spark: SparkSession,
+      intent: StreamingTableResetIntent,
+      target: StreamingTableTarget,
+      manifest: StreamingTableManifest
+  ): Boolean = {
+    if (intent.replacementTableId.isDefined) return intent.replacement(target)
+    if (!intent.newGeneration(target) || intent.replacementDefinitionHash != manifest.definitionHash) return false
+    val oldId  = legacyOriginalId(spark, target.name, intent)
+    val record = StreamingDependencyCatalog.lookup(spark, target.identity)
+    verifyOwned(spark, target, manifest)
+    // A pre-upgrade replacement has a random ID, and its manifest was written before the
+    // dependency record. Until CREATE publishes it, the record is missing or the retired one.
+    def retired(r: StreamingDependencyTarget): Boolean =
+      r.identity == target.identity && r.name == target.name && r.dataPath == intent.targetPath &&
+        r.deltaTableId == intent.oldDeltaTableId && r.tableId == oldId &&
+        intent.rebuildDecision.exists(_.previousFingerprint == r.definitionHash)
+    if (
+      target.tableId == oldId || record.exists(r =>
+        !retired(r) && (targetOf(spark, r) != target || r.definitionHash != manifest.definitionHash ||
+          r.formatVersion != manifest.formatVersion || !StreamingDependencyCatalog.isCurrent(spark, r))
+      )
+    ) invalid(s"Cannot verify replacement generation of legacy rebuild for ${target.sqlIdentifier}")
+    true
+  }
+
   def generation(target: StreamingTableCascadeTarget): String =
     sha256(s"${target.identity}\n${target.tableId}\n${target.deltaTableId}\n${target.dataPath}")
 
@@ -244,16 +453,61 @@ private[streaming] object StreamingDropRecovery {
       spark: SparkSession,
       target: StreamingTableCascadeTarget,
       parent: StreamingTableCascadeTarget
+  ): Option[Path] = materializedArchive(spark, target, Seq(parent))
+
+  def materializedArchive(
+      spark: SparkSession,
+      target: StreamingTableCascadeTarget,
+      parents: Seq[StreamingTableCascadeTarget]
   ): Option[Path] = {
+    if (parents.isEmpty) return None
     val dir = archivePath(spark, target.name, target.identity, archiveRoot(spark))
     uniqueArchive(spark, dir) { (event, path) =>
       val t = event.path("target")
+      val matches = validEvent(event, path, "openivm-materialized-view-archive") &&
+        event.path("action").asText() == "cascade" && parents.exists(hasParentGeneration(event, _)) &&
+        target.deltaTableId.nonEmpty &&
+        t.path("kind").asText() == "materialized" && t.path("identity").asText() == target.identity &&
+        t.path("path").asText() == target.dataPath && t.path("deltaTableId").asText() == target.deltaTableId &&
+        t.path("tableId").asText() == target.tableId
+      if (matches && !parents.forall(hasParentGeneration(event, _)))
+        invalid(s"Partial parent generation proof for '${target.identity}'; retry the original narrower DROP")
+      matches
+    }
+  }
+
+  def materializedRootArchive(spark: SparkSession, target: StreamingTableCascadeTarget): Option[Path] = {
+    if (FeatureGate.streamingCheckpointArchiveUri(spark).isEmpty) return None
+    val dir = archivePath(spark, target.name, target.identity, archiveRoot(spark))
+    uniqueArchive(spark, dir) { (event, path) =>
+      val t       = event.path("target")
+      val parents = event.path("parentGenerations")
       validEvent(event, path, "openivm-materialized-view-archive") &&
-      event.path("action").asText() == "cascade" && event.path("causedBy").asText() == parent.identity &&
-      event.path("parentGeneration").asText() == generation(parent) && target.deltaTableId.nonEmpty &&
+      event.path("action").asText() == "cascade" && event.path("rootTarget").asText() == target.identity &&
+      target.deltaTableId.nonEmpty && !event.has("causedBy") && !event.has(
+        "parentGeneration"
+      ) && (!parents.isArray || parents.isEmpty) &&
       t.path("kind").asText() == "materialized" && t.path("identity").asText() == target.identity &&
       t.path("path").asText() == target.dataPath && t.path("deltaTableId").asText() == target.deltaTableId &&
       t.path("tableId").asText() == target.tableId
+    }
+  }
+
+  private def hasParentGeneration(event: JsonNode, parent: StreamingTableCascadeTarget): Boolean = {
+    val entries = event.path("parentGenerations")
+    if (!entries.isArray) {
+      event.path("causedBy").asText() == parent.identity &&
+      event.path("parentGeneration").asText() == generation(parent)
+    } else {
+      var index = 0
+      var found = false
+      while (index < entries.size() && !found) {
+        val entry = entries.get(index)
+        found = entry.path("identity").asText() == parent.identity &&
+          entry.path("generation").asText() == generation(parent)
+        index += 1
+      }
+      found
     }
   }
 
@@ -360,18 +614,29 @@ private[streaming] object StreamingDropRecovery {
       val bytes = drop.receipt.getBytes(StandardCharsets.UTF_8)
       if (bytes.length > MaxJsonBytes) invalid(s"DROP receipt for ${target.sqlIdentifier} exceeds $MaxJsonBytes bytes")
       writeNewAtomically(store, ticket, bytes)
+    } else if (
+      drop.rebuildArchive.nonEmpty && drop.registered && !drop.retiring &&
+      readText(store, ticket) == encode(drop.record, drop.archiveRoot, false, drop.reset, None)
+    ) {
+      // A prior version could issue the ticket before noticing the live rebuild event.
+      writeReplacingAtomically(spark, ticket, drop.receipt.getBytes(StandardCharsets.UTF_8))
     }
     if (readText(store, ticket) != drop.receipt)
       invalid(s"Pending DROP receipt changed for ${target.sqlIdentifier}")
-    val dir = drop.archived.getOrElse {
-      val location = archiveCheckpoint(spark, target, context, Some(drop.binding))
-        .getOrElse(invalid(s"Checkpoint disappeared before archiving ${target.sqlIdentifier}"))
-      val moved = new Path(location)
-      if (readArchived(spark, target, moved) != drop.manifest)
-        invalid(s"Archived definition changed for ${target.sqlIdentifier}")
-      moved
+    val dir = drop.rebuildArchive match {
+      case Some(prior) => finishRebuildArchive(spark, drop, prior)
+      case None =>
+        val location = drop.archived.getOrElse {
+          val moved = archiveCheckpoint(spark, target, context, Some(drop.binding))
+            .getOrElse(invalid(s"Checkpoint disappeared before archiving ${target.sqlIdentifier}"))
+          val path = new Path(moved)
+          if (readArchived(spark, target, path) != drop.manifest)
+            invalid(s"Archived definition changed for ${target.sqlIdentifier}")
+          path
+        }
+        verifyArchive(spark, drop, location)
+        location
     }
-    verifyArchive(spark, drop, dir)
     if (drop.registered) unlink(spark, target)
     if (catalogTableExists(spark, target.name))
       invalid(s"Catalog binding reappeared for ${target.sqlIdentifier}; refusing deletion")

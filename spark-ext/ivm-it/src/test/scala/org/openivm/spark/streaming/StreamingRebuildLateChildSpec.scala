@@ -28,6 +28,153 @@ class StreamingRebuildLateChildSpec extends AnyFunSpec with StreamingSqlTestSupp
   }
 
   describe("children of a streaming table with a pending rebuild") {
+    it("refuses replacement inputs in the deletion plan before stopping any writer") {
+      import StreamingTableMetadata._
+      val root  = "srlc_cycle"
+      val child = s"${root}_child"
+      val leaf  = s"${root}_leaf"
+      createDeltaSource(s"${root}_src", "id INT")
+      insertRows(s"${root}_src", "(1)")
+      val writers = Seq(root -> s"${root}_src", child -> root, leaf -> child).map { case (table, source) =>
+        process(createStreamingSql(s"CREATE STREAMING TABLE $table AS SELECT id FROM STREAM $source"))
+      }
+      val targets = Seq(root, child, leaf).map(n => resolveDeltaTarget(spark, Seq(n), requireTableIdMarker = true))
+      spark.sql(s"CREATE TABLE ${root}_alias USING DELTA LOCATION '${targets.last.dataPath}'").collect()
+      Seq(
+        s"SELECT id FROM STREAM $child",
+        s"SELECT id FROM STREAM $leaf",
+        s"SELECT e.id FROM STREAM ${root}_src e JOIN ${root}_alias d ON e.id = d.id"
+      ).foreach { body =>
+        val sql = s"CREATE STREAMING TABLE $root OPTIONS ('onQueryChange'='rebuild') AS $body"
+        intercept[AnalysisException](createStreamingSql(sql)).getMessage should include("overlaps target")
+        writers.foreach(_.isActive shouldBe true)
+        pendingResetIntent(spark, targets.head) shouldBe None
+        targets.foreach { target =>
+          resolveDeltaTarget(spark, target.name, requireTableIdMarker = true) shouldBe target
+          archivedCheckpoints(target) shouldBe empty
+          assertBagEqual(target.sqlIdentifier, "SELECT 1 AS id")
+        }
+      }
+    }
+
+    it("checks each rebuild archive against the whole plan before stopping writers on admission and retry") {
+      import StreamingTableMetadata._
+      import java.nio.file.{Files, Paths}
+      val root  = "srlc_archive"
+      val child = s"${root}_child"
+      createSource(s"${root}_src")
+      appendRows(s"${root}_src", "(1, 'one', 'p')")
+      val a       = process(createStreaming(root, readStream(s"${root}_src"), s"SELECT * FROM STREAM ${root}_src"))
+      val b       = process(createStreaming(child, readStream(root), s"SELECT * FROM STREAM $root"))
+      val parent  = resolveDeltaTarget(spark, Seq(root), requireTableIdMarker = true)
+      val dep     = resolveDeltaTarget(spark, Seq(child), requireTableIdMarker = true)
+      val archive = spark.conf.get(org.openivm.spark.common.FeatureGate.StreamingCheckpointArchiveUriKey)
+      val dir     = Paths.get(archivePath(spark, dep, archive).toUri.getPath)
+      Files.createDirectories(dir.getParent)
+      Files.createSymbolicLink(dir, Paths.get(new org.apache.hadoop.fs.Path(parent.dataPath).toUri.getPath))
+      try {
+        val input   = readStream(s"${root}_src").where("id > 0")
+        val options = Map("onQueryChange" -> "rebuild")
+        val sql     = s"SELECT * FROM STREAM ${root}_src WHERE id > 0"
+        def check(expected: Option[StreamingTableResetIntent]): Unit = {
+          intercept[AnalysisException](createStreaming(root, input, sql, options = options)).getMessage should include(
+            "archive destination"
+          )
+          pendingResetIntent(spark, parent) shouldBe expected
+          Seq(a, b).foreach(_.isActive shouldBe true)
+          Seq(parent, dep).foreach { target =>
+            resolveDeltaTarget(spark, target.name, requireTableIdMarker = true) shouldBe target
+            assertBagEqual(target.sqlIdentifier, s"SELECT * FROM ${root}_src")
+          }
+        }
+        check(None)
+        val old = readManifest(spark, parent)
+        val requested = StreamingTableDefinition.build(
+          spark,
+          StreamingTableSpec(Seq(root), sql, input.queryExecution.logical, options = options),
+          input.queryExecution.analyzed,
+          parent.identity,
+          StreamingRuntimeOptions.parse(options)
+        )
+        check(
+          Some(
+            writeOrVerifyResetIntent(
+              spark,
+              parent,
+              requested.fingerprint,
+              old.sourcePaths,
+              StreamingTableDefinition
+                .rebuildDecision(old.definitionHash, old.semanticJson, old.diagnosticJson, requested),
+              Seq(
+                StreamingTableCascadeTarget(
+                  "streaming",
+                  dep.name,
+                  dep.identity,
+                  dep.dataPath,
+                  dep.deltaTableId,
+                  dep.tableId,
+                  readManifest(spark, dep).sourcePaths,
+                  Some(parent.identity)
+                )
+              )
+            )
+          )
+        )
+      } finally Files.delete(dir)
+    }
+
+    it("refuses a journaled replacement that reads a still-live descendant") {
+      import StreamingTableMetadata._
+      val root  = "srlc_cycle_retry"
+      val child = s"${root}_child"
+      createSource(s"${root}_src")
+      appendRows(s"${root}_src", "(1, 'one', 'p')")
+      val a        = process(createStreaming(root, readStream(s"${root}_src"), s"SELECT * FROM STREAM ${root}_src"))
+      val b        = process(createStreaming(child, readStream(root), s"SELECT * FROM STREAM $root"))
+      val original = resolveDeltaTarget(spark, Seq(root), requireTableIdMarker = true)
+      val old      = readManifest(spark, original)
+      val dep      = resolveDeltaTarget(spark, Seq(child), requireTableIdMarker = true)
+      val input    = readStream(child)
+      val options  = Map("onQueryChange" -> "rebuild")
+      val sql      = s"SELECT * FROM STREAM $child"
+      val requested = StreamingTableDefinition.build(
+        spark,
+        StreamingTableSpec(Seq(root), sql, input.queryExecution.logical, options = options),
+        input.queryExecution.analyzed,
+        original.identity,
+        StreamingRuntimeOptions.parse(options)
+      )
+      val intent = writeOrVerifyResetIntent(
+        spark,
+        original,
+        requested.fingerprint,
+        old.sourcePaths,
+        StreamingTableDefinition.rebuildDecision(old.definitionHash, old.semanticJson, old.diagnosticJson, requested),
+        Seq(
+          StreamingTableCascadeTarget(
+            "streaming",
+            dep.name,
+            dep.identity,
+            dep.dataPath,
+            dep.deltaTableId,
+            dep.tableId,
+            readManifest(spark, dep).sourcePaths,
+            Some(original.identity)
+          )
+        )
+      )
+      intercept[AnalysisException](createStreaming(root, input, sql, options = options)).getMessage should include(
+        "overlaps target"
+      )
+      pendingResetIntent(spark, original) shouldBe Some(intent)
+      Seq(a, b).foreach(_.isActive shouldBe true)
+      Seq(original, dep).foreach { target =>
+        resolveDeltaTarget(spark, target.name, requireTableIdMarker = true) shouldBe target
+        archivedCheckpoints(target) shouldBe empty
+        assertBagEqual(target.sqlIdentifier, s"SELECT * FROM ${root}_src")
+      }
+    }
+
     it("refuses a new materialized view until the rebuild completes") {
       interruptedRebuild("srlc_a")
       val late = "CREATE MATERIALIZED VIEW srlc_a_late AS SELECT id FROM srlc_a"

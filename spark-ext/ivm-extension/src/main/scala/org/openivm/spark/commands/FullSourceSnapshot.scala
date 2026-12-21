@@ -70,8 +70,15 @@ private[commands] object FullSourceSnapshot {
       spark: SparkSession,
       ignoreBinaryOutputStyle: Boolean = false,
       ignorePartitionSizing: Boolean = false
+  ): String = settingsDigest(spark, SqlSettingsDigestInput(spark), ignoreBinaryOutputStyle, ignorePartitionSizing)
+
+  private def settingsDigest(
+      spark: SparkSession,
+      input: Map[String, String],
+      ignoreBinaryOutputStyle: Boolean,
+      ignorePartitionSizing: Boolean
   ): String = {
-    val sql = SqlSettingsDigestInput(spark).toVector
+    val sql = input.toVector
       .filter { case (key, _) =>
         key.startsWith("spark.sql.") && !tuningPrefixes.exists(key.startsWith) &&
         (!ignoreBinaryOutputStyle || key != BinaryOutputStyleKey) && (!ignorePartitionSizing || !partitionSizing(key))
@@ -79,6 +86,49 @@ private[commands] object FullSourceSnapshot {
       .sortBy(_._1)
     val encoded = json.writeValueAsBytes(sql.map { case (key, value) => Array(key, value) }.toArray)
     spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
+  }
+
+  // Older SQLConf digests contain the original spelling of SET, including mixed-case false.
+  private val readFlags = {
+    val common = Vector("false", "true", "FALSE", "TRUE", "False", "True")
+    val variants = Vector("false", "true").flatMap { word =>
+      word.foldLeft(Vector("")) { (prefixes, c) => prefixes.flatMap(p => Vector(p + c, p + c.toUpper)) }
+    }
+    (common ++ variants).distinct
+  }
+
+  // The clock sees expanded views; the subscription scope sees the original query. Both digests
+  // must describe the same SQL settings. Never install candidate values on a session or a reader.
+  def clockSettings(
+      spark: SparkSession,
+      clockPlan: LogicalPlan,
+      scopePlan: LogicalPlan
+  ): Iterator[(String, String, Boolean)] = {
+    val conf                        = spark.sessionState.conf
+    val raw                         = SqlSettingsDigestInput(spark)
+    val corrupt                     = "spark.sql.files.ignoreCorruptFiles"
+    val missing                     = "spark.sql.files.ignoreMissingFiles"
+    val lenient                     = conf.ignoreCorruptFiles || conf.ignoreMissingFiles
+    def reads(c: String, m: String) = raw.updated(corrupt, c).updated(missing, m)
+
+    val live = reads(conf.ignoreCorruptFiles.toString, conf.ignoreMissingFiles.toString)
+    val prior =
+      if (lenient) Iterator.empty
+      else
+        for {
+          c <- readFlags.iterator
+          m <- readFlags.iterator
+          input = reads(c, m)
+          if input != live && input != raw
+        } yield input -> (c.toBoolean || m.toBoolean)
+    val ignoreClockStyle = !usesBinary(clockPlan)
+    val ignoreScopeStyle = if (clockPlan eq scopePlan) ignoreClockStyle else !usesBinary(scopePlan)
+    val current          = (Iterator.single(live) ++ Iterator.single(raw).filterNot(_ == live)).map(_ -> lenient)
+    (current ++ prior).map { case (input, wasLenient) =>
+      def digest(ignoreStyle: Boolean) = settingsDigest(spark, input, ignoreStyle, ignorePartitionSizing = false)
+      val clock                        = digest(ignoreClockStyle)
+      (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
+    }
   }
 
   // The Spark SQL CLI lazily sets this display knob, but CSV/XML expressions can use it to produce rows.

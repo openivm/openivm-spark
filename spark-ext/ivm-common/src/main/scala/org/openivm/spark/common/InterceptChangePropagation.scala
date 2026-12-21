@@ -85,19 +85,12 @@ final class InterceptChangePropagation extends ChangePropagation {
   override def pruneConsumed(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit =
     StagingCatalog.pruneFullyConsumed(spark, viewsByTable)
 
-  override private[spark] def pruneConsumed(
-      spark: SparkSession,
-      viewsByTable: Map[String, Seq[String]],
-      baselines: Map[(String, String), java.sql.Timestamp]
-  ): Unit =
-    StagingCatalog.pruneFullyConsumed(spark, viewsByTable, baselines)
-
   override def removeForBaseTable(spark: SparkSession, baseTable: String): Unit =
     StagingCatalog.removeForBaseTable(spark, baseTable)
 
   private def toTsMap(persisted: Map[String, ChangeWatermark]): Map[String, java.sql.Timestamp] =
-    persisted.collect { case (src, ChangeWatermark.TxnTs(ts)) =>
-      src -> ts
+    persisted.collect { case (src, time: ChangeWatermark.TransactionTime) =>
+      src -> time.timestamp
     }
 }
 

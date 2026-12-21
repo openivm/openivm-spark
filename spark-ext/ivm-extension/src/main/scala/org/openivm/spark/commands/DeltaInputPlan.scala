@@ -162,7 +162,8 @@ object DeltaInputPlan {
       sql: String,
       query: LogicalPlan,
       cut: CdfCreateSnapshots.Captured,
-      rules: Map[String, DeltaInputs.Rule]
+      rules: Map[String, DeltaInputs.Rule],
+      registered: Option[Map[String, String]] = None
   ): Scope = {
     val views = RefreshEvidence
       .viewDefinitions(query)
@@ -172,8 +173,13 @@ object DeltaInputPlan {
       val rule = rules(s.name)
       Source(s.name, s.dataPath, s.tableId, s.version, "mv", rule.policy, rule.managed, s.schema, rule.projection)
     }
-    val settings = FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(query))
-    val targetId = MvCatalog.lookupReadOnly(spark, name).flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+    val clockPlan = if (registered.isEmpty) query else DeltaInputs.expanded(query)
+    val settings  = ClockedCdf.settings(spark, sql, clockPlan, query, registered)
+    registered.foreach(settings.previous)
+    val targetId = MvCatalog
+      .lookupReadOnly(spark, name)
+      .flatMap(_.properties.get(MvMetadata.TargetDeltaTableIdKey))
+      .orElse(registered.flatMap(_.get(MvMetadata.TargetDeltaTableIdKey)))
     scope(
       spark,
       "mv",
@@ -181,9 +187,29 @@ object DeltaInputPlan {
       MvCommandHelper.metaName(name),
       None,
       targetId,
-      s"${sha256Utf8(sql)}:$views:$settings",
+      s"${sha256Utf8(sql)}:$views:${settings.scope}",
       inputs
     )
+  }
+
+  // A retry can precede catalog publication. Inspect only a committed CREATE stamp, never
+  // reclaim a pending target or infer a different subscription from the current session.
+  private def createRegistration(spark: SparkSession, name: TableIdentifier): Option[Map[String, String]] = {
+    import MvCommandHelper._
+    MvCatalog.lookupReadOnly(spark, name) match {
+      case Some(meta) => Some(meta.properties).filter(_.contains(DeltaSourcePolicy.Property))
+      case None =>
+        val recovered = Seq(name, dataTableId(name)).flatMap { id =>
+          deltaIdentityAt(spark, mvLocation(spark, id)).collect {
+            case (Some(table), props)
+                if props.get(CreateRecoveryWatermarksMarker).contains("true") &&
+                  props.contains(DeltaSourcePolicy.Property) =>
+              props.updated(MvMetadata.TargetDeltaTableIdKey, table)
+          }
+        }
+        require(recovered.size <= 1, "Ambiguous Delta input CREATE recovery")
+        recovered.headOption
+    }
   }
 
   private def inspect(spark: SparkSession, command: LogicalPlan): Option[Scope] = command match {
@@ -193,7 +219,7 @@ object DeltaInputPlan {
       val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
       val rules                    = DeltaInputs.resolve(spark, query, c.sourceOptions, sources)
       val cut                      = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, query)
-      Some(batch(spark, c.name, sql, query, cut, rules))
+      Some(batch(spark, c.name, sql, query, cut, rules, createRegistration(spark, c.name)))
     case c: RefreshMaterializedViewCommand =>
       MvCatalog.lookupReadOnly(spark, c.name).filter(_.properties.contains(DeltaSourcePolicy.Property)).map { meta =>
         val query                    = spark.sql(meta.querySql).queryExecution.analyzed

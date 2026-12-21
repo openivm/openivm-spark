@@ -11,7 +11,7 @@ import java.io.File
 import java.nio.file.Paths
 import java.sql.Timestamp
 import java.util.concurrent.CyclicBarrier
-import java.util.UUID
+import java.util.{TimeZone, UUID}
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
 
@@ -209,6 +209,87 @@ class StagingCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers
         StagingCatalog.collectFor(spark, "__probe_remaining__", Seq(baseTable)).map(_.stagingPath).toSet
 
       remaining shouldBe Set(dPartial.stagingPath, dNone.stagingPath)
+    }
+
+    it("retains a parent delta for an unpublished child only while its load is running or recoverable") {
+      val parent   = "default.orders_prune_parent"
+      val child    = TableIdentifier("mv_pending_child", Some("default"))
+      val location = s"$warehouseDir/pending_child_load"
+      val loadId   = UUID.randomUUID().toString
+      spark.sql(
+        s"CREATE TABLE delta.`$location` USING DELTA TBLPROPERTIES (" +
+          s"'${InterceptLoadEdge.RecoveryMarkerKey}' = 'true', '${InterceptLoadEdge.LoadKey}' = '$loadId') " +
+          "AS SELECT 1 AS id"
+      )
+      def retained(edge: String, txnTsMillis: Long): Boolean = {
+        val path  = s"$warehouseDir/stg/orders/child-$txnTsMillis"
+        val stage = delta(parent, StagingDelta.OpTypes.MvViewDelta, path, txnTsMillis)
+        MvCatalog.prepareCreateAsync(spark, child, Seq(parent), edge).await()
+        StagingCatalog.record(spark, stage)
+        StagingCatalog.pruneAfterRefresh(spark, parent, Seq.empty, pruneOwnDelta = true)
+        !StagingCatalog.pendingGarbage(spark).contains(path)
+      }
+      def edge(id: String, at: String = location, sources: Seq[String] = Seq(parent), adoptable: Boolean = true) =
+        InterceptLoadEdge.encode("proof", id, at, sources, adoptable)
+      retained(edge(loadId), 4000L) shouldBe true
+      retained(edge("reclaimed"), 4001L) shouldBe false
+      retained(edge(loadId, at = s"$warehouseDir/restored"), 4002L) shouldBe false
+      retained(edge(loadId, sources = Seq(parent, "default.orders_prune_dropped")), 4003L) shouldBe false
+      retained(edge(loadId, adoptable = false), 4004L) shouldBe false
+      val running = CreateLoadLease.acquire(spark, "running")
+      try retained(edge("running", at = s"$warehouseDir/unwritten"), 4005L) shouldBe true
+      finally running.release()
+      retained(edge("running", at = s"$warehouseDir/unwritten"), 4006L) shouldBe false
+      retained("", 4007L) shouldBe false
+      retained(UUID.randomUUID().toString, 4008L) shouldBe false
+    }
+
+    it("prunes only through the tagged CREATE instant across JVM time zones and preserves legacy text on rewrite") {
+      StagingCatalog.ensureTables(spark)
+      val slowMv    = "mv_prune_zone_slow"
+      val fastMv    = "mv_prune_zone_fast"
+      val baseTable = "orders_prune_zone"
+      registerTrackedView(slowMv)
+      registerTrackedView(fastMv)
+
+      val baseline = ts(1000000L)
+      val covered  = delta(baseTable, "INSERT", s"$warehouseDir/stg/orders/covered", baseline.getTime)
+      val staged   = delta(baseTable, "INSERT", s"$warehouseDir/stg/orders/zone", baseline.getTime + 1)
+      Seq(covered, staged).foreach(StagingCatalog.record(spark, _))
+      StagingCatalog.markConsumed(spark, fastMv, Seq(covered.stagingPath, staged.stagingPath))
+
+      val previousZone = TimeZone.getDefault
+      try {
+        TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
+        val encoded = MvMetadata.changeWatermarkProperties(Map(baseTable -> ChangeWatermark.TxnTs(baseline)))
+        val legacy  = MvMetadata.watermarkProperties(Map(baseTable -> baseline))
+        TimeZone.setDefault(TimeZone.getTimeZone("GMT-08:00"))
+        val metadata = MvMetadata(
+          TableIdentifier(slowMv),
+          "SELECT 1",
+          0,
+          "SIMPLE_PROJECTION",
+          0L,
+          Seq(baseTable),
+          "",
+          warehouseDir,
+          baseline,
+          MvMetadata.committedWatermarks(encoded, "original")
+        )
+        metadata.sourceWatermarks(baseTable) shouldBe baseline
+        val copied = metadata.copy(properties = metadata.properties.updated(MvMetadata.TargetDeltaTableIdKey, "other"))
+        copied.changeWatermarks shouldBe empty
+        StagingCatalog.pruneAfterRefresh(spark, slowMv, Seq(copied), pruneOwnDelta = false)
+        StagingCatalog.referencedStagingPaths(spark) should contain(covered.stagingPath)
+        val old = metadata.copy(properties = legacy)
+        MvMetadata.changeWatermarkProperties(old.changeWatermarks) shouldBe legacy
+        MvMetadata.watermarkProperties(old.sourceWatermarks) shouldBe legacy
+        val fast = metadata.copy(name = TableIdentifier(fastMv), properties = Map.empty)
+
+        StagingCatalog.pruneAfterRefresh(spark, fastMv, Seq(metadata, fast), pruneOwnDelta = false)
+        StagingCatalog.collectFor(spark, slowMv, Seq(baseTable)) shouldBe Seq(staged)
+        StagingCatalog.pendingGarbage(spark) should contain(covered.stagingPath)
+      } finally TimeZone.setDefault(previousZone)
     }
   }
 

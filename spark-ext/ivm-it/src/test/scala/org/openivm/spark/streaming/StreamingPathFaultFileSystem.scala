@@ -11,7 +11,9 @@ class StreamingPathFaultFileSystem extends LocalFileSystem {
 
   override def rename(src: Path, dst: Path): Boolean = {
     StreamingPathFault.trip(StreamingPathFault.renames, dst)
-    super.rename(src, dst)
+    val moved = super.rename(src, dst)
+    if (moved) StreamingPathFault.trip(StreamingPathFault.moved, dst)
+    moved
   }
 
   override def delete(f: Path, recursive: Boolean): Boolean = {
@@ -23,6 +25,7 @@ class StreamingPathFaultFileSystem extends LocalFileSystem {
 private[spark] object StreamingPathFault {
 
   private[streaming] val renames = new AtomicReference[String => Boolean]()
+  private[streaming] val moved   = new AtomicReference[String => Boolean]()
   private[streaming] val deletes = new AtomicReference[String => Boolean]()
 
   /** Routes the session's Hadoop `file:` access through [[StreamingPathFaultFileSystem]]. */
@@ -33,10 +36,13 @@ private[spark] object StreamingPathFault {
 
   def failNextRename(matches: String => Boolean): Unit = renames.set(matches)
 
+  def failAfterRename(matches: String => Boolean): Unit = moved.set(matches)
+
   def failNextDelete(matches: String => Boolean): Unit = deletes.set(matches)
 
   def disarm(): Unit = {
     renames.set(null)
+    moved.set(null)
     deletes.set(null)
   }
 

@@ -64,20 +64,38 @@ prove that write; an unwritten cut is collected again from committed progress.
 
 Early no-work exits still apply. With either option enabled, a quiet refresh
 that needs to repair a lagging cursor refuses before recording even verified
-target maintenance. Without a repair, `no_pending_deltas` can still record
-the maintained target version without advancing source positions.
+target maintenance. Some keyed plans, including latest-distinct, store a
+clock even when time alone cannot change their rows. With current cursors,
+a validated empty cut and an unchanged clock plan, `no_pending_deltas` can
+still record the maintained target version without advancing source positions.
 
-Unchanged inputs alone do not guarantee a no-op: settings changes can force
-a `FULL` recompute or invalidate a subscription's stored signature. The guard
-does not change ordinary intercept staging, `CREATE`, registration-only
-policy changes or the guarded `absent` result.
+After both options are off, a clocked view or subscription can match an
+older registration even if it recorded mixed-case boolean strings. The
+query, other signed settings, source identities and subscription scope must
+still match. `CREATE IF NOT EXISTS` and interrupted CREATE recovery use the
+stored subscription identity, not a new one derived from the retry session.
+
+A settings match does not prove that CREATE read every file. Before using
+a lenient baseline for incremental progress or cursor repair, OpenIVM
+compares the stored target with the query at the recorded versions and
+clock under strict reads. For a skipping subscription it also checks the
+retained rows, including duplicates, against the last seed or reset plus
+accepted changes. This can require historical files even after later
+deletes. Incomplete rows, unavailable evidence or unverified range state
+stop the retry rather than silently rebuilding from today's sources.
+Fresh CREATE can still skip files under lenient settings. Ordinary intercept
+staging, registration-only policy changes and the guarded `absent` result
+are unchanged.
 
 An incremental CDF join reads each input at the Delta version observed when
 collecting changes, including inputs with no new rows. A later commit waits
 for the next refresh. For example, if a new order is collected before its
 customer arrives, the inner join first emits no match, then emits the match
 once when it consumes the customer change. These per-refresh versions do
-not freeze the inputs or change explicit time-travel pins.
+not freeze the inputs or change explicit time-travel pins. Joined window
+refreshes bind the generated snapshot names to those same collected inputs
+for both the single-reader replacement and the locked timestamp check.
+An unrelated temporary view cannot supply a locked input.
 
 For partitioned windows in CDF mode, `INCREMENTAL STRICT` does not treat a
 whole-target replacement or a diff of the entire new and old results as an
@@ -283,6 +301,11 @@ Predicate and dynamic overwrites, removing the last partition with DELETE,
 and internal MV writes are not reset proofs. Missing history or required
 files, ambiguous resets, identity or incompatible schema changes, unsupported
 plans and unproved state lag fail instead of advancing the cursor.
+
+On retry, only the exact committed target transaction can publish a prepared
+input cut. If only target maintenance ran, refresh collects again from the
+committed input history, even if a previous retry already discarded some
+unwritten segments.
 
 ### Opt-in STRICT correctness repair
 
@@ -559,7 +582,18 @@ sources. It never resolves "latest": each supplied Delta version is validated,
 the old/new snapshot delta is applied through the existing incremental program,
 and the query pins, pin telemetry, source watermarks, and MV version are
 published together only after the data apply succeeds. Repeating the same map is
-a no-op.
+a no-op. Before advancing a pin, refresh any changed unpinned CDF inputs.
+Their paths, table IDs and versions must still match the consumed cut, even
+when a replacement table has the same version as its predecessor.
+For views with both pinned and live CDF inputs, a refresh that proves no
+rows changed records the live versions without moving the pins or writing
+the MV. If an older refresh advanced only the secondary cursor, refresh
+rechecks the interval from the version recorded in the MV catalog.
+
+Even an empty delta requires a committed target before refresh can consume
+staging or advance cursors. A failed preflight leaves the cut unchanged and
+does not create a recovery guard. An interrupted guarded publication remains
+protected.
 
 DML on a tracked base table (INSERT / DELETE / UPDATE / MERGE) is intercepted
 by `IvmDmlInterceptorRule`, which tees the change set to a per-base-table Delta

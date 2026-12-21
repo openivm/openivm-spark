@@ -161,10 +161,11 @@ private[commands] object DeltaInputRefresh {
     val view                     = metaName(meta.name)
     val (sources, schemas, _, _) = MvCommandHelper.collectSourceSchemas(query)
     require(sources == meta.sourceTables, "Delta input lineage changed")
-    val upstream    = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, MvCatalog.list(spark))
+    val inventory   = MvCatalog.list(spark)
+    val upstream    = MvCommandHelper.upstreamMvsByQualifiedSource(spark, sources, inventory)
     val fingerprint = MvCatalog.schemaFingerprint(schemas, upstream.map { case (s, m) => s -> MvCatalog.mvIdentity(m) })
     require(meta.sourceSchemaFingerprint == fingerprint, "Delta input schema or upstream definition changed")
-    val program  = DeltaInputs.program(spark, meta.querySql, query, sources)
+    val program  = DeltaInputs.program(spark, meta.querySql, query, sources, Some(meta))
     val target   = DeltaLog.forTable(spark, new Path(meta.location))
     val snapshot = target.update()
     val tableId  = snapshot.metadata.id
@@ -197,11 +198,38 @@ private[commands] object DeltaInputRefresh {
     val previous = program.previous(meta.properties)
     val scope    = DeltaInputs.currentScope(spark, meta, query, pinned)
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))
+    val winner = LatestDistinctSnapshot.textSource(program.plan)
+    def validate(encoded: String) =
+      DeltaInputs.validateRecorded(
+        spark,
+        view,
+        query,
+        pinned,
+        encoded,
+        scope.digest,
+        winner,
+        program.proofQuery.nonEmpty
+      )
+    lazy val committed = validate(meta.properties(Property))()
+    if (winner.nonEmpty || program.proofQuery.nonEmpty)
+      require(committed.versions == positions, "Delta input cursor differs from the committed cut")
+    program.proofQuery.foreach { original =>
+      ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, meta.lastVersion)
+    }
     val base = snapshot.version
+    lazy val checkChild = winner.nonEmpty &&
+      program.plan.frozen.output.exists(_.dataType == org.apache.spark.sql.types.StringType) &&
+      RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
+    lazy val checkWinner: Option[CdfCreateSnapshots.Captured => Unit] =
+      if (!checkChild) None
+      else
+        Some { proposed =>
+          val old = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = base))
+          LatestDistinctSnapshot.requireReadableCascade(old, proposed.initialRows(spark, program.plan.frozen))
+        }
     DeltaInputPlan.publication(expectedScope, meta).foreach { case (outcome, reason) =>
       require(lag.isEmpty && base == meta.lastVersion, "Cannot republish an altered target")
-      val restored = DeltaInputs.recorded(spark, view, query, pinned, meta.properties(Property), scope.digest)
-      return Result(meta, restored, Nil, outcome, reason, republish = true)
+      return Result(meta, committed, Nil, outcome, reason, republish = true)
     }
     val staged =
       if (!separate && lag.isEmpty && base == meta.lastVersion) None
@@ -224,13 +252,24 @@ private[commands] object DeltaInputRefresh {
           (written || (lag.isEmpty && provesTargetInterval(target, start, base, None))),
         s"Unproven Delta input publication for $view"
       )
-      val encoded  = pending.get("cut").asText()
-      val restored = DeltaInputs.recorded(spark, view, query, pinned, encoded, scope.digest)
-      val clock    = pending.get("clock").asText()
-      program.previous(Map(ClockedCdf.Property -> clock))
-      // Only our transaction can publish the prepared cut. After maintenance alone,
-      // collect again from the catalog so reclaim can discard the unwritten segments.
+      val encoded    = pending.get("cut").asText()
+      val restore    = validate(encoded)
+      val clock      = pending.get("clock").asText()
+      val preparedAt = program.previous(Map(ClockedCdf.Property -> clock))
+      // A prior reclaim may have removed unwritten segments before clearing the intent.
+      // Recollect from the committed vector unless our exact transaction needs finalizing.
       if (written) {
+        val restored = restore()
+        if (checkChild) {
+          requireStrictReads()
+          LatestDistinctSnapshot.requireReadableCascade(
+            StatementClockProjection.previousRows(spark, meta),
+            StatementClockProjection.previousRows(spark, meta.copy(lastVersion = base))
+          )
+        }
+        program.proofQuery.foreach { original =>
+          ClockedCdf.verifyBaseline(spark, original, preparedAt, restored, snapshot, base)
+        }
         val reason = pending.get("reason").asText()
         return result(
           meta,
@@ -250,10 +289,10 @@ private[commands] object DeltaInputRefresh {
     }
     // The Delta catalog commits the authoritative vector before its separate watermark table.
     // A retry may see that cut and its old RocksDB intent together, even after later maintenance.
+    var deferredRepair = Map.empty[String, Long]
     if (separate) {
       val behind = positions.filter { case (s, v) => !consumed.get(s).contains(v) }
       if (behind.nonEmpty || published.nonEmpty) {
-        val committed = DeltaInputs.recorded(spark, view, query, pinned, meta.properties(Property), scope.digest)
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         committed.verify(spark)
         val resume = published.flatMap { case (intent, pending) =>
@@ -269,7 +308,9 @@ private[commands] object DeltaInputRefresh {
           )
           if (start < meta.lastVersion && behind.nonEmpty) Some(pending.get("reason").asText()) else None
         }
-        CdfWatermarkCatalog.putAll(spark, view, behind)
+        if (resume.isEmpty && winner.nonEmpty && pinned.versions != positions && checkWinner.nonEmpty)
+          deferredRepair = behind
+        else CdfWatermarkCatalog.putAll(spark, view, behind)
         resume.foreach { reason =>
           return Result(
             meta.copy(lastVersion = base),
@@ -283,8 +324,9 @@ private[commands] object DeltaInputRefresh {
     }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     val cut = profile.timeStep("delta_input_cut") {
-      DeltaInputs.collect(spark, meta, query, pinned, previousMicros)
+      DeltaInputs.collect(spark, meta, query, pinned, previousMicros, winner, checkWinner)
     }
+    if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)
     val instruction =

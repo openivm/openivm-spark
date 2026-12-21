@@ -116,17 +116,37 @@ private[commands] object DeltaInputs {
     resolved.map { case (name, _, rule) => name -> rule }.toMap
   }
 
-  def program(spark: SparkSession, sql: String, analyzed: LogicalPlan, sources: Seq[String]): ClockedCdf.Program = {
-    val expanded = analyzed.transformDownWithSubqueries {
+  def expanded(analyzed: LogicalPlan): LogicalPlan =
+    analyzed.transformDownWithSubqueries {
       case v: View if !MvProjectionSource.isProjection(v) => v.child
     }
-    ClockedCdf
-      .prepare(spark, sql, expanded, sources, sourceLocal = true)
-      .getOrElse(throw new IllegalStateException("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: no signed Delta input plan"))
-  }
 
-  private final case class Point(source: Source, rule: Rule, baseline: Long, head: Option[RetainedDeltaRows.Head]) {
+  def program(
+      spark: SparkSession,
+      sql: String,
+      analyzed: LogicalPlan,
+      sources: Seq[String],
+      registered: Option[MvMetadata] = None
+  ): ClockedCdf.Program =
+    ClockedCdf
+      .prepare(spark, sql, expanded(analyzed), sources, sourceLocal = true, registered = registered)
+      .getOrElse(throw new IllegalStateException("MATERIALIZED_VIEW_NOT_INCREMENTALIZABLE: no signed Delta input plan"))
+
+  private val WinnerDecoder = "latest_distinct_cdf_decoder"
+  private val RawWinner     = "bytes_v1"
+
+  private final case class Point(
+      source: Source,
+      rule: Rule,
+      baseline: Long,
+      head: Option[RetainedDeltaRows.Head],
+      rawWinner: Boolean = false
+  ) {
     val name: String = source.name
+    require(
+      head.forall(h => baseline <= h.version && h.version <= source.version),
+      "Invalid accepted input cut"
+    )
     def signature: String = sha256Utf8(
       json.writeValueAsString(
         Array(
@@ -146,19 +166,47 @@ private[commands] object DeltaInputs {
     def proof(view: String): String =
       "openivm_accepted_v1:" + sha256Utf8(s"$view:$identity:${source.version}:${head.get.digest}")
 
+    // Bind the decoder to this cut, not merely the table. Keep the segment identity so a
+    // snapshot-only seed can be reused, but an older reader cannot extend a byte-exact chain.
+    def winnerSignature(view: String): String =
+      sha256Utf8(s"$WinnerDecoder:$RawWinner:$view:$identity:${source.version}:${head.fold("")(_.digest)}")
+
     def retain(view: String, rows: DataFrame, version: Long): Point =
       copy(head = Some(RetainedDeltaRows.append(rule.projection.get.select(rows), view, identity, version, head)))
 
-    def retained(spark: SparkSession, view: String): Option[(String, () => DataFrame)] = head.map { state =>
-      require(baseline <= state.version && state.version <= source.version, "Invalid accepted input cut")
-      RetainedDeltaRows.verify(spark, view, state, identity)
-      lazy val frame = {
+    def retained(spark: SparkSession, view: String, prove: Boolean = false): Option[(String, () => DataFrame)] =
+      head.map { state =>
+        RetainedDeltaRows.verify(spark, view, state, identity)
         val projection = rule.projection.get
-        val rows = RetainedDeltaRows.read(spark, view, state, identity, proof(view), projection.schema(source.schema))
-        projection.restore(rows, source.schema)
+        lazy val rows =
+          RetainedDeltaRows.read(spark, view, state, identity, proof(view), projection.schema(source.schema))
+        if (prove) {
+          // Replaying the MV against retained rows alone cannot reveal a skipped input file.
+          // Start at the last reset, not today's snapshot, which may have lost skipped deletes.
+          val raw  = CdfCreateSnapshots.readSnapshot(spark, source.copy(version = baseline))
+          val seed = projection.select(raw)
+          val expected =
+            if (baseline == source.version) seed
+            else {
+              val log = DeltaTableVersion.deltaLogOption(spark, name).get
+              val replay = DeltaSourceChanges.plan(
+                log,
+                source.tableId,
+                baseline,
+                source.version,
+                rule.policy.mode,
+                skip = true,
+                managed = rule.managed
+              )
+              require(replay.overwrites.isEmpty, "Retained input baseline predates the last reset")
+              if (replay.accepted.isEmpty) seed
+              else seed.unionByName(projection.select(acceptedInserts(replay.read(spark, byteExact = rawWinner))))
+            }
+          ClockedCdf.requireComplete(rows, expected)
+        }
+        lazy val frame = projection.restore(rows, source.schema)
+        name -> (() => frame)
       }
-      name -> (() => frame)
-    }
 
     def entry(view: String, start: Long, change: Option[DeltaSourceChanges.Plan]): ObjectNode = {
       val node = json.createObjectNode()
@@ -173,7 +221,8 @@ private[commands] object DeltaInputs {
       node.put("skip_change_commits", rule.policy.skip)
       node.put("start_version", start)
       node.put("baseline_version", baseline)
-      node.put("source_signature", signature)
+      if (rawWinner) node.put(WinnerDecoder, RawWinner)
+      node.put("source_signature", if (rawWinner) winnerSignature(view) else signature)
       head.foreach { state =>
         node.put("history_id", state.id)
         node.put("history_version", state.version)
@@ -221,7 +270,7 @@ private[commands] object DeltaInputs {
     }.toMap
   }
 
-  private def point(view: String, source: Source, node: JsonNode, rule: Rule): Point = {
+  private def point(view: String, source: Source, node: JsonNode, rule: Rule, winner: Option[String]): Point = {
     require(
       node.path("name").asText == source.name && node.path("path").asText == source.dataPath &&
         node.path("table_id").asText == source.tableId && node.path("version").isIntegralNumber &&
@@ -242,10 +291,22 @@ private[commands] object DeltaInputs {
           )
         )
       }
-    val result = Point(source, rule, node.get("baseline_version").asLong(), state)
+    val raw    = policy.mode == "cdf" && winner.contains(source.name)
+    val result = Point(source, rule, node.get("baseline_version").asLong(), state, raw)
+    val marked = node.has(WinnerDecoder)
+    if (marked)
+      require(raw && node.path(WinnerDecoder).asText() == RawWinner, "Incompatible latest-distinct CDF decoder")
+    else if (raw) {
+      // CREATE and reset snapshots never crossed DeltaCDFRelation. Skipped commits do not
+      // append to a retained chain, so the head (not the source cursor) proves a pure seed.
+      require(
+        state.fold(source.version)(_.version) == result.baseline,
+        "Unverified latest-distinct CDF history; cannot mix decoded and byte-exact input"
+      )
+    }
     require(
       result.baseline >= 0 && result.baseline <= source.version &&
-        node.path("source_signature").asText() == result.signature &&
+        node.path("source_signature").asText() == (if (marked) result.winnerSignature(view) else result.signature) &&
         (if (policy.skip)
            node.path("retained_scan").asText() == result.proof(view) && node.path("binding").asText() == "logical"
          else node.path("binding").asText() == "exact"),
@@ -254,14 +315,20 @@ private[commands] object DeltaInputs {
     result
   }
 
-  private def vector(view: String, query: LogicalPlan, cut: Captured, nodes: Seq[JsonNode]): Seq[Point] = {
+  private def vector(
+      view: String,
+      query: LogicalPlan,
+      cut: Captured,
+      nodes: Seq[JsonNode],
+      winner: Option[String]
+  ): Seq[Point] = {
     val byName = nodes.map(n => n.get("name").asText() -> n).toMap
     val rules  = rulesFor(query, nodes)
     require(
       nodes.size == byName.size && byName.keySet == cut.versions.keySet && cut.sources.forall(_.tracked),
       "Delta input vector does not cover the defining query"
     )
-    cut.sources.map(source => point(view, source, byName(source.name), rules(source.name)))
+    cut.sources.map(source => point(view, source, byName(source.name), rules(source.name), winner))
   }
 
   def replay(
@@ -273,9 +340,15 @@ private[commands] object DeltaInputs {
   ): Captured = {
     val view = MvCommandHelper.metaName(meta.name)
     currentScope(spark, meta, query, cut)
-    val points = vector(view, query, cut, nodes)
-    val scope =
-      DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, points.map(p => p.name -> p.rule).toMap)
+    val winner =
+      if (nodes.exists(_.has(WinnerDecoder)))
+        LatestDistinctSnapshot
+          .plan(spark, expanded(query), meta.sourceTables)
+          .flatMap(LatestDistinctSnapshot.textSource)
+      else None
+    val points = vector(view, query, cut, nodes, winner)
+    val rules  = points.map(p => p.name -> p.rule).toMap
+    val scope  = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     require(meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest), "Replay input scope changed")
     cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
   }
@@ -310,7 +383,7 @@ private[commands] object DeltaInputs {
     requireLiveInputs(query)
     val state = json.readTree(meta.properties(Property))
     val rules = rulesFor(query, state.get("sources").elements().asScala.toVector)
-    val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules)
+    val scope = DeltaInputPlan.batch(spark, meta.name, meta.querySql, query, cut, rules, Some(meta.properties))
     require(
       state.path("definition").asText() == scope.digest &&
         meta.properties.get(MvMetadata.DefinitionIdentityKey).contains(scope.digest),
@@ -325,9 +398,24 @@ private[commands] object DeltaInputs {
       query: LogicalPlan,
       captured: Captured,
       encoded: String,
-      digest: String
-  ): Captured = {
-    val state    = json.readTree(encoded)
+      digest: String,
+      winner: Option[String] = None,
+      proveRetained: Boolean = false
+  ): Captured = validateRecorded(spark, view, query, captured, encoded, digest, winner, proveRetained)()
+
+  // Validate the vector eagerly. Only a committed cut owns the retained segments it references.
+  def validateRecorded(
+      spark: SparkSession,
+      view: String,
+      query: LogicalPlan,
+      captured: Captured,
+      encoded: String,
+      digest: String,
+      winner: Option[String],
+      proveRetained: Boolean
+  ): () => Captured = {
+    val state = json.readTree(encoded)
+    if (winner.nonEmpty) require(!state.has("cdf_text_decoder"), "Incompatible latest-distinct CDF decoder")
     val entries  = state.get("sources").elements().asScala.toVector
     val versions = entries.map(n => n.get("name").asText() -> n.get("version").asLong()).toMap
     val intervals = captured.sources.map { source =>
@@ -336,9 +424,16 @@ private[commands] object DeltaInputs {
       CdfChangeBatch(source.name, version, source.version)
     }
     val cut    = captured.before(intervals)
-    val points = vector(view, query, cut, entries)
+    val points = vector(view, query, cut, entries, winner)
     require(state.get("definition").asText() == digest, "Recovered Delta input definition changed")
-    cut.withInputs(points.flatMap(_.retained(spark, view)).toMap)
+    () => cut.withInputs(points.flatMap(_.retained(spark, view, proveRetained)).toMap)
+  }
+
+  private def acceptedInserts(feed: DataFrame): DataFrame = {
+    val positive = org.apache.spark.sql.functions
+      .when(NetProjection.changeWeight === 1, lit(true))
+      .otherwise(org.apache.spark.sql.functions.raise_error(lit("Negative change in an append subscription")))
+    feed.where(positive).drop("_change_type")
   }
 
   final case class Cut(
@@ -357,7 +452,9 @@ private[commands] object DeltaInputs {
       meta: MvMetadata,
       analyzed: LogicalPlan,
       captured: Captured,
-      previousClock: Option[Long]
+      previousClock: Option[Long],
+      winner: Option[String] = None,
+      checkWinner: Option[Captured => Unit] = None
   ): Cut = {
     val view     = MvCommandHelper.metaName(meta.name)
     val state    = json.readTree(meta.properties(Property))
@@ -374,7 +471,7 @@ private[commands] object DeltaInputs {
       if (start == source.version) None else Some(CdfChangeBatch(source.name, start, source.version))
     }
     val prior     = captured.before(intervals)
-    val points    = vector(view, analyzed, prior, entries)
+    val points    = vector(view, analyzed, prior, entries, winner)
     val signature = state.get("definition").asText()
     val old       = points.map(p => p.name -> p).toMap
     val logs = captured.sources.map { s =>
@@ -404,7 +501,6 @@ private[commands] object DeltaInputs {
       )
     }.toMap
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
-    RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
     val exactBefore = changes.collect {
       case (name, change) if !old(name).rule.policy.skip => name -> change.beforeImageVersion
     }
@@ -416,13 +512,13 @@ private[commands] object DeltaInputs {
       case (name, change) if change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip) =>
         val p = old(name)
         name -> MvProjectionSource.project(
-          change.read(spark),
+          change.read(spark, byteExact = p.rawWinner),
           p.source.schema,
           Seq("_change_type"),
           MvProjectionSource.outputNames(spark, name)
         )
     }
-    val current = captured.sources.sortBy(_.name).map { s =>
+    val additions = captured.sources.flatMap { s =>
       val p = old(s.name).copy(source = s)
       changes.get(s.name) match {
         case Some(change) if p.rule.policy.skip =>
@@ -430,19 +526,35 @@ private[commands] object DeltaInputs {
           val restart  = reset.fold(p)(v => p.copy(baseline = v, head = None))
           val base     = reset.map(v => CdfCreateSnapshots.readSnapshot(spark, s.copy(version = v)))
           val appended = change.accepted.lastOption.map(_._2).filter(_ > restart.baseline)
-          val plus = appended.map { _ =>
-            val feed = feeds(s.name)
-            val positive = org.apache.spark.sql.functions
-              .when(NetProjection.changeWeight === 1, lit(true))
-              .otherwise(org.apache.spark.sql.functions.raise_error(lit("Negative change in an append subscription")))
-            feed.where(positive).drop("_change_type")
+          val plus     = appended.map(_ => acceptedInserts(feeds(s.name)))
+          (base.toSeq ++ plus).reduceOption(_.unionByName(_)).map { rows =>
+            s.name -> (restart, rows, appended.getOrElse(restart.baseline))
           }
-          (base.toSeq ++ plus).reduceOption(_.unionByName(_)) match {
-            case None       => p
-            case Some(rows) => restart.retain(view, rows, appended.getOrElse(restart.baseline))
-          }
-        case Some(change) => p.copy(baseline = change.overwrites.lastOption.fold(p.baseline)(_.version))
-        case None         => p
+        case _ => None
+      }
+    }.toMap
+    for {
+      check <- checkWinner
+      name  <- winner if overwrite || feeds.contains(name)
+    } {
+      val proposed = additions.get(name).fold(captured) { case (restart, rows, _) =>
+        val projection = restart.rule.projection.get
+        val appended   = projection.restore(projection.select(rows), restart.source.schema)
+        val merged =
+          if (restart.head.isEmpty) appended
+          else old(name).retained(spark, view).get._2().unionByName(appended)
+        captured.withInputs(Map(name -> (() => merged)))
+      }
+      check(proposed)
+    }
+    RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
+    val current = captured.sources.sortBy(_.name).map { s =>
+      val p = old(s.name).copy(source = s)
+      additions.get(s.name) match {
+        case Some((restart, rows, version)) => restart.retain(view, rows, version)
+        case None =>
+          val reset = changes.get(s.name).flatMap(_.overwrites.lastOption)
+          p.copy(baseline = reset.fold(p.baseline)(_.version))
       }
     }
     val after = current.flatMap(_.retained(spark, view)).toMap
