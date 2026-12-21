@@ -221,6 +221,8 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val changes = plan(table, 1, 7, skip = true)
       spark.sql(s"INSERT INTO $table VALUES (7,'future')")
       changes.maintenance shouldBe Vector(3L -> 3L)
+      changes.beforeImageVersion shouldBe 1L
+      plan(table, 2, 7).beforeImageVersion shouldBe 3L
       changes.overwrites.map(_.version) shouldBe Vector(4L, 6L)
       changes.overwrites.foreach(o => o.removedFiles shouldBe o.previousFiles)
       changes.accepted shouldBe Vector(2L -> 2L, 5L -> 5L, 7L -> 7L)
@@ -349,6 +351,7 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       val changes = plan(table, 0, 5, skip = true)
       changes.skipped shouldBe Vector(2L -> 2L)
       changes.maintenance shouldBe Vector(3L -> 4L)
+      plan(table, 2, 5).beforeImageVersion shouldBe 2L
       assertChanges(changes, "(1,'external','insert',1L),(2,'external','insert',5L)")
       assertChanges(plan(table, 1, 2), "(1,'external','delete',2L)")
       publish(6, "Write", second.remove.json, file(3).json)

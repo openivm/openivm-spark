@@ -545,6 +545,8 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         extrema.isEmpty && projected.isEmpty && !flag.exists(_.perRefresh) &&
         ((boundaries.isEmpty && flag.isEmpty) || day(previous) == today)
 
+    override def beforeImagePlans: Seq[LogicalPlan] = grid.toSeq.map(_.bounds)
+
     def changes(input: Inputs): Option[Update] = {
       val spark     = input.spark
       val sources   = input.meta.sourceTables

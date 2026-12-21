@@ -357,7 +357,7 @@ private[commands] object CalendarHistory extends PredicateHelper {
       case _        => None
     }
     override def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = Some(
-      ClockedCdf.Update(reason, () => refresh(input))
+      input.prepared(reason, () => prepare(input))
     )
     private def used(n: LogicalPlan): AttributeSet = AttributeSet(n.output ++ n.collect {
       case _: CTERelationRef             => Seq.empty[Attribute]
@@ -408,25 +408,29 @@ private[commands] object CalendarHistory extends PredicateHelper {
       }
       (proof.slice.period.name +: fields).distinct
     }
-    private def refresh(input: ClockedCdf.Inputs): Unit = {
+    // The two pinned copies share CTE ids. Inline each side before
+    // combining them, or one version can shadow the other.
+    private def relationPlan(tree: WithCTE, id: Long): LogicalPlan = {
+      val body    = tree.cteDefs.find(_.id == id).get.child
+      val depends = closure(tree, refs(body))
+      InlineCTE(alwaysInline = true)(tree.copy(plan = body, cteDefs = tree.cteDefs.filter(c => depends(c.id))))
+    }
+
+    override def beforeImagePlans: Seq[LogicalPlan] =
+      (proof.collapsed + proof.anchor).toSeq.map(id => relationPlan(frozen, id))
+
+    private def prepare(input: ClockedCdf.Inputs): () => Unit = {
       val spark                           = input.spark
       val spec                            = proof.slice
       def rows(p: LogicalPlan): DataFrame = StreamingDatasetAccess.ofRows(spark, p)
       class Snapshot(sources: CdfCreateSnapshots.Captured, plan: WithCTE) {
         val raw           = mutable.Map.empty[String, LogicalPlan]
         private val bound = sources.bind(spark, plan, (p, s) => raw.update(s.name, p)).asInstanceOf[WithCTE]
-        lazy val tree     = shareCalendar(spark, bound, proof.anchor)(from(bound, proof.anchor))
-        def source(name: String): DataFrame = rows(raw(name))
-        def relation(id: Long): DataFrame   = from(tree, id)
-        private def from(tree: WithCTE, id: Long): DataFrame = {
-          val body    = tree.cteDefs.find(_.id == id).get.child
-          val depends = closure(tree, refs(body))
-          // The two pinned copies share CTE ids. Inline each side before
-          // combining them, or one version can shadow the other.
-          val subplan = tree.copy(plan = body, cteDefs = tree.cteDefs.filter(c => depends(c.id)))
-          rows(InlineCTE(alwaysInline = true)(subplan))
-        }
-        lazy val calendar: DataFrame = relation(proof.anchor)
+        private def read(p: LogicalPlan): DataFrame = if (sources eq input.before) input.priorRows(rows(p)) else rows(p)
+        lazy val tree = shareCalendar(spark, bound, proof.anchor)(read(relationPlan(bound, proof.anchor)))
+        def source(name: String): DataFrame = read(raw(name))
+        def relation(id: Long): DataFrame   = read(relationPlan(tree, id))
+        lazy val calendar: DataFrame        = relation(proof.anchor)
       }
 
       val old = new Snapshot(input.before, freeze(root, input.previous))
@@ -520,14 +524,15 @@ private[commands] object CalendarHistory extends PredicateHelper {
           )
         )
       }
-      input.replaceKeys(affected, literals, keepDistinct = true, alternatives = dates +: entities.toSeq) {
-        selected { (key, day, p) =>
-          val rel    = affected.select(spec.name, spec.date).queryExecution.analyzed
-          val fields = rel.output.map(a => Alias(a, a.name)())
-          val cond   = And(EqualNullSafe(key, fields.head.toAttribute), EqualNullSafe(day, fields.last.toAttribute))
-          Join(p, Project(fields, rel), LeftSemi, Some(cond), JoinHint.NONE)
+      () =>
+        input.replaceKeys(affected, literals, keepDistinct = true, alternatives = dates +: entities.toSeq) {
+          selected { (key, day, p) =>
+            val rel    = affected.select(spec.name, spec.date).queryExecution.analyzed
+            val fields = rel.output.map(a => Alias(a, a.name)())
+            val cond   = And(EqualNullSafe(key, fields.head.toAttribute), EqualNullSafe(day, fields.last.toAttribute))
+            Join(p, Project(fields, rel), LeftSemi, Some(cond), JoinHint.NONE)
+          }
         }
-      }
 
     }
   }

@@ -94,6 +94,7 @@ private[commands] object LatestDistinctSnapshot {
     val refreshType                                    = RefreshTypeCode.GroupRecompute
     val refreshTypeName                                = "GROUP_RECOMPUTE"
     override def unchanged(previous: Instant): Boolean = true
+    override def beforeImagePlans: Seq[LogicalPlan]    = Seq(raw)
 
     def changes(input: Inputs): Option[Update] = {
       require(input.batches.size == 1)

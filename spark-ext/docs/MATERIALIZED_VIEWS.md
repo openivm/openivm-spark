@@ -230,7 +230,19 @@ The default `skipChangeCommits=false` applies signed corrections.
 With `true`, an ordinary update, delete or mutating MERGE contributes **no**
 rows, including inserts in the same commit. Appended business events (even
 ones called deletes) and proven insert-only MERGEs still count. Maintenance
-with `dataChange=false` only advances the source position.
+with `dataChange=false` contributes no signed rows.
+
+For exact inputs, including managed lookups, refresh can read the before
+image from newer files only when the Delta log proves every intervening
+commit preserved the snapshot and the comparison is independent of scan
+order. This stops at the first change, even if more maintenance follows.
+Ranked lookups, `FIRST`, floating-point sums and `DISTINCT` on collated
+strings can change after a file rewrite. When repair needs one of these
+comparisons, it uses the recorded snapshot even if compaction is the only
+commit. Only files selected by the prior scan are required. A missing
+required file or deletion vector stops the refresh before staging; a
+pruned partition or a comparison proven unnecessary does not. The recorded
+interval and signed feed stay intact.
 
 If a preview build recorded `cdf_text_decoder` on a projection, recreate
 that view before refreshing. Standard CDF retractions may not match rows
