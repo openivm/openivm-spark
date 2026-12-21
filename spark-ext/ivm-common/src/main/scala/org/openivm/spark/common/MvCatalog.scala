@@ -509,6 +509,23 @@ private[spark] object LoadEdgeRetirementInjection {
   }
 }
 
+/** Test hook run before a reverse-index write decides what to write to a source shard. */
+private[spark] object ReverseIndexWriteInjection {
+  @volatile private var hook: () => Unit = null
+
+  def withBeforeWrite[A](run: () => Unit)(body: => A): A = synchronized {
+    val previous = hook
+    hook = run
+    try body
+    finally hook = previous
+  }
+
+  private[common] def beforeWrite(): Unit = {
+    val run = hook
+    if (run != null) run()
+  }
+}
+
 /** RocksDB-backed catalog for materialized-view metadata. */
 private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
@@ -695,12 +712,8 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
         .map(meta => serializeName(meta.name))
         .distinct
         .sorted
-      if (names.nonEmpty) {
-        val db = openSourceDependencyDb(spark, sourceTable)
-        db.withBatch { batch =>
-          names.foreach(name => OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes))
-        }
-      }
+      // Another command can create the shard and write its load edge after the check above.
+      if (names.nonEmpty) putDependents(openSourceDependencyDb(spark, sourceTable), names)
       names
     }
   }
@@ -804,36 +817,43 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     val reader = serializeName(name)
     val live   = lookup(spark, name).toSeq.flatMap(_.sourceTables).toSet
     sources.distinct.filterNot(live).foreach { source =>
-      if (dependency(spark, source, reader).contains(proof)) {
+      if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) {
         val db = openSourceDependencyDb(spark, source)
-        db.withBatch { batch =>
-          OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(reader))
-        }
+        ReverseIndexWriteInjection.beforeWrite()
+        retire(db, reader, proof, keep = false)
       }
     }
   }
 
-  /** Each write is a synced RocksDB commit, so entries already present are not rewritten. A
-    * preparation always replaces its own edge: an older proof protects no load this CREATE adopts.
+  /** Adds a plain entry for each of `serializedNames` without one, and the preparing view's own
+    * edge. Each write is a synced RocksDB commit, so entries already present are not rewritten. The
+    * check and the write share one session, so another command's load edge written in the meantime
+    * survives. A preparation always replaces its own edge: an older proof protects no load this
+    * CREATE adopts.
     */
   private def putDependents(
       db: OpenIvmRocksDB,
       serializedNames: Seq[String],
       preparation: Option[(String, String)] = None
   ): Unit = {
-    val missing = serializedNames.distinct.filter(name =>
-      !preparation.exists(_._1 == name) && db.get(DependentMvsCf, dependentMvKey(name)).isEmpty
-    )
-    val own = preparation.filterNot { case (name, proof) =>
-      getUtf8(db, DependentMvsCf, dependentMvKey(name)).contains(proof)
-    }
-    if (missing.nonEmpty || own.nonEmpty)
-      db.withBatch { batch =>
-        missing.foreach(name => OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes))
-        own.foreach { case (name, proof) =>
-          OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), RocksDBCodec.utf8(proof))
-        }
+    ReverseIndexWriteInjection.beforeWrite()
+    db.withSession {
+      val missing = serializedNames.distinct.filter(name =>
+        !preparation.exists(_._1 == name) && db.get(DependentMvsCf, dependentMvKey(name)).isEmpty
+      )
+      val own = preparation.filterNot { case (name, proof) =>
+        getUtf8(db, DependentMvsCf, dependentMvKey(name)).contains(proof)
       }
+      if (missing.nonEmpty || own.nonEmpty)
+        db.withBatch { batch =>
+          missing.foreach(name =>
+            OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), EmptyBytes)
+          )
+          own.foreach { case (name, proof) =>
+            OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(name), RocksDBCodec.utf8(proof))
+          }
+        }
+    }
   }
 
   /** Readers of `source` that must still consume its stages, read from per-view metadata after a
@@ -1118,6 +1138,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     val serializedName = serializeName(name)
     val candidatePath  = perMvDbPath(spark, serializedName)
     val sourceTables   = readMetadataAtPath(spark, candidatePath).map(_.sourceTables.toSet).getOrElse(Set.empty[String])
+    // A CREATE of the same name can prepare once the registration is gone, so delete only the entries read here.
+    val entries =
+      sourceTables.toSeq.sorted.flatMap(source => dependency(spark, source, serializedName).map(source -> _))
 
     // Close and delete as one atomic lifecycle step. Separating Registry.close
     // from deleteRecursively left a window where a concurrent getOrOpen (e.g.
@@ -1128,14 +1151,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     // closed" failure.
     OpenIvmRocksDBRegistry.closeAndDelete(candidatePath)(canonical => deleteRecursively(Paths.get(canonical)))
 
-    sourceTables.toSeq.sorted.foreach { sourceTable =>
-      val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
-      if (OpenIvmStatePaths.isExistingDb(path)) {
-        val db = openSourceDependencyDb(spark, sourceTable)
-        db.withBatch { batch =>
-          OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(serializedName))
-        }
-      }
+    ReverseIndexWriteInjection.beforeWrite()
+    entries.foreach { case (source, entry) =>
+      retire(openSourceDependencyDb(spark, source), serializedName, entry, keep = false)
     }
   }
 

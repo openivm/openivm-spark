@@ -575,6 +575,12 @@ captures its baseline it holds a lock under a fresh load ID and writes a non-ado
 edge to each source. It reduces the edges to plain entries and releases the lock once the
 promotion commits or rolls back. A lost promotion's journal rolls the view back to FULL.
 
+No other reverse-index write overwrites another command's edge. Each reads a source's entry and
+writes it in one RocksDB session of that source. A dependency lookup or a preparation that
+backfills a legacy source adds only missing entries. A rollback or DROP deletes an entry only
+while it still holds the value that command wrote or read, so a CREATE of the same name that
+prepares in the meantime keeps its edge.
+
 After selecting deletion candidates, write and runtime-empty refreshes and unconsumed-parent
 cleanup re-read each source's edges and its readers' current metadata. Every registered
 incremental reader must still cover a candidate with its cut or a receipt, whatever the catalog
