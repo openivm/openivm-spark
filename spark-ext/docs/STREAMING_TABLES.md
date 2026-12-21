@@ -521,9 +521,13 @@ replacement's record before clearing the journal. Any other record is refused.
 A retry that creates the replacement derives a stable ID from the immutable
 journal fields, so it can resume even before the dependency record is
 published. A pre-upgrade retry could instead register a random-ID replacement
-before its manifest. CREATE keeps that table only while it is unchanged since
-creation, nothing else is registered for it and, with state synchronization,
-its staged first-CREATE definition matches the replacement. Otherwise CREATE
+before its manifest. Before repairing the journal or binding that table,
+CREATE checks its Delta schema, partitioning, clustering and declared properties
+against the replacement. It must still be the pristine unbound (version 0)
+or bound (version 1) generation, with no conflicting registrations. A retry
+does not bind version 1 again. With state synchronization the staged
+first-CREATE definition must also match; disabling synchronization cannot
+bypass an existing pending definition or dependency witness. Otherwise CREATE
 refuses it without changes. DROP cannot finish such a manifest-less
 replacement; complete it with CREATE first.
 

@@ -693,8 +693,21 @@ object StreamingTableMetadata {
       target: StreamingTableTarget,
       definition: StreamingTableDefinition,
       intent: StreamingTableResetIntent
-  ): StreamingTableDefinition =
-    if (StreamingDependencyWitness.configured(spark)) {
+  ): StreamingTableDefinition = {
+    val synced = StreamingDependencyWitness.configured(spark)
+    if (intent.baseCreated(target)) {
+      // The v1 journal fingerprints the request, not the registered Delta table.
+      validateExistingTargetAgainstManifest(spark, target, manifestFor(target, definition))
+      val pending = pendingDefinition(target, Some(intent))
+      if (
+        !synced && (pending.getFileSystem(spark.sessionState.newHadoopConf()).exists(pending) ||
+          StreamingDependencyWitness.witnessed(spark, target.dataPath))
+      )
+        StreamingTableErrors.invalid(
+          s"Cannot finish legacy rebuild of ${target.sqlIdentifier} with synchronization disabled; restore the original settings"
+        )
+    }
+    if (synced) {
       // Lookup versions are observations, not part of the declaration. Pin the original
       // cut once so binding, publication and the first batch all validate the same bytes.
       val staged = verifiedPendingManifest(spark, target, definition, pendingDefinition(target, Some(intent)))
@@ -702,6 +715,7 @@ object StreamingTableMetadata {
       requirePendingDefinition(spark, target, pinned, Some(intent))
       pinned
     } else definition
+  }
 
   private def requirePendingDefinition(
       spark: SparkSession,
@@ -843,7 +857,16 @@ object StreamingTableMetadata {
         !plannedTargetPath(spark, spec.name, spec.location).contains(initiallyCreated.dataPath))
     )
       StreamingTableErrors.invalid(s"Target ${initiallyCreated.sqlIdentifier} changed before ownership binding")
-    val bound = synced && requirePendingDefinition(spark, initiallyCreated, definition, reset)
+    val bound =
+      if (synced) requirePendingDefinition(spark, initiallyCreated, definition, reset)
+      else
+        // Rebinding a v1 replacement would advance Delta past its only provable bound version.
+        reset.exists(_.baseCreated(initiallyCreated)) && pristineGeneration(
+          spark,
+          initiallyCreated,
+          reason =>
+            StreamingTableErrors.invalid(s"Cannot bind legacy rebuild of ${initiallyCreated.sqlIdentifier}: $reason")
+        )
     if (!bound) {
       StreamingDependencyWitness.initialize(spark, initiallyCreated.dataPath, initiallyCreated.deltaTableId)
       val setIdentitySql =

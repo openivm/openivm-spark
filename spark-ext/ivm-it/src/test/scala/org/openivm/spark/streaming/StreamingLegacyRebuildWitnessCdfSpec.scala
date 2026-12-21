@@ -1,7 +1,5 @@
 package org.openivm.spark.streaming
 
-import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.delta.DeltaLog
@@ -9,7 +7,6 @@ import org.openivm.spark.common.{FeatureGate, StreamingDependencyCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 import java.io.File
-import java.nio.charset.StandardCharsets
 
 class StreamingLegacyRebuildWitnessCdfSpec extends IvmParitySpecBase("stream-legacy-rebuild-witness") with CdfMode {
   import StreamingTableMetadata._
@@ -35,39 +32,32 @@ class StreamingLegacyRebuildWitnessCdfSpec extends IvmParitySpecBase("stream-leg
     finally sql(s"ALTER STREAMING TABLE $name STOP").collect()
   }
 
-  private def interrupt(name: String, bound: Boolean): StreamingTableTarget = {
-    val hook: Seq[String] => Unit = _ => throw new IllegalStateException("base interruption")
-    if (bound) setAfterTargetBoundHookForTesting(hook) else setAfterTargetCreatedHookForTesting(hook)
-    try intercept[Exception](sql(rebuild(name)).collect()).getMessage should include("base interruption")
-    finally {
-      setAfterTargetCreatedHookForTesting(_ => ())
-      setAfterTargetBoundHookForTesting(_ => ())
-    }
-    interruptedCreation(spark, Seq(name)).get
-  }
-
   private def markers(target: StreamingTableTarget): Set[String] = {
     val dir = new Path(target.dataPath, "_openivm-streaming-children-v1")
     val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
     if (fs.exists(dir)) fs.listStatus(dir).iterator.map(_.getPath.getName).toSet else Set.empty
   }
 
-  // A pre-upgrade retry staged its random-ID replacement exactly like a first CREATE.
-  private def asBaseRetry(original: StreamingTableTarget, next: StreamingTableTarget): Path = {
-    val intent = pendingResetIntent(spark, next).get
-    val staged = new Path(next.dataPath, s"_openivm-pending-rebuild-${resetBinding(intent)}.json")
-    val base   = new Path(next.dataPath, "_openivm-pending-definition-v1.json")
-    val fs     = staged.getFileSystem(spark.sessionState.newHadoopConf())
-    fs.rename(staged, base) shouldBe true
-    val mapper = new ObjectMapper()
-    Seq(resetIntentPath(spark, original), resetIndexPath(spark, original.identity)).filter(fs.exists).foreach { path =>
-      val v1 = mapper.readValue(readText(fs, path), classOf[ObjectNode])
-      v1.remove("oldTableId")
-      v1.remove("replacementTableId")
-      writeReplacingAtomically(spark, path, v1.toString.getBytes(StandardCharsets.UTF_8))
-    }
-    pendingResetIntent(spark, next).get.reservedReplacementId should not be next.tableId
-    base
+  it("does not bind a pristine legacy table whose staged declaration disagrees with Delta") {
+    val name = "slrw_drift"
+    sql(s"CREATE TABLE ${name}_source USING DELTA AS SELECT 1 AS id").collect()
+    drain(name, declaration(name, "id"))
+    val original  = resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
+    val requested = rebuild(name)
+    val physical  = requested.replace("id + 10", "CAST(id + 10 AS BIGINT)")
+    val next      = LegacyRebuildFixture.register(spark, original, requested, bound = false, physical = Some(physical))
+    val pending   = new Path(next.dataPath, "_openivm-pending-definition-v1.json")
+    val fs        = pending.getFileSystem(spark.sessionState.newHadoopConf())
+    val staged    = readText(fs, pending)
+    val intent    = pendingResetIntent(spark, next).get
+    val record    = StreamingDependencyCatalog.lookup(spark, next.identity)
+    intercept[AnalysisException](sql(requested).collect()).getMessage should include("schema drifted")
+    DeltaLog.forTable(spark, new Path(next.dataPath)).update().version shouldBe 0L
+    markers(next) shouldBe empty
+    interruptedCreation(spark, Seq(name)) shouldBe Some(next)
+    StreamingDependencyCatalog.lookup(spark, next.identity) shouldBe record
+    readText(fs, pending) shouldBe staged
+    pendingResetIntent(spark, next) shouldBe Some(intent)
   }
 
   Seq(false, true).foreach { bound =>
@@ -76,8 +66,8 @@ class StreamingLegacyRebuildWitnessCdfSpec extends IvmParitySpecBase("stream-leg
       sql(s"CREATE TABLE ${name}_source USING DELTA AS SELECT 1 AS id").collect()
       drain(name, declaration(name, "id"))
       val original = resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
-      val next     = interrupt(name, bound)
-      val base     = asBaseRetry(original, next)
+      val next     = LegacyRebuildFixture.register(spark, original, rebuild(name), bound)
+      val base     = new Path(next.dataPath, "_openivm-pending-definition-v1.json")
       val intent   = pendingResetIntent(spark, next).get
       val fs       = base.getFileSystem(spark.sessionState.newHadoopConf())
       val log      = DeltaLog.forTable(spark, new Path(next.dataPath))
