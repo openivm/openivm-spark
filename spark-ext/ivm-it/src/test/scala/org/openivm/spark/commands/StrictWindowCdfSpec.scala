@@ -385,6 +385,23 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     rejectWithoutProgress("sw_eligible_sellers").getMessage should include("ROW_NUMBER")
   }
 
+  it("repairs DISTINCT lookup rows when the spelling of a ranked key changes") {
+    sql("CREATE TABLE sw_devices(id STRING, ts INT, alt STRING) USING DELTA")
+    sql("CREATE TABLE sw_detail(id STRING, v INT) USING DELTA")
+    sql("INSERT INTO sw_devices VALUES ('A',1,NULL),('a',2,'x'),('B',1,NULL),('c',1,NULL),(NULL,4,'missing')")
+    sql("INSERT INTO sw_detail VALUES ('a',11), ('a',11), ('b',20), ('c',30)")
+    val query = """WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY LOWER(id) ORDER BY ts DESC) pos FROM sw_devices
+      | WHERE id IS NOT NULL
+      |)
+      |SELECT DISTINCT COALESCE(r.id,d.id) AS k, COALESCE(r.alt,d.id) AS details,d.v
+      |FROM ranked r LEFT JOIN sw_detail d ON LOWER(r.id)=d.id WHERE r.pos=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_device_rows $strict AS $query")
+    sql("DELETE FROM sw_devices WHERE ts=2")
+    sql("UPDATE sw_detail SET v=21 WHERE id='b'")
+    refresh("sw_device_rows", query, "k='c'", limit = 4)
+  }
+
   it("follows changed edges through repeated UNION paths without changing other roots") {
     sql("CREATE TABLE sw_edges(src INT, dst INT) USING DELTA")
     sql("INSERT INTO sw_edges VALUES (1,2),(2,3),(3,4),(1,5),(5,4),(5,4),(10,11),(11,12)")

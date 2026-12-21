@@ -594,6 +594,35 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _        => false
     }
 
+    // A DISTINCT projection can include a backing COUNT(1). A
+    // group field inherited from the preserved input bounds the entire row,
+    // even when a changed lookup changes many of its other output columns.
+    private lazy val rankedProjection = root match {
+      case a: Aggregate
+          if refreshType == RefreshTypeCode.WindowPartition &&
+            a.child.exists(_.isInstanceOf[Window]) && a.child.exists(_.isInstanceOf[Join]) =>
+        a.aggregateExpressions.forall {
+          case Alias(AggregateExpression(Count(Seq(_: Literal)), Complete, false, None, _), _) => true
+          case e => !e.exists(_.isInstanceOf[AggregateExpression])
+        }
+      case _ => false
+    }
+    private lazy val nonNull = root.children.head.constraints.collect { case IsNotNull(t: Attribute) => t.exprId }.toSet
+
+    // Simplify only the probes. The result still uses the original grouping
+    // and projection, including any COALESCE on a genuinely nullable column.
+    private def ownerTerm(a: Aggregate, term: Expression): Expression =
+      if ((a ne root) || !rankedProjection) term
+      else term.transformUp { case Coalesce((h: Attribute) +: _) if nonNull(h.exprId) => h }
+
+    private def partitionInput(w: Window, key: Expression): Boolean = {
+      val parts = w.child match {
+        case p: Project => w.partitionSpec.map(through(_, p.output, p.projectList))
+        case _          => w.partitionSpec
+      }
+      safeProbe(key) && key.references == AttributeSet(parts.flatMap(_.references))
+    }
+
     private def owner(node: LogicalPlan, key: Expression, allowPeer: Boolean, inherited: Boolean = false): Boolean = {
       if (key.references.isEmpty || !key.references.subsetOf(node.outputSet)) return false
       def below(child: LogicalPlan, term: Expression = key) = owner(child, term, allowPeer, inherited)
@@ -603,13 +632,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case p: Project  => fixed(p.child) || below(p.child, through(key, p.output, p.projectList))
           case g: Generate => below(g.child)
           case a: Aggregate =>
-            val term = through(key, a.output, a.aggregateExpressions)
-            term.references.nonEmpty && functionOf(term, a.groupingExpressions) && (!inherited || below(a.child, term))
+            val term  = through(key, a.output, a.aggregateExpressions)
+            val local = term.references.nonEmpty && functionOf(term, a.groupingExpressions)
+            local && (!inherited || below(a.child, ownerTerm(a, term)))
           case w: Window =>
-            (partitionLocal(w, key, expandProject = true) || (allowPeer && key.references.subsetOf(
-              w.child.outputSet
-            ))) &&
-            (!inherited || below(w.child))
+            val peer = allowPeer && key.references.subsetOf(w.child.outputSet) && (!inherited || partitionInput(w, key))
+            (peer || partitionLocal(w, key, expandProject = true)) && (!inherited || below(w.child))
           case j: Join if groupedRange(j)         => below(j.left)
           case j: Join if j.joinType == FullOuter => link(j).coalesced(key).nonEmpty
           case j: Join  => below(j.left) || (j.joinType == Inner && !(inherited && joinedPaths) && below(j.right))
@@ -878,7 +906,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       def lookup(n: LogicalPlan, foreign: Terms, indices: Seq[Int]): Option[LogicalPlan] =
         affected(n, indices.map(foreign)).map { keys =>
           val ordinary = indices.indices.filter(i => pair.ordinary(indices(i))).toSet
-          lookupOwners(j.left, Domain(indices.map(pair.left), keys, ordinary), terms)
+          val keysOnce =
+            if (
+              j.left.exists(_.isInstanceOf[Window]) && keys.exists {
+                case _: Join | _: Window | _: Aggregate => true
+                case _                                  => false
+              }
+            ) share(keys)
+            else keys
+          lookupOwners(j.left, Domain(indices.map(pair.left), keysOnce, ordinary), terms)
         }
       // A lookup by (owner, day) can change along either axis. Follow the
       // signed owner keys and the changed calendar days independently; looking
@@ -905,7 +941,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // their parent aggregate here could needlessly evaluate an unordered sum.
       val aligned = terms.map(t => pair.left.indexWhere(_.semanticEquals(t)))
       if (
-        aligned.forall(_ >= 0) && (groupedInput ||
+        aligned.forall(_ >= 0) && (groupedInput || refreshType == RefreshTypeCode.WindowPartition ||
           (refreshType == RefreshTypeCode.GroupRecompute && generatedOwners(j.left, terms)))
       )
         affected(j.right, aligned.map(pair.right))
@@ -968,7 +1004,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             arms.headOption.map(first => if (arms.size == 1) first else Union(arms))
           case a: Aggregate =>
             val mapped = grouped(a, terms)
-            if (mapped.forall(functionOf(_, a.groupingExpressions))) affected(a.child, mapped)
+            if (mapped.forall(functionOf(_, a.groupingExpressions))) affected(a.child, mapped.map(ownerTerm(a, _)))
             else
               winnerOwners(mapped) match {
                 case Some((_, owners)) => both(a.child, a.groupingExpressions, identity, owners)
@@ -1376,7 +1412,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             }
             val mapped = grouped(a, d.terms)
             val common = mapped.indices.filter(i => functionOf(mapped(i), a.groupingExpressions))
-            if (common.size == mapped.size)
+            if (common.size == mapped.size && (a eq root) && rankedProjection)
+              aggregate(read(a.child, d.copy(terms = mapped.map(ownerTerm(a, _))), old))
+            else if (common.size == mapped.size)
               aggregate(throughChild(a.child, a.aggregateExpressions))
             else {
               // Independent extrema need not occur on one row. Use one witness
@@ -1465,8 +1503,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val linked      = pair.left.map(term => bound.terms.indexWhere(_.semanticEquals(term)))
               val sharedRight = d.sharedBy(pair.left)
               val joined =
-                if (joinedPaths && j.joinType == Inner && sourceRows(j.right, j.right.output)) {
-                  // The inner join already filters each edge by the bounded prefix.
+                if (
+                  (joinedPaths && j.joinType == Inner && sourceRows(j.right, j.right.output)) ||
+                  (refreshType == RefreshTypeCode.WindowPartition && directLookup(j.right))
+                ) {
+                  // Original join predicates already restrict the lookup to the bounded prefix.
                   // Avoid a second semi join and materializing the same prefix twice.
                   j.copy(left = selected, right = snapshot(j.right, old))
                 } else if (linked.forall(_ >= 0)) {
@@ -1619,11 +1660,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // Use inherited group fields as the owner of generated rows. When a
       // sequence shrinks, the same owner also covers its old trailing rows.
       val inherited =
-        if ((joinedPaths && localKeys.size > 1) || root.exists { case g: Generate => !calendar(g); case _ => false })
+        if (
+          rankedProjection || (joinedPaths && localKeys.size > 1) || root.exists {
+            case g: Generate => !calendar(g); case _ => false
+          }
+        )
           localKeys.filter(owner(root, _, allowPeer = false, inherited = true))
         else Nil
+      // A raw spelling of a normalized partition key may move between
+      // winners. Include both images and retain the existing peer checks.
+      lazy val peers =
+        if (rankedProjection) localKeys.filter(owner(root, _, allowPeer = true, inherited = true)) else Nil
       val fields =
         if (inherited.nonEmpty) inherited
+        else if (peers.nonEmpty) peers
         else if (localKeys.nonEmpty) localKeys
         else candidates.filter(owner(root, _, allowPeer = true))
       prove(fields.nonEmpty, "No stored window owner")
