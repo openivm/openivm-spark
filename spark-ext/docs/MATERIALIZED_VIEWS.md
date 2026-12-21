@@ -220,10 +220,13 @@ GROUP BY s.region_id, r.label;
 ```
 
 `log` reads affected Delta files, including deletion vectors. `cdf` requires
-an enabled change feed and preserves the original string bytes in each
-accepted range, even when a filter casts text to binary. Neither adds feed columns
-to the query. When cancelling copied rows in a file rewrite, both modes
-preserve floating-point signs (including `-0.0`) before evaluating the view.
+an enabled change feed. Exact CDF subscriptions (`skipChangeCommits=false`)
+preserve the original string bytes, even when a filter casts text to binary.
+Retained CDF appends and intercept cascades keep Delta's standard text decoding
+so new images match previously stored ones. It can replace malformed UTF-8.
+Neither mode adds feed columns to the query. When cancelling copied rows in
+a file rewrite, both modes preserve floating-point signs (including `-0.0`)
+before evaluating the view.
 The default `skipChangeCommits=false` applies signed corrections.
 With `true`, an ordinary update, delete or mutating MERGE contributes **no**
 rows, including inserts in the same commit. Appended business events (even
@@ -266,6 +269,7 @@ Queries with a separate proof for replacing whole output groups keep that
 plan when the key cannot be pushed through every lookup, the result contains
 nested values that cannot be compared by the scoped writer, or early
 evaluation could fail on a transient change or a row excluded by `STACK`.
+This includes unsafe conversions in `HAVING` or a filter on a grouping alias.
 
 The only full recomputation allowed for these subscriptions is a proved
 whole-source overwrite (including an empty one). The operation, scope and

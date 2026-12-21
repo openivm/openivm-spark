@@ -6,6 +6,35 @@ import org.openivm.spark.common.{MvCatalog, RetainedDeltaRows, StagingCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 class DeltaInputCascadeSpec extends IvmParitySpecBase("delta-input-cascade") with InterceptMode {
+  it("keeps both signs of an intercept cascade compatible with pending text stages") {
+    val src    = "dic_stage_bytes"
+    val parent = "dic_stage_log"
+    val child  = "dic_stage_matches"
+    val strict = "REFRESH POLICY INCREMENTAL STRICT"
+    sql(s"CREATE TABLE $src (id INT,s STRING) USING DELTA")
+    sql(s"CREATE MATERIALIZED VIEW $parent $strict AS SELECT id,s FROM $src WITH ('changeFeedMode'='log')")
+    val query = s"SELECT id FROM $parent WHERE s='\uFFFD'"
+    sql(s"CREATE MATERIALIZED VIEW $child $strict AS $query")
+    sql(s"INSERT INTO $src VALUES (7,CAST(X'80' AS STRING)),(8,CAST(X'80' AS STRING))")
+    refreshMv(parent)
+    sql(s"DELETE FROM $src WHERE id=7")
+    sql(s"UPDATE $src SET s='A' WHERE id=8")
+    refreshMv(parent)
+
+    val meta = MvCatalog.lookup(spark, TableIdentifier(child)).get
+    val staged = StagingCatalog
+      .collectFor(spark, child, meta.sourceTables, meta.sourceWatermarks)
+      .map(s => spark.read.format("delta").load(s.stagingPath))
+      .reduce(_.unionByName(_))
+      .selectExpr("id", "hex(s)", "openivm_multiplicity")
+    val expected = sql("""SELECT * FROM VALUES (7,'EFBFBD',1),(8,'EFBFBD',1),
+                        |(7,'EFBFBD',-1),(8,'EFBFBD',-1),(8,'41',1)""".stripMargin)
+    staged.exceptAll(expected).count() shouldBe 0L
+    expected.exceptAll(staged).count() shouldBe 0L
+    refreshMv(child)
+    assertMvCorrect(child, query)
+  }
+
   it("propagates a sign-only log rewrite through a strict string projection and its child") {
     val src    = "dic_zero_src"
     val parent = "dic_zero_text"

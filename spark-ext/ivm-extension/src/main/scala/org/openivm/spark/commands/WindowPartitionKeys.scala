@@ -43,6 +43,7 @@ import org.apache.spark.sql.types.{
   FloatType,
   MapType,
   NullType,
+  NumericType,
   StringType,
   StructType
 }
@@ -1161,9 +1162,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   // Determinism alone does not make a predicate safe on transient change images.
   private def safeProbe(e: Expression): Boolean = e match {
     case _: Attribute | _: Literal => true
-    case c: Cast =>
-      (c.isTryCast || Cast.canUpCast(c.child.dataType, c.dataType) ||
-        (c.child.dataType == StringType && c.dataType == BinaryType)) && safeProbe(c.child)
+    case c: Cast                   =>
+      // A temporal upcast can overflow when converting days to microseconds.
+      val from     = c.child.dataType
+      val to       = c.dataType
+      val widening = from.isInstanceOf[NumericType] && to.isInstanceOf[NumericType] && Cast.canUpCast(from, to)
+      (from == to || from == NullType || widening || (from == StringType && to == BinaryType)) && safeProbe(c.child)
     case _: BinaryComparison | _: And | _: Or | _: Not | _: In | _: InSet | _: IsNull | _: IsNotNull | _: If |
         _: CaseWhen | _: Coalesce | _: NullIf | _: Lower | _: Upper | _: StringTrim | _: GetStructField =>
       e.children.forall(safeProbe)
@@ -1179,18 +1183,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         case p: Project =>
           def expand(e: Expression) = through(e, p.output, p.projectList)
           aligned(p.child, expand(key), belowGroup, probes.map(expand))
-        case f: Filter if belowGroup                => aligned(f.child, key, belowGroup, f.condition +: probes)
-        case _: Filter | _: SubqueryAlias | _: Sort => aligned(node.children.head, key, belowGroup, probes)
+        case f: Filter                  => aligned(f.child, key, belowGroup, f.condition +: probes)
+        case _: SubqueryAlias | _: Sort => aligned(node.children.head, key, belowGroup, probes)
         case g: Generate if belowGroup && !g.outer && g.generator.isInstanceOf[Stack] =>
           // Generated filters stay above STACK, but the owner moves below them.
           aligned(g.child, key, belowGroup, Seq(key))
         case _ if belowGroup => WindowRefreshSources.identifier(node).isDefined && probes.forall(safeProbe)
         case a: Aggregate if a.groupingExpressions.size == 1 =>
           val group = a.groupingExpressions.head
+          // sourceRows can replay a HAVING or outer filter expressed entirely in grouping keys.
+          val replayed =
+            probes.map(through(_, a.output, a.aggregateExpressions)).filter(functionOf(_, a.groupingExpressions))
           group.semanticEquals(through(key, a.output, a.aggregateExpressions)) && aligned(
             a.child,
             group,
-            belowGroup = true
+            belowGroup = true,
+            probes = replayed
           )
         case j: Join if j.joinType == LeftOuter =>
           UnionRepairKeys.equalities(j, j.right) match {

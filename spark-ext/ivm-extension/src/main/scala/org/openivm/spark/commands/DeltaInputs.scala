@@ -436,7 +436,7 @@ private[commands] object DeltaInputs {
       case (name, change) if change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip) =>
         val p = old(name)
         name -> MvProjectionSource.project(
-          change.read(spark),
+          change.read(spark, byteExact = p.signedText),
           p.source.schema,
           Seq("_change_type"),
           MvProjectionSource.outputNames(spark, name)

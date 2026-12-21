@@ -64,7 +64,9 @@ object DeltaSourceChanges {
     val insertOnly: Boolean = overwrites.isEmpty && changes.nonEmpty && changes.forall(_.insertOnly)
 
     /** The caller supplies the last overwrite snapshot. Replay only the accepted commits following that snapshot. */
-    def read(spark: SparkSession): DataFrame = {
+    def read(spark: SparkSession): DataFrame = read(spark, byteExact = false)
+
+    private[spark] def read(spark: SparkSession, byteExact: Boolean): DataFrame = {
       val live = checkIdentity(log, snapshot.metadata.id, end)
       val conf = spark.sessionState.conf
       require(
@@ -81,8 +83,18 @@ object DeltaSourceChanges {
         )
         val rows = ranges(changes.map(_.version))
           .map { case (first, last) =>
-            // DeltaCDFRelation round-trips strings through JVM Rows, changing malformed UTF-8 before filters run.
-            val frame = CDCReader.changesToBatchDF(log, first, last, spark, readSchemaSnapshot = Some(snapshot))
+            // Retained appends and intercept stages must match earlier DeltaCDFRelation images.
+            val frame =
+              if (byteExact) CDCReader.changesToBatchDF(log, first, last, spark, readSchemaSnapshot = Some(snapshot))
+              else
+                spark.read
+                  .format("delta")
+                  .option("readChangeFeed", "true")
+                  .option("startingVersion", first.toString)
+                  .option("endingVersion", last.toString)
+                  .option("ignoreMissingFiles", "false")
+                  .option("ignoreCorruptFiles", "false")
+                  .load(log.dataPath.toString)
             val valid = col(ChangeType).isin("insert", "delete", "update_preimage", "update_postimage") &&
               col(Version).between(first, last) && col(TimestampColumn).isNotNull
             frame

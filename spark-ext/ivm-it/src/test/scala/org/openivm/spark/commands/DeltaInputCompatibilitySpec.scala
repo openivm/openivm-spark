@@ -49,6 +49,73 @@ class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compati
     assertMvCorrect(mv, query(raw))
   }
 
+  for (having <- Seq(true, false)) it(s"checks group predicates only on surviving keys (HAVING=$having)") {
+    val raw = s"dic_keys_$having"
+    val mv  = s"dic_groups_$having"
+    sql(s"CREATE TABLE $raw (k STRING) USING DELTA")
+    val role =
+      if (having) "p AS (SELECT k,count(*) n FROM src GROUP BY k HAVING CAST(k AS INT)>0)"
+      else """g AS (SELECT k,CAST(k AS INT) AS num,count(*) n FROM src GROUP BY k),
+             |p AS (SELECT k,n FROM g WHERE num>0)""".stripMargin
+    val join  = if (having) "a LEFT JOIN p ON p.k<=>a.k" else "p LEFT JOIN a ON a.k=p.k"
+    val owner = if (having) "a.k" else "p.k"
+    def query(source: String) = s"""WITH src AS (SELECT k FROM $source),
+      |a AS (SELECT k,count(*) n FROM src GROUP BY k),$role
+      |SELECT $owner AS k,a.n,p.n AS pos FROM $join""".stripMargin
+    create(mv, query(s"$raw $exact"))
+    sql(s"INSERT INTO $raw VALUES ('bad')")
+    sql(s"UPDATE $raw SET k='1'")
+    refreshMv(mv)
+    assertMvCorrect(mv, query(raw))
+    sql(s"UPDATE $raw SET k='bad'")
+    sql(s"UPDATE $raw SET k='0'")
+    refreshMv(mv)
+    assertMvCorrect(mv, query(raw))
+  }
+
+  for (stack <- Seq(false, true)) it(s"does not move overflowing date conversions onto excluded rows (STACK=$stack)") {
+    val raw   = s"dic_dates_$stack"
+    val mv    = s"dic_dates_mv_$stack"
+    val stamp = "TIMESTAMP '2020-01-01 00:00:00'"
+    val key   = "CAST(coalesce(d,DATE '+300000-01-01') AS TIMESTAMP_LTZ)"
+    sql(s"CREATE TABLE $raw (t TIMESTAMP_LTZ,d DATE,enabled BOOLEAN) USING DELTA")
+    if (stack) sql(s"INSERT INTO $raw VALUES ($stamp,NULL,false),($stamp,NULL,NULL)")
+    val role =
+      if (stack) s"""e AS (SELECT d,stack(2,enabled,enabled) AS keep FROM src),
+        |p AS (SELECT $key AS id,count(*) n FROM e WHERE keep GROUP BY $key)""".stripMargin
+      else s"p AS (SELECT t AS id,count(*) n FROM src WHERE $key=t GROUP BY t)"
+    def query(source: String) = s"""WITH src AS (SELECT * FROM $source),
+      |a AS (SELECT t,count(*) n FROM src GROUP BY t),$role
+      |SELECT a.t,a.n,p.n AS pos FROM a LEFT JOIN p ON a.t=p.id""".stripMargin
+    create(mv, query(s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='$stack')"))
+    if (stack) sql(s"INSERT INTO $raw VALUES ($stamp,DATE '2020-01-01',true)")
+    else {
+      sql(s"INSERT INTO $raw VALUES ($stamp,NULL,true)")
+      sql(s"UPDATE $raw SET d=DATE '2020-01-01'")
+    }
+    refreshMv(mv)
+    assertMvCorrect(mv, query(raw))
+  }
+
+  it("keeps retained CDF appends compatible with previously decoded text") {
+    val raw = "dic_append_bytes"
+    val mv  = "dic_append_counts"
+    sql(s"CREATE TABLE $raw (k INT,s STRING) USING DELTA")
+    create(
+      mv,
+      s"""WITH src AS (SELECT * FROM $raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')),
+      |a AS (SELECT k,count(*) n FROM src GROUP BY k),
+      |p AS (SELECT k,count(DISTINCT hex(s)) n FROM src GROUP BY k)
+      |SELECT a.k,a.n,p.n AS variants FROM a LEFT JOIN p ON a.k=p.k""".stripMargin
+    )
+    // A legacy CDF append of X'80' persisted the UTF-8 replacement character.
+    sql(s"INSERT INTO $raw VALUES (7,CAST(X'EFBFBD' AS STRING))")
+    refreshMv(mv)
+    sql(s"INSERT INTO $raw VALUES (7,CAST(X'80' AS STRING))")
+    refreshMv(mv)
+    assertMvCorrect(mv, "SELECT 7 AS k,2L AS n,1L AS variants")
+  }
+
   private def removeDecoder(mv: String): Unit = {
     val json = new ObjectMapper()
     val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
