@@ -176,20 +176,10 @@ private[commands] object DeltaInputRefresh {
     val pinned = CdfCreateSnapshots.capture(spark, sources, schemas, Nil, program.plan.frozen)
     val scope  = DeltaInputs.currentScope(spark, meta, query, pinned)
     DeltaInputPlan.validate(spark, expectedScope, Some(scope))
-    def recorded(encoded: String) =
-      DeltaInputs.recorded(
-        spark,
-        view,
-        query,
-        pinned,
-        encoded,
-        scope.digest,
-        meta.refreshType == RefreshTypeCode.SimpleProjection
-      )
     val base = snapshot.version
     DeltaInputPlan.publication(expectedScope, meta).foreach { case (outcome, reason) =>
       require(lag.isEmpty && base == meta.lastVersion, "Cannot republish an altered target")
-      val restored = recorded(meta.properties(Property))
+      val restored = DeltaInputs.recorded(spark, view, query, pinned, meta.properties(Property), scope.digest)
       return Result(meta, restored, Nil, outcome, reason, republish = true)
     }
     val staged =
@@ -215,7 +205,7 @@ private[commands] object DeltaInputRefresh {
         s"Unproven Delta input publication for $view"
       )
       val encoded  = pending.get("cut").asText()
-      val restored = recorded(encoded)
+      val restored = DeltaInputs.recorded(spark, view, query, pinned, encoded, scope.digest)
       val clock    = pending.get("clock").asText()
       program.previous(Map(ClockedCdf.Property -> clock))
       val reason = pending.get("reason").asText()
@@ -238,7 +228,7 @@ private[commands] object DeltaInputRefresh {
     if (separate) {
       val behind = positions.filter { case (s, v) => !consumed.get(s).contains(v) }
       if (behind.nonEmpty || published.nonEmpty) {
-        val committed = recorded(meta.properties(Property))
+        val committed = DeltaInputs.recorded(spark, view, query, pinned, meta.properties(Property), scope.digest)
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         committed.verify(spark)
         val resume = published.flatMap { case (intent, pending) =>
@@ -268,7 +258,7 @@ private[commands] object DeltaInputRefresh {
     }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     val cut = profile.timeStep("delta_input_cut") {
-      DeltaInputs.collect(spark, meta, query, pinned, previousMicros)
+      DeltaInputs.collect(spark, meta, query, pinned, previousMicros, program.plan.byteExactOwnerProbes)
     }
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)

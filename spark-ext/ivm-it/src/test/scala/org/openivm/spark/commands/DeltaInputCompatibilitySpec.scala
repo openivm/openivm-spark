@@ -116,16 +116,7 @@ class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compati
     assertMvCorrect(mv, "SELECT 7 AS k,2L AS n,1L AS variants")
   }
 
-  private def removeDecoder(mv: String): Unit = {
-    val json = new ObjectMapper()
-    val meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
-    val key  = DeltaSourcePolicy.Property
-    val cut  = json.readValue(meta.properties(key), classOf[ObjectNode])
-    cut.remove("cdf_text_decoder")
-    MvCatalog.updateProperties(spark, meta.name, meta.properties.updated(key, json.writeValueAsString(cut)))
-  }
-
-  for (op <- Seq("update", "delete")) it(s"rejects an unversioned text retraction before $op advances the cut") {
+  for (op <- Seq("update", "delete")) it(s"retracts standard CDF text on $op but refuses a raw projection cut") {
     val raw   = s"dic_raw_$op"
     val mv    = s"dic_hex_$op"
     val query = s"SELECT id,hex(s) AS h FROM $raw"
@@ -133,7 +124,8 @@ class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compati
     create(mv, s"$query $exact")
     sql(s"INSERT INTO $raw VALUES (7,CAST(X'80' AS STRING))")
     refreshMv(mv)
-    assertMvCorrect(mv, query)
+    val appended = "SELECT 7 AS id,'EFBFBD' AS h"
+    assertMvCorrect(mv, appended)
     val id       = spark.sessionState.sqlParser.parseTableIdentifier(mv)
     val original = MvCatalog.lookup(spark, id).get
     val name     = MvCommandHelper.metaName(original.name)
@@ -147,23 +139,27 @@ class DeltaInputCompatibilitySpec extends IvmParitySpecBase("delta-input-compati
         RetainedDeltaRows.pending(spark, name)
       )
     }
-    removeDecoder(mv)
+    val json = new ObjectMapper()
+    val key  = DeltaSourcePolicy.Property
+    val cut  = json.readValue(original.properties(key), classOf[ObjectNode])
+    cut.put("cdf_text_decoder", "raw_bytes_v1")
+    MvCatalog.updateProperties(spark, original.name, original.properties.updated(key, json.writeValueAsString(cut)))
     if (op == "update") sql(s"UPDATE $raw SET s='A'") else sql(s"DELETE FROM $raw WHERE id=7")
     val before = progress
     intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("CDF text decoder")
     progress shouldBe before
-    assertMvCorrect(mv, "SELECT 7 AS id,'80' AS h")
+    assertMvCorrect(mv, appended)
     MvCatalog.updateProperties(spark, original.name, original.properties)
     refreshMv(mv)
     assertMvCorrect(mv, query)
   }
 
-  it("allows an older CDF cut when the projection never reads the text column") {
+  it("keeps an unmarked CDF projection current when unused text is malformed") {
     sql("CREATE TABLE dic_extra (id INT, unused STRING) USING DELTA")
     create("dic_ids", s"SELECT id FROM dic_extra $exact")
     sql("INSERT INTO dic_extra VALUES (1,CAST(X'80' AS STRING)),(2,'ok')")
     refreshMv("dic_ids")
-    removeDecoder("dic_ids")
+    assertMvCorrect("dic_ids", "SELECT id FROM dic_extra")
     sql("DELETE FROM dic_extra WHERE id=1")
     refreshMv("dic_ids")
     assertMvCorrect("dic_ids", "SELECT id FROM dic_extra")

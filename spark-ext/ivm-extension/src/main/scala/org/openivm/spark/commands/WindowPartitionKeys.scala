@@ -1221,6 +1221,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val refreshType                                    = RefreshTypeCode.GroupRecompute
     val refreshTypeName                                = "GROUP_RECOMPUTE"
     val reason                                         = "group_recompute_keys"
+    override def byteExactOwnerProbes: Boolean         = true
     override def unchanged(previous: Instant): Boolean = true
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = Some(

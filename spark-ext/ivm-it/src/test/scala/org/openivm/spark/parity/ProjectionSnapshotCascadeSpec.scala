@@ -17,6 +17,39 @@ abstract class ProjectionSnapshotCascadeScenarios extends IvmParitySpecBase("pro
 
   override protected def extraSparkConf: Map[String, String] = Map(FeatureGate.ProfileRefreshKey -> "true")
 
+  it("keeps children created before and after a CDF text append aligned with the parent") {
+    val src    = "psc_bytes_src"
+    val parent = "psc_bytes_parent"
+    val early  = "psc_bytes_early"
+    val late   = "psc_bytes_late"
+    val copy   = "psc_bytes_copy"
+    def create(view: String, body: String): Unit =
+      sql(s"CREATE MATERIALIZED VIEW $view REFRESH POLICY INCREMENTAL STRICT AS $body").collect()
+    val matches = s"SELECT id FROM $parent WHERE s='\uFFFD'"
+    val raw     = s"SELECT id FROM $parent WHERE hex(s)='80'"
+    val rows    = s"SELECT id,s FROM $parent"
+    sql(s"CREATE TABLE $src (id INT,s STRING) USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed'='true')")
+    create(parent, s"SELECT id,s FROM $src WITH ('changeFeedMode'='cdf')")
+    create(early, matches)
+    assertMvCorrect(early, matches)
+    sql(s"INSERT INTO $src VALUES (7,CAST(X'80' AS STRING)),(8,CAST(X'80' AS STRING))")
+    refreshMv(parent)
+    refreshMv(early)
+    assertMvCorrect(early, matches)
+    create(late, raw)
+    create(copy, rows)
+    assertMvCorrect(late, raw)
+    assertMvCorrect(copy, rows)
+
+    sql(s"DELETE FROM $src WHERE id=7")
+    sql(s"UPDATE $src SET s=NULL WHERE id=8")
+    refreshMv(parent)
+    Seq(early -> matches, late -> raw, copy -> rows).foreach { case (child, body) =>
+      refreshMv(child)
+      assertMvCorrect(child, body)
+    }
+  }
+
   it("publishes both signs when a lookup behind a CTE acquires and loses its first match") {
     sql("CREATE TABLE psc_lines (id INT, rev INT, dept INT) USING DELTA")
     sql("CREATE TABLE psc_depts (dept INT, tag STRING) USING DELTA")
