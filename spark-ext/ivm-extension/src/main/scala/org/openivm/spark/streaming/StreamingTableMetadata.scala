@@ -113,9 +113,18 @@ final case class StreamingTableResetIntent(
     UUID.nameUUIDFromBytes(StreamingTableMetadata.resetBinding(this).getBytes(StandardCharsets.UTF_8)).toString
   }
 
+  private[streaming] def legacySamePath: Boolean =
+    oldTableId.isEmpty && replacementTableId.isEmpty && replacementPath.isEmpty && operationId.trim.nonEmpty &&
+      oldDeltaTableId.trim.nonEmpty && replacementDefinitionHash.matches("[0-9a-f]{64}") &&
+      rebuildDecision.exists(_.requestedFingerprint == replacementDefinitionHash)
+
+  // The old catalog-absent retry could create a random-ID replacement without advancing the journal.
+  // This only identifies a candidate; both legacy recovery paths must prove the archived predecessor.
   private[streaming] def newGeneration(target: StreamingTableTarget): Boolean =
-    upstreamDropped && target.identity == targetIdentity && target.dataPath == destination &&
-      target.deltaTableId != oldDeltaTableId && target.tableId.trim.nonEmpty
+    target.identity == targetIdentity && target.dataPath == destination &&
+      target.deltaTableId.trim.nonEmpty && target.deltaTableId != oldDeltaTableId && target.tableId.trim.nonEmpty &&
+      (upstreamDropped || (legacySamePath && completedDescendantIdentities == descendants.map(_.identity) &&
+        target.tableId != reservedReplacementId))
 
   def replacement(target: StreamingTableTarget): Boolean =
     newGeneration(target) && target.tableId == reservedReplacementId

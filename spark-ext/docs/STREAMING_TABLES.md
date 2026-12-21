@@ -514,7 +514,12 @@ instead, because a pre-upgrade retry stamped its events with its own
 operation. Recovery uses the same archive destination; it does not treat an
 unrelated rebuild event as proof of a DROP. For those older same-path
 journals, a replacement requires the retired generation's unique archived
-checkpoint and definition, whichever attempt archived it. A replacement with
+checkpoint and definition, whichever attempt archived it. A failed rename
+could leave the event's original timestamp in a later archive directory.
+Only a verified legacy event can explain that difference. An older CREATE
+retry could also register a replacement before recording the original's
+retirement. Recovery checks both generations and the completed descendant
+plan before treating the old path as occupied by the replacement. A replacement with
 an owned manifest at the destination must match it. Its dependency record may
 still be missing or name the retired generation; CREATE publishes the
 replacement's record before clearing the journal. Any other record is refused.
@@ -545,7 +550,10 @@ and path reads. A retry can finish a journaled materialized child whose
 registration, relations and stored data are already gone. To abandon a rebuild
 of a still-owned table, use `DROP STREAMING TABLE`. If cleanup is interrupted,
 retry DROP before reusing the name; its receipt remains until the matching
-reset journal has been cleared.
+reset journal has been cleared. A pre-upgrade DROP receipt did not include
+a reset binding. For a matching legacy generation, retry pins the journal
+separately so the original archive receipt and parked path remain valid.
+DROP rechecks the journal before clearing it, including after a partial clear.
 
 Recreate previously analyzed source DataFrames/Datasets after a destructive
 same-path rebuild. OpenIVM rejects a resolved Delta reader whose bound table

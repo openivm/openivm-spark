@@ -29,17 +29,16 @@ private[streaming] object LegacyRebuildFixture {
     pendingResetIntent(spark, original).get
   }
 
-  // The old manager retired the original, then called createOwnedTarget without a reset reservation.
-  def register(
+  private def parsed(spark: SparkSession, sql: String) =
+    spark.sessionState.sqlParser.parsePlan(sql).asInstanceOf[CreateStreamingTableCommand].spec
+
+  def begin(
       spark: SparkSession,
       original: StreamingTableTarget,
-      statement: String,
-      bound: Boolean,
-      physical: Option[String] = None
-  ): StreamingTableTarget = {
-    def parsed(sql: String) = spark.sessionState.sqlParser.parsePlan(sql).asInstanceOf[CreateStreamingTableCommand].spec
-    val spec                = parsed(statement)
-    val frame               = StreamingDatasetAccess.ofRows(spark, StreamingViewResolver.expand(spark, spec.query))
+      statement: String
+  ): (StreamingTableSpec, StreamingTableDefinition, StreamingTableResetIntent) = {
+    val spec  = parsed(spark, statement)
+    val frame = StreamingDatasetAccess.ofRows(spark, StreamingViewResolver.expand(spark, spec.query))
     val definition = StreamingTableDefinition
       .build(
         spark,
@@ -53,18 +52,36 @@ private[streaming] object LegacyRebuildFixture {
     val decision =
       StreamingTableDefinition.rebuildDecision(old.definitionHash, old.semanticJson, old.diagnosticJson, definition)
     writeOrVerifyResetIntent(spark, original, definition.fingerprint, old.sourcePaths, decision)
-    val intent = asLegacy(spark, original)
+    (spec, definition, asLegacy(spark, original))
+  }
+
+  // The old manager retired the original, then called createOwnedTarget without a reset reservation.
+  def register(
+      spark: SparkSession,
+      original: StreamingTableTarget,
+      statement: String,
+      bound: Boolean,
+      physical: Option[String] = None,
+      persistProgress: Boolean = true
+  ): StreamingTableTarget = {
+    val (spec, definition, intent) = begin(spark, original, statement)
     dropOwnedCatalogAndData(
       spark,
       original,
-      old.sourcePaths,
-      StreamingArchiveContext("rebuild", intent.operationId, original.identity, rebuildDecision = Some(decision))
+      intent.sourcePaths,
+      StreamingArchiveContext(
+        "rebuild",
+        intent.operationId,
+        original.identity,
+        rebuildDecision = intent.rebuildDecision
+      )
     )
     StreamingTableRegistry.forget(spark, StreamingTableRegistry.targetKey(original))
     StreamingDependencyWitness.retire(spark, original.identity, original.deltaTableId)
-    updateResetIntent(spark, intent, intent.copy(upstreamDropped = true))
+    if (persistProgress) updateResetIntent(spark, intent, intent.copy(upstreamDropped = true))
+    else deleteResetOwnedPath(spark, original, intent, intent.sourcePaths)
 
-    val actual = physical.map(parsed).getOrElse(spec)
+    val actual = physical.map(parsed(spark, _)).getOrElse(spec)
     val schema = StreamingDatasetAccess.ofRows(spark, StreamingViewResolver.expand(spark, actual.query)).schema
     val hook: Seq[String] => Unit = _ => throw new IllegalStateException("base interruption")
     if (bound) setAfterTargetBoundHookForTesting(hook) else setAfterTargetCreatedHookForTesting(hook)

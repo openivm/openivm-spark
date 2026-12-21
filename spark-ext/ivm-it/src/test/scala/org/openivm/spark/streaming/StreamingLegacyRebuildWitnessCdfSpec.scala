@@ -60,13 +60,18 @@ class StreamingLegacyRebuildWitnessCdfSpec extends IvmParitySpecBase("stream-leg
     pendingResetIntent(spark, next) shouldBe Some(intent)
   }
 
-  Seq(false, true).foreach { bound =>
-    it(s"keeps a base replacement staged as a first CREATE ${if (bound) "after" else "before"} binding") {
-      val name = if (bound) "slrw_bound" else "slrw_new"
+  for {
+    bound  <- Seq(false, true)
+    stored <- Seq(false, true)
+  } {
+    it(
+      s"keeps a base replacement staged as a first CREATE ${if (bound) "after" else "before"} binding (progress=$stored)"
+    ) {
+      val name = s"slrw_${bound}_$stored"
       sql(s"CREATE TABLE ${name}_source USING DELTA AS SELECT 1 AS id").collect()
       drain(name, declaration(name, "id"))
       val original = resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
-      val next     = LegacyRebuildFixture.register(spark, original, rebuild(name), bound)
+      val next     = LegacyRebuildFixture.register(spark, original, rebuild(name), bound, persistProgress = stored)
       val base     = new Path(next.dataPath, "_openivm-pending-definition-v1.json")
       val intent   = pendingResetIntent(spark, next).get
       val fs       = base.getFileSystem(spark.sessionState.newHadoopConf())

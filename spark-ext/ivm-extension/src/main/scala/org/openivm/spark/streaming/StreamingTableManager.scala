@@ -308,22 +308,22 @@ object StreamingTableManager {
             approved.verifyTarget(spark, StreamingTableMetadata.canonicalIdentity(spark, spec.name), current)
           }
           val prepared: (Option[StreamingTableResetIntent], StreamingTableDefinition) = recovery match {
-            case Some(intent) =>
-              if (
-                runtime.onQueryChange != "rebuild" || !definition.matchesFingerprint(intent.replacementDefinitionHash)
-              )
+            case Some(saved) =>
+              if (runtime.onQueryChange != "rebuild" || !definition.matchesFingerprint(saved.replacementDefinitionHash))
                 StreamingTableErrors.invalid(
                   s"A reset recovery for ${StreamingTableMetadata.quoteMultipart(spec.name)} is pending; " +
                     "resubmit the exact replacement with onQueryChange=rebuild"
                 )
               if (
-                !plannedPath.contains(intent.destination) ||
+                !plannedPath.contains(saved.destination) ||
                 interrupted
-                  .exists(t => !intent.replacement(t) && !StreamingDropRecovery.baseReplacement(spark, intent, t))
+                  .exists(t => !saved.replacement(t) && !StreamingDropRecovery.baseReplacement(spark, saved, t))
               )
                 StreamingTableErrors.invalid(
-                  s"Reset recovery does not match the journaled replacement at '${intent.destination}'"
+                  s"Reset recovery does not match the journaled replacement at '${saved.destination}'"
                 )
+              // A proven base replacement occupies the old path. Never run original cleanup against it.
+              val intent   = if (interrupted.isDefined) saved.copy(upstreamDropped = true) else saved
               val original = StreamingTableMetadata.originalResetTarget(spark, spec.name, intent)
               preflightRebuild(spark, definition, resetRoot(original, intent), intent.destination, intent.descendants)
               val pinned = interrupted.fold(definition)(
@@ -2578,7 +2578,7 @@ object StreamingTableManager {
         StreamingTableErrors.invalid(
           s"Streaming table ${target.sqlIdentifier} reset journal does not match the current target generation"
         )
-      intent
+      if (completed) intent.copy(upstreamDropped = true) else intent
     }
 
   private def startNative(
