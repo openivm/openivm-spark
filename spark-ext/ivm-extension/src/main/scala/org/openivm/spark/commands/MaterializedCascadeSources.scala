@@ -13,7 +13,7 @@ import org.openivm.spark.common.{
   StagingDelta
 }
 import org.openivm.spark.compiler.SparkTimeTravelSql
-import org.openivm.spark.streaming.{StreamingTableCascadeTarget, StreamingTableMetadata}
+import org.openivm.spark.streaming.{StreamingDependencyWitness, StreamingTableCascadeTarget, StreamingTableMetadata}
 
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -111,6 +111,13 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
         case NonFatal(_)          => refuse("invalid stored source identities")
       }
 
+    lazy val stored =
+      try StreamingDependencyWitness.storedSources(meta)
+      catch {
+        case e: AnalysisException => throw e
+        case NonFatal(_)          => refuse("invalid managed parent generations")
+      }
+
     lazy val pins = meta.properties.get(SparkTimeTravelSql.PinnedSourceIdentitiesPropertyKey).toSeq.flatMap { _ =>
       persistedPinnedSources(meta.properties, meta.sourceTables).getOrElse(refuse("invalid source pins"))
     }
@@ -145,6 +152,12 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
         )
           view.refuse(s"stale managed dependency on '${parent.identity}'")
 
+        // A CREATE-time managed-parent generation proves the edge only when it binds this exact generation.
+        val storedEdges = view.stored.toSeq.flatten.filter(_.parentIdentity == parent.identity)
+        val storedExact = storedEdges.nonEmpty && storedEdges.forall(e =>
+          exact(e.parentPath, e.parentDeltaTableId) && e.parentTableId == parent.tableId
+        )
+
         val byPath = view.recorded.filterNot(_.tracked).filter(s => touches(s.dataPath, s.tableId))
         if (byPath.exists(s => !exact(s.dataPath, s.tableId) || (!unlinked && original.forall(_.version < s.version))))
           view.refuse(s"stale physical input for '${parent.identity}'")
@@ -163,29 +176,49 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
           val reads   = live.exists(r => r.paths.contains(path) || r.snapshot.exists(_.metadata.id == id))
           val created = meta.createdAt.getTime
           val newer   = live.flatMap(_.snapshot).flatMap(_.metadata.createdTime).exists(_ > created)
+          // An MV source bound at CREATE to an unrelated generation was never this parent.
+          val boundElsewhere = !same && !reads && !claimed && view.deps.toOption.exists(_.exists { d =>
+            StreamingTableMetadata
+              .qualifiedNameParts(spark, spark.sessionState.sqlParser.parseMultipartIdentifier(d.key))
+              .corresponds(StreamingTableMetadata.qualifiedNameParts(spark, parts))(matches) &&
+            !touches(d.deltaLogDataPath, d.deltaTableMetadataId)
+          })
           // CTAS or a second reader can advance the shared ledger to a different registration,
           // including an older Delta table. Timestamps can veto an edge, never establish one.
           if (
             staged.nonEmpty && (reads || claimed || original.flatMap(_.metadata.createdTime).forall(_ <= created)) &&
-            view.pendingReplacement(source) &&
+            !boundElsewhere && view.pendingReplacement(source) &&
             (reads || claimed || newer || live.isEmpty || !registrationPredates(parts, created))
           ) view.refuse(s"source '$source' has an unconsumed replacement")
           // A restored edge can outlive both relations. For an unlinked parent the caller
           // also requires an archive event binding BOTH generations before retiring the row.
-          if (
+          if (boundElsewhere) false
+          else if (
             ((isView && direct.nonEmpty && original.isEmpty && live.isEmpty) || (unlinked && live.isEmpty)) &&
             (same || claimed) && staged.forall(_.tableId == id) &&
             saved.forall(s => exact(s.dataPath, s.tableId)) &&
             pins.forall(p => exact(p.deltaLogDataPath, p.deltaTableMetadataId))
           ) true
+          // The parent's own name now holds an unowned replacement at the registered location; the
+          // exact dependency still binds the child to the retired generation.
+          else if (
+            isView && direct.nonEmpty && same && original.isEmpty && live.exists(_.paths == Set(path)) &&
+            saved.forall(s => exact(s.dataPath, s.tableId)) &&
+            pins.forall(p => exact(p.deltaLogDataPath, p.deltaTableMetadataId))
+          ) true
           else if (same || claimed || reads) {
+            // A pre-generation MV records no stored parents. Its qualified name may follow the exact live
+            // generation only when that registration and table predate it and no replacement is pending.
+            lazy val legacy = view.stored.isEmpty && same && staged.isEmpty && !newer &&
+              !view.pendingReplacement(source) && registrationPredates(parts, created)
             val current = live.flatMap(_.snapshot).getOrElse(view.refuse(s"ambiguous or missing source '$source'"))
             if (
               !exact(current.deltaLog.dataPath.toString, current.metadata.id) ||
               saved.exists(s => !exact(s.dataPath, s.tableId) || s.version > current.version) ||
               pins.exists(p => !exact(p.deltaLogDataPath, p.deltaTableMetadataId)) ||
               staged.exists(s => s.tableId != id || s.version > current.version) ||
-              (!isView && saved.isEmpty && pins.isEmpty && (parts.size == 1 || staged.isEmpty || newer))
+              (!isView && saved.isEmpty && pins.isEmpty && !storedExact && !legacy &&
+                (parts.size == 1 || staged.isEmpty || newer))
             ) view.refuse(s"stale or unverified source generation for '$source'")
             true
           } else if (leaf && parts.size > 1 && live.isEmpty && (saved.nonEmpty || pins.nonEmpty)) {

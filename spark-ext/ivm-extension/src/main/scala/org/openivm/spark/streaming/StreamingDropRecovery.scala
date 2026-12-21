@@ -41,11 +41,23 @@ private[streaming] object StreamingDropRecovery {
   private def pendingPath(spark: SparkSession, identity: String): Path =
     new Path(directory(spark), s"${sha256(identity)}.json")
 
-  def requireNoPendingDrop(spark: SparkSession, identity: String): Unit = {
+  def pendingDrop(spark: SparkSession, identity: String): Boolean = {
     val path = pendingPath(spark, identity)
-    if (path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path))
-      invalid(s"A streaming DROP for '$identity' is pending; retry DROP STREAMING TABLE before CREATE")
+    path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
   }
+
+  /** True only when the catalog binding, checkpoint and data are gone and just marker retirement remains. */
+  def onlyRetirementPending(spark: SparkSession, name: Seq[String]): Boolean =
+    pendingDrop(spark, canonicalIdentity(spark, name)) && (try
+      resolve(spark, name).exists { drop =>
+        val fs = drop.data.getFileSystem(spark.sessionState.newHadoopConf())
+        !drop.registered && drop.archived.nonEmpty && !fs.exists(drop.data) && !fs.exists(drop.parked)
+      }
+    catch { case NonFatal(_) => false })
+
+  def requireNoPendingDrop(spark: SparkSession, identity: String): Unit =
+    if (pendingDrop(spark, identity))
+      invalid(s"A streaming DROP for '$identity' is pending; retry DROP STREAMING TABLE before CREATE")
 
   private def encode(record: StreamingDependencyTarget, archiveRoot: String, retiring: Boolean): String = {
     val root = json.createObjectNode()
@@ -383,7 +395,12 @@ private[streaming] object StreamingDropRecovery {
       invalid(s"Streaming target ${drop.target.sqlIdentifier} reappeared during retirement")
   }
 
-  def finish(spark: SparkSession, drop: Drop, context: StreamingArchiveContext): String = {
+  def finish(
+      spark: SparkSession,
+      drop: Drop,
+      context: StreamingArchiveContext,
+      onCatalogRemoved: () => Unit
+  ): String = {
     val target = drop.target
     val ticket = pendingPath(spark, target.identity)
     val store  = ticket.getFileSystem(spark.sessionState.newHadoopConf())
@@ -406,13 +423,17 @@ private[streaming] object StreamingDropRecovery {
       moved
     }
     verifyArchive(spark, drop, dir)
-    if (drop.registered) unlink(spark, target)
+    // The lower layer's generation receipt must exist before the catalog binding is removed.
+    if (drop.registered) {
+      StreamingDependencyWitness.beforeStreamingDeletion(spark, target)
+      unlink(spark, target)
+    }
     if (catalogTableExists(spark, target.name))
       invalid(s"Catalog binding reappeared for ${target.sqlIdentifier}; refusing deletion")
     removeData(spark, drop, ticket)
     StreamingTableRegistry.forget(spark, StreamingTableRegistry.targetKey(target))
     RetainedDeltaRows.retire(spark, RetainedDeltaRows.streamOwner(target.identity))
-    StreamingDependencyWitness.retire(spark, drop.record) {
+    StreamingDependencyWitness.retire(spark, drop.record, onCatalogRemoved) {
       if (!store.delete(ticket, false) || store.exists(ticket))
         invalid(s"Could not retire the DROP receipt for ${target.sqlIdentifier}")
     }

@@ -70,10 +70,11 @@ private[commands] object FullSourceSnapshot {
       spark: SparkSession,
       ignoreBinaryOutputStyle: Boolean = false,
       ignorePartitionSizing: Boolean = false
-  ): String = settingsDigest(spark, SqlSettingsDigestInput(spark), ignoreBinaryOutputStyle, ignorePartitionSizing)
+  ): String =
+    settingsDigest(spark.version, SqlSettingsDigestInput(spark), ignoreBinaryOutputStyle, ignorePartitionSizing)
 
-  private def settingsDigest(
-      spark: SparkSession,
+  def settingsDigest(
+      version: String,
       input: Map[String, String],
       ignoreBinaryOutputStyle: Boolean,
       ignorePartitionSizing: Boolean
@@ -85,7 +86,7 @@ private[commands] object FullSourceSnapshot {
       }
       .sortBy(_._1)
     val encoded = json.writeValueAsBytes(sql.map { case (key, value) => Array(key, value) }.toArray)
-    spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
+    version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
   }
 
   // Older SQLConf digests contain the original spelling of SET, including mixed-case false.
@@ -125,8 +126,9 @@ private[commands] object FullSourceSnapshot {
     val ignoreScopeStyle = if (clockPlan eq scopePlan) ignoreClockStyle else !usesBinary(scopePlan)
     val current          = (Iterator.single(live) ++ Iterator.single(raw).filterNot(_ == live)).map(_ -> lenient)
     (current ++ prior).map { case (input, wasLenient) =>
-      def digest(ignoreStyle: Boolean) = settingsDigest(spark, input, ignoreStyle, ignorePartitionSizing = false)
-      val clock                        = digest(ignoreClockStyle)
+      def digest(ignoreStyle: Boolean) =
+        settingsDigest(spark.version, input, ignoreStyle, ignorePartitionSizing = false)
+      val clock = digest(ignoreClockStyle)
       (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
     }
   }

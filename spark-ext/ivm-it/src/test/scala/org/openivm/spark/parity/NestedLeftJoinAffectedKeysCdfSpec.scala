@@ -31,6 +31,21 @@ class NestedLeftJoinAffectedKeysCdfSpec extends IvmParitySpecBase("nested-left-j
       .count() shouldBe 0L
   }
 
+  it("keeps the previous owner when a single equality reads a joined lookup") {
+    sql("CREATE TABLE nla_buckets (code STRING) USING DELTA")
+    sql("CREATE TABLE nla_links (item INT) USING DELTA")
+    sql("CREATE TABLE nla_tags (item INT, tag STRING) USING DELTA")
+    sql("INSERT INTO nla_buckets VALUES (NULL),('next')")
+    sql("INSERT INTO nla_links VALUES (1)")
+    val body = """SELECT b.code,r.item FROM nla_buckets b LEFT JOIN (
+                 |  SELECT l.item,t.tag FROM nla_links l LEFT JOIN nla_tags t ON l.item=t.item
+                 |) r ON b.code <=> r.tag""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW nla_items REFRESH POLICY INCREMENTAL STRICT AS $body")
+    sql("INSERT INTO nla_tags VALUES (1,'next')")
+    refreshMv("nla_items")
+    assertMvCorrect("nla_items", body)
+  }
+
   it("repairs an exposed base key through computed and repeated lookup joins") {
     sql("CREATE TABLE reports (id INT, category INT, owner STRING) USING DELTA")
     sql("CREATE TABLE assignments (id INT, owner STRING) USING DELTA")

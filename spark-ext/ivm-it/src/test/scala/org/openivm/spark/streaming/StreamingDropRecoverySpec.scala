@@ -322,8 +322,12 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
             }
             ()
           }
-          val problem  = intercept[AnalysisException](sql(rebuild).collect())
-          val expected = if (change == "alias") "stale or unverified source" else "changed during rebuild"
+          val problem = intercept[AnalysisException](sql(rebuild).collect())
+          // Configured generation markers expose the late reader before the closure walk.
+          val expected =
+            if (change == "alias") "stale or unverified source"
+            else if (sync) "Incomplete streaming dependencies"
+            else "changed during rebuild"
           problem.getMessage should include(expected)
           writer.isActive shouldBe true
           target(child) shouldBe original

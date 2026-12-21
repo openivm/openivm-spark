@@ -157,6 +157,10 @@ An offset ahead of it fails before even a no-change exit, since it could
 skip a winning row. `AUTO`, `FULL`, and native
 delta-derived window scopes are unchanged.
 
+Spark 4.1 can register `spark.sql.collation.allowInMapKeys` during `SHOW REFRESH SQL`.
+Scoped refresh treats the unset and default `false` forms as equivalent, including
+for existing baselines. Changing the setting to `true` still fails the settings check.
+
 Keyed `GROUP_RECOMPUTE` over a join without windows or unions checks the same
 SQL settings and committed cut. Instead of comparing complete results, Spark follows
 signed fact and lookup changes to the old and new group keys, then restricts
@@ -165,22 +169,66 @@ between groups. This bounds aggregation by the affected keys, not the number
 of rows Delta may scan or copy when it rewrites a file. A change-feed cursor
 ahead of the view's committed cut is rejected even on a quiet refresh.
 
-For a `GROUP_RECOMPUTE` view with `SELECT DISTINCT` over row-local
-`UNION ALL` projections and filters, STRICT CDF projects both change images
-through every occurrence of the changed sources. The entire output tuple,
-including derived and nullable fields, identifies a candidate. Spark matches
-those tuples against all current arms **before** `DISTINCT`. Only changes
-in membership reach the downstream feed: deleting one copy of a tuple
-still present in another arm does not retract it.
+For a `GROUP_RECOMPUTE` view that stores `SELECT DISTINCT` over row-local
+`UNION ALL` projections and filters without hidden columns, STRICT CDF uses
+both change images in every occurrence of each changed source. Across multiple
+commits, opposite images with identical source bytes cancel before filters or
+projections run. A corrected intermediate value cannot fail an ANSI cast, but
+an invalid surviving value still fails the refresh before any write. If an
+upstream policy switch preserves its public projection, Spark uses the signed
+difference between public snapshots instead of the backing table's change feed.
+A consumer may span several switches, including a round trip through `FULL`.
+Spark checks the intervening commits, not just the endpoint schemas. Hidden
+columns may disappear and return, but a changed public binding, table identity
+or protocol stops the refresh.
+
+Spark matches every lossless output field, including derived and nullable
+fields, against all current arms **before** `DISTINCT`. `FLOAT` and `DOUBLE`
+values remain in the result, not the key. At least one lossless field is
+required. Spark compares the full slice for each key, replacing it only if
+membership changes. Removing one of several identical copies alone does
+not rewrite the slice.
 
 For a `SIMPLE_PROJECTION` over a `LEFT JOIN`, the first right-hand match
 withdraws a NULL-extended row even if the compiler's key probe contains only
 inserts. Spark resolves the optional inputs from the analyzed query, including
-qualified names, aliases and CTEs. The default STRICT CDF repair checks the
-same SQL settings and committed cut, then follows both change images to the
-preserved keys and replaces only changed bags. A lookup joined only on
-composite keys keeps its tuple scope even with
-`spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
+qualified names, aliases and CTEs.
+
+In intercept mode, a joined lookup can move a row out of one key even if
+its new key has no match. Spark traces both images to find the keys for
+the native replacement, including when the view has no consumer. When
+the staged lookup cannot supply a signed result, Spark compares the old
+and new public rows for those keys. A pinned refresh uses the frozen input
+and rechecks its identity before publishing the public difference. The
+comparison distinguishes the two signs of floating-point zero. Spark
+materializes the affected replacement rows before acquiring a pin guard
+or deleting old rows. A projection error leaves the stored rows intact
+and the input changes pending for retry. An unsafe lookup preimage or an
+unsupported public comparison (such as a `MAP` in the unstaged result)
+stops the repair before either target write.
+
+Before choosing an intercept writer, Spark checks the SQL settings recorded
+at CREATE and matches the collected stages to the source snapshots, even
+when only the preserved input changed. A write between collection and
+capture requires a `REFRESH` retry. Probes, appends and replacements read
+the same snapshots, so later changes remain pending. Restore incompatible
+settings before retrying; recreate a view that lacks the settings record.
+
+The default STRICT CDF repair checks the same SQL settings and committed
+cut, then follows both change images to the preserved keys and replaces
+only changed bags. Both modes filter joined lookup rows before evaluating
+computed keys on either image. Invalid casts on qualifying rows still fail.
+Across a policy transition that preserves the public
+projection, Spark follows the signed public snapshot difference rather than
+the backing table's change feed. For a Top-K result it updates the unlimited
+backing rows; the public view still applies the order and limit.
+A lookup joined only on composite keys keeps its tuple
+scope even with `spark.openivm.refresh.leftJoinAffectedKeys.enabled=true`.
+A later lookup can depend on several earlier `LEFT` or `INNER` joins.
+When Spark cannot safely filter one input, it tests the complete key on
+the joined rows at the captured versions. This preserves the original `ON`
+conditions and lets `COALESCE(assignee, author, 'missing')` or a null-safe
+equality (`<=>`) match a NULL-extended row without rewriting unrelated keys.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
@@ -229,9 +277,12 @@ GROUP BY s.region_id, r.label;
 ```
 
 `log` reads affected Delta files, including deletion vectors. `cdf` requires
-an enabled change feed and reads bounded ranges. Neither adds feed columns
-to the query. When cancelling copied rows in a file rewrite, both modes
-preserve floating-point signs (including `-0.0`) before evaluating the view.
+an enabled change feed and reads bounded ranges. CDF reads for signed
+projections, retained appends and intercept cascades use Delta's standard
+text decoding, which can replace malformed UTF-8.
+Neither mode adds feed columns to the query. When cancelling copied rows in
+a file rewrite, both modes preserve floating-point signs (including `-0.0`)
+before evaluating the view.
 The default `skipChangeCommits=false` applies signed corrections.
 With `true`, an ordinary update, delete or mutating MERGE contributes **no**
 rows, including inserts in the same commit. Appended business events (even
@@ -242,6 +293,10 @@ For exact inputs, including managed lookups, refresh can read the before
 image from newer files only when the Delta log proves every intervening
 commit preserved the snapshot. This stops at the first change, even if
 more maintenance follows. The recorded interval and signed feed stay intact.
+
+If a preview build recorded `cdf_text_decoder` on a projection, recreate
+that view before refreshing. Standard CDF retractions may not match rows
+written by that build. Existing unmarked subscriptions need no migration.
 
 Options belong to this definition, not to the table, session or downstream
 consumers. Every occurrence of a given input must agree. An annotation on a
@@ -260,14 +315,22 @@ and VACUUM. The published result remains in Delta. Keep state sync enabled
 when moving between drivers. Changing the input policy requires a new
 definition, not an offset edit.
 
-When one input feeds independently filtered groups joined back by their
-shared owner with `LEFT JOIN`, `group_recompute_keys` uses both images of
+When one input feeds independently filtered groups joined by their
+single shared grouping key with `LEFT JOIN`, `group_recompute_keys` uses both images of
 accepted changes to select owners **before** each aggregate. All competing
 rows for those owners participate, including retained rows for `MAX_BY`.
+Only this owner probe reads original text bytes from a non-skipping CDF
+input, so a binary filter can find the right keys. The published rows come
+from the pinned input, not the probe.
 For a non-outer `STACK`, the owner must come from the input, not a generated
 column. The same restriction then applies before the rows expand.
 One atomic `MERGE` replaces only groups whose output bags changed. This
 bounds aggregation and join work, not the number of source files scanned.
+Queries with a separate proof for replacing whole output groups keep that
+plan when the key cannot be pushed through every lookup, the result contains
+nested values that cannot be compared by the scoped writer, or early
+evaluation could fail on a transient change or a row excluded by `STACK`.
+This includes unsafe conversions in `HAVING` or a filter on a grouping alias.
 
 The only full recomputation allowed for these subscriptions is a proved
 whole-source overwrite (including an empty one). The operation, scope and
@@ -514,10 +577,13 @@ upload leaves its staging files intact and is logged in the background.
 Set `spark.openivm.stateSync.async.enabled=false` to wait for remote publication
 and cleanup before the command returns, with upload failures failing the command.
 
-DROP publishes the catalog after removing the view and its managed dependents.
-A failed upload does not undo the local deletion. On the same driver, retry
-`DROP MATERIALIZED VIEW IF EXISTS` to publish it. If no deletion is pending,
-dropping a missing view with `IF EXISTS` does not create a snapshot.
+DROP resolves the state-sync destination before removing the view and its managed
+dependents, then publishes the catalog. A failed upload does not undo the local
+deletion. On the same driver, retry `DROP MATERIALIZED VIEW IF EXISTS` with the
+same resolved destination to publish it unless a later snapshot there already
+covered the deletion. Publishing to another destination does not clear that
+retry. With no pending deletion, dropping a missing view with `IF EXISTS`
+neither opens the state-sync destination nor creates a snapshot.
 
 In async mode, `state_backup_enqueue` measures submission, replacing `state_backup`.
 `command_span` excludes the later remote upload and cleanup. The state-sync log
