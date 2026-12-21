@@ -587,6 +587,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def grouped(a: Aggregate, terms: Terms): Terms =
       terms.map(through(_, a.output, a.aggregateExpressions))
 
+    // A UNION of paths can publish both endpoints, but the root alone bounds
+    // all output partitions. Trace it through the left input of each edge.
+    private lazy val joinedPaths = refreshType == RefreshTypeCode.WindowPartition && root.exists {
+      case u: Union => u.exists { case Join(_, _, Inner, _, _) => true; case _ => false }
+      case _        => false
+    }
+
     private def owner(node: LogicalPlan, key: Expression, allowPeer: Boolean, inherited: Boolean = false): Boolean = {
       if (key.references.isEmpty || !key.references.subsetOf(node.outputSet)) return false
       def below(child: LogicalPlan, term: Expression = key) = owner(child, term, allowPeer, inherited)
@@ -605,8 +612,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             (!inherited || below(w.child))
           case j: Join if groupedRange(j)         => below(j.left)
           case j: Join if j.joinType == FullOuter => link(j).coalesced(key).nonEmpty
-          case j: Join                            => below(j.left) || (j.joinType == Inner && below(j.right))
-          case u: Union                           => u.children.forall(c => below(c, through(key, u.output, c.output)))
+          case j: Join  => below(j.left) || (j.joinType == Inner && !(inherited && joinedPaths) && below(j.right))
+          case u: Union => u.children.forall(c => below(c, through(key, u.output, c.output)))
           case _: Filter | _: SubqueryAlias | _: Distinct | _: Sort => below(node.children.head)
           case _                                                    => false
         }
@@ -837,19 +844,34 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case None             => ()
         }
       }
-      if (!node.exists(_.isInstanceOf[Window])) preservedOwners(node, d, terms).getOrElse(exact)
-      else
-        node match {
-          case p: Project =>
-            def bind(e: Expression) = through(e, p.output, p.projectList)
+      // In an inner-join chain, walk the equality edges backwards. Residual
+      // predicates can only discard candidates and are retained by read().
+      // A lookup of a vanished prefix is covered by its own signed image.
+      val window   = node.exists(_.isInstanceOf[Window])
+      val trace    = joinedPaths && !sources.containsKey(node) && (d.terms ++ terms).forall(safeProbe)
+      def fallback = if (window) exact else preservedOwners(node, d, terms).getOrElse(exact)
+      node match {
+        case p: Project if window || (trace && p.outputSet.size == p.output.size) =>
+          def bind(e: Expression) = through(e, p.output, p.projectList)
+          if (window || (d.terms ++ terms).forall(e => safeProbe(bind(e))))
             lookupOwners(p.child, d.copy(terms = d.terms.map(bind)), terms.map(bind))
-          case _: SubqueryAlias | _: Filter | _: Distinct | _: Sort => lookupOwners(node.children.head, d, terms)
-          case w: Window
-              if terms.forall(partitionLocal(w, _, expandProject = true)) &&
-                (d.terms ++ terms).forall(_.references.subsetOf(w.child.outputSet)) =>
-            lookupOwners(w.child, d.copy(beforeRank = true), terms)
-          case _ => exact
-        }
+          else fallback
+        case _: SubqueryAlias | _: Distinct | _: Sort if window || trace => lookupOwners(node.children.head, d, terms)
+        case f: Filter if window || (trace && safeProbe(f.condition))    => lookupOwners(f.child, d, terms)
+        case w: Window
+            if terms.forall(partitionLocal(w, _, expandProject = true)) &&
+              (d.terms ++ terms).forall(_.references.subsetOf(w.child.outputSet)) =>
+          lookupOwners(w.child, d.copy(beforeRank = true), terms)
+        case j: Join
+            if trace && !window && j.joinType == Inner &&
+              terms.forall(_.references.subsetOf(j.left.outputSet)) &&
+              d.terms.forall(_.references.subsetOf(j.right.outputSet)) &&
+              j.condition.forall(safeProbe) && sourceRows(j.right, d.terms) =>
+          val pair = link(j)
+          val keys = share(project(read(j.right, d, old = false), pair.right))
+          lookupOwners(j.left, Domain(pair.left, keys, pair.ordinary), terms)
+        case _ => fallback
+      }
     }
 
     private def reverseLookup(j: Join, pair: Link, terms: Terms): Option[LogicalPlan] = {
@@ -1443,7 +1465,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val linked      = pair.left.map(term => bound.terms.indexWhere(_.semanticEquals(term)))
               val sharedRight = d.sharedBy(pair.left)
               val joined =
-                if (linked.forall(_ >= 0)) {
+                if (joinedPaths && j.joinType == Inner && sourceRows(j.right, j.right.output)) {
+                  // The inner join already filters each edge by the bounded prefix.
+                  // Avoid a second semi join and materializing the same prefix twice.
+                  j.copy(left = selected, right = snapshot(j.right, old))
+                } else if (linked.forall(_ >= 0)) {
                   val carried = bound.subset(linked)
                   val keys = carried.copy(
                     terms = pair.right,
@@ -1593,7 +1619,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // Use inherited group fields as the owner of generated rows. When a
       // sequence shrinks, the same owner also covers its old trailing rows.
       val inherited =
-        if (root.exists { case g: Generate => !calendar(g); case _ => false })
+        if ((joinedPaths && localKeys.size > 1) || root.exists { case g: Generate => !calendar(g); case _ => false })
           localKeys.filter(owner(root, _, allowPeer = false, inherited = true))
         else Nil
       val fields =
@@ -1603,7 +1629,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       prove(fields.nonEmpty, "No stored window owner")
       val affectedKeys =
         affected(root, fields).getOrElse(throw new Unproven("No tracked window changes"))
-      fields -> share(rows(affectedKeys).toDF(fields.map(_.name): _*).distinct().queryExecution.analyzed)
+      // Only the owner domain is a set. Common CTE prefixes in separate UNION
+      // arms often yield the same change plan. Read each such key source once,
+      // without changing the multiplicities of any rows in the defining query.
+      def leaves(plan: LogicalPlan): Seq[LogicalPlan] = plan match {
+        case u: Union if !u.byName && !u.allowMissingCol => u.children.flatMap(leaves)
+        case other                                       => Seq(other)
+      }
+      val unique = affectedKeys match {
+        case _: Union =>
+          val seen = mutable.HashSet.empty[LogicalPlan]
+          val arms = leaves(affectedKeys).filter(p => !p.deterministic || seen.add(p.canonicalized))
+          if (arms.size == 1) arms.head else Union(arms)
+        case other => other
+      }
+      fields -> share(rows(unique).toDF(fields.map(_.name): _*).distinct().queryExecution.analyzed)
     }
 
     def lookupRows(target: StructType): (DataFrame, DataFrame) = {

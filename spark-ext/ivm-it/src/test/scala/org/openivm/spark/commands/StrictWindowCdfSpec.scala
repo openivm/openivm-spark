@@ -385,6 +385,26 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     rejectWithoutProgress("sw_eligible_sellers").getMessage should include("ROW_NUMBER")
   }
 
+  it("follows changed edges through repeated UNION paths without changing other roots") {
+    sql("CREATE TABLE sw_edges(src INT, dst INT) USING DELTA")
+    sql("INSERT INTO sw_edges VALUES (1,2),(2,3),(3,4),(1,5),(5,4),(5,4),(10,11),(11,12)")
+    val query = """WITH edges AS (SELECT DISTINCT src,dst FROM sw_edges),
+      |one AS (SELECT dst AS k,src AS ancestor,1 AS depth FROM edges),
+      |two AS (
+      | SELECT DISTINCT p.k,e.src AS ancestor,2 AS depth FROM one p JOIN edges e ON p.ancestor=e.dst
+      | WHERE e.src<>p.k
+      |), three AS (
+      | SELECT DISTINCT p.k,e.src AS ancestor,3 AS depth FROM two p JOIN edges e ON p.ancestor=e.dst
+      | WHERE e.src<>p.k
+      |), paths AS (SELECT * FROM one UNION ALL SELECT * FROM two UNION ALL SELECT * FROM three),
+      |ranked AS (SELECT *,ROW_NUMBER() OVER (PARTITION BY k,ancestor ORDER BY depth) pos FROM paths)
+      |SELECT k,ancestor,depth FROM ranked WHERE pos=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_paths $strict AS $query")
+    sql("DELETE FROM sw_edges WHERE src=2 AND dst=3")
+    sql("INSERT INTO sw_edges VALUES (3,2),(4,5),(3,4),(7,1)")
+    refresh("sw_paths", query, "k>=10", limit = 30)
+  }
+
   it("renumbers distinct tuples only within changed owners when no ordinal escapes") {
     sql("CREATE TABLE sw_team_events(team INT, event INT) USING DELTA")
     sql("CREATE TABLE sw_fixes(team INT, ts INT) USING DELTA")
