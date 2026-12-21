@@ -321,6 +321,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val sources      = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val bound =
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
+        case j @ Join(_, r, LeftAnti | LeftSemi, Some(on), _)
+            if refreshType == RefreshTypeCode.WindowPartition && rowLocalPrefix(r) =>
+          partitionMembership(j, on).getOrElse(j)
         // Keep the owner side of a grid on the left. Attribute identities and
         // output order still match the original projection.
         case j @ Join(l, r, Inner | Cross, condition, _)
@@ -328,6 +331,49 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               !l.exists(_.isInstanceOf[Window]) && !changedInput(l) =>
           Project(j.output, j.copy(left = r, right = l, joinType = Cross, condition = None))
       }
+    // A membership test on a partition key admits every candidate or none.
+    // Apply it before checking tied winners. A tie in an excluded partition
+    // must not prevent the refresh of an owner that probes that partition.
+    private def partitionMembership(join: Join, on: Expression): Option[LogicalPlan] = {
+      def bind(p: Project, term: Expression): Option[Expression] = {
+        val used = term.references.intersect(p.outputSet)
+        if (sources.containsKey(p) || used.exists(a => p.output.count(_.exprId == a.exprId) != 1)) None
+        else Some(through(term, p.output ++ join.right.output, p.projectList ++ join.right.output))
+      }
+      def insert(left: LogicalPlan, term: Expression): Option[LogicalPlan] =
+        if (safeProbe(term) && left.outputSet.intersect(join.right.outputSet).isEmpty)
+          Some(join.copy(left = left, condition = Some(term)))
+        else None
+
+      def push(node: LogicalPlan, term: Expression): Option[LogicalPlan] = node match {
+        case f: Filter if safeProbe(f.condition) => push(f.child, term).map(c => f.copy(child = c))
+        case p: Project                          => bind(p, term).flatMap(push(p.child, _)).map(c => p.copy(child = c))
+        case a: SubqueryAlias                    => push(a.child, term).map(c => a.copy(child = c))
+        case w: Window
+            if w.partitionSpec.nonEmpty && w.windowExpressions.size == 1 &&
+              w.windowExpressions.head.exists(_.isInstanceOf[RowNumber]) =>
+          val pairs = UnionRepairKeys.equalities(join.copy(left = w, condition = Some(term)), join.right)
+          if (
+            pairs.isEmpty || pairs.size != splitConjunctivePredicates(term).size ||
+            !pairs.forall { case (l, _, _) =>
+              l.references.nonEmpty && l.references.subsetOf(w.child.outputSet) &&
+              partitionLocal(w, l, expandProject = true)
+            }
+          ) None
+          else {
+            // Keep the projection exposing a computed partition expression
+            // immediately under the window for subsequent key tracing.
+            val input = w.child match {
+              case p: Project => bind(p, term).flatMap(insert(p.child, _)).map(c => p.copy(child = c))
+              case other      => insert(other, term)
+            }
+            input.map(c => w.copy(child = c))
+          }
+        case _ => None
+      }
+      push(join.left, on)
+    }
+
     lazy val extrema: Option[WindowExtrema] = {
       def input(n: LogicalPlan): Boolean = sources.containsKey(n) || (stableInput(n) && (n match {
         case _: Project | _: Filter | _: SubqueryAlias => input(n.children.head)

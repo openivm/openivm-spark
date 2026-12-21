@@ -362,6 +362,29 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     rejectWithoutProgress("sw_by_seller").getMessage should include("ROW_NUMBER")
   }
 
+  it("checks ties only in admitted partitions of a shared lookup") {
+    sql("CREATE TABLE sw_jobs(k INT, ref STRING, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_sellers(ref STRING, price INT, seller INT) USING DELTA")
+    sql("CREATE TABLE sw_hidden(ref STRING) USING DELTA")
+    sql("INSERT INTO sw_jobs VALUES (1,'a',1),(2,'a',1),(3,'b',1)")
+    sql("INSERT INTO sw_sellers VALUES ('A',10,1),('a',10,2),('b',8,3)")
+    sql("INSERT INTO sw_hidden VALUES ('a')")
+    val query = """WITH items AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY rev DESC) rn FROM sw_jobs
+      |), quotes AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY LOWER(ref) ORDER BY price) pos FROM sw_sellers
+      |), prices AS (
+      | SELECT LOWER(q.ref) AS ref,q.seller FROM quotes q LEFT ANTI JOIN sw_hidden b
+      | ON LOWER(q.ref)=b.ref WHERE q.pos=1
+      |)
+      |SELECT i.k,i.rev,p.seller FROM items i LEFT JOIN prices p ON i.ref=p.ref WHERE i.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_eligible_sellers $strict AS $query")
+    sql("INSERT INTO sw_jobs VALUES (1,'a',2)")
+    refresh("sw_eligible_sellers", query, "k<>1")
+    sql("DELETE FROM sw_hidden WHERE ref='a'")
+    rejectWithoutProgress("sw_eligible_sellers").getMessage should include("ROW_NUMBER")
+  }
+
   it("renumbers distinct tuples only within changed owners when no ordinal escapes") {
     sql("CREATE TABLE sw_team_events(team INT, event INT) USING DELTA")
     sql("CREATE TABLE sw_fixes(team INT, ts INT) USING DELTA")
