@@ -2,12 +2,19 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, SubqueryAlias, View, Window}
+import org.apache.spark.sql.catalyst.expressions.{
+  Alias,
+  Attribute,
+  AttributeReference,
+  Cast,
+  ExprId,
+  SubqueryExpression
+}
+import org.apache.spark.sql.catalyst.plans.logical.{LocalRelation, LogicalPlan, Project, SubqueryAlias, View, Window}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.openivm.spark.common.{
   CdfChangeBatch,
   CdfChangePropagation,
@@ -582,6 +589,59 @@ private[spark] object CdfCreateSnapshots {
       ),
       s"CDF input '$name' changed physical identity after collection"
     )
+  }
+
+  /** Whether `actual` is exactly `expected` over the same whole, live Delta scan collected at `end`. Both
+    * plans are compared below their view and alias wrappers, with the scan replaced by its column positions,
+    * so a substituted filter, limit, cast or column mapping never matches.
+    */
+  def sameWrapper(actual: DataFrame, expected: DataFrame, end: Snapshot): Boolean = {
+    def forwarding(p: Project): Boolean =
+      p.projectList.length == p.child.output.length && p.projectList.zip(p.child.output).forall {
+        case (Alias(c: Cast, name), input) =>
+          c.child.semanticEquals(input) && c.dataType == input.dataType && name == input.name
+        case (Alias(a: Attribute, name), input) => a.semanticEquals(input) && name == input.name
+        case (a: Attribute, input)              => a.semanticEquals(input)
+        case _                                  => false
+      }
+    // Only the outermost wrappers are dropped: nothing above them refers to their output.
+    def strip(plan: LogicalPlan): LogicalPlan = plan match {
+      case v: View                     => strip(v.child)
+      case a: SubqueryAlias            => strip(a.child)
+      case p: Project if forwarding(p) => strip(p.child)
+      case other                       => other
+    }
+    def scan(plan: LogicalPlan): Option[LogicalRelation] = plan.collectLeaves() match {
+      case Seq(leaf: LogicalRelation) if !leaf.isStreaming =>
+        leaf match {
+          case DeltaTable(index: TahoeLogFileIndex)
+              if index.partitionFilters.isEmpty && index.versionToUse.isEmpty &&
+                path(index.path.toString) == path(index.deltaLog.dataPath.toString) &&
+                path(index.deltaLog.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
+                index.metadata.id == end.metadata.id =>
+            Some(leaf)
+          case _ => None
+        }
+      case _ => None
+    }
+    def normalized(plan: LogicalPlan): Option[LogicalPlan] =
+      scan(plan).filterNot(_ => plan.find(_.expressions.exists(SubqueryExpression.hasSubquery)).nonEmpty).map { leaf =>
+        val ids = leaf.output.map(_.exprId).zipWithIndex.toMap
+        strip(plan)
+          .transformUp {
+            case a: SubqueryAlias   => a.child
+            case v: View            => v.child
+            case _: LogicalRelation => LocalRelation(leaf.output)
+          }
+          .transformAllExpressions {
+            case a: AttributeReference if ids.contains(a.exprId) => a.withExprId(ExprId(ids(a.exprId).toLong))
+          }
+          .canonicalized
+      }
+    val left  = normalized(actual.queryExecution.analyzed)
+    val right = normalized(expected.queryExecution.analyzed)
+    DataType.equalsIgnoreNullability(actual.schema, expected.schema) &&
+    actual.schema.fieldNames.sameElements(expected.schema.fieldNames) && left.nonEmpty && left == right
   }
 
   /** Refuses when a name collected at `snapshots` no longer resolves to the same physical Delta table. */

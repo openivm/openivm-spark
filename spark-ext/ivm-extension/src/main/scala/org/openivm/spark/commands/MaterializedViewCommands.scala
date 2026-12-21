@@ -7182,25 +7182,46 @@ case class RefreshMaterializedViewCommand(
         !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
       }
 
-      val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
-      lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
-      lazy val wrapperResets = RefreshPolicyTransition.wrapperResets(spark, cdfChangeBatches, allMvsCached)
+      val cdfChangeBatches      = changeBatches.collect { case b: CdfChangeBatch => b }
+      lazy val layoutBatches    = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
+      lazy val wrapperResets    = RefreshPolicyTransition.wrapperResets(spark, cdfChangeBatches, allMvsCached)
+      lazy val upstreamBySource = upstreamMvsByQualifiedSource(spark, meta.sourceTables, allMvsCached)
+      // A quiet registered HAVING/Top-K view has no change rows to read, only a definition to verify.
+      lazy val quietWrappers =
+        if (collectInputs && meta.refreshType == RefreshTypeCode.SimpleProjection) {
+          val changed = cdfChangeBatches.map(_.baseTable).toSet
+          inputCut.collect {
+            case (source, end)
+                if !changed
+                  .contains(source) && upstreamBySource.get(source).exists(RefreshPolicyTransition.isWrapped) =>
+              source -> end
+          }
+        } else Map.empty[String, Snapshot]
       lazy val projectionFeeds =
         if (collectInputs && meta.refreshType == RefreshTypeCode.SimpleProjection) {
           require(inputCut.keySet == changeFeedSources.toSet, "Incomplete projection CDF input cut")
           // A known HAVING/Top-K wrapper uses a signed snapshot diff or a reset, not the raw log feed.
           inputCut.filterNot { case (source, _) =>
-            layoutBatches.get(source).exists(_.wrapped.nonEmpty) || wrapperResets.contains(source)
+            layoutBatches.get(source).exists(_.wrapped.nonEmpty) || wrapperResets.contains(source) ||
+            quietWrappers.contains(source)
           }
         } else Map.empty[String, Snapshot]
-      lazy val upstreamBySource = upstreamMvsByQualifiedSource(spark, meta.sourceTables, allMvsCached)
       def projectionSource(source: String, end: Snapshot, rows: DataFrame): DataFrame = {
         CdfCreateSnapshots.verifyProjectionFeed(source, rows, end, upstreamBySource.get(source))
         rows
       }
+      def verifyQuietWrappers(): Unit =
+        quietWrappers.foreach { case (source, end) =>
+          val upstream = upstreamBySource(source)
+          val stored = MvCatalog.lookupStored(spark, upstream.name).getOrElse {
+            throw new IllegalArgumentException(s"CDF source '$source' is no longer a registered materialized view")
+          }
+          RefreshPolicyTransition.verifyQuietWrapper(spark, source, spark.table(source), end, stored)
+        }
       def verifyProjectionBinding(): Unit = {
         if (!collectJoin && inputCut.nonEmpty) CdfCreateSnapshots.verifyCollected(spark, inputCut)
         projectionFeeds.foreach { case (source, end) => projectionSource(source, end, spark.table(source)) }
+        verifyQuietWrappers()
       }
 
       // A quiet exit can record target maintenance before it repairs a cursor. Guard both writes up front.
@@ -7307,6 +7328,7 @@ case class RefreshMaterializedViewCommand(
       val projectionRows = projectionFeeds.map { case (source, end) =>
         source -> projectionSource(source, end, resolvedCdf.get(source).map(_.rows).getOrElse(spark.table(source)))
       }
+      verifyQuietWrappers()
       lazy val ordinaryCdf = cdfChangeBatches.filterNot(b => layoutBatches.contains(b.baseTable))
 
       // A CDF source whose change rows cannot be applied on top of the view's rows -- no consumed
