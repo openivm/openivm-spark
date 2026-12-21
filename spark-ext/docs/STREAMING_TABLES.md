@@ -516,7 +516,12 @@ unrelated rebuild event as proof of a DROP. For those older same-path
 journals, a replacement requires the retired generation's unique archived
 checkpoint and definition, whichever attempt archived it. A failed rename
 could leave the event's original timestamp in a later archive directory.
-Only a verified legacy event can explain that difference. An older CREATE
+Only a verified legacy event can explain that difference. An ordinary DROP
+could also retire the original without clearing a same-path reset. In that
+case the exact replacement requires a complete descendant plan, the original
+archived definition and a matching DROP receipt, including any managed parent
+generations. An empty directory at an unregistered destination is not proof
+of ownership. An older CREATE
 retry could also register a replacement before recording the original's
 retirement. Recovery checks both generations and the completed descendant
 plan before treating the old path as occupied by the replacement. A replacement with
@@ -554,6 +559,12 @@ reset journal has been cleared. A pre-upgrade DROP receipt did not include
 a reset binding. For a matching legacy generation, retry pins the journal
 separately so the original archive receipt and parked path remain valid.
 DROP rechecks the journal before clearing it, including after a partial clear.
+For a journal or rebuild handoff it also saves a retirement proof alongside
+the archived checkpoint before removing the ticket. If the prior dependency
+snapshot is restored, DROP can retire its exact surviving edges against that
+archive without reusing an occupied path or archiving the checkpoint again.
+Keep the proof with the original event and definition; a rebuild event by
+itself is not evidence of a completed DROP.
 
 Recreate previously analyzed source DataFrames/Datasets after a destructive
 same-path rebuild. OpenIVM rejects a resolved Delta reader whose bound table

@@ -6,7 +6,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog, StreamingDependencyCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
-import org.openivm.spark.streaming.StreamingTableMetadata
+import org.openivm.spark.streaming.{StreamingPathFault, StreamingTableMetadata}
 
 import java.io.{File, IOException}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
@@ -104,6 +104,48 @@ class StreamingDependencyRecoverySpec extends IvmParitySpecBase("streaming-depen
     restore()
     StreamingDependencyCatalog.lookup(spark, child.identity) shouldBe empty
     StreamingDependencyCatalog.lookup(spark, parent.identity) shouldBe empty
+  }
+
+  Seq("direct", "child", "rebuild", "cascade").foreach { cut =>
+    it(s"replays a journaled DROP handback from the preceding dependency snapshot ($cut)") {
+      val root  = s"sdr_handback_$cut"
+      val child = s"${root}_child"
+      sql(s"CREATE TABLE ${root}_src USING DELTA AS SELECT 1 AS id")
+      runStream(s"CREATE STREAMING TABLE $root AS SELECT id FROM STREAM ${root}_src")
+      val parent = target(root)
+      val nested = cut == "child" || cut == "cascade"
+      if (nested) runStream(s"CREATE STREAMING TABLE $child AS SELECT id FROM STREAM $root")
+      val old    = if (nested) target(child) else parent
+      val record = StreamingDependencyCatalog.lookup(spark, old.identity).get
+      val name   = if (cut == "child") child else root
+      val source = if (cut == "child") root else s"${root}_src"
+      val rebuild =
+        s"CREATE STREAMING TABLE $name OPTIONS ('onQueryChange'='rebuild') AS SELECT id + 10 AS id FROM STREAM $source"
+      if (cut == "direct" || cut == "child") failPublication(rebuild)
+      else {
+        StreamingPathFault.install(spark)
+        StreamingPathFault.failAfterRename(_.contains("/_openivm-checkpoint-"))
+        try intercept[Exception](sql(rebuild).collect()).getMessage should include("Injected failure")
+        finally StreamingPathFault.disarm()
+      }
+      val journal = if (cut == "child") old else parent
+      StreamingTableMetadata.pendingResetIntent(spark, journal) should not be empty
+      failPublication(s"DROP STREAMING TABLE $name", onCommit = 2)
+      StreamingTableMetadata.pendingResetIntent(spark, journal) shouldBe None
+      val dir      = new File(warehouseDir, s"archive/spark_catalog/default/${old.name.last}")
+      def archives = dir.list().filter(_.startsWith("_openivm-checkpoint-")).toSet
+      val moved    = archives
+      moved should have size 1
+      restore()
+      StreamingDependencyCatalog.lookup(spark, old.identity) shouldBe Some(record)
+      if (nested) StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe Seq(record)
+      sql(s"DROP STREAMING TABLE IF EXISTS $root").head().getAs[String]("status") shouldBe "dropped"
+      archives shouldBe moved
+      restore()
+      StreamingDependencyCatalog.lookup(spark, old.identity) shouldBe None
+      StreamingDependencyCatalog.lookup(spark, parent.identity) shouldBe None
+      StreamingDependencyCatalog.directChildren(spark, parent.identity) shouldBe empty
+    }
   }
 
   it("replays a restored mixed cascade without a second checkpoint or materialized archive") {

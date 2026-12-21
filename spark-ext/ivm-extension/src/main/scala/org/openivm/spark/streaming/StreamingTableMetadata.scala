@@ -1414,10 +1414,12 @@ object StreamingTableMetadata {
     val identity  = canonicalIdentity(spark, qualified)
     if (intent.targetIdentity != identity) StreamingTableErrors.invalid("Reset journal identity changed")
     val oldId = intent.oldTableId.getOrElse {
+      // A restored dependency snapshot can predate a v1 ordinary DROP. Its row cannot
+      // substitute for the archived predecessor when recovering the old location.
       StreamingDependencyCatalog
         .lookup(spark, identity)
         .filter(r =>
-          !intent.upstreamDropped && r.name == qualified && r.dataPath == intent.targetPath &&
+          !intent.legacySamePath && !intent.upstreamDropped && r.name == qualified && r.dataPath == intent.targetPath &&
             r.deltaTableId == intent.oldDeltaTableId && r.tableId.trim.nonEmpty &&
             intent.rebuildDecision.exists(_.previousFingerprint == r.definitionHash) &&
             StreamingDependencyCatalog.isCurrent(spark, r)
