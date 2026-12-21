@@ -15,23 +15,59 @@ abstract class RowTrackingProjectionCdfSpec(net: Boolean)
     FeatureGate.StrictRepairEnabledKey     -> "false"
   )
 
-  protected def check(view: String, source: String, query: String, update: String, operations: String*): Unit = {
+  protected def compact(view: String): Unit = {
+    val log   = DeltaLog.forTable(spark, mvDataLocation(view))
+    val start = log.update()
+    spark.newSession().sql(s"OPTIMIZE delta.`${mvDataLocation(view)}` ZORDER BY (id)").collect()
+    val end = log.update()
+    end.version shouldBe start.version + 1
+    RowId.RowTrackingMetadataDomain.fromSnapshot(end).get.rowIdHighWaterMark should be >
+      RowId.RowTrackingMetadataDomain.fromSnapshot(start).get.rowIdHighWaterMark
+    DeltaInputRefresh.provesTargetInterval(log, start.version, end.version, None) shouldBe false
+  }
+
+  protected def check(
+      view: String,
+      source: String,
+      query: String,
+      update: String,
+      operation: String,
+      maintenance: String = "none"
+  ): Unit = {
     sql(
       s"CREATE MATERIALIZED VIEW $view TBLPROPERTIES ('delta.enableRowTracking'='true') REFRESH POLICY INCREMENTAL STRICT AS $query"
     )
-    val id     = spark.sessionState.sqlParser.parseTableIdentifier(view)
-    val log    = DeltaLog.forTable(spark, mvDataLocation(view))
+    val id       = spark.sessionState.sqlParser.parseTableIdentifier(view)
+    val log      = DeltaLog.forTable(spark, mvDataLocation(view))
+    val recorded = MvCatalog.lookup(spark, id).get
+    if (maintenance == "rollback") {
+      val table = s"delta.`${recorded.location}`"
+      sql(s"INSERT INTO $table VALUES (9,'foreign')")
+      sql(s"RESTORE TABLE $table TO VERSION AS OF ${recorded.lastVersion}").collect()
+    }
+    if (maintenance == "before" || maintenance == "rollback") {
+      compact(view)
+      val target = new MvStateLag.ProjectionTarget(spark, id, recorded)
+      target.readVersion shouldBe (if (maintenance == "rollback") recorded.lastVersion else log.update().version)
+    }
     val before = log.update()
     sql(update)
-    refreshMv(view)
+    if (maintenance == "after")
+      CommandConcurrencyInjection.withBeforeRefreshFinalize {
+        log.update().version shouldBe before.version + 1
+        compact(view)
+        MvCatalog.lookup(spark, id).get shouldBe recorded
+      }(refreshMv(view))
+    else refreshMv(view)
     assertMvCorrect(view, query)
-    val after   = log.update()
-    val actions = log.getChanges(before.version + 1, failOnDataLoss = true).toList.flatMap(_._2)
+    val after      = log.update()
+    val actions    = log.getChanges(before.version + 1, failOnDataLoss = true).toList.flatMap(_._2)
+    val operations = if (maintenance == "after") Seq(operation, "OPTIMIZE") else Seq(operation)
     actions.collect { case info: CommitInfo => info.operation } shouldBe operations
     val markers = actions.collect {
       case txn: SetTransaction if txn.appId.startsWith("openivm.projection.") => txn.appId
     }
-    markers.distinct.size shouldBe operations.size
+    markers.size shouldBe 1
     actions.exists {
       case domain: DomainMetadata => RowId.RowTrackingMetadataDomain.isSameDomain(domain)
       case _                      => false
@@ -48,17 +84,20 @@ abstract class RowTrackingProjectionCdfSpec(net: Boolean)
     assertMvCorrect(view, query)
   }
 
-  it("publishes a row-tracked duplicate replacement exactly once") {
-    val src = s"rtp_${net}_src"
-    sql(s"CREATE TABLE $src (id INT, tag STRING, seq INT) USING DELTA")
-    sql(s"INSERT INTO $src VALUES (1,'a',1),(2,'b',2),(2,'b',3)")
-    check(
-      s"rtp_${net}_mv",
-      src,
-      s"SELECT id,tag FROM $src",
-      s"UPDATE $src SET tag='b2' WHERE seq=2",
-      if (net) "WRITE" else "MERGE"
-    )
+  Seq("none", "before", "after", "rollback").foreach { maintenance =>
+    it(s"publishes a row-tracked duplicate replacement exactly once (compaction: $maintenance)") {
+      val src = s"rtp_${net}_${maintenance}_src"
+      sql(s"CREATE TABLE $src (id INT, tag STRING, seq INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,'a',1),(2,'b',2),(2,'b',3)")
+      check(
+        s"rtp_${net}_${maintenance}_mv",
+        src,
+        s"SELECT id,tag FROM $src",
+        s"UPDATE $src SET tag='b2' WHERE seq=2",
+        if (net) "WRITE" else "MERGE",
+        maintenance
+      )
+    }
   }
 }
 
@@ -69,7 +108,7 @@ class RowTrackingNativeProjectionSpec extends RowTrackingProjectionCdfSpec(false
       AddFile("part", Map.empty, 100L, 0L, dataChange = true, stats = """{"numRecords":2}""", baseRowId = Some(4L))
     val mark = RowId.RowTrackingMetadataDomain(5L).toDomainMetadata
     def valid(add: AddFile, domains: DomainMetadata*) =
-      DeltaInputRefresh.provesRowAllocation(add +: domains.toVector, 3L)
+      DeltaInputRefresh.verifiedRowHighWaterMark(add +: domains.toVector, 3L).isDefined
     valid(file, mark) shouldBe true
     valid(file.copy(baseRowId = Some(5L)), mark) shouldBe false
     valid(file, RowId.RowTrackingMetadataDomain(6L).toDomainMetadata) shouldBe false
@@ -92,8 +131,12 @@ class RowTrackingNativeProjectionSpec extends RowTrackingProjectionCdfSpec(false
     target.write {
       sql(s"MERGE INTO $table t USING (SELECT 2 AS id) s ON t.id=s.id WHEN MATCHED THEN DELETE").collect(); ()
     }
-    target.write { sql(s"INSERT INTO $table VALUES (2,'c')").collect(); () }
-    target.publication().version shouldBe meta.lastVersion + 2
+    compact("rtp_split_mv")
+    target.write {
+      sql(s"INSERT INTO $table VALUES (2,'c')").collect()
+      compact("rtp_split_mv")
+    }
+    target.publication().version shouldBe meta.lastVersion + 4
     assertMvCorrect("rtp_split_mv", "SELECT * FROM VALUES (1,'a'),(2,'c') AS expected(id,tag)")
   }
 

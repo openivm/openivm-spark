@@ -47,7 +47,7 @@ private[commands] object DeltaInputRefresh {
 
   // Delta allocates consecutive IDs for new physical rows. A deletion-vector
   // update can instead keep an existing file's range below the old watermark.
-  private[commands] def provesRowAllocation(actions: Vector[Action], previous: Long): Boolean = {
+  private[commands] def verifiedRowHighWaterMark(actions: Vector[Action], previous: Long): Option[Long] = {
     var high = previous
     val valid = actions.forall {
       case file: AddFile =>
@@ -63,8 +63,9 @@ private[commands] object DeltaInputRefresh {
       case _ => true
     }
     val domains = actions.collect { case d: DomainMetadata => d }
-    valid && (if (high == previous) domains.isEmpty
-              else domains == Vector(RowId.RowTrackingMetadataDomain(high).toDomainMetadata))
+    val expected =
+      if (high == previous) Vector.empty else Vector(RowId.RowTrackingMetadataDomain(high).toDomainMetadata)
+    if (valid && domains == expected) Some(high) else None
   }
 
   // Auto-compaction can commit before the writer returns. Prove the whole interval, not just its last commit.
@@ -75,8 +76,15 @@ private[commands] object DeltaInputRefresh {
       expected: Option[String],
       projectionStart: Option[Snapshot] = None
   ): Boolean = {
-    if (start < 0L || end < start) return false
+    if (start < 0L || end < start || projectionStart.exists(_.version != start)) return false
     if (start == end) return expected.isEmpty
+    // OPTIMIZE preserves logical IDs but allocates fresh base IDs for its output files.
+    var highWaterMark = projectionStart.filter(s => RowId.isSupported(s.protocol)).map { snapshot =>
+      RowId.RowTrackingMetadataDomain
+        .fromSnapshot(snapshot)
+        .map(_.rowIdHighWaterMark)
+        .getOrElse(RowId.MISSING_HIGH_WATER_MARK)
+    }
     val commits   = log.getChanges(start + 1L, failOnDataLoss = true)
     var cursor    = start
     var remaining = expected
@@ -89,10 +97,11 @@ private[commands] object DeltaInputRefresh {
       val valid = operations match {
         case Vector("OPTIMIZE") =>
           actions.forall {
-            case _: CommitInfo    => true
-            case file: AddFile    => !file.dataChange
-            case file: RemoveFile => !file.dataChange
-            case _                => false
+            case _: CommitInfo     => true
+            case file: AddFile     => !file.dataChange
+            case file: RemoveFile  => !file.dataChange
+            case _: DomainMetadata => highWaterMark.nonEmpty
+            case _                 => false
           }
         case Vector("VACUUM START") | Vector("VACUUM END") => actions.size == 1
         case _ =>
@@ -100,20 +109,17 @@ private[commands] object DeltaInputRefresh {
           if (operations.size > 1 || txns.size != 1 || txns.head.version != 0L || !remaining.contains(txns.head.appId))
             return false
           remaining = None
-          val tracked = projectionStart.filter(s => RowId.isSupported(s.protocol))
           actions.forall {
             case _: CommitInfo | _: SetTransaction | _: AddCDCFile | _: AddFile | _: RemoveFile => true
-            case _: DomainMetadata                                                              => tracked.nonEmpty
-            case _                                                                              => false
-          } && tracked.forall { snapshot =>
-            val previous = RowId.RowTrackingMetadataDomain
-              .fromSnapshot(snapshot)
-              .map(_.rowIdHighWaterMark)
-              .getOrElse(RowId.MISSING_HIGH_WATER_MARK)
-            provesRowAllocation(actions, previous)
+            case _: DomainMetadata => highWaterMark.nonEmpty
+            case _                 => false
           }
       }
       if (!valid) return false
+      if (highWaterMark.nonEmpty) {
+        highWaterMark = verifiedRowHighWaterMark(actions, highWaterMark.get)
+        if (highWaterMark.isEmpty) return false
+      }
       cursor = version
     }
     remaining.isEmpty

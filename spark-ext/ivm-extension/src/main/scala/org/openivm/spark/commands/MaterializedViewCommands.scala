@@ -47,7 +47,7 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.delta.{DeltaLog, RowId, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.types.{
   ArrayType,
@@ -1116,14 +1116,21 @@ private[commands] object MvStateLag {
         meta.lastVersion >= 0L && head.version > meta.lastVersion && (id.exists(_.nonEmpty) || projection),
         s"Missing target baseline for $name"
       )
-      val log             = head.deltaLog
-      val base            = log.getSnapshotAt(meta.lastVersion)
-      lazy val maintained = DeltaInputRefresh.provesTargetInterval(log, meta.lastVersion, head.version, None)
+      val log  = head.deltaLog
+      val base = log.getSnapshotAt(meta.lastVersion)
+      def maintainedFrom(start: Long): Boolean = {
+        val snapshot =
+          if (projection && start < head.version && RowId.isSupported(head.protocol))
+            Some(if (start == meta.lastVersion) base else log.getSnapshotAt(start))
+          else None
+        DeltaInputRefresh.provesTargetInterval(log, start, head.version, None, snapshot)
+      }
+      lazy val maintained = maintainedFrom(meta.lastVersion)
       // A rollback can leave a newer commit than the restored catalog. It permits
       // the original read, never a rebind or a maintenance-only publication.
       def rolledBack: Boolean =
         DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, head.version).exists { restored =>
-          restored > meta.lastVersion && DeltaInputRefresh.provesTargetInterval(log, restored, head.version, None)
+          restored > meta.lastVersion && maintainedFrom(restored)
         }
       require(
         base.version == meta.lastVersion && base.metadata == head.metadata && base.protocol == head.protocol &&

@@ -49,9 +49,10 @@ without a stored target ID also keeps its original pin and needs those files
 to remain readable. Neither case authorizes a maintenance rebind.
 
 For these projection writes, each target statement must prove its own Delta
-transaction. On a row-tracked target, the transaction may advance the
-`delta.rowTracking` high-water mark only by the physical rows allocated
-in its new files. Only row-preserving maintenance may separate the verified writes
+transaction. On a row-tracked target, each write and row-preserving `OPTIMIZE`
+must advance the `delta.rowTracking` high-water mark by exactly the number
+of physical rows allocated new IDs in that commit. The next commit starts
+from that verified mark. Only row-preserving maintenance may separate the verified writes
 and publication. A foreign write or `RESTORE` after apply fails the refresh
 without advancing the input cursor or publishing a receipt.
 
