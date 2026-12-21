@@ -175,11 +175,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       keys: LogicalPlan,
       nonNull: Set[Int] = Set.empty,
       sharedLookup: Boolean = false,
-      beforeRank: Boolean = false
+      beforeRank: Boolean = false,
+      supported: DataType => Boolean = CdfNetChangeGrouping.lossless
   ) {
     prove(
       terms.exists(_.references.nonEmpty) && terms.map(_.dataType) == keys.output.map(_.dataType) &&
-        terms.forall(e => CdfNetChangeGrouping.lossless(e.dataType)),
+        terms.forall(e => supported(e.dataType)),
       "Unsafe window key"
     )
 
@@ -228,8 +229,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     }
   }
 
-  private def link(j: Join): Link = {
-    val pairs = UnionRepairKeys.equalities(j, j.right).filter { case (a, _, _) =>
+  private def joinLink(j: Join, supported: DataType => Boolean): Link = {
+    val pairs = UnionRepairKeys.equalities(j, j.right, supported).filter { case (a, _, _) =>
       a.references.nonEmpty && a.references.subsetOf(j.left.outputSet)
     }
     prove(pairs.nonEmpty, "Joined window requires an equality anchor")
@@ -409,6 +410,25 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    // Row-local lookups use Spark equality for membership, not for reconstructing values.
+    // A probe for either zero must reach both signs; the original rows supply the payload.
+    private lazy val projectionLookup = refreshType == RefreshTypeCode.SimpleProjection &&
+      ChangePropagationFactory.forSession(spark).mode == ChangeFeedMode.Cdf && rowLocalPrefix(root)
+    private def probeType(t: DataType): Boolean =
+      t match {
+        case FloatType | DoubleType => projectionLookup
+        case _                      => CdfNetChangeGrouping.lossless(t)
+      }
+
+    private def link(j: Join): Link = joinLink(j, probeType)
+
+    private def probe(
+        terms: Terms,
+        keys: LogicalPlan,
+        nonNull: Set[Int] = Set.empty,
+        sharedLookup: Boolean = false
+    ): Domain = Domain(terms, keys, nonNull, sharedLookup, supported = probeType)
+
     private def grouped(a: Aggregate, terms: Terms): Terms =
       terms.map(through(_, a.output, a.aggregateExpressions))
 
@@ -543,7 +563,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       def lookup(n: LogicalPlan, foreign: Terms, indices: Seq[Int]): Option[LogicalPlan] =
         affected(n, indices.map(foreign)).map { keys =>
           val ordinary = indices.indices.filter(i => pair.ordinary(indices(i))).toSet
-          lookupOwners(j.left, Domain(indices.map(pair.left), keys, ordinary), terms)
+          lookupOwners(j.left, probe(indices.map(pair.left), keys, ordinary), terms)
         }
       // A lookup by (owner, day) can change along either axis. Follow the
       // signed owner keys and the changed calendar days independently; looking
@@ -671,9 +691,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             union(affected(j.left, pair.left), right).map { ids =>
               val keys = share(ids)
               Union(Seq(true, false).map { old =>
-                val l = replay(j.left, Domain(pair.left, keys), old, allowPeers = true)
+                val l = replay(j.left, probe(pair.left, keys), old, allowPeers = true)
                 // Extra matches on a nullable side can remove a null-extended row.
-                val r = replay(j.right, Domain(pair.right, keys, pair.ordinary), old, allowPeers = j.joinType == Inner)
+                val r = replay(j.right, probe(pair.right, keys, pair.ordinary), old, allowPeers = j.joinType == Inner)
                 project(j.copy(left = l, right = r), terms)
               })
             }
@@ -970,7 +990,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 .exists(i => d.nonNull(i) && d.terms(i).isInstanceOf[Attribute]))
             ) {
               val r    = share(read(j.right, d.subset(right), old))
-              val keys = Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
+              val keys = probe(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
               d.restrict(j.copy(left = read(j.left, keys, old), right = r))
             } else if (
               refreshType == RefreshTypeCode.SimpleProjection && left.isEmpty &&
@@ -998,7 +1018,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   j.copy(left = selected, right = read(j.right, keys, old))
                 } else {
                   val l    = share(selected)
-                  val keys = Domain(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
+                  val keys = probe(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = sharedRight)
                   j.copy(left = l, right = read(j.right, keys, old))
                 }
               if (complete) joined else d.restrict(joined)
@@ -1033,7 +1053,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       validate(root, root.outputSet)
       val candidates = root.output.filter(a => leading.forall(_ == a.name) && CdfNetChangeGrouping.lossless(a.dataType))
       val localKeys  = candidates.filter(owner(root, _, allowPeer = false))
-      val fields     = if (localKeys.nonEmpty) localKeys else candidates.filter(owner(root, _, allowPeer = true))
+      val fields =
+        if (localKeys.nonEmpty) localKeys
+        else if (projectionLookup && leading.isEmpty)
+          root.output.filter(a =>
+            LeftJoinAffectedKeys.floatingOwner(a.name, a.dataType) && owner(root, a, allowPeer = false)
+          )
+        else candidates.filter(owner(root, _, allowPeer = true))
       prove(fields.nonEmpty, "No stored window owner")
       val affectedKeys =
         affected(root, fields).getOrElse(throw new Unproven("No tracked window changes"))
@@ -1049,7 +1075,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (refreshType == RefreshTypeCode.GroupRecompute && query.exists(_.isInstanceOf[Union]))
         return distinctUnion(target)
       val (fields, keys) = ownerKeys(leading)
-      val current        = rows(read(root, Domain(fields, keys), old = false))
+      val current        = rows(read(root, probe(fields, keys), old = false))
       require(UnionRepairKeys.matches(rows(keys), current, target), "Window output schema changed")
       rows(keys) -> current
     }

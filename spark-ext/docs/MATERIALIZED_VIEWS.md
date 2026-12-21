@@ -253,6 +253,12 @@ equality (`<=>`) match a NULL-extended row without rewriting unrelated keys.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
+For row-local `LEFT JOIN` projections, STRICT CDF uses Spark equality to
+find affected `FLOAT` and `DOUBLE` keys. Both signs of zero match, NaN
+matches NaN, and only `<=>` matches NULL to NULL. The row comparison
+still checks the original floating-point bits, so a sign-only payload
+change is not lost.
+
 **Upgrading incremental views.**
 Views created before the SQL settings record was introduced lack that record.
 A metadata-only or net-zero cut records the consumed versions without changing
