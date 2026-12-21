@@ -1,10 +1,17 @@
 package org.openivm.spark.streaming
 
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.streaming.checkpointing.{CommitLog, OffsetSeqLog}
+import org.apache.spark.sql.execution.streaming.runtime.StreamMetadata
 
 private[streaming] object StreamingReplayCheckpointLog {
+  type Offsets = OffsetSeqLog
+  type Commits = CommitLog
+
+  def queryId(path: Path, conf: Configuration): Option[String] = StreamMetadata.read(path, conf).map(_.id)
+
   def committedFirstOffsets(spark: SparkSession, checkpoint: String): Option[Seq[String]] = {
     val offsets = new OffsetSeqLog(spark, new Path(checkpoint, "offsets").toString)
     val commits = new CommitLog(spark, new Path(checkpoint, "commits").toString)

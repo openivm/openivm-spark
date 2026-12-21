@@ -407,6 +407,7 @@ object StreamingTableManager {
               None
           }
           interrupted.foreach(StreamingTableMetadata.verifyFirstCreation(spark, _, definition))
+          interrupted.foreach(StreamingCheckpointProgress.verifyUnstarted(spark, _))
           inputs.foreach(_.verifyAdmission(spark))
           val target =
             try StreamingTableMetadata.createOwnedTarget(spark, spec, frame.schema, definition, interrupted)
@@ -1082,8 +1083,9 @@ object StreamingTableManager {
   ): StreamingTableStatus = {
     inputs.foreach(_.verifyAdmission(spark))
     val completedReset = reconcileResetJournal(spark, target, storedManifest, definition, runtime)
-    val manifest       = adoptResumableDrift(spark, target, storedManifest, spec, definition, expandsViews)
-    val adoptedDrift   = manifest ne storedManifest
+    val adoptedDrift   = resumableDrift(spark, storedManifest, spec, definition, expandsViews)
+    val manifest =
+      if (adoptedDrift) StreamingTableMetadata.manifestFor(target, definition) else storedManifest
 
     val exactDefinition            = manifest.definitionHash == definition.fingerprint
     val compatibleLegacyDefinition = !exactDefinition && compatibleDefinition(manifest, definition)
@@ -1141,7 +1143,7 @@ object StreamingTableManager {
       val before        = statusFor(spark, target, manifest, forcedStatus = None)
       insight.observe(before)
       lazy val effectiveManifest =
-        if (compatibleLegacyDefinition || changedTuning)
+        if (adoptedDrift || compatibleLegacyDefinition || changedTuning)
           StreamingTableMetadata.replaceManifest(spark, target, definition)
         else manifest
       if (active.nonEmpty && !changedTuning) {
@@ -1206,8 +1208,10 @@ object StreamingTableManager {
             )
         )
         inputs.foreach(_.verifyAdmission(spark))
-        publishDependencyTarget(spark, target, definition, completingReset = completedReset.nonEmpty)
+        def publishResume(): Unit =
+          publishDependencyTarget(spark, target, definition, completingReset = completedReset.nonEmpty)
         if (active.nonEmpty) {
+          publishResume()
           stopNative(spark, target, registryKey, insight.stopDeadline, insight.operationId)
           StreamingInsightEvents.action(
             spark,
@@ -1224,6 +1228,8 @@ object StreamingTableManager {
           )
           inputs.foreach(_.verifyAdmission(spark))
         }
+        val committedEnd = StreamingCheckpointProgress.verify(spark, target, definition.semanticJson, frame)
+        if (active.isEmpty) publishResume()
         val status = startNative(
           spark,
           frame,
@@ -1233,7 +1239,8 @@ object StreamingTableManager {
           effectiveManifest,
           if (changedTuning) "restarted" else "initializing",
           insight.operationId,
-          inputs
+          inputs,
+          committedEnd
         )
         completedReset.foreach(StreamingTableMetadata.clearResetIntent(spark, _))
         insight.observe(status)
@@ -1259,29 +1266,6 @@ object StreamingTableManager {
       }
     }
   }
-
-  /** Re-record the owned target's definition when it differs from the stored one only by drift that
-    * cannot change the stream's output, so the stream resumes its checkpoint instead of rebuilding.
-    *
-    * @param spark          active session
-    * @param target         owned streaming target
-    * @param storedManifest manifest persisted for the target
-    * @param spec           submitted source declaration
-    * @param definition     freshly analyzed definition of the submitted declaration
-    * @param expandsViews   whether the submitted declaration expanded a view
-    * @return the manifest reconciliation continues with
-    */
-  private def adoptResumableDrift(
-      spark: SparkSession,
-      target: StreamingTableTarget,
-      storedManifest: StreamingTableManifest,
-      spec: StreamingTableSpec,
-      definition: StreamingTableDefinition,
-      expandsViews: Boolean
-  ): StreamingTableManifest =
-    if (resumableDrift(spark, storedManifest, spec, definition, expandsViews))
-      StreamingTableMetadata.replaceManifest(spark, target, definition)
-    else storedManifest
 
   private def rebuild(
       spark: SparkSession,
@@ -2333,7 +2317,8 @@ object StreamingTableManager {
       manifest: StreamingTableManifest,
       status: String,
       operationId: String,
-      inputs: Option[StreamingInputScope]
+      inputs: Option[StreamingInputScope],
+      committedEnd: Option[String] = None
   ): StreamingTableStatus = {
     val key       = StreamingTableRegistry.targetKey(target)
     val queryName = target.queryName(runtime.displayName)
@@ -2346,15 +2331,18 @@ object StreamingTableManager {
       if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths) else frame
     val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
     val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
-    var writer = resettable
+    val writer = resettable
       .getOrElse(resumed)
       .writeStream
-      .format(if (resettable.isDefined) classOf[StreamingDeltaResetSink].getName else "delta")
       .outputMode(runtime.outputMode)
-      .options(runtime.sinkOptions)
+      .options(
+        (runtime.sinkOptions - StreamingCheckpointProgress.CommittedEnd) ++ committedEnd.map(
+          StreamingCheckpointProgress.CommittedEnd -> _
+        )
+      )
       .option("checkpointLocation", target.checkpointLocation)
       .queryName(queryName)
-    writer = writer.trigger(runtime.sparkTrigger)
+      .trigger(runtime.sparkTrigger)
     inputs.foreach(_.verifyAdmission(spark))
     StreamingTableRegistry.prepare(
       spark,
@@ -2364,12 +2352,29 @@ object StreamingTableManager {
       queryName,
       StreamingLifecycleSettings.fromSpark(spark).firstProgressTimeout
     )
+    def startSink(provider: String, options: Map[String, String]): StreamingQuery = {
+      val sink       = writer.format(provider).options(options)
+      val configured = if (spec.partitionColumns.nonEmpty) sink.partitionBy(spec.partitionColumns: _*) else sink
+      configured.start(target.dataPath)
+    }
     val query =
-      if (resettable.isEmpty) writer.toTable(target.sqlIdentifier)
-      else {
-        if (spec.partitionColumns.nonEmpty) writer = writer.partitionBy(spec.partitionColumns: _*)
-        writer.option(StreamingDeltaReset.Owner, StreamingDeltaReset.generation(target)).start(target.dataPath)
-      }
+      if (resettable.isDefined)
+        startSink(
+          classOf[StreamingDeltaResetSink].getName,
+          Map(StreamingDeltaReset.Owner -> StreamingDeltaReset.generation(target))
+        )
+      else
+        StreamingCheckpointProgress.binding(target, manifest.semanticJson) match {
+          case Some(binding) =>
+            startSink(
+              classOf[StreamingPositionSink].getName,
+              Map(
+                StreamingCheckpointProgress.InputBinding -> binding,
+                StreamingCheckpointProgress.InputCount   -> StreamingCheckpointProgress.inputCount(resumed).toString
+              )
+            )
+          case None => writer.format("delta").toTable(target.sqlIdentifier)
+        }
     StreamingTableRegistry.register(spark, key, target, manifest.definitionHash, query)
     val observed = statusFor(spark, target, manifest, forcedStatus = Some(status))
     if (!observed.isActive && observed.lastFailure.nonEmpty) observed.copy(status = "failed") else observed

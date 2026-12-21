@@ -248,6 +248,22 @@ class StreamingCommittedReplayRepairSpec extends AnyFunSpec with StreamingSqlTes
       assertBagEqual(target, expected(sources.size, Seq(1, 2, 3, 4)))
     }
 
+    it("resumes a completed empty repair without requiring a new Delta transaction") {
+      val source      = "strreplay_repaired_source"
+      val target      = "strreplay_repaired_target"
+      val declaration = seed(Seq(source), target)
+      val checkpoint  = completedCheckpoint(declaration)
+      val before      = StreamingReplayCheckpointLog.latestCommitted(spark, checkpoint).get
+      val version     = sourceVersion(target)
+      before.advance()
+      createStreamingSqlToCompletion(declaration).inputRows shouldBe 0L
+      sourceVersion(target) shouldBe version
+      StreamingReplayCheckpointLog.latestCommitted(spark, checkpoint).get.batchId shouldBe before.batchId + 1L
+      insertRows(source, "(3), (3)")
+      createStreamingSqlToCompletion(declaration)
+      assertFramesBagEqual(spark.table(target), spark.table(source))
+    }
+
     it("adds an identical horizon only once and safely resumes an interrupted empty batch") {
       val source      = "strreplay_idempotent_source"
       val target      = "strreplay_idempotent_target"
