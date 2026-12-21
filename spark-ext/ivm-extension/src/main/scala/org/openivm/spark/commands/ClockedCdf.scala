@@ -30,6 +30,7 @@ private[commands] object ClockedCdf {
     def refreshType: Int
     def refreshTypeName: String
     def byteExactOrder: Boolean               = false
+    def byteExactOwnerProbes: Boolean         = false
     def unchanged(previous: Instant): Boolean = false
     // Only plans that cannot emit a row without this input can name a driver.
     def drivingTable: Option[String] = None
@@ -45,7 +46,8 @@ private[commands] object ClockedCdf {
       read: CdfChangeBatch => DataFrame,
       insertOnly: Boolean,
       writeSlice: SliceWriter,
-      keyPredicate: DataFrame => Option[String] = _ => None
+      keyPredicate: DataFrame => Option[String] = _ => None,
+      profile: RefreshProfile = RefreshProfile.NoOp
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
 
