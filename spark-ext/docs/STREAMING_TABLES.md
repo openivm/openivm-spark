@@ -411,13 +411,16 @@ being inferred from a reused name.
 MV creation records the analyzed parents by qualified Delta path, Delta ID
 and managed generation, including aliases, even without state synchronization.
 For older local records, an existing qualified source takes precedence over
-a same-named object in the current database.
+a same-named object in the current database. If an unowned Delta table has
+replaced a local MV, cleanup follows the original MV's dependents without
+removing the replacement or its data.
 
 With synchronization, an interrupted initial load can initialize its owner
 marker only when the nonce committed by that load matches its pending CREATE
 receipt. Before registration, OpenIVM seals the receipt to the Delta ID,
-declaration and parent generations. After a lost catalog publication, retry
-the exact declaration. A sealed receipt cannot recreate a missing owner.
+declaration, effective MV identity and parent generations. After a lost
+catalog publication, retry the exact declaration. A sealed receipt cannot
+recreate a missing owner.
 Redefining an MV from or to a query with managed parents requires explicit
 DROP and CREATE; a policy-only change does not replace the generation.
 
@@ -443,7 +446,10 @@ and no replacement registration. A missing registration alone never
 authorizes deletion. A replacement that completes a reset publishes its
 catalog synchronously before clearing the journal, even with asynchronous
 backups enabled. Reusing a dropped streaming name also publishes the
-retirement synchronously before staging the new generation.
+retirement synchronously before staging the new generation. A restored
+subtree with missing data needs separate retirement proof for every node.
+Once a shared child is retired, replay no longer requires its surviving
+co-parent to retain the old generation's witness.
 
 An unchanged legacy streaming declaration can resume with its original
 registered edges. This does not certify new edges or prove that all its

@@ -183,6 +183,97 @@ class StreamingDependencyRetirementSpec extends StreamingDependencySpecBase("str
   }
 }
 
+class StreamingRetiredSubtreeSpec extends StreamingDependencySpecBase("streaming-retired-subtree") {
+  Seq("stream", "mv").foreach { kind =>
+    it(s"requires proof for each restored $kind leaf under a retired materialized parent") {
+      val db = s"subtree_$kind"
+      val p  = s"${db}_p"
+      sql(s"CREATE DATABASE $db")
+      sql(s"CREATE TABLE ${p}_src USING DELTA AS SELECT 1 AS id")
+      runStream(s"CREATE STREAMING TABLE $p AS SELECT id FROM STREAM ${p}_src")
+      sql(s"CREATE MATERIALIZED VIEW $db.m AS SELECT id FROM default.$p").collect()
+      val leaf = s"$db.n"
+      val identity = if (kind == "stream") {
+        runStream(s"CREATE STREAMING TABLE $leaf AS SELECT id FROM STREAM $db.m")
+        StreamingTableMetadata.canonicalIdentity(spark, Seq(db, "n"))
+      } else {
+        sql(s"CREATE MATERIALIZED VIEW $leaf AS SELECT id FROM $db.m").collect()
+        StreamingDependencyCatalog.materializedIdentity(leaf)
+      }
+      val drop = s"DROP MATERIALIZED VIEW $db.m"
+      failPublication(drop)
+      spark.catalog.tableExists(leaf) shouldBe false
+      spark.catalog.tableExists(s"$db.m") shouldBe false
+      restore()
+      val index = StreamingTableMetadata.resetIndexPath(spark, identity)
+      val proof = new Path(index.getParent, s"retire-${index.getName}")
+      val fs    = proof.getFileSystem(spark.sessionState.newHadoopConf())
+      val saved = new Path(index.getParent, s"saved-${index.getName}")
+      fs.rename(proof, saved) shouldBe true
+      val retry = if (kind == "stream") s"DROP STREAMING TABLE $p" else drop
+      intercept[AnalysisException](sql(retry).collect())
+      MvCatalog.lookupStored(spark, TableIdentifier("m", Some(db))) should not be empty
+      fs.rename(saved, proof) shouldBe true
+      sql(retry).collect()
+      restore()
+      MvCatalog.lookupStored(spark, TableIdentifier("m", Some(db))) shouldBe empty
+      if (kind == "stream") StreamingDependencyCatalog.lookup(spark, identity) shouldBe empty
+      else {
+        MvCatalog.lookupStored(spark, TableIdentifier("n", Some(db))) shouldBe empty
+        sql(s"DROP STREAMING TABLE $p").collect()
+      }
+      spark.catalog.tableExists(p) shouldBe false
+    }
+
+    it(s"does not bind a replacement co-parent to a retired $kind child during reset replay") {
+      val p = s"subtree_${kind}_left"
+      val q = s"subtree_${kind}_right"
+      val c = s"subtree_${kind}_a"
+      val z = s"subtree_${kind}_z"
+      sql(s"CREATE TABLE ${p}_src USING DELTA AS SELECT 1 AS id")
+      Seq(p, q).foreach(name => runStream(s"CREATE STREAMING TABLE $name AS SELECT id FROM STREAM ${p}_src"))
+      if (kind == "stream") {
+        runStream(s"CREATE STREAMING TABLE $c AS SELECT id FROM STREAM $p UNION ALL SELECT id FROM STREAM $q")
+        runStream(s"CREATE STREAMING TABLE $z AS SELECT id FROM STREAM $p")
+      } else {
+        sql(s"CREATE MATERIALIZED VIEW $c AS SELECT id FROM $p UNION ALL SELECT id FROM $q").collect()
+        sql(s"CREATE MATERIALIZED VIEW $z AS SELECT id FROM $p").collect()
+      }
+      def rebuild(name: String, increment: Int): String =
+        s"CREATE STREAMING TABLE $name OPTIONS ('onQueryChange'='rebuild') AS SELECT id + $increment AS id FROM STREAM ${p}_src"
+      val failure = new IOException("interrupted shared retirement")
+      val journal = StreamingTableMetadata.resetIntentPath(spark, target(p))
+      val calls   = new AtomicInteger()
+      if (kind == "stream")
+        StreamingTableMetadata.setBeforeReplaceHookForTesting(path => if (path == journal) throw failure)
+      else
+        StreamingDependencyWitness.setBeforeMarkerRetirementHookForTesting(() =>
+          if (calls.incrementAndGet() == 3) throw failure
+        )
+      try {
+        val thrown = intercept[Exception](sql(rebuild(p, 10)).collect())
+        Iterator.iterate[Throwable](thrown)(_.getCause).takeWhile(_ != null).toList should contain(failure)
+      } finally {
+        StreamingTableMetadata.setBeforeReplaceHookForTesting(_ => ())
+        StreamingDependencyWitness.setBeforeMarkerRetirementHookForTesting(null)
+      }
+      spark.catalog.tableExists(c) shouldBe false
+      val plan = StreamingTableMetadata.pendingResetIntent(spark, target(p)).get
+      plan.completedDescendantIdentities.size shouldBe (if (kind == "stream") 0 else 1)
+      val oldQ = target(q)
+      runStream(rebuild(q, 20))
+      val replacement = target(q)
+      replacement.dataPath shouldBe oldQ.dataPath
+      replacement.deltaTableId should not be oldQ.deltaTableId
+      runStream(rebuild(p, 10))
+      target(q) shouldBe replacement
+      assertMvCorrect(q, "SELECT 21 AS id")
+      assertMvCorrect(p, "SELECT 11 AS id")
+      spark.catalog.tableExists(z) shouldBe false
+    }
+  }
+}
+
 class StreamingDropReplaySpec extends StreamingDependencySpecBase("streaming-drop-replay") {
   private def parent(name: String): Unit = {
     sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id")
@@ -516,6 +607,9 @@ class StreamingDependencyBindingSpec extends StreamingDependencySpecBase("stream
     }
     restore()
     MvCatalog.lookupStored(spark, name) shouldBe empty
+    intercept[AnalysisException](
+      sql(create.replace(" AS SELECT", " TBLPROPERTIES ('_ivm_definition_identity'='second') AS SELECT")).collect()
+    ).getMessage should include("Cannot certify")
     intercept[AnalysisException](
       sql(create.replace("SELECT id", "SELECT id AS id")).collect()
     ).getMessage should include("Cannot certify")

@@ -1706,7 +1706,8 @@ object StreamingTableManager {
 
   private final case class CascadeNode(
       target: StreamingTableCascadeTarget,
-      formatVersion: Int
+      formatVersion: Int,
+      replacedDeltaId: Option[String] = None
   )
 
   private def resolveCascadeDescendants(
@@ -1783,7 +1784,8 @@ object StreamingTableManager {
       .filter { node =>
         node.target.dependencySources.find(_.parentIdentity == parent.target.identity).exists { source =>
           if (
-            source.parentPath != parent.target.dataPath || source.parentDeltaTableId != parent.target.deltaTableId ||
+            source.parentPath != parent.target.dataPath ||
+            source.parentDeltaTableId != parent.replacedDeltaId.getOrElse(parent.target.deltaTableId) ||
             source.parentTableId != parent.target.tableId || source.formatVersion != parent.formatVersion
           )
             StreamingTableErrors
@@ -1887,9 +1889,21 @@ object StreamingTableManager {
         sourcePaths = Seq.empty,
         dependencySources = dependencySources
       ),
-      formatVersion = 1
+      formatVersion = 1,
+      // Keep the foreign ID in the cleanup target, but match MV children against the original managed generation.
+      replacedDeltaId = if (changed) persistedDeltaId else None
     )
   }
+
+  private[streaming] def matchesReplacedParent(
+      spark: SparkSession,
+      target: StreamingTableCascadeTarget,
+      managedDeltaId: String
+  ): Boolean =
+    MvCatalog.lookupStored(spark, tableIdentifier(target.name)).exists { meta =>
+      val node = materializedNode(spark, meta)
+      node.replacedDeltaId.contains(managedDeltaId) && node.target.copy(causedBy = target.causedBy) == target
+    }
 
   private def sourceAliases(spark: SparkSession, target: StreamingTableCascadeTarget): Seq[String] =
     (Seq(target.name.last) ++

@@ -9,8 +9,8 @@ import org.openivm.spark.common.{MvCatalog, StreamingDependencyCatalog}
 import org.scalatest.funspec.AnyFunSpec
 
 class LocalDependencyCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
-  Seq("direct", "cascade").foreach { operation =>
-    it(s"retains an external replacement at the registered location during local $operation DROP") {
+  Seq("direct", "cascade", "rebuild").foreach { operation =>
+    it(s"retains an external replacement at the registered location during local $operation cleanup") {
       val db = s"local_${operation}_db"
       val p  = s"local_${operation}_parent"
       spark.sql(s"CREATE DATABASE $db")
@@ -18,6 +18,10 @@ class LocalDependencyCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport
       insertRows(s"${p}_src", "(1)")
       process(createStreamingSql(s"CREATE STREAMING TABLE $p AS SELECT id FROM STREAM ${p}_src"))
       spark.sql(s"CREATE MATERIALIZED VIEW $db.m AS SELECT id FROM default.$p").collect()
+      spark.sql(s"CREATE MATERIALIZED VIEW $db.n AS SELECT id FROM $db.m").collect()
+      val child = MvCatalog.lookupStored(spark, TableIdentifier("n", Some(db))).get
+      if (operation == "cascade")
+        MvCatalog.upsert(spark, child.copy(properties = child.properties - StreamingDependencyWitness.SourcesKey))
       val name = TableIdentifier("m", Some(db))
       val path = new Path(MvCatalog.lookupStored(spark, name).get.location)
       spark.sql(s"DROP TABLE $db.m")
@@ -25,8 +29,25 @@ class LocalDependencyCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport
       fs.rename(path, new Path(path.getParent, path.getName + "_old")) shouldBe true
       DeltaLog.clearCache()
       spark.sql(s"CREATE TABLE $db.m USING DELTA LOCATION '$path' AS SELECT 42 AS id").collect()
-      spark.sql(if (operation == "direct") s"DROP MATERIALIZED VIEW $db.m" else s"DROP STREAMING TABLE $p").collect()
+      if (operation == "rebuild") {
+        spark.sql(s"CREATE MATERIALIZED VIEW $db.z AS SELECT id FROM default.$p").collect()
+        val rebuild = s"CREATE STREAMING TABLE $p OPTIONS ('onQueryChange'='rebuild') " +
+          s"AS SELECT id + 1 AS id FROM STREAM ${p}_src"
+        Seq("n", "z").foreach { table =>
+          val failure = new IllegalStateException(s"before $table cleanup")
+          StreamingTableManager.setBeforeCascadeDropHookForTesting(t => if (t.name.last == table) throw failure)
+          try intercept[IllegalStateException](spark.sql(rebuild).collect()) shouldBe failure
+          finally StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())
+        }
+        MvCatalog.lookupStored(spark, name) shouldBe empty
+        process(createStreamingSql(rebuild))
+        spark.catalog.tableExists(s"$db.z") shouldBe false
+        assertFramesBagEqual(spark.table(p), spark.sql("SELECT 2 AS id"))
+      } else
+        spark.sql(if (operation == "direct") s"DROP MATERIALIZED VIEW $db.m" else s"DROP STREAMING TABLE $p").collect()
       MvCatalog.lookupStored(spark, name) shouldBe empty
+      MvCatalog.lookupStored(spark, child.name) shouldBe empty
+      spark.catalog.tableExists(s"$db.n") shouldBe false
       assertFramesBagEqual(spark.table(s"$db.m"), spark.sql("SELECT 42 AS id"))
     }
   }
@@ -112,6 +133,39 @@ class LocalDependencyCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport
     process(createStreamingSql(rebuild))
     assertFramesBagEqual(spark.table("local_gap_p"), spark.sql("SELECT 2 AS id"))
     spark.catalog.tableExists("local_gap_c") shouldBe false
+  }
+
+  it("replays a local reset without requiring a surviving co-parent's storage") {
+    createDeltaSource("local_shared_src", "id INT")
+    insertRows("local_shared_src", "(1)")
+    Seq("local_shared_p", "local_shared_q").foreach { name =>
+      process(createStreamingSql(s"CREATE STREAMING TABLE $name AS SELECT id FROM STREAM local_shared_src")).stop()
+    }
+    process(
+      createStreamingSql(
+        "CREATE STREAMING TABLE local_shared_c AS SELECT id FROM STREAM local_shared_p " +
+          "UNION ALL SELECT id FROM STREAM local_shared_q"
+      )
+    )
+    val rebuild = "CREATE STREAMING TABLE local_shared_p OPTIONS ('onQueryChange'='rebuild') " +
+      "AS SELECT id + 1 AS id FROM STREAM local_shared_src"
+    val failure = new IllegalStateException("before shared child DROP")
+    StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => throw failure)
+    try intercept[IllegalStateException](spark.sql(rebuild).collect()) shouldBe failure
+    finally StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())
+    def coParent = StreamingTableMetadata.resolveDeltaTarget(spark, Seq("local_shared_q"), requireTableIdMarker = true)
+    val original = coParent
+    val q        = new Path(original.dataPath)
+    val fs       = q.getFileSystem(spark.sessionState.newHadoopConf())
+    val saved    = new Path(q.getParent, q.getName + "_saved")
+    fs.rename(q, saved) shouldBe true
+    process(createStreamingSql(rebuild))
+    spark.catalog.tableExists("local_shared_c") shouldBe false
+    fs.exists(q) shouldBe false
+    fs.rename(saved, q) shouldBe true
+    coParent shouldBe original
+    assertFramesBagEqual(spark.table("local_shared_q"), spark.sql("SELECT 1 AS id"))
+    assertFramesBagEqual(spark.table("local_shared_p"), spark.sql("SELECT 2 AS id"))
   }
 
   it("keeps local missing DROP IF EXISTS a no-op with a residual dependency row") {

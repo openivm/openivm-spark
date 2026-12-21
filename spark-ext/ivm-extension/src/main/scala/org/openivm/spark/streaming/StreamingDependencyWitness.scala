@@ -653,13 +653,12 @@ private[spark] object StreamingDependencyWitness {
       streamingChildren: Seq[StreamingDependencyTarget],
       materializedChildren: Seq[StreamingTableCascadeTarget]
   ): Unit = {
+    val children = streamingChildren.map(fromRecord) ++ materializedChildren
     if (configured(spark) && absent(spark, parent.dataPath)) {
       requireRetired(spark, parent)
-      if (streamingChildren.nonEmpty || materializedChildren.nonEmpty)
-        StreamingTableErrors.invalid(s"Unexpected live children of retired '${parent.identity}'")
+      children.foreach(requireRetired(spark, _))
       return
     }
-    val children                                       = streamingChildren.map(fromRecord) ++ materializedChildren
     def marker(c: StreamingTableCascadeTarget): String = child(c.identity, c.tableId, c.deltaTableId)
     verifyMarkers(
       spark,
@@ -699,7 +698,8 @@ private[spark] object StreamingDependencyWitness {
           StreamingTableErrors.invalid(s"Unverified live streaming descendant '${target.identity}'")
       }
     }
-    val liveEdges = live.flatMap(target => target.dependencySources.map(target -> _))
+    val liveEdges     = live.flatMap(target => target.dependencySources.map(target -> _))
+    val liveParentIds = liveEdges.iterator.map(_._2.parentIdentity).toSet
     val parents = allEdges.map(_._2).groupBy(_.parentIdentity).map { case (identity, edges) =>
       val distinct = edges.map(s => (s.parentPath, s.parentDeltaTableId, s.parentTableId)).distinct
       if (distinct.size != 1)
@@ -726,14 +726,25 @@ private[spark] object StreamingDependencyWitness {
         knownTargets.get(identity).map(target => (target.dataPath, target.deltaTableId, target.tableId))
       }
       expected.foreach { case (path, deltaId, tableId) =>
+        val matchesGeneration = source.parentDeltaTableId == deltaId || knownTargets.get(identity).exists { target =>
+          // A completed local MV no longer has a row from which to recover its original managed Delta ID.
+          target.kind == "materialized" && !configured(spark) &&
+          !allEdges.exists { case (child, edge) =>
+            edge.parentIdentity == identity && child.kind != "materialized"
+          } &&
+          ((completed.contains(identity) && !liveParentIds.contains(identity)) ||
+            StreamingTableManager.matchesReplacedParent(spark, target, source.parentDeltaTableId))
+        }
         if (
-          source.parentPath != path || source.parentDeltaTableId != deltaId ||
+          source.parentPath != path || !matchesGeneration ||
           (tableId.nonEmpty && source.parentTableId != tableId)
         )
           StreamingTableErrors.invalid(s"Reset journal has a stale parent generation for '$identity'")
       }
     }
-    val parentIds = parents.keySet ++ live.map(_.identity) + intent.targetIdentity
+    // Surviving co-parents are not reset targets. Only a live synchronized edge still needs their proof.
+    val requiredParents = if (configured(spark)) liveParentIds else liveParentIds.intersect(knownTargets.keySet)
+    val parentIds       = requiredParents ++ live.map(_.identity) + intent.targetIdentity
     parentIds.foreach { identity =>
       val (path, deltaId) = if (identity == intent.targetIdentity) {
         (intent.targetPath, intent.oldDeltaTableId)

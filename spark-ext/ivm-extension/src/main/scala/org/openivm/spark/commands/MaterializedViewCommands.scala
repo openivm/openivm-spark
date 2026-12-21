@@ -4519,7 +4519,16 @@ case class CreateMaterializedViewCommand(
 
     val nonce = if (StreamingDependencyWitness.configured(spark)) Some(UUID.randomUUID().toString) else None
     val createBinding =
-      s"${metaName(name)}\n$originalQueryText\n${meta.properties.get(StreamingDependencyWitness.SourcesKey)}"
+      if (nonce.isEmpty) ""
+      else
+        Seq(
+          metaName(name),
+          originalQueryText,
+          MvCatalog.mvIdentity(meta),
+          meta.properties(StreamingDependencyWitness.SourcesKey)
+        )
+          .map(value => s"${value.length}:$value")
+          .mkString
     val requiredDataTableProps =
       FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
         (if (sourceRules.nonEmpty) Map("delta.enableChangeDataFeed" -> "true") else Map.empty[String, String]) ++
