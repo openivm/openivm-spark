@@ -324,10 +324,12 @@ Before CTAS, intercept CREATE captures the staging cut for each tracked source:
 MvMetadata.changeWatermarkProperties(propagation.currentWatermarks(spark, tracked)) ++ pinnedWatermarks
 ```
 
-`ChangeWatermark.TxnTs` encodes epoch milliseconds as `t:<millis>`. `MvMetadata.changeWatermarks`
-distinguishes these instants from legacy wall clocks. The latter still work for collection in the
-original driver zone, but neither reading them in another zone nor retrying CREATE can promote
-them to pruning evidence.
+`ChangeWatermark.TxnTs` encodes the initial cut as `t:<millis>`. When publishing the catalog
+entry, the engine binds the cut to the committed Delta target as `t:<millis>@<targetId>`.
+CREATE and replacement reject user-supplied watermark and recovery keys. Previously stored
+bare `t:` values or values bound to a different target cannot skip or retire stages.
+Legacy wall clocks still work for collection in the original driver zone, but neither reading
+them in another zone nor retrying CREATE can promote them to pruning evidence.
 
 `currentWatermarks` scans each source staging DB and records the maximum staging timestamp already present:
 

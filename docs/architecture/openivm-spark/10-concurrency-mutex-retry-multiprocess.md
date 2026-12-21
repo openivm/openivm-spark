@@ -557,11 +557,17 @@ In intercept mode with the RocksDB catalog, `postRefreshCleanup` orders the work
 1. Commit the target version and input staging receipts in one MV shard batch (`MvCatalog.finalizeIntercept`).
 1. List dependents and prune staging rows covered by their receipts or tagged initial instants.
 
-An incremental intercept CREATE publishes its RocksDB reverse dependencies before CTAS. Both
-write and runtime-empty refreshes check those edges after selecting deletion candidates. If
-a reader is absent from the catalog snapshot, its source stages survive for CREATE recovery.
-An abandoned edge can delay reclamation. The Delta catalog has no such early edges and does
-not use initial instants to retire stages.
+A fresh incremental intercept CREATE records a load ID in Delta and prepares RocksDB reverse
+edges before CTAS. Each edge identifies the load, query, sources and saved cuts. Both write and
+runtime-empty refreshes check for unpublished readers after selecting deletion candidates.
+A retry checks every original edge **before** preparation. If a restore predates those edges,
+or an older load lacks this proof, CREATE refuses to adopt the rows. Recreating an edge cannot
+recover a stage already pruned. The Delta catalog has no such proof and uses only receipts for
+pruning.
+
+Rollback removes only this attempt's edges after the load path is gone and only for sources
+not used by a surviving registration. Replacement builds at fresh paths and publishes its
+dependencies at the swap. Uncertain cleanup can still delay reclamation.
 The target Delta commit and the RocksDB batch are still separate.
 
 ### Window A: crash after execute, before `MvCatalog.advance`

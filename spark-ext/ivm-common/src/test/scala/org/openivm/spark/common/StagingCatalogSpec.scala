@@ -215,11 +215,15 @@ class StagingCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers
       val parent = "default.orders_prune_parent"
       val child  = TableIdentifier("mv_pending_child", Some("default"))
       val stage  = delta(parent, StagingDelta.OpTypes.MvViewDelta, s"$warehouseDir/stg/orders/child", 4000L)
-      MvCatalog.prepareCreateAsync(spark, child, Seq(parent)).await()
+      MvCatalog.prepareCreateAsync(spark, child, Seq(parent), "live").await()
+      MvCatalog.discardPreparation(spark, child, Seq(parent), "other")
       StagingCatalog.record(spark, stage)
       StagingCatalog.pruneAfterRefresh(spark, parent, Seq.empty, pruneOwnDelta = true)
       StagingCatalog.collectFor(spark, child.unquotedString, Seq(parent)) shouldBe Seq(stage)
       StagingCatalog.pendingGarbage(spark) should not contain stage.stagingPath
+      MvCatalog.discardPreparation(spark, child, Seq(parent), "live")
+      StagingCatalog.pruneAfterRefresh(spark, parent, Seq.empty, pruneOwnDelta = true)
+      StagingCatalog.pendingGarbage(spark) should contain(stage.stagingPath)
     }
 
     it("prunes only through the tagged CREATE instant across JVM time zones and preserves legacy text on rewrite") {
@@ -252,9 +256,13 @@ class StagingCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers
           "",
           warehouseDir,
           baseline,
-          encoded
+          MvMetadata.committedWatermarks(encoded, "original")
         )
         metadata.sourceWatermarks(baseTable) shouldBe baseline
+        val copied = metadata.copy(properties = metadata.properties.updated(MvMetadata.TargetDeltaTableIdKey, "other"))
+        copied.changeWatermarks shouldBe empty
+        StagingCatalog.pruneAfterRefresh(spark, slowMv, Seq(copied), pruneOwnDelta = false)
+        StagingCatalog.referencedStagingPaths(spark) should contain(covered.stagingPath)
         val old = metadata.copy(properties = legacy)
         MvMetadata.changeWatermarkProperties(old.changeWatermarks) shouldBe legacy
         MvMetadata.watermarkProperties(old.sourceWatermarks) shouldBe legacy

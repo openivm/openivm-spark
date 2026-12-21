@@ -108,8 +108,12 @@ class InterceptLifecycleWitnessReproSpec extends IvmParitySpecBase("intercept-li
   }
 
   private def seedCommittedLoad(reader: String, pending: TableIdentifier, watermarks: Map[String, String]): Unit = {
+    val meta  = MvCatalog.lookup(spark, TableIdentifier(reader)).get
+    val saved = watermarks.updated(MvCommandHelper.InterceptLoadKey, java.util.UUID.randomUUID().toString)
+    val proof = MvCommandHelper.interceptLoadProof(meta.querySql, meta.sourceTables, saved)
+    MvCatalog.prepareCreateAsync(spark, pending, meta.sourceTables, proof).await()
     val location = MvCommandHelper.mvLocation(spark, pending)
-    val props    = MvCommandHelper.createRecoveryTableProperties(watermarks).mkString(", ")
+    val props    = MvCommandHelper.createRecoveryTableProperties(saved).mkString(", ")
     spark
       .sql(
         s"CREATE TABLE delta.`$location` USING DELTA TBLPROPERTIES ($props) " +
@@ -130,6 +134,91 @@ class InterceptLifecycleWitnessReproSpec extends IvmParitySpecBase("intercept-li
     refreshMv(view)
     mvDataVersion(view) shouldBe version
     assertMvCorrect(view, query)
+  }
+
+  it("rejects reserved watermark properties before a fresh CREATE or a redefinition writes data") {
+    val source = "default.ilw_reserved"
+    val view   = "ilw_reserved_mv"
+    val query  = s"SELECT id FROM $source"
+    sql(s"CREATE TABLE $source (id INT) USING DELTA")
+    def reject(prefix: String, key: String): Unit = {
+      val ddl = s"$prefix MATERIALIZED VIEW $view TBLPROPERTIES ('$key'='t:4102444800000') AS $query"
+      intercept[IllegalArgumentException](sql(ddl).collect()).getMessage should include("Reserved CREATE watermark")
+    }
+    reject("CREATE", s"_ivm_watermark:$source")
+    exists(MvCommandHelper.mvLocation(spark, TableIdentifier(view))) shouldBe false
+    MvCatalog.lookup(spark, TableIdentifier(view)) shouldBe empty
+    sql(s"CREATE MATERIALIZED VIEW $view AS $query")
+    val before = MvCatalog.lookup(spark, TableIdentifier(view))
+    reject("CREATE OR REPLACE", s"_IVM_WATERMARK:$source")
+    reject("CREATE OR REPLACE", "_ivm_create_watermarks_v1")
+    reject("CREATE OR REPLACE", MvCommandHelper.InterceptLoadKey)
+    MvCatalog.lookup(spark, TableIdentifier(view)) shouldBe before
+  }
+
+  it("never treats a pre-upgrade user t: property as a receipt or a collection cut") {
+    val source = "default.ilw_untrusted"
+    val query  = s"SELECT id FROM $source"
+    val fast   = "ilw_untrusted_fast"
+    val slow   = TableIdentifier("ilw_untrusted_slow")
+    sql(s"CREATE TABLE $source (id INT) USING DELTA")
+    sql(s"CREATE MATERIALIZED VIEW $fast AS $query")
+    sql(s"CREATE MATERIALIZED VIEW ${slow.table} AS $query")
+    val meta = MvCatalog.lookup(spark, slow).get
+    val key  = MvMetadata.WatermarkKeyPrefix + source
+    MvCatalog.updateProperties(spark, slow, meta.properties.updated(key, "t:4102444800000"))
+    sql(s"INSERT INTO $source VALUES (2)")
+    val stage = StagingCatalog.collectFor(spark, fast, Seq(source)).head
+    refreshMv(fast)
+    StagingCatalog.referencedStagingPaths(spark) should contain(stage.stagingPath)
+    MvCatalog.lookup(spark, slow).get.sourceWatermarks shouldBe empty
+    refreshMv(slow.table)
+    assertQuietReplay(slow.table, query)
+    StagingCatalog.referencedStagingPaths(spark) should not contain stage.stagingPath
+  }
+
+  Seq(false, true).foreach { replacing =>
+    it(s"retires stages after a rolled-back NOT NULL load, preserving live dependencies (replace=$replacing)") {
+      val source = s"default.ilw_abort_${replacing}"
+      val old    = s"default.ilw_original_${replacing}"
+      val fast   = s"ilw_abort_fast_${replacing}"
+      val failed = s"ilw_aborted_${replacing}"
+      val query  = s"SELECT id FROM $source"
+      sql(s"CREATE TABLE $source (id INT) USING DELTA")
+      sql(s"INSERT INTO $source VALUES (NULL)")
+      sql(s"CREATE MATERIALIZED VIEW $fast AS $query")
+      if (replacing) {
+        sql(s"CREATE TABLE $old (id INT) USING DELTA")
+        sql(s"CREATE MATERIALIZED VIEW $failed AS SELECT id FROM $old")
+      }
+      val prefix  = if (replacing) "CREATE OR REPLACE" else "CREATE"
+      val props   = """TBLPROPERTIES ('openivm.contract.notNullColumns'='["id"]')"""
+      val failure = intercept[Exception](sql(s"$prefix MATERIALIZED VIEW $failed $props AS $query").collect())
+      Iterator
+        .iterate[Throwable](failure)(_.getCause)
+        .takeWhile(_ != null)
+        .map(_.getMessage)
+        .mkString(" ")
+        .toLowerCase(java.util.Locale.ROOT) should include("not null")
+      if (replacing) {
+        sql(s"INSERT INTO $old VALUES (3)")
+        refreshMv(failed)
+        assertQuietReplay(failed, s"SELECT id FROM $old")
+      } else spark.catalog.tableExists(failed) shouldBe false
+      sql(s"INSERT INTO $source VALUES (2)")
+      val stage = StagingCatalog.collectFor(spark, fast, Seq(source)).head
+      refreshMv(fast)
+      assertMvCorrect(fast, query)
+      StagingCatalog.referencedStagingPaths(spark) should not contain stage.stagingPath
+      if (replacing) {
+        sql(s"CREATE OR REPLACE MATERIALIZED VIEW $failed AS $query")
+        MvCatalog.viewsForSource(spark, old).map(_.name.table) should not contain failed
+        MvCatalog.viewsForSource(spark, source).map(_.name.table) should contain(failed)
+        sql(s"INSERT INTO $source VALUES (4)")
+        refreshMv(failed)
+        assertQuietReplay(failed, query)
+      }
+    }
   }
 
   Seq("write", "empty").foreach { path =>
@@ -193,9 +282,16 @@ class InterceptLifecycleWitnessReproSpec extends IvmParitySpecBase("intercept-li
     sql(s"CREATE TABLE $source (id INT) USING DELTA")
     sql(s"INSERT INTO $source VALUES (1)")
     sql(s"CREATE MATERIALIZED VIEW $fast AS $query")
-    MvCatalog.prepareCreateAsync(spark, pending, Seq(source)).await()
     seedCommittedLoad(fast, pending, Map.empty)
     MvCatalog.list(spark).map(_.name) should not contain pending
+
+    val path = MvCommandHelper.mvLocation(spark, pending)
+    val key  = MvMetadata.WatermarkKeyPrefix + source
+    sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('$key'='t:4102444800000')")
+    intercept[IllegalStateException](
+      sql(s"CREATE MATERIALIZED VIEW ${pending.unquotedString} AS $query").collect()
+    ).getMessage should include("unprotected intercept")
+    sql(s"ALTER TABLE delta.`$path` UNSET TBLPROPERTIES ('$key')")
 
     sql(s"INSERT INTO $source VALUES (2)")
     val insert = StagingCatalog.collectFor(spark, fast, Seq(source)).head

@@ -2356,6 +2356,18 @@ private[commands] object MvCommandHelper {
       s"LOCATION '${location.replace("'", "\\'")}'"
 
   val CreateRecoveryWatermarksMarker: String = "_ivm_create_watermarks_v1"
+  val InterceptLoadKey: String               = "_ivm_create_intercept_load_v1"
+
+  /** The Delta marker alone cannot prove that this load's reverse edges survived a state restore. */
+  def interceptLoadProof(query: String, sources: Seq[String], properties: Map[String, String]): String = {
+    val cuts = properties.toSeq.filter(_._1.startsWith(MvMetadata.WatermarkKeyPrefix)).sortBy(_._1)
+    val fields = Array(
+      Array(properties(InterceptLoadKey), query),
+      sources.sorted.toArray,
+      cuts.flatMap { case (key, value) => Seq(key, value) }.toArray
+    )
+    RewriteLineage.sha256Utf8(MvDependencyMapJson.writeValueAsString(fields))
+  }
 
   def renderTableProperties(properties: Map[String, String]): Seq[String] = {
     def quoted(value: String): String = s"'${value.replace("'", "''")}'"
@@ -2379,6 +2391,7 @@ private[commands] object MvCommandHelper {
       properties.get(CreateRecoveryWatermarksMarker) match {
         case Some(value) if value.equalsIgnoreCase("true") =>
           val stateKeys = Set(
+            InterceptLoadKey,
             CdfCreateSnapshots.Property,
             ClockedCdf.Property,
             WindowPartitionKeys.SettingsKey,
@@ -3471,13 +3484,23 @@ case class CreateMaterializedViewCommand(
     statementHash: String = ""
 ) extends LeafRunnableCommand {
 
-  override def run(spark: SparkSession): Seq[Row] =
+  override def run(spark: SparkSession): Seq[Row] = {
+    require(
+      !properties.keys.exists { key =>
+        val normalized = key.toLowerCase(java.util.Locale.ROOT)
+        normalized.startsWith(MvMetadata.WatermarkKeyPrefix) ||
+        normalized == MvCommandHelper.CreateRecoveryWatermarksMarker ||
+        normalized == MvCommandHelper.InterceptLoadKey
+      },
+      "Reserved CREATE watermark property"
+    )
     if (orReplace) MaterializedViewReplacement.run(spark, this)
     else
       DeltaInputPlan.withApproval(spark, statementHash, DeltaInputPlan.mvKey(spark, name)) { approval =>
         if (sourceOptions.nonEmpty) DeltaInputPlan.requireApproval(spark, approval)
         runStatement(spark, approval)
       }
+  }
 
   private def createSourceLockKeys(spark: SparkSession, plan: LogicalPlan, sources: Seq[String]): Set[String] = {
     val paths = MvCommandHelper.deltaPathLockKeys(spark, plan)
@@ -4339,12 +4362,14 @@ case class CreateMaterializedViewCommand(
     // absorbed via the CTAS).  Encoded opaquely so the same property key
     // round-trips both `intercept`-mode timestamps and `cdf`-mode versions.
     var cdfCreateSnapshots = Option.empty[CdfCreateSnapshots.Captured]
+    val protectBeforeLoad  = propagation.requiresDmlInterception && !forceFull && qualNames.nonEmpty
+    val recoveredLoad      = recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent))
     val watermarkProps = profile.timeStep("create_capture_watermarks", s"sources=${qualNames.size}") {
       val pinnedVersions = SparkTimeTravelSql.resolvedVersionPins(pinBinding.resolvedPins)
       val pinnedWatermarks = MvMetadata.changeWatermarkProperties(
         pinnedVersions.map { case (source, version) => source -> ChangeWatermark.DeltaVersion(version) }
       )
-      recoverCreateWatermarkProperties(spark, dataLocation, Some(name -> dataIdent)) match {
+      recoveredLoad match {
         case Some(recovered) =>
           pinnedWatermarks.foreach { case (key, expected) =>
             if (!recovered.get(key).contains(expected))
@@ -4354,6 +4379,23 @@ case class CreateMaterializedViewCommand(
                   "refusing to reuse data from an unproved snapshot"
               )
           }
+          // Check before prepareCreateAsync: re-creating a missing edge now cannot undo an earlier prune.
+          if (
+            protectBeforeLoad && !(recovered.contains(InterceptLoadKey) &&
+              MvCatalog.protectsLoad(
+                spark,
+                name,
+                qualNames,
+                interceptLoadProof(originalQueryText, qualNames, recovered)
+              ))
+          )
+            throw new IllegalStateException(s"Refusing to reuse an unprotected intercept CREATE at $dataLocation")
+          if (
+            !protectBeforeLoad && recovered.exists { case (key, value) =>
+              key.startsWith(MvMetadata.WatermarkKeyPrefix) && value.startsWith("t:")
+            }
+          )
+            throw new IllegalStateException(s"Unverified intercept watermarks at $dataLocation")
           if (propagation.mode == ChangeFeedMode.Cdf && !recovered.contains(CdfCreateSnapshots.Property))
             throw new IllegalStateException(
               s"Existing Delta path $dataLocation lacks a verified CREATE source snapshot; refusing CDF recovery"
@@ -4406,7 +4448,12 @@ case class CreateMaterializedViewCommand(
           } else {
             val tracked = qualNames.filterNot(pinnedVersions.contains)
             if (!forceFull && propagation.requiresDmlInterception) SourceChangeLedger.reconcile(spark, tracked)
-            MvMetadata.changeWatermarkProperties(propagation.currentWatermarks(spark, tracked)) ++ pinnedWatermarks
+            val load =
+              if (protectBeforeLoad) Map(InterceptLoadKey -> UUID.randomUUID().toString)
+              else Map.empty[String, String]
+            MvMetadata.changeWatermarkProperties(
+              propagation.currentWatermarks(spark, tracked)
+            ) ++ pinnedWatermarks ++ load
           }
       }
     }
@@ -4638,20 +4685,31 @@ case class CreateMaterializedViewCommand(
     var preparedMetadata  = Option.empty[MvCatalog.PreparedCreate]
     val createClockMicros = EvaluationClock.now()
     var createClock       = EvaluationClock.NotEvaluated
+    val preparationProof =
+      if (protectBeforeLoad) interceptLoadProof(originalQueryText, qualNames, watermarkProps)
+      else UUID.randomUUID().toString
+    def discardIfRolledBack(): Unit = {
+      // Artifact deletion is best effort. Never unprotect a CTAS that could still be retried.
+      val path = new Path(dataLocation)
+      if (!path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path))
+        MvCatalog.discardPreparation(spark, name, meta.sourceTables, preparationProof)
+    }
     try {
-      // A recoverable intercept CTAS must never precede its reverse edges. Other loads can overlap preparation.
-      val protectBeforeLoad = propagation.requiresDmlInterception && !forceFull
-      preparedMetadata = Some(MvCatalog.prepareCreateAsync(spark, name, meta.sourceTables))
+      def startPreparation(): Unit =
+        preparedMetadata = Some(MvCatalog.prepareCreateAsync(spark, name, meta.sourceTables, preparationProof))
       def awaitPreparation(): Unit = {
         val preparationMs = profile.timeStep(
           "create_prepare_metadata",
-          s"sources=${meta.sourceTables.size};overlapped_with_data_write=${!protectBeforeLoad}"
+          s"sources=${meta.sourceTables.size};overlapped_with_data_write=${replaced.isEmpty && !protectBeforeLoad}"
         ) {
           preparedMetadata.fold(0L)(_.await())
         }
         profile.appendStep("create_prepare_metadata_background", "", preparationMs)
       }
-      if (protectBeforeLoad) awaitPreparation()
+      if (replaced.isEmpty) {
+        startPreparation()
+        if (protectBeforeLoad) awaitPreparation()
+      }
       CommandLocalState.withDmlBypass {
         try {
           try {
@@ -4660,6 +4718,8 @@ case class CreateMaterializedViewCommand(
               s"refresh_type=${compiled.refreshTypeName};init_sql_bytes=${dataWriteSql.length}"
             ) {
               reusedDeltaPath = DeltaTable.isDeltaTable(spark, dataLocation)
+              if (protectBeforeLoad && reusedDeltaPath != recoveredLoad.isDefined)
+                throw new IllegalStateException(s"Intercept CREATE data changed before load at $dataLocation")
               if (reusedDeltaPath) {
                 val recovered = recoverCreateWatermarkProperties(spark, dataLocation).getOrElse {
                   throw new IllegalStateException(s"Existing CREATE data at $dataLocation disappeared")
@@ -4846,7 +4906,7 @@ case class CreateMaterializedViewCommand(
           }
 
           CommandConcurrencyInjection.maybePauseAfterCreateDataWrite()
-          if (!protectBeforeLoad) awaitPreparation()
+          if (replaced.isEmpty && !protectBeforeLoad) awaitPreparation()
           MvColumnContract.verify(spark, dataLocation, requiredColumns, partitionColumns)
 
           // CREATE POST: strictly after the successful CTAS retry loop and before
@@ -5004,7 +5064,13 @@ case class CreateMaterializedViewCommand(
           }
         }
 
-        if (replaced.isDefined) CommandConcurrencyInjection.maybeBeforeReplacePublication()
+        if (replaced.isDefined) {
+          // A replacement's unique path is never adopted on retry. Prepare at the swap,
+          // retaining the same first-shard legacy dependency discovery as a fresh CREATE.
+          CommandConcurrencyInjection.maybeBeforeReplacePublication()
+          startPreparation()
+          awaitPreparation()
+        }
         profile.timeStep("create_mv_publish_metadata", s"sources=${meta.sourceTables.size}") {
           // Publish complete metadata only after CTAS (and the optional HAVING
           // view) succeeded. A failed catalog write is safely retryable because
@@ -5026,11 +5092,12 @@ case class CreateMaterializedViewCommand(
                 initial.commit(dataLocation, version)
               }
             }
+            val committed = meta.properties ++ MvMetadata.committedWatermarks(watermarkProps, writtenDataTableId.get)
             MvCatalog.upsert(
               spark,
               meta.copy(
                 lastVersion = version,
-                properties = meta.properties ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
+                properties = committed ++ Map(MvMetadata.TargetDeltaTableIdKey -> writtenDataTableId.get) ++
                   rangeBaseline.map(r => RangeAggregateState.Property -> r.stamp) ++
                   initialSet
                     .filter(p => !reusedDeltaPath && p.day.stillToday)
@@ -5062,13 +5129,17 @@ case class CreateMaterializedViewCommand(
         preparedMetadata.foreach(_.awaitAfter(t))
         if (replaced.isDefined) {
           if (!publicationCommitted && !t.isInstanceOf[SimulatedReplaceCrash])
-            try MaterializedViewReplacement.rollback(spark, replaced.get, Seq(location, dataLocation).distinct)
-            catch { case NonFatal(rollbackFailure) => t.addSuppressed(rollbackFailure) }
+            try {
+              MaterializedViewReplacement.rollback(spark, replaced.get, Seq(location, dataLocation).distinct)
+              discardIfRolledBack()
+            } catch { case NonFatal(rollbackFailure) => t.addSuppressed(rollbackFailure) }
         } else if (!publicationCommitted) {
           cleanupFailedCreatePublicView(spark, name, createdPublicView)
           if (rollbackOwnedArtifactsOnFailure)
             OpenIvmStateBarrier.withMutation(spark) {
               cleanupFailedCreateArtifacts(spark, name, dataIdent, dataLocation, writtenDataTableId)
+              try discardIfRolledBack()
+              catch { case NonFatal(cleanupFailure) => t.addSuppressed(cleanupFailure) }
             }
         }
         throw t
@@ -7245,13 +7316,13 @@ case class RefreshMaterializedViewCommand(
           consumeFrozenSourceDeltas()
         }
         // The commit lookup already has the checksum. Never scan a table to report file counts.
-        val dataVersion = profile
+        val dataSnapshot = profile
           .timeObservedStepWith("finalize_data_version", "") {
             DeltaTableVersion.requireSnapshot(spark, cleanupMeta.location)
           } { snapshot =>
             snapshot.checksumOpt.fold("")(crc => s"target_files=${crc.numFiles};target_bytes=${crc.tableSizeBytes}")
           }
-          .version
+        val dataVersion = dataSnapshot.version
         if (policyChange.contains(RefreshPolicy.Full) && previous.refreshType == RefreshTypeCode.WindowPartition)
           WindowStateCatalog.retireDerivedState(spark, viewNameStr)
         runningWindowStateUpdate.foreach { update =>
@@ -7288,9 +7359,10 @@ case class RefreshMaterializedViewCommand(
             }
         )
         val replacementMeta = preparedSourceAdvance.map(_.updatedMeta(snapshotMeta, dataVersion)).orElse {
-          if (policyChange.isDefined || forcedFull || policyBaselineProperties.nonEmpty)
-            Some(snapshotMeta.copy(properties = snapshotMeta.properties ++ policyBaselineProperties))
-          else None
+          if (policyChange.isDefined || forcedFull || policyBaselineProperties.nonEmpty) {
+            val committed = MvMetadata.committedWatermarks(policyBaselineProperties, dataSnapshot.metadata.id)
+            Some(snapshotMeta.copy(properties = snapshotMeta.properties ++ committed))
+          } else None
         }
         val consumedBatches = preparedSourceAdvance
           .map(_.consumedBatches)
