@@ -27,14 +27,19 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
   private def state(mv: String)   = (meta(mv), mvDataVersion(mv), cursors(mv), receipts)
   private def lag(mv: String, peer: String, cut: Long) = CdfWatermarkCatalog.put(spark, mv, s"default.$peer", cut - 1L)
 
-  private def create(mv: String, pinned: Boolean = true, alias: String = "total"): String = {
+  private def create(
+      mv: String,
+      pinned: Boolean = true,
+      alias: String = "total",
+      aggregate: String = "SUM(amount)"
+  ): String = {
     val peer = s"${mv}_totals"
     val dim  = s"${mv}_dim"
     sql(s"CREATE TABLE $dim (id INT, label STRING) USING DELTA")
     sql(s"INSERT INTO $dim VALUES (1,'first'),(2,'second'),(3,'third')")
     sql(s"CREATE TABLE ${mv}_facts (id INT, amount DECIMAL(10,2)) USING DELTA")
     sql(s"INSERT INTO ${mv}_facts VALUES (1,2.50)")
-    sql(s"CREATE MATERIALIZED VIEW $peer AS SELECT id, SUM(amount) AS $alias FROM ${mv}_facts GROUP BY id")
+    sql(s"CREATE MATERIALIZED VIEW $peer AS SELECT id, $aggregate AS $alias FROM ${mv}_facts GROUP BY id")
     sql(s"INSERT INTO ${mv}_facts VALUES (2,5.00)")
     refreshMv(peer)
     MvProjectionSource.isProjection(spark, peer) shouldBe true
@@ -142,6 +147,19 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     assertMvCorrect(mv, query)
   }
 
+  it("accepts a generated public peer that casts its backing column") {
+    val mv    = "mpp_cast"
+    val peer  = s"${mv}_totals"
+    val query = create(mv, aggregate = "AVG(amount)")
+    spark.table(s"${peer}__ivm_data").schema("total").dataType should not be spark.table(peer).schema("total").dataType
+    val before = meta(mv)
+    val end    = maintain(mv)
+    refresh(mv, guarded = true)
+    mvDataVersion(mv) shouldBe end
+    meta(mv) shouldBe before.copy(lastVersion = end)
+    assertMvCorrect(mv, query)
+  }
+
   it("rejects a filtered substitute that exists before an unpinned refresh") {
     val mv   = "mpp_unpinned_filter"
     val peer = s"${mv}_totals"
@@ -155,7 +173,7 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
   }
 
   // The substitute exists before the first refresh and still marks itself as a projection.
-  Seq("filter", "expression", "mapping", "dropped", "unmarked", "table").foreach { change =>
+  Seq("filter", "expression", "mapping", "dropped", "nested", "layered", "unmarked", "table").foreach { change =>
     it(s"rejects a $change substitute over the backing log before and after a retry") {
       val mv      = s"mpp_$change"
       val peer    = s"${mv}_totals"
@@ -169,6 +187,13 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
         case "expression" => sql(s"ALTER VIEW $peer AS SELECT id, CAST(total + 1 AS $total) AS total FROM $backing")
         case "mapping"    => sql(s"ALTER VIEW $peer AS SELECT id, CAST(id AS $total) AS total FROM $backing")
         case "dropped"    => sql(s"ALTER VIEW $peer AS SELECT id FROM $backing")
+        case "nested" =>
+          sql(s"ALTER VIEW $peer AS SELECT id, CAST(CAST(total AS INT) AS $total) AS total FROM $backing")
+        case "layered" =>
+          sql(
+            s"ALTER VIEW $peer AS SELECT id, CAST(narrowed AS $total) AS total " +
+              s"FROM (SELECT id, CAST(total AS INT) AS narrowed FROM $backing)"
+          )
         case "unmarked" =>
           sql(s"ALTER VIEW $peer UNSET TBLPROPERTIES ('${MvProjectionSource.CatalogProperty}')")
         case "table" =>

@@ -56,18 +56,27 @@ private[commands] object PublicProjectionLayout {
     origins(child).exists { origin =>
       child.output.zip(fields).zip(columns).forall { case ((attribute, field), (name, dataType)) =>
         field.name.equalsIgnoreCase(name) && field.dataType == dataType && attribute.dataType == dataType &&
-        origin.get(attribute.exprId).exists(_.equalsIgnoreCase(names.physical(field.name)))
+        origin.get(attribute.exprId).exists { lineage =>
+          lineage.column.equalsIgnoreCase(names.physical(field.name)) && lineage.conversions <= 1
+        }
       }
     }
   }
 
-  /** The backing column each output copies or casts. Anything else, such as a filter, a limit, a computed
-    * expression or a second relation, leaves the plan without an origin.
+  /** The backing column an output derives from and how many times its type changed on the way. CREATE copies
+    * the physical column or casts it once to the public type, so a second type change, even one that restores
+    * the public type, rewrites values. Casts that keep the type, such as the ones Spark adds when it applies a
+    * view's stored schema, do not count.
     */
-  private def origins(plan: LogicalPlan): Option[Map[ExprId, String]] = plan match {
+  private final case class Lineage(column: String, conversions: Int)
+
+  /** The lineage of every output. Anything else, such as a filter, a limit, a computed expression or a second
+    * relation, leaves the plan without one.
+    */
+  private def origins(plan: LogicalPlan): Option[Map[ExprId, Lineage]] = plan match {
     case alias: SubqueryAlias => origins(alias.child)
     case relation @ (_: LogicalRelation | _: DataSourceV2Relation) =>
-      Some(relation.output.map(a => a.exprId -> a.name).toMap)
+      Some(relation.output.map(a => a.exprId -> Lineage(a.name, 0)).toMap)
     case project: Project =>
       origins(project.child).flatMap { inner =>
         val named = project.projectList.map(e => origin(e, inner).map(e.exprId -> _))
@@ -76,11 +85,17 @@ private[commands] object PublicProjectionLayout {
     case _ => None
   }
 
-  private def origin(expression: Expression, inner: Map[ExprId, String]): Option[String] = expression match {
+  private def origin(expression: Expression, inner: Map[ExprId, Lineage]): Option[Lineage] = expression match {
     case alias: Alias                  => origin(alias.child, inner)
     case attribute: AttributeReference => inner.get(attribute.exprId)
-    case cast: Cast                    => origin(cast.child, inner)
-    case cast: UpCast                  => origin(cast.child, inner)
+    case cast: Cast                    => converted(cast.child, cast.dataType, inner)
+    case cast: UpCast                  => converted(cast.child, cast.dataType, inner)
     case _                             => None
   }
+
+  private def converted(child: Expression, target: DataType, inner: Map[ExprId, Lineage]): Option[Lineage] =
+    origin(child, inner).map { lineage =>
+      if (child.dataType.catalogString == target.catalogString) lineage
+      else lineage.copy(conversions = lineage.conversions + 1)
+    }
 }
