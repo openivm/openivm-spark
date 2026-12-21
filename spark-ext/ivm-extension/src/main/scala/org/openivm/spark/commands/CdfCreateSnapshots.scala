@@ -2,9 +2,9 @@ package org.openivm.spark.commands
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.{DataFrame, SparkSession}
-import org.apache.spark.sql.catalyst.expressions.{Alias, SubqueryExpression}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, View, Window}
-import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Cast, SubqueryExpression}
+import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project, SubqueryAlias, View, Window}
+import org.apache.spark.sql.delta.{DeltaLog, DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.files.{TahoeFileIndex, TahoeLogFileIndex}
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.types.StructType
@@ -517,6 +517,71 @@ private[spark] object CdfCreateSnapshots {
           }
       }
     }.toMap
+  }
+
+  /** Reading CDF by path bypasses the named relation. Only a whole scan or the public projection
+    * reapplied by MvProjectionSource can supply that feed. A view marker alone does not prove its body.
+    */
+  def verifyProjectionFeed(name: String, rows: DataFrame, end: Snapshot, upstream: => Option[MvMetadata]): Unit = {
+    val plan  = rows.queryExecution.analyzed
+    val view  = MvProjectionSource.projection(plan)
+    val names = MvProjectionSource.outputNames(plan)
+    def unalias(node: LogicalPlan): LogicalPlan = node match {
+      case alias: SubqueryAlias => unalias(alias.child)
+      case other                => other
+    }
+    def forwards(p: Project): Boolean = {
+      val backing = unalias(p.child).isInstanceOf[LogicalRelation]
+      p.projectList.forall { column =>
+        val value = column match {
+          case a: Alias => a.child
+          case other    => other
+        }
+        val input = value match {
+          case c: Cast if c.child.dataType == c.dataType => c.child
+          case c: Cast if backing =>
+            val zone = rows.sparkSession.sessionState.conf.sessionLocalTimeZone
+            if (c.semanticEquals(Cast(c.child, column.dataType, Some(zone)))) c.child else c
+          case other => other
+        }
+        val expected = if (backing) names.physical(column.name) else column.name
+        input match {
+          case a: Attribute => a.name.equalsIgnoreCase(expected) && p.child.outputSet.contains(a)
+          case _            => false
+        }
+      }
+    }
+    def scan(node: LogicalPlan): Option[TahoeLogFileIndex] = unalias(node) match {
+      case p: Project if view.nonEmpty && forwards(p) => scan(p.child)
+      case leaf: LogicalRelation if !leaf.isStreaming =>
+        leaf match {
+          case DeltaTable(index: TahoeLogFileIndex)
+              if index.partitionFilters.isEmpty && index.versionToUse.isEmpty &&
+                path(index.path.toString) == path(index.deltaLog.dataPath.toString) =>
+            Some(index)
+          case _ => None
+        }
+      case _ => None
+    }
+    val certified = view.forall { _ =>
+      upstream.exists(m =>
+        m.usesBackingDataTable &&
+          m.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(end.metadata.id) &&
+          PublicOutputNames.of(m.properties) == names
+      )
+    }
+    val index = scan(view.fold(plan)(_.child))
+    require(
+      certified && index.nonEmpty,
+      s"CDF source '$name' must be a whole Delta relation or a verified public MV projection"
+    )
+    require(
+      index.exists(i =>
+        path(i.deltaLog.dataPath.toString) == path(end.deltaLog.dataPath.toString) &&
+          i.metadata.id == end.metadata.id
+      ),
+      s"CDF input '$name' changed physical identity after collection"
+    )
   }
 
   /** Refuses when a name collected at `snapshots` no longer resolves to the same physical Delta table. */

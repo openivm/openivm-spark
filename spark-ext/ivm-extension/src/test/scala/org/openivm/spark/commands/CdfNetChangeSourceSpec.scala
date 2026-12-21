@@ -51,9 +51,12 @@ class CdfNetChangeSourceSpec extends AnyFunSpec with Matchers {
       // The catalog entry of a public MV has no location: the lookup this replaces failed here.
       spark.sessionState.catalog.getTableMetadata(TableIdentifier(projection)).storage.locationUri shouldBe None
 
-      def source(name: String) = CdfNetChangeMemo.source(spark, name, spark.table(name).schema)
-      val projectedSource      = source(projection).get
-      val backingSource        = source(backing).get
+      def source(name: String) = {
+        val rows = spark.table(name)
+        CdfNetChangeMemo.source(rows, rows.schema)
+      }
+      val projectedSource = source(projection).get
+      val backingSource   = source(backing).get
       projectedSource.tableId shouldBe log.update().metadata.id
       projectedSource.path shouldBe backingSource.path
       source(s"spark_catalog.default.$projection") shouldBe Some(projectedSource)

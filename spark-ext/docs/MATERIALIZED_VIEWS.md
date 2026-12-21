@@ -16,6 +16,13 @@ does not conflict. `EXPLAIN CREATE` and `SHOW REFRESH SQL` check the same
 rule. An explicit `REFRESH POLICY FULL` uses the defining query, but switching
 to a policy that needs the native plan requires distinct source names.
 
+A projection refresh reads a collected CDF range only through a whole Delta
+table or an OpenIVM public projection of its backing columns. Replacing a
+source table with a filtered view over the same log is not equivalent, even
+if its schema and table ID match. Refresh refuses before writing or consuming
+the range, including when the changes cancel. Restore the original binding
+and retry, or recreate the materialized view for the new definition.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its
