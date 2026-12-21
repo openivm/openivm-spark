@@ -37,7 +37,8 @@ private[commands] object DeltaInputRefresh {
       intervals: Seq[CdfChangeBatch],
       outcome: String,
       reason: Option[String],
-      republish: Boolean = false
+      republish: Boolean = false,
+      exactText: Boolean = false
   )
 
   private def transaction(intent: String): String = "openivm.inputs." + RewriteLineage.sha256Utf8(intent)
@@ -128,7 +129,8 @@ private[commands] object DeltaInputRefresh {
   private def before(meta: MvMetadata): String =
     RewriteLineage.sha256Utf8(meta.properties(Property) + "\n" + meta.properties(ClockedCdf.Property))
 
-  def publishInterceptCascade(spark: SparkSession, previous: MvMetadata, next: MvMetadata): Unit = {
+  def publishInterceptCascade(spark: SparkSession, previous: MvMetadata, result: Result): Unit = {
+    val next = result.meta
     import MvCommandHelper.qualifiedSourceKey
     val target = qualifiedSourceKey(spark, metaName(next.name))
     val consumers = MvCatalog
@@ -152,7 +154,7 @@ private[commands] object DeltaInputRefresh {
         if (changes.accepted.isEmpty) None
         else {
           val rows = MvProjectionSource.project(
-            changes.read(spark),
+            changes.read(spark, byteExact = result.exactText),
             spark.table(source).schema,
             Seq("_change_type"),
             MvProjectionSource.outputNames(spark, source)
@@ -279,6 +281,16 @@ private[commands] object DeltaInputRefresh {
         ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, meta.lastVersion)
       }
     val base = snapshot.version
+    val exact =
+      if (
+        (lag.nonEmpty || base != meta.lastVersion || pinned.versions != positions || consumed != positions) &&
+        DeltaInputs.exactCdf(meta) && ExactTextCdf.applies(meta, query)
+      ) {
+        require(committed.versions == positions, "Delta input cursor differs from the committed cut")
+        val cut = new ExactTextCdf.Cut(meta, pinned)
+        cut.verify(spark, query, meta.lastVersion, positions(cut.source.name))
+        Some(cut)
+      } else None
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
       RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
     lazy val checkWinner: Option[CdfCreateSnapshots.Captured => Unit] =
@@ -327,6 +339,7 @@ private[commands] object DeltaInputRefresh {
         // Only its own transaction wrote the target, so the target must match that cut.
         val preparedExact = DeltaInputs.unmarkedExact(encoded, winner)
         val restored      = validate(encoded, preparedExact)()
+        exact.foreach(c => c.verify(spark, query, base, restored.versions(c.source.name)))
         if (preparedExact && program.proofQuery.isEmpty) {
           requireStrictReads()
           ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), preparedAt, restored, snapshot, base)
@@ -350,7 +363,7 @@ private[commands] object DeltaInputRefresh {
           clock,
           if (reason == Reset) Repair else "incremental_executed",
           Some(reason)
-        )
+        ).copy(exactText = exact.nonEmpty)
       }
     } else {
       require(
@@ -389,7 +402,8 @@ private[commands] object DeltaInputRefresh {
             committed,
             Nil,
             if (reason == Reset) Repair else "incremental_executed",
-            Some(reason)
+            Some(reason),
+            exactText = exact.nonEmpty
           )
         }
       }
@@ -422,7 +436,8 @@ private[commands] object DeltaInputRefresh {
         winner,
         checkWinner,
         legacyExact,
-        byteExactOwnerProbes = program.plan.byteExactOwnerProbes
+        byteExactOwnerProbes = program.plan.byteExactOwnerProbes,
+        exactText = exact.nonEmpty
       )
     }
     if (deferredRepair.nonEmpty) CdfWatermarkCatalog.putAll(spark, view, deferredRepair)
@@ -459,7 +474,7 @@ private[commands] object DeltaInputRefresh {
       }
     cut.pinned.verify(spark)
     scope.verifyRoots(spark)
-    instruction match {
+    val completed = instruction match {
       case ClockedCdf.RangeUpdate(_, prepared) =>
         prepared.discard()
         throw new IllegalStateException("Range groups cannot consume a Delta subscription directly")
@@ -505,5 +520,7 @@ private[commands] object DeltaInputRefresh {
           else "incremental_executed" -> Some(update.step)
         result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason)
     }
+    exact.foreach(c => c.remember(completed.meta.lastVersion, c.source.version))
+    completed.copy(exactText = exact.nonEmpty)
   }
 }

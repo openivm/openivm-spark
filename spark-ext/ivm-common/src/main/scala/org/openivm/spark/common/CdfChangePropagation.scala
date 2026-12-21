@@ -165,7 +165,8 @@ final class CdfChangePropagation extends ChangePropagation {
       sourceSchema: StructType,
       batches: Seq[ChangeBatch],
       resolved: Option[DataFrame] = None,
-      cdfEnd: Option[Snapshot] = None
+      cdfEnd: Option[Snapshot] = None,
+      exactRows: Option[DataFrame] = None
   ): (String, Option[CdfChangePropagation.RegisteredDeltaView]) = {
     import CdfChangePropagation.RegisteredDeltaView
 
@@ -178,12 +179,14 @@ final class CdfChangePropagation extends ChangePropagation {
       case Some(b) =>
         val from = b.startVersionExclusive + 1L
         val to   = b.endVersionInclusive
-        val raw = MvProjectionSource.read(
-          spark,
-          sourceTable,
-          Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString),
-          resolved.getOrElse(spark.table(sourceTable)),
-          cdfEnd
+        val raw = exactRows.getOrElse(
+          MvProjectionSource.read(
+            spark,
+            sourceTable,
+            Map("readChangeFeed" -> "true", "startingVersion" -> from.toString, "endingVersion" -> to.toString),
+            resolved.getOrElse(spark.table(sourceTable)),
+            cdfEnd
+          )
         )
 
         val userCols         = sourceSchema.fieldNames.map(n => s"`${n.replace("`", "``")}`").mkString(", ")

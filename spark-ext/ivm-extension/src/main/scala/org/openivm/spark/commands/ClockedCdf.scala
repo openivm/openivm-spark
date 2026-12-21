@@ -162,7 +162,11 @@ private[commands] object ClockedCdf {
         RangeAggregateState.analyze(spark, snapshots, frozen).map(_ => RangeGroups(frozen))
       }.toOption.flatten
 
-  def requireComplete(actual: DataFrame, expected: DataFrame): Unit = {
+  def requireComplete(
+      actual: DataFrame,
+      expected: DataFrame,
+      mismatch: String = "The recorded clocked baseline is incomplete under strict file reads"
+  ): Unit = {
     def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
     require(columns(actual) == columns(expected), "Cannot verify a changed clocked baseline schema")
     val (left, right) = (FloatingPointBits.comparable(actual), FloatingPointBits.comparable(expected))
@@ -171,7 +175,7 @@ private[commands] object ClockedCdf {
       difference.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
       "Cannot prove a clocked baseline from cached rows"
     )
-    require(difference.collect().isEmpty, "The recorded clocked baseline is incomplete under strict file reads")
+    require(difference.collect().isEmpty, mismatch)
   }
 
   // A settings match proves which options were used, not whether every file was actually read.
@@ -354,7 +358,8 @@ private[commands] object ClockedCdf {
       source: CdfCreateSnapshots.Source,
       batch: CdfChangeBatch,
       locked: Map[String, CdfChangePropagation.ResolvedSource],
-      byteExact: Boolean
+      byteExact: Boolean,
+      includeTimestamp: Boolean = false
   ): DataFrame = {
     val raw = if (byteExact) {
       // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
@@ -384,7 +389,7 @@ private[commands] object ClockedCdf {
     MvProjectionSource.project(
       raw,
       source.schema,
-      Seq("_change_type"),
+      if (includeTimestamp) Seq("_change_type", "_commit_timestamp") else Seq("_change_type"),
       locked
         .get(source.name)
         .fold(MvProjectionSource.outputNames(spark, source.name))(s =>

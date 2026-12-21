@@ -6880,7 +6880,7 @@ case class RefreshMaterializedViewCommand(
         val completed =
           DeltaInputRefresh.run(spark, meta, query, stateLag, profile, approval, requireStrictFileReads)
         if (propagation.requiresDmlInterception && completed.meta.lastVersion > meta.lastVersion)
-          DeltaInputRefresh.publishInterceptCascade(spark, meta, completed.meta)
+          DeltaInputRefresh.publishInterceptCascade(spark, meta, completed)
         evidenceCapture = Some(completed.inputs)
         decisionReason = completed.reason
         val observed = completed.inputs.sources.map { source =>
@@ -7009,6 +7009,7 @@ case class RefreshMaterializedViewCommand(
         else Map.empty[String, Int]
       val ordinaryCdfCut = propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy &&
         preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty
+      lazy val exactText = ordinaryCdfCut && !forcedFull && stateLag.isEmpty && ExactTextCdf.applies(meta, scopeQuery)
       val requireCommittedCut = ordinaryCdfCut && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || distinctUnion || nullableInputs.nonEmpty)
       // A later STRICT promotion keeps the current rows and source versions.
@@ -7040,8 +7041,8 @@ case class RefreshMaterializedViewCommand(
             sourceWatermarks,
             resolvedCdf,
             (source, snapshot) => {
-              if (collectUnion) unionLogs += source    -> snapshot.deltaLog
-              if (collectCut) inputSnapshots += source -> snapshot
+              if (collectUnion) unionLogs += source                 -> snapshot.deltaLog
+              if (collectCut || exactText) inputSnapshots += source -> snapshot
               // ADVANCE applies only pinned deltas. A quiet live input must still be the
               // table at the consumed cut, not a replacement with restarted versions.
               if (
@@ -7103,7 +7104,7 @@ case class RefreshMaterializedViewCommand(
 
       // Projection and join reads bind their own inputs; a clocked refresh binds only its capture.
       val collectedCut = inputSnapshots.result()
-      val inputCut     = if (collectInputs) collectedCut else Map.empty[String, Snapshot]
+      val inputCut     = if (collectInputs || exactText) collectedCut else Map.empty[String, Snapshot]
       val clockedCut   = if (collectClocked) collectedCut else Map.empty[String, Snapshot]
       val joinedCut    = new JoinedCdfCut(spark, if (collectJoin) inputCut else Map.empty)
       // Check the full cut: quiet aliases have no batch and locked inputs are filtered out before capture.
@@ -7381,8 +7382,26 @@ case class RefreshMaterializedViewCommand(
         verifyQuietWrappers()
       }
 
+      lazy val directTextCut = {
+        val schemas = collectSourceSchemas(scopeQuery)._2
+        val captured = CdfCreateSnapshots.capture(
+          spark,
+          meta.sourceTables,
+          schemas,
+          Nil,
+          scopeQuery,
+          resolvedCdf,
+          inputCut -- resolvedCdf.keySet
+        )
+        new ExactTextCdf.Cut(meta, captured)
+      }
+
       // A quiet exit can record target maintenance before it repairs a cursor. Guard both writes up front.
-      if (quietCdfRepair.nonEmpty) requireStrictFileReads()
+      if (quietCdfRepair.nonEmpty) {
+        requireStrictFileReads()
+        if (exactText)
+          directTextCut.verify(spark, scopeQuery, meta.lastVersion, quietCdfRepair(directTextCut.source.name))
+      }
 
       // The receipt uses max(saved, secondary). A higher offset alone isn't proof
       // that this MV consumed the missing interval, even on an otherwise quiet input.
@@ -7738,6 +7757,23 @@ case class RefreshMaterializedViewCommand(
             .orElse(AppendOnlyProjection.analyzeWithResolvedSources(spark, meta.querySql, lockedInputs))
             .getOrElse(spark.sql(meta.querySql).queryExecution.analyzed)
       )
+      val textCut =
+        if (
+          exactText && cdfChangeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
+          layoutBatches.isEmpty && wrapperResets.isEmpty
+        ) {
+          directTextCut.verify(spark, scopeQuery, meta.lastVersion, cdfChangeBatches.head.startVersionExclusive)
+          if (cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
+        } else None
+      def exactChanges(batch: CdfChangeBatch): Option[DataFrame] = textCut.map { cut =>
+        require(
+          cut.source.name == batch.baseTable && cut.source.version == batch.endVersionInclusive,
+          "CDF text feed differs from the collected cut"
+        )
+        ClockedCdf.readChanges(spark, cut.source, batch, resolvedCdf, byteExact = true, includeTimestamp = true)
+      }
+      def rememberText(version: Long): Unit =
+        textCut.foreach(c => c.remember(version, c.source.version))
       val canConsumeCdfWithoutWrite =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh && !clocked &&
@@ -7777,7 +7813,7 @@ case class RefreshMaterializedViewCommand(
                   cdfChangeBatches,
                   inputCut,
                   observed,
-                  strictWindow = recordCommittedCut,
+                  byteExactText = recordCommittedCut || textCut.nonEmpty,
                   resolved = projectionRows
                 )
               }
@@ -7813,6 +7849,7 @@ case class RefreshMaterializedViewCommand(
         consumeFrozenSourceDeltas()
         publishSkippedCut(meta.properties)
         propagation.markConsumed(spark, viewNameStr, changeBatches)
+        rememberText(meta.lastVersion)
         repairQuietCursors()
         logInfo(
           s"[openivm-mv] refresh view='${sqlIdent(name)}' refresh_type='${meta.refreshTypeName}' " +
@@ -7929,6 +7966,7 @@ case class RefreshMaterializedViewCommand(
           replacementMeta,
           suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty
         )
+        rememberText(dataVersion)
         repairQuietCursors()
         preparedSourceAdvance.foreach(_.markCommitted())
       }
@@ -8287,6 +8325,8 @@ case class RefreshMaterializedViewCommand(
 
       def readCdfAppends(batch: CdfChangeBatch, log: DeltaLog, tableId: String): Option[DataFrame] =
         if (log.getSnapshotAt(batch.endVersionInclusive).metadata.id != tableId) None
+        else if (textCut.nonEmpty)
+          exactChanges(batch).map(_.filter("_change_type = 'insert'").drop("_change_type", "_commit_timestamp"))
         else {
           val raw = spark.read
             .format("delta")
@@ -9357,12 +9397,14 @@ case class RefreshMaterializedViewCommand(
         if (collectJoin) currentSourceRelations.get(source)
         else projectionRows.get(source).orElse(resolvedCdf.get(source).map(_.rows))
       def changedRows(source: String): DataFrame =
-        cdfRows(
-          spark,
-          source,
-          Seq(changedInputs(source)),
-          projectionRows.get(source).orElse(if (canBindCdf) projectionInputs.get(source) else None),
-          inputCut.get(source)
+        exactChanges(changedInputs(source)).getOrElse(
+          cdfRows(
+            spark,
+            source,
+            Seq(changedInputs(source)),
+            projectionRows.get(source).orElse(if (canBindCdf) projectionInputs.get(source) else None),
+            inputCut.get(source)
+          )
         )
       if (
         meta.refreshType == RefreshTypeCode.SimpleProjection && !meta.queryHasJoin &&
@@ -10264,7 +10306,8 @@ case class RefreshMaterializedViewCommand(
                             schema,
                             tableBatches,
                             feedInput(qualTable),
-                            inputCut.get(qualTable)
+                            inputCut.get(qualTable),
+                            tableBatches.collectFirst { case b: CdfChangeBatch => b }.flatMap(exactChanges)
                           )
                           if (partitionedWindow || strictGroup || projectedLayoutAllowed)
                             coverage.foreach(view => registeredCdfDeltaViews(view.batch) = view)
@@ -14415,7 +14458,7 @@ case class RefreshMaterializedViewCommand(
       batches: Seq[CdfChangeBatch],
       snapshots: Map[String, Snapshot],
       observed: Map[String, Set[String]] = Map.empty,
-      strictWindow: Boolean = false,
+      byteExactText: Boolean = false,
       resolved: Map[String, DataFrame] = Map.empty
   ): Boolean =
     try {
@@ -14436,7 +14479,7 @@ case class RefreshMaterializedViewCommand(
             .getOrElse(schema)
           if (sourceSchema.isEmpty || !sourceSchema.forall(field => CdfNetChangeGrouping.supports(field.dataType))) true
           else {
-            val exact = strictWindow && WindowPartitionKeys.containsText(sourceSchema)
+            val exact = byteExactText && WindowPartitionKeys.containsText(sourceSchema)
             def probe(changes: DataFrame): Boolean = {
               val keys = sourceSchema.fields.toSeq.map(CdfNetChangeGrouping.key)
               val net = Iterator
