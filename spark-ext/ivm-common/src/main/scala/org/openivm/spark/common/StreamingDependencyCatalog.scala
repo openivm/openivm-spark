@@ -6,6 +6,7 @@ import org.openivm.spark.common.rocksdb.{
   OpenIvmRocksDB,
   OpenIvmRocksDBBatchOps,
   OpenIvmRocksDBRegistry,
+  OpenIvmStateBarrier,
   OpenIvmStateSync,
   RocksDBCodec
 }
@@ -139,8 +140,15 @@ object StreamingDependencyCatalog {
     }
   }
 
-  def remove(spark: SparkSession, childIdentity: String): Unit =
-    OpenIvmStateSync.prepareDropBackup(spark, removeLocal(spark, childIdentity).isDefined)()
+  def remove(spark: SparkSession, childIdentity: String): Unit = {
+    val (onRemoved, publish) = OpenIvmStateSync.prepareDropBackup(spark)
+    val removed = OpenIvmStateBarrier.withMutation(spark) {
+      val result = removeLocal(spark, childIdentity)
+      result.foreach(_ => onRemoved())
+      result
+    }
+    if (removed.isDefined) publish()
+  }
 
   /** Cascades publish once at the enclosing DROP or replacement CREATE, not once per descendant. */
   private[openivm] def removeLocal(
