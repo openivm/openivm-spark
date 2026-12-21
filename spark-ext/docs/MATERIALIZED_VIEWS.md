@@ -522,6 +522,9 @@ MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 AGGREGATE_GROUP or SIMPLE_PROJECTION path (`JoinsSpec`). MV-over-MV chains are
 supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
 
+A `SIMPLE_PROJECTION` counts and replaces copies of `-0.0` and `0.0`
+separately, so each stored copy keeps the sign of its source value.
+
 A bounded window replacement binds each affected partition key as an exact
 value: text as its UTF-8 bytes, a timestamp as microseconds and a date as
 epoch days. String escaping, the session time zone and the JVM time zone

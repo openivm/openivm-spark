@@ -10674,7 +10674,11 @@ case class RefreshMaterializedViewCommand(
                         Seq(RewriteLineage.RewriteRule("expression-marker-restore", "1", RewriteLineage.Unknown))
                     )
                   else None,
-                caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+                caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis,
+                floatingColumns =
+                  if (meta.refreshType == RefreshTypeCode.SimpleProjection)
+                    SparkRefreshRewriter.floatingColumns(spark.table(sqlIdent(mergeTargetId)).schema)
+                  else Set.empty
               )
             }
           }
@@ -11819,10 +11823,12 @@ case class RefreshMaterializedViewCommand(
                   } else {
                     val atomicSql =
                       if (SparkRefreshRewriter.isSimpleProjectionDeleteMerge(stmt)) {
-                        val columns = spark.table(sqlIdent(mergeTargetId)).columns.toSeq
+                        val schema   = spark.table(sqlIdent(mergeTargetId)).schema
+                        val columns  = schema.fieldNames.toSeq
+                        val floating = SparkRefreshRewriter.floatingColumns(schema)
                         rewritten.statements.lift(stmtIdx + 1).flatMap { insert =>
                           SparkRefreshRewriter
-                            .fuseSimpleProjectionApply(stmt, insert, mergeTargetId, columns, None)
+                            .fuseSimpleProjectionApply(stmt, insert, mergeTargetId, columns, None, floating)
                             .flatMap { _ =>
                               val predicate =
                                 profile.timeStep("simple_projection_target_keys", "source=net_retractions") {
@@ -11833,7 +11839,8 @@ case class RefreshMaterializedViewCommand(
                                 insert,
                                 mergeTargetId,
                                 columns,
-                                predicate
+                                predicate,
+                                floating
                               )
                             }
                         }
