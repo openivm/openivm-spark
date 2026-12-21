@@ -12,30 +12,30 @@ import java.io.{File, IOException}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.duration._
 
-class StreamingDependencyRecoverySpec extends IvmParitySpecBase("streaming-dependency-recovery") with InterceptMode {
+abstract class StreamingDependencySpecBase(slug: String) extends IvmParitySpecBase(slug) with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = Map(
     FeatureGate.StateSyncUriKey                  -> new File(warehouseDir, "remote").toURI.toString,
     FeatureGate.StateSyncAsyncEnabledKey         -> "false",
     FeatureGate.StreamingCheckpointArchiveUriKey -> new File(warehouseDir, "archive").toURI.toString
   )
 
-  private def drain(): Unit = {
+  protected def drain(): Unit = {
     val deadline = 30.seconds.fromNow
     while (!OpenIvmStateSync.allBackupStatesIdleForTesting && deadline.hasTimeLeft()) Thread.sleep(20L)
     OpenIvmStateSync.allBackupStatesIdleForTesting shouldBe true
   }
 
-  private def restore(): Unit = {
+  protected def restore(): Unit = {
     drain()
     OpenIvmRocksDBRegistry.closeAll()
     deleteDir(new File(warehouseDir, "_openivm"))
     OpenIvmStateSync.resetForTesting()
   }
 
-  private def target(name: String) =
+  protected def target(name: String) =
     StreamingTableMetadata.resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
 
-  private def runStream(statement: String): String = {
+  protected def runStream(statement: String): String = {
     val id    = sql(statement).head().getAs[String]("query_id")
     val query = Option(spark.streams.get(id)).getOrElse(fail("Stream did not start"))
     try query.processAllAvailable()
@@ -43,7 +43,7 @@ class StreamingDependencyRecoverySpec extends IvmParitySpecBase("streaming-depen
     id
   }
 
-  private def failPublication(statement: String, onCommit: Int = 1): Unit = {
+  protected def failPublication(statement: String, onCommit: Int = 1): Unit = {
     val error    = new IOException("injected failure before marker rename")
     val attempts = new AtomicInteger()
     OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() =>
@@ -55,6 +55,29 @@ class StreamingDependencyRecoverySpec extends IvmParitySpecBase("streaming-depen
     } finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
   }
 
+  protected def loseAsyncPublications[A](operation: => A): A = {
+    drain()
+    val failed = new AtomicBoolean()
+    spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "true")
+    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => {
+      failed.set(true)
+      throw new IOException("injected async failure before marker rename")
+    })
+    val result =
+      try operation
+      finally {
+        try drain()
+        finally {
+          OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+          spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
+        }
+      }
+    failed.get() shouldBe true
+    result
+  }
+}
+
+class StreamingDependencyRecoverySpec extends StreamingDependencySpecBase("streaming-dependency-recovery") {
   it("publishes before starting a writer, retries failure, and restores on first child access") {
     sql("CREATE TABLE sdr_first_source USING DELTA AS SELECT 1 AS id")
     runStream("CREATE STREAMING TABLE sdr_first_parent AS SELECT id FROM STREAM sdr_first_source")
@@ -93,27 +116,6 @@ class StreamingDependencyRecoverySpec extends IvmParitySpecBase("streaming-depen
       val failure = intercept[Exception](sql(statement).collect())
       Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toList should contain(error)
     } finally StreamingTableMetadata.setAfterTargetBoundHookForTesting(_ => ())
-  }
-
-  private def loseAsyncPublications[A](operation: => A): A = {
-    drain()
-    val failed = new AtomicBoolean()
-    spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "true")
-    OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => {
-      failed.set(true)
-      throw new IOException("injected async failure before marker rename")
-    })
-    val result =
-      try operation
-      finally {
-        try drain()
-        finally {
-          OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
-          spark.conf.set(FeatureGate.StateSyncAsyncEnabledKey, "false")
-        }
-      }
-    failed.get() shouldBe true
-    result
   }
 
   it("refuses an older parent-only archive after an async child commit, then cascades after repair") {

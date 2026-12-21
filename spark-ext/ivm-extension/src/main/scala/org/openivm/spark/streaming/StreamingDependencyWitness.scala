@@ -14,6 +14,7 @@ import org.openivm.spark.common.{
   StreamingDependencyTarget
 }
 import org.openivm.spark.common.rocksdb.{OpenIvmStateBarrier, OpenIvmStateSync}
+import java.nio.charset.StandardCharsets
 
 /** A valid archive can predate an entire child, including both sides of its RocksDB edge.
   * Keep an independent set of generation markers with the owned parent, outside that archive.
@@ -21,7 +22,17 @@ import org.openivm.spark.common.rocksdb.{OpenIvmStateBarrier, OpenIvmStateSync}
 private[spark] object StreamingDependencyWitness {
   import StreamingTableDefinition.sha256
 
-  @volatile private var beforeMarkerRetirementForTesting: () => Unit = () => ()
+  @volatile private var beforeMarkerRetirementForTesting: () => Unit    = () => ()
+  @volatile private var beforeMarkerCreationForTesting: () => Unit      = () => ()
+  @volatile private var beforeMaterializedPublishForTesting: () => Unit = () => ()
+  val SourcesKey                                                        = "_ivm_managed_parent_generations_v1"
+  val CreateKey                                                         = "_ivm_pending_generation_v1"
+
+  private[spark] def setBeforeMarkerCreationHookForTesting(hook: () => Unit): Unit =
+    beforeMarkerCreationForTesting = Option(hook).getOrElse(() => ())
+
+  private[spark] def setBeforeMaterializedPublishHookForTesting(hook: () => Unit): Unit =
+    beforeMaterializedPublishForTesting = Option(hook).getOrElse(() => ())
 
   def configured(spark: SparkSession): Boolean =
     FeatureGate.stateSyncUri(spark).isDefined || OpenIvmStateSync.guardedSqlEnabled(spark)
@@ -65,6 +76,62 @@ private[spark] object StreamingDependencyWitness {
       val marker = new Path(directory(path), owner(deltaId))
       mark(marker.getFileSystem(spark.sessionState.newHadoopConf()), marker)
     }
+
+  private def receipt(spark: SparkSession, kind: String, identity: String): Path = {
+    val index = StreamingTableMetadata.resetIndexPath(spark, identity)
+    new Path(index.getParent, s"$kind-${index.getName}")
+  }
+
+  private def writeReceipt(spark: SparkSession, path: Path, digest: String): Unit = {
+    val fs    = path.getFileSystem(spark.sessionState.newHadoopConf())
+    val bytes = digest.getBytes(StandardCharsets.UTF_8)
+    if (fs.exists(path)) StreamingTableMetadata.writeReplacingAtomically(spark, path, bytes)
+    else StreamingTableMetadata.writeNewAtomically(fs, path, bytes)
+  }
+
+  private def matches(spark: SparkSession, path: Path, digest: String): Boolean = {
+    val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.exists(path) && StreamingTableMetadata.readText(fs, path) == digest
+  }
+
+  // The fresh CTAS commits a one-use nonce with its Delta metadata. Recovery requires both halves.
+  def beginMaterializedCreate(spark: SparkSession, path: String, binding: String, nonce: String): Unit =
+    writeReceipt(
+      spark,
+      receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path)),
+      sha256(s"$binding\n$nonce")
+    )
+
+  def finishMaterializedCreate(
+      spark: SparkSession,
+      path: String,
+      binding: String,
+      deltaId: String,
+      properties: Map[String, String]
+  ): Unit = if (configured(spark)) {
+    val pending = receipt(spark, "create", StreamingTableMetadata.normalizePath(spark, path))
+    val nonce = properties.getOrElse(
+      CreateKey,
+      StreamingTableErrors.invalid(s"Cannot certify interrupted materialized CREATE at '$path'")
+    )
+    val initial   = sha256(s"$binding\n$nonce")
+    val committed = sha256(s"$initial\n$deltaId")
+    val certified = matches(spark, pending, initial)
+    if (!certified && !matches(spark, pending, committed))
+      StreamingTableErrors.invalid(
+        s"Cannot certify interrupted materialized CREATE at '$path': declaration or generation changed"
+      )
+    if (!hasOwnerWitness(spark, path, deltaId)) {
+      val dir   = directory(path)
+      val dirFs = dir.getFileSystem(spark.sessionState.newHadoopConf())
+      if (!certified || (dirFs.exists(dir) && dirFs.listStatus(dir).nonEmpty))
+        StreamingTableErrors.invalid(s"Cannot certify interrupted materialized CREATE at '$path'")
+      initialize(spark, path, deltaId)
+    }
+    requireOwner(spark, binding, path, deltaId)
+    // Only the initial receipt can mint an owner. The sealed receipt can reattach that exact generation.
+    if (certified) writeReceipt(spark, pending, committed)
+  }
 
   private[spark] def setBeforeMarkerRetirementHookForTesting(hook: () => Unit): Unit =
     beforeMarkerRetirementForTesting = Option(hook).getOrElse(() => ())
@@ -136,19 +203,19 @@ private[spark] object StreamingDependencyWitness {
     }
   }
 
-  def requireMaterializedOwner(spark: SparkSession, meta: MvMetadata): Unit = {
-    sourceForMaterialized(spark, meta)
-    ()
-  }
-
-  private def sourceForMaterialized(spark: SparkSession, meta: MvMetadata): StreamingDependencySource = {
+  private def sourceForMaterialized(
+      spark: SparkSession,
+      meta: MvMetadata,
+      verify: Boolean
+  ): StreamingDependencySource = {
+    val path          = StreamingTableMetadata.normalizePath(spark, meta.location)
+    lazy val snapshot = DeltaLog.forTable(spark, new Path(path)).update()
     val deltaId = meta.properties.getOrElse(
       MvMetadata.TargetDeltaTableIdKey,
-      StreamingTableErrors.invalid(s"Materialized view '${meta.name}' is missing its Delta identity")
+      if (!configured(spark)) snapshot.metadata.id
+      else StreamingTableErrors.invalid(s"Materialized view '${meta.name}' is missing its Delta identity")
     )
-    val path     = StreamingTableMetadata.normalizePath(spark, meta.location)
-    val snapshot = DeltaLog.forTable(spark, new Path(path)).update()
-    if (snapshot.version < 0L || snapshot.metadata.id != deltaId)
+    if (verify && (snapshot.version < 0L || snapshot.metadata.id != deltaId))
       StreamingTableErrors.invalid(s"Materialized view '${meta.name}' changed generation during dependency resolution")
     val identity = StreamingDependencyCatalog.materializedIdentity(
       meta.name.database.fold(meta.name.table)(database => s"$database.${meta.name.table}")
@@ -160,22 +227,22 @@ private[spark] object StreamingDependencyWitness {
 
   private def sourceForName(spark: SparkSession, source: String): Option[StreamingDependencySource] = {
     val name = tableIdentifier(spark, source)
+    val exactRef = StreamingTableMetadata.quoteMultipart(
+      spark.sessionState.sqlParser.parseMultipartIdentifier(source)
+    )
+    lazy val tryShort = (name.database.isDefined || name.catalog.isDefined) && !spark.catalog.tableExists(exactRef)
     val materialized = MvCatalog.lookupForRelation(spark, name).orElse {
-      if (name.database.isDefined || name.catalog.isDefined)
-        MvCatalog.lookupForRelation(spark, TableIdentifier(name.table))
+      if (tryShort) MvCatalog.lookupForRelation(spark, TableIdentifier(name.table))
       else None
     }
     materialized match {
-      case Some(meta) => Some(sourceForMaterialized(spark, meta))
+      case Some(meta) => Some(sourceForMaterialized(spark, meta, verify = configured(spark)))
       case None =>
-        val exactRef = StreamingTableMetadata.quoteMultipart(
-          spark.sessionState.sqlParser.parseMultipartIdentifier(source)
-        )
         val shortRef = StreamingTableMetadata.quoteMultipart(Seq(name.table))
         val log = DeltaTableVersion
           .registeredDeltaLogOption(spark, exactRef)
           .orElse {
-            if (exactRef != shortRef) DeltaTableVersion.registeredDeltaLogOption(spark, shortRef) else None
+            if (tryShort) DeltaTableVersion.registeredDeltaLogOption(spark, shortRef) else None
           }
         log.flatMap { value =>
           val snapshot = value.update()
@@ -185,10 +252,6 @@ private[spark] object StreamingDependencyWitness {
               .get(StreamingTableMetadata.OwnerMarkerKey)
               .contains(StreamingTableMetadata.OwnerMarkerValue)
           ) {
-            val identity = snapshot.metadata.configuration.getOrElse(
-              StreamingTableMetadata.TargetIdentityMarkerKey,
-              StreamingTableErrors.invalid(s"Owned streaming source '$path' is missing its target identity")
-            )
             Some(sourceForStreaming(spark, path, snapshot.metadata.id))
           } else if (hasOwnerWitness(spark, path, snapshot.metadata.id))
             StreamingTableErrors.invalid(
@@ -199,13 +262,53 @@ private[spark] object StreamingDependencyWitness {
     }
   }
 
-  def materializedSources(spark: SparkSession, meta: MvMetadata): Seq[StreamingDependencySource] =
-    meta.sourceTables
-      .flatMap(sourceForName(spark, _))
-      .groupBy(_.parentIdentity)
-      .map(_._2.head)
-      .toSeq
+  def analyzedSources(
+      spark: SparkSession,
+      paths: Set[String],
+      catalog: => Seq[MvMetadata]
+  ): Seq[StreamingDependencySource] = {
+    if (paths.isEmpty) return Seq.empty
+    val managed = catalog.groupBy(meta => StreamingTableMetadata.normalizePath(spark, meta.location))
+    val sources = paths.toSeq.sorted
+      .flatMap { path =>
+        val normalized = StreamingTableMetadata.normalizePath(spark, path)
+        val snapshot   = DeltaLog.forTable(spark, new Path(path)).update()
+        if (snapshot.version < 0L)
+          StreamingTableErrors.invalid(s"Cannot resolve Delta generation at '$path' before MV creation")
+        val streaming = snapshot.metadata.configuration
+          .get(StreamingTableMetadata.OwnerMarkerKey)
+          .contains(StreamingTableMetadata.OwnerMarkerValue)
+        managed.getOrElse(normalized, Seq.empty) match {
+          case Seq(meta) if !streaming => Some(sourceForMaterialized(spark, meta, verify = true))
+          case Seq() if streaming      => Some(sourceForStreaming(spark, normalized, snapshot.metadata.id))
+          case Seq() if !hasOwnerWitness(spark, normalized, snapshot.metadata.id) => None
+          case _ =>
+            StreamingTableErrors.invalid(s"Cannot uniquely bind managed Delta source '$path' before MV creation")
+        }
+      }
+      .distinct
       .sortBy(_.parentIdentity)
+    if (sources.map(_.parentIdentity).distinct.size != sources.size)
+      StreamingTableErrors.invalid("Ambiguous managed source generations before MV creation")
+    requireParents(spark, sources)
+    sources
+  }
+
+  def sourceProperties(sources: Seq[StreamingDependencySource]): Map[String, String] =
+    Map(SourcesKey -> StreamingTableMetadata.dependencyEdges(sources).toString)
+
+  def storedSources(meta: MvMetadata): Option[Seq[StreamingDependencySource]] =
+    meta.properties.get(SourcesKey).map(json => StreamingTableMetadata.parseDependencyEdges(json, meta.name.toString))
+
+  def materializedSources(spark: SparkSession, meta: MvMetadata): Seq[StreamingDependencySource] =
+    storedSources(meta).getOrElse(
+      meta.sourceTables
+        .flatMap(sourceForName(spark, _))
+        .groupBy(_.parentIdentity)
+        .map(_._2.head)
+        .toSeq
+        .sortBy(_.parentIdentity)
+    )
 
   def recordMaterialized(spark: SparkSession, meta: MvMetadata): Unit =
     if (configured(spark)) {
@@ -221,11 +324,18 @@ private[spark] object StreamingDependencyWitness {
       requireOwner(spark, identity, path, deltaId)
       materializedSources(spark, meta).foreach { source =>
         requireOwner(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId)
-        val dir = directory(source.parentPath)
-        val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
-        mark(fs, new Path(dir, child(identity, tableId, deltaId)))
+        val dir    = directory(source.parentPath)
+        val fs     = dir.getFileSystem(spark.sessionState.newHadoopConf())
+        val marker = new Path(dir, child(identity, tableId, deltaId))
+        if (!fs.exists(marker)) {
+          beforeMarkerCreationForTesting()
+          StreamingTableMetadata.writeNewAtomically(fs, marker, Array.emptyByteArray)
+        } else if (!fs.getFileStatus(marker).isFile || fs.getFileStatus(marker).getLen != 0L)
+          StreamingTableErrors.invalid(s"Invalid child marker for '$identity'")
       }
     }
+
+  def beforeMaterializedPublish(): Unit = beforeMaterializedPublishForTesting()
 
   private def retireEdgeMarker(
       spark: SparkSession,
@@ -254,22 +364,187 @@ private[spark] object StreamingDependencyWitness {
     }
   }
 
-  private def withMarkers(spark: SparkSession, target: StreamingDependencyTarget)(
-      action: (FileSystem, Path) => Unit
-  ): Unit =
-    target.sources.foreach { source =>
-      val dir         = directory(source.parentPath)
-      val fs          = dir.getFileSystem(spark.sessionState.newHadoopConf())
-      val ownerMarker = new Path(dir, owner(source.parentDeltaTableId))
-      if (!fs.exists(ownerMarker))
-        StreamingTableErrors.invalid(
-          s"Cannot prove complete streaming dependencies for '${source.parentIdentity}': missing generation witness"
-        )
-      action(fs, new Path(dir, child(target.identity, target.tableId, target.deltaTableId)))
-    }
+  def requireParents(spark: SparkSession, sources: Seq[StreamingDependencySource]): Unit =
+    sources.foreach(source => requireOwner(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId))
 
   def record(spark: SparkSession, target: StreamingDependencyTarget): Unit =
-    if (configured(spark)) withMarkers(spark, target)(mark)
+    if (configured(spark)) {
+      val existing = StreamingDependencyCatalog.lookup(spark, target.identity)
+      existing.foreach { previous =>
+        if (
+          !previous.matchesName(
+            spark,
+            target.name
+          ) || previous.deltaTableId != target.deltaTableId || previous.tableId != target.tableId ||
+          previous.dataPath != target.dataPath || previous.sources != target.sources
+        )
+          StreamingTableErrors.invalid(s"Cannot overwrite unretired dependency generation '${target.identity}'")
+      }
+      // An admitted resume may migrate the definition hash without creating a single new edge.
+      if (
+        !existing.exists(previous =>
+          previous.formatVersion == target.formatVersion && StreamingDependencyCatalog.isCurrent(spark, previous)
+        )
+      ) {
+        requireParents(spark, target.sources)
+        target.sources.foreach { source =>
+          val marker =
+            new Path(directory(source.parentPath), child(target.identity, target.tableId, target.deltaTableId))
+          mark(marker.getFileSystem(spark.sessionState.newHadoopConf()), marker)
+        }
+      }
+    }
+
+  private def fromRecord(record: StreamingDependencyTarget): StreamingTableCascadeTarget =
+    StreamingTableCascadeTarget(
+      "streaming",
+      record.name,
+      record.identity,
+      record.dataPath,
+      record.deltaTableId,
+      record.tableId,
+      Seq.empty,
+      dependencySources = record.sources
+    )
+
+  private def retirementDigest(target: StreamingTableCascadeTarget): String =
+    sha256(
+      Seq(
+        target.kind,
+        target.identity,
+        target.dataPath,
+        target.deltaTableId,
+        target.tableId,
+        StreamingTableMetadata.dependencyEdges(target.dependencySources).toString
+      ).map(v => s"${v.length}:$v").mkString
+    )
+
+  private def absent(spark: SparkSession, path: String): Boolean = {
+    val ref = new Path(path)
+    !ref.getFileSystem(spark.sessionState.newHadoopConf()).exists(ref)
+  }
+
+  private def retired(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean =
+    configured(spark) && absent(spark, target.dataPath) &&
+      matches(spark, receipt(spark, "retire", target.identity), retirementDigest(target)) &&
+      !StreamingTableMetadata.catalogTableExists(spark, target.name)
+
+  def requireRetired(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
+    val proven = if (configured(spark)) retired(spark, target) else absent(spark, target.dataPath)
+    if (!proven)
+      StreamingTableErrors.invalid(
+        s"Missing registration for '${target.identity}' without proven generation retirement"
+      )
+  }
+
+  def interruptedRetirement(spark: SparkSession, intent: StreamingTableResetIntent): StreamingTableResetIntent = {
+    if (!configured(spark) || intent.upstreamDropped) return intent
+    val record = liveRecord(spark, intent.targetIdentity, intent.targetPath, intent.oldDeltaTableId, intent.oldTableId)
+    requireRetired(spark, fromRecord(record))
+    val updated = intent.copy(upstreamDropped = true)
+    StreamingTableMetadata.updateResetIntent(spark, intent, updated)
+    updated
+  }
+
+  def finishMissing(spark: SparkSession, record: StreamingDependencyTarget, onRemoved: () => Unit): Unit = {
+    requireRetired(spark, fromRecord(record))
+    StreamingTableMetadata.pendingResetIntent(spark, record.identity).foreach { intent =>
+      if (
+        intent.oldDeltaTableId != record.deltaTableId || intent.oldTableId != record.tableId ||
+        intent.targetPath != record.dataPath
+      )
+        StreamingTableErrors.invalid(s"Pending reset for '${record.identity}' belongs to a different generation")
+      interruptedRetirement(spark, intent)
+    }
+    retire(spark, record.identity, record.deltaTableId, onRemoved)
+  }
+
+  def prepareNameReuse(spark: SparkSession, identity: String): Unit = if (configured(spark)) {
+    val pending = receipt(spark, "retire", identity)
+    val prior   = StreamingDependencyCatalog.lookup(spark, identity)
+    if (prior.isDefined || pending.getFileSystem(spark.sessionState.newHadoopConf()).exists(pending)) {
+      val binding = OpenIvmStateSync.publicationBinding(spark)
+      prior.foreach { record =>
+        val (onRemoved, _) = OpenIvmStateSync.prepareDropBackup(spark)
+        finishMissing(spark, record, onRemoved)
+      }
+      // An earlier async DROP may have removed the row only locally. Fence reuse before staging any files.
+      OpenIvmStateSync.backupNowBound(spark, binding)
+    }
+  }
+
+  private def verifyIncoming(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
+    val marker = child(target.identity, target.tableId, target.deltaTableId)
+    target.dependencySources.foreach { source =>
+      requireOwner(spark, source.parentIdentity, source.parentPath, source.parentDeltaTableId)
+      val snapshot = DeltaLog.forTable(spark, new Path(source.parentPath)).update()
+      if (snapshot.version < 0L || snapshot.metadata.id != source.parentDeltaTableId)
+        StreamingTableErrors.invalid(s"Changed parent generation '${source.parentIdentity}' before retirement")
+      val ref = new Path(directory(source.parentPath), marker)
+      val fs  = ref.getFileSystem(spark.sessionState.newHadoopConf())
+      if (!fs.exists(ref) || !fs.getFileStatus(ref).isFile || fs.getFileStatus(ref).getLen != 0L)
+        StreamingTableErrors.invalid(s"Missing child marker before retirement of '${target.identity}'")
+    }
+  }
+
+  private def beforeDeletion(spark: SparkSession, target: StreamingTableCascadeTarget): Unit = {
+    verifyIncoming(spark, target)
+    writeReceipt(spark, receipt(spark, "retire", target.identity), retirementDigest(target))
+  }
+
+  private def liveRecord(
+      spark: SparkSession,
+      identity: String,
+      path: String,
+      deltaId: String,
+      tableId: String
+  ): StreamingDependencyTarget =
+    StreamingDependencyCatalog
+      .lookup(spark, identity)
+      .filter(r =>
+        r.dataPath == path && r.deltaTableId == deltaId && r.tableId == tableId &&
+          StreamingDependencyCatalog.isCurrent(spark, r)
+      )
+      .getOrElse(StreamingTableErrors.invalid(s"Missing streaming dependencies for live generation '$identity'"))
+
+  def beforeStreamingDeletion(spark: SparkSession, target: StreamingTableTarget): Unit =
+    if (configured(spark)) {
+      val record = liveRecord(spark, target.identity, target.dataPath, target.deltaTableId, target.tableId)
+      beforeDeletion(spark, fromRecord(record))
+    }
+
+  private def materializedTarget(spark: SparkSession, meta: MvMetadata): StreamingTableCascadeTarget = {
+    val deltaId = meta.properties(MvMetadata.TargetDeltaTableIdKey)
+    val identity = StreamingDependencyCatalog.materializedIdentity(
+      meta.name.database.fold(meta.name.table)(database => s"$database.${meta.name.table}")
+    )
+    StreamingTableCascadeTarget(
+      "materialized",
+      meta.name.catalog.toSeq ++ meta.name.database.toSeq ++ Seq(meta.name.table),
+      identity,
+      StreamingTableMetadata.normalizePath(spark, meta.location),
+      deltaId,
+      MvCatalog.mvIdentity(meta),
+      Seq.empty,
+      dependencySources = materializedSources(spark, meta)
+    )
+  }
+
+  def dropLookup(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
+    MvCatalog.lookupForRelation(spark, name).orElse {
+      if (name.database.isDefined || !configured(spark)) None
+      else
+        MvCatalog.lookupStored(spark, name).filter { meta =>
+          MvCatalog.legacyMatches(spark, MvCatalog.qualifiedName(spark, name), meta).isEmpty &&
+          meta.properties.contains(MvMetadata.TargetDeltaTableIdKey) && retired(spark, materializedTarget(spark, meta))
+        }
+    }
+
+  def beforeMaterializedDeletion(spark: SparkSession, meta: MvMetadata): Unit = if (configured(spark)) {
+    val target = materializedTarget(spark, meta)
+    if (absent(spark, target.dataPath)) requireRetired(spark, target)
+    else beforeDeletion(spark, target)
+  }
 
   def retire(
       spark: SparkSession,
@@ -361,11 +636,13 @@ private[spark] object StreamingDependencyWitness {
   def retireCompleted(spark: SparkSession, intent: StreamingTableResetIntent): Unit = {
     val completed = intent.completedDescendantIdentities.toSet
     intent.descendants.foreach { target =>
-      if (completed.contains(target.identity))
+      if (completed.contains(target.identity)) {
+        if (configured(spark)) requireRetired(spark, target)
         target.kind match {
           case "streaming"    => retire(spark, target.identity, target.deltaTableId)
           case "materialized" => retireMaterialized(spark, target)
         }
+      }
     }
     if (intent.upstreamDropped) retire(spark, intent.targetIdentity, intent.oldDeltaTableId)
   }
@@ -376,17 +653,27 @@ private[spark] object StreamingDependencyWitness {
       streamingChildren: Seq[StreamingDependencyTarget],
       materializedChildren: Seq[StreamingTableCascadeTarget]
   ): Unit = {
-    val children = streamingChildren.map(c => child(c.identity, c.tableId, c.deltaTableId)) ++
-      materializedChildren.map(c => child(c.identity, c.tableId, c.deltaTableId))
+    val children = streamingChildren.map(fromRecord) ++ materializedChildren
+    if (configured(spark) && absent(spark, parent.dataPath)) {
+      requireRetired(spark, parent)
+      children.foreach(requireRetired(spark, _))
+      return
+    }
+    def marker(c: StreamingTableCascadeTarget): String = child(c.identity, c.tableId, c.deltaTableId)
     verifyMarkers(
       spark,
       parent.identity,
       parent.dataPath,
       parent.deltaTableId,
-      children.toSet,
-      children.toSet,
-      resuming = false
+      children.map(marker).toSet,
+      children.filterNot(retired(spark, _)).map(marker).toSet,
+      complete = true
     )
+    if (configured(spark)) {
+      if (parent.kind == "streaming")
+        liveRecord(spark, parent.identity, parent.dataPath, parent.deltaTableId, parent.tableId)
+      verifyIncoming(spark, parent)
+    }
   }
 
   // Completed descendants may already have lost their markers; every remaining edge must still be present.
@@ -397,9 +684,23 @@ private[spark] object StreamingDependencyWitness {
       StreamingTableErrors.invalid(
         "Cannot safely replay a legacy reset journal with materialized descendants but no parent bindings"
       )
-    val allEdges  = intent.descendants.flatMap(target => target.dependencySources.map(target -> _))
-    val liveEdges = remaining.flatMap(target => target.dependencySources.map(target -> _))
-    val parents = (allEdges.map(_._2) ++ liveEdges.map(_._2)).groupBy(_.parentIdentity).map { case (identity, edges) =>
+    val allEdges = intent.descendants.flatMap(target => target.dependencySources.map(target -> _))
+    val live     = remaining.filterNot(target => retired(spark, target))
+    if (configured(spark)) {
+      val root = liveRecord(spark, intent.targetIdentity, intent.targetPath, intent.oldDeltaTableId, intent.oldTableId)
+      verifyIncoming(spark, fromRecord(root))
+      live.filter(_.kind == "streaming").foreach { target =>
+        val current = liveRecord(spark, target.identity, target.dataPath, target.deltaTableId, target.tableId)
+        if (
+          current.sources != target.dependencySources ||
+          !StreamingTableMetadata.catalogTableExists(spark, target.name)
+        )
+          StreamingTableErrors.invalid(s"Unverified live streaming descendant '${target.identity}'")
+      }
+    }
+    val liveEdges     = live.flatMap(target => target.dependencySources.map(target -> _))
+    val liveParentIds = liveEdges.iterator.map(_._2.parentIdentity).toSet
+    val parents = allEdges.map(_._2).groupBy(_.parentIdentity).map { case (identity, edges) =>
       val distinct = edges.map(s => (s.parentPath, s.parentDeltaTableId, s.parentTableId)).distinct
       if (distinct.size != 1)
         StreamingTableErrors.invalid(s"Reset journal has inconsistent parent bindings for '$identity'")
@@ -425,17 +726,31 @@ private[spark] object StreamingDependencyWitness {
         knownTargets.get(identity).map(target => (target.dataPath, target.deltaTableId, target.tableId))
       }
       expected.foreach { case (path, deltaId, tableId) =>
+        val matchesGeneration = source.parentDeltaTableId == deltaId || knownTargets.get(identity).exists { target =>
+          // A completed local MV no longer has a row from which to recover its original managed Delta ID.
+          target.kind == "materialized" && !configured(spark) &&
+          !allEdges.exists { case (child, edge) =>
+            edge.parentIdentity == identity && child.kind != "materialized"
+          } &&
+          ((completed.contains(identity) && !liveParentIds.contains(identity)) ||
+            StreamingTableManager.matchesReplacedParent(spark, target, source.parentDeltaTableId))
+        }
         if (
-          source.parentPath != path || source.parentDeltaTableId != deltaId ||
+          source.parentPath != path || !matchesGeneration ||
           (tableId.nonEmpty && source.parentTableId != tableId)
         )
           StreamingTableErrors.invalid(s"Reset journal has a stale parent generation for '$identity'")
       }
     }
-    val parentIds = parents.keySet + intent.targetIdentity
+    // Surviving co-parents are not reset targets. Only a live synchronized edge still needs their proof.
+    val requiredParents = if (configured(spark)) liveParentIds else liveParentIds.intersect(knownTargets.keySet)
+    val parentIds       = requiredParents ++ live.map(_.identity) + intent.targetIdentity
     parentIds.foreach { identity =>
       val (path, deltaId) = if (identity == intent.targetIdentity) {
         (intent.targetPath, intent.oldDeltaTableId)
+      } else if (knownTargets.contains(identity)) {
+        val target = knownTargets(identity)
+        (target.dataPath, target.deltaTableId)
       } else {
         val source = parents(identity)
         (source.parentPath, source.parentDeltaTableId)
@@ -452,10 +767,19 @@ private[spark] object StreamingDependencyWitness {
           child(target.identity, target.tableId, target.deltaTableId)
       }.toSet
       if (exists)
-        verifyMarkers(spark, identity, path, deltaId, expected, required, resuming = true)
+        verifyMarkers(
+          spark,
+          identity,
+          path,
+          deltaId,
+          expected,
+          required,
+          complete = identity == intent.targetIdentity || knownTargets.contains(identity)
+        )
       else if (required.nonEmpty)
         StreamingTableErrors.invalid(s"Cannot prove reset descendants of '$identity': parent generation is missing")
     }
+    if (configured(spark)) live.foreach(verifyIncoming(spark, _))
   }
 
   private def verifyMarkers(
@@ -465,7 +789,7 @@ private[spark] object StreamingDependencyWitness {
       deltaId: String,
       expected: Set[String],
       required: Set[String],
-      resuming: Boolean
+      complete: Boolean
   ): Unit = {
     val dir = directory(path)
     val fs  = dir.getFileSystem(spark.sessionState.newHadoopConf())
@@ -489,7 +813,7 @@ private[spark] object StreamingDependencyWitness {
           "verify legacy dependents before manual cleanup"
       )
     val recorded = markers - generation
-    if (!required.subsetOf(recorded) || !recorded.subsetOf(expected) || (!resuming && recorded != expected))
+    if (!required.subsetOf(recorded) || (complete && !recorded.subsetOf(expected)))
       StreamingTableErrors.invalid(
         s"Incomplete streaming dependencies for '$identity': ${recorded.size} durable children, " +
           s"${expected.size} planned; generations do not match. " +
