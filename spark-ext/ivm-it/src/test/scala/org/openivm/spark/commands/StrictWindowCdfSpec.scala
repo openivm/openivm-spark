@@ -318,6 +318,27 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     rejectWithoutProgress("sw_values").getMessage should include("ROW_NUMBER")
   }
 
+  it("ignores unprojected winner fields unless a predicate observes them") {
+    sql("CREATE TABLE sw_items(k INT, ref INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_prices(ref INT, price INT, seller INT) USING DELTA")
+    sql("INSERT INTO sw_items VALUES (1,9,1),(2,9,1),(3,7,1)")
+    sql("INSERT INTO sw_prices VALUES (9,10,1),(9,10,2),(7,8,1)")
+    def query(filter: String) = s"""WITH items AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY rev DESC) rn FROM sw_items
+      |), quotes AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY ref ORDER BY price) pos FROM sw_prices
+      |), prices AS (
+      | SELECT ref,price FROM quotes WHERE pos=1 $filter
+      |)
+      |SELECT i.k,i.rev,p.price FROM items i LEFT JOIN prices p ON i.ref=p.ref WHERE i.rn=1""".stripMargin
+    val projected = query("")
+    sql(s"CREATE MATERIALIZED VIEW sw_projected $strict AS $projected")
+    sql(s"CREATE MATERIALIZED VIEW sw_filtered $strict AS ${query("AND seller=1")}")
+    sql("INSERT INTO sw_items VALUES (1,9,2)")
+    refresh("sw_projected", projected, "k<>1")
+    rejectWithoutProgress("sw_filtered").getMessage should include("ROW_NUMBER")
+  }
+
   it("renumbers distinct tuples only within changed owners when no ordinal escapes") {
     sql("CREATE TABLE sw_events(team INT, event INT) USING DELTA")
     sql("CREATE TABLE sw_fixes(team INT, ts INT) USING DELTA")

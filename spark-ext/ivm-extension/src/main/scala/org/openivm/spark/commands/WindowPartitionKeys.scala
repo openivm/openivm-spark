@@ -455,7 +455,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         node: LogicalPlan,
         needed: AttributeSet,
         first: AttributeSet = AttributeSet.empty,
-        groupedRead: Option[AttributeSet] = None
+        observed: Option[AttributeSet] = None
     ): Unit = if (!sources.containsKey(node) && !fixed(node)) {
       prove(stableInput(node), "Unstable window input")
       node match {
@@ -481,7 +481,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           firstOnly.put(w, one && firstOnly.get(w) != java.lang.Boolean.FALSE)
           required.put(
             w,
-            Option(required.get(w)).getOrElse(AttributeSet.empty) ++ groupedRead.getOrElse(w.child.outputSet)
+            Option(required.get(w)).getOrElse(AttributeSet.empty) ++ observed.getOrElse(w.child.outputSet)
           )
         case j: Join if groupedRange(j)                                                                   => ()
         case j @ Join(_, _, Inner | LeftOuter | FullOuter | LeftAnti | LeftSemi | _: ExistenceJoin, _, _) => link(j)
@@ -503,16 +503,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             j.condition.map(rankOnes).getOrElse(AttributeSet.empty)
           case _ => AttributeSet.empty
         }
-        // A grouped consumer may count winners without reading the columns
-        // that distinguish tied peers. Only direct projections and predicates
-        // can carry this proof. DISTINCT and joins can observe multiplicities.
+        // A projection or group can discard the only difference between tied
+        // winners. Include predicate columns and stop at multiplicity boundaries.
         val reads = node match {
           case a: Aggregate => Some(a.references)
           case p: Project =>
-            groupedRead.map { fields =>
-              AttributeSet(p.projectList.filter(e => fields.contains(e.toAttribute)).flatMap(_.references))
-            }
-          case _: Filter | _: Sort | _: SubqueryAlias => groupedRead.map(_ ++ node.references)
+            val fields = observed.getOrElse(p.outputSet)
+            Some(AttributeSet(p.projectList.filter(e => fields.contains(e.toAttribute)).flatMap(_.references)))
+          case _: Filter | _: Sort | _: SubqueryAlias => observed.map(_ ++ node.references)
           case _                                      => None
         }
         validate(child, used.intersect(child.outputSet), ranks.intersect(child.outputSet), reads)
@@ -769,6 +767,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def sourceKey(a: Aggregate, needed: AttributeSet): Boolean =
       grouped(a, needed.toSeq).forall(functionOf(_, a.groupingExpressions))
 
+    private def generatedOwners(node: LogicalPlan, terms: Terms): Boolean =
+      node.exists(_.isInstanceOf[Generate]) && terms.forall(owner(node, _, allowPeer = false, inherited = true))
+
     // A replay of rn=1 need not pick the stored winner. Match lookup IDs
     // before ranking when the requested owners are partition-local.
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
@@ -778,7 +779,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else replay(node, d, old = false, allowPeers = true)
         project(input, terms)
       }
-      if (node.exists(_.isInstanceOf[Generate]) && terms.forall(owner(node, _, allowPeer = false, inherited = true))) {
+      if (generatedOwners(node, terms)) {
         val needed = AttributeSet((d.terms ++ terms).flatMap(_.references))
         memberCandidates(node, needed) match {
           case Some(candidates) => return project(d.copy(beforeRank = true).restrict(candidates), terms)
@@ -826,10 +827,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else lookup(n, foreign, foreign.indices)
         case _ => lookup(n, foreign, foreign.indices)
       }
-      // When each role groups by the same owner, both signed images already
-      // supply the key. Do not run the preserved winners to rediscover it.
+      // When the lookup carries every owner key, both signed images already
+      // identify the groups. Generated rows inherit these keys too. Replaying
+      // their parent aggregate here could needlessly evaluate an unordered sum.
       val aligned = terms.map(t => pair.left.indexWhere(_.semanticEquals(t)))
-      if (groupedInput && aligned.forall(_ >= 0)) affected(j.right, aligned.map(pair.right))
+      if (
+        aligned.forall(_ >= 0) && (groupedInput ||
+          (refreshType == RefreshTypeCode.GroupRecompute && generatedOwners(j.left, terms)))
+      )
+        affected(j.right, aligned.map(pair.right))
       else if (j.right.exists(_.isInstanceOf[Generate])) trace(j.right, pair.right)
       else lookup(j.right, pair.right, pair.right.indices)
     }

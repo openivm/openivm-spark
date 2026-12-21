@@ -211,6 +211,30 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     check()
   }
 
+  it("uses the owner key of generated periods when only the annual lookup changes") {
+    sql("CREATE TABLE sg_bounds(k INT,y INT,n DOUBLE) USING DELTA")
+    sql("CREATE TABLE sg_lookup(k INT,y INT,t INT) USING DELTA")
+    sql("INSERT INTO sg_bounds VALUES (1,2024,0.2),(1,2024,0.3),(2,2025,1.0),(NULL,2025,2.0)")
+    sql("INSERT INTO sg_lookup VALUES (1,2024,3),(2,2025,5),(NULL,2025,7)")
+    val body = """WITH annual AS (SELECT k,y,SUM(n) AS v FROM sg_bounds GROUP BY k,y),
+      |bounds AS (SELECT k,MIN(CASE WHEN v>0 THEN y END) AS first_year FROM annual GROUP BY k),
+      |periods AS (SELECT k,EXPLODE(SEQUENCE(first_year,2026)) AS yr FROM bounds)
+      |SELECT p.k,p.yr,MAX(e.t) AS last_seen FROM periods p
+      |LEFT JOIN sg_lookup e ON p.k <=> e.k AND e.y <= p.yr GROUP BY p.k,p.yr""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sg_periods $strict AS $body")
+    val before = mvDataVersion("sg_periods")
+    sql("UPDATE sg_lookup SET t=t+1 WHERE k=1 OR k IS NULL")
+    guarded("sg_periods").getAs[String]("outcome") shouldBe "incremental_executed"
+    assertMvCorrect("sg_periods", body)
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", before + 1)
+      .load(mvDataLocation("sg_periods"))
+      .where("k=2")
+      .count() shouldBe 0L
+  }
+
   it("rejects changed date semantics before repairing a lagging grouped cursor") {
     val zone = "spark.sql.session.timeZone"
     MvCommandHelper.withSessionConf(spark, Map(zone -> "UTC")) {
