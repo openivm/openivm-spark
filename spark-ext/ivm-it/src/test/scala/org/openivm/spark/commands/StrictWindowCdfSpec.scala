@@ -339,6 +339,29 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     rejectWithoutProgress("sw_filtered").getMessage should include("ROW_NUMBER")
   }
 
+  it("carries a first-place filter through an anti join but checks the fields that decide membership") {
+    sql("CREATE TABLE sw_stock(k INT, ref INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_quotes(ref INT, price INT, seller INT) USING DELTA")
+    sql("CREATE TABLE sw_blocked(id INT) USING DELTA")
+    sql("INSERT INTO sw_stock VALUES (1,9,1),(2,9,1),(3,7,1)")
+    sql("INSERT INTO sw_quotes VALUES (9,10,1),(9,10,2),(7,8,2)")
+    sql("INSERT INTO sw_blocked VALUES (1)")
+    def query(field: String) = s"""WITH items AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY rev DESC) rn FROM sw_stock
+      |), quotes AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY ref ORDER BY price) pos FROM sw_quotes
+      |), prices AS (
+      | SELECT q.ref,q.price FROM quotes q LEFT ANTI JOIN sw_blocked b ON q.$field=b.id WHERE q.pos=1
+      |)
+      |SELECT i.k,i.rev,p.price FROM items i LEFT JOIN prices p ON i.ref=p.ref WHERE i.rn=1""".stripMargin
+    val safe = query("ref")
+    sql(s"CREATE MATERIALIZED VIEW sw_available $strict AS $safe")
+    sql(s"CREATE MATERIALIZED VIEW sw_by_seller $strict AS ${query("seller")}")
+    sql("INSERT INTO sw_stock VALUES (1,9,2)")
+    refresh("sw_available", safe, "k<>1")
+    rejectWithoutProgress("sw_by_seller").getMessage should include("ROW_NUMBER")
+  }
+
   it("renumbers distinct tuples only within changed owners when no ordinal escapes") {
     sql("CREATE TABLE sw_team_events(team INT, event INT) USING DELTA")
     sql("CREATE TABLE sw_fixes(team INT, ts INT) USING DELTA")

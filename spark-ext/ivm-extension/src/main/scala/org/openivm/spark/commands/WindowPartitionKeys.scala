@@ -495,10 +495,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         }
         def rankOnes(e: Expression) =
           AttributeSet(splitConjunctivePredicates(e).flatMap(WindowRankOne.oneRankAttribute))
+        // A semi or anti join filters its left rows without projecting the right.
+        def membershipLeft(j: Join): Boolean =
+          (child eq j.left) && (j.joinType == LeftAnti || j.joinType == LeftSemi)
         val ranks = node match {
           case f: Filter  => first ++ rankOnes(f.condition)
           case p: Project => AttributeSet(first.toSeq.flatMap(WindowRankOne.atWindow(_, List(p))))
           case _: SubqueryAlias | _: Sort | _: Distinct => first
+          case j: Join if membershipLeft(j)             => first
           case j: Join if j.joinType == Inner || ((child eq j.right) && j.joinType != FullOuter) =>
             j.condition.map(rankOnes).getOrElse(AttributeSet.empty)
           case _ => AttributeSet.empty
@@ -511,6 +515,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val fields = observed.getOrElse(p.outputSet)
             Some(AttributeSet(p.projectList.filter(e => fields.contains(e.toAttribute)).flatMap(_.references)))
           case _: Filter | _: Sort | _: SubqueryAlias => observed.map(_ ++ node.references)
+          case j: Join if membershipLeft(j)           => observed.map(_ ++ j.references.intersect(child.outputSet))
           case _                                      => None
         }
         validate(child, used.intersect(child.outputSet), ranks.intersect(child.outputSet), reads)
