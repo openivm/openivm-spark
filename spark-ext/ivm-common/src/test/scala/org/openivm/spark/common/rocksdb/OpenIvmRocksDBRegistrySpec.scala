@@ -26,6 +26,30 @@ import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
 import scala.concurrent.{Await, ExecutionContext, Future}
 
+private[rocksdb] object OpenIvmRestoreCrashReader {
+  val MidReadExit = 73
+
+  def main(args: Array[String]): Unit = {
+    val spark = SparkSession
+      .builder()
+      .master("local[1]")
+      .appName("state-sync-crash-reader")
+      .config("spark.ui.enabled", "false")
+      .config("spark.driver.host", "localhost")
+      .config("spark.driver.bindAddress", "127.0.0.1")
+      .config("spark.sql.warehouse.dir", args(0))
+      .config(FeatureGate.StatePathKey, args(0))
+      .config(FeatureGate.StateSyncUriKey, args(1))
+      .getOrCreate()
+    // Stop between reading the dependency and opening the referenced MV, without closing the registry.
+    OpenIvmRocksDBRegistry.setAfterSlotSelectionHookForTesting { path =>
+      if (path == args(3)) Runtime.getRuntime.halt(MidReadExit)
+    }
+    MvCatalog.viewsForSource(spark, args(2))
+    sys.error("did not reach the restored MV")
+  }
+}
+
 class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with Matchers {
   private val TestStateSyncKey                = "spark.openivm.test.stateSync.key"
   private val RegistryRaceTimeout             = 30.seconds
@@ -972,6 +996,87 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
         intercept[java.io.IOException](OpenIvmStateSync.backupNow(spark))
         published shouldBe before
       }
+    }
+
+    def preWitnessSnapshot(f: Lineage, layout: String, meta: MvMetadata): Unit = {
+      OpenIvmStateSync.setStateSyncUriHookForTesting(_ => None)
+      MvCatalog.upsert(f.spark, meta)
+      val original = f.park(f.local)
+      if (layout == "flat") {
+        Files.delete(f.remote.toPath)
+        Files.move(original.toPath, f.remote.toPath)
+      } else {
+        // Pack the closed, pre-sync stores without letting today's checkpoint writer seal them.
+        val generation = s"0000000000000000001-${UUID.randomUUID()}"
+        val control    = f.remote.toPath.resolve(".openivm-state-sync")
+        val snapshot   = Files.createDirectories(control.resolve(s"snapshots/$generation"))
+        val archive    = snapshot.resolve("snapshot.zip").toFile
+        val paths      = Files.walk(original.toPath)
+        val files =
+          try paths.iterator().asScala.map(_.toFile).filter(_.isFile).toVector
+          finally paths.close()
+        val sha    = OpenIvmSnapshotArchive.pack(original, files, archive, _ => ())
+        val commit = Files.createDirectories(control.resolve("commits")).resolve(s"$generation.commit")
+        Files.write(commit, RocksDBCodec.utf8(s"OPENIVM_STATE_SNAPSHOT_V2\n$generation\n${archive.length()}\n$sha\n"))
+      }
+    }
+
+    for (layout <- Seq("packed", "flat"); stop <- Seq("read", "crash")) {
+      it(s"restarts before backup after a $layout pre-witness restore ($stop)") {
+        val f    = new Lineage
+        val meta = sourceSharingMeta(1, "original")
+        preWitnessSnapshot(f, layout, meta)
+        val before = f.published
+        val mv     = OpenIvmStatePaths.perMvDbPath(f.spark, meta.name.unquotedString)
+        if (stop == "read") {
+          MvCatalog.lookup(f.spark, meta.name) shouldBe Some(meta)
+          f.restart()
+        } else {
+          val jvm = java.lang.management.ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
+            .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
+          val args = Seq(
+            "-cp",
+            System.getProperty("java.class.path"),
+            "org.openivm.spark.common.rocksdb.OpenIvmRestoreCrashReader",
+            f.state.getAbsolutePath,
+            f.remote.toURI.toString,
+            SourceSharingSource,
+            mv
+          )
+          val log = new File(f.state, "reader.log")
+          val process = new ProcessBuilder(
+            (Seq(new File(System.getProperty("java.home"), "bin/java").getAbsolutePath) ++ jvm ++ args): _*
+          ).redirectErrorStream(true).redirectOutput(log).start()
+          try {
+            process.waitFor(120, TimeUnit.SECONDS) shouldBe true
+            if (process.exitValue() != OpenIvmRestoreCrashReader.MidReadExit)
+              fail(
+                s"Reader exited ${process.exitValue()}: ${RocksDBCodec.fromUtf8(Files.readAllBytes(log.toPath)).takeRight(2048)}"
+              )
+          } finally if (process.isAlive) process.destroyForcibly()
+        }
+        new File(mv, "CURRENT").isFile shouldBe true
+        MvCatalog.viewsForSource(f.spark, SourceSharingSource) shouldBe Seq(meta)
+        f.published shouldBe before
+        OpenIvmStateSync.backupNow(f.spark)
+        f.park(f.local)
+        MvCatalog.viewsForSource(f.spark, SourceSharingSource) shouldBe Seq(meta)
+      }
+    }
+
+    it("leaves the root empty when a restored shard lacks a required modern head") {
+      val f    = new Lineage
+      val meta = sourceSharingMeta(1, "original")
+      preWitnessSnapshot(f, "flat", meta)
+      val edge    = new File(OpenIvmStatePaths.sourceDependencyDbPath(f.spark, SourceSharingSource))
+      val remote  = f.remote.toPath.resolve(f.local.toPath.relativize(edge.toPath))
+      val marker  = remote.resolve("openivm-manifests/MANIFEST-1")
+      val invalid = RocksDBCodec.utf8(s"""{"version":1,"txnId":"${UUID.randomUUID()}"}""")
+      Files.write(marker, invalid)
+      intercept[java.io.IOException](MvCatalog.list(f.spark)).getMessage should include("incomplete local state")
+      f.local.exists() shouldBe false
+      f.state.list().exists(_.startsWith(".openivm-state-restore-")) shouldBe false
+      Files.readAllBytes(marker) shouldBe invalid
     }
 
     Seq("local", "restored").foreach { origin =>
