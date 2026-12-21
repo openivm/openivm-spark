@@ -323,7 +323,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
         case j @ Join(_, r, LeftAnti | LeftSemi, Some(on), _)
             if refreshType == RefreshTypeCode.WindowPartition && rowLocalPrefix(r) =>
-          partitionMembership(j, on).getOrElse(j)
+          val membership =
+            if (safeProbe(on) && safeOwnerInput(r) && r.exists(_.isInstanceOf[Join])) {
+              val refs = on.references.intersect(r.outputSet)
+              // A lookup-only commit must still reach the existing change proof.
+              membershipPrefix(r, refs)
+                .filter(q => !changedInput(r) || changedInput(j.left) || changedInput(q))
+                .fold(j)(q => j.copy(right = q))
+            } else j
+          partitionMembership(membership, on).getOrElse(membership)
         // Keep the owner side of a grid on the left. Attribute identities and
         // output order still match the original projection.
         case j @ Join(l, r, Inner | Cross, condition, _)
@@ -331,6 +339,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               !l.exists(_.isInstanceOf[Window]) && !changedInput(l) =>
           Project(j.output, j.copy(left = r, right = l, joinType = Cross, condition = None))
       }
+    // An existence test needs only the right-hand join columns. A LEFT
+    // JOIN on that side can multiply matching rows, but never remove them.
+    private def membershipPrefix(node: LogicalPlan, needed: AttributeSet): Option[LogicalPlan] = {
+      if (sources.containsKey(node) || !needed.subsetOf(node.outputSet)) return None
+      node match {
+        case p: Project if p.outputSet.size == p.output.size =>
+          val used = p.projectList.filter(e => needed.contains(e.toAttribute))
+          membershipPrefix(p.child, AttributeSet(used.flatMap(_.references))).map(Project(used, _))
+        case a: SubqueryAlias => membershipPrefix(a.child, needed)
+        case f: Filter        => membershipPrefix(f.child, needed ++ f.references).map(c => f.copy(child = c))
+        case Join(l, r, LeftOuter, _, _) if needed.subsetOf(l.outputSet) && directLookup(r) => Some(l)
+        case _                                                                              => None
+      }
+    }
+
     // A membership test on a partition key admits every candidate or none.
     // Apply it before checking tied winners. A tie in an excluded partition
     // must not prevent the refresh of an owner that probes that partition.
@@ -945,7 +968,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           (refreshType == RefreshTypeCode.GroupRecompute && generatedOwners(j.left, terms)))
       )
         affected(j.right, aligned.map(pair.right))
-      else if (j.right.exists(_.isInstanceOf[Generate])) trace(j.right, pair.right)
+      else if (
+        refreshType == RefreshTypeCode.WindowPartition &&
+        pair.right.forall(safeProbe) && terms.forall(t => safeProbe(t) && functionOf(t, pair.left))
+      ) {
+        // A deterministic spelling of an equality key is the same on both
+        // sides of a match. Read that spelling from the changed side too.
+        val projected = terms.map(_.transformDown {
+          case e if pair.left.exists(_.semanticEquals(e)) => pair.right(pair.left.indexWhere(_.semanticEquals(e)))
+        })
+        affected(j.right, projected)
+      } else if (j.right.exists(_.isInstanceOf[Generate])) trace(j.right, pair.right)
       else lookup(j.right, pair.right, pair.right.indices)
     }
 
@@ -1502,10 +1535,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               val selected    = read(j.left, bound, old)
               val linked      = pair.left.map(term => bound.terms.indexWhere(_.semanticEquals(term)))
               val sharedRight = d.sharedBy(pair.left)
+              def membership = (j.joinType == LeftAnti || j.joinType == LeftSemi) && safeOwnerInput(
+                j.right
+              ) && sourceRows(j.right, pair.right)
               val joined =
                 if (
                   (joinedPaths && j.joinType == Inner && sourceRows(j.right, j.right.output)) ||
-                  (refreshType == RefreshTypeCode.WindowPartition && directLookup(j.right))
+                  (refreshType == RefreshTypeCode.WindowPartition && (directLookup(j.right) || membership))
                 ) {
                   // Original join predicates already restrict the lookup to the bounded prefix.
                   // Avoid a second semi join and materializing the same prefix twice.

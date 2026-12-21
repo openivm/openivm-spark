@@ -385,6 +385,37 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     rejectWithoutProgress("sw_eligible_sellers").getMessage should include("ROW_NUMBER")
   }
 
+  it("preserves membership filters and derived spellings of a ranked equality key") {
+    sql("CREATE TABLE sw_devices_log(k STRING, ts INT) USING DELTA")
+    sql("CREATE TABLE sw_suspended(k STRING, enabled BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sw_markers(k STRING, flag INT) USING DELTA")
+    sql("INSERT INTO sw_devices_log VALUES (' A ',1), ('a',2), ('b',3), ('stable',4)")
+    sql("INSERT INTO sw_suspended VALUES (' A ',true), ('a',false), ('b',true)")
+    sql("INSERT INTO sw_markers VALUES (' A ',1), (' A ',2), ('a',1)")
+    def query(guard: String) = s"""WITH priority AS (
+      | SELECT s.k, s.enabled, m.flag FROM sw_suspended s LEFT JOIN sw_markers m ON s.k=m.k WHERE s.enabled $guard
+      |), latest AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) rn FROM sw_devices_log
+      |), other AS (
+      | SELECT d.k, d.ts FROM latest d LEFT ANTI JOIN priority e ON d.k=e.k WHERE d.rn=1
+      |), all_items AS (
+      | SELECT k,flag AS ts FROM priority UNION DISTINCT SELECT k,ts FROM other
+      |), final AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) pos FROM all_items
+      |)
+      |SELECT k, LOWER(TRIM(k)) AS normalized, ts FROM final WHERE pos=1""".stripMargin
+    val any    = query("")
+    val marked = query("AND m.flag=1")
+    sql(s"CREATE MATERIALIZED VIEW sw_any_excluded $strict AS $any")
+    sql(s"CREATE MATERIALIZED VIEW sw_marked_excluded $strict AS $marked")
+    sql("UPDATE sw_suspended SET enabled=false WHERE k=' A '")
+    sql("INSERT INTO sw_devices_log VALUES ('a',5)")
+    refresh("sw_any_excluded", any, "k='stable'")
+    refresh("sw_marked_excluded", marked, "k='stable'")
+    sql("INSERT INTO sw_markers VALUES ('b',1)")
+    refresh("sw_marked_excluded", marked, "k<>'b'")
+  }
+
   it("repairs DISTINCT lookup rows when the spelling of a ranked key changes") {
     sql("CREATE TABLE sw_devices(id STRING, ts INT, alt STRING) USING DELTA")
     sql("CREATE TABLE sw_detail(id STRING, v INT) USING DELTA")
