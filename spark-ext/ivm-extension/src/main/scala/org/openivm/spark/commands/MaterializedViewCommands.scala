@@ -4725,6 +4725,18 @@ case class CreateMaterializedViewCommand(
     val loadLease =
       if (protectBeforeLoad) Some(CreateLoadLease.acquire(spark, watermarkProps(InterceptLoadKey))) else None
     try {
+      // The check above ran before the lease. A prune retires a load edge only while it holds the lease.
+      if (
+        protectBeforeLoad && recoveredLoad.exists(recovered =>
+          !MvCatalog.protectsLoad(
+            spark,
+            name,
+            qualNames,
+            interceptLoadEdge(originalQueryText, qualNames, recovered, dataLocation)
+          )
+        )
+      )
+        throw new IllegalStateException(s"Refusing to reuse an unprotected intercept CREATE at $dataLocation")
       def startPreparation(): Unit =
         preparedMetadata = Some(MvCatalog.prepareCreateAsync(spark, name, meta.sourceTables, preparationProof))
       def awaitPreparation(): Unit = {
@@ -8107,6 +8119,7 @@ case class RefreshMaterializedViewCommand(
         var stmtCounter     = 0
         var journalPath     = Option.empty[String]
         var rangeRebaseline = Option.empty[RangeAggregateState.Prepared]
+        var promotionLoad   = Option.empty[(CreateLoadLease.Lease, String)]
         try {
           // The signed view-delta of this recompute. Produced for THIS view,
           // not merely for cascade propagation: a FULL_REFRESH MV that
@@ -8169,6 +8182,24 @@ case class RefreshMaterializedViewCommand(
           val checkRange =
             (canSeed && meta.properties.contains(RangeAggregateState.Property)) || clockedProgram.exists(_.usesRanges)
           val forcedCdf = forcedFull && propagation.mode == ChangeFeedMode.Cdf
+          // A FULL view is no reader until its incremental registration commits. Keep every stage of its
+          // sources from before its baseline cut until the promotion commits or rolls back.
+          if (
+            initializingPolicy && previous.refreshPolicy == RefreshPolicy.Full && !forcedFull &&
+            propagation.requiresDmlInterception && !FeatureGate.deltaCatalogEnabled(spark)
+          ) {
+            val loadId = UUID.randomUUID().toString
+            val lease  = CreateLoadLease.acquire(spark, loadId)
+            val edge = InterceptLoadEdge.encode(
+              UUID.randomUUID().toString,
+              loadId,
+              meta.location,
+              meta.sourceTables,
+              adoptable = false
+            )
+            promotionLoad = Some(lease -> edge)
+            MvCatalog.protectLoad(spark, meta.name, meta.sourceTables, edge)
+          }
           val baseline =
             if (clocked || initializingPolicy || snapshotBoundRecompute || forcedCdf)
               Some(
@@ -8521,7 +8552,16 @@ case class RefreshMaterializedViewCommand(
               s"Full refresh of '${sqlIdent(name)}' failed: ${t.getMessage}\nAssembled SQL:\n$sqlSnippet",
               t
             )
-        } finally rangeRebaseline.foreach(_.discardIfUnpublished(meta))
+        } finally {
+          rangeRebaseline.foreach(_.discardIfUnpublished(meta))
+          promotionLoad.foreach { case (lease, edge) =>
+            try MvCatalog.expirePreparation(spark, meta.name, meta.sourceTables, edge)
+            catch {
+              case NonFatal(error) =>
+                logWarning(s"[openivm] ${sqlIdent(name)} keeps its promotion edges until a prune retires them: $error")
+            } finally lease.release()
+          }
+        }
         Seq.empty
       }
       def publishRanges(

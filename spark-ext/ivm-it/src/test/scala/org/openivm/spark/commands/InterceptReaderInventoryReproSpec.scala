@@ -1,11 +1,14 @@
 package org.openivm.spark.commands
 
 import java.util.{Locale, UUID}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{MvCatalog, StagingCatalog}
+import org.openivm.spark.common.{LoadEdgeRetirementInjection, MvCatalog, StagingCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+
+import scala.util.Try
 
 class InterceptReaderInventoryReproSpec extends IvmParitySpecBase("intercept-reader-inventory") with InterceptMode {
   override protected def extraSparkConf: Map[String, String] = Map("spark.openivm.catalog.backend" -> "rocksdb")
@@ -300,5 +303,42 @@ class InterceptReaderInventoryReproSpec extends IvmParitySpecBase("intercept-rea
     assertQuietReplay(fast, query)
     val failure = intercept[Exception](sql(ddl).collect())
     causes(failure).map(_.getMessage).mkString(" ") should include("unprotected intercept CREATE")
+  }
+
+  it("refuses a retry while a prune retires the superseded load it would adopt") {
+    val source = "default.iri_race_src"
+    val other  = "default.iri_race_other"
+    val query  = s"SELECT id FROM $source"
+    val fast   = "iri_race_fast"
+    val late   = "iri_race_late"
+    val view   = TableIdentifier("iri_race_mv", Some("default"))
+    val ddl    = s"CREATE MATERIALIZED VIEW ${view.unquotedString} AS $query"
+    Seq(source, other).foreach { table =>
+      sql(s"CREATE TABLE $table (id INT) USING DELTA")
+      sql(s"INSERT INTO $table VALUES (1)")
+    }
+    sql(s"CREATE MATERIALIZED VIEW $fast AS $query")
+    loseAfterLoad(view, ddl, MvCatalog.lookup(spark, TableIdentifier(fast)).get.querySql, sources(fast))
+    sql(s"INSERT INTO $source VALUES (2)")
+    val stage = latestStage(source, fast)
+    refreshMv(fast)
+    StagingCatalog.referencedStagingPaths(spark) should contain(stage)
+    sql(s"CREATE MATERIALIZED VIEW ${view.unquotedString} REFRESH POLICY FULL AS SELECT id FROM $other")
+    sql(s"CREATE MATERIALIZED VIEW $late AS $query")
+    // Another session drops the FULL view and retries the lost CREATE after the prune saw it superseded.
+    val paused = new AtomicBoolean(false)
+    LoadEdgeRetirementInjection.withBeforeRetire { _ =>
+      if (paused.compareAndSet(false, true)) {
+        sql(s"DROP MATERIALIZED VIEW ${view.unquotedString}")
+        Try(sql(ddl).collect())
+      }
+    }(StagingCatalog.pruneAfterRefresh(spark, fast, MvCatalog.list(spark), pruneOwnDelta = false))
+    paused.get shouldBe true
+    MvCatalog.lookup(spark, view) shouldBe empty
+    StagingCatalog.referencedStagingPaths(spark) should not contain stage
+    val failure = intercept[Exception](sql(ddl).collect())
+    causes(failure).map(_.getMessage).mkString(" ") should include("unprotected intercept CREATE")
+    assertMvCorrect(fast, query)
+    assertMvCorrect(late, query)
   }
 }

@@ -11,12 +11,15 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
-/** Liveness of an intercept CREATE's initial load across drivers that share a state root.
+/** The lifetime of an intercept load across drivers that share a state root.
   *
-  * The CREATE holds an exclusive byte-range lock, keyed by its load id, in one file beside the
-  * state root. It takes the lock before it writes the load's reverse edges and keeps it until it
-  * registers the view or ends. The operating system releases the lock with the driver, so an
-  * edge whose lock no one holds belongs to a finished, failed or lost attempt.
+  * A CREATE, or a FULL view's promotion to incremental, holds an exclusive byte-range lock keyed
+  * by its load id in one file beside the state root. It takes the lock before it writes the load's
+  * reverse edges and keeps it until it registers the view or ends. The operating system releases
+  * the lock with the driver, so an edge whose lock no one holds belongs to a finished, failed or
+  * lost attempt. A prune holds the same lock while it decides whether such an edge is still needed
+  * and retires it, so no retry checks the edge and no command registers over it meanwhile. Holders
+  * exclude each other within one JVM, too.
   */
 private[spark] object CreateLoadLease {
   private val FileName = "_openivm-create-loads.lock"
@@ -34,31 +37,15 @@ private[spark] object CreateLoadLease {
   }
 
   private final class Root(channel: FileChannel) {
-    private val held = mutable.HashMap.empty[Long, (FileLock, Int)]
+    private val held = mutable.HashMap.empty[Long, FileLock]
 
-    def tryAcquire(region: Long): Boolean = held.get(region) match {
-      case Some((lock, count)) =>
-        held(region) = lock -> (count + 1)
+    def tryAcquire(region: Long): Boolean =
+      !held.contains(region) && Option(channel.tryLock(region, 1L, false)).exists { lock =>
+        held(region) = lock
         true
-      case None =>
-        Option(channel.tryLock(region, 1L, false)).exists { lock =>
-          held(region) = lock -> 1
-          true
-        }
-    }
-
-    def release(region: Long): Unit = held.get(region).foreach { case (lock, count) =>
-      if (count > 1) held(region) = lock -> (count - 1)
-      else {
-        held.remove(region)
-        lock.release()
       }
-    }
 
-    def isLive(region: Long): Boolean = held.contains(region) || {
-      val probe = channel.tryLock(region, 1L, false)
-      probe == null || { probe.release(); false }
-    }
+    def release(region: Long): Unit = held.remove(region).foreach(_.release())
   }
 
   // One channel per file for the JVM's lifetime: closing any descriptor of the file would drop
@@ -78,28 +65,28 @@ private[spark] object CreateLoadLease {
     }
   }
 
-  private def open(path: Path, create: Boolean): Option[Root] =
-    Option(roots.get(path)).orElse {
-      if (!create && !Files.exists(path)) None else Some(roots.computeIfAbsent(path, openRoot))
-    }
+  private def open(spark: SparkSession): Root = roots.computeIfAbsent(file(spark), openRoot)
 
-  /** Hold `loadId` until [[Lease.release]]. Fails while another driver holds it. Another driver's
-    * [[isLive]] probe holds the lock only briefly, so it is retried for half a second.
+  /** Hold `loadId` until [[Lease.release]]. Fails while a running command holds it. A prune holds
+    * it only while it examines one edge, so it is retried for five seconds.
     */
   def acquire(spark: SparkSession, loadId: String): Lease = {
-    val root     = open(file(spark), create = true).get
+    val root     = open(spark)
     val locked   = region(loadId)
-    val deadline = System.nanoTime() + 500000000L
+    val deadline = System.nanoTime() + 5000000000L
     while (!root.synchronized(root.tryAcquire(locked))) {
       if (System.nanoTime() > deadline)
-        throw new IllegalStateException(s"Intercept CREATE load $loadId is held by another driver")
+        throw new IllegalStateException(s"Intercept load $loadId is held by another command")
       Thread.sleep(10L)
     }
     new Lease(root, locked)
   }
 
-  /** Whether a running CREATE holds `loadId`. Unreadable lock state counts as live. */
-  def isLive(spark: SparkSession, loadId: String): Boolean =
-    try open(file(spark), create = false).exists(root => root.synchronized(root.isLive(region(loadId))))
-    catch { case NonFatal(_) => true }
+  /** Hold `loadId` if no one does. `None` while a command holds it or its lock cannot be read. */
+  def tryHold(spark: SparkSession, loadId: String): Option[Lease] =
+    try {
+      val root   = open(spark)
+      val locked = region(loadId)
+      if (root.synchronized(root.tryAcquire(locked))) Some(new Lease(root, locked)) else None
+    } catch { case NonFatal(_) => None }
 }

@@ -492,6 +492,23 @@ private[spark] object InterceptLoadEdge {
     } catch { case scala.util.control.NonFatal(_) => true }
 }
 
+/** Test hook run while a prune holds a load edge's lease, just before it retires the edge. */
+private[spark] object LoadEdgeRetirementInjection {
+  @volatile private var hook: String => Unit = null
+
+  def withBeforeRetire[A](run: String => Unit)(body: => A): A = synchronized {
+    val previous = hook
+    hook = run
+    try body
+    finally hook = previous
+  }
+
+  private[common] def beforeRetire(reader: String): Unit = {
+    val run = hook
+    if (run != null) run(reader)
+  }
+}
+
 /** RocksDB-backed catalog for materialized-view metadata. */
 private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
 
@@ -820,10 +837,11 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   }
 
   /** Readers of `source` that must still consume its stages, read from per-view metadata after a
-    * prune scan, with their bound intercept cuts. `None` while a running CREATE holds an edge's
-    * load, while an unregistered view's complete committed load could still be adopted, or when a
-    * reader cannot be read. Any other load edge is retired before it is ignored, so no later CREATE
-    * adopts a load whose stages were pruned.
+    * prune scan, with their bound intercept cuts. `None` while a running CREATE or promotion holds an
+    * edge's load, while an unregistered view's complete committed load could still be adopted, when a
+    * reader cannot be read, or when a load edge changed while it was examined. Any other load edge is
+    * retired before it is ignored. The prune holds the load's lease from reading the registration
+    * until the edge is gone, so no retry can check the edge and no CREATE can register over it.
     */
   private[common] def currentReaders(
       spark: SparkSession,
@@ -837,11 +855,8 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       ) { case (readers, (key, value)) =>
         val reader = RocksDBCodec.fromUtf8(key)
         val edge   = RocksDBCodec.fromUtf8(value)
-        val load   = InterceptLoadEdge.decode(edge)
         readers.flatMap { found =>
-          // A CREATE registers before it releases its load, so check the lease before the registration.
-          if (load.exists(running => CreateLoadLease.isLive(spark, running.loadId))) None
-          else
+          def classify(load: Option[InterceptLoadEdge.Load]) =
             Try(readMetadataAtPath(spark, perMvDbPath(spark, reader))).toOption.flatMap { registration =>
               registration.filter(meta =>
                 meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
@@ -857,12 +872,23 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
                         if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
                       None
                     case Some(_) =>
-                      retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source)))
-                      Some(found)
+                      LoadEdgeRetirementInjection.beforeRetire(reader)
+                      if (retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source))))
+                        Some(found)
+                      else None
                     case None => Some(found)
                   }
               }
             }
+          InterceptLoadEdge.decode(edge) match {
+            // A command registers before it releases its load, so a held lease means a running load.
+            case Some(load) =>
+              CreateLoadLease.tryHold(spark, load.loadId).flatMap { hold =>
+                try classify(Some(load))
+                finally hold.release()
+              }
+            case None => classify(None)
+          }
         }
       }
     }
@@ -881,17 +907,19 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
     }
   }
 
-  /** Reduce `reader`'s edge to a plain entry, or delete it, only while it still holds `edge`. The
-    * comparison and the write share one session, so another driver's newer preparation survives.
+  /** Reduce `reader`'s edge to a plain entry, or delete it, only while it still holds `edge`, and
+    * report whether it did. The comparison and the write share one session, so another driver's
+    * newer preparation survives.
     */
-  private def retire(db: OpenIvmRocksDB, reader: String, edge: String, keep: Boolean): Unit =
+  private def retire(db: OpenIvmRocksDB, reader: String, edge: String, keep: Boolean): Boolean =
     db.withSession {
-      if (getUtf8(db, DependentMvsCf, dependentMvKey(reader)).contains(edge))
+      val unchanged = getUtf8(db, DependentMvsCf, dependentMvKey(reader)).contains(edge)
+      if (unchanged)
         db.withBatch { batch =>
           if (keep) OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(reader), EmptyBytes)
           else OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(reader))
         }
-      ()
+      unchanged
     }
 
   def upsert(spark: SparkSession, meta: MvMetadata): Unit =
@@ -1378,6 +1406,13 @@ object MvCatalog {
     if (!FeatureGate.deltaCatalogEnabled(spark))
       OpenIvmStateBarrier.withMutation(spark) {
         RocksDbMvCatalogBackend.expirePreparation(spark, name, sources, proof)
+      }
+
+  /** Publish load edge `edge` for the registered view `name` on `sources`, as a CREATE's preparation does. */
+  private[spark] def protectLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], edge: String): Unit =
+    if (!FeatureGate.deltaCatalogEnabled(spark))
+      OpenIvmStateBarrier.withMutation(spark) {
+        RocksDbMvCatalogBackend.publishDependencies(spark, name, sources, edge)
       }
 
   /** Starts [[prepareCreate]] plus early publication of the reverse-dependency
