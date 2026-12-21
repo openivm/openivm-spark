@@ -471,11 +471,11 @@ for the root before retiring any descendant. That witness records intent, not
 removal: a still-live root must include its current readers on retry. After
 restore, an unqualified root whose registration is gone requires that exact
 witness in the requested catalog and namespace, with both binding and data
-absent. For qualified sources sharing a short name, a saved path and Delta ID
-can rule out an unrelated parent, but cannot replace the actual edge's archive
-proof. A shared descendant needs one archive proving every planned parent
-generation. If an earlier DROP recorded only part of a diamond, finish that
-narrower DROP first.
+absent. For qualified sources sharing a short name, a snapshot or version pin
+with one consistent path and Delta ID can rule out an unrelated parent. Neither
+replaces the actual edge's archive proof. A shared descendant needs one
+archive proving every planned parent generation. If an earlier DROP recorded
+only part of a diamond, finish that narrower DROP first.
 A receipt-less v1 event in a live checkpoint must match the target generation,
 action and root. Nested v1 cascades may name that same root instead of the
 immediate parent as the cause. Unexplained markers still prevent the cascade.
@@ -491,7 +491,10 @@ an orchestrator must resubmit all dropped streaming-table and materialized-view
 declarations in topological order so new checkpoints and definitions bind to
 the replacement source generation. An interrupted streaming rebuild resumes
 from its durable reset journal when the exact replacement declaration is
-retried.
+retried. Before stopping writers or advancing the journal, the retry checks
+the root and every unfinished descendant under the admission locks. A new
+reader, a changed generation or a repointed Delta alias prevents replay,
+even when state synchronization is off.
 
 Recreate previously analyzed source DataFrames/Datasets after a destructive
 same-path rebuild. OpenIVM rejects a resolved Delta reader whose bound table

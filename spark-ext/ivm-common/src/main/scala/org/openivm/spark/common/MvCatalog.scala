@@ -973,7 +973,9 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
       }
     }
 
-    (oldSources -- newSources).toSeq.sorted.foreach { sourceTable =>
+    val removed = (oldSources -- newSources).toSeq.sorted
+    if (removed.nonEmpty) ReverseIndexWriteInjection.beforeWrite()
+    removed.foreach { sourceTable =>
       val path = OpenIvmStatePaths.sourceDependencyDbPath(spark, sourceTable)
       if (OpenIvmStatePaths.isExistingDb(path)) {
         val db = openSourceDependencyDb(spark, sourceTable)
@@ -1429,6 +1431,19 @@ object MvCatalog {
       OpenIvmStateBarrier.withMutation(spark) {
         RocksDbMvCatalogBackend.expirePreparation(spark, name, sources, proof)
       }
+
+  /** Hold `name`'s lifecycle against a CREATE, replacement, promotion or DROP of that name on another
+    * driver that shares the state root, see [[CreateLoadLease.acquireView]]. The Delta catalog keeps no
+    * reverse index.
+    */
+  private[spark] def holdLifecycle(spark: SparkSession, name: TableIdentifier): Option[CreateLoadLease.Lease] =
+    if (FeatureGate.deltaCatalogEnabled(spark)) None else Some(CreateLoadLease.acquireView(spark, name.table))
+
+  private[spark] def withLifecycle[A](spark: SparkSession, name: TableIdentifier)(body: => A): A = {
+    val lease = holdLifecycle(spark, name)
+    try body
+    finally lease.foreach(_.release())
+  }
 
   /** Publish load edge `edge` for the registered view `name` on `sources`, as a CREATE's preparation does. */
   private[spark] def protectLoad(spark: SparkSession, name: TableIdentifier, sources: Seq[String], edge: String): Unit =
