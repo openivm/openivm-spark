@@ -73,4 +73,30 @@ class NestedJoinKeyBoundCdfSpec extends IvmParitySpecBase("nested-join-key-bound
     sql("INSERT INTO trades VALUES (7, 'seven twin')")
     refreshStatements()
   }
+
+  it("does not prune a computed delta key with values from an unrelated source column") {
+    sql("CREATE TABLE offset_trades (trade_id INT, label STRING, scalar_0 INT) USING DELTA")
+    sql("CREATE TABLE offset_holdings (trade_id INT, previous_trade_id INT) USING DELTA")
+    sql("CREATE TABLE offset_details (trade_id INT, name STRING) USING DELTA")
+    sql("INSERT INTO offset_trades VALUES (7, 'seven', 99)")
+    sql("INSERT INTO offset_holdings VALUES (50, 8), (60, 10)")
+    sql("INSERT INTO offset_details VALUES (50, 'A'), (60, 'B')")
+    sql("CREATE MATERIALIZED VIEW offset_rows AS SELECT * FROM offset_trades")
+    sql("CREATE MATERIALIZED VIEW offset_facts AS SELECT * FROM offset_holdings")
+    sql("CREATE MATERIALIZED VIEW offset_names AS SELECT * FROM offset_details")
+    val body = """SELECT d.trade_id, d.label, b.name
+                 |FROM (SELECT trade_id + 1 AS trade_id, label FROM offset_rows) d
+                 |JOIN (SELECT h.previous_trade_id, r.name FROM offset_facts h
+                 |      JOIN offset_names r ON h.trade_id = r.trade_id) b
+                 |ON d.trade_id = b.previous_trade_id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW offset_labels AS $body")
+    assertMvCorrect("offset_labels", body)
+
+    // The new trade must match previous_trade_id 10, even though its scalar_0 is 99.
+    sql("INSERT INTO offset_trades VALUES (9, 'nine', 99)")
+    sql("INSERT INTO offset_holdings VALUES (40, 14)")
+    sql("INSERT INTO offset_details VALUES (40, 'C')")
+    Seq("offset_rows", "offset_facts", "offset_names", "offset_labels").foreach(refreshMv)
+    assertMvCorrect("offset_labels", body)
+  }
 }

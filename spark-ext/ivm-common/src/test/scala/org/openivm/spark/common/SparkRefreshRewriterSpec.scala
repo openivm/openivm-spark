@@ -2834,7 +2834,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |  INNER JOIN t2_snapshot ON CAST(t1_account_id AS BIGINT) = t2_account_id
           |)
           |INSERT INTO openivm_delta_v SELECT * FROM t3_join""".stripMargin
-      val request = SparkRefreshRewriter.RegularNtermKeyRequest("orders", "t1_account_id", Some("BIGINT"))
+      val request = SparkRefreshRewriter.RegularNtermKeyRequest("orders", "account_id", Some("BIGINT"))
 
       val wrapped = sql.replace(
         "CAST(t1_account_id AS BIGINT) = t2_account_id",
@@ -2853,6 +2853,17 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
         .pruneRegularNtermWithLiteralKeys(pinnedView, Map(request -> Seq("10", "20"))) should include(
         "WHERE t2_account_id IN (10, 20)"
       )
+      // Only a direct projection may carry a literal key across a CTE.
+      val computed = pinnedView
+        .replace("SELECT t0_account_id, t0_mul", "SELECT t0_account_id + 1, t0_mul")
+        .replace("t1_account_id", "t1_scalar_0")
+      SparkRefreshRewriter.regularNtermKeyRequests(computed) shouldBe empty
+      val nested = pinnedView.replace("SELECT `account_id`,", "SELECT payload.account_id,")
+      SparkRefreshRewriter.regularNtermKeyRequests(nested) shouldBe empty
+      SparkRefreshRewriter.regularNtermKeyRequests(pinnedView.replace("t1_account_id", "t1_other")) shouldBe Seq(
+        request
+      )
+
       val disjunction = wrapped.replace("AND", "OR")
       SparkRefreshRewriter.regularNtermKeyRequests(disjunction) shouldBe empty
       SparkRefreshRewriter.pruneRegularNtermWithLiteralKeys(disjunction, Map(request -> Seq("10"))) shouldBe disjunction
@@ -2879,7 +2890,7 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
           |  FROM t0_delta INNER JOIN t3_join ON ((t0_trade_id) = (CAST(t1_previous_trade_id AS BIGINT)))
           |)
           |SELECT * FROM t4_join""".stripMargin
-      val request = SparkRefreshRewriter.RegularNtermKeyRequest("trades", "t0_trade_id", None)
+      val request = SparkRefreshRewriter.RegularNtermKeyRequest("trades", "trade_id", None)
 
       SparkRefreshRewriter.regularNtermKeyRequests(sql) shouldBe Seq(request)
       val rewritten = SparkRefreshRewriter.pruneRegularNtermWithLiteralKeys(sql, Map(request -> Seq("10", "20")))

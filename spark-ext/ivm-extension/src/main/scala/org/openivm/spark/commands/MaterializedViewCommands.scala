@@ -14418,15 +14418,11 @@ case class RefreshMaterializedViewCommand(
     val collected = scala.collection.mutable.Map.empty[(String, String), Option[Seq[String]]]
     requests.flatMap { request =>
       val sourceSchema = schemasByShort.get(request.sourceShortName.toLowerCase(java.util.Locale.ROOT))
-      val outputColumn = request.outputColumn.toLowerCase(java.util.Locale.ROOT)
       val sourceColumn = sourceSchema.flatMap { schema =>
-        schema.fieldNames
-          .filter { field =>
-            val normalized = field.toLowerCase(java.util.Locale.ROOT)
-            outputColumn == normalized || outputColumn.endsWith(s"_$normalized")
-          }
-          .sortBy(_.length)
-          .lastOption
+        schema.fieldNames.filter(_.equalsIgnoreCase(request.outputColumn)).toList match {
+          case List(field) => Some(field)
+          case _           => None
+        }
       }
       val safeCastType = request.castType
         .map(_.trim)
