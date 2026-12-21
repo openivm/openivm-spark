@@ -488,10 +488,11 @@ private[commands] object DeltaInputRefresh {
         query,
         pinned,
         previousMicros,
+        program,
+        snapshot,
         winner,
         checkWinner,
         legacyExact,
-        byteExactOwnerProbes = program.plan.byteExactOwnerProbes,
         exactText = exact.nonEmpty
       )
     }
@@ -521,7 +522,8 @@ private[commands] object DeltaInputRefresh {
           b => cut.feeds(b.baseTable),
           cut.insertOnly,
           _ => false,
-          profile = profile
+          profile = profile,
+          originalTables = cut.originalTables
         )
         program
           .changes(inputs, snapshot)

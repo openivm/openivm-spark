@@ -26,7 +26,8 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
   private def cursors(mv: String) = CdfWatermarkCatalog.getAll(spark, mv, meta(mv).sourceTables)
   private def receipts            = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == RefreshEvidence.StepName)
   private def state(mv: String)   = (meta(mv), mvDataVersion(mv), cursors(mv), receipts)
-  private def lag(mv: String, peer: String, cut: Long) = CdfWatermarkCatalog.put(spark, mv, s"default.$peer", cut - 1L)
+  private def lag(mv: String, peer: String, cut: Long, db: String = "default") =
+    CdfWatermarkCatalog.put(spark, mv, s"$db.$peer", cut - 1L)
 
   private def create(
       mv: String,
@@ -176,25 +177,37 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
   }
 
   // The captured-input binding refuses a substituted source before the quiet-peer proof runs.
-  private def unbound(peer: String): String =
-    s"CDF source 'default.$peer' must be a whole Delta relation or a verified public MV projection"
+  private def unbound(peer: String, db: String = "default"): String =
+    s"CDF source '$db.$peer' must be a whole Delta relation or a verified public MV projection"
 
-  private def refuses(mv: String, peer: String, guarded: Boolean): Unit = {
+  private def refuses(mv: String, peer: String, guarded: Boolean, db: String = "default"): Unit = {
     val before = state(mv)
     Seq(1, 2).foreach { _ =>
       val failure = intercept[IllegalArgumentException](refresh(mv, guarded))
-      failure.getMessage should (include(s"Cannot verify the committed CDF source default.$peer") or include(
-        unbound(peer)
+      failure.getMessage should (include(s"Cannot verify the committed CDF source $db.$peer") or include(
+        unbound(peer, db)
       ))
       state(mv) shouldBe before
     }
   }
 
-  private def refusesAfterLagAndMaintenance(mv: String, peer: String, cut: Long): Unit = {
-    lag(mv, peer, cut)
-    refuses(mv, peer, guarded = false)
+  private def refusesAfterLagAndMaintenance(mv: String, peer: String, cut: Long, db: String = "default"): Unit = {
+    lag(mv, peer, cut, db)
+    refuses(mv, peer, guarded = false, db)
     maintain(mv)
-    refuses(mv, peer, guarded = true)
+    refuses(mv, peer, guarded = true, db)
+  }
+
+  // A peer the proof cannot cover completes the ordinary no-op: no promotion and no cursor repair.
+  private def staysOrdinary(mv: String, peer: String, cut: Long, db: String = "default"): Unit = {
+    val before = state(mv)
+    maintain(mv)
+    lag(mv, peer, cut, db)
+    Seq(false, true).foreach { guarded =>
+      refresh(mv, guarded, pinned = false)
+      meta(mv) shouldBe before._1
+      cursors(mv) shouldBe before._3 + (s"$db.$peer" -> (cut - 1L))
+    }
   }
 
   // The substitute exists before the first refresh and still marks itself as a projection.
@@ -241,6 +254,127 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     spark.conf.set("spark.sql.caseSensitive", "true")
     try refusesAfterLagAndMaintenance(mv, peer, cut)
     finally spark.conf.set("spark.sql.caseSensitive", "false")
+  }
+
+  private def inDatabase[A](db: String)(body: => A): A = {
+    spark.catalog.setCurrentDatabase(db)
+    try body
+    finally spark.catalog.setCurrentDatabase("default")
+  }
+
+  private def consumer(mv: String, source: String, columns: String = "id"): String = {
+    val query = s"SELECT $columns FROM $source"
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY AUTO AS $query"
+    )
+    query
+  }
+
+  // CREATE read `facts` in `src` while the view it published lives in `pub`.
+  private def createAcrossDatabases(mv: String): (String, String) = {
+    val (src, pub) = (s"${mv}_src", s"${mv}_pub")
+    Seq(src, pub).foreach(db => sql(s"CREATE DATABASE IF NOT EXISTS $db"))
+    sql(s"CREATE TABLE $src.facts (id BIGINT) USING DELTA")
+    sql(s"INSERT INTO $src.facts VALUES (16777217)")
+    inDatabase(src)(sql(s"CREATE MATERIALIZED VIEW $pub.u REFRESH POLICY FULL AS SELECT id FROM facts"))
+    sql(s"INSERT INTO $src.facts VALUES (16777219)")
+    inDatabase(src)(refreshMv(s"$pub.u"))
+    MvProjectionSource.isProjection(spark, s"$pub.u") shouldBe true
+    (src, pub)
+  }
+
+  it("accepts a generated public peer whose query CREATE resolved in another database") {
+    val mv       = "mpp_across"
+    val (_, pub) = createAcrossDatabases(mv)
+    val query    = consumer(mv, s"$pub.u")
+    val before   = meta(mv)
+    val end      = maintain(mv)
+    refresh(mv, guarded = true, pinned = false)
+    meta(mv) shouldBe before.copy(lastVersion = end)
+    assertMvCorrect(mv, query)
+  }
+
+  // `pub.facts` is a persistent view that CREATE did not read, over the table it did read.
+  private def redirected(mv: String): (String, Long) = {
+    val (src, pub) = createAcrossDatabases(mv)
+    consumer(mv, s"$pub.u")
+    sql(s"CREATE VIEW $pub.facts AS SELECT CAST(id AS FLOAT) AS id FROM $src.facts")
+    (pub, mvDataVersion(s"$pub.u"))
+  }
+
+  it("keeps the ordinary no-op when a persistent view could stand in for the source CREATE read") {
+    val (pub, cut) = redirected("mpp_redirect")
+    staysOrdinary("mpp_redirect", "u", cut, pub)
+  }
+
+  it("does not certify a lossy cast that a persistent view of the source's name would justify") {
+    val (pub, cut) = redirected("mpp_redirect_cast")
+    sql(s"ALTER VIEW $pub.u AS SELECT CAST(id AS FLOAT) AS id FROM $pub.u__ivm_data")
+    staysOrdinary("mpp_redirect_cast", "u", cut, pub)
+  }
+
+  it("does not certify a lossy cast after a source was recreated with other types") {
+    val mv         = "mpp_recreated"
+    val (src, pub) = createAcrossDatabases(mv)
+    consumer(mv, s"$pub.u")
+    val cut = mvDataVersion(s"$pub.u")
+    sql(s"DROP TABLE $src.facts")
+    sql(s"CREATE TABLE $src.facts (id FLOAT) USING DELTA")
+    sql(s"ALTER VIEW $pub.u AS SELECT CAST(id AS FLOAT) AS id FROM $pub.u__ivm_data")
+    staysOrdinary(mv, "u", cut, pub)
+  }
+
+  // CREATE stored the key without a database, so only the recorded backing identity ties `prod.<peer>` to it.
+  private def bareUpstream(mv: String): (String, String) = {
+    val (prod, peer) = (s"${mv}_prod", s"${mv}_u")
+    sql(s"CREATE DATABASE IF NOT EXISTS $prod")
+    sql(s"CREATE TABLE $prod.facts (id INT) USING DELTA")
+    sql(s"INSERT INTO $prod.facts VALUES (1),(2)")
+    inDatabase(prod)(sql(s"CREATE MATERIALIZED VIEW $peer REFRESH POLICY FULL AS SELECT id FROM facts"))
+    sql(s"INSERT INTO $prod.facts VALUES (3)")
+    inDatabase(prod)(refreshMv(peer))
+    MvProjectionSource.isProjection(spark, s"$prod.$peer") shouldBe true
+    (prod, peer)
+  }
+
+  private def bareConsumer(mv: String): (String, String, Long) = {
+    val (prod, peer) = bareUpstream(mv)
+    consumer(mv, s"$prod.$peer")
+    (prod, peer, mvDataVersion(s"$prod.$peer"))
+  }
+
+  it("keeps the ordinary no-op for a peer whose stored key carries no database") {
+    val mv                = "mpp_bare"
+    val (prod, peer, cut) = bareConsumer(mv)
+    staysOrdinary(mv, peer, cut, prod)
+  }
+
+  it("rejects a table over the backing log of a peer whose stored key carries no database") {
+    val mv                = "mpp_bare_table"
+    val (prod, peer, cut) = bareConsumer(mv)
+    val dataDir           = mvDataLocation(s"$prod.$peer")
+    sql(s"DROP VIEW $prod.$peer")
+    spark.sql(s"CREATE TABLE $prod.$peer USING DELTA LOCATION '$dataDir'").collect()
+    refusesAfterLagAndMaintenance(mv, peer, cut, prod)
+  }
+
+  Seq("table", "view").foreach { decoy =>
+    it(s"rejects a lossy cast when a $decoy of the same name could stand in for the source CREATE read") {
+      val mv       = s"mpp_decoy_$decoy"
+      val (_, pub) = createAcrossDatabases(mv)
+      consumer(mv, s"$pub.u")
+      val cut = mvDataVersion(s"$pub.u")
+      decoy match {
+        case "table" => sql(s"CREATE TABLE $pub.facts (id FLOAT) USING DELTA")
+        case _       => sql(s"CREATE TEMPORARY VIEW facts AS SELECT CAST(1 AS FLOAT) AS id")
+      }
+      try {
+        // Under the decoy's FLOAT the cast looks like the one CREATE generates.
+        sql(s"ALTER VIEW $pub.u AS SELECT CAST(id AS FLOAT) AS id FROM $pub.u__ivm_data")
+        refusesAfterLagAndMaintenance(mv, "u", cut, pub)
+      } finally sql("DROP VIEW IF EXISTS facts")
+    }
   }
 
   it("accepts a generated public peer whose nested nullability Delta does not keep") {

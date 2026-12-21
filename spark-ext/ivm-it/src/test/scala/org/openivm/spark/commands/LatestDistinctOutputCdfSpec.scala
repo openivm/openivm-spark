@@ -73,7 +73,9 @@ class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-out
     val query   = sql(created.querySql).queryExecution.analyzed
     val schemas = MvCommandHelper.collectSourceSchemas(query)._2
     val end     = CdfCreateSnapshots.capture(spark, created.sourceTables, schemas, Nil, query)
-    val cut     = DeltaInputs.collect(spark, created, query, end, None)
+    val program = DeltaInputs.program(spark, created.querySql, query, created.sourceTables, Some(created))
+    val target  = DeltaLog.forTable(spark, new Path(created.location)).update()
+    val cut     = DeltaInputs.collect(spark, created, query, end, None, program, target)
     val version = end.versions(source)
     val entry   = json.readTree(cut.encoded).get("sources").get(0)
     entry.has("latest_distinct_cdf_decoder") shouldBe false
@@ -110,11 +112,12 @@ class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-out
     val query   = sql(meta.querySql).queryExecution.analyzed
     val schemas = MvCommandHelper.collectSourceSchemas(query)._2
     val end     = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
-    val cut     = DeltaInputs.collect(spark, meta, query, end, None)
+    val program = DeltaInputs.program(spark, meta.querySql, query, meta.sourceTables, Some(meta))
+    val target  = DeltaLog.forTable(spark, new Path(meta.location)).update()
+    val cut     = DeltaInputs.collect(spark, meta, query, end, None, program, target)
     cut.overwrite shouldBe true
     json.readTree(cut.encoded).get("sources").get(0).has("latest_distinct_cdf_decoder") shouldBe false
-    val target = DeltaLog.forTable(spark, new Path(meta.location)).update()
-    val clock  = meta.properties(ClockedCdf.Property)
+    val clock = meta.properties(ClockedCdf.Property)
     val intent = json.writeValueAsString(
       json
         .createObjectNode()

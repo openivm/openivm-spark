@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
@@ -379,7 +380,9 @@ class KeyedLookupCdfSpec extends IvmParitySpecBase("keyed-lookups") with CdfMode
       // The old subscription appended through the standard reader. DISTINCT hides the second replacement character.
       val schemas = MvCommandHelper.collectSourceSchemas(query)._2
       val end     = CdfCreateSnapshots.capture(spark, created.sourceTables, schemas, Nil, query)
-      val legacy  = DeltaInputs.collect(spark, created, query, end, None)
+      val program = DeltaInputs.program(spark, created.querySql, query, created.sourceTables, Some(created))
+      val target  = DeltaLog.forTable(spark, created.location).update()
+      val legacy  = DeltaInputs.collect(spark, created, query, end, None, program, target)
       val cursor =
         MvMetadata.changeWatermarkProperties(Map(source -> ChangeWatermark.DeltaVersion(end.versions(source))))
       MvCatalog.updateProperties(
