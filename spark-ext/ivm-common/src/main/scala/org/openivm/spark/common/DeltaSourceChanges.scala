@@ -15,6 +15,7 @@ import org.apache.spark.sql.delta.actions.{
   RemoveFile,
   SetTransaction
 }
+import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.functions.{col, lit, raise_error, when}
 
 import java.net.URI
@@ -64,7 +65,9 @@ object DeltaSourceChanges {
     val insertOnly: Boolean = overwrites.isEmpty && changes.nonEmpty && changes.forall(_.insertOnly)
 
     /** The caller supplies the last overwrite snapshot. Replay only the accepted commits following that snapshot. */
-    def read(spark: SparkSession): DataFrame = {
+    def read(spark: SparkSession): DataFrame = read(spark, byteExact = false)
+
+    private[spark] def read(spark: SparkSession, byteExact: Boolean): DataFrame = {
       val live = checkIdentity(log, snapshot.metadata.id, end)
       val conf = spark.sessionState.conf
       require(
@@ -75,21 +78,24 @@ object DeltaSourceChanges {
         val empty = spark.createDataFrame(spark.sparkContext.emptyRDD[Row], snapshot.schema)
         stamp(empty, "insert", new Timestamp(0L), end)
       } else if (cdf) {
-        // Delta's batch CDF reader uses the current schema, even for a bounded historical interval.
         require(
           compatible(snapshot.metadata, live.metadata) && live.protocol == snapshot.protocol,
           "Delta CDF metadata changed"
         )
         val rows = ranges(changes.map(_.version))
           .map { case (first, last) =>
-            val frame = spark.read
-              .format("delta")
-              .option("readChangeFeed", "true")
-              .option("startingVersion", first.toString)
-              .option("endingVersion", last.toString)
-              .option("ignoreMissingFiles", "false")
-              .option("ignoreCorruptFiles", "false")
-              .load(log.dataPath.toString)
+            // Retained appends and intercept stages must match earlier DeltaCDFRelation images.
+            val frame =
+              if (byteExact) CDCReader.changesToBatchDF(log, first, last, spark, readSchemaSnapshot = Some(snapshot))
+              else
+                spark.read
+                  .format("delta")
+                  .option("readChangeFeed", "true")
+                  .option("startingVersion", first.toString)
+                  .option("endingVersion", last.toString)
+                  .option("ignoreMissingFiles", "false")
+                  .option("ignoreCorruptFiles", "false")
+                  .load(log.dataPath.toString)
             val valid = col(ChangeType).isin("insert", "delete", "update_preimage", "update_postimage") &&
               col(Version).between(first, last) && col(TimestampColumn).isNotNull
             frame
@@ -334,14 +340,15 @@ object DeltaSourceChanges {
     info.operation.equalsIgnoreCase("TRUNCATE") ||
       (info.operation.equalsIgnoreCase("WRITE") && parameters(info).get("mode").contains("overwrite"))
 
-  private def wholeSource(
-      base: Snapshot,
-      info: CommitInfo,
-      previous: Long,
-      removed: Vector[AddFile],
-      added: Vector[AddFile]
-  ): Boolean = {
-    val params = parameters(info)
+  private[spark] def isLayoutOverwrite(actions: Seq[Action]): Boolean =
+    actions.collect { case info: CommitInfo => info } match {
+      case Seq(info) if info.operation == "WRITE" =>
+        val params = parameters(info)
+        params.get("mode").contains("overwrite") && !scopedOverwrite(params)
+      case _ => false
+    }
+
+  private def scopedOverwrite(params: Map[String, String]): Boolean = {
     require(
       params.get("isdynamicpartitionoverwrite").forall(Set("true", "false")) &&
         params.get("partitionoverwritemode").forall(Set("static", "dynamic")),
@@ -351,8 +358,19 @@ object DeltaSourceChanges {
       Seq("predicate", "partitionpredicate", "replacewhere", "replaceon", "replaceusing").exists(params.contains)
     val dynamic = params.get("isdynamicpartitionoverwrite").contains("true") ||
       params.get("partitionoverwritemode").contains("dynamic")
+    scoped || dynamic
+  }
+
+  private def wholeSource(
+      base: Snapshot,
+      info: CommitInfo,
+      previous: Long,
+      removed: Vector[AddFile],
+      added: Vector[AddFile]
+  ): Boolean = {
+    val params   = parameters(info)
     val oldPaths = removed.iterator.map(_.path).toSet
-    if (scoped || dynamic || added.exists(f => f.deletionVector != null || oldPaths.contains(f.path))) false
+    if (scopedOverwrite(params) || added.exists(f => f.deletionVector != null || oldPaths.contains(f.path))) false
     else if (removed.size.toLong != previous) {
       require(base.metadata.partitionColumns.nonEmpty, "Incomplete unscoped Delta overwrite")
       false

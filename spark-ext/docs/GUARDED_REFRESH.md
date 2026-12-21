@@ -40,6 +40,38 @@ evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
 
+An ahead cursor alone cannot certify a newer input version. A quiet
+promotion must prove that the intervening source history preserved the
+rows. After a batch commits, repairing a lagging cursor on another input
+is optional. If the history of a quiet input cannot be verified, the
+refresh keeps its success receipt and leaves the lagging cursor alone.
+A later append with the same schema stays pending. A schema change after
+the bounded feed or an ordinary view substituted over the same Delta log
+cannot prove the earlier input version. This also applies when a stored
+view can no longer resolve its columns, even if no cursor is ahead.
+A replaced peer does not inherit the old input's cursor. A quiet public MV
+input must still be the projection CREATE generates for its locked upstream:
+the stored catalog row, its public output names and its analyzed query fix the
+columns, and each one copies a backing column or casts it once, directly, to
+its public type. The query is analyzed in the namespace that owns the MV, and
+nested nullability, which Delta does not keep, is not compared. Public names
+follow the session resolver, so a case-only difference is refused when
+`spark.sql.caseSensitive` is `true`. The view must read the whole backing table
+at its latest version, so a time-travel or partial scan is refused. A body that
+pins another input has no earlier lookup to compare with, so this proof alone
+admits the peer. A filter, computed column, extra type conversion, renamed or
+missing column, unmarked view, or table over the same backing log is refused
+before any advancement, including one that existed before the refresh began.
+A view that Spark can no longer analyze is refused the same way, never raised
+after the success receipt. The catalog row cannot prove the HAVING or Top-K
+view of an upstream whose policy was switched. A refresh with such a peer
+returns its ordinary no-op and credits no target maintenance and repairs no
+cursor, so the earlier version stays until the peer is read again.
+Ordinary
+`REFRESH` can retain its existing version without repairing cursors when
+legacy identity records are absent or a clocked no-op verified a benign
+target property update. Guarded refresh still requires the physical ID.
+
 For a scoped `INCREMENTAL STRICT` CDF window refresh, `incremental_executed`
 with reason `window_partition_keys` means the engine applied affected input
 domains below the windows. The `window_execution_scope` profile step reports
