@@ -296,6 +296,23 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_bound_matches", query, "id<>1")
   }
 
+  it("traces an exploded member to its ranked owner and keeps a losing member out of the result") {
+    sql("CREATE TABLE sw_groups(k INT,ts INT,members ARRAY<INT>) USING DELTA")
+    sql("CREATE TABLE sw_health(id INT,v INT) USING DELTA")
+    sql("INSERT INTO sw_groups VALUES (1,1,array(7)),(1,2,array(8)),(2,1,array(7,7)),(3,1,array(4))")
+    sql("INSERT INTO sw_health VALUES (7,1),(8,2),(4,5)")
+    val query = """WITH ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) rn FROM sw_groups),
+      |members AS (SELECT k,member FROM ranked LATERAL VIEW EXPLODE(members) m AS member WHERE rn=1),
+      |scored AS (SELECT k,member,h.v,ROW_NUMBER() OVER (PARTITION BY k,member ORDER BY v DESC) chosen
+      | FROM members m LEFT JOIN sw_health h ON m.member=h.id)
+      |SELECT k,member,v FROM scored WHERE chosen=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_team $strict AS $query")
+    sql("UPDATE sw_health SET v=6 WHERE id=7")
+    refresh("sw_team", query, "k<>2")
+    sql("INSERT INTO sw_groups VALUES (2,2,array(8))")
+    refresh("sw_team", query, "k<>2")
+  }
+
   it("retains a constant UNION member even when it shares a key with a ranked row") {
     sql("CREATE TABLE sw_nodes(k STRING,t INT) USING DELTA")
     sql("INSERT INTO sw_nodes VALUES ('unknown',1),('kept',2)")

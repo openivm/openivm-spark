@@ -418,6 +418,31 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       case _                => false
     }
 
+    // A changed point in a DISTINCT series affects the groups whose ranges contain
+    // it. Keep arbitrary non-equijoins out of the window and outer-join proofs.
+    private def groupedRange(j: Join): Boolean = {
+      def series(n: LogicalPlan): Boolean = n match {
+        case a: SubqueryAlias => series(a.child)
+        case Project(Seq(Alias(a: Attribute, _)), c) if c.output.size == 1 && a.semanticEquals(c.output.head) =>
+          series(c)
+        case d: Distinct => d.output.size == 1 && sourceRows(d.child, d.output)
+        case _           => false
+      }
+      def bounds(a: Expression, b: Expression): Boolean =
+        a.isInstanceOf[Attribute] && a.references.subsetOf(j.left.outputSet) &&
+          b.semanticEquals(j.right.output.head)
+      refreshType == RefreshTypeCode.GroupRecompute && j.joinType == Inner &&
+      series(j.right) && j.condition.exists(c =>
+        splitConjunctivePredicates(c).forall {
+          case e @ (_: LessThan | _: LessThanOrEqual | _: GreaterThan | _: GreaterThanOrEqual) =>
+            val a = e.children.head
+            val b = e.children.last
+            bounds(a, b) || bounds(b, a)
+          case _ => false
+        }
+      )
+    }
+
     private def validate(node: LogicalPlan, needed: AttributeSet, first: AttributeSet = AttributeSet.empty): Unit = if (
       !sources.containsKey(node) && !fixed(node)
     ) {
@@ -443,6 +468,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             case _                                                    => false
           }
           firstOnly.put(w, one && firstOnly.get(w) != java.lang.Boolean.FALSE)
+        case j: Join if groupedRange(j)                                                                   => ()
         case j @ Join(_, _, Inner | LeftOuter | FullOuter | LeftAnti | LeftSemi | _: ExistenceJoin, _, _) => link(j)
         case _ => throw new Unproven(s"Unsupported window input: ${node.nodeName}")
       }
@@ -497,7 +523,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             val term = through(key, a.output, a.aggregateExpressions)
             term.references.nonEmpty && functionOf(term, a.groupingExpressions) && (!inherited || below(a.child, term))
           case w: Window =>
-            partitionLocal(w, key, expandProject = true) || (allowPeer && key.references.subsetOf(w.child.outputSet))
+            (partitionLocal(w, key, expandProject = true) || (allowPeer && key.references.subsetOf(
+              w.child.outputSet
+            ))) &&
+            (!inherited || below(w.child))
+          case j: Join if groupedRange(j)         => below(j.left)
           case j: Join if j.joinType == FullOuter => link(j).coalesced(key).nonEmpty
           case j: Join                            => below(j.left) || (j.joinType == Inner && below(j.right))
           case u: Union                           => u.children.forall(c => below(c, through(key, u.output, c.output)))
@@ -685,6 +715,33 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       else None
     }
 
+    // A member ID from EXPLODE is unavailable below the history window. Trace
+    // it through the input payload instead. Losing rows only add candidates,
+    // and the published rows still evaluate all ranks and membership filters.
+    private def memberCandidates(n: LogicalPlan, needed: AttributeSet): Option[LogicalPlan] = {
+      if (!needed.subsetOf(n.outputSet)) return None
+      if (sources.containsKey(n)) return Some(n)
+      def select(child: LogicalPlan, columns: Seq[NamedExpression]): Option[LogicalPlan] = {
+        val retained = columns.filter(c => needed.contains(c.toAttribute))
+        memberCandidates(child, AttributeSet(retained.flatMap(_.references))).map(Project(retained, _))
+      }
+      n match {
+        case p: Project                           => select(p.child, p.projectList)
+        case a: Aggregate if sourceKey(a, needed) => select(a.child, a.aggregateExpressions)
+        case g: Generate if g.generator.isInstanceOf[Explode] =>
+          val fromChild = needed.intersect(g.child.outputSet) ++ g.generator.references
+          memberCandidates(g.child, fromChild).map(c => g.copy(child = c, unrequiredChildIndex = Nil))
+        case _: SubqueryAlias | _: Distinct | _: Filter | _: Sort | _: Window =>
+          memberCandidates(n.children.head, needed)
+        case j: Join if j.joinType == LeftOuter || j.joinType.isInstanceOf[ExistenceJoin] =>
+          memberCandidates(j.left, needed)
+        case _ => None
+      }
+    }
+
+    private def sourceKey(a: Aggregate, needed: AttributeSet): Boolean =
+      grouped(a, needed.toSeq).forall(functionOf(_, a.groupingExpressions))
+
     // A replay of rn=1 need not pick the stored winner. Match lookup IDs
     // before ranking when the requested owners are partition-local.
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
@@ -693,6 +750,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           if (sourceRows(node, d.terms ++ terms)) read(node, d, old = false)
           else replay(node, d, old = false, allowPeers = true)
         project(input, terms)
+      }
+      if (node.exists(_.isInstanceOf[Generate]) && terms.forall(owner(node, _, allowPeer = false, inherited = true))) {
+        val needed = AttributeSet((d.terms ++ terms).flatMap(_.references))
+        memberCandidates(node, needed) match {
+          case Some(candidates) => return project(d.copy(beforeRank = true).restrict(candidates), terms)
+          case None             => ()
+        }
       }
       if (!node.exists(_.isInstanceOf[Window])) preservedOwners(node, d, terms).getOrElse(exact)
       else
@@ -819,6 +883,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case j: Join if j.joinType == FullOuter =>
             val (left, right) = fullKeys(j, terms)
             union(affected(j.left, left), affected(j.right, right))
+          case j: Join if groupedRange(j) =>
+            prove(
+              terms.forall(_.references.subsetOf(j.left.outputSet)) && sourceRows(j.left, terms),
+              "A range needs preserved group keys"
+            )
+            // If several rows publish the same point, only the first insert and
+            // last removal affect membership. The left feed covers changed bounds
+            // and deleted groups, so only unchanged owners need a reverse lookup.
+            val points = boundary(j.right, j.right.output).filterNot(_.maxRows.contains(0L))
+            val matched = points.map { delta =>
+              val predicate = j.condition.map(_.transformUp {
+                case a: Attribute if j.right.outputSet.contains(a) => delta.output.head
+              })
+              project(Join(sharedSnapshot(j.left, old = false), delta, LeftSemi, predicate, JoinHint.NONE), terms)
+            }
+            union(affected(j.left, terms), matched)
           case j: Join if terms.forall(_.references.subsetOf(j.left.outputSet)) =>
             val pair = link(j)
             union(affected(j.left, terms), reverseLookup(j, pair, terms))
@@ -1207,6 +1287,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case j: Join if j.joinType == FullOuter =>
             val (left, right) = fullKeys(j, d.terms)
             j.copy(left = read(j.left, d.copy(terms = left), old), right = read(j.right, d.copy(terms = right), old))
+          case j: Join if groupedRange(j) =>
+            prove(
+              d.terms.forall(_.references.subsetOf(j.left.outputSet)) && sourceRows(j.left, d.terms),
+              "A range lookup needs preserved group keys"
+            )
+            j.copy(left = read(j.left, d, old), right = sharedSnapshot(j.right, old))
           case j: Join =>
             val pair  = link(j)
             val left  = d.terms.indices.filter(i => d.terms(i).references.subsetOf(j.left.outputSet))
@@ -1414,7 +1500,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // Use inherited group fields as the owner of generated rows. When a
       // sequence shrinks, the same owner also covers its old trailing rows.
       val inherited =
-        if (refreshType == RefreshTypeCode.GroupRecompute && root.exists(_.isInstanceOf[Generate]))
+        if (root.exists { case g: Generate => !calendar(g); case _ => false })
           localKeys.filter(owner(root, _, allowPeer = false, inherited = true))
         else Nil
       val fields =

@@ -163,6 +163,36 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
     refresh("sg_mixed", body, 3L, "area='north' OR (code IS NOT NULL AND code NOT IN ('k1','k2','k4'))")
   }
 
+  it("repairs other ranges only when a distinct point enters or leaves them") {
+    sql("CREATE TABLE sg_observations(k INT,d INT) USING DELTA")
+    sql("INSERT INTO sg_observations VALUES (1,1),(1,5),(2,1),(3,7)")
+    val body = """WITH spans AS (SELECT k,MIN(d) lo,MAX(d) hi FROM sg_observations GROUP BY k),
+      |points AS (SELECT DISTINCT d FROM sg_observations),
+      |hits AS (SELECT s.k,COUNT(*) n FROM spans s JOIN points x ON s.lo <= x.d AND s.hi >= x.d GROUP BY s.k),
+      |later AS (SELECT s.k,MIN(x.d) nxt FROM spans s JOIN points x ON s.hi < x.d GROUP BY s.k)
+      |SELECT s.k,s.lo,s.hi,h.n,l.nxt FROM spans s LEFT JOIN hits h ON s.k=h.k
+      |LEFT JOIN later l ON s.k=l.k""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sg_ranges $strict AS $body")
+    def check(change: String): Unit = {
+      sql(change)
+      val previous = mvDataVersion("sg_ranges")
+      guarded("sg_ranges").getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect("sg_ranges", body)
+      if (mvDataVersion("sg_ranges") > previous) {
+        spark.read
+          .format("delta")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", previous + 1)
+          .load(mvDataLocation("sg_ranges"))
+          .where("k=3")
+          .count() shouldBe 0L
+      }
+    }
+    check("INSERT INTO sg_observations VALUES (4,3),(5,3)")
+    check("DELETE FROM sg_observations WHERE k=4")
+    check("DELETE FROM sg_observations WHERE k=5")
+  }
+
   it("tracks the parent group when a generated sequence expands and shrinks") {
     sql("CREATE TABLE sg_events(k INT,y INT,t INT) USING DELTA")
     sql("INSERT INTO sg_events VALUES (1,2025,2),(2,2024,5),(NULL,2025,7)")
