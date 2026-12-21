@@ -4,8 +4,8 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, View}
-import org.apache.spark.sql.delta.DeltaTable
+import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.delta.{DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.LogicalRelation
@@ -49,6 +49,22 @@ private[commands] object DeltaInputs {
         (n.children ++ subs).flatMap(visit)
     }
     visit(query)
+  }
+
+  // A maintenance prefix proves bag equality, not scan order. Protect every
+  // input below a sensitive operator, including repeated uses through CTEs.
+  private def orderedInputs(query: LogicalPlan): Seq[String] = {
+    def stable(node: LogicalPlan): Boolean = node match {
+      case a: Aggregate => CompactCdfWrite.orderIndependent(a)
+      case d: Distinct  => d.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
+      case _: SubqueryAlias | _: Project | _: Filter | _: Join | _: Union | _: Generate | _: ResolvedHint | _: View |
+          _: Sort =>
+        true
+      case _ => node.children.isEmpty
+    }
+    query.collectWithSubqueries {
+      case node if !stable(node) => occurrences(node).map(_._1)
+    }.flatten
   }
 
   // The outer SQL does not expose pins in stored views. Binding those scans to a live cursor would change their rows.
@@ -472,7 +488,8 @@ private[commands] object DeltaInputs {
       insertOnly: Boolean,
       overwrite: Boolean,
       skipped: Boolean,
-      encoded: String
+      encoded: String,
+      originalTables: Set[String]
   )
 
   def collect(
@@ -481,11 +498,13 @@ private[commands] object DeltaInputs {
       analyzed: LogicalPlan,
       captured: Captured,
       previousClock: Option[Long],
+      program: ClockedCdf.Program,
+      target: Snapshot,
       winner: Option[String] = None,
       checkWinner: Option[Captured => Unit] = None,
-      provenExact: Boolean = false,
-      byteExactOwnerProbes: Boolean = false
+      provenExact: Boolean = false
   ): Cut = {
+    val plan     = program.plan
     val view     = MvCommandHelper.metaName(meta.name)
     val state    = readCut(meta.properties(Property))
     val entries  = state.get("sources").elements().asScala.toVector
@@ -531,18 +550,27 @@ private[commands] object DeltaInputs {
       )
     }.toMap
     CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
-    val exactBefore = changes.collect {
-      case (name, change) if !old(name).rule.policy.skip => name -> change.beforeImageVersion
+    val overwrite    = changes.values.exists(_.overwrites.nonEmpty)
+    lazy val reads   = plan.beforeImagePlans
+    lazy val ordered = reads.flatMap(orderedInputs).map(name => old(name).source.tableId).toSet
+    val candidates = changes.filter { case (name, change) =>
+      !overwrite && !old(name).rule.policy.skip && change.maintenance.nonEmpty && reads.nonEmpty
     }
-    val before    = prior.atVersions(exactBefore).withInputs(points.flatMap(_.retained(spark, view)).toMap)
-    val overwrite = changes.values.exists(_.overwrites.nonEmpty)
-    // For a proved reset the pinned end snapshot already includes every exact correction.
-    // Only skipping inputs still need their accepted rows to rebuild the logical cut.
+    val (original, relocated) = candidates.partition { case (name, _) => ordered(old(name).source.tableId) }
+    val originalTables        = original.keySet.map(name => old(name).source.tableId)
+    val exactBefore           = relocated.map { case (name, change) => name -> change.beforeImageVersion }
+    val retained              = points.flatMap(_.retained(spark, view)).toMap
+    val before                = prior.atVersions(exactBefore).withInputs(retained)
+    // A compaction alone can change a lookup winner. Compare the two images
+    // with an empty signed feed before publishing the new baseline.
+    val compare = original.collect { case (name, change) if change.retiresOriginalFiles => name }.toSet
+    // After a proved reset only skipping inputs need their accepted rows.
     val feeds = changes.collect {
-      case (name, change) if change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip) =>
+      case (name, change)
+          if compare(name) || (change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip)) =>
         val p = old(name)
         // Only transient owner discovery uses the raw images. Payloads come from the pinned snapshot.
-        val raw = byteExactOwnerProbes && !p.rule.policy.skip && p.rule.policy.mode == "cdf" &&
+        val raw = plan.byteExactOwnerProbes && !p.rule.policy.skip && p.rule.policy.mode == "cdf" &&
           WindowPartitionKeys.containsText(p.source.schema)
         name -> MvProjectionSource.project(
           change.read(spark, byteExact = raw || p.rawWinner),
@@ -550,6 +578,37 @@ private[commands] object DeltaInputs {
           Seq("_change_type"),
           MvProjectionSource.outputNames(spark, name)
         )
+    }
+    val active     = intervals.filter(b => feeds.contains(b.baseTable))
+    val insertOnly = active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly)
+    // Mixed cuts must prove prior reads before even staging a retained segment.
+    // Preview new projected appends ahead of their parent, just as the retained scan does.
+    if (originalTables.nonEmpty && feeds.keys.exists(retained.contains)) {
+      val preview = retained.map { case (name, previous) =>
+        val point = old(name)
+        val rows =
+          if (!feeds.contains(name)) previous
+          else
+            () => {
+              val projection = point.rule.projection.get
+              projection
+                .restore(projection.select(acceptedInserts(feeds(name))), point.source.schema)
+                .unionByName(previous())
+            }
+        name -> rows
+      }
+      val probe = ClockedCdf.Inputs(
+        spark,
+        meta.copy(lastVersion = target.version),
+        program.previous(meta.properties),
+        captured.withInputs(preview, Some(before)),
+        active,
+        b => feeds(b.baseTable),
+        insertOnly,
+        _ => false,
+        originalTables = originalTables
+      )
+      require(program.changes(probe, target).isDefined, "Cannot verify the retained Delta input cut")
     }
     val additions = captured.sources.flatMap { s =>
       val p = old(s.name).copy(source = s)
@@ -597,16 +656,16 @@ private[commands] object DeltaInputs {
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
     current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name))))
-    val active = intervals.filter(b => feeds.contains(b.baseTable))
     Cut(
       captured.withInputs(after, Some(before)),
       intervals,
       active,
       feeds,
-      active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly),
+      insertOnly,
       overwrite,
       changes.values.exists(_.skipped.nonEmpty),
-      json.writeValueAsString(next)
+      json.writeValueAsString(next),
+      originalTables
     )
   }
 }

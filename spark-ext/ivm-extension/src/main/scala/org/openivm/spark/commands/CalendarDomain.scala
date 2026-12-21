@@ -23,7 +23,7 @@ private[commands] final case class CalendarDomain(join: Join, bounds: LogicalPla
       input.batches.size == input.pinned.sources.size &&
       domain.schema.head.dataType == keys.schema.head.dataType && domain.except(keys).isEmpty
     ) return keys
-    val previous = input.before.initialRows(spark, bounds)
+    val previous = input.priorRows(input.before.initialRows(spark, bounds))
     val current  = StreamingDatasetAccess.ofRows(spark, bind(bounds))
     // Each side has exactly one row. A one-way difference distinguishes
     // both growth and shrinkage, including NULL transitions.
