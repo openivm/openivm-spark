@@ -2473,6 +2473,7 @@ private[commands] object MvCommandHelper {
             CdfCreateSnapshots.Property,
             ClockedCdf.Property,
             WindowPartitionKeys.SettingsKey,
+            WindowPartitionKeys.IncrementalSettingsKey,
             RangeAggregateState.Property,
             DeltaSourcePolicy.Property
           )
@@ -4670,19 +4671,16 @@ case class CreateMaterializedViewCommand(
             val load =
               if (protectBeforeLoad) Map(InterceptLoadKey -> UUID.randomUUID().toString)
               else Map.empty[String, String]
-            val settings =
-              if (effectiveRefreshType == RefreshTypeCode.SimpleProjection)
-                WindowPartitionKeys.baselineSettings(
-                  spark,
-                  effectiveRefreshType,
-                  clocked.nonEmpty,
-                  physicalInitialPlan,
-                  projectedUnion = false
-                )
-              else None
+            val settings = WindowPartitionKeys.baselineSettings(
+              spark,
+              effectiveRefreshType,
+              clocked.nonEmpty,
+              physicalInitialPlan,
+              projectedUnion = false
+            )
             MvMetadata.changeWatermarkProperties(
               propagation.currentWatermarks(spark, tracked)
-            ) ++ pinnedWatermarks ++ settings ++ load
+            ) ++ pinnedWatermarks ++ load ++ settings
           }
       }
     }
@@ -4742,6 +4740,7 @@ case class CreateMaterializedViewCommand(
       DistinctPresence.Property,
       ClockedCdf.Property,
       WindowPartitionKeys.SettingsKey,
+      WindowPartitionKeys.IncrementalSettingsKey,
       RangeAggregateState.Property
     )
     // Authoritative direct managed-MV dependency map: resolve which sources are
@@ -7827,11 +7826,16 @@ case class RefreshMaterializedViewCommand(
       def finalizeRefresh(): Unit = {
         // A partial refresh can leave rows from both sessions. Only a captured
         // snapshot can establish a new baseline, not a later policy change.
-        val invalidateSettings = !policyBaselineProperties.contains(WindowPartitionKeys.SettingsKey) &&
-          promotableSettings.exists(saved => !WindowPartitionKeys.matchesSettings(spark, saved, originalAnalyzed))
-        val cleanupMeta = meta.copy(properties =
-          if (invalidateSettings) refreshProperties - WindowPartitionKeys.SettingsKey else refreshProperties
-        )
+        val capturedSettings = WindowPartitionKeys.SettingsKeys.filter(policyBaselineProperties.contains)
+        val staleSettings = WindowPartitionKeys.SettingsKeys.filter { key =>
+          if (capturedSettings.nonEmpty) !capturedSettings.contains(key)
+          else
+            refreshProperties
+              .get(key)
+              .exists(saved => !WindowPartitionKeys.matchesSettings(spark, saved, originalAnalyzed))
+        }
+        val invalidateSettings = staleSettings.exists(refreshProperties.contains)
+        val cleanupMeta        = meta.copy(properties = refreshProperties -- staleSettings)
         // The authoritative pinned-identity gate has already run at the boundary
         // immediately after the final source-consuming MV data mutation (before
         // any cascade/staging write), so by here identity is proven. Consume the
@@ -8740,7 +8744,7 @@ case class RefreshMaterializedViewCommand(
             else Map.empty
           }
           policyBaselineProperties ++= rangeRebaseline.map(update => RangeAggregateState.Property -> update.stamp)
-          if (snapshotBoundRecompute || interceptProjection)
+          if (snapshotBoundRecompute || propagation.requiresDmlInterception)
             policyBaselineProperties ++= WindowPartitionKeys.baselineSettings(
               spark,
               meta.refreshType,
@@ -9261,6 +9265,16 @@ case class RefreshMaterializedViewCommand(
             throw e
         }
       if (requireCommittedCut && nullableInputs.nonEmpty) requireWriterSettings()
+      // Every incremental writer below merges retained rows with rows evaluated now.
+      // STRICT refuses unless both use the same SQL settings, such as the session time zone.
+      if (meta.refreshPolicy == RefreshPolicy.IncrementalStrict)
+        try WindowPartitionKeys.requireSettings(spark, meta, scopeQuery)
+        catch {
+          case e: WindowPartitionKeys.Unproven =>
+            decisionReason = Some("sql_settings_unproven")
+            emitEnd("incremental_strict_rejected", meta.refreshTypeName, changeBatches.size)
+            throw e
+        }
 
       // A row-local CDF projection writes its signed append directly to the
       // public backing Delta table. No native program or scratch CDF is required.

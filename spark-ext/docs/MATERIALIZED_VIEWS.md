@@ -159,8 +159,10 @@ An unprovable scope fails before the target or its consumption cursors change.
 If a snapshot-pinned lookup precludes keyed repair, the rejection does not
 leave a pending pinned operation.
 
-Keyed repair checks the Spark version and a digest of the baseline `spark.sql.*`
-settings, including defaults. For example, the session time zone can change
+Every `INCREMENTAL STRICT` refresh that writes incrementally checks the Spark
+version and a digest of the baseline `spark.sql.*` settings, including
+defaults. CREATE and every recompute record the settings that computed the
+stored rows. For example, the session time zone can change
 `CAST(ts AS DATE)`, and ANSI mode or `spark.sql.legacy.sizeOfNull` can change
 `size(NULL)`. The check is conservative: even a reader setting such as
 `spark.sql.parquet.enableVectorizedReader` can invalidate it. File and shuffle
@@ -251,16 +253,16 @@ equality (`<=>`) match a NULL-extended row without rewriting unrelated keys.
 Losing the last match restores the NULL-extended copies.
 An unprovable input cut is rejected, not reported as an append or a quiet exit.
 
-**Upgrading joined CDF groups, projected DISTINCT unions and outer projections.**
+**Upgrading incremental views.**
 Views created before the SQL settings record was introduced lack that record.
 A metadata-only or net-zero cut records the consumed versions without changing
 the stored rows or their settings. An `AUTO` or `INCREMENTAL` write under
-incompatible settings invalidates the record: retained and updated rows may
-use different dates for the same timestamp. Restoring the old settings cannot
-repair those rows. Without a valid record, scoped `INCREMENTAL STRICT` repair
-fails before writing the target or advancing its cursors. This also applies
-to direct appends to projected DISTINCT unions. Restating the same definition
-and policy with `CREATE OR REPLACE` does not rebuild it.
+incompatible settings, including a window refresh, invalidates the record:
+retained and updated rows may use different dates for the same timestamp.
+Restoring the old settings cannot repair those rows. Without a valid record,
+`INCREMENTAL STRICT` fails before writing the target or advancing its cursors.
+This also applies to direct appends to projected DISTINCT unions. Restating the
+same definition and policy with `CREATE OR REPLACE` does not rebuild it.
 
 Under the intended settings, use `DROP MATERIALIZED VIEW` followed by
 `CREATE MATERIALIZED VIEW` with the original definition. If the view supports

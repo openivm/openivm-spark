@@ -65,6 +65,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   val Step        = "window_partition_keys"
   val SettingsKey = "_ivm_window_sql_settings"
 
+  /** The same record for incremental views without a keyed repair, whose non-STRICT writes do
+    * not record a committed cut. Every incremental STRICT write requires one of the two records.
+    */
+  val IncrementalSettingsKey = "_ivm_incremental_sql_settings"
+  val SettingsKeys           = Seq(SettingsKey, IncrementalSettingsKey)
+
   // Spark 4.1 registers this public default lazily, even during SHOW REFRESH SQL.
   // Write the effective value; also recognize older cuts captured before registration.
   private def settingsInputs(spark: SparkSession): List[Map[String, String]] = {
@@ -93,17 +99,21 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       query: => LogicalPlan,
       projectedUnion: => Boolean
   ): Option[(String, String)] =
-    // The compiled initial load need not retain the public DISTINCT projection.
-    if (
-      !clocked && (refreshType == RefreshTypeCode.WindowPartition ||
+    if (clocked || refreshType == RefreshTypeCode.FullRefresh || refreshType == RefreshTypeCode.Static) None
+    else {
+      // The compiled initial load need not retain the public DISTINCT projection.
+      val keyed = refreshType == RefreshTypeCode.WindowPartition ||
         (refreshType == RefreshTypeCode.GroupRecompute && (projectedUnion || joinedGroup(query))) ||
-        (refreshType == RefreshTypeCode.SimpleProjection && query.exists {
-          case Join(_, _, LeftOuter | RightOuter | FullOuter, _, _) => true
-          case _                                                    => false
-        }))
-    )
-      Some(SettingsKey -> digest(spark, settingsInputs(spark).head, !FullSourceSnapshot.usesBinary(query)))
-    else None
+        (refreshType == RefreshTypeCode.SimpleProjection && outerJoin(query))
+      val key = if (keyed) SettingsKey else IncrementalSettingsKey
+      Some(key -> digest(spark, settingsInputs(spark).head, !FullSourceSnapshot.usesBinary(query)))
+    }
+
+  private def outerJoin(query: LogicalPlan): Boolean =
+    query.exists {
+      case Join(_, _, LeftOuter | RightOuter | FullOuter, _, _) => true
+      case _                                                    => false
+    }
 
   def kind(refreshType: Int): String = refreshType match {
     case RefreshTypeCode.GroupRecompute   => "group"
@@ -1136,16 +1146,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   def requireSettings(spark: SparkSession, meta: MvMetadata, analyzed: => LogicalPlan): Unit = {
     // Preimages must reproduce the stored keys. A session can change the
     // meaning of deterministic expressions such as CAST(ts AS DATE) or size(NULL).
-    val baseline = meta.properties.getOrElse(
-      SettingsKey, {
-        val kind = meta.refreshType match {
-          case RefreshTypeCode.GroupRecompute   => "grouped"
-          case RefreshTypeCode.SimpleProjection => "outer join"
-          case _                                => "window"
-        }
-        throw new Unproven(s"Missing $kind SQL settings; recreate the view")
+    val baseline = SettingsKeys.flatMap(meta.properties.get).headOption.getOrElse {
+      val kind = meta.refreshType match {
+        case RefreshTypeCode.GroupRecompute   => "grouped"
+        case RefreshTypeCode.SimpleProjection => if (outerJoin(analyzed)) "outer join" else "projection"
+        case RefreshTypeCode.WindowPartition  => "window"
+        case RefreshTypeCode.AggregateGroup | RefreshTypeCode.SimpleAggregate | RefreshTypeCode.AggregateHaving =>
+          "aggregate"
+        case _ => "incremental"
       }
-    )
+      throw new Unproven(s"Missing $kind SQL settings; recreate the view")
+    }
     prove(baseline.startsWith(spark.version + ":"), "Spark version changed; recreate the view on this runtime")
     prove(
       matchesSettings(spark, baseline, analyzed),
