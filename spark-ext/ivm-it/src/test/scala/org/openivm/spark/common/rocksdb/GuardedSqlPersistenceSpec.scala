@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.TimeUnit
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, StreamingDependencyCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, StreamingDependencyCatalog}
 import org.openivm.spark.streaming.StreamingTableMetadata
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
@@ -45,6 +45,7 @@ private[rocksdb] object GuardedSqlPersistenceProbe {
       .getOrCreate()
     val base                         = "default.gsql_source"
     val mv                           = "default.gsql_mv"
+    val dropped                      = "default.gsql_dropped"
     val expected                     = s"SELECT k, COUNT(*) AS n FROM $base GROUP BY k"
     val refresh                      = s"REFRESH MATERIALIZED VIEW $mv"
     val create                       = s"CREATE MATERIALIZED VIEW IF NOT EXISTS $mv AS $expected"
@@ -86,9 +87,25 @@ private[rocksdb] object GuardedSqlPersistenceProbe {
         sql(create)
         val created = generation.get
         parity()
+        sql(s"CREATE MATERIALIZED VIEW $dropped AS $expected")
+        val beforeDrop = generation
+        val dropError  = new IOException("injected guarded DROP publication failure")
+        OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw dropError)
+        try {
+          sql(s"DROP MATERIALIZED VIEW $dropped")
+          sys.error("DROP acknowledged an unpublished deletion")
+        } catch {
+          case error: Exception
+              if Iterator.iterate[Throwable](error)(_.getCause).takeWhile(_ != null).contains(dropError) =>
+            ()
+        } finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
+        require(generation == beforeDrop)
         sql(s"INSERT INTO $base VALUES (1), (1), (3)")
         sql(refresh)
-        require(generation.exists(_ != created))
+        require(generation != beforeDrop)
+        OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(() => throw dropError)
+        try sql(s"DROP MATERIALIZED VIEW IF EXISTS $dropped")
+        finally OpenIvmStateSync.setBeforeSnapshotCommitHookForTesting(null)
         parity()
         val offset = version(base)
         require(CdfWatermarkCatalog.get(spark, mv, base).contains(offset))
@@ -117,6 +134,7 @@ private[rocksdb] object GuardedSqlPersistenceProbe {
         require(Files.notExists(local))
         // A normal catalog access must restore the watermark before REFRESH can change it.
         require(CdfWatermarkCatalog.get(spark, mv, base).contains(prior(2).toLong))
+        require(MvCatalog.lookupReadOnly(spark, spark.sessionState.sqlParser.parseTableIdentifier(dropped)).isEmpty)
         require(version(mv) == prior(3).toLong)
         parity()
         sql(refresh)

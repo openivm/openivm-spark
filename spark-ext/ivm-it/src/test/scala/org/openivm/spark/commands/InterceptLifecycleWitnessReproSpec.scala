@@ -19,6 +19,7 @@ import org.openivm.spark.common.{
   StagingDelta
 }
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
+import org.openivm.spark.streaming.StreamingDependencyWitness
 import org.openivm.spark.testkit.TestPools
 
 import scala.concurrent.duration._
@@ -113,7 +114,19 @@ class InterceptLifecycleWitnessReproSpec extends IvmParitySpecBase("intercept-li
     val location = MvCommandHelper.mvLocation(spark, pending)
     val edge     = MvCommandHelper.interceptLoadEdge(meta.querySql, meta.sourceTables, saved, location)
     MvCatalog.prepareCreateAsync(spark, pending, meta.sourceTables, edge).await()
-    val props = MvCommandHelper.createRecoveryTableProperties(saved).mkString(", ")
+    // As an interrupted CTAS leaves it: the receipt is written first and the nonce commits with the load.
+    val nonce = java.util.UUID.randomUUID().toString
+    val shape = meta.copy(name = pending, location = location, properties = Map.empty)
+    val binding = Seq(
+      MvCommandHelper.metaName(pending),
+      meta.querySql,
+      MvCatalog.mvIdentity(shape),
+      StreamingDependencyWitness.sourceProperties(Nil)(StreamingDependencyWitness.SourcesKey)
+    ).map(value => s"${value.length}:$value").mkString
+    StreamingDependencyWitness.beginMaterializedCreate(spark, location, binding, nonce)
+    val props = MvCommandHelper
+      .createRecoveryTableProperties(saved + (StreamingDependencyWitness.CreateKey -> nonce))
+      .mkString(", ")
     spark
       .sql(
         s"CREATE TABLE delta.`$location` USING DELTA TBLPROPERTIES ($props) " +

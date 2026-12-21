@@ -164,6 +164,10 @@ object CdfChangeAvailability {
     }
   }
 
+  // Post-commit proofs must not mistake a nested I/O failure or cancellation message for retired history.
+  private[spark] def isMissingDeltaHistory(condition: String): Boolean =
+    condition.startsWith("DELTA_") && UnavailableMarkers.contains(condition)
+
   /** Whether `failure`, or any of its causes, reports change rows or commits that no longer exist.
     *
     * @param failure exception raised while reading a Delta change feed or its log
