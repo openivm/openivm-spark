@@ -138,13 +138,6 @@ trait ChangePropagation {
    */
   def pruneConsumed(spark: SparkSession, viewsByTable: Map[String, Seq[String]]): Unit
 
-  /** Initial staging cut per (view, source) pair from the same dependency inventory. */
-  private[spark] def pruneConsumed(
-      spark: SparkSession,
-      viewsByTable: Map[String, Seq[String]],
-      baselines: Map[(String, String), java.sql.Timestamp]
-  ): Unit = pruneConsumed(spark, viewsByTable)
-
   /**
    * Tear down all bookkeeping rows whose base-table key is `baseTable`.
    * Called by `DROP MATERIALIZED VIEW` when the MV itself was a downstream

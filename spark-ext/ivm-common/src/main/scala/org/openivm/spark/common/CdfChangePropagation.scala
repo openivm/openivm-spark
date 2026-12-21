@@ -74,7 +74,8 @@ final class CdfChangePropagation extends ChangePropagation {
       persisted: Map[String, ChangeWatermark],
       resolved: Map[String, CdfChangePropagation.ResolvedSource],
       onRead: (String, Snapshot) => Unit = (_, _) => (),
-      requireCommittedCut: Boolean = false
+      requireCommittedCut: Boolean = false,
+      replayFromCommittedCut: Boolean = false
   ): (Seq[ChangeBatch], Map[String, Long]) = {
     val live  = CdfWatermarkCatalog.getAll(spark, viewName, sources)
     val saved = persisted.collect { case (source, ChangeWatermark.DeltaVersion(v)) => source -> v }
@@ -94,7 +95,11 @@ final class CdfChangePropagation extends ChangePropagation {
           snapshot.version
         }
       }
-      val from = (live.get(src).toSeq ++ saved.get(src)).reduceOption(_ max _).getOrElse(CdfChangeBatch.NoBaseline)
+      // Older mixed-pin refreshes advanced only the secondary on a skip. Recheck
+      // the actual interval from the catalog instead of certifying that cursor.
+      val from =
+        if (replayFromCommittedCut) saved.getOrElse(src, CdfChangeBatch.NoBaseline)
+        else (live.get(src).toSeq ++ saved.get(src)).reduceOption(_ max _).getOrElse(CdfChangeBatch.NoBaseline)
       if (requireCommittedCut && currentOpt.forall(_ < from))
         throw new IllegalStateException("INCREMENTAL STRICT cannot verify the committed CDF watermark")
       currentOpt.flatMap { cur =>

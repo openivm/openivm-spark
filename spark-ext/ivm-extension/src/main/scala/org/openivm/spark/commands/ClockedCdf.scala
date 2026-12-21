@@ -3,8 +3,10 @@ package org.openivm.spark.commands
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.openivm.spark.common._
 import org.openivm.spark.compiler.{CompiledRefresh, SparkTimeTravelSql}
@@ -142,7 +144,48 @@ private[commands] object ClockedCdf {
         RangeAggregateState.analyze(spark, snapshots, frozen).map(_ => RangeGroups(frozen))
       }.toOption.flatten
 
-  final case class Program(plan: Plan, now: Instant, signature: String) {
+  def requireComplete(actual: DataFrame, expected: DataFrame): Unit = {
+    def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
+    require(columns(actual) == columns(expected), "Cannot verify a changed clocked baseline schema")
+    val difference = FloatingPointBits
+      .exceptAll(actual, expected)
+      .union(FloatingPointBits.exceptAll(expected, actual))
+      .select()
+      .limit(1)
+    require(
+      difference.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
+      "Cannot prove a clocked baseline from cached rows"
+    )
+    require(difference.collect().isEmpty, "The recorded clocked baseline is incomplete under strict file reads")
+  }
+
+  // A settings match proves which options were used, not whether every file was actually read.
+  def verifyBaseline(
+      spark: SparkSession,
+      query: LogicalPlan,
+      previous: Instant,
+      cut: CdfCreateSnapshots.Captured,
+      head: Snapshot,
+      version: Long
+  ): Unit = {
+    val conf = spark.sessionState.conf
+    require(!conf.ignoreMissingFiles && !conf.ignoreCorruptFiles, "Baseline verification requires strict file reads")
+    val bound = EvaluationClock
+      .bind(spark, query, DateTimeUtils.instantToMicros(previous))
+      .getOrElse(throw new IllegalArgumentException("Cannot replay the recorded clock"))
+    val log = head.deltaLog
+    val target =
+      CdfCreateSnapshots.Source("target", log.dataPath.toString, head.metadata.id, version, head.schema, false)
+    requireComplete(CdfCreateSnapshots.readSnapshot(spark, target), cut.initialRows(spark, bound))
+    cut.verify(spark)
+    val after = log.update()
+    require(
+      after.version == head.version && after.metadata.id == head.metadata.id,
+      "Clocked target changed during proof"
+    )
+  }
+
+  final case class Program(plan: Plan, now: Instant, signature: String, proofQuery: Option[LogicalPlan]) {
     def usesRanges: Boolean = plan.isInstanceOf[RangeGroups]
 
     def classification: MvCommandHelper.EffectiveClassification =
@@ -159,12 +202,12 @@ private[commands] object ClockedCdf {
 
     def state: Map[String, String] = Map(Property -> s"$now|$signature")
 
-    def previous(properties: Map[String, String]): Instant = {
-      val saved   = properties(Property)
-      val instant = readInstant(saved)
-      require(saved == s"$instant|$signature", "Clocked CDF query or SQL settings changed")
-      instant
-    }
+    def idle(meta: MvMetadata): Boolean =
+      recordedInstant(meta).exists { instant =>
+        meta.properties(Property) == s"$instant|$signature" && plan.unchanged(instant)
+      }
+
+    def previous(properties: Map[String, String]): Instant = checkedInstant(properties, signature)
 
     def changes(input: Inputs, head: Snapshot): Option[Result] = {
       // A zero-row CTAS may publish an empty Parquet file. Check the
@@ -251,6 +294,10 @@ private[commands] object ClockedCdf {
           a.name -> a.dataType
         )
       )
+      proofQuery.foreach { query =>
+        require(!usesRanges, "Cannot verify a lenient range-state baseline")
+        verifyBaseline(spark, query, last, pinned.before(batches), head, head.version)
+      }
       changes(
         Inputs(
           spark,
@@ -326,6 +373,41 @@ private[commands] object ClockedCdf {
       prepare(spark, sql, analyzed, sources, staticKeys = policy == RefreshPolicy.IncrementalStrict)
     else None
 
+  private def checkedInstant(properties: Map[String, String], signature: String): Instant = {
+    val saved   = properties(Property)
+    val instant = readInstant(saved)
+    require(saved == s"$instant|$signature", "Clocked CDF query or SQL settings changed")
+    instant
+  }
+
+  final case class Settings(signature: String, scope: String, lenient: Boolean) {
+    def previous(properties: Map[String, String]): Instant = checkedInstant(properties, signature)
+  }
+
+  def settings(
+      spark: SparkSession,
+      sql: String,
+      clockPlan: LogicalPlan,
+      scopePlan: LogicalPlan,
+      registered: Option[Map[String, String]]
+  ): Settings = {
+    val query = RewriteLineage.sha256Utf8(sql)
+    val candidates = FullSourceSnapshot.clockSettings(spark, clockPlan, scopePlan).map { case (clock, scope, lenient) =>
+      Settings(s"$clock:$query", scope, lenient)
+    }
+    val live = candidates.next()
+    registered
+      .flatMap(_.get(Property))
+      .filter(_.endsWith(s":$query"))
+      .flatMap { saved =>
+        Try(readInstant(saved)).toOption.flatMap { instant =>
+          def matches(s: Settings) = saved == s"$instant|${s.signature}"
+          if (matches(live)) Some(live) else candidates.find(matches)
+        }
+      }
+      .getOrElse(live)
+  }
+
   def prepare(
       spark: SparkSession,
       sql: String,
@@ -333,7 +415,8 @@ private[commands] object ClockedCdf {
       sources: Seq[String],
       instant: Instant = Instant.now(),
       staticKeys: Boolean = true,
-      sourceLocal: Boolean = false
+      sourceLocal: Boolean = false,
+      registered: Option[MvMetadata] = None
   ): Option[Program] = {
     if (sources.isEmpty) return None
     val timed = analyzed.exists(_.expressions.exists(_.exists {
@@ -381,9 +464,10 @@ private[commands] object ClockedCdf {
         !p.frozen.exists(_.expressions.exists(_.exists(FullSourceSnapshot.changesWithoutCommit)))
       }
       .map { p =>
-        val settings =
-          FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = !FullSourceSnapshot.usesBinary(analyzed))
-        Program(p, now, settings + ":" + RewriteLineage.sha256Utf8(sql))
+        val signed = settings(spark, sql, analyzed, analyzed, registered.map(_.properties))
+        val conf   = spark.sessionState.conf
+        val prove  = signed.lenient && registered.nonEmpty && !conf.ignoreCorruptFiles && !conf.ignoreMissingFiles
+        Program(p, now, signed.signature, if (prove) Some(analyzed) else None)
       }
   }
 }

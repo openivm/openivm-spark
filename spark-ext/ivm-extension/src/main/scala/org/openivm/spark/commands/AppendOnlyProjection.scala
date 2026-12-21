@@ -482,31 +482,61 @@ private[commands] object AppendOnlyProjection {
     }.map(StreamingDatasetAccess.ofRows(spark, _))
   }
 
-  /** Reuse already resolved relations for explicitly qualified sources in the same refresh. */
+  /** Only generated current-snapshot SQL may bind single-part aliases. In that
+    * case every input must be a CTE or a collected relation from this refresh.
+    */
   def analyzeWithResolvedSources(
       spark: SparkSession,
       sql: String,
-      sources: Map[String, DataFrame]
+      sources: Map[String, DataFrame],
+      snapshotAliases: Map[String, String] = Map.empty
   ): Option[LogicalPlan] = try {
-    val parser = spark.sessionState.sqlParser
-    val plans = sources.iterator.map { case (name, relation) =>
+    val parser    = spark.sessionState.sqlParser
+    val collected = snapshotAliases.nonEmpty
+    val inputs =
+      if (collected) snapshotAliases.iterator.map { case (source, alias) => alias -> sources(source) }
+      else sources.iterator
+    val plans = inputs.map { case (name, relation) =>
       parser.parseMultipartIdentifier(name) -> relation.queryExecution.analyzed
     }.toMap
-    var rebound = false
-    def bind(plan: LogicalPlan): LogicalPlan = plan match {
+    val rebound = scala.collection.mutable.Set.empty[Seq[String]]
+    def bind(plan: LogicalPlan, scope: Set[String]): LogicalPlan = plan match {
       case withCtes: UnresolvedWith =>
-        SparkParserCompat.rebindCtes(withCtes, bind).copy(child = bind(withCtes.child))
-      case relation: UnresolvedRelation
-          if relation.multipartIdentifier.size > 1 && relation.options.isEmpty && !relation.isStreaming =>
+        var ctes = scope
+        val definitions = SparkParserCompat.rebindCtes(
+          withCtes,
+          {
+            case alias: SubqueryAlias =>
+              val body = bind(alias, ctes)
+              ctes += alias.identifier.name
+              body
+            case _ => throw new IllegalArgumentException("Expected a named CTE")
+          }
+        )
+        definitions.copy(child = bind(withCtes.child, ctes))
+      case relation: UnresolvedRelation if relation.options.isEmpty && !relation.isStreaming =>
         val name = relation.multipartIdentifier
-        plans.get(name).fold[LogicalPlan](relation) { source =>
-          rebound = true
-          SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), source)
-        }
-      case other => other.mapChildren(bind)
+        if (name.size == 1 && (!collected || scope.exists(spark.sessionState.conf.resolver(_, name.head)))) relation
+        else
+          plans.get(name) match {
+            case Some(source) =>
+              rebound += name
+              SubqueryAlias(AliasIdentifier(name.last, name.dropRight(1)), source)
+            case None =>
+              require(!collected, "Uncollected window input")
+              relation
+          }
+      case other =>
+        require(
+          !collected || (!other.isInstanceOf[UnresolvedRelation] &&
+            !other.expressions.exists(SubqueryExpression.hasSubquery)),
+          "Unsupported collected window input"
+        )
+        other.mapChildren(bind(_, scope))
     }
-    val plan = bind(parser.parsePlan(sql))
-    if (rebound) Some(StreamingDatasetAccess.ofRows(spark, plan).queryExecution.analyzed) else None
+    val plan = bind(parser.parsePlan(sql), Set.empty)
+    if (rebound.isEmpty || (collected && rebound.size != snapshotAliases.size)) None
+    else Some(StreamingDatasetAccess.ofRows(spark, plan).queryExecution.analyzed)
   } catch {
     case NonFatal(_) => None
   }

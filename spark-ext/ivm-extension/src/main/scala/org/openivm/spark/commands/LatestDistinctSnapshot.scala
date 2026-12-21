@@ -14,7 +14,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{
   Project,
   SubqueryAlias
 }
-import org.apache.spark.sql.functions.{col, lit, max, min}
+import org.apache.spark.sql.functions.{col, lit, max, min, udf}
 import org.apache.spark.sql.types.{BinaryType, DataType, DecimalType, StringType}
 import org.openivm.spark.common.RefreshTypeCode
 
@@ -84,10 +84,39 @@ private[commands] object LatestDistinctSnapshot {
     }.toOption
   }
 
+  // A numeric maximum can still select a predicate or projected key such as hex(note).
+  def textSource(plan: Plan): Option[String] = plan match {
+    case s: Snapshot =>
+      val used = s.projection.references ++ s.projection.child.references
+      val text = s.raw.output.exists { a =>
+        (a.name == s.partition || a.name == s.sequence || used.contains(a)) &&
+        WindowPartitionKeys.containsText(a.dataType)
+      }
+      if (text) Some(s.source) else None
+    case _ => None
+  }
+
+  // Ordinary consumers receive DeltaCDFRelation text. Check both signs: a child created
+  // after an invalid value was written may still need its exact bytes on DELETE.
+  def requireReadableCascade(previous: DataFrame, next: DataFrame): Unit = {
+    val roundTrips = udf((bytes: Array[Byte]) =>
+      bytes == null || Arrays.equals(bytes, new String(bytes, StandardCharsets.UTF_8).getBytes(StandardCharsets.UTF_8))
+    )
+    val invalid = previous.schema.fields.iterator
+      .collect {
+        case f if f.dataType == StringType => !roundTrips(col(quote(f.name)).cast(BinaryType))
+      }
+      .reduce(_ || _)
+    require(
+      previous.unionByName(next).where(invalid).isEmpty,
+      "An ordinary child cannot consume malformed latest-distinct CDF text"
+    )
+  }
+
   private final case class Snapshot(
       frozen: LogicalPlan,
       source: String,
-      projection: LogicalPlan,
+      projection: Project,
       raw: LogicalPlan,
       partition: String,
       sequence: String
