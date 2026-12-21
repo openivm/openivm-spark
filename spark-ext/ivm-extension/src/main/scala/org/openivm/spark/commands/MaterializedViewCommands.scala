@@ -4378,7 +4378,8 @@ case class CreateMaterializedViewCommand(
                 effectiveRefreshType,
                 clocked.nonEmpty,
                 physicalInitialPlan,
-                projectedUnion = !usesBackingDataTable && WindowPartitionKeys.projectedDistinctUnion(analyzed)
+                projectedUnion = !usesBackingDataTable && WindowPartitionKeys.projectedDistinctUnion(analyzed),
+                repairQuery = Some(analyzed)
               )
           } else {
             val tracked = qualNames.filterNot(pinnedVersions.contains)
@@ -4390,7 +4391,8 @@ case class CreateMaterializedViewCommand(
                   effectiveRefreshType,
                   clocked.nonEmpty,
                   physicalInitialPlan,
-                  projectedUnion = false
+                  projectedUnion = false,
+                  repairQuery = Some(analyzed)
                 )
               else None
             MvMetadata.changeWatermarkProperties(
@@ -8029,7 +8031,8 @@ case class RefreshMaterializedViewCommand(
               meta.refreshType,
               clocked,
               fullRefreshPlan,
-              projectedUnion = distinctUnion
+              projectedUnion = distinctUnion,
+              repairQuery = Some(originalAnalyzed)
             )
           policyBaselineProperties ++= staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
           policyBaselineProperties ++= clockedProgram.toSeq.flatMap(_.state)

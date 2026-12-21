@@ -45,7 +45,8 @@ import org.apache.spark.sql.types.{
   NullType,
   NumericType,
   StringType,
-  StructType
+  StructType,
+  UserDefinedType
 }
 import org.apache.spark.storage.StorageLevel
 import org.openivm.spark.common._
@@ -78,12 +79,61 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
   private def digest(spark: SparkSession, input: Map[String, String], ignoreBinaryStyle: Boolean): String =
     FullSourceSnapshot.settingsDigest(spark.version, input, ignoreBinaryStyle, ignorePartitionSizing = true)
 
+  // Spark reads spark.sql.binaryOutputStyle where it renders bytes as text (casts, pretty
+  // strings, CSV/XML generators) or parses text into bytes (CSV/XML readers). Writes store raw
+  // bytes. A plan is style-free only if every binary value comes from a verified producer and
+  // reaches only hashes, codecs, lengths, comparisons, ordering or pass-through.
+  private def binaryIn(t: DataType): Boolean = t match {
+    case BinaryType            => true
+    case ArrayType(e, _)       => binaryIn(e)
+    case MapType(k, v, _)      => binaryIn(k) || binaryIn(v)
+    case s: StructType         => s.fields.exists(f => binaryIn(f.dataType))
+    case u: UserDefinedType[_] => binaryIn(u.sqlType)
+    case _                     => false
+  }
+
+  // Window specifications and frames are untyped.
+  private def binaryValue(e: Expression): Boolean =
+    e.resolved && scala.util.Try(e.dataType).toOption.exists(binaryIn)
+
+  private def passesBytes(e: Expression): Boolean = e match {
+    case _: Alias | _: Coalesce | _: If | _: CaseWhen | _: Concat | _: Substring | _: Greatest | _: Least |
+        _: AggregateExpression | _: Max | _: Min | _: First | _: Last | _: WindowExpression | _: Lead | _: Lag =>
+      true
+    case _ => false
+  }
+
+  private def producesBytes(e: Expression): Boolean = e match {
+    case _: Attribute | _: Literal | _: Encode | _: Unhex => true
+    case c: Cast =>
+      c.dataType == BinaryType && (c.child.dataType.isInstanceOf[StringType] || c.child.dataType == BinaryType)
+    case _ => passesBytes(e)
+  }
+
+  private def readsBytes(e: Expression): Boolean = e match {
+    case _: Md5 | _: Sha1 | _: Sha2 | _: Crc32 | _: HashExpression[_] | _: Base64 | _: Hex | _: Length |
+        _: OctetLength | _: BitLength | _: BinaryComparison | _: In | _: InSet | _: IsNull | _: IsNotNull |
+        _: SortOrder | _: WindowSpecDefinition | _: Count =>
+      true
+    case c: Cast => c.child.dataType == BinaryType && c.dataType == BinaryType
+    case _       => passesBytes(e) && binaryValue(e)
+  }
+
+  def formatsBinary(plan: LogicalPlan): Boolean =
+    plan.collectWithSubqueries {
+      case n
+          if n.expressions.exists(
+            _.exists(x => (binaryValue(x) && !producesBytes(x)) || (x.children.exists(binaryValue) && !readsBytes(x)))
+          ) =>
+        n
+    }.nonEmpty
+
   // The physical initial load may include a binary helper that the public
   // repair plan does not expose. The full digest is always sufficient.
   def matchesSettings(spark: SparkSession, baseline: String, query: => LogicalPlan): Boolean =
     settingsInputs(spark).exists { input =>
       baseline == digest(spark, input, ignoreBinaryStyle = false) ||
-      (baseline == digest(spark, input, ignoreBinaryStyle = true) && !FullSourceSnapshot.usesBinary(query))
+      (baseline == digest(spark, input, ignoreBinaryStyle = true) && !formatsBinary(query))
     }
 
   def baselineSettings(
@@ -91,7 +141,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       refreshType: Int,
       clocked: Boolean,
       query: => LogicalPlan,
-      projectedUnion: => Boolean
+      projectedUnion: => Boolean,
+      repairQuery: => Option[LogicalPlan] = None
   ): Option[(String, String)] =
     // The compiled initial load need not retain the public DISTINCT projection.
     if (
@@ -102,7 +153,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case _                                                    => false
         }))
     )
-      Some(SettingsKey -> digest(spark, settingsInputs(spark).head, !FullSourceSnapshot.usesBinary(query)))
+      // A refresh judges the style on its own plan. Keep it whenever either plan
+      // renders binary values as text, so the full digest still matches.
+      Some(
+        SettingsKey -> digest(
+          spark,
+          settingsInputs(spark).head,
+          !formatsBinary(query) && !repairQuery.exists(formatsBinary)
+        )
+      )
     else None
 
   def kind(refreshType: Int): String = refreshType match {
@@ -1040,6 +1099,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               if (j.joinType == LeftOuter && left.isEmpty && right.nonEmpty && j.exists(_.isInstanceOf[Window]))
                 withoutMissing(j, d, right)
               else None
+            lazy val mixed =
+              if (left.isEmpty && right.isEmpty && (j.joinType == Inner || j.joinType == LeftOuter))
+                oneSidedSplit(j, d)
+              else None
             if (
               right.nonEmpty && !(left.nonEmpty && calendar(j.right)) && (j.joinType == Inner || right
                 .exists(i => d.nonNull(i) && d.terms(i).isInstanceOf[Attribute]))
@@ -1056,6 +1119,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               // whole join at the cut and restrict the complete tuple after it (null-safe).
               // An outer projection must also read its prefix intact or both inputs as source rows.
               d.restrict(sharedSnapshot(j, old))
+            } else if (mixed.nonEmpty) {
+              // Select the preserved rows whose own operands reach the domain, plus the
+              // remaining ones linked to a lookup row whose operands reach it. Rejoin
+              // them in full and restrict the complete tuple.
+              val (own, lookup) = mixed.get
+              val byOwn         = d.subset(Seq(0)).copy(terms = Seq(own))
+              val viaOwn        = byOwn.restrict(read(j.left, d.subset(Seq(0)).copy(terms = Seq(own)), old))
+              val r             = share(read(j.right, d.subset(Seq(0)).copy(terms = Seq(lookup)), old))
+              val linked =
+                Domain(pair.left, project(r, pair.right), pair.ordinary, sharedLookup = d.sharedBy(pair.right))
+              val other = d.subset(Seq(0)).copy(terms = Seq(own))
+              val viaLookup =
+                Join(read(j.left, linked, old), other.keys, LeftAnti, Some(other.condition), JoinHint.NONE)
+              val l    = share(Union(viaOwn, viaLookup))
+              val keys = Domain(pair.right, project(l, pair.left), pair.ordinary, sharedLookup = d.sharedBy(pair.left))
+              d.restrict(j.copy(left = l, right = read(j.right, keys, old)))
             } else {
               prove(left.nonEmpty, "Cannot restrict the preserved window input")
               val complete    = left.size == d.terms.size
@@ -1081,6 +1160,34 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             }
           case _ => throw new Unproven(s"Untracked window input: ${node.nodeName}")
         }
+    }
+
+    // COALESCE returns its first non-null operand. If every operand reads one join
+    // side and each lookup operand is NULL on a null-extended row, the value on any
+    // joined row is the COALESCE of one side's operands alone. Probe each side with
+    // only its own operands; TRY keeps operands that the query short-circuits from failing.
+    private def oneSidedSplit(j: Join, d: Domain): Option[(Expression, Expression)] = {
+      val l = j.left.outputSet
+      val r = j.right.outputSet
+      def absent(e: Expression) =
+        e.transformUp { case a: Attribute if r.contains(a) => Literal.create(null, a.dataType) }
+      def split(e: Expression): Option[(Expression, Expression)] = e match {
+        case c: Coalesce if c.deterministic =>
+          val (own, lookup) = c.children.partition(_.references.subsetOf(l))
+          val nullOnMissing = lookup.forall { x =>
+            val missing = absent(x)
+            missing.foldable && missing.eval() == null
+          }
+          if (own.isEmpty || lookup.isEmpty || !lookup.forall(_.references.subsetOf(r)) || !nullOnMissing) None
+          else {
+            def side(xs: Seq[Expression]) = if (xs.size == 1) xs.head else Coalesce(xs)
+            Some(side(own) -> side(lookup))
+          }
+        case u: UnaryExpression if u.deterministic =>
+          split(u.child).map { case (o, k) => (u.withNewChildren(Seq(o)), u.withNewChildren(Seq(k))) }
+        case _ => None
+      }
+      if (d.terms.size != 1) None else split(d.terms.head).map { case (o, k) => (TryEval(o), TryEval(k)) }
     }
 
     // A null-extended row evaluates each lookup term as if the lookup were absent,
@@ -1256,12 +1363,40 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     )
     prove(baseline.startsWith(spark.version + ":"), "Spark version changed; recreate the view on this runtime")
-    prove(
-      matchesSettings(spark, baseline, analyzed),
-      "Restore the baseline spark.sql.* settings and defaults (including spark.sql.session.timeZone and " +
-        "spark.sql.legacy.sizeOfNull) or recreate the view"
-    )
+    if (!matchesSettings(spark, baseline, analyzed)) {
+      val differs = settingsDifference(spark, baseline)
+      throw new Unproven(
+        "Restore the baseline spark.sql.* settings and defaults (including spark.sql.session.timeZone and " +
+          "spark.sql.legacy.sizeOfNull) or recreate the view" +
+          (if (differs.isEmpty) "" else differs.mkString(" (the baseline matches with ", ", ", ")"))
+      )
+    }
   }
+
+  // Diagnostics only: name a public setting, or the binary style, whose change reproduces the baseline.
+  private val namedSettings = Seq(
+    "spark.sql.ansi.enabled",
+    "spark.sql.legacy.sizeOfNull",
+    "spark.sql.datetime.java8API.enabled"
+  )
+
+  private def settingsDifference(spark: SparkSession, baseline: String): Seq[String] =
+    settingsInputs(spark).flatMap { input =>
+      def hit(candidate: Map[String, String]) =
+        Seq(false, true).exists(ignore => digest(spark, candidate, ignore) == baseline)
+      if (digest(spark, input, ignoreBinaryStyle = true) == baseline)
+        Seq("the binary output style excluded, but this refresh plan renders binary values as text")
+      else
+        namedSettings
+          .filter { key =>
+            input.get(key).map(_.toLowerCase(java.util.Locale.ROOT)).exists {
+              case "true"  => hit(input.updated(key, "false"))
+              case "false" => hit(input.updated(key, "true"))
+              case _       => false
+            }
+          }
+          .map(key => s"a different $key")
+    }.distinct
 
   private def comparableResult(schema: StructType, keys: Seq[String]): Boolean =
     WindowActiveKeys.comparable(schema, keys) && !schema.exists(f =>
