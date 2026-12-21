@@ -974,6 +974,41 @@ class OpenIvmRocksDBRegistrySpec extends AnyFunSpec with BeforeAndAfterEach with
       }
     }
 
+    Seq("local", "restored").foreach { origin =>
+      it(s"reopens unchanged $origin shards after the first synchronized checkpoint") {
+        val f       = new Lineage
+        val first   = sourceSharingMeta(1, "first")
+        val sibling = sourceSharingMeta(2, "sibling")
+        val updated = first.copy(properties = Map("generation" -> "next"))
+        val edge    = OpenIvmStatePaths.sourceDependencyDbPath(f.spark, SourceSharingSource)
+        val old     = new File(newDir("before-sync"), "edge")
+        OpenIvmStateSync.setStateSyncUriHookForTesting(_ => None)
+        Seq(first, sibling).foreach(MvCatalog.upsert(f.spark, _))
+        OpenIvmRocksDBRegistry.getOrOpen(f.spark, edge, Seq.empty).checkpointTo(old.toPath)
+        f.restart()
+        if (origin == "restored") {
+          Files.delete(f.remote.toPath)
+          Files.move(f.local.toPath, f.remote.toPath)
+        }
+
+        MvCatalog.lookup(f.spark, first.name) shouldBe Some(first)
+        MvCatalog.updateProperties(f.spark, first.name, updated.properties)
+        OpenIvmStateSync.backupNow(f.spark)
+        def check(): Unit = MvCatalog.viewsForSource(f.spark, SourceSharingSource).toSet shouldBe Set(updated, sibling)
+        f.restart()
+        check()
+        f.park(f.local)
+        check()
+        f.restart()
+        check()
+
+        // The same logical manifest without the published native head is still untrusted.
+        f.park(new File(edge))
+        Files.move(old.toPath, new File(edge).toPath)
+        f.reject()
+      }
+    }
+
     Seq("dependency", "MV").foreach { kind =>
       it(s"admits a rolled back or interrupted first $kind batch without recovering the live store in preflight") {
         val f      = new Lineage

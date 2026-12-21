@@ -62,6 +62,12 @@ object OpenIvmRocksDB {
   private def pendingHead(txn: String): Array[Byte] =
     RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(txn), NativeHead))
 
+  private def encodeHead(version: Long, txn: String, lineage: Seq[String]): Array[Byte] =
+    RocksDBCodec.compositeKey((version.toString +: txn +: lineage).map(RocksDBCodec.utf8))
+
+  private def legacyCommit(db: RocksDB, txn: String): Boolean =
+    txn.matches("[0-9]+--?[0-9]+") && db.getLatestSequenceNumber > 0L
+
   private def manifestTxn(directory: Path, version: Long): String = {
     val file = directory.resolve(s"$ManifestPrefix$version")
     if (!Files.isRegularFile(file) || Files.size(file) > 4096) throw new IOException(Incomplete)
@@ -128,8 +134,7 @@ object OpenIvmRocksDB {
           case Some(version) =>
             val txn = manifestTxn(actual, version)
             // A pre-witness installation can be the only copy after its first backup fails.
-            val legacy =
-              head.isEmpty && !hasBaseline && txn.matches("[0-9]+--?[0-9]+") && db.getLatestSequenceNumber > 0L
+            val legacy = head.isEmpty && !hasBaseline && legacyCommit(db, txn)
             if (!legacy) {
               val parts = RocksDBCodec
                 .splitComposite(head.getOrElse(throw new IOException(Incomplete)))
@@ -411,9 +416,8 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       // Keep the previous native head until the manifest commits. The new witness
       // shares the data's durability barrier and is rolled back with the transaction.
       val proof = stats.lineage.map { lineage =>
-        val key    = pendingHead(stats.txnId)
-        val fields = nextVersion.toString +: stats.txnId +: lineage
-        val bytes  = RocksDBCodec.compositeKey(fields.map(RocksDBCodec.utf8))
+        val key   = pendingHead(stats.txnId)
+        val bytes = encodeHead(nextVersion, stats.txnId, lineage)
         batch.put(cf(InternalTxnColumnFamilyName), key, bytes)
         stats.touch(InternalTxnColumnFamilyName)
         stats.addPhysical(key.length.toLong + bytes.length)
@@ -1106,6 +1110,16 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
   def withSession[A](body: => A): A = withNativeHandle("session")(body)
 
   private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Unit = withNativeHandle("checkpoint") {
+    // An admitted local or restored shard may predate sync and never receive another
+    // logical write. Seal its existing commit before capturing it, not during preflight.
+    if (versionValue > 0L && !hasRows(dbHandle, cf(InternalTxnColumnFamilyName)))
+      OpenIvmStateBarrier.publicationLineage(normalizedDbPath).foreach { lineage =>
+        val txn = manifestTxn(manifestsDir, versionValue)
+        if (!legacyCommit(dbHandle, txn)) throw new IOException(Incomplete)
+        cleanupTxn(txn, proof = Some(encodeHead(versionValue, txn, lineage)))
+        if (!conf.walEnabled) flushDirtyColumnFamilies(dbHandle)
+      }
+
     val checkpoint = Checkpoint.create(dbHandle)
     try checkpoint.createCheckpoint(destination.toString)
     finally checkpoint.close()
