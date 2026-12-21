@@ -14,7 +14,8 @@ import org.openivm.spark.common.{
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 /** A body that pins one input never binds the others before collection, so a quiet public projection can only be
-  * proven from the stored catalog row of its locked upstream.
+  * proven from the stored catalog row of its locked upstream. A peer that the proof cannot cover leaves the
+  * ordinary no-op.
   */
 class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
@@ -172,46 +173,143 @@ class PinnedProjectionPeerSpec extends IvmParitySpecBase("pinned-projection-peer
     state(mv) shouldBe before
   }
 
-  // The substitute exists before the first refresh and still marks itself as a projection.
-  Seq("filter", "expression", "mapping", "dropped", "nested", "layered", "unmarked", "table").foreach { change =>
-    it(s"rejects a $change substitute over the backing log before and after a retry") {
-      val mv      = s"mpp_$change"
-      val peer    = s"${mv}_totals"
-      val backing = s"${peer}__ivm_data"
-      create(mv)
-      val cut     = mvDataVersion(peer)
-      val total   = spark.table(peer).schema("total").dataType.sql
-      val dataDir = mvDataLocation(peer)
-      change match {
-        case "filter"     => sql(s"ALTER VIEW $peer AS SELECT id, total FROM $backing WHERE id = 1")
-        case "expression" => sql(s"ALTER VIEW $peer AS SELECT id, CAST(total + 1 AS $total) AS total FROM $backing")
-        case "mapping"    => sql(s"ALTER VIEW $peer AS SELECT id, CAST(id AS $total) AS total FROM $backing")
-        case "dropped"    => sql(s"ALTER VIEW $peer AS SELECT id FROM $backing")
-        case "nested" =>
-          sql(s"ALTER VIEW $peer AS SELECT id, CAST(CAST(total AS INT) AS $total) AS total FROM $backing")
-        case "layered" =>
-          sql(
-            s"ALTER VIEW $peer AS SELECT id, CAST(narrowed AS $total) AS total " +
-              s"FROM (SELECT id, CAST(total AS INT) AS narrowed FROM $backing)"
-          )
-        case "unmarked" =>
-          sql(s"ALTER VIEW $peer UNSET TBLPROPERTIES ('${MvProjectionSource.CatalogProperty}')")
-        case "table" =>
-          sql(s"DROP VIEW $peer")
-          spark.sql(s"CREATE TABLE $peer USING DELTA LOCATION '$dataDir'").collect()
-      }
-      def rejected(guarded: Boolean): Unit = {
-        val before = state(mv)
-        Seq(1, 2).foreach { _ =>
-          val failure = intercept[IllegalArgumentException](refresh(mv, guarded))
-          failure.getMessage should include(s"Cannot verify the committed CDF source default.$peer")
-          state(mv) shouldBe before
-        }
-      }
-      lag(mv, peer, cut)
-      rejected(guarded = false)
-      maintain(mv)
-      rejected(guarded = true)
+  private def refuses(mv: String, peer: String, guarded: Boolean): Unit = {
+    val before = state(mv)
+    Seq(1, 2).foreach { _ =>
+      val failure = intercept[IllegalArgumentException](refresh(mv, guarded))
+      failure.getMessage should include(s"Cannot verify the committed CDF source default.$peer")
+      state(mv) shouldBe before
     }
+  }
+
+  private def refusesAfterLagAndMaintenance(mv: String, peer: String, cut: Long): Unit = {
+    lag(mv, peer, cut)
+    refuses(mv, peer, guarded = false)
+    maintain(mv)
+    refuses(mv, peer, guarded = true)
+  }
+
+  // The substitute exists before the first refresh and still marks itself as a projection.
+  Seq("filter", "expression", "mapping", "dropped", "nested", "layered", "unmarked", "table", "pinned")
+    .foreach { change =>
+      it(s"rejects a $change substitute over the backing log before and after a retry") {
+        val mv      = s"mpp_$change"
+        val peer    = s"${mv}_totals"
+        val backing = s"${peer}__ivm_data"
+        create(mv)
+        val cut     = mvDataVersion(peer)
+        val total   = spark.table(peer).schema("total").dataType.sql
+        val dataDir = mvDataLocation(peer)
+        change match {
+          case "filter"     => sql(s"ALTER VIEW $peer AS SELECT id, total FROM $backing WHERE id = 1")
+          case "expression" => sql(s"ALTER VIEW $peer AS SELECT id, CAST(total + 1 AS $total) AS total FROM $backing")
+          case "mapping"    => sql(s"ALTER VIEW $peer AS SELECT id, CAST(id AS $total) AS total FROM $backing")
+          case "dropped"    => sql(s"ALTER VIEW $peer AS SELECT id FROM $backing")
+          case "nested" =>
+            sql(s"ALTER VIEW $peer AS SELECT id, CAST(CAST(total AS INT) AS $total) AS total FROM $backing")
+          case "layered" =>
+            sql(
+              s"ALTER VIEW $peer AS SELECT id, CAST(narrowed AS $total) AS total " +
+                s"FROM (SELECT id, CAST(total AS INT) AS narrowed FROM $backing)"
+            )
+          case "unmarked" =>
+            sql(s"ALTER VIEW $peer UNSET TBLPROPERTIES ('${MvProjectionSource.CatalogProperty}')")
+          case "table" =>
+            sql(s"DROP VIEW $peer")
+            spark.sql(s"CREATE TABLE $peer USING DELTA LOCATION '$dataDir'").collect()
+          case "pinned" =>
+            sql(s"ALTER VIEW $peer AS SELECT id, total FROM $backing VERSION AS OF 0")
+        }
+        refusesAfterLagAndMaintenance(mv, peer, cut)
+      }
+    }
+
+  it("rejects a public alias that differs in case under case-sensitive resolution") {
+    val mv   = "mpp_alias_case"
+    val peer = s"${mv}_totals"
+    create(mv)
+    val cut = mvDataVersion(peer)
+    sql(s"ALTER VIEW $peer AS SELECT id, total AS TOTAL FROM ${peer}__ivm_data")
+    spark.conf.set("spark.sql.caseSensitive", "true")
+    try refusesAfterLagAndMaintenance(mv, peer, cut)
+    finally spark.conf.set("spark.sql.caseSensitive", "false")
+  }
+
+  it("accepts a generated public peer whose nested nullability Delta does not keep") {
+    val mv    = "mpp_nullable"
+    val peer  = s"${mv}_peer"
+    val query = s"SELECT id FROM $peer"
+    sql(s"CREATE TABLE ${mv}_facts (id INT) USING DELTA")
+    sql(s"INSERT INTO ${mv}_facts VALUES (1),(2)")
+    sql(s"CREATE MATERIALIZED VIEW $peer REFRESH POLICY FULL AS SELECT id, array(1) AS xs FROM ${mv}_facts")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY AUTO AS $query"
+    )
+    MvProjectionSource.isProjection(spark, peer) shouldBe true
+    val before = meta(mv)
+    val end    = maintain(mv)
+    refresh(mv, guarded = true, pinned = false)
+    meta(mv) shouldBe before.copy(lastVersion = end)
+    assertMvCorrect(mv, query)
+  }
+
+  it("accepts a generated public peer whose query resolves its sources in the peer's own database") {
+    val mv       = "mpp_database"
+    val peer     = s"${mv}_totals"
+    val producer = "mpp_producer"
+    val query    = s"SELECT u.id, u.total, d.label FROM $producer.$peer u JOIN ${mv}_dim d ON u.id=d.id"
+    sql(s"CREATE DATABASE IF NOT EXISTS $producer")
+    sql(s"CREATE TABLE $producer.${mv}_facts (id INT, amount DECIMAL(10,2)) USING DELTA")
+    sql(s"INSERT INTO $producer.${mv}_facts VALUES (1,2.50),(2,5.00)")
+    spark.catalog.setCurrentDatabase(producer)
+    try
+      sql(s"CREATE MATERIALIZED VIEW $producer.$peer AS SELECT id, SUM(amount) AS total FROM ${mv}_facts GROUP BY id")
+    finally spark.catalog.setCurrentDatabase("default")
+    sql(s"CREATE TABLE ${mv}_dim (id INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO ${mv}_dim VALUES (1,'first'),(2,'second')")
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY AUTO AS $query"
+    )
+    MvProjectionSource.isProjection(spark, s"$producer.$peer") shouldBe true
+    val before = meta(mv)
+    val end    = maintain(mv)
+    refresh(mv, guarded = true, pinned = false)
+    meta(mv) shouldBe before.copy(lastVersion = end)
+    assertMvCorrect(mv, query)
+  }
+
+  it("completes the ordinary no-op when a peer's public view applies HAVING") {
+    val mv    = "mpp_having"
+    val peer  = s"${mv}_totals"
+    val query = s"SELECT k, n FROM $peer"
+    sql(s"CREATE TABLE ${mv}_facts (k INT, v INT) USING DELTA")
+    sql(s"INSERT INTO ${mv}_facts VALUES (1,4),(1,9),(2,3),(3,20),(3,1)")
+    sql(
+      s"CREATE MATERIALIZED VIEW $peer REFRESH POLICY FULL AS " +
+        s"SELECT k, COUNT(*) AS n FROM ${mv}_facts GROUP BY k HAVING COUNT(*) > 1"
+    )
+    sql(
+      s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+        s"REFRESH POLICY AUTO AS $query"
+    )
+    sql(s"ALTER MATERIALIZED VIEW $peer SET REFRESH POLICY INCREMENTAL")
+    sql(s"REFRESH MATERIALIZED VIEW $mv").collect()
+    MvProjectionSource.isProjection(spark, peer) shouldBe false
+    assertMvCorrect(mv, query)
+    val cut = meta(mv).changeWatermarks(s"default.$peer") match {
+      case ChangeWatermark.DeltaVersion(version) => version
+      case other                                 => fail(s"Unexpected cursor $other")
+    }
+    val before = state(mv)
+    maintain(mv)
+    lag(mv, peer, cut)
+    Seq(false, true).foreach { guarded =>
+      refresh(mv, guarded, pinned = false)
+      meta(mv) shouldBe before._1
+      cursors(mv) shouldBe before._3 + (s"default.$peer" -> (cut - 1L))
+    }
+    assertMvCorrect(mv, query)
   }
 }

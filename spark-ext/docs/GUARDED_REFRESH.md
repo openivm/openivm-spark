@@ -53,11 +53,20 @@ A replaced peer does not inherit the old input's cursor. A quiet public MV
 input must still be the projection CREATE generates for its locked upstream:
 the stored catalog row, its public output names and its analyzed query fix the
 columns, and each one copies a backing column or casts it once, directly, to
-its public type. A body that pins another input has no earlier lookup to
-compare with, so this proof alone admits the peer. A filter, computed column,
-extra type conversion, renamed or missing column, unmarked view, or table over
-the same backing log is refused before any advancement, including one that
-existed before the refresh began.
+its public type. The query is analyzed in the namespace that owns the MV, and
+nested nullability, which Delta does not keep, is not compared. Public names
+follow the session resolver, so a case-only difference is refused when
+`spark.sql.caseSensitive` is `true`. The view must read the whole backing table
+at its latest version, so a time-travel or partial scan is refused. A body that
+pins another input has no earlier lookup to compare with, so this proof alone
+admits the peer. A filter, computed column, extra type conversion, renamed or
+missing column, unmarked view, or table over the same backing log is refused
+before any advancement, including one that existed before the refresh began.
+A view that Spark can no longer analyze is refused the same way, never raised
+after the success receipt. The catalog row cannot prove the HAVING or Top-K
+view of an upstream whose policy was switched. A refresh with such a peer
+returns its ordinary no-op and credits no target maintenance and repairs no
+cursor, so the earlier version stays until the peer is read again.
 Ordinary
 `REFRESH` can retain its existing version without repairing cursors when
 legacy identity records are absent or a clocked no-op verified a benign

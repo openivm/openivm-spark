@@ -6903,44 +6903,60 @@ case class RefreshMaterializedViewCommand(
 
       // The receipt uses max(saved, secondary). A higher offset alone isn't proof
       // that this MV consumed the missing interval, even on an otherwise quiet input.
-      def checkedQuietRepairs(publishing: Boolean): Map[String, Long] = {
+      // None: a peer this proof cannot cover, so nothing may be advanced.
+      def checkedQuietRepairs(publishing: Boolean): Option[Map[String, Long]] = {
         val active  = changeBatches.iterator.map(_.baseTable).toSet
         val peers   = meta.sourceTables.distinct.filterNot(active)
         val offsets = CdfWatermarkCatalog.getAll(spark, viewNameStr, peers)
-        // Reject a substituted view by catalog kind before Spark tries to expand its SQL.
-        // An authorized projection or a rebind between lookups can still fail column resolution.
+        def lockedUpstream(source: String): Option[DirectMvDependency] = {
+          val key = qualifiedSourceKey(spark, source)
+          lockedUpstreams.find(dep => qualifiedSourceKey(spark, dep.key) == key)
+        }
+        def upstreamRow(dep: DirectMvDependency): Option[MvMetadata] =
+          MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(dep.key))
+        // A HAVING or Top-K view applies its filter or limit when read, which the generated-layout proof omits.
+        def filteredPublicView(source: String): Boolean =
+          lockedUpstream(source).flatMap(upstreamRow).exists { upstream =>
+            upstream.usesBackingDataTable && RefreshPolicyTransition.wrapper(upstream) != ((None, None))
+          }
         // A pinned body binds no input before collection, so a public projection has no earlier lookup to
         // compare with. The stored catalog row of the locked upstream proves its layout instead.
-        def peerLayoutProven(source: String, view: Option[View], head: Snapshot): Boolean = {
-          val key = qualifiedSourceKey(spark, source)
-          lockedUpstreams.find(dep => qualifiedSourceKey(spark, dep.key) == key) match {
+        def peerLayoutProven(source: String, view: Option[View], head: Snapshot): Boolean =
+          lockedUpstream(source) match {
             case None => view.isEmpty
             case Some(dep) =>
               normalizeDeltaPath(head.deltaLog.dataPath) == dep.deltaLogDataPath &&
               head.metadata.id == dep.deltaTableMetadataId &&
-              MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(dep.key)).exists { upstream =>
+              upstreamRow(dep).exists { upstream =>
                 mvBackingIdentity(spark, upstream).contains((dep.deltaLogDataPath, dep.deltaTableMetadataId)) &&
                 view.fold(!upstream.usesBackingDataTable)(PublicProjectionLayout.generatedFor(spark, _, upstream))
               }
           }
-        }
         def resolvePeer(source: String): Option[(DataFrame, Snapshot)] = {
+          // The locked upstream's catalog row, not the object found now, says whether the peer is a view,
+          // so a substitute is rejected before Spark expands its SQL.
+          val expectsView =
+            lockedUpstream(source).fold(Option(false))(dep => upstreamRow(dep).map(_.usesBackingDataTable))
           val started = resolvedCdf.get(source)
           val previous =
             started.flatMap(s => MvProjectionSource.projection(s.rows.queryExecution.analyzed))
+          var expanded = false
           val (rows, plan) =
             try {
               val state = spark.sessionState
               val parts = state.sqlParser.parseMultipartIdentifier(source)
               state.executePlan(UnresolvedTableOrView(parts, "REFRESH MATERIALIZED VIEW", true)).analyzed match {
-                case _: ResolvedTable if previous.isEmpty                              => ()
-                case _: ResolvedPersistentView if previous.nonEmpty || started.isEmpty => ()
-                case _                                                                 => return None
+                case _: ResolvedTable if expectsView.contains(false) && previous.isEmpty => ()
+                case _: ResolvedPersistentView
+                    if expectsView.contains(true) && (previous.nonEmpty || started.isEmpty) =>
+                  expanded = true
+                case _ => return None
               }
               val current = spark.table(source)
               current -> current.queryExecution.analyzed
             } catch {
-              case e: AnalysisException if peerBindingFailure(e) => return None
+              // A view whose inputs changed under it can fail analysis in any way, none of which proves it.
+              case e: AnalysisException if expanded || peerBindingFailure(e) => return None
             }
           val view = MvProjectionSource.projection(plan)
           val backing = view match {
@@ -6977,21 +6993,26 @@ case class RefreshMaterializedViewCommand(
                 (through == saved || preservesCut(rows, head, CdfChangeBatch(source, saved, through)))
               }
           }
-        peers.find(source => !verified(source)) match {
+        def uncovered(source: String): Boolean =
+          !frozenSources.contains(source.toLowerCase) && filteredPublicView(source)
+        peers.find(source => !uncovered(source) && !verified(source)) match {
           case Some(source) if publishing =>
             throw new IllegalArgumentException(s"Cannot verify the committed CDF source $source for $viewLabel")
-          case Some(_) => Map.empty
-          case None    => quietCdfRepair.filter { case (source, version) => offsets.get(source).exists(_ < version) }
+          case Some(_) => None
+          case None if peers.exists(uncovered) =>
+            logInfo(s"[openivm-mv] refresh view='${sqlIdent(name)}' quiet_peer='uncovered' state='unchanged'")
+            None
+          case None => Some(quietCdfRepair.filter { case (source, version) => offsets.get(source).exists(_ < version) })
         }
       }
 
       // On a non-empty refresh a peer repair is optional. Its identity may have
       // changed at the finalization gate, even when its version number did not.
       def repairQuietCursors(): Unit =
-        if (quietCdfRepair.nonEmpty) {
-          val repairs = checkedQuietRepairs(publishing = false)
-          if (repairs.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, repairs)
-        }
+        if (quietCdfRepair.nonEmpty)
+          checkedQuietRepairs(publishing = false).filter(_.nonEmpty).foreach { repairs =>
+            CdfWatermarkCatalog.putAll(spark, viewNameStr, repairs)
+          }
 
       def finalizeNoPending(): Unit = {
         enforcePinnedSourceIdentityGate(meta)
@@ -7013,28 +7034,30 @@ case class RefreshMaterializedViewCommand(
           return
         }
         val maintenance = MvStateLag.maintenanceVersion(spark, name, meta)
+        // A peer the proof cannot cover leaves the ordinary no-op: no promotion and no repair.
         val repairs =
-          if (cdf && (maintenance.nonEmpty || quietCdfRepair.nonEmpty))
-            checkedQuietRepairs(publishing = true)
-          else Map.empty[String, Long]
+          if (cdf && (maintenance.nonEmpty || quietCdfRepair.nonEmpty)) checkedQuietRepairs(publishing = true)
+          else Some(Map.empty[String, Long])
         consumeFrozenSourceDeltas()
-        maintenance.foreach { version =>
-          postRefreshCleanup(
-            spark,
-            name,
-            meta,
-            Nil,
-            viewNameStr,
-            profile,
-            committedDataVersion = Some(version),
-            suppressNonCascadeTrigger = true
-          )
-          require(
-            MvCatalog.lookupStored(spark, meta.name).exists(_.lastVersion == version),
-            s"Catalog did not commit target maintenance for $viewLabel"
-          )
+        repairs.foreach { cursors =>
+          maintenance.foreach { version =>
+            postRefreshCleanup(
+              spark,
+              name,
+              meta,
+              Nil,
+              viewNameStr,
+              profile,
+              committedDataVersion = Some(version),
+              suppressNonCascadeTrigger = true
+            )
+            require(
+              MvCatalog.lookupStored(spark, meta.name).exists(_.lastVersion == version),
+              s"Catalog did not commit target maintenance for $viewLabel"
+            )
+          }
+          if (cursors.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, cursors)
         }
-        if (repairs.nonEmpty) CdfWatermarkCatalog.putAll(spark, viewNameStr, repairs)
       }
 
       // Defensive backstop: the cheap existence probe above and the full collect
