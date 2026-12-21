@@ -153,8 +153,10 @@ skipped changes), but not from an unverified decoded history. An unmarked
 exact cut that an older engine moved past its seed, for example across
 source maintenance or a whole-source reset, continues only after the stored
 target matches the query at that cut under strict file reads. A refresh with
-nothing to collect keeps it as recorded. Ordinary projection and intercept
-readers keep their existing decoding. If an incremental child exists, a
+nothing to collect keeps it as recorded. Direct string projections and group
+keys use a [separate proof](MATERIALIZED_VIEWS.md#relation-local-delta-inputs).
+
+If an incremental child exists, a
 latest-distinct parent with a text result refuses a change when its prior or
 proposed result contains a string that cannot round-trip through UTF-8. Only a
 strict catalog listing proves that no such child exists. A strict refresh

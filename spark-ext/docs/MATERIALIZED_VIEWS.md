@@ -325,9 +325,15 @@ GROUP BY s.region_id, r.label;
 ```
 
 `log` reads affected Delta files, including deletion vectors. `cdf` requires
-an enabled change feed and reads bounded ranges. CDF reads for signed
-projections, retained appends and intercept cascades use Delta's standard
-text decoding, which can replace malformed UTF-8.
+an enabled change feed and reads bounded ranges. Delta's standard CDF text
+decoding can replace malformed UTF-8. A non-skipping, single-source
+projection that copies a `STRING` column or filters on it, or an aggregate
+that groups by a `STRING` column, can instead preserve the original bytes
+on both change images and in the corresponding intercept cascade. This
+applies to supported, non-clocked scalar results without joins. A derived
+expression such as `hex(s)` alone does not select this path. Retained
+appends keep their existing decoder.
+
 Neither mode adds feed columns to the query. When cancelling copied rows in
 a file rewrite, both modes preserve floating-point signs (including `-0.0`)
 before evaluating the view.
@@ -344,7 +350,10 @@ more maintenance follows. The recorded interval and signed feed stay intact.
 
 If a preview build recorded `cdf_text_decoder` on a projection, recreate
 that view before refreshing. Standard CDF retractions may not match rows
-written by that build. Existing unmarked subscriptions need no migration.
+written by that build. Before applying byte-exact changes to an unverified
+unmarked cut past the initial snapshot, refresh checks the stored rows
+against the defining query at the recorded source version, including
+duplicates. If that check fails, refresh refuses to advance the cut.
 
 Options belong to this definition, not to the table, session or downstream
 consumers. Every occurrence of a given input must agree. An annotation on a
@@ -367,7 +376,7 @@ When one input feeds independently filtered groups joined by their
 single shared grouping key with `LEFT JOIN`, `group_recompute_keys` uses both images of
 accepted changes to select owners **before** each aggregate. All competing
 rows for those owners participate, including retained rows for `MAX_BY`.
-Only this owner probe reads original text bytes from a non-skipping CDF
+This owner probe reads original text bytes from a non-skipping CDF
 input, so a binary filter can find the right keys. The published rows come
 from the pinned input, not the probe.
 For a non-outer `STACK`, the owner must come from the input, not a generated
