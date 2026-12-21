@@ -115,6 +115,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         _: OctetLength | _: BitLength | _: BinaryComparison | _: In | _: InSet | _: IsNull | _: IsNotNull |
         _: SortOrder | _: WindowSpecDefinition | _: Count =>
       true
+    // A top-level cast of bytes to text decodes them as UTF-8 under every output style. Only a constant
+    // (the compiled spelling of a struct field name) is exempt; a column payload stays conservative.
+    case c: Cast
+        if c.child.isInstanceOf[Literal] && c.child.dataType == BinaryType && c.dataType.isInstanceOf[StringType] =>
+      true
     case c: Cast => c.child.dataType == BinaryType && c.dataType == BinaryType
     case _       => passesBytes(e) && binaryValue(e)
   }
