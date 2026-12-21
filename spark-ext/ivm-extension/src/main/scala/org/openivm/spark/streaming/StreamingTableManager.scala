@@ -267,7 +267,7 @@ object StreamingTableManager {
         } else {
           inputs.foreach(_.verifyUnderLock(spark, interrupted))
           interrupted.foreach(StreamingTableMetadata.verifyFirstCreation(spark, _, definition))
-          interrupted.foreach(StreamingCheckpointProgress.verify(spark, _))
+          interrupted.foreach(StreamingCheckpointProgress.verify(spark, _, definition.semanticJson))
           if (plannedPath.isEmpty)
             StreamingTableErrors.invalid(
               "Cannot resolve a catalog-native target path before CREATE; specify LOCATION for this catalog"
@@ -1190,7 +1190,7 @@ object StreamingTableManager {
           )
         }
         inputs.foreach(_.verifyAdmission(spark))
-        StreamingCheckpointProgress.verify(spark, target)
+        StreamingCheckpointProgress.verify(spark, target, definition.semanticJson)
         publishDependencyTarget(spark, target, definition)
         val status = startNative(
           spark,
@@ -2191,15 +2191,14 @@ object StreamingTableManager {
       if (spec.partitionColumns.nonEmpty) StreamWinnerOutput.forSink(frame, runtime, manifest.sourcePaths) else frame
     val resumed    = StreamingCommittedReplayRepair.resumeFrame(output, runtime, target.checkpointLocation)
     val resettable = inputs.flatMap(_ => StreamingDeltaReset.enable(resumed, runtime, target))
-    var writer = resettable
+    val writer = resettable
       .getOrElse(resumed)
       .writeStream
-      .format(if (resettable.isDefined) classOf[StreamingDeltaResetSink].getName else "delta")
       .outputMode(runtime.outputMode)
       .options(runtime.sinkOptions)
       .option("checkpointLocation", target.checkpointLocation)
       .queryName(queryName)
-    writer = writer.trigger(runtime.sparkTrigger)
+      .trigger(runtime.sparkTrigger)
     inputs.foreach(_.verifyAdmission(spark))
     StreamingTableRegistry.prepare(
       spark,
@@ -2209,12 +2208,24 @@ object StreamingTableManager {
       queryName,
       StreamingLifecycleSettings.fromSpark(spark).firstProgressTimeout
     )
+    def startSink(provider: String, key: String, value: String): StreamingQuery = {
+      val sink       = writer.format(provider).option(key, value)
+      val configured = if (spec.partitionColumns.nonEmpty) sink.partitionBy(spec.partitionColumns: _*) else sink
+      configured.start(target.dataPath)
+    }
     val query =
-      if (resettable.isEmpty) writer.toTable(target.sqlIdentifier)
-      else {
-        if (spec.partitionColumns.nonEmpty) writer = writer.partitionBy(spec.partitionColumns: _*)
-        writer.option(StreamingDeltaReset.Owner, StreamingDeltaReset.generation(target)).start(target.dataPath)
-      }
+      if (resettable.isDefined)
+        startSink(
+          classOf[StreamingDeltaResetSink].getName,
+          StreamingDeltaReset.Owner,
+          StreamingDeltaReset.generation(target)
+        )
+      else
+        StreamingCheckpointProgress.binding(target, manifest.semanticJson) match {
+          case Some(binding) =>
+            startSink(classOf[StreamingPositionSink].getName, StreamingCheckpointProgress.InputBinding, binding)
+          case None => writer.format("delta").toTable(target.sqlIdentifier)
+        }
     StreamingTableRegistry.register(spark, key, target, manifest.definitionHash, query)
     val observed = statusFor(spark, target, manifest, forcedStatus = Some(status))
     if (!observed.isActive && observed.lastFailure.nonEmpty) observed.copy(status = "failed") else observed

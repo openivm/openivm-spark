@@ -4,18 +4,27 @@ package org.apache.hadoop.fs.local {
 
   import java.net.URI
 
-  // Serve one alternate checkpoint record without modifying the original.
+  // Inject a read or publication fault without changing a durable checkpoint record.
   class AdmissionReadFs(uri: URI, conf: Configuration) extends LocalFs(uri, conf) {
     override def open(path: Path): FSDataInputStream =
       super.open(AdmissionReadFs.substitute.getOrElse(path.toUri.getPath, path))
+
+    override def renameInternal(src: Path, dst: Path, overwrite: Boolean): Unit = {
+      if (AdmissionReadFs.failPublish.contains(dst.toUri.getPath))
+        throw new java.io.IOException("interrupted checkpoint publication")
+      super.renameInternal(src, dst, overwrite)
+    }
   }
 
   object AdmissionReadFs {
-    @volatile var substitute = Map.empty[String, Path]
+    @volatile var substitute  = Map.empty[String, Path]
+    @volatile var failPublish = Option.empty[String]
   }
 }
 
 package org.openivm.spark.streaming {
+  import com.fasterxml.jackson.databind.ObjectMapper
+  import com.fasterxml.jackson.databind.node.ArrayNode
   import org.apache.hadoop.fs.Path
   import org.apache.hadoop.fs.local.AdmissionReadFs
   import org.apache.spark.sql.AnalysisException
@@ -62,16 +71,34 @@ package org.openivm.spark.streaming {
       assertBagEqual(target, expected)
     }
 
-    private def substitute(path: Path, other: Path)(body: => Unit): Unit = {
+    private def withFault(body: => Unit): Unit = {
       val key   = "fs.AbstractFileSystem.file.impl"
       val prior = spark.conf.getOption(key)
       spark.conf.set(key, classOf[AdmissionReadFs].getName)
-      AdmissionReadFs.substitute = Map(path.toUri.getPath -> other)
       try body
       finally {
         AdmissionReadFs.substitute = Map.empty
+        AdmissionReadFs.failPublish = None
         prior.fold(spark.conf.unset(key))(spark.conf.set(key, _))
       }
+    }
+
+    private def substitute(path: Path, other: Path)(body: => Unit): Unit = withFault {
+      AdmissionReadFs.substitute = Map(path.toUri.getPath -> other)
+      body
+    }
+
+    private def interruptPublication(ddl: String, checkpoint: String, file: String): Unit = withFault {
+      AdmissionReadFs.failPublish = Some(new Path(checkpoint, file).toUri.getPath)
+      awaitStreamingRun(createStreamingSql(ddl)).exception.get should include("interrupted checkpoint publication")
+    }
+
+    private def withOneRetainedBatch(body: => Unit): Unit = {
+      val key = "spark.sql.streaming.minBatchesToRetain"
+      val old = spark.conf.getOption(key)
+      spark.conf.set(key, 1)
+      try body
+      finally old.fold(spark.conf.unset(key))(spark.conf.set(key, _))
     }
 
     Seq("committed", "pending", "repaired").foreach { cut =>
@@ -174,37 +201,147 @@ package org.openivm.spark.streaming {
       }
     }
 
-    it("allows a UNION branch to report its first offset in a pending batch") {
+    private final class UnionFiles(val target: String) {
       val left  = Files.createDirectories(Paths.get(scratchPath("idle-left")))
       val right = Files.createDirectories(Paths.get(scratchPath("idle-right")))
-      Files.write(right.resolve("one.txt"), "1\n".getBytes(UTF_8))
-      val target = "admit_idle_branch"
       val ddl = statement(
         target,
         Seq(left, right)
-          .map(dir => s"SELECT admission_check(cast(value as int)) AS id FROM STREAM(text.`$dir`)")
+          .map { dir =>
+            s"SELECT admission_check(cast(value as int)) AS id FROM STREAM(text.`$dir`) WITH ('maxFilesPerTrigger'='1')"
+          }
           .mkString(" UNION ALL ")
       )
-      val first = createStreamingSqlToCompletion(ddl).status
-      Files.write(right.resolve("another.txt"), "1\n".getBytes(UTF_8))
-      createStreamingSqlToCompletion(ddl)
-      Files.write(left.resolve("two.txt"), "2\n2\n".getBytes(UTF_8))
-      interrupt(ddl)
-      val offsets =
-        new StreamingReplayCheckpointLog.Offsets(spark, new Path(first.checkpointLocation, "offsets").toString)
-      Seq(0L, 1L).foreach(id => offsets.get(id).get.offsets.map(_.isDefined) shouldBe Seq(false, true))
-      createStreamingSqlToCompletion(ddl).status.queryId shouldBe first.queryId
-      assertBagEqual(target, "SELECT * FROM VALUES (1),(1),(2),(2)")
+      def appendLeft(): Unit        = Files.write(left.resolve("two.txt"), "2\n2\n".getBytes(UTF_8))
+      def appendRight(i: Int): Unit = Files.write(right.resolve(s"$i.txt"), "1\n".getBytes(UTF_8))
+      def run(): SqlStreamingStatus = createStreamingSqlToCompletion(ddl).status
+    }
+
+    Seq("committed", "pending", "post_sink").foreach { cut =>
+      it(s"resumes an idle UNION branch after native offset cleanup ($cut)") {
+        withOneRetainedBatch {
+          val inputs = new UnionFiles(s"admit_idle_$cut")
+          inputs.appendRight(0)
+          if (cut == "committed") Seq(1, 2).foreach(inputs.appendRight)
+          val first      = inputs.run()
+          val checkpoint = first.checkpointLocation
+          val log        = DeltaLog.forTable(spark, new Path(targetPath(inputs.target)))
+          if (cut != "committed") {
+            inputs.appendRight(1)
+            inputs.run().queryId shouldBe first.queryId
+            inputs.appendLeft()
+            if (cut == "pending") interrupt(inputs.ddl)
+            else interruptPublication(inputs.ddl, checkpoint, "commits/2")
+          }
+          val logs = checkpointSnapshot(checkpoint).semantics
+          logs.offsetBatches shouldBe Vector(1L, 2L)
+          logs.commitBatches.last shouldBe (if (cut == "committed") 2L else 1L)
+          log.update().transactions(first.queryId) shouldBe (if (cut == "pending") 1L else 2L)
+          val offsets = new StreamingReplayCheckpointLog.Offsets(spark, new Path(checkpoint, "offsets").toString)
+          offsets.get(1L).get.offsets.map(_.isDefined) shouldBe Seq(false, true)
+          offsets.get(2L).get.offsets.map(_.isDefined) shouldBe Seq(cut != "committed", true)
+          if (cut == "pending") {
+            // A substituted start equal to the first left end would silently skip both rows.
+            substitute(new Path(checkpoint, "offsets/1"), new Path(checkpoint, "offsets/2")) {
+              refused(inputs.ddl, inputs.target, first, "SELECT * FROM VALUES (1),(1)")
+            }
+          }
+          val version = log.update().version
+          inputs.run().queryId shouldBe first.queryId
+          if (cut != "pending") log.update().version shouldBe version
+          if (cut == "committed") {
+            inputs.appendLeft()
+            interruptPublication(inputs.ddl, checkpoint, "_openivm/idle-sources-v1")
+            log.update().transactions(first.queryId) shouldBe 2L
+            checkpointSnapshot(checkpoint).semantics.offsetBatches shouldBe Vector(2L, 3L)
+            inputs.run().queryId shouldBe first.queryId
+          }
+          val count = if (cut == "committed") 3 else 2
+          Files.write(inputs.right.resolve("last.txt"), "3\n".getBytes(UTF_8))
+          inputs.run().queryId shouldBe first.queryId
+          checkpointSnapshot(checkpoint).semantics.commitBatches.last shouldBe count + 1L
+          log.update().transactions(first.queryId) shouldBe count + 1L
+          assertBagEqual(
+            inputs.target,
+            "SELECT * FROM VALUES " + (Seq.fill(count)("(1)") ++ Seq("(2)", "(2)", "(3)")).mkString(",")
+          )
+        }
+      }
+    }
+
+    it("rejects a receipt contradicted by the generation, source order or retained offsets") {
+      val inputs = new UnionFiles("admit_idle_conflict")
+      (0 to 2).foreach(inputs.appendRight)
+      val first     = inputs.run()
+      val before    = checkpointSnapshot(first.checkpointLocation)
+      val manifest  = StreamingTableMetadata.readOwnedManifest(spark, Seq(inputs.target))
+      val reordered = new ObjectMapper().readTree(manifest.semanticJson)
+      val sources   = reordered.get("sources").asInstanceOf[ArrayNode]
+      sources.add(sources.remove(0))
+      Seq(manifest.target.copy(tableId = "other") -> manifest.semanticJson, manifest.target -> reordered.toString)
+        .foreach { case (target, semantic) =>
+          intercept[AnalysisException](
+            StreamingCheckpointProgress.verify(spark, target, semantic)
+          ).getMessage should include("conflicting source positions")
+          checkpointSnapshot(first.checkpointLocation) shouldBe before
+        }
+      val dir       = new Path(first.checkpointLocation, "offsets")
+      val original  = new StreamingReplayCheckpointLog.Offsets(spark, dir.toString).get(0L).get
+      val saved     = scratchPath("prior-present")
+      val alternate = new StreamingReplayCheckpointLog.Offsets(spark, saved)
+      assert(alternate.add(0L, original.copy(offsets = original.offsets.updated(0, original.offsets(1)))))
+      inputs.appendLeft()
+      substitute(new Path(dir, "0"), new Path(saved, "0")) {
+        refused(inputs.ddl, inputs.target, first, "SELECT * FROM VALUES (1),(1),(1)")
+      }
+      inputs.run().queryId shouldBe first.queryId
+      assertBagEqual(inputs.target, "SELECT * FROM VALUES (1),(1),(1),(2),(2)")
+    }
+
+    Seq(false, true).foreach { purged =>
+      it(s"requires complete native history to adopt an idle branch without a receipt (purged=$purged)") {
+        withOneRetainedBatch {
+          val inputs = new UnionFiles(s"admit_idle_legacy_$purged")
+          val first  = inputs.run()
+          val last   = if (purged) 2 else 1
+          (0 to last).foreach(inputs.appendRight)
+          val raw = Seq(inputs.left, inputs.right)
+            .map { path =>
+              spark.readStream
+                .option("maxFilesPerTrigger", 1L)
+                .text(path.toString)
+                .selectExpr("admission_check(cast(value as int)) AS id")
+            }
+            .reduce(_.union(_))
+          val native = track(
+            raw.writeStream
+              .format("delta")
+              .option("checkpointLocation", first.checkpointLocation)
+              .trigger(Trigger.AvailableNow())
+              .toTable(inputs.target)
+          )
+          assert(native.awaitTermination(90000L))
+          native.id.toString shouldBe first.queryId
+          checkpointSnapshot(first.checkpointLocation).semantics.offsetBatches shouldBe Vector(last - 1L, last.toLong)
+          if (purged) {
+            inputs.appendLeft()
+            refused(inputs.ddl, inputs.target, first, "SELECT * FROM VALUES (1),(1),(1)")
+          } else {
+            inputs.appendRight(2)
+            inputs.run().queryId shouldBe first.queryId
+            inputs.appendLeft()
+            inputs.run().queryId shouldBe first.queryId
+            assertBagEqual(inputs.target, "SELECT * FROM VALUES (1),(1),(1),(2),(2)")
+          }
+        }
+      }
     }
 
     it("retries a pending batch after Spark purges the originals of a completed replay repair") {
-      val source    = "admit_purge_src"
-      val target    = "admit_purge_dst"
-      val ddl       = statement(target, s"SELECT admission_check(id) AS id FROM STREAM $source")
-      val retention = "spark.sql.streaming.minBatchesToRetain"
-      val old       = spark.conf.getOption(retention)
-      spark.conf.set(retention, 1)
-      try {
+      val source = "admit_purge_src"
+      val target = "admit_purge_dst"
+      val ddl    = statement(target, s"SELECT admission_check(id) AS id FROM STREAM $source")
+      withOneRetainedBatch {
         createDeltaSource(source, "id INT")
         insertRows(source, "(1)")
         val first = createStreamingSqlToCompletion(ddl).status
@@ -227,7 +364,7 @@ package org.openivm.spark.streaming {
         retry.status.queryId shouldBe first.queryId
         retry.inputRows shouldBe 2L
         assertFramesBagEqual(spark.table(target), spark.table(source))
-      } finally old.fold(spark.conf.unset(retention))(spark.conf.set(retention, _))
+      }
     }
   }
 }

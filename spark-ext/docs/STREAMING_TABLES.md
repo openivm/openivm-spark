@@ -362,9 +362,14 @@ the stream or reconstruct a lost offset.
 
 A retained epoch from an older query is not enough if the target also records
 another streaming writer. OpenIVM refuses conflicting writer IDs and missing
-source positions before persisting a changed definition on restart. An idle
-branch may report its first offset if the earlier logs show that it never
-had a position.
+source positions before persisting a changed definition on restart. For multiple
+streaming inputs, OpenIVM keeps one rolling receipt under
+`_openivm/idle-sources-v1` in the checkpoint. Before Delta writes, it binds the
+start and end positions to the query, ordered inputs and target generation.
+The receipt stops advancing once all inputs have reported an offset. It lets
+an idle branch start after Spark purges older offsets. Contradictory retained
+positions still prevent a restart. With no receipt, an absent start needs a
+complete native offset history; a source-local file number is not proof.
 
 A column added upstream that the declaration cannot read does not change the
 definition. When every previously recorded source column is unchanged, the

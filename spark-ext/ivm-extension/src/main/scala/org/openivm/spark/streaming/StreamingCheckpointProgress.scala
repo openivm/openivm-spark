@@ -1,19 +1,101 @@
 package org.openivm.spark.streaming
 
 import org.apache.hadoop.fs.Path
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession, SQLContext}
+import org.apache.spark.sql.connector.read.streaming.Offset
 import org.apache.spark.sql.delta.DeltaLog
+import org.apache.spark.sql.delta.sources.{DeltaDataSource, DeltaSink}
+import org.apache.spark.sql.execution.streaming.Sink
+import org.apache.spark.sql.sources.StreamSinkProvider
+import org.apache.spark.sql.streaming.OutputMode
+import org.openivm.spark.streaming.StreamingTableDefinition.sha256
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import scala.util.Try
 
 private[streaming] object StreamingCheckpointProgress {
+  val InputBinding = "openivm.inputbinding"
+
+  def binding(target: StreamingTableTarget, semanticJson: String): Option[String] =
+    StreamingTableDefinition
+      .inputOrder(semanticJson)
+      .map(order => sha256(s"${StreamingDeltaReset.generation(target)}\n$order"))
+
+  private type Positions = Seq[Option[Offset]]
+
+  private def receipt(root: Path): Path =
+    new Path(root, s"${StreamingTableMetadata.OpenIvmDirectory}/idle-sources-v1")
+
+  private def incomplete(start: Positions, end: Positions): Boolean =
+    start.size != end.size || start.forall(_.isEmpty) ||
+      start.indices.exists(i => start(i).isDefined && end(i).isEmpty)
+
+  // One sealed window per multi-input query. Its end authenticates the next start even if
+  // Spark purges the prefix and stops before invoking the sink for that next batch.
+  private final class Window(
+      spark: SparkSession,
+      root: Path,
+      owner: String,
+      query: String,
+      batch: Long,
+      start: Option[Positions],
+      end: Positions
+  ) {
+    private val file  = receipt(root)
+    private val fs    = file.getFileSystem(spark.sessionState.newHadoopConf())
+    private val saved = if (fs.exists(file)) Some(StreamingTableMetadata.readText(fs, file)) else None
+    val missing       = saved.isEmpty
+    val waiting       = end.exists(_.isEmpty)
+    val partial       = waiting || start.exists(_.exists(_.isEmpty))
+
+    private def row(positions: Positions): String =
+      sha256(positions.map(_.fold("-")(o => "+" + o.json)).mkString("\n"))
+    private def seal(value: String): String = sha256(s"$owner\n$query\n${end.size}\n$value")
+    private lazy val prior                  = start.fold("-")(row)
+    private lazy val body                   = s"$batch\n$waiting\n$prior\n${row(end)}"
+    private lazy val current                = s"$body\n${seal(body)}"
+
+    def matches(beforeSink: Boolean): Boolean = saved.forall { value =>
+      value == current || (value.split("\n", -1) match {
+        case Array(id, open, _, last, digest) if digest == seal(value.take(value.lastIndexOf('\n'))) =>
+          val adjacent = id == (batch - 1L).toString
+          // After the last input starts, all subsequent batches must have every position.
+          if (open == "true") beforeSink && adjacent && last == prior
+          else
+            open == "false" && !partial && Try(id.toLong).toOption.exists(n => n >= 0 && n < batch) &&
+            (!adjacent || last == prior)
+        case _ => false
+      })
+    }
+
+    def publish(): Unit =
+      if (missing) StreamingTableMetadata.writeNewAtomically(fs, file, current.getBytes(UTF_8))
+      else if (!saved.contains(current))
+        StreamingTableMetadata.writeReplacingAtomically(spark, file, current.getBytes(UTF_8))
+  }
+
+  def record(spark: SparkSession, root: Path, owner: String, query: String, batch: Long): Boolean = {
+    def invalid(): Nothing = StreamingTableErrors.invalid(s"Cannot verify streaming input positions at batch $batch")
+    val offsets            = new StreamingReplayCheckpointLog.Offsets(spark, new Path(root, "offsets").toString)
+    def at(id: Long): Positions = offsets.get(id).getOrElse(invalid()).offsets
+    val end                     = at(batch)
+    val start                   = if (batch == 0L) None else Some(at(batch - 1L))
+    if (!isQueryId(query) || end.forall(_.isEmpty) || start.exists(incomplete(_, end))) invalid()
+    val window = new Window(spark, root, owner, query, batch, start, end)
+    if ((batch > 0L && window.partial && window.missing) || !window.matches(beforeSink = true)) invalid()
+    if (batch == 0L || window.partial) window.publish()
+    window.waiting
+  }
+
   private def isQueryId(id: String): Boolean =
     id != null && Try(UUID.fromString(id)).toOption.exists(_.toString == id)
 
+  def verify(spark: SparkSession, target: StreamingTableTarget): Unit =
+    verify(spark, target, StreamingTableMetadata.readManifest(spark, target).semanticJson)
+
   /** Under the lifecycle lock, after stopping the old writer and before binding lookups or repairing replay. */
-  def verify(spark: SparkSession, target: StreamingTableTarget): Unit = {
+  def verify(spark: SparkSession, target: StreamingTableTarget, semanticJson: => String): Unit = {
     def refuse(reason: String): Nothing =
       StreamingTableErrors.invalid(
         s"Cannot resume ${target.sqlIdentifier}: $reason. Restore the matching checkpoint and Delta target together."
@@ -37,7 +119,8 @@ private[streaming] object StreamingCheckpointProgress {
     def pristine: Boolean = sink.transactions.isEmpty && sink.numOfFiles == 0L
 
     if (latest.isEmpty) {
-      if (committed.nonEmpty || !pristine) refuse("missing checkpoint offsets for an existing stream")
+      if (committed.nonEmpty || !pristine || manager.exists(receipt(root)))
+        refuse("missing checkpoint offsets for an existing stream")
       return
     }
     val (batch, end) = latest.get
@@ -51,22 +134,32 @@ private[streaming] object StreamingCheckpointProgress {
     if (sink.transactions.keysIterator.exists(id => id != query && isQueryId(id)))
       refuse(s"conflicting Delta streaming query IDs ($progress)")
     if (end.offsets.forall(_.isEmpty)) refuse(s"incomplete checkpoint range ($progress)")
-    previous.foreach { id =>
-      val start = offsets.get(id).getOrElse(refuse(s"missing checkpoint start ($progress)")).offsets
-      if (
-        start.size != end.offsets.size || start.forall(_.isEmpty) ||
-        start.indices.exists(i => start(i).isDefined && end.offsets(i).isEmpty)
-      )
-        refuse(s"incomplete checkpoint range ($progress)")
-      // An idle UNION branch may have no start, but an established position cannot disappear.
-      val absent  = start.indices.filter(i => start(i).isEmpty)
-      var earlier = id
-      while (absent.nonEmpty && earlier > 0L) {
-        earlier -= 1L
-        val prior = offsets.get(earlier).getOrElse(refuse(s"cannot prove absent source positions ($progress)")).offsets
-        if (prior.size != start.size || prior.forall(_.isEmpty) || absent.exists(i => prior(i).isDefined))
+    val start = previous.map(id => offsets.get(id).getOrElse(refuse(s"missing checkpoint start ($progress)")).offsets)
+    if (start.exists(incomplete(_, end.offsets))) refuse(s"incomplete checkpoint range ($progress)")
+    val inputs = binding(target, semanticJson)
+    if (
+      inputs.isEmpty && (end.offsets.exists(_.isEmpty) || start
+        .exists(_.exists(_.isEmpty)) || manager.exists(receipt(root)))
+    )
+      refuse(s"unverified input order ($progress)")
+    inputs.foreach { owner =>
+      val window     = new Window(spark, root, owner, query, batch, start, end.offsets)
+      val txn        = sink.transactions.get(query)
+      val beforeSink = commit == previous && txn == previous
+      if (!window.matches(beforeSink)) refuse(s"conflicting source positions ($progress)")
+      start.filter(_.exists(_.isEmpty)).foreach { positions =>
+        // Check only the retained suffix for contradictions. Legacy checkpoints without a
+        // receipt may bootstrap only from a complete, contiguous native history.
+        val retained = offsets.get(None, previous)
+        if (window.missing && retained.headOption.forall(_._1 != 0L))
+          refuse(s"cannot prove absent source positions ($progress)")
+        if (
+          retained.lastOption.forall(_._2.offsets != positions) ||
+          retained.indices.drop(1).exists(i => incomplete(retained(i - 1)._2.offsets, retained(i)._2.offsets))
+        )
           refuse(s"lost checkpoint source position ($progress)")
       }
+      if (window.missing && window.partial && (txn.contains(batch) || (beforeSink && batch > 0L))) window.publish()
     }
 
     // Spark persists the end first, Delta commits the epoch, then Spark publishes the commit.
@@ -100,6 +193,34 @@ private[streaming] object StreamingCheckpointProgress {
     } else if (batch == id && !matches) {
       if (exists) StreamingTableMetadata.writeReplacingAtomically(spark, proof, digest.getBytes(UTF_8))
       else StreamingTableMetadata.writeNewAtomically(fs, proof, digest.getBytes(UTF_8))
+    }
+  }
+}
+
+/** A progress listener can lag the next purge. Publish before Delta can commit the batch instead. */
+final class StreamingPositionSink extends StreamSinkProvider {
+  override def createSink(
+      sqlContext: SQLContext,
+      parameters: Map[String, String],
+      partitionColumns: Seq[String],
+      outputMode: OutputMode
+  ): Sink = {
+    val binding    = parameters(StreamingCheckpointProgress.InputBinding)
+    val checkpoint = new Path(parameters("checkpointLocation"))
+    val options    = parameters - StreamingCheckpointProgress.InputBinding
+    val delta = new DeltaDataSource().createSink(sqlContext, options, partitionColumns, outputMode) match {
+      case sink: DeltaSink => sink
+      case _               => StreamingTableErrors.invalid("Cannot identify the Delta streaming writer")
+    }
+    new Sink {
+      private var waiting = true
+      override def addBatch(batchId: Long, data: DataFrame): Unit = {
+        if (waiting)
+          waiting =
+            StreamingCheckpointProgress.record(sqlContext.sparkSession, checkpoint, binding, delta.queryId, batchId)
+        delta.addBatch(batchId, data)
+      }
+      override def toString: String = delta.toString
     }
   }
 }
