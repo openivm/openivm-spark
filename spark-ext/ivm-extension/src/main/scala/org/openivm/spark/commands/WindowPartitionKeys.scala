@@ -313,7 +313,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before: CdfCreateSnapshots.Captured,
       feeds: Map[String, DataFrame],
       refreshType: Int,
-      rawChanges: Set[String] = Set.empty,
+      rawChanges: Map[String, () => DataFrame] = Map.empty,
       strictLookup: Boolean = false
   ) {
     val kind: String         = WindowPartitionKeys.kind(refreshType)
@@ -610,8 +610,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def grouped(a: Aggregate, terms: Terms): Terms =
       terms.map(through(_, a.output, a.aggregateExpressions))
 
-    // A UNION of paths can publish both endpoints, but the root alone bounds
-    // all output partitions. Trace it through the left input of each edge.
+    // Keep the rank partition on the fact side of a chain of lookups.
+    private lazy val rankedPath = refreshType == RefreshTypeCode.WindowPartition && root.exists {
+      case Join(l, r, Inner, _, _) => l.exists(_.isInstanceOf[Window]) && directLookup(r)
+      case _                       => false
+    }
+
+    // A union of paths can publish both endpoints, but its root bounds every path.
     private lazy val joinedPaths = refreshType == RefreshTypeCode.WindowPartition && root.exists {
       case u: Union => u.exists { case Join(_, _, Inner, _, _) => true; case _ => false }
       case _        => false
@@ -663,7 +668,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             (peer || partitionLocal(w, key, expandProject = true)) && (!inherited || below(w.child))
           case j: Join if groupedRange(j)         => below(j.left)
           case j: Join if j.joinType == FullOuter => link(j).coalesced(key).nonEmpty
-          case j: Join  => below(j.left) || (j.joinType == Inner && !(inherited && joinedPaths) && below(j.right))
+          case j: Join =>
+            below(j.left) || (j.joinType == Inner && !(inherited && (joinedPaths || rankedPath)) && below(j.right))
           case u: Union => u.children.forall(c => below(c, through(key, u.output, c.output)))
           case _: Filter | _: SubqueryAlias | _: Distinct | _: Sort => below(node.children.head)
           case _                                                    => false
@@ -729,12 +735,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         name,
         cut.sources.find(_.name == name).map(_.schema) match {
           case Some(schema)
-              if rawChanges(name) && refreshType == RefreshTypeCode.WindowPartition && defaulted(name) &&
-                !ranked(name) && !schema.exists(_.name.equalsIgnoreCase("_change_type")) &&
-                feed.columns.count(_.equalsIgnoreCase("_change_type")) == 1 &&
-                schema.fieldNames.forall(feed.columns.contains) =>
-            netted += name
-            netUnionImages(feed, schema)
+              if (refreshType == RefreshTypeCode.WindowPartition || strictLookup) && rawChanges.contains(name) &&
+                defaulted(name) && !ranked(name) && !schema.exists(_.name.equalsIgnoreCase("_change_type")) =>
+            val changes = rawChanges(name)()
+            if (
+              changes.columns.count(_.equalsIgnoreCase("_change_type")) == 1 &&
+              schema.fieldNames.forall(changes.columns.contains)
+            ) {
+              netted += name
+              netUnionImages(changes, schema)
+            } else feed
           case _ => feed
         }
       )
@@ -849,26 +859,49 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       else None
     }
 
-    // A member ID from EXPLODE is unavailable below the history window. Trace
-    // it through the input payload instead. Losing rows only add candidates,
-    // and the published rows still evaluate all ranks and membership filters.
-    private def memberCandidates(n: LogicalPlan, needed: AttributeSet): Option[LogicalPlan] = {
-      if (!needed.subsetOf(n.outputSet)) return None
-      if (sources.containsKey(n)) return Some(n)
+    // A reverse lookup needs witnesses, not the winning row. Extra candidates
+    // are safe on the preserved side only. A wider nullable input could hide
+    // a null-extended row. The real repair still applies every rank and filter.
+    private def candidateRows(
+        node: LogicalPlan,
+        needed: AttributeSet,
+        lookups: Boolean = false
+    ): Option[LogicalPlan] = {
+      if (!needed.subsetOf(node.outputSet)) return None
+      if (sources.containsKey(node)) return Some(node)
+      def below(child: LogicalPlan, fields: AttributeSet) = candidateRows(child, fields, lookups)
       def select(child: LogicalPlan, columns: Seq[NamedExpression]): Option[LogicalPlan] = {
-        val retained = columns.filter(c => needed.contains(c.toAttribute))
-        memberCandidates(child, AttributeSet(retained.flatMap(_.references))).map(Project(retained, _))
+        val retained                 = columns.filter(c => needed.contains(c.toAttribute))
+        val used                     = if (lookups) retained.distinct else retained
+        def safe(e: NamedExpression) = e match { case a: Alias => safeProbe(a.child); case t => safeProbe(t) }
+        if (lookups && (used.size != needed.size || !used.forall(safe))) None
+        else below(child, AttributeSet(used.flatMap(_.references))).map(Project(used, _))
       }
-      n match {
-        case p: Project                           => select(p.child, p.projectList)
-        case a: Aggregate if sourceKey(a, needed) => select(a.child, a.aggregateExpressions)
-        case g: Generate if g.generator.isInstanceOf[Explode] =>
+      node match {
+        case p: Project                                       => select(p.child, p.projectList)
+        case a: Aggregate if !lookups && sourceKey(a, needed) => select(a.child, a.aggregateExpressions)
+        case g: Generate if !lookups && g.generator.isInstanceOf[Explode] =>
           val fromChild = needed.intersect(g.child.outputSet) ++ g.generator.references
-          memberCandidates(g.child, fromChild).map(c => g.copy(child = c, unrequiredChildIndex = Nil))
+          below(g.child, fromChild).map(c => g.copy(child = c, unrequiredChildIndex = Nil))
         case _: SubqueryAlias | _: Distinct | _: Filter | _: Sort | _: Window =>
-          memberCandidates(n.children.head, needed)
-        case j: Join if j.joinType == LeftOuter || j.joinType.isInstanceOf[ExistenceJoin] =>
-          memberCandidates(j.left, needed)
+          below(node.children.head, needed)
+        case j: Join if !lookups && (j.joinType == LeftOuter || j.joinType.isInstanceOf[ExistenceJoin]) =>
+          below(j.left, needed)
+        case j @ Join(l, r, Inner | LeftOuter, condition, _) if lookups && directLookup(r) =>
+          if (j.joinType == LeftOuter && needed.subsetOf(l.outputSet)) below(l, needed)
+          // A nullable lookup carried by the rank winner must retain the
+          // missing-owner proof. Keep only the winner-independent prefixes here.
+          else if (j.joinType == LeftOuter && l.exists(_.isInstanceOf[Window])) None
+          else if (condition.forall(safeProbe))
+            below(l, (needed ++ j.references).intersect(l.outputSet)).map(input => j.copy(left = input))
+          else None
+        case u: Union if lookups && !u.byName && !u.allowMissingCol =>
+          val positions = u.output.indices.filter(i => needed.contains(u.output(i)))
+          val parts = u.children.map { child =>
+            val columns = positions.map(child.output)
+            below(child, AttributeSet(columns)).map(Project(columns, _))
+          }
+          if (parts.forall(_.nonEmpty)) Some(u.copy(children = parts.flatten)) else None
         case _ => None
       }
     }
@@ -879,8 +912,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def generatedOwners(node: LogicalPlan, terms: Terms): Boolean =
       node.exists(_.isInstanceOf[Generate]) && terms.forall(owner(node, _, allowPeer = false, inherited = true))
 
-    // A replay of rn=1 need not pick the stored winner. Match lookup IDs
-    // before ranking when the requested owners are partition-local.
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
       def exact = {
         val input =
@@ -888,18 +919,20 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else replay(node, d, old = false, allowPeers = true)
         project(input, terms)
       }
-      if (generatedOwners(node, terms)) {
-        val needed = AttributeSet((d.terms ++ terms).flatMap(_.references))
-        memberCandidates(node, needed) match {
+      val window    = node.exists(_.isInstanceOf[Window])
+      val probes    = d.terms ++ terms
+      val safe      = probes.forall(safeProbe)
+      val generated = generatedOwners(node, terms)
+      val lookup = rankedPath || (window && refreshType == RefreshTypeCode.WindowPartition) ||
+        (strictLookup && safeOwnerInput(node))
+      if (generated || (lookup && safe)) {
+        candidateRows(node, AttributeSet(probes.flatMap(_.references)), lookups = !generated) match {
           case Some(candidates) => return project(d.copy(beforeRank = true).restrict(candidates), terms)
           case None             => ()
         }
       }
-      // In an inner-join chain, walk the equality edges backwards. Residual
-      // predicates can only discard candidates and are retained by read().
-      // A lookup of a vanished prefix is covered by its own signed image.
-      val window   = node.exists(_.isInstanceOf[Window])
-      val trace    = joinedPaths && !sources.containsKey(node) && (d.terms ++ terms).forall(safeProbe)
+      // Walk equality edges backwards. A vanished prefix has its own signed image.
+      val trace    = joinedPaths && !sources.containsKey(node) && safe
       def fallback = if (window) exact else preservedOwners(node, d, terms).getOrElse(exact)
       node match {
         case p: Project if window || (trace && p.outputSet.size == p.output.size) =>
@@ -923,6 +956,56 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           lookupOwners(j.left, Domain(pair.left, keys, pair.ordinary), terms)
         case _ => fallback
       }
+    }
+
+    // For (F JOIN R) LEFT JOIN L1 ... with every lookup rooted in R,
+    // find all changed R keys before touching F. Only the probe is moved.
+    private def fanIn(node: Join, fields: Terms): Option[LogicalPlan] = {
+      if (node.joinType != LeftOuter || !(strictLookup || rankedPath)) return None
+      def loop(n: LogicalPlan, outputs: Terms, suffix: List[(Join, Expression)]): Option[LogicalPlan] = n match {
+        case a: SubqueryAlias if !sources.containsKey(a) => loop(a.child, outputs, suffix)
+        case p: Project if p.outputSet.size == p.output.size && !sources.containsKey(p) =>
+          val mapping = AttributeMap(p.output.zip(p.projectList.map { case a: Alias => a.child; case t => t }))
+          def bound(e: Expression) = e.transformUp { case a: Attribute if mapping.contains(a) => mapping(a) }
+          loop(p.child, outputs.map(bound), suffix.map { case (j, e) => j -> bound(e) })
+        case j @ Join(left, r, LeftOuter, Some(on), _) if directLookup(r) && (!rankedPath || exactLookup(j, link(j))) =>
+          loop(left, outputs, (j -> on) :: suffix)
+        case j @ Join(f, r, Inner, Some(on), _)
+            if suffix.nonEmpty && safeProbe(on) && safeOwnerInput(r) &&
+              outputs.forall(e => e.references.subsetOf(j.outputSet) && safeProbe(e)) &&
+              suffix.forall { case (_, test) => test.references.intersect(f.outputSet).isEmpty && safeProbe(test) } =>
+          // Reassociate the lookup predicates only after proving none references the fact.
+          val dimension = suffix.foldLeft(r) { case (acc, (other, pred)) =>
+            other.copy(left = acc, condition = Some(pred))
+          }
+          if (!dimension.resolved) None
+          else if (outputs.forall(_.references.subsetOf(f.outputSet))) {
+            val attached = j.copy(right = dimension)
+            union(affected(f, outputs), reverseLookup(attached, link(j), outputs))
+          } else if (strictLookup && directLookup(f) && sourceRows(r, r.output)) {
+            val pair       = link(j)
+            val need       = AttributeSet((on +: outputs).flatMap(_.references))
+            val factFields = f.output.filter(need.contains)
+            // A fact preimage covers a removed or moved fact. Only a dimension
+            // change needs to fetch its surviving facts, with both registry images.
+            val linked = affected(dimension, pair.right).map { changed =>
+              project(Domain(pair.left, changed, pair.ordinary).restrict(f), factFields)
+            }
+            union(affected(f, factFields), linked).map { probes =>
+              val held = if (changedInput(r)) share(probes) else probes
+              val facts = Project(
+                factFields.zip(held.output).map { case (field, value) =>
+                  Alias(value, field.name)(exprId = field.exprId)
+                },
+                held
+              )
+              def hit(old: Boolean) = project(j.copy(left = facts, right = snapshot(r, old)), outputs)
+              if (changedInput(r)) Union(hit(false), hit(true)) else hit(false)
+            }
+          } else None
+        case _ => None
+      }
+      loop(node, fields, Nil)
     }
 
     private def reverseLookup(j: Join, pair: Link, terms: Terms): Option[LogicalPlan] = {
@@ -1075,8 +1158,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             }
             union(affected(j.left, terms), matched)
           case j: Join if terms.forall(_.references.subsetOf(j.left.outputSet)) =>
-            val pair = link(j)
-            union(affected(j.left, terms), reverseLookup(j, pair, terms))
+            fanIn(j, terms).orElse {
+              val pair = link(j)
+              union(affected(j.left, terms), reverseLookup(j, pair, terms))
+            }
           case j: Join if j.joinType == Inner && terms.forall(_.references.subsetOf(j.right.outputSet)) =>
             affected(j.copy(left = j.right, right = j.left), terms)
           case j: Join if refreshType == RefreshTypeCode.GroupRecompute =>
@@ -1538,10 +1623,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               def membership = (j.joinType == LeftAnti || j.joinType == LeftSemi) && safeOwnerInput(
                 j.right
               ) && sourceRows(j.right, pair.right)
+              val windowJoin = refreshType == RefreshTypeCode.WindowPartition
+              val direct     = windowJoin || (strictLookup && j.joinType == LeftOuter)
               val joined =
                 if (
                   (joinedPaths && j.joinType == Inner && sourceRows(j.right, j.right.output)) ||
-                  (refreshType == RefreshTypeCode.WindowPartition && (directLookup(j.right) || membership))
+                  (windowJoin && membership) || (direct && directLookup(j.right))
                 ) {
                   // Original join predicates already restrict the lookup to the bounded prefix.
                   // Avoid a second semi join and materializing the same prefix twice.
@@ -1620,14 +1707,15 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // The preserved rows whose join key has no lookup row, null-extended. Only an exact
     // equi-join guarantees that a key with a lookup row never null-extends. Find the
     // missing keys among the window-free rows that carry them, then read just their owners.
-    private def withoutLookup(j: Join, pair: Link, d: Domain, old: Boolean): LogicalPlan = {
+    private def exactLookup(j: Join, pair: Link): Boolean = {
       val conjuncts = j.condition.toSeq.flatMap(splitConjunctivePredicates)
-      prove(
-        conjuncts.size == pair.left.size && conjuncts.forall(c =>
-          c.isInstanceOf[EqualTo] || c.isInstanceOf[EqualNullSafe]
-        ),
-        "Residual lookup predicate on a missing lookup row"
+      conjuncts.size == pair.left.size && conjuncts.forall(c =>
+        c.isInstanceOf[EqualTo] || c.isInstanceOf[EqualNullSafe]
       )
+    }
+
+    private def withoutLookup(j: Join, pair: Link, d: Domain, old: Boolean): LogicalPlan = {
+      prove(exactLookup(j, pair), "Residual lookup predicate on a missing lookup row")
       prove(!j.right.exists(_.isInstanceOf[Window]), "Cannot bound owners without a lookup row")
       def carried(node: LogicalPlan, terms: Terms): Option[LogicalPlan] =
         if (!node.exists(_.isInstanceOf[Window]))
@@ -1715,7 +1803,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // sequence shrinks, the same owner also covers its old trailing rows.
       val inherited =
         if (
-          rankedProjection || (joinedPaths && localKeys.size > 1) || root.exists {
+          rankedProjection || ((joinedPaths || rankedPath) && localKeys.size > 1) || root.exists {
             case g: Generate => !calendar(g); case _ => false
           }
         )
@@ -2078,17 +2166,23 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // A string can determine a partition or a reverse lookup even if the
     // stored owner is numeric. Keep its bytes intact in both change images.
     // Record which feeds are the unmerged Delta change feed read here.
+    val strictLookup =
+      meta.refreshType == RefreshTypeCode.SimpleProjection && meta.refreshPolicy == RefreshPolicy.IncrementalStrict
+    val signedLookup = strictLookup && !spark.sessionState.conf.ignoreMissingFiles &&
+      !spark.sessionState.conf.ignoreCorruptFiles
     val signed = cut.sources.flatMap { source =>
       batches.get(source.name).map { batch =>
         val multiple = union && batch.endVersionInclusive - batch.startVersionExclusive > 1L
-        val (rows, raw) =
-          // A registered layout diff already contains only endpoint images.
-          if (layouts.contains(source.name)) (feeds(source.name), false)
-          else if (multiple || containsText(source.schema)) {
-            val changes = ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
-            if (multiple) (netUnionImages(changes, source.schema), false) else (changes, true)
-          } else (feeds(source.name), false)
-        source.name -> (rows -> raw)
+        // Opening another Delta scan for a numeric fact is unnecessary. Only
+        // ask for the signed images if its default row could select other owners.
+        lazy val changes = ClockedCdf.readChanges(spark, source, batch, locked, byteExact = true)
+        val rows: (DataFrame, Option[() => DataFrame]) =
+          if (layouts.contains(source.name)) (feeds(source.name), None)
+          else if (multiple) (netUnionImages(changes, source.schema), None)
+          else if (containsText(source.schema)) (changes, Some(() => changes))
+          else if (signedLookup) (feeds(source.name), Some(() => changes))
+          else (feeds(source.name), None)
+        source.name -> rows
       }
     }.toMap
     val planner = new Planner(
@@ -2098,9 +2192,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before,
       signed.map { case (name, (rows, _)) => name -> rows },
       meta.refreshType,
-      rawChanges = signed.collect { case (name, (_, true)) => name }.toSet,
-      strictLookup = meta.refreshType == RefreshTypeCode.SimpleProjection &&
-        meta.refreshPolicy == RefreshPolicy.IncrementalStrict
+      rawChanges = signed.collect { case (name, (_, Some(read))) => name -> read },
+      strictLookup = strictLookup
     )
     publish(planner, meta, target, ordinal, profile)(replace)
   }

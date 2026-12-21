@@ -143,6 +143,45 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     changesAfter(view, prior).select("_change_type").collect().toSeq.map(_.getString(0)) shouldBe Seq("insert")
   }
 
+  it("finds changed owners through a shared registry without replaying unrelated fact timestamps") {
+    val view = "sjo_registry"
+    sql("CREATE TABLE sjo_events (ts INT, id INT) USING DELTA")
+    sql("CREATE TABLE sjo_registry_rows (id INT, path STRING, live BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sjo_offers (path STRING, code INT) USING DELTA")
+    sql("CREATE TABLE sjo_terms (code INT, label INT) USING DELTA")
+    sql("INSERT INTO sjo_events VALUES (10,1),(11,1),(12,2),(13,3),(14,4),(15,5),(16,6),(17,1)")
+    sql("INSERT INTO sjo_registry_rows VALUES (1,'a',true),(2,'b',true),(3,'c',true),(4,'d',true),(5,'e',true)")
+    sql("INSERT INTO sjo_offers VALUES ('c',50), ('d',NULL)")
+    sql("INSERT INTO sjo_terms VALUES (0,10),(50,20)")
+    val body = """WITH enriched AS (
+                 |  SELECT f.ts, r.path AS owner, o.code FROM sjo_events f
+                 |  JOIN (SELECT id, path FROM sjo_registry_rows WHERE live) r ON f.id = r.id
+                 |  LEFT JOIN sjo_offers o ON r.path = o.path
+                 |)
+                 |SELECT e.ts, e.owner, t.label FROM enriched e
+                 |LEFT JOIN sjo_terms t ON COALESCE(e.code, 0) = t.code""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    val before = mvDataVersion(view)
+
+    sql("DELETE FROM sjo_events WHERE ts = 10")
+    sql("INSERT INTO sjo_events VALUES (18,1)")
+    sql("UPDATE sjo_registry_rows SET path = 'new' WHERE id = 2")
+    sql("INSERT INTO sjo_registry_rows VALUES (6,'f',true)")
+    sql("UPDATE sjo_offers SET code = IF(path = 'd', 50, NULL)")
+    sql("UPDATE sjo_terms SET label = label WHERE code = 0")
+
+    val row = guarded(view)
+    row.getAs[String]("reason") shouldBe "left_join_affected_keys"
+    val scope = RefreshProfileCatalog
+      .scanAll(spark)
+      .find(s => s.refreshId == row.getAs[String]("refresh_id") && s.stepName == "left_join_execution_scope")
+      .get
+    scope.detail should endWith(";changed_keys=7;selected_rows=5")
+    changesAfter(view, before).where("ts IN (11, 15, 17)").count() shouldBe 0L
+    assertMvCorrect(view, body)
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+  }
+
   it("retains the domain proof for a constant-projected lookup even when the last lookup has no owner") {
     val view = "sjo_constant"
     sql("CREATE TABLE sjo_constant_facts (id INT) USING DELTA")
