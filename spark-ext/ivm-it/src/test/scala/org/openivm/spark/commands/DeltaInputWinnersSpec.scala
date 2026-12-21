@@ -15,6 +15,7 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     Map(FeatureGate.StateSyncAsyncEnabledKey -> "false", FeatureGate.ProfileRefreshKey -> "true")
 
   private val options = "WITH ('changeFeedMode'='cdf','skipChangeCommits'='true')"
+  private val exact   = "WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
   private val hash    = "0123456789abcdef0123456789abcdef"
   private def create(mv: String, query: String): Unit = {
     sql(
@@ -138,6 +139,71 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
     changes.exceptAll(feed).count() shouldBe 0L
   }
 
+  it("preserves byte-sensitive filters on both CDF images before deriving integer owners") {
+    val raw = "diw_bytes"
+    val mv  = "diw_filtered"
+    sql(s"CREATE TABLE $raw (k INT, s STRING) USING DELTA")
+    sql(s"INSERT INTO $raw VALUES (1,CAST(X'80' AS STRING)),(2,CAST(X'80' AS STRING)),(9,CAST(X'EFBFBD' AS STRING))")
+    def query(source: String) = s"""WITH src AS (SELECT k FROM $source WHERE CAST(s AS BINARY)=X'80'),
+      |a AS (SELECT k,count(*) n FROM src GROUP BY k), p AS (SELECT k,count(*) n FROM src GROUP BY k)
+      |SELECT a.k,a.n,p.n AS pos FROM a LEFT JOIN p ON a.k=p.k""".stripMargin
+    create(mv, query(s"$raw $exact"))
+    val before = mvDataVersion(mv)
+    sql(s"UPDATE $raw SET s=NULL WHERE k=1")
+    sql(s"DELETE FROM $raw WHERE k=2")
+    sql(s"INSERT INTO $raw VALUES (7,CAST(X'80' AS STRING))")
+    incremental(mv)
+    checkReplacement(
+      mv,
+      before,
+      query(raw),
+      "SELECT * FROM VALUES ('delete',1,1L,1L),('delete',2,1L,1L),('insert',7,1L,1L) AS t(op,k,n,pos)"
+    )
+    guarded(mv).getAs[String]("outcome") shouldBe "no_pending_deltas"
+  }
+
+  private def checkLookup(name: String, body: String): Unit = {
+    val raw = s"diw_rows_$name"
+    val mv  = s"diw_lookup_$name"
+    sql(s"CREATE TABLE $raw (k INT, region STRING, x INT) USING DELTA")
+    sql(s"INSERT INTO $raw VALUES (1,'first',1),(2,'other',1),(9,'stable',5)")
+    def query(source: String) = s"WITH src AS (SELECT * FROM $source), $body"
+    create(mv, query(s"$raw $exact"))
+    sql(s"INSERT INTO $raw VALUES (1,'next',3),(1,'last',-1)")
+    incremental(mv)
+    assertMvCorrect(mv, query(raw))
+  }
+
+  private val totals   = "a AS (SELECT k,count(*) n FROM src GROUP BY k)"
+  private val positive = "p AS (SELECT k,count(*) n FROM src WHERE x>0 GROUP BY k)"
+  private val lookup   = "FROM a LEFT JOIN p ON a.k=p.k"
+
+  it("applies count equalities after aggregation when a match disappears") {
+    checkLookup("counts", s"$totals, $positive SELECT a.k,a.n,p.n AS pos $lookup AND a.n=p.n")
+  }
+
+  it("refreshes every finer group sharing a changed average") {
+    checkLookup(
+      "regions",
+      s"""a AS (SELECT k,region,count(*) n FROM src GROUP BY k,region),
+      |p AS (SELECT k,avg(x) AS mean FROM src WHERE x>0 GROUP BY k)
+      |SELECT a.k,a.region,a.n,p.mean $lookup""".stripMargin
+    )
+  }
+
+  it("traces generated lookup keys to other existing owners") {
+    checkLookup(
+      "generated",
+      s"""$totals, e AS (SELECT explode(array(k,k+1)) AS id FROM src),
+      |p AS (SELECT id,count(*) n FROM e GROUP BY id)
+      |SELECT a.k,a.n,p.n AS hits FROM a LEFT JOIN p ON a.k=p.id""".stripMargin
+    )
+  }
+
+  it("replaces nested payloads without requiring scalar comparison") {
+    checkLookup("nested", s"$totals, $positive SELECT a.k,array(a.n,p.n) AS payload $lookup")
+  }
+
   it("retains each repeated input once and bounds every filtered MAX_BY before two left joins") {
     val raw = "diw_repeated"
     val mv  = "diw_summary"
@@ -237,7 +303,7 @@ class DeltaInputWinnersSpec extends IvmParitySpecBase("delta-input-winners") wit
       | earlier AS (SELECT k, max_by(score,rev) AS v FROM s WHERE rev<3 GROUP BY k)
       | SELECT a.owner,a.n,a.v,p.v AS positive,r.v AS recent,e.v AS earlier FROM all_scores a
       | LEFT JOIN positive p ON p.k=a.owner LEFT JOIN recent r ON a.owner=r.k LEFT JOIN earlier e ON a.owner=e.k""".stripMargin
-    create(mv, query(s"$raw WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"))
+    create(mv, query(s"$raw $exact"))
     val downstream = s"SELECT n, count(*) AS owners FROM $mv GROUP BY n"
     create("diw_counts", downstream)
     val before = mvDataVersion(mv)
