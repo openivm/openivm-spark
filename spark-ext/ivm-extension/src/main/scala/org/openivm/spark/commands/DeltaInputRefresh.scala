@@ -258,7 +258,7 @@ private[commands] object DeltaInputRefresh {
     }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     val cut = profile.timeStep("delta_input_cut") {
-      DeltaInputs.collect(spark, meta, query, pinned, previousMicros)
+      DeltaInputs.collect(spark, meta, query, pinned, previousMicros, program.plan.byteExactOwnerProbes)
     }
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)

@@ -162,6 +162,37 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
     check(view, query, keys = 1, owners = 0, deletes = 1, inserts = 0)
   }
 
+  it("uses public snapshot changes across both policy boundaries of a plain UNION input") {
+    Seq("sdu_left", "sdu_right").foreach { t =>
+      sql(s"CREATE TABLE ${t}_raw (code STRING, qty INT) USING DELTA")
+      sql(s"INSERT INTO ${t}_raw VALUES ('shared',1),('$t',2),('stable',3)")
+      sql(s"CREATE MATERIALIZED VIEW $t $strict AS SELECT * FROM ${t}_raw")
+    }
+    val view = "sdu_boundary"
+    val body = """WITH u AS (SELECT * FROM sdu_left UNION ALL SELECT * FROM sdu_right),
+                 |d AS (SELECT DISTINCT LOWER(code) AS item,qty FROM u) SELECT * FROM d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    sql("UPDATE sdu_right_raw SET code='new' WHERE code='sdu_right'")
+    sql("ALTER MATERIALIZED VIEW sdu_right SET REFRESH POLICY FULL")
+    check(view, body, keys = 2, owners = 1, deletes = 1, inserts = 1)
+
+    sql("DELETE FROM sdu_right_raw WHERE code='shared'")
+    sql("ALTER MATERIALIZED VIEW sdu_right SET REFRESH POLICY INCREMENTAL STRICT")
+    sql("UPDATE sdu_left_raw SET qty=4 WHERE code='sdu_left'")
+    refreshMv("sdu_left")
+    def meta = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(view)).get
+    def cut  = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+    val before = cut
+    val zone   = "spark.sql.session.timeZone"
+    val other  = if (spark.conf.get(zone) == "UTC") "Asia/Tokyo" else "UTC"
+    MvCommandHelper.withSessionConf(spark, Map(zone -> other)) {
+      intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("Restore the baseline")
+      cut shouldBe before
+    }
+    check(view, body, keys = 3, owners = 2, deletes = 1, inserts = 1)
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+  }
+
   it("does not mistake an advanced secondary cursor for an unchanged arm") {
     sql("CREATE TABLE sdu_offset (k STRING) USING DELTA")
     sql("INSERT INTO sdu_offset VALUES ('red')")
@@ -243,6 +274,86 @@ class StrictDistinctUnionCdfSpec extends IvmParitySpecBase("strict-distinct-unio
       append(4)
       guarded(view).getAs[String]("reason") shouldBe "cdf_distinct_union_append"
       assertMvCorrect(view, body)
+    }
+  }
+
+  it("repairs FLOAT and DOUBLE payloads under a shared nullable UNION key") {
+    restartSpark(extraSparkConf + ("spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true"))
+    Seq("sdu_first_mv", "sdu_second_mv").foreach { t =>
+      sql(s"CREATE TABLE ${t}_raw (code STRING, n INT) USING DELTA")
+      sql(s"INSERT INTO ${t}_raw VALUES (NULL,1),('$t',9)")
+      sql(s"CREATE MATERIALIZED VIEW $t $strict AS SELECT * FROM ${t}_raw")
+    }
+    val view = "sdu_amounts"
+    // A rowid alias keeps the public initial load rather than hidden floating-point sign counts.
+    val body = """WITH u AS (SELECT * FROM sdu_first_mv UNION ALL SELECT * FROM sdu_second_mv),
+                 |d AS (SELECT DISTINCT code AS rowid,CAST(n AS FLOAT) AS f,CAST(n AS DOUBLE) AS amount FROM u)
+                 |SELECT * FROM d""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    def change(dml: String): Unit = {
+      sql(dml)
+      refreshMv("sdu_second_mv")
+      guarded(view).getAs[String]("reason") shouldBe "group_recompute_keys"
+      assertMvCorrect(view, body)
+    }
+    change("UPDATE sdu_second_mv_raw SET n=2 WHERE n=1")
+    val version = mvDataVersion(view)
+    change("INSERT INTO sdu_second_mv_raw VALUES (NULL,1)")
+    change("DELETE FROM sdu_second_mv_raw WHERE n=1")
+    mvDataVersion(view) shouldBe version
+    change("DELETE FROM sdu_second_mv_raw WHERE n=2")
+    guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
+  }
+
+  for (position <- Seq("projection", "filter")) {
+    it(s"cancels corrected source images before the DISTINCT UNION $position") {
+      restartSpark(
+        extraSparkConf ++ Map(
+          "spark.openivm.refresh.groupProjectionAffectedKeys.enabled" -> "true",
+          "spark.sql.ansi.enabled"                                    -> "true"
+        )
+      )
+      val view  = s"sdu_cast_$position"
+      val left  = s"${view}_left"
+      val right = s"${view}_right"
+      Seq(left, right).foreach { t =>
+        sql(s"CREATE TABLE ${t}_raw (code STRING, n INT) USING DELTA")
+        sql(s"INSERT INTO ${t}_raw VALUES (NULL,1),('$t',9)")
+        sql(s"CREATE MATERIALIZED VIEW $t $strict AS SELECT * FROM ${t}_raw")
+      }
+      val qty   = if (position == "projection") ", CAST(n AS SMALLINT) AS qty" else ""
+      val where = if (position == "filter") "WHERE CAST(n AS SMALLINT) > 0" else ""
+      val body = s"""WITH u AS (SELECT * FROM $left UNION ALL SELECT * FROM $right),
+                    |d AS (SELECT DISTINCT code AS rowid, CAST(n AS FLOAT) AS f, CAST(n AS DOUBLE) AS amount$qty
+                    |      FROM u $where) SELECT * FROM d""".stripMargin
+      sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+      def publish(n: Int): Unit = {
+        sql(s"UPDATE ${right}_raw SET n=$n WHERE code IS NULL")
+        refreshMv(right)
+      }
+      publish(40000)
+      publish(2)
+      guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(view, body)
+
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      def meta = MvCatalog.lookup(spark, id).get
+      def cut = (mvDataVersion(view), meta.changeWatermarks, CdfWatermarkCatalog.getAll(spark, view, meta.sourceTables))
+      val before = cut
+      publish(40000)
+      sql(s"INSERT INTO ${right}_raw VALUES (NULL,40000)")
+      refreshMv(right)
+      val failure = intercept[Exception](guarded(view))
+      Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).exists { e =>
+        Option(e.getMessage).exists(_.contains("CAST_OVERFLOW"))
+      } shouldBe true
+      cut shouldBe before
+
+      sql(s"UPDATE ${right}_raw SET n=3 WHERE code IS NULL")
+      sql(s"ALTER MATERIALIZED VIEW $right SET REFRESH POLICY FULL")
+      guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+      assertMvCorrect(view, body)
+      guarded(view).getAs[String]("outcome") shouldBe "no_pending_deltas"
     }
   }
 }

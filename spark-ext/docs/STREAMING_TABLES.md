@@ -397,25 +397,35 @@ is mutated.
 
 With [state synchronization](STATE_SYNCHRONIZATION.md), new streaming and
 materialized parents keep a generation marker and one marker per managed
-streaming child under `_openivm-streaming-children-v1` in the parent's Delta
-directory. Keep these files with the table, outside the local state tree.
-Before a destructive cascade, OpenIVM checks each visited parent's markers
-against the recovered graph. A valid but older snapshot can omit a child
-entirely, even when the parent record is intact.
+streaming-table or materialized-view child under
+`_openivm-streaming-children-v1` in the parent's Delta directory. Child markers
+bind the child's catalog identity, table identity and Delta generation. Keep
+these files with the table, outside the local state tree. Before a destructive
+cascade, OpenIVM checks each visited parent's markers against the recovered
+graph. A valid but older snapshot can omit a child entirely, even when the
+parent record is intact. Reset journals retain exact parent-generation bindings
+for materialized descendants so recovery can retire only the completed child
+generation; a missing or mismatched catalog entry fails closed rather than
+being inferred from a reused name.
 
 For a synchronized streaming table, first CREATE stages its definition as
 `_openivm-pending-definition-v1.json` in the new target before binding the
-Delta ID. A retry must match that exact declaration and physical generation.
-The owner marker precedes binding; a bound retry requires the original marker.
-Publishing the checkpoint manifest consumes the pending file. If creation
-stops before staging, or the evidence is missing or inconsistent, verify the
-original target and recover manually. An empty table is not proof of ownership.
+Delta ID. A retry must match the declaration, source identities, lookup set and
+physical generation. If a static lookup advances after the failed attempt, the
+retry preserves the original staged lookup version instead of silently
+changing the initial snapshot. The owner marker precedes binding; a bound retry
+requires the original marker. Publishing the checkpoint manifest consumes the
+pending file. If creation stops before staging, or the evidence is missing or
+inconsistent, verify the original target and recover manually. An empty table
+is not proof of ownership.
 
 If the graph is incomplete, restore a current snapshot or resubmit the
-missing declarations in source order before retrying. Resuming a legacy
-generation cannot prove that all its children are known. Without a generation
-marker, synchronized deployments refuse automatic destructive cleanup; verify
-the dependents and perform a controlled migration instead.
+missing declarations in source order before retrying. A failed child-marker
+retirement keeps its dependency record so `DROP STREAMING TABLE IF EXISTS` can
+retry after the physical target is already gone. Resuming a legacy generation
+cannot prove that all its children are known. Without a generation marker,
+synchronized deployments refuse automatic destructive cleanup; verify the
+dependents and perform a controlled migration instead.
 
 The cascade does not recreate descendants. After an upstream streaming rebuild,
 an orchestrator must resubmit all dropped streaming-table and materialized-view
