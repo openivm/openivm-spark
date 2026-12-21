@@ -8,7 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.commands.{CommandConcurrencyInjection, MaterializedViewLifecycle, RefreshEvidence}
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RefreshProfileCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, MvMetadata, RefreshProfileCatalog}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenance-evidence") with CdfMode {
@@ -182,6 +182,14 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
     meta shouldBe before
   }
 
+  private def restoreProjection(net: Boolean): Unit =
+    restore(
+      Map(
+        FeatureGate.StrictRepairEnabledKey                   -> "false",
+        "spark.openivm.refresh.appendOnlyProjection.enabled" -> net.toString
+      )
+    )
+
   Seq(false, true).foreach { net =>
     it(s"retracts one duplicate on the first cold refresh after target compaction (net projection: $net)") {
       val src    = s"tme_bag_${net}_src"
@@ -196,17 +204,17 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
       val previous = RefreshEvidence.evidence(spark, mv, prior)
       val before   = meta
       val end      = maintain(mv, compact = true, zOrder = "ZORDER BY (id)")
-      val settings = Map(
-        FeatureGate.StrictRepairEnabledKey                   -> "false",
-        "spark.openivm.refresh.appendOnlyProjection.enabled" -> net.toString
-      )
-      restore(settings)
+      restoreProjection(net)
       meta shouldBe before
       sql(s"UPDATE $src SET tag='b2' WHERE seq=2")
       val id = CommandConcurrencyInjection.withBeforeRefreshFinalize {
         meta.lastVersion shouldBe before.lastVersion
         meta.changeWatermarks shouldBe before.changeWatermarks
         cursor shouldBe None
+        val written = mvDataVersion(mv)
+        written should be > end
+        spark.newSession().sql(s"OPTIMIZE delta.`${before.location}` ZORDER BY (id)").collect()
+        mvDataVersion(mv) should be > written
       }(guarded(mv, "incremental_executed"))
       val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == id)
       steps.exists(_.stepName == "projection_cdf_net") shouldBe net
@@ -226,6 +234,79 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
       cursor shouldBe Some(3L)
       assertMvCorrect(mv, query)
     }
+  }
+
+  it("keeps the original ordinary pin for legacy projections without granting guarded refresh") {
+    Seq(false, true).foreach { net =>
+      restoreProjection(net)
+      val src   = s"tme_legacy_${net}_src"
+      val mv    = s"tme_legacy_${net}_mv"
+      val query = s"SELECT k FROM $src"
+      def meta  = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+      sql(s"CREATE TABLE $src (k INT, seq INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,1),(2,2),(2,3)")
+      create(mv, query)
+      MvCatalog.upsert(spark, meta.copy(properties = meta.properties - MvMetadata.TargetDeltaTableIdKey))
+      val before = meta
+      val end    = maintain(mv, compact = false)
+      end should be > before.lastVersion
+      sql(s"DELETE FROM $src WHERE seq=2")
+      intercept[IllegalStateException](guarded(mv, "incremental_executed")).getMessage should
+        include("no matching persisted physical Delta table ID")
+      meta shouldBe before
+      mvDataVersion(mv) shouldBe end
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+      meta.properties.contains(MvMetadata.TargetDeltaTableIdKey) shouldBe false
+      CdfWatermarkCatalog.get(spark, mv, before.sourceTables.head) shouldBe Some(2L)
+    }
+    restore()
+  }
+
+  it("refuses to publish a projection after another writer restores or appends to the target") {
+    for (net <- Seq(false, true); rollback <- Seq(true, false)) {
+      val src      = s"tme_post_${net}_${rollback}_src"
+      val mv       = s"tme_post_${net}_${rollback}_mv"
+      val query    = s"SELECT id, tag FROM $src"
+      def meta     = MvCatalog.lookup(spark, TableIdentifier(mv)).get
+      def receipts = RefreshProfileCatalog.scanAll(spark).filter(_.stepName == RefreshEvidence.StepName)
+      sql(s"CREATE TABLE $src (id INT, tag STRING, seq INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,'a',1),(2,'b',2),(2,'b',3)")
+      create(mv, query)
+      val before = meta
+      val end    = maintain(mv, compact = true, zOrder = "ZORDER BY (id)")
+      restoreProjection(net)
+      sql(s"UPDATE $src SET tag='b2' WHERE seq=2")
+      val previous = receipts
+      val other    = spark.newSession()
+      val target   = s"delta.`${before.location}`"
+      var raced    = -1L
+      val failure = intercept[IllegalArgumentException] {
+        CommandConcurrencyInjection.withBeforeRefreshFinalize {
+          val written = mvDataVersion(mv)
+          written should be > end
+          assertMvCorrect(mv, query)
+          other
+            .sql(
+              if (rollback) s"RESTORE TABLE $target TO VERSION AS OF $end"
+              else s"INSERT INTO $target VALUES (9,'foreign')"
+            )
+            .collect()
+          raced = mvDataVersion(mv)
+          raced should be > written
+        }(guarded(mv, "incremental_executed"))
+      }
+      failure.getMessage should include("Unproven projection")
+      mvDataVersion(mv) shouldBe raced
+      meta shouldBe before
+      CdfWatermarkCatalog.get(spark, mv, before.sourceTables.head) shouldBe None
+      receipts shouldBe previous
+      assertMvCorrect(
+        mv,
+        if (rollback) s"SELECT id, tag FROM $src VERSION AS OF 1" else s"$query UNION ALL SELECT 9,'foreign'"
+      )
+    }
+    restore()
   }
 
   it("keeps a pending retraction incremental after a rollback to the recorded version") {

@@ -367,8 +367,12 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
             }
             ()
           }
-          val problem  = intercept[AnalysisException](sql(rebuild).collect())
-          val expected = if (change == "alias") "stale or unverified source" else "changed during rebuild"
+          val problem = intercept[AnalysisException](sql(rebuild).collect())
+          // Configured generation markers expose the late reader before the closure walk.
+          val expected =
+            if (change == "alias") "stale or unverified source"
+            else if (sync) "Incomplete streaming dependencies"
+            else "changed during rebuild"
           problem.getMessage should include(expected)
           writer.isActive shouldBe true
           target(child) shouldBe original
@@ -488,9 +492,12 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
             if (cut == "parked") interrupt(child)(removing(old)) else drop(child) shouldBe "dropped"
             sql(s"CREATE TABLE ${name}_other USING DELTA LOCATION '${old.dataPath}' AS SELECT 88 AS id")
           }
-          intercept[AnalysisException](sql(rebuild).collect()).getMessage should include(
-            if (cut == "reused") "not marked as OpenIVM-owned" else "pending"
-          )
+          // Local recovery refuses a reused path in its journaled-residue check.
+          val refused =
+            if (cut != "reused") "pending"
+            else if (sync) "not marked as OpenIVM-owned"
+            else "Cannot prove the journaled generation"
+          intercept[AnalysisException](sql(rebuild).collect()).getMessage should include(refused)
           StreamingTableMetadata.pendingResetIntent(spark, parent) shouldBe Some(pending)
           if (cut == "rename") target(child) shouldBe old else assertMvCorrect(s"${name}_other", "SELECT 88 AS id")
         } finally StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())

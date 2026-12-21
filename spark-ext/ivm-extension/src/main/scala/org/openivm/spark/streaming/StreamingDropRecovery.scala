@@ -57,11 +57,41 @@ private[streaming] object StreamingDropRecovery {
   private def pendingPath(spark: SparkSession, identity: String): Path =
     new Path(directory(spark), s"${sha256(identity)}.json")
 
-  def requireNoPendingDrop(spark: SparkSession, identity: String): Unit = {
+  def pendingDrop(spark: SparkSession, identity: String): Boolean = {
     val path = pendingPath(spark, identity)
-    if (path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path))
-      invalid(s"A streaming DROP for '$identity' is pending; retry DROP STREAMING TABLE before CREATE")
+    path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path)
   }
+
+  /** True only when the catalog binding, checkpoint and data are gone and just marker retirement remains. */
+  def onlyRetirementPending(spark: SparkSession, name: Seq[String]): Boolean =
+    pendingDrop(spark, canonicalIdentity(spark, name)) && (try
+      resolve(spark, name).exists { drop =>
+        val fs = drop.data.getFileSystem(spark.sessionState.newHadoopConf())
+        // A DROP bound to a reset journal is finished only by an explicit DROP retry.
+        !drop.registered && drop.archived.nonEmpty && !fs.exists(drop.data) && !fs.exists(drop.parked) &&
+        drop.journal.isEmpty && drop.reset.isEmpty && drop.legacyReset.isEmpty && drop.rebuildArchive.isEmpty
+      }
+    catch { case NonFatal(_) => false })
+
+  /** True when the live record's checkpoint is gone and an archive event names that exact generation. */
+  def archivedGenerationPending(spark: SparkSession, name: Seq[String]): Boolean =
+    FeatureGate.streamingCheckpointArchiveUri(spark).nonEmpty &&
+      StreamingDependencyCatalog.lookup(spark, canonicalIdentity(spark, name)).exists { record =>
+        val target     = targetOf(spark, record)
+        val checkpoint = new Path(target.checkpointLocation)
+        val dir        = archivePath(spark, target, archiveRoot(spark))
+        val fs         = dir.getFileSystem(spark.sessionState.newHadoopConf())
+        !checkpoint.getFileSystem(spark.sessionState.newHadoopConf()).exists(checkpoint) && fs.exists(dir) &&
+        fs.listStatus(dir).exists { status =>
+          val file = new Path(status.getPath, ArchiveEventFile)
+          status.isDirectory && status.getPath.getName.matches(s"$CheckpointDirectory-[0-9]+") && fs.exists(file) &&
+          sameGeneration(parse(readText(fs, file), file), target)
+        }
+      }
+
+  def requireNoPendingDrop(spark: SparkSession, identity: String): Unit =
+    if (pendingDrop(spark, identity))
+      invalid(s"A streaming DROP for '$identity' is pending; retry DROP STREAMING TABLE before CREATE")
 
   private def encode(
       record: StreamingDependencyTarget,
@@ -881,7 +911,12 @@ private[streaming] object StreamingDropRecovery {
       invalid(s"Streaming target ${drop.target.sqlIdentifier} reappeared during retirement")
   }
 
-  def finish(spark: SparkSession, drop: Drop, context: StreamingArchiveContext): String = {
+  def finish(
+      spark: SparkSession,
+      drop: Drop,
+      context: StreamingArchiveContext,
+      onCatalogRemoved: () => Unit
+  ): String = {
     val target = drop.target
     val ticket = pendingPath(spark, target.identity)
     val store  = ticket.getFileSystem(spark.sessionState.newHadoopConf())
@@ -918,13 +953,17 @@ private[streaming] object StreamingDropRecovery {
       val expected = Pending(drop.record, false, drop.reset, drop.rebuildArchive.map(_.binding), drop.legacyReset)
       Some(expected -> retirementProof(spark, dir, expected))
     } else None
-    if (drop.registered) unlink(spark, target)
+    // The lower layer's generation receipt must exist before the catalog binding is removed.
+    if (drop.registered) {
+      StreamingDependencyWitness.beforeStreamingDeletion(spark, target)
+      unlink(spark, target)
+    }
     if (catalogTableExists(spark, target.name))
       invalid(s"Catalog binding reappeared for ${target.sqlIdentifier}; refusing deletion")
     removeData(spark, drop, ticket)
     StreamingTableRegistry.forget(spark, StreamingTableRegistry.targetKey(target))
     RetainedDeltaRows.retire(spark, RetainedDeltaRows.streamOwner(target.identity))
-    StreamingDependencyWitness.retire(spark, drop.record) {
+    StreamingDependencyWitness.retire(spark, drop.record, onCatalogRemoved) {
       // The ticket and exact reverse edges must outlive both deletes, even if only the index survives.
       val current = pendingResetIntent(spark, target)
       if (
