@@ -451,12 +451,18 @@ class FabricPinIdentityLifecycleSpec extends AnyFunSpec with Matchers with Befor
         created.sourceTables
       ) shouldBe None
       MvCatalog.upsert(spark, created.copy(properties = created.properties + (key -> duplicated)))
-
-      spark.sql(s"INSERT INTO $db.sjm_facts VALUES (20, 2, 1)")
-      val refreshError = intercept[Exception] {
-        spark.sql("REFRESH MATERIALIZED VIEW sjm_selfjoin_mv").collect()
+      try {
+        spark.sql(s"INSERT INTO $db.sjm_facts VALUES (20, 2, 1)")
+        val refreshError = intercept[Exception] {
+          spark.sql("REFRESH MATERIALIZED VIEW sjm_selfjoin_mv").collect()
+        }
+        refreshError.getMessage.toLowerCase should include("recreate")
+      } finally {
+        // Later cascading DROPs must prove this view's pins, so restore the canonical record.
+        MvCatalog.lookup(spark, TableIdentifier("sjm_selfjoin_mv")).foreach { current =>
+          MvCatalog.upsert(spark, current.copy(properties = current.properties + (key -> canonical)))
+        }
       }
-      refreshError.getMessage.toLowerCase should include("recreate")
     }
 
     it("hard-fails CREATE of a pinned self-join short name shared by two DISTINCT physical sources") {
