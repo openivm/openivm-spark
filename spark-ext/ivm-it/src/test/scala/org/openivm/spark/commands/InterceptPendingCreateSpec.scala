@@ -8,12 +8,13 @@ import io.delta.storage.LocalLogStore
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.StagingCatalog
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.openivm.spark.common.{MvCatalog, MvMetadata, StagingCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
 import scala.jdk.CollectionConverters._
 
-/** Pauses a CREATE after its initial read, before Delta commits its load. */
+/** Pauses a command just before Delta writes one of its commits. */
 class PendingCreateLogStore(conf: Configuration) extends LocalLogStore(conf) {
   override def write(
       path: Path,
@@ -27,13 +28,13 @@ class PendingCreateLogStore(conf: Configuration) extends LocalLogStore(conf) {
 }
 
 /** A second driver over the same warehouse and state root. It writes, refreshes and prunes while the
-  * first driver's CREATE is paused before its load commits.
+  * first driver's command is paused, optionally after creating a late reader whose cut covers the write.
   */
 private[commands] object PendingCreateWriter {
   @volatile var beforeCommit: Path => Unit = (_: Path) => ()
 
   def main(args: Array[String]): Unit = {
-    val Array(root, suffix) = args
+    val Array(root, suffix, withLate) = args
     val spark = SparkSession
       .builder()
       .master("local[1]")
@@ -65,11 +66,12 @@ private[commands] object PendingCreateWriter {
       sql(s"CREATE MATERIALIZED VIEW $fast AS SELECT id FROM $source")
       sql(s"INSERT INTO $source VALUES (2)")
       val stage = StagingCatalog.collectFor(spark, fast, Seq(source)).maxBy(_.txnTs.getTime).stagingPath
+      if (withLate.toBoolean) sql(s"CREATE MATERIALIZED VIEW ipc_late_$suffix AS SELECT id FROM $source")
       sql(s"REFRESH MATERIALIZED VIEW $fast")
       require(current, "the other reader missed the insert")
-      require(referenced(stage), "write cleanup dropped a stage the paused CREATE needs")
+      require(referenced(stage), "write cleanup dropped a stage the paused command needs")
       sql(s"REFRESH MATERIALIZED VIEW $fast")
-      require(referenced(stage), "runtime-empty cleanup dropped a stage the paused CREATE needs")
+      require(referenced(stage), "runtime-empty cleanup dropped a stage the paused command needs")
     } finally spark.stop()
   }
 }
@@ -83,12 +85,11 @@ class InterceptPendingCreateSpec extends IvmParitySpecBase("intercept-pending-cr
 
   private val NotNull = """TBLPROPERTIES ('openivm.contract.notNullColumns'='["id"]')"""
 
-  /** Run the other driver once the CREATE of `view` is about to commit `version` of its load. */
-  private def whilePaused(suffix: String, view: String, version: Long)(create: => Unit): Unit = {
+  /** Run the other driver once, at the first commit of `run` that `paused` selects. */
+  private def whilePaused(suffix: String, withLate: Boolean)(paused: Path => Boolean)(run: => Unit): Unit = {
     var ran = false
     PendingCreateWriter.beforeCommit = path => {
-      val table = path.getParent.getParent.getName
-      if (!ran && (table == view || table.startsWith(s"${view}__ivm_r")) && path.getName == f"$version%020d.json") {
+      if (!ran && paused(path)) {
         ran = true
         val java    = Paths.get(System.getProperty("java.home"), "bin", "java").toString
         val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala.filter(_.startsWith("--add-"))
@@ -98,7 +99,8 @@ class InterceptPendingCreateSpec extends IvmParitySpecBase("intercept-pending-cr
           System.getProperty("java.class.path"),
           PendingCreateWriter.getClass.getName.stripSuffix("$"),
           warehouseDir,
-          suffix
+          suffix,
+          withLate.toString
         )
         val process = new ProcessBuilder(command: _*).redirectErrorStream(true).redirectOutput(log.toFile).start()
         try {
@@ -107,9 +109,19 @@ class InterceptPendingCreateSpec extends IvmParitySpecBase("intercept-pending-cr
         } finally if (process.isAlive) process.destroyForcibly()
       }
     }
-    try create
+    try run
     finally PendingCreateWriter.beforeCommit = (_: Path) => ()
     ran shouldBe true
+  }
+
+  private def table(commit: Path): String = commit.getParent.getParent.getName
+
+  private def assertQuietReplay(view: String, query: String): Unit = {
+    assertMvCorrect(view, query)
+    val committed = mvDataVersion(view)
+    refreshMv(view)
+    mvDataVersion(view) shouldBe committed
+    assertMvCorrect(view, query)
   }
 
   private def keepsStagesWhilePaused(suffix: String, version: Long, ddl: String => String)(setup: String => Unit) = {
@@ -119,16 +131,16 @@ class InterceptPendingCreateSpec extends IvmParitySpecBase("intercept-pending-cr
     sql(s"CREATE TABLE $source (id INT) USING DELTA LOCATION '$warehouseDir/input_$suffix'")
     sql(s"INSERT INTO $source VALUES (1)")
     setup(slow)
-    whilePaused(suffix, slow, version)(sql(s"${ddl(slow)} AS $query").collect())
+    whilePaused(suffix, withLate = false) { commit =>
+      (table(commit) == slow || table(commit).startsWith(s"${slow}__ivm_r")) &&
+      commit.getName == f"$version%020d.json"
+    }(sql(s"${ddl(slow)} AS $query").collect())
     val stage = StagingCatalog.collectFor(spark, slow, Seq(source)).maxBy(_.txnTs.getTime).stagingPath
     assertMvCorrect(slow, "SELECT 1 AS id")
     refreshMv(slow)
     assertMvCorrect(slow, query)
     StagingCatalog.referencedStagingPaths(spark) should not contain stage
-    val committed = mvDataVersion(slow)
-    refreshMv(slow)
-    mvDataVersion(slow) shouldBe committed
-    assertMvCorrect(slow, query)
+    assertQuietReplay(slow, query)
   }
 
   it("keeps another driver's stages while a CREATE is paused before its CTAS commits") {
@@ -145,5 +157,24 @@ class InterceptPendingCreateSpec extends IvmParitySpecBase("intercept-pending-cr
       sql("INSERT INTO default.ipc_old_replace VALUES (1)")
       sql(s"CREATE MATERIALIZED VIEW $slow AS SELECT id FROM default.ipc_old_replace")
     }
+  }
+
+  it("keeps another driver's stages while a FULL view's promotion is paused after its baseline") {
+    val source = "default.ipc_src_promote"
+    val slow   = "ipc_slow_promote"
+    val query  = s"SELECT id FROM $source"
+    sql(s"CREATE TABLE $source (id INT) USING DELTA LOCATION '$warehouseDir/input_promote'")
+    sql(s"INSERT INTO $source VALUES (1)")
+    sql(s"CREATE MATERIALIZED VIEW $slow REFRESH POLICY FULL AS $query")
+    // The promotion journals its still-FULL registration after capturing its baseline, then recomputes.
+    def journaled: Boolean = MvCatalog
+      .lookup(spark, TableIdentifier(slow))
+      .exists(_.properties.contains(MvMetadata.SourceVersionAdvancePreMvVersionKey))
+    whilePaused("promote", withLate = true) { commit =>
+      table(commit).startsWith(slow) && commit.getName.endsWith(".json") && journaled
+    }(sql(s"ALTER MATERIALIZED VIEW $slow SET REFRESH POLICY INCREMENTAL").collect())
+    assertMvCorrect(slow, "SELECT 1 AS id")
+    refreshMv(slow)
+    assertQuietReplay(slow, query)
   }
 }
