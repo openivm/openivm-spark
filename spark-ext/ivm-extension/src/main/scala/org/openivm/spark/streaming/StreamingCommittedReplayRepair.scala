@@ -5,7 +5,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{Explode, PosExplode}
 import org.apache.spark.sql.catalyst.optimizer.InlineCTE
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, Generate, Project, SubqueryAlias, Union, View}
+import org.apache.spark.sql.catalyst.plans.logical.{Filter, Generate, LogicalPlan, Project, SubqueryAlias, Union, View}
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.{AddFile, Metadata, Protocol, RemoveFile}
 import org.apache.spark.sql.delta.sources.DeltaSourceOffset
@@ -29,6 +29,13 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
 
   private val ReplayOptions = Set("path", "ignoredeletes", "ignorechanges", "maxfilespertrigger")
 
+  private def stateless(plan: LogicalPlan): Boolean =
+    !plan.exists {
+      case _: Project | _: Filter | _: SubqueryAlias | _: View | _: Union                           => false
+      case g: Generate if g.generator.isInstanceOf[Explode] || g.generator.isInstanceOf[PosExplode] => false
+      case other => other.children.nonEmpty
+    }
+
   // Spark calls getBatch(None, committedEnd) on restart and discards the frame.
   // When one data commit makes up the entire initial snapshot, replay that
   // commit instead of reconstructing and sorting the snapshot. A real batch has
@@ -47,13 +54,7 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
     ) return frame
 
     val plan = InlineCTE(alwaysInline = true)(frame.queryExecution.analyzed)
-    if (
-      plan.exists {
-        case _: Project | _: Filter | _: SubqueryAlias | _: View | _: Union                           => false
-        case g: Generate if g.generator.isInstanceOf[Explode] || g.generator.isInstanceOf[PosExplode] => false
-        case other => other.children.nonEmpty
-      }
-    ) return frame
+    if (!stateless(plan)) return frame
 
     val leaves  = plan.collectLeaves()
     val offsets = StreamingReplayCheckpointLog.committedFirstOffsets(spark, checkpoint).getOrElse(return frame)
@@ -146,7 +147,7 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
     val fs         = checkpoint.getFileSystem(conf)
     if (!fs.exists(checkpoint) || fs.exists(new Path(checkpoint, "state"))) return
 
-    // Spark inlines CTEs before collecting streaming sources; inspect the same expanded structure.
+    // Inspect operators inside CTEs, but check offset slots against the original analyzed plan.
     val plan = InlineCTE(alwaysInline = true)(frame.queryExecution.analyzed)
     // An allow-list is deliberately narrower than Spark's evolving set of stateful operators.
     // Unknown operators, static joins, aggregates, watermarks and deduplication are not repaired.
@@ -172,7 +173,10 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
       case node if StreamingPlanCompatibility.extract(node).exists(_.isInstanceOf[CompatibleV1StreamingRelation]) =>
         node
     }.distinct
-    if (batch.previous.size != batch.current.size || batch.current.size != relations.size) return
+    if (
+      batch.previous.size != batch.current.size || batch.current.size != relations.size ||
+      batch.current.size != StreamingCheckpointProgress.inputCount(frame)
+    ) return
 
     val logs = relations.flatMap { node =>
       StreamingPlanCompatibility
@@ -232,7 +236,9 @@ private[streaming] object StreamingCommittedReplayRepair extends Logging {
         start != end && earliest(start.reservoirId).exists(_ > start.reservoirVersion)
       }
     ) {
+      val manifest = StreamingTableMetadata.readManifest(spark, target)
       batch.advance()
+      StreamingCheckpointProgress.verify(spark, target, manifest.semanticJson, frame)
       operationId.foreach { id =>
         StreamingInsightEvents.action(
           spark,

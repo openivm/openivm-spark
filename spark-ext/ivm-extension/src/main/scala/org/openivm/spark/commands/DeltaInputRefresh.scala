@@ -5,8 +5,16 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, CommitInfo, RemoveFile, SetTransaction}
+import org.apache.spark.sql.delta.{DeltaLog, RowId, Snapshot}
+import org.apache.spark.sql.delta.actions.{
+  Action,
+  AddCDCFile,
+  AddFile,
+  CommitInfo,
+  DomainMetadata,
+  RemoveFile,
+  SetTransaction
+}
 import org.openivm.spark.analyzer.SourceChangeLedger
 import org.openivm.spark.common._
 
@@ -34,10 +42,49 @@ private[commands] object DeltaInputRefresh {
 
   private def transaction(intent: String): String = "openivm.inputs." + RewriteLineage.sha256Utf8(intent)
 
+  def withTransaction[A](spark: SparkSession, appId: String)(write: => A): A =
+    MvCommandHelper.withSessionConf(spark, Map(TxnId -> appId, TxnVersion -> "0"))(write)
+
+  // Delta allocates consecutive IDs for new physical rows. A deletion-vector
+  // update can instead keep an existing file's range below the old watermark.
+  private[commands] def verifiedRowHighWaterMark(actions: Vector[Action], previous: Long): Option[Long] = {
+    var high = previous
+    val valid = actions.forall {
+      case file: AddFile =>
+        (file.baseRowId, file.numPhysicalRecords) match {
+          case (Some(base), Some(count)) if base >= 0 && count >= 0 =>
+            if (base <= previous) count - 1 <= previous - base
+            else if (base - 1 == high && high <= Long.MaxValue - count) {
+              high += count
+              true
+            } else false
+          case _ => false
+        }
+      case _ => true
+    }
+    val domains = actions.collect { case d: DomainMetadata => d }
+    val expected =
+      if (high == previous) Vector.empty else Vector(RowId.RowTrackingMetadataDomain(high).toDomainMetadata)
+    if (valid && domains == expected) Some(high) else None
+  }
+
   // Auto-compaction can commit before the writer returns. Prove the whole interval, not just its last commit.
-  def provesTargetInterval(log: DeltaLog, start: Long, end: Long, expected: Option[String]): Boolean = {
-    if (start < 0L || end < start) return false
+  def provesTargetInterval(
+      log: DeltaLog,
+      start: Long,
+      end: Long,
+      expected: Option[String],
+      projectionStart: Option[Snapshot] = None
+  ): Boolean = {
+    if (start < 0L || end < start || projectionStart.exists(_.version != start)) return false
     if (start == end) return expected.isEmpty
+    // OPTIMIZE preserves logical IDs but allocates fresh base IDs for its output files.
+    var highWaterMark = projectionStart.filter(s => RowId.isSupported(s.protocol)).map { snapshot =>
+      RowId.RowTrackingMetadataDomain
+        .fromSnapshot(snapshot)
+        .map(_.rowIdHighWaterMark)
+        .getOrElse(RowId.MISSING_HIGH_WATER_MARK)
+    }
     val commits   = log.getChanges(start + 1L, failOnDataLoss = true)
     var cursor    = start
     var remaining = expected
@@ -50,10 +97,11 @@ private[commands] object DeltaInputRefresh {
       val valid = operations match {
         case Vector("OPTIMIZE") =>
           actions.forall {
-            case _: CommitInfo    => true
-            case file: AddFile    => !file.dataChange
-            case file: RemoveFile => !file.dataChange
-            case _                => false
+            case _: CommitInfo     => true
+            case file: AddFile     => !file.dataChange
+            case file: RemoveFile  => !file.dataChange
+            case _: DomainMetadata => highWaterMark.nonEmpty
+            case _                 => false
           }
         case Vector("VACUUM START") | Vector("VACUUM END") => actions.size == 1
         case _ =>
@@ -63,10 +111,15 @@ private[commands] object DeltaInputRefresh {
           remaining = None
           actions.forall {
             case _: CommitInfo | _: SetTransaction | _: AddCDCFile | _: AddFile | _: RemoveFile => true
-            case _                                                                              => false
+            case _: DomainMetadata => highWaterMark.nonEmpty
+            case _                 => false
           }
       }
       if (!valid) return false
+      if (highWaterMark.nonEmpty) {
+        highWaterMark = verifiedRowHighWaterMark(actions, highWaterMark.get)
+        if (highWaterMark.isEmpty) return false
+      }
       cursor = version
     }
     remaining.isEmpty
@@ -262,7 +315,7 @@ private[commands] object DeltaInputRefresh {
     }
     val previousMicros = if (EvaluationClock.dependsOn(query)) Some(DateTimeUtils.instantToMicros(previous)) else None
     val cut = profile.timeStep("delta_input_cut") {
-      DeltaInputs.collect(spark, meta, query, pinned, previousMicros)
+      DeltaInputs.collect(spark, meta, query, pinned, previousMicros, program.plan.byteExactOwnerProbes)
     }
     val current = meta.copy(lastVersion = base)
     val clock   = program.state(ClockedCdf.Property)
@@ -323,7 +376,7 @@ private[commands] object DeltaInputRefresh {
         val appId = transaction(intent)
         profile.timeStep(update.step) {
           CommandLocalState.withDmlBypass {
-            MvCommandHelper.withSessionConf(spark, Map(TxnId -> appId, TxnVersion -> "0")) {
+            withTransaction(spark, appId) {
               update.write()
             }
           }
