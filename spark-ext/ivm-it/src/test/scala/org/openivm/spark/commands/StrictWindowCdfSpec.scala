@@ -320,13 +320,13 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
 
   it("ignores unprojected winner fields unless a predicate observes them") {
     sql("CREATE TABLE sw_winner_items(k INT, ref INT, rev INT) USING DELTA")
-    sql("CREATE TABLE sw_prices(ref INT, price INT, seller INT) USING DELTA")
+    sql("CREATE TABLE sw_winner_prices(ref INT, price INT, seller INT) USING DELTA")
     sql("INSERT INTO sw_winner_items VALUES (1,9,1),(2,9,1),(3,7,1)")
-    sql("INSERT INTO sw_prices VALUES (9,10,1),(9,10,2),(7,8,1)")
+    sql("INSERT INTO sw_winner_prices VALUES (9,10,1),(9,10,2),(7,8,1)")
     def query(filter: String) = s"""WITH items AS (
       | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY rev DESC) rn FROM sw_winner_items
       |), quotes AS (
-      | SELECT *,ROW_NUMBER() OVER (PARTITION BY ref ORDER BY price) pos FROM sw_prices
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY ref ORDER BY price) pos FROM sw_winner_prices
       |), prices AS (
       | SELECT ref,price FROM quotes WHERE pos=1 $filter
       |)
