@@ -50,8 +50,10 @@ in intercept mode. Refresh compares the versions it actually captures and
 the catalog cursors with the committed source positions. Input changes,
 missing or lagging subscription cursors, clock-dependent queries and target
 state lag require strict reads. Recovery can publish a pending input cut
-only with proof of its own target transaction. Maintenance alone cannot
-prove that write; an unwritten cut is collected again from committed progress.
+only with proof of its own target transaction. If an older engine prepared
+that cut past an exact seed, the target must also match the cut under strict
+reads. Maintenance alone cannot prove that write; an unwritten cut is not
+reused but collected again from committed progress.
 
 Early no-work exits still apply. With either option enabled, a quiet refresh
 that needs to repair a lagging cursor refuses before recording even verified
