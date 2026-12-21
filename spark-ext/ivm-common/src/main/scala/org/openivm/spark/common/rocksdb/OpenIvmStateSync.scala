@@ -15,8 +15,9 @@ import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ConcurrentLinkedQueue, Executors}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import java.util.concurrent.locks.ReentrantLock
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 /**
@@ -123,10 +124,13 @@ object OpenIvmStateSync {
       noState: Boolean
   )
 
+  private final class LegacyDrop(val localRoot: String)
+
   private final class BackupState {
     val passLock                    = new ReentrantLock(true)
     val requested                   = new AtomicBoolean(false)
     val running                     = new AtomicBoolean(false)
+    val pendingDrop                 = new AtomicReference[Object]()
     private val requests            = new ConcurrentLinkedQueue[AsyncRequest]()
     private val synchronousMonitor  = new Object
     private val synchronousRequests = scala.collection.mutable.ArrayBuffer.empty[SynchronousRequest]
@@ -536,6 +540,7 @@ object OpenIvmStateSync {
 
   private val restoreStates = new ConcurrentHashMap[String, CompletableFuture[Unit]]()
   private val backupStates  = new ConcurrentHashMap[String, BackupState]()
+  private val legacyDrops   = new ConcurrentHashMap[BackupState, LegacyDrop]()
   @volatile private var backupPassHookForTesting: (String, SparkSession, String) => Unit = null
   @volatile private var stateSyncKeyHookForTesting: (SparkSession, String) => String     = null
   @volatile private var stateSyncUriHookForTesting: SparkSession => Option[String]       = null
@@ -900,19 +905,21 @@ object OpenIvmStateSync {
   }
 
   private def stateSyncUri(spark: SparkSession): Option[String] =
-    configuredStateSyncUri(spark).map { value =>
-      val path = new Path(value)
-      if (backupPassHookForTesting != null) path.toString
-      else {
-        val fs        = path.getFileSystem(spark.sessionState.newHadoopConf())
-        val qualified = fs.makeQualified(path).toUri.normalize()
-        // File.toURI appends a trailing slash only after the directory exists. Build the
-        // identity from the canonical path so mkdirs cannot split locks or cached coverage.
-        if ("file".equalsIgnoreCase(qualified.getScheme))
-          new Path("file", null, new File(qualified).getCanonicalPath).toString
-        else new Path(qualified).toString
-      }
+    configuredStateSyncUri(spark).map(qualifyStateSyncUri(spark, _))
+
+  private def qualifyStateSyncUri(spark: SparkSession, value: String): String = {
+    val path = new Path(value)
+    if (backupPassHookForTesting != null) path.toString
+    else {
+      val fs        = path.getFileSystem(spark.sessionState.newHadoopConf())
+      val qualified = fs.makeQualified(path).toUri.normalize()
+      // File.toURI appends a trailing slash only after the directory exists. Build the
+      // identity from the canonical path so mkdirs cannot split locks or cached coverage.
+      if ("file".equalsIgnoreCase(qualified.getScheme))
+        new Path("file", null, new File(qualified).getCanonicalPath).toString
+      else new Path(qualified).toString
     }
+  }
 
   private[openivm] final case class PublicationBinding(
       context: SparkContext,
@@ -934,7 +941,7 @@ object OpenIvmStateSync {
       expected: PublicationBinding
   ): Unit =
     if (expected != actual)
-      throw new java.io.IOException("state-sync publication binding changed; refusing CREATE retry")
+      throw new java.io.IOException("state-sync publication binding changed; refusing publication")
 
   private[rocksdb] def guardedUri(spark: SparkSession): Option[String] =
     SparkSessionAccess.contextConfOption(spark, FeatureGate.GuardedStateSyncUriKey)
@@ -1070,6 +1077,57 @@ object OpenIvmStateSync {
     * in-flight work and forces one more pass afterwards. */
   def backupAsync(spark: SparkSession): Unit = backupAsync(spark, () => ())
 
+  /** Resolve the destination before any destructive work. Record the deletion at catalog
+    * removal under the state barrier, then publish outside the lifecycle locks.
+    */
+  private[openivm] def prepareDropBackup(spark: SparkSession): (() => Unit, () => Unit) =
+    guardedBinding(spark) match {
+      case Some(binding) =>
+        (() => binding.backup.pendingDrop.set(new Object), () => publishGuardedDrop(spark, binding))
+      case None =>
+        configuredStateSyncUri(spark) match {
+          case Some(configured) =>
+            val uri     = qualifyStateSyncUri(spark, configured)
+            val binding = PublicationBinding(spark.sparkContext, canonicalLocalRoot(spark), Some(uri), guarded = false)
+            val state   = backupStateFor(effectiveStateSyncKey(spark, uri))
+            (
+              () => { legacyDrops.put(state, new LegacyDrop(binding.localRoot)); () },
+              () => publishLegacyDrop(spark, state, binding)
+            )
+          case None => (() => (), () => ())
+        }
+    }
+
+  private[openivm] def retryDropBackup(spark: SparkSession): () => Unit =
+    guardedBinding(spark) match {
+      case Some(binding) => () => publishGuardedDrop(spark, binding)
+      case None          => () => retryLegacyDrop(spark)
+    }
+
+  private def publishGuardedDrop(spark: SparkSession, binding: GuardedBinding): Unit =
+    if (binding.backup.pendingDrop.get() != null) backupNow(spark)
+
+  private def retryLegacyDrop(spark: SparkSession): Unit =
+    if (!legacyDrops.isEmpty)
+      configuredStateSyncUri(spark).foreach { configured =>
+        val root = canonicalLocalRoot(spark)
+        // Only resolve the configured path if this local root has a DROP that could need retrying.
+        if (legacyDrops.values().iterator().asScala.exists(_.localRoot == root)) {
+          val uri      = qualifyStateSyncUri(spark, configured)
+          val expected = PublicationBinding(spark.sparkContext, root, Some(uri), guarded = false)
+          Option(backupStates.get(effectiveStateSyncKey(spark, uri))).foreach(publishLegacyDrop(spark, _, expected))
+        }
+      }
+
+  private def pendingLegacyDrop(state: BackupState, root: String): Option[LegacyDrop] =
+    Option(legacyDrops.get(state)).filter(_.localRoot == root)
+
+  private def publishLegacyDrop(spark: SparkSession, state: BackupState, expected: PublicationBinding): Unit =
+    if (pendingLegacyDrop(state, expected.localRoot).nonEmpty) {
+      if (FeatureGate.stateSyncAsyncEnabled(spark)) backupAsync(spark, () => (), Some(expected))
+      else backupNowImpl(spark, Some(expected))
+    }
+
   /** Select the command's backup policy, then run cleanup only after publication succeeds. */
   def backupForCommand(spark: SparkSession, afterPublish: () => Unit = () => ()): Unit =
     if (FeatureGate.stateSyncAsyncEnabled(spark)) backupAsync(spark, afterPublish)
@@ -1078,10 +1136,21 @@ object OpenIvmStateSync {
       afterPublish()
     }
 
-  private def backupAsync(spark: SparkSession, afterPublish: () => Unit): Unit = {
+  private def backupAsync(
+      spark: SparkSession,
+      afterPublish: () => Unit,
+      expected: Option[PublicationBinding] = None
+  ): Unit = {
     if (guardedSqlEnabled(spark))
       throw new java.io.IOException("guarded SQL checkpoint publication cannot be asynchronous")
-    val uri = stateSyncUri(spark)
+    val selectedUri = stateSyncUri(spark)
+    expected.foreach { required =>
+      verifyPublicationBinding(
+        PublicationBinding(spark.sparkContext, canonicalLocalRoot(spark), selectedUri, guarded = false),
+        required
+      )
+    }
+    val uri = selectedUri
       .getOrElse {
         afterPublish()
         return
@@ -1174,7 +1243,7 @@ object OpenIvmStateSync {
             trace.setSnapshotGeneration(generation.value)
             var failure = Option.empty[Throwable]
             try {
-              publishGuardedWithTrace(spark, generation, binding.store, trace)
+              publishGuardedWithTrace(spark, generation, binding.store, trace, Some(binding.backup))
               binding.latest = Some(generation)
             } catch {
               case error: Throwable =>
@@ -1254,19 +1323,20 @@ object OpenIvmStateSync {
     val operationId       = if (requests.exists(_.captureTelemetry)) UUID.randomUUID().toString else ""
     val trace             = new BackupPassTrace(requests, mode, operationId)
     val destination       = destinationLock(uri)
-    val lock              = backupStateFor(key).passLock
+    val state             = backupStateFor(key)
+    val lock              = state.passLock
     var destinationLocked = false
     var locked            = false
     var failure           = Option.empty[Throwable]
     try {
       destination.lockInterruptibly()
       destinationLocked = true
-      backupStateFor(key).invalidatePublishedCoverage()
+      state.invalidatePublishedCoverage()
       lock.lockInterruptibly()
       locked = true
       trace.markAdmitted(System.nanoTime())
       val hook = backupPassHookForTesting
-      if (hook == null) backupNowInternal(spark, uri, trace)
+      if (hook == null) backupNowInternal(spark, uri, trace, state)
       else hook(key, spark, uri)
     } catch {
       case error: Throwable =>
@@ -1290,7 +1360,8 @@ object OpenIvmStateSync {
       uri: String,
       trace: BackupPassTrace
   ): CandidatePassResult = {
-    val lock = backupStateFor(key).passLock
+    val state = backupStateFor(key)
+    val lock  = state.passLock
     lock.lockInterruptibly()
     try {
       trace.markAdmitted(System.nanoTime())
@@ -1299,7 +1370,7 @@ object OpenIvmStateSync {
         hook(key, spark, uri)
         CandidatePassResult(None, noState = !localRoot(spark).exists())
       } else {
-        val publication = backupNowInternal(spark, uri, trace)
+        val publication = backupNowInternal(spark, uri, trace, state)
         CandidatePassResult(publication, noState = publication.isEmpty && !localRoot(spark).exists())
       }
     } finally lock.unlock()
@@ -1354,7 +1425,8 @@ object OpenIvmStateSync {
   private def backupNowInternal(
       spark: SparkSession,
       uri: String,
-      trace: BackupPassTrace
+      trace: BackupPassTrace,
+      state: BackupState
   ): Option[SnapshotPublication] = {
     val local = localRoot(spark)
     if (!local.exists()) return None
@@ -1379,7 +1451,7 @@ object OpenIvmStateSync {
       throw new java.io.IOException(s"openivm state-sync: cannot create snapshot $remoteRoot")
     trace.setSnapshotGeneration(generation)
     var publication = Option.empty[SnapshotPublication]
-    withPackedSnapshot(spark, local, generation, trace, allowReuse = true) {
+    withPackedSnapshot(spark, local, generation, trace, Some(state), allowReuse = true) {
       (archive, archiveBytes, checksum, captured, onCommitted) =>
         publishLegacy(
           spark,
@@ -1405,16 +1477,19 @@ object OpenIvmStateSync {
       local: File,
       generation: String,
       trace: BackupPassTrace,
+      backup: Option[BackupState],
       allowReuse: Boolean
   )(
       consume: (File, Long, String, Option[Long], () => Unit) => Unit
   ): Unit = {
     OpenIvmStateBarrier.register(spark)
-    val archive   = new File(local.getParentFile, s".openivm-state-snapshot-$generation.zip")
-    val capture   = Files.createTempDirectory(local.getParentFile.toPath, ".openivm-state-capture-").toFile
-    val reuse     = allowReuse && FeatureGate.stateSyncCheckpointReuseEnabled(spark)
-    var outcomes  = Vector.empty[(String, OpenIvmCheckpointReuse.Capture)]
-    var published = false
+    val archive            = new File(local.getParentFile, s".openivm-state-snapshot-$generation.zip")
+    val capture            = Files.createTempDirectory(local.getParentFile.toPath, ".openivm-state-capture-").toFile
+    val reuse              = allowReuse && FeatureGate.stateSyncCheckpointReuseEnabled(spark)
+    var outcomes           = Vector.empty[(String, OpenIvmCheckpointReuse.Capture)]
+    var published          = false
+    var coveredLegacyDrop  = Option.empty[(BackupState, LegacyDrop)]
+    var coveredGuardedDrop = Option.empty[(BackupState, Object)]
     var capturedMutationGeneration = Option.empty[Long]
     try {
       val captureHook = beforeCaptureHookForTesting
@@ -1425,6 +1500,12 @@ object OpenIvmStateSync {
         OpenIvmStateBarrier.withCapture(spark) {
           trace.endPhase(barrierStarted, "success")
           barrierAcquired = true
+          // Capture tickets with the tree, not at upload time. A newer removal must
+          // remain pending even if this archive commits after that removal.
+          backup.foreach { state =>
+            coveredLegacyDrop = pendingLegacyDrop(state, local.getAbsolutePath).map(state -> _)
+            coveredGuardedDrop = Option(state.pendingDrop.get()).map(state -> _)
+          }
           val captured = trace.measure("spark.backup.capture", "durability") {
             OpenIvmSnapshotArchive.checkInterrupted()
             val localBase = local.toPath
@@ -1494,6 +1575,8 @@ object OpenIvmStateSync {
       }
       val onCommitted = () => {
         published = true
+        coveredLegacyDrop.foreach { case (state, ticket) => legacyDrops.remove(state, ticket) }
+        coveredGuardedDrop.foreach { case (state, ticket) => state.pendingDrop.compareAndSet(ticket, null) }
         val afterCommitHook = afterSnapshotCommitHookForTesting
         if (afterCommitHook != null) afterCommitHook()
         if (reuse) outcomes.foreach { case (path, outcome) =>
@@ -1585,25 +1668,28 @@ object OpenIvmStateSync {
       spark: SparkSession,
       generation: GuardedSnapshotDecisions.Generation,
       store: GuardedSnapshotDecisions.ArchiveStore,
-      trace: BackupPassTrace
+      trace: BackupPassTrace,
+      backup: Option[BackupState] = None
   ): Unit = {
     store.verifyNamespace()
     val local = localRoot(spark)
-    withPackedSnapshot(spark, local, generation.value, trace, allowReuse = false) { (archive, length, digest, _, _) =>
-      val receipt = trace.measure("spark.backup.upload", "durability") {
-        val uploaded = store.sealUpload(generation, archive, length, digest)
-        trace.markUploaded(uploaded.bytes)
-        uploaded
-      }
-      if (receipt.generation != generation || receipt.bytes != length || receipt.sha256 != digest)
-        throw new java.io.IOException("openivm state-sync: guarded upload receipt does not match local archive")
-      val commitHook = beforeSnapshotCommitHookForTesting
-      if (commitHook != null) commitHook()
-      OpenIvmSnapshotArchive.checkInterrupted()
-      trace.measure("spark.backup.commit", "durability") {
-        new GuardedSnapshotDecisions(store).publish(receipt)
-        trace.markPublished()
-      }
+    withPackedSnapshot(spark, local, generation.value, trace, backup, allowReuse = false) {
+      (archive, length, digest, _, onCommitted) =>
+        val receipt = trace.measure("spark.backup.upload", "durability") {
+          val uploaded = store.sealUpload(generation, archive, length, digest)
+          trace.markUploaded(uploaded.bytes)
+          uploaded
+        }
+        if (receipt.generation != generation || receipt.bytes != length || receipt.sha256 != digest)
+          throw new java.io.IOException("openivm state-sync: guarded upload receipt does not match local archive")
+        val commitHook = beforeSnapshotCommitHookForTesting
+        if (commitHook != null) commitHook()
+        OpenIvmSnapshotArchive.checkInterrupted()
+        trace.measure("spark.backup.commit", "durability") {
+          new GuardedSnapshotDecisions(store).publish(receipt)
+          trace.markPublished()
+        }
+        onCommitted()
     }
   }
 
@@ -1848,6 +1934,7 @@ object OpenIvmStateSync {
     stateSyncRequestReceiptHookForTesting = null
     restoreStates.clear()
     backupStates.clear()
+    legacyDrops.clear()
     destinationLocks.clear()
     stateSyncRootsByUri.clear()
     sharedStateSyncUris.clear()

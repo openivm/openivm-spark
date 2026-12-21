@@ -15525,7 +15525,8 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       name: TableIdentifier,
       meta: MvMetadata,
       operationId: String,
-      probedOwnership: Option[LiveOwnership] = None
+      probedOwnership: Option[LiveOwnership] = None,
+      onCatalogRemoved: () => Unit = () => ()
   ): Unit = OpenIvmStateBarrier.withMutation(spark) {
     import MvCommandHelper._
 
@@ -15694,6 +15695,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     }
 
     MvCatalog.removeStored(spark, meta.name)
+    onCatalogRemoved()
     OpenIvmInsightEvents.action(
       spark,
       operationId,
@@ -15764,11 +15766,11 @@ case class DropMaterializedViewCommand(
       val lockKeys =
         mvLockKeys(spark, name, preflight.map(_._1)) ++
           Seq(name.table, rootIdentity) ++ preflight.toSeq.flatMap(_._2.map(_.identity))
-      val rows: Seq[Row] = RefreshMutex.withLocks(lockKeys, admissionDeadline) {
+      val publish = RefreshMutex.withLocks(lockKeys, admissionDeadline) {
         MvCatalog.lookupForRelation(spark, name) match {
           case None if ifExists =>
             outcome = "drop_missing_ignored"
-            Seq.empty[Row]
+            OpenIvmStateSync.retryDropBackup(spark)
           case None =>
             throw new AnalysisException(
               "TABLE_OR_VIEW_NOT_FOUND",
@@ -15824,6 +15826,7 @@ case class DropMaterializedViewCommand(
               )
             )
             StreamingTableManager.withCascadeLocks(spark, descendants, admissionDeadline) {
+              val (onCatalogRemoved, publishDrop) = OpenIvmStateSync.prepareDropBackup(spark)
               StreamingTableManager.dropResolvedCascade(
                 spark,
                 descendants,
@@ -15835,11 +15838,12 @@ case class DropMaterializedViewCommand(
                 ),
                 stopDeadline
               )
-              MaterializedViewLifecycle.dropOne(spark, name, meta, operationId)
-              Seq.empty[Row]
+              MaterializedViewLifecycle.dropOne(spark, name, meta, operationId, onCatalogRemoved = onCatalogRemoved)
+              publishDrop
             }
         }
       }
+      publish()
       OpenIvmInsightEvents.operationFinished(
         spark,
         operationId,
@@ -15849,7 +15853,7 @@ case class DropMaterializedViewCommand(
         (System.nanoTime() - startedAt) / 1000000L,
         failed = false
       )
-      rows
+      Seq.empty
     } catch {
       case error: StreamingQueryStopException =>
         StreamingInsightEvents.stopFailed(
