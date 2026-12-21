@@ -228,7 +228,7 @@ object DeltaSourceChanges {
         val operation = commit.operation.trim.toUpperCase(Locale.ROOT)
         val reset = !managed && version > 0L && isOverwrite(commit) &&
           files.size == added.size && tombstones.size == removed.size &&
-          wholeSource(base, commit, before, removed, added)
+          wholeSource(base, commit, skip, before, removed, added)
         if (reset) {
           overwrites += Overwrite(version, operation, before, removed.size.toLong, added.size.toLong)
           changes.clear()
@@ -370,6 +370,7 @@ object DeltaSourceChanges {
   private def wholeSource(
       base: Snapshot,
       info: CommitInfo,
+      skip: Boolean,
       previous: Long,
       removed: Vector[AddFile],
       added: Vector[AddFile]
@@ -380,16 +381,18 @@ object DeltaSourceChanges {
     else if (removed.size.toLong != previous) {
       require(base.metadata.partitionColumns.nonEmpty, "Incomplete unscoped Delta overwrite")
       false
-    } else {
-      // Delta 3 does not tag dynamic writes. Removing a partition absent from the output rules them out;
-      // replacing every old partition in place does not, even if every old file disappeared.
+    } else if (!skip || base.metadata.partitionColumns.isEmpty || info.operation.equalsIgnoreCase("TRUNCATE")) true
+    else {
+      // Full file coverage proves the same snapshot for exact replay, not the writer's intent.
+      // A skipping input must distinguish a reset from a dynamic write touching every partition.
+      // Delta 4.2.0 tags dynamic WRITE operations in both WriteIntoDelta and CreateDeltaTableCommand.
+      val tagsDynamic = info.operation == "WRITE" && params.contains("partitionby") &&
+        info.engineInfo.exists(_.matches("""Apache-Spark/\d+\.\d+\.\d+ Delta-Lake/4\.2\.0"""))
       val output = added.iterator.map(_.partitionValues).toSet
       require(
-        base.metadata.partitionColumns.isEmpty || info.operation.equalsIgnoreCase("TRUNCATE") ||
-          params.get("isdynamicpartitionoverwrite").contains("false") ||
-          params.get("partitionoverwritemode").contains("static") || removed.exists(f =>
-            !output.contains(f.partitionValues)
-          ),
+        params.get("isdynamicpartitionoverwrite").contains("false") ||
+          params.get("partitionoverwritemode").contains("static") || tagsDynamic ||
+          removed.exists(f => !output.contains(f.partitionValues)),
         "Ambiguous partitioned Delta overwrite"
       )
       true

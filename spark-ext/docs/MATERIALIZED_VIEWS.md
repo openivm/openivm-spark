@@ -394,6 +394,24 @@ and internal MV writes are not reset proofs. Missing history or required
 files, ambiguous resets, identity or incompatible schema changes, unsupported
 plans and unproved state lag fail instead of advancing the cursor.
 
+For a partitioned source, an unscoped `INSERT OVERWRITE TABLE` that replaces
+every old file can look like a dynamic write covering every old partition.
+File coverage proves the same snapshot for exact replay, not the writer's
+intent. Tagged dynamic writes still use signed changes. A skipping input
+must distinguish a reset from a change it should skip. `TRUNCATE`, an explicit
+static mode, or a removed partition absent from the output proves a reset.
+For a standard Apache Spark Delta Lake 4.2.0 `WRITE` with `partitionBy`, `engineInfo`
+also allows this distinction: that writer tags dynamic writes. The reader's
+version and current session settings are not evidence about the writer.
+
+Without one of those proofs, a skipping input refuses the cut before publishing
+or advancing, including after later appends. This includes an untagged Delta
+3.2.0 reload that preserves every old partition key, or the same write with
+missing or unrecognized writer metadata. Recreate the subscription to start
+from the current snapshot. To avoid ambiguity **before** a reload of a nonempty
+source, use a static empty overwrite followed by an append from staged data.
+These are two commits; readers can observe the empty table between them.
+
 On retry, only the exact committed target transaction can publish a prepared
 input cut. If only target maintenance ran, refresh collects again from the
 committed input history, even if a previous retry already discarded some
@@ -405,7 +423,8 @@ This legacy option does not apply to relation-local subscriptions. For
 the ordinary `INCREMENTAL STRICT` partitioned windows, joined `GROUP_RECOMPUTE`,
 DISTINCT-over-UNION and outer-join projections described above, it permits only
 a verified whole-source overwrite, not a missing watermark or feed, a changed
-identity, or a predicate or dynamic overwrite.
+identity, or a predicate or tagged dynamic overwrite. The same full-file
+coverage rule as for exact inputs applies to untagged partitioned overwrites.
 
 In Delta CDF mode, a refresh that finds a tracked source with a new table ID or
 location recomputes the view instead of reading the new table's change feed.
