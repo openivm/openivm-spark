@@ -6,6 +6,8 @@ import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.delta.Snapshot
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.apache.spark.sql.delta.files.TahoeFileIndex
+import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.types.{StructType, TimestampType}
 import org.openivm.spark.common._
@@ -36,6 +38,8 @@ private[commands] object ClockedCdf {
     def unchanged(previous: Instant): Boolean = false
     // Only plans that cannot emit a row without this input can name a driver.
     def drivingTable: Option[String] = None
+    // Only plans declaring their prior reads can relocate them past maintenance.
+    def beforeImagePlans: Seq[LogicalPlan] = Nil
     def changes(input: Inputs): Option[Result]
   }
 
@@ -52,9 +56,31 @@ private[commands] object ClockedCdf {
       profile: RefreshProfile = RefreshProfile.NoOp,
       // An incremental consumer may read this target's change feed. The plan checks the
       // previous and proposed result before the caller starts any target write.
-      checkOutput: Boolean = false
+      checkOutput: Boolean = false,
+      originalTables: Set[String] = Set.empty
   ) {
     lazy val before: CdfCreateSnapshots.Captured = pinned.before(batches)
+
+    // Delta must apply the same partition and data filters as the actual prior scan.
+    // A retired file outside this relation is not evidence of a missing input.
+    def priorRows(rows: DataFrame): DataFrame = {
+      if (originalTables.nonEmpty) {
+        rows.queryExecution.sparkPlan.collectWithSubqueries { case scan: FileSourceScanExec => scan }.foreach { scan =>
+          scan.relation.location match {
+            case index: TahoeFileIndex if originalTables(index.metadata.id) =>
+              val files = index.matchingFiles(scan.partitionFilters, scan.dataFilters)
+              DeltaSourceChanges.verifyFiles(index.deltaLog, files)
+            case _ => ()
+          }
+        }
+      }
+      rows
+    }
+
+    // Discover required prior reads before staging the intent. Keep the normal
+    // lazy execution boundary when no order-sensitive files were displaced.
+    def prepared(step: String, prepare: () => () => Unit): Update =
+      if (originalTables.nonEmpty) Update(step, prepare()) else Update(step, () => prepare()())
 
     // For small deltas, the same predicate on group or partition keys
     // restricts both the input and the replacement. Keep large keys in Spark.
@@ -213,14 +239,16 @@ private[commands] object ClockedCdf {
     def changes(input: Inputs, head: Snapshot): Option[Result] = {
       // A zero-row CTAS may publish an empty Parquet file. Check the
       // stored version rather than treating small file sizes as empty.
-      def emptyTarget: Boolean = head.checksumOpt.exists { checksum =>
-        checksum.numFiles == 0L || (checksum.tableSizeBytes <= input.spark.sessionState.conf.filesOpenCostInBytes &&
+      def emptyTarget: Boolean = head.checksumOpt.exists(_.numFiles == 0L) ||
+        ((input.originalTables.nonEmpty ||
+          head.checksumOpt.exists(_.tableSizeBytes <= input.spark.sessionState.conf.filesOpenCostInBytes)) &&
           LockedDeltaScan
             .pinned(StatementClockProjection.previousRows(input.spark, input.meta), input.meta.lastVersion)
             .isEmpty)
-      }
+      def emptyDriver(name: String): Boolean = input.pinned.emptySources(name) ||
+        (input.originalTables.nonEmpty && input.pinned.emptyExactInput(input.spark, name))
       if (input.batches.isEmpty && plan.unchanged(input.previous)) Some(Unchanged)
-      else if (plan.drivingTable.exists(input.pinned.emptySources.contains) && emptyTarget)
+      else if (plan.drivingTable.exists(emptyDriver) && emptyTarget)
         Some(Update("clocked_empty_driver", () => ()))
       else plan.changes(input)
     }
