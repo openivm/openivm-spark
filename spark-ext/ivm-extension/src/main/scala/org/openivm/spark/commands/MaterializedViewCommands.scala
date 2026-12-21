@@ -7311,10 +7311,19 @@ case class RefreshMaterializedViewCommand(
         !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
       }
 
-      val cdfChangeBatches      = changeBatches.collect { case b: CdfChangeBatch => b }
-      lazy val layoutBatches    = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
-      lazy val wrapperResets    = RefreshPolicyTransition.wrapperResets(spark, cdfChangeBatches, allMvsCached)
-      lazy val upstreamBySource = upstreamMvsByQualifiedSource(spark, meta.sourceTables, allMvsCached)
+      val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
+      lazy val layoutBatches = RefreshPolicyTransition.layoutBoundaries(spark, cdfChangeBatches, allMvsCached)
+      lazy val wrapperResets = RefreshPolicyTransition.wrapperResets(spark, cdfChangeBatches, allMvsCached)
+      def unboundSource(source: String, cause: AnalysisException): IllegalArgumentException =
+        new IllegalArgumentException(
+          s"CDF source '$source' must be a whole Delta relation or a verified public MV projection",
+          cause
+        )
+      // Matching a legacy registration analyzes the source, so a substitute that no longer analyzes is unbound.
+      lazy val upstreamBySource = meta.sourceTables.iterator.flatMap { source =>
+        try upstreamMvsByQualifiedSource(spark, Seq(source), allMvsCached)
+        catch { case e: AnalysisException => throw unboundSource(source, e) }
+      }.toMap
       // A quiet registered HAVING/Top-K view has no change rows to read, only a definition to verify.
       lazy val quietWrappers =
         if (collectInputs && meta.refreshType == RefreshTypeCode.SimpleProjection) {
@@ -7341,13 +7350,7 @@ case class RefreshMaterializedViewCommand(
           val rows = spark.table(source)
           rows.queryExecution.analyzed
           rows
-        } catch {
-          case e: AnalysisException =>
-            throw new IllegalArgumentException(
-              s"CDF source '$source' must be a whole Delta relation or a verified public MV projection",
-              e
-            )
-        }
+        } catch { case e: AnalysisException => throw unboundSource(source, e) }
       def projectionSource(source: String, end: Snapshot, rows: DataFrame): DataFrame = {
         CdfCreateSnapshots.verifyProjectionFeed(source, rows, end, upstreamBySource.get(source))
         rows
