@@ -62,6 +62,12 @@ object OpenIvmRocksDB {
   private def pendingHead(txn: String): Array[Byte] =
     RocksDBCodec.compositeKey(Seq(RocksDBCodec.utf8(txn), NativeHead))
 
+  private def encodeHead(version: Long, txn: String, lineage: Seq[String]): Array[Byte] =
+    RocksDBCodec.compositeKey((version.toString +: txn +: lineage).map(RocksDBCodec.utf8))
+
+  private def legacyCommit(db: RocksDB, txn: String): Boolean =
+    txn.matches("[0-9]+--?[0-9]+") && db.getLatestSequenceNumber > 0L
+
   private def manifestTxn(directory: Path, version: Long): String = {
     val file = directory.resolve(s"$ManifestPrefix$version")
     if (!Files.isRegularFile(file) || Files.size(file) > 4096) throw new IOException(Incomplete)
@@ -86,6 +92,42 @@ object OpenIvmRocksDB {
       it.status()
       it.isValid
     } finally it.close()
+  }
+
+  private def headLineage(head: Option[Array[Byte]], version: Long, txn: String, store: String): Option[Seq[String]] =
+    head.map { bytes =>
+      val parts = RocksDBCodec.splitComposite(bytes).map(RocksDBCodec.fromUtf8)
+      if (parts.take(3) != Seq(version.toString, txn, store)) throw new IOException(Incomplete)
+      parts.drop(3)
+    }
+
+  /** Upgrade only the private copy, before the restore becomes visible to readers. */
+  private[rocksdb] def sealRestoredStore(root: Path, store: String, generation: Option[String]): Unit = {
+    val path      = root.resolve(store)
+    val manifests = path.resolve("openivm-manifests")
+    if (!Files.isRegularFile(path.resolve("CURRENT"))) throw new IOException(Incomplete)
+    if (Files.notExists(manifests)) return
+    versionsIn(manifests).lastOption.foreach { version =>
+      val txn = manifestTxn(manifests, version)
+      def sealedCommit(db: RocksDB, internal: ColumnFamilyHandle): Boolean =
+        !hasRows(db, internal, skipHead = true) &&
+          headLineage(Option(db.get(internal, NativeHead)), version, txn, store).isDefined
+
+      val sealedAlready = readOnly(path, None) { (db, families) =>
+        sealedCommit(db, families.getOrElse(InternalTxnColumnFamilyName, throw new IOException(Incomplete)))
+      }
+      if (!sealedAlready) {
+        // A writable open first recovers any interrupted transaction on the staged bytes.
+        val restored = new OpenIvmRocksDB(path.toString, OpenIvmRocksDBConf.default, Seq.empty)
+        try
+          restored.withSession {
+            restored.sealLegacyCommit(Some(store +: generation.toList))
+            if (!sealedCommit(restored.dbHandle, restored.cf(InternalTxnColumnFamilyName)))
+              throw new IOException(Incomplete)
+          }
+        finally restored.close()
+      }
+    }
   }
 
   /** Preflight must not create a missing family or run transaction recovery on the live store. */
@@ -128,14 +170,10 @@ object OpenIvmRocksDB {
           case Some(version) =>
             val txn = manifestTxn(actual, version)
             // A pre-witness installation can be the only copy after its first backup fails.
-            val legacy =
-              head.isEmpty && !hasBaseline && txn.matches("[0-9]+--?[0-9]+") && db.getLatestSequenceNumber > 0L
+            val legacy = head.isEmpty && !hasBaseline && legacyCommit(db, txn)
             if (!legacy) {
-              val parts = RocksDBCodec
-                .splitComposite(head.getOrElse(throw new IOException(Incomplete)))
-                .map(RocksDBCodec.fromUtf8)
-              if (parts.take(3) != Seq(version.toString, txn, store)) throw new IOException(Incomplete)
-              if (hasBaseline && !published.contains(version) && !generation.exists(parts.drop(3).contains(_)))
+              val lineage = headLineage(head, version, txn, store).getOrElse(throw new IOException(Incomplete))
+              if (hasBaseline && !published.contains(version) && !generation.exists(lineage.contains(_)))
                 throw new IOException(Incomplete)
             }
           case None =>
@@ -411,9 +449,8 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
       // Keep the previous native head until the manifest commits. The new witness
       // shares the data's durability barrier and is rolled back with the transaction.
       val proof = stats.lineage.map { lineage =>
-        val key    = pendingHead(stats.txnId)
-        val fields = nextVersion.toString +: stats.txnId +: lineage
-        val bytes  = RocksDBCodec.compositeKey(fields.map(RocksDBCodec.utf8))
+        val key   = pendingHead(stats.txnId)
+        val bytes = encodeHead(nextVersion, stats.txnId, lineage)
         batch.put(cf(InternalTxnColumnFamilyName), key, bytes)
         stats.touch(InternalTxnColumnFamilyName)
         stats.addPhysical(key.length.toLong + bytes.length)
@@ -1105,7 +1142,17 @@ final class OpenIvmRocksDB(dbPath: String, val conf: OpenIvmRocksDBConf, columnF
     */
   def withSession[A](body: => A): A = withNativeHandle("session")(body)
 
+  private def sealLegacyCommit(lineage: => Option[Seq[String]]): Unit =
+    if (versionValue > 0L && !hasRows(dbHandle, cf(InternalTxnColumnFamilyName)))
+      lineage.foreach { proof =>
+        val txn = manifestTxn(manifestsDir, versionValue)
+        if (!legacyCommit(dbHandle, txn)) throw new IOException(Incomplete)
+        cleanupTxn(txn, proof = Some(encodeHead(versionValue, txn, proof)))
+        if (!conf.walEnabled) flushDirtyColumnFamilies(dbHandle)
+      }
+
   private[rocksdb] def checkpointTo(destination: java.nio.file.Path): Unit = withNativeHandle("checkpoint") {
+    sealLegacyCommit(OpenIvmStateBarrier.publicationLineage(normalizedDbPath))
     val checkpoint = Checkpoint.create(dbHandle)
     try checkpoint.createCheckpoint(destination.toString)
     finally checkpoint.close()

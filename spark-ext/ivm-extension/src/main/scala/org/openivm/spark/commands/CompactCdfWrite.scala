@@ -51,7 +51,10 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
   // Regroup only exact, order-independent functions. A group can neither
   // multiply its inputs nor introduce a global row for an empty input.
   private def exactGroup(a: Aggregate, countFlags: Boolean = false): Boolean =
-    a.groupingExpressions.nonEmpty && bounded(a) &&
+    a.groupingExpressions.nonEmpty && orderIndependent(a, countFlags)
+
+  def orderIndependent(a: Aggregate, countFlags: Boolean = false): Boolean =
+    bounded(a) &&
       a.groupingExpressions.forall(e => CdfNetChangeGrouping.lossless(e.dataType)) &&
       !a.aggregateExpressions.exists(_.exists {
         case e: AggregateExpression =>

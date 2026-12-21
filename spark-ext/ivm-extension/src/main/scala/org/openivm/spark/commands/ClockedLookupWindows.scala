@@ -114,8 +114,11 @@ private[commands] object ClockedLookupWindows extends PredicateHelper {
     val reason          = "clocked_lookup_windows"
     val refreshType     = RefreshTypeCode.WindowPartition
     val refreshTypeName = "WINDOW_PARTITION"
+    override def beforeImagePlans: Seq[LogicalPlan] =
+      path.sides.collect { case side if side.direct.isEmpty => side.at(frozen).right }
+
     def changes(input: Inputs): Option[Update] = Some(
-      Update(
+      input.prepared(
         reason,
         () => {
           val spark                           = input.spark
@@ -142,8 +145,9 @@ private[commands] object ClockedLookupWindows extends PredicateHelper {
                 val names = join.right.output.indices.map(i => "v" + i)
                 def signed(rows: LogicalPlan, weight: Int) =
                   data(rows).toDF(names: _*).withColumn(SignColumn, lit(weight))
-                val changes = NetProjection.consolidated(signed(join.right, 1).union(signed(side.at(prior).right, -1)))
-                val name    = names(join.right.output.indexWhere(_.exprId == side.inner.exprId))
+                val previous = input.priorRows(signed(side.at(prior).right, -1))
+                val changes  = NetProjection.consolidated(signed(join.right, 1).union(previous))
+                val name     = names(join.right.output.indexWhere(_.exprId == side.inner.exprId))
                 changes.select(col(name))
             }
             val changed = affected.distinct().queryExecution.analyzed
@@ -154,7 +158,7 @@ private[commands] object ClockedLookupWindows extends PredicateHelper {
           val rows = data(current)
           val keys =
             (primary.toList ++ secondary).reduceOption(_.union(_)).getOrElse(rows.select(col(quote(key))).limit(0))
-          input.replaceKeys(keys, _ => rows, Some(clock))(UnionRepairKeys.restrict(rows, keys))
+          () => input.replaceKeys(keys, _ => rows, Some(clock))(UnionRepairKeys.restrict(rows, keys))
         }
       )
     )
