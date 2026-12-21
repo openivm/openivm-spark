@@ -60,6 +60,12 @@ also identify the published generation they descend from. This protects
 unpublished additions and commits after manifest pruning without accepting
 a dropped shard or a higher version from another branch.
 
+When sync is enabled after local writes, or an empty root restores a
+pre-witness snapshot, the first synchronized backup records native evidence
+for unchanged versioned stores, including source dependencies. It keeps
+their existing transaction IDs and versions. A matching manifest alone
+still cannot admit an unverified local store against a published snapshot.
+
 If a store still has transaction records awaiting cleanup, startup runs
 normal recovery on a temporary copy, not the live files. A store with no
 first commit is safe only if recovery leaves no catalog rows. Every
