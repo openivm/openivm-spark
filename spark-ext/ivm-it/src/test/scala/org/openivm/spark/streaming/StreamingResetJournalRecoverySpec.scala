@@ -8,6 +8,7 @@ import org.openivm.spark.common.StreamingDependencyCatalog
 import org.scalatest.funspec.AnyFunSpec
 
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 
 class StreamingResetJournalRecoverySpec extends AnyFunSpec with StreamingSqlTestSupport {
 
@@ -29,25 +30,23 @@ class StreamingResetJournalRecoverySpec extends AnyFunSpec with StreamingSqlTest
     asLegacyJournal(resetIndexPath(spark, old.identity))
     val intent      = pendingReset(table).get
     val replacement = readOwnedManifest(spark, Seq(table)).target
-    val event       = new Path(archivedCheckpoints(old).head, ArchiveEventFile)
-    val fs          = event.getFileSystem(spark.sessionState.newHadoopConf())
-    val proof       = readText(fs, event)
-    def refuse(): Unit = {
+    val record      = StreamingDependencyCatalog.lookup(spark, old.identity).get
+    def refuse(drop: String): Unit = {
       intercept[AnalysisException](run(rebuild)).getMessage should include("legacy rebuild")
       intercept[AnalysisException](spark.sql(s"DROP STREAMING TABLE $table").collect()).getMessage should include(
-        "legacy rebuild"
+        drop
       )
       StreamingDropRecovery.requireNoPendingDrop(spark, old.identity)
       pendingReset(table) shouldBe Some(intent)
       readOwnedManifest(spark, Seq(table)).target shouldBe replacement
     }
-    val unrelated = proof.replace(intent.operationId, "different-operation")
-    unrelated should not be proof
-    writeReplacingAtomically(spark, event, unrelated.getBytes(StandardCharsets.UTF_8))
-    refuse()
-    writeReplacingAtomically(spark, event, proof.getBytes(StandardCharsets.UTF_8))
-    StreamingDependencyCatalog.removeTargetRecordForTesting(spark, old.identity)
-    refuse()
+    stampArchive(old, " ")
+    refuse("legacy rebuild")
+    stampArchive(old, intent.operationId)
+    val conflicting = record.copy(tableId = UUID.randomUUID().toString)
+    StreamingDependencyCatalog.publish(spark, conflicting)
+    refuse("does not match its owned target generation")
+    StreamingDependencyCatalog.lookup(spark, old.identity) shouldBe Some(conflicting)
   }
 
   override protected def afterEach(): Unit =
@@ -79,6 +78,22 @@ class StreamingResetJournalRecoverySpec extends AnyFunSpec with StreamingSqlTest
     writeReplacingAtomically(spark, path, v1.toString.getBytes(StandardCharsets.UTF_8))
   }
 
+  // A pre-upgrade retry of a pending reset stamped its own operation on the root archive.
+  private def stampArchive(old: StreamingTableTarget, operation: String): Unit = {
+    import StreamingTableMetadata._
+    val dirs = archivedCheckpoints(old)
+    dirs should have size 1
+    val event = new Path(dirs.head, ArchiveEventFile)
+    val fs    = event.getFileSystem(spark.sessionState.newHadoopConf())
+    val json  = new ObjectMapper().readValue(readText(fs, event), classOf[ObjectNode])
+    json.path("operationId").asText() should not be operation
+    json.put("operationId", operation)
+    writeReplacingAtomically(spark, event, json.toString.getBytes(StandardCharsets.UTF_8))
+  }
+
+  private def stopWriter(target: StreamingTableTarget): Unit =
+    spark.streams.active.filter(q => Option(q.name).exists(target.matchesQueryName)).foreach(_.stop())
+
   private def interrupt(table: String): StreamingTableTarget = {
     seed(table)
     val old = StreamingTableMetadata.resolveDeltaTarget(spark, Seq(table), requireTableIdMarker = true)
@@ -94,11 +109,11 @@ class StreamingResetJournalRecoverySpec extends AnyFunSpec with StreamingSqlTest
 
   describe("streaming rebuild reset journal") {
     Seq("create", "drop").foreach { command =>
-      it(s"recognizes a published v1 replacement on $command without claiming a different generation") {
+      it(s"recognizes a published v1 replacement archived by a resumed retry on $command") {
         import StreamingTableMetadata._
         val table = s"srjr_v1_$command"
         seed(table)
-        val old     = readOwnedManifest(spark, Seq(table)).target
+        val old     = resolveDeltaTarget(spark, Seq(table), requireTableIdMarker = true)
         val rebuild = declare(table, "id + 10", rebuild = true)
         StreamingPathFault.failNextDelete(_.contains(IndexDirectory))
         intercept[Exception](run(rebuild)).getMessage should include("Injected failure")
@@ -108,6 +123,7 @@ class StreamingResetJournalRecoverySpec extends AnyFunSpec with StreamingSqlTest
         val legacy = pendingReset(table).get
         legacy.upstreamDropped shouldBe true
         legacy.replacementTableId shouldBe None
+        stampArchive(old, "resumed-retry")
         if (command == "drop") {
           spark.sql(s"DROP STREAMING TABLE $table").collect()
           spark.catalog.tableExists(table) shouldBe false
@@ -126,7 +142,7 @@ class StreamingResetJournalRecoverySpec extends AnyFunSpec with StreamingSqlTest
       import StreamingTableMetadata._
       val table = "srjr_v1_retry"
       seed(table)
-      val old     = readOwnedManifest(spark, Seq(table)).target
+      val old     = resolveDeltaTarget(spark, Seq(table), requireTableIdMarker = true)
       val rebuild = declare(table, "id + 10", rebuild = true)
       StreamingPathFault.failNextRename(_.contains(IndexDirectory))
       intercept[Exception](run(rebuild)).getMessage should include("Injected failure")
@@ -136,10 +152,43 @@ class StreamingResetJournalRecoverySpec extends AnyFunSpec with StreamingSqlTest
       finally setAfterTargetCreatedHookForTesting(_ => ())
       val next = interruptedCreation(spark, Seq(table)).get
       next.deltaTableId should not be old.deltaTableId
+      stampArchive(old, "resumed-retry")
       run(rebuild)
       resolveDeltaTarget(spark, Seq(table), requireTableIdMarker = true) shouldBe next
       pendingReset(table) shouldBe None
       assertBagEqual(table, "SELECT 11 AS id")
+    }
+
+    Seq("missing", "retired").foreach { state =>
+      it(s"publishes a pre-upgrade v1 replacement with a $state dependency record before clearing its journal") {
+        import StreamingTableMetadata._
+        val table = s"srjr_v1_base_$state"
+        seed(table)
+        val old     = resolveDeltaTarget(spark, Seq(table), requireTableIdMarker = true)
+        val retired = StreamingDependencyCatalog.lookup(spark, old.identity).get
+        val rebuild = declare(table, "id + 10", rebuild = true)
+        StreamingPathFault.failNextDelete(_.contains(IndexDirectory))
+        intercept[Exception](run(rebuild)).getMessage should include("Injected failure")
+        val replacement = resolveDeltaTarget(spark, Seq(table), requireTableIdMarker = true)
+        stopWriter(replacement)
+        asLegacyJournal(resetIndexPath(spark, old.identity))
+        val legacy = pendingReset(table).get
+        legacy.reservedReplacementId should not be replacement.tableId
+        if (state == "missing") StreamingDependencyCatalog.removeTargetRecordForTesting(spark, old.identity)
+        else StreamingDependencyCatalog.publish(spark, retired)
+        StreamingPathFault.failNextDelete(_.contains(IndexDirectory))
+        intercept[Exception](run(rebuild)).getMessage should include("Injected failure")
+        pendingReset(table) shouldBe Some(legacy)
+        val published = StreamingDependencyCatalog.lookup(spark, old.identity).get
+        (published.deltaTableId, published.tableId, published.definitionHash) shouldBe
+          ((replacement.deltaTableId, replacement.tableId, legacy.replacementDefinitionHash))
+        stopWriter(replacement)
+        run(rebuild)
+        pendingReset(table) shouldBe None
+        resolveDeltaTarget(spark, Seq(table), requireTableIdMarker = true) shouldBe replacement
+        StreamingDependencyCatalog.lookup(spark, old.identity) shouldBe Some(published)
+        assertBagEqual(table, "SELECT 11 AS id")
+      }
     }
 
     it("retries a rebuild whose reset index publication failed") {

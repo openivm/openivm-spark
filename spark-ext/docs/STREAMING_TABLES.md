@@ -493,11 +493,13 @@ the rebuild or drop the still-owned table. The original operation, decision,
 generation and position in the cascade must match the journal. Recovery uses
 the same archive destination; it does not treat an unrelated rebuild event as
 proof of a DROP. For older same-path reset journals without reserved IDs, a
-previously published replacement requires the original operation's archived
-checkpoint and definition, plus the replacement's matching owned manifest
-and current dependency record. A retry that creates the replacement derives
-a stable ID from the immutable journal fields, so it can resume even before
-the dependency record is published.
+replacement requires the retired generation's unique archived checkpoint and
+definition, whichever attempt archived it, plus the replacement's matching
+owned manifest at the destination. Its dependency record may still be missing
+or name the retired generation; CREATE publishes the replacement's record
+before clearing the journal. Any other record is refused. A retry that creates
+the replacement derives a stable ID from the immutable journal fields, so it
+can resume even before the dependency record is published.
 
 With state synchronization, a replacement stages its definition separately,
 bound to this reset. The journal alone cannot authorize binding a copied

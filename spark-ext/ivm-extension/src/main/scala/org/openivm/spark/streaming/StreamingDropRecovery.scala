@@ -382,11 +382,12 @@ private[streaming] object StreamingDropRecovery {
       .getOrElse(invalid(s"Missing $DefinitionFile and no unique DROP archive for ${target.sqlIdentifier}"))
 
   // A pre-reservation journal identifies the retired Delta generation, not its streaming ID.
-  // Recover that ID only from the same operation's checkpoint and owned definition.
+  // Recover that ID only from that generation's unique archived checkpoint and owned definition.
+  // A resumed pre-upgrade retry stamped the archive with its own operation, not the journal's.
   def legacyOriginalId(spark: SparkSession, name: Seq[String], intent: StreamingTableResetIntent): String = {
     def refuse(): Nothing = invalid(s"Cannot verify original generation of legacy rebuild for ${quoteMultipart(name)}")
     val decision          = intent.rebuildDecision.getOrElse(refuse())
-    if (intent.operationId.trim.isEmpty || decision.requestedFingerprint != intent.replacementDefinitionHash) refuse()
+    if (decision.requestedFingerprint != intent.replacementDefinitionHash) refuse()
     val dir = archivePath(spark, name, intent.targetIdentity, archiveRoot(spark))
     val archived = uniqueArchive(spark, dir) { (event, _) =>
       event.path("target").path("deltaTableId").asText() == intent.oldDeltaTableId
@@ -402,8 +403,10 @@ private[streaming] object StreamingDropRecovery {
       intent.oldDeltaTableId,
       id
     )
-    val action  = event.path("action").asText()
-    val context = StreamingArchiveContext(action, intent.operationId, old.identity, rebuildDecision = Some(decision))
+    val action    = event.path("action").asText()
+    val operation = event.path("operationId")
+    if (!operation.isTextual || operation.asText().trim.isEmpty) refuse()
+    val context = StreamingArchiveContext(action, operation.asText(), old.identity, rebuildDecision = Some(decision))
     if (
       id.trim.isEmpty || (action != "rebuild" && action != "reset-recovery") ||
       archived.getName != s"$CheckpointDirectory-${event.path("archivedAtUtcEpochMillis").asLong()}" ||
@@ -427,11 +430,17 @@ private[streaming] object StreamingDropRecovery {
     if (!intent.newGeneration(target) || intent.replacementDefinitionHash != manifest.definitionHash) return false
     val oldId  = legacyOriginalId(spark, target.name, intent)
     val record = StreamingDependencyCatalog.lookup(spark, target.identity)
-    // Only a replacement we reserved can be recognized before dependency publication.
+    verifyOwned(spark, target, manifest)
+    // A pre-upgrade replacement has a random ID, and its manifest was written before the
+    // dependency record. Until CREATE publishes it, the record is missing or the retired one.
+    def retired(r: StreamingDependencyTarget): Boolean =
+      r.identity == target.identity && r.name == target.name && r.dataPath == intent.targetPath &&
+        r.deltaTableId == intent.oldDeltaTableId && r.tableId == oldId &&
+        intent.rebuildDecision.exists(_.previousFingerprint == r.definitionHash)
     if (
-      target.tableId == oldId || (!intent.replacement(target) && record.isEmpty) || record.exists(r =>
-        targetOf(spark, r) != target || r.definitionHash != manifest.definitionHash ||
-          r.formatVersion != manifest.formatVersion || !StreamingDependencyCatalog.isCurrent(spark, r)
+      target.tableId == oldId || record.exists(r =>
+        !retired(r) && (targetOf(spark, r) != target || r.definitionHash != manifest.definitionHash ||
+          r.formatVersion != manifest.formatVersion || !StreamingDependencyCatalog.isCurrent(spark, r))
       )
     ) invalid(s"Cannot verify replacement generation of legacy rebuild for ${target.sqlIdentifier}")
     true
