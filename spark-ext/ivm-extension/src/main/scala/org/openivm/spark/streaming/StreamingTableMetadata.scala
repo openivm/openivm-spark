@@ -1187,7 +1187,8 @@ object StreamingTableMetadata {
     if (!fs.exists(path)) None
     else {
       val sibling = parseResetIntent(readText(fs, path), target.sqlIdentifier)
-      Some(reconcileResetCopies(spark, sibling))
+      // Planning runs before admission locks. The next approved progress update repairs either lagging copy.
+      Some(reconcileResetCopies(spark, sibling, repair = false))
     }
   }
 
@@ -1207,13 +1208,14 @@ object StreamingTableMetadata {
       if (!siblingFs.exists(sibling))
         StreamingTableErrors.invalid(s"Reset recovery index $index points at a missing sibling journal $sibling")
       val siblingIntent = parseResetIntent(readText(siblingFs, sibling), sibling.toString)
-      Some(reconcileResetCopies(spark, mergeResetProgress(intent, siblingIntent)))
+      Some(reconcileResetCopies(spark, mergeResetProgress(intent, siblingIntent), repair = true))
     }
   }
 
   private def reconcileResetCopies(
       spark: SparkSession,
-      candidate: StreamingTableResetIntent
+      candidate: StreamingTableResetIntent,
+      repair: Boolean
   ): StreamingTableResetIntent = {
     val paths = Seq(
       resetIntentPath(spark, candidate.targetIdentity, candidate.targetPath),
@@ -1226,9 +1228,11 @@ object StreamingTableMetadata {
       parseResetIntent(readText(fs, path), path.toString)
     }
     val merged = existing.foldLeft(candidate)(mergeResetProgress)
-    val bytes  = resetIntentJson(merged).getBytes(StandardCharsets.UTF_8)
-    paths.zip(existing).foreach { case (path, intent) =>
-      if (intent != merged) writeReplacingAtomically(spark, path, bytes)
+    if (repair) {
+      val bytes = resetIntentJson(merged).getBytes(StandardCharsets.UTF_8)
+      paths.zip(existing).foreach { case (path, intent) =>
+        if (intent != merged) writeReplacingAtomically(spark, path, bytes)
+      }
     }
     merged
   }

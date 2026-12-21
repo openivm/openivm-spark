@@ -3649,17 +3649,20 @@ case class CreateMaterializedViewCommand(
                         publicOutputs = mapped.names
                       )
                     }
-                create.runCreate(
-                  isolated,
-                  profile,
-                  sqlLog,
-                  createUpstreamReadKeys.toSet,
-                  createSourceKeys.toSet,
-                  replacedDataPath,
-                  approval,
-                  classification => createInsightClassification = Some(classification),
-                  () => publication.metadataPublicationAttempted = true
-                )
+                // Held from before the first reverse-index write until publication or rollback cleans up.
+                MvCatalog.withLifecycle(isolated, create.name) {
+                  create.runCreate(
+                    isolated,
+                    profile,
+                    sqlLog,
+                    createUpstreamReadKeys.toSet,
+                    createSourceKeys.toSet,
+                    replacedDataPath,
+                    approval,
+                    classification => createInsightClassification = Some(classification),
+                    () => publication.metadataPublicationAttempted = true
+                  )
+                }
               }
             } finally OpenIvmMetrics.CreateInflight.decrementAndGet()
           }
@@ -8120,6 +8123,7 @@ case class RefreshMaterializedViewCommand(
         var journalPath     = Option.empty[String]
         var rangeRebaseline = Option.empty[RangeAggregateState.Prepared]
         var promotionLoad   = Option.empty[(CreateLoadLease.Lease, String)]
+        var promotionView   = Option.empty[CreateLoadLease.Lease]
         try {
           // The signed view-delta of this recompute. Produced for THIS view,
           // not merely for cascade propagation: a FULL_REFRESH MV that
@@ -8183,11 +8187,13 @@ case class RefreshMaterializedViewCommand(
             (canSeed && meta.properties.contains(RangeAggregateState.Property)) || clockedProgram.exists(_.usesRanges)
           val forcedCdf = forcedFull && propagation.mode == ChangeFeedMode.Cdf
           // A FULL view is no reader until its incremental registration commits. Keep every stage of its
-          // sources from before its baseline cut until the promotion commits or rolls back.
+          // sources from before its baseline cut until the promotion commits or rolls back. Its lifecycle
+          // keeps another driver's command of the same name from writing its edges meanwhile.
           if (
             initializingPolicy && previous.refreshPolicy == RefreshPolicy.Full && !forcedFull &&
             propagation.requiresDmlInterception && !FeatureGate.deltaCatalogEnabled(spark)
           ) {
+            promotionView = MvCatalog.holdLifecycle(spark, meta.name)
             val loadId = UUID.randomUUID().toString
             val lease  = CreateLoadLease.acquire(spark, loadId)
             val edge = InterceptLoadEdge.encode(
@@ -8553,14 +8559,18 @@ case class RefreshMaterializedViewCommand(
               t
             )
         } finally {
-          rangeRebaseline.foreach(_.discardIfUnpublished(meta))
-          promotionLoad.foreach { case (lease, edge) =>
-            try MvCatalog.expirePreparation(spark, meta.name, meta.sourceTables, edge)
-            catch {
-              case NonFatal(error) =>
-                logWarning(s"[openivm] ${sqlIdent(name)} keeps its promotion edges until a prune retires them: $error")
-            } finally lease.release()
-          }
+          try {
+            rangeRebaseline.foreach(_.discardIfUnpublished(meta))
+            promotionLoad.foreach { case (lease, edge) =>
+              try MvCatalog.expirePreparation(spark, meta.name, meta.sourceTables, edge)
+              catch {
+                case NonFatal(error) =>
+                  logWarning(
+                    s"[openivm] ${sqlIdent(name)} keeps its promotion edges until a prune retires them: $error"
+                  )
+              } finally lease.release()
+            }
+          } finally promotionView.foreach(_.release())
         }
         Seq.empty
       }
@@ -15466,6 +15476,14 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
       meta: MvMetadata,
       operationId: String,
       probedOwnership: Option[LiveOwnership] = None
+  ): Unit = MvCatalog.withLifecycle(spark, name)(dropHeld(spark, name, meta, operationId, probedOwnership))
+
+  private def dropHeld(
+      spark: SparkSession,
+      name: TableIdentifier,
+      meta: MvMetadata,
+      operationId: String,
+      probedOwnership: Option[LiveOwnership]
   ): Unit = OpenIvmStateBarrier.withMutation(spark) {
     import MvCommandHelper._
 
@@ -15765,22 +15783,25 @@ case class DropMaterializedViewCommand(
                 }
               )
             )
-            StreamingTableManager.withCascadeLocks(spark, plan.descendants, admissionDeadline) {
-              StreamingTableManager.dropResolvedCascade(
-                spark,
-                plan.descendants,
-                org.openivm.spark.streaming.StreamingArchiveContext(
-                  action = "cascade",
-                  operationId = operationId,
-                  rootTarget = rootIdentity,
-                  causedBy = Some(rootIdentity)
-                ),
-                stopDeadline,
-                root = Some(plan.root),
-                parentsByIdentity = plan.parentsByIdentity
-              )
-              MaterializedViewLifecycle.dropOne(spark, name, meta, operationId)
-              OpenIvmStateSync.prepareDropBackup(spark, removed = true)
+            // Refused before the cascade drops anything while another driver changes this view.
+            MvCatalog.withLifecycle(spark, name) {
+              StreamingTableManager.withCascadeLocks(spark, plan.descendants, admissionDeadline) {
+                StreamingTableManager.dropResolvedCascade(
+                  spark,
+                  plan.descendants,
+                  org.openivm.spark.streaming.StreamingArchiveContext(
+                    action = "cascade",
+                    operationId = operationId,
+                    rootTarget = rootIdentity,
+                    causedBy = Some(rootIdentity)
+                  ),
+                  stopDeadline,
+                  root = Some(plan.root),
+                  parentsByIdentity = plan.parentsByIdentity
+                )
+                MaterializedViewLifecycle.dropOne(spark, name, meta, operationId)
+                OpenIvmStateSync.prepareDropBackup(spark, removed = true)
+              }
             }
         }
       }
