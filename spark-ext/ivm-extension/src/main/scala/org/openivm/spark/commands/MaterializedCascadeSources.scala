@@ -188,6 +188,12 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
               (!isView && saved.isEmpty && pins.isEmpty && (parts.size == 1 || staged.isEmpty || newer))
             ) view.refuse(s"stale or unverified source generation for '$source'")
             true
+          } else if (leaf && parts.size > 1 && live.isEmpty && saved.nonEmpty) {
+            // No path or ID touches this parent. Only one consistent, immutable generation rules it out.
+            val distinct = (saved.map(s => normalizeDeltaPath(new Path(s.dataPath)) -> s.tableId) ++
+              pins.map(p => normalizeDeltaPath(new Path(p.deltaLogDataPath)) -> p.deltaTableMetadataId)).distinct
+            if (id.isEmpty || distinct.size != 1) view.refuse(s"ambiguous source '$source'")
+            false
           } else if (leaf && (live.flatMap(_.snapshot).isEmpty || parts.size == 1)) {
             // An encoded namespace may be unavailable after restart. A single-source fingerprint
             // can still prove the original qualified name and schema, never the generation by itself.

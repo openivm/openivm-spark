@@ -96,6 +96,12 @@ private[commands] object LatestDistinctSnapshot {
     case _ => None
   }
 
+  // Consumers decode this view's change feed, whatever reader produced its rows.
+  def textOutput(plan: Plan): Boolean = plan match {
+    case s: Snapshot => s.frozen.output.exists(_.dataType == StringType)
+    case _           => false
+  }
+
   // Ordinary consumers receive DeltaCDFRelation text. Check both signs: a child created
   // after an invalid value was written may still need its exact bytes on DELETE.
   def requireReadableCascade(previous: DataFrame, next: DataFrame): Unit = {
@@ -177,24 +183,33 @@ private[commands] object LatestDistinctSnapshot {
           input.meta.lastVersion
         )((_, _) => None)
       }
+      // A partition above all CDF images cannot have changed. Otherwise bound both
+      // probes at the oldest changed partition, including invalid rows. Only a moved
+      // winner or a change at the current winner can publish rows.
+      lazy val decision: Option[(Column, Option[Row], Option[Row])] = {
+        val range = feed.agg(exact(min(part), partType), exact(max(part), partType)).head()
+        if (range.isNullAt(0) || !current.where(compare(part, partType, range(1))(_ > _)).isEmpty) None
+        else {
+          val touched = compare(part, partType, range(0))(_ >= _)
+          val old     = winner(input.before.initialRows(input.spark, raw).where(touched))
+          val next    = winner(current.where(touched))
+          if (old == next && old.isEmpty) None else Some((touched, old, next))
+        }
+      }
+      lazy val stored =
+        input.spark.read.format("delta").option("versionAsOf", input.meta.lastVersion).load(input.meta.location)
+      // Refuse before the caller guards or writes the target, whatever reader produced the rows.
+      if (input.checkOutput && decision.nonEmpty) requireReadableCascade(stored, visible(current, winner(current)))
       Some(
         Update(
           "latest_distinct_snapshot",
-          () => {
-            val range = feed.agg(exact(min(part), partType), exact(max(part), partType)).head()
-            // A partition above all CDF images cannot have changed. Otherwise bound
-            // both probes at the oldest changed partition, including invalid rows.
-            if (!range.isNullAt(0) && current.where(compare(part, partType, range(1))(_ > _)).isEmpty) {
-              val touched = compare(part, partType, range(0))(_ >= _)
-              val old     = winner(input.before.initialRows(input.spark, raw).where(touched))
-              val next    = winner(current.where(touched))
-              lazy val stored =
-                input.spark.read.format("delta").option("versionAsOf", input.meta.lastVersion).load(input.meta.location)
+          () =>
+            decision.foreach { case (touched, old, next) =>
               if (old != next) {
                 // When the last winning row disappears, look up its predecessor.
                 val now = next.orElse(winner(current.where(!touched)))
                 applyDelta(stored, visible(current, now))
-              } else if (old.nonEmpty) {
+              } else {
                 val changed = visible(feed, next)
                 // Both sides use the same SELECT. Give the change keys fresh expression IDs.
                 val keys = changed.select(changed.columns.toSeq.map(name => col(quote(name)).as(name)): _*).persist()
@@ -207,7 +222,6 @@ private[commands] object LatestDistinctSnapshot {
                 } finally keys.unpersist()
               }
             }
-          }
         )
       )
     }
