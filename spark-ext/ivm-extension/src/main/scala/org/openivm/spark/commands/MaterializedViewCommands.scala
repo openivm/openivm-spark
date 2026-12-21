@@ -1146,14 +1146,15 @@ private[commands] object MvStateLag {
   final class ProjectionTarget(spark: SparkSession, name: TableIdentifier, meta: MvMetadata) {
     private val head     = DeltaTableVersion.requireSnapshot(spark, meta.location)
     val readVersion      = checkedVersion(spark, name, meta, head, projection = true).getOrElse(meta.lastVersion)
-    private var verified = head.version
+    private var verified = head
 
     private def prove(expected: Option[String]): Snapshot = {
       val after = head.deltaLog.update()
       require(
         after.metadata == head.metadata && after.protocol == head.protocol &&
-          DeltaInputRefresh.provesTargetInterval(head.deltaLog, verified, after.version, expected),
-        s"Unproven projection output for $name from $verified to ${after.version}"
+          DeltaInputRefresh
+            .provesTargetInterval(head.deltaLog, verified.version, after.version, expected, Some(verified)),
+        s"Unproven projection output for $name from ${verified.version} to ${after.version}"
       )
       after
     }
@@ -1163,7 +1164,7 @@ private[commands] object MvStateLag {
     def write(body: => Unit): Unit = {
       val appId = s"openivm.projection.${UUID.randomUUID()}"
       DeltaInputRefresh.withTransaction(spark, appId)(body)
-      verified = prove(Some(appId)).version
+      verified = prove(Some(appId))
     }
 
     def publication(): Snapshot = {

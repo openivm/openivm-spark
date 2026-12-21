@@ -5,8 +5,16 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
-import org.apache.spark.sql.delta.DeltaLog
-import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, CommitInfo, RemoveFile, SetTransaction}
+import org.apache.spark.sql.delta.{DeltaLog, RowId, Snapshot}
+import org.apache.spark.sql.delta.actions.{
+  Action,
+  AddCDCFile,
+  AddFile,
+  CommitInfo,
+  DomainMetadata,
+  RemoveFile,
+  SetTransaction
+}
 import org.openivm.spark.analyzer.SourceChangeLedger
 import org.openivm.spark.common._
 
@@ -37,8 +45,36 @@ private[commands] object DeltaInputRefresh {
   def withTransaction[A](spark: SparkSession, appId: String)(write: => A): A =
     MvCommandHelper.withSessionConf(spark, Map(TxnId -> appId, TxnVersion -> "0"))(write)
 
+  // Delta allocates consecutive IDs for new physical rows. A deletion-vector
+  // update can instead keep an existing file's range below the old watermark.
+  private[commands] def provesRowAllocation(actions: Vector[Action], previous: Long): Boolean = {
+    var high = previous
+    val valid = actions.forall {
+      case file: AddFile =>
+        (file.baseRowId, file.numPhysicalRecords) match {
+          case (Some(base), Some(count)) if base >= 0 && count >= 0 =>
+            if (base <= previous) count - 1 <= previous - base
+            else if (base - 1 == high && high <= Long.MaxValue - count) {
+              high += count
+              true
+            } else false
+          case _ => false
+        }
+      case _ => true
+    }
+    val domains = actions.collect { case d: DomainMetadata => d }
+    valid && (if (high == previous) domains.isEmpty
+              else domains == Vector(RowId.RowTrackingMetadataDomain(high).toDomainMetadata))
+  }
+
   // Auto-compaction can commit before the writer returns. Prove the whole interval, not just its last commit.
-  def provesTargetInterval(log: DeltaLog, start: Long, end: Long, expected: Option[String]): Boolean = {
+  def provesTargetInterval(
+      log: DeltaLog,
+      start: Long,
+      end: Long,
+      expected: Option[String],
+      projectionStart: Option[Snapshot] = None
+  ): Boolean = {
     if (start < 0L || end < start) return false
     if (start == end) return expected.isEmpty
     val commits   = log.getChanges(start + 1L, failOnDataLoss = true)
@@ -64,9 +100,17 @@ private[commands] object DeltaInputRefresh {
           if (operations.size > 1 || txns.size != 1 || txns.head.version != 0L || !remaining.contains(txns.head.appId))
             return false
           remaining = None
+          val tracked = projectionStart.filter(s => RowId.isSupported(s.protocol))
           actions.forall {
             case _: CommitInfo | _: SetTransaction | _: AddCDCFile | _: AddFile | _: RemoveFile => true
+            case _: DomainMetadata                                                              => tracked.nonEmpty
             case _                                                                              => false
+          } && tracked.forall { snapshot =>
+            val previous = RowId.RowTrackingMetadataDomain
+              .fromSnapshot(snapshot)
+              .map(_.rowIdHighWaterMark)
+              .getOrElse(RowId.MISSING_HIGH_WATER_MARK)
+            provesRowAllocation(actions, previous)
           }
       }
       if (!valid) return false
