@@ -2,8 +2,18 @@ package org.openivm.spark.commands
 
 import java.io.File
 
-import org.openivm.spark.common.{ChangeWatermark, DeltaCommitClassifier, FeatureGate, MvCatalog}
+import org.apache.spark.sql.delta.DeltaLog
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  ChangeWatermark,
+  DeltaCommitClassifier,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import scala.util.Try
 
 class DeltaInputAliasCutSpec extends IvmParitySpecBase("delta-input-alias-cut") with CdfMode {
   override protected def extraSparkConf: Map[String, String] =
@@ -44,5 +54,70 @@ class DeltaInputAliasCutSpec extends IvmParitySpecBase("delta-input-alias-cut") 
 
     guarded(mv).getAs[String]("outcome") shouldBe "incremental_executed"
     assertMvCorrect(mv, "SELECT id, g FROM dialias_a UNION ALL SELECT id, g FROM dialias_b")
+  }
+
+  for {
+    order   <- Seq(Seq("a", "b"), Seq("b", "a"))
+    pending <- Seq(false, true)
+  } {
+    val arms = if (pending) "two active arms" else "one quiet arm"
+    it(s"refuses split clocked aliases with $arms (${order.mkString(", ")}), then retries at one version") {
+      val prefix = s"di_clock_${order.head}_${if (pending) 2 else 1}"
+      val shared = new File(warehouseDir, s"${prefix}_shared").getAbsolutePath
+      val staged = new File(warehouseDir, s"${prefix}_staged").getAbsolutePath
+      val mv     = s"${prefix}_mv"
+      val names  = order.map(s => s"default.${prefix}_$s")
+      val query  = names.map(n => s"SELECT id FROM $n WHERE d <= current_date()").mkString(" UNION ALL ")
+      sql(s"CREATE TABLE ${prefix}_a (id INT, d DATE) USING DELTA LOCATION '$shared'")
+      spark.sql(s"CREATE TABLE ${prefix}_b USING DELTA LOCATION '$shared'")
+      sql(s"INSERT INTO ${prefix}_a VALUES (0, DATE '2020-01-01')")
+      sql(
+        s"CREATE MATERIALIZED VIEW $mv TBLPROPERTIES ('${MaterializedViewLifecycle.QueryHashKey}'='$hash') " +
+          s"REFRESH POLICY INCREMENTAL STRICT AS $query"
+      )
+      def meta    = MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(mv)).get
+      def cursors = CdfWatermarkCatalog.getAll(spark, mv, names)
+      val before  = meta
+      val saved   = cursors
+      before.sourceTables shouldBe names
+      if (pending) sql(s"INSERT INTO ${prefix}_a VALUES (1, DATE '2020-01-01')")
+      val late = DeltaCommitClassifier.latestVersion(spark, shared) + 1
+      SourceRebinding.copyTable(shared, staged)
+      sql(s"INSERT INTO delta.`$staged` VALUES (2, DATE '2020-01-01')")
+
+      val attempt = Try(
+        CommandConcurrencyInjection.withBeforeRefreshApply(
+          SourceRebinding.onNextListing(shared)(SourceRebinding.publishCommit(staged, shared, late))
+        )(guarded(mv))
+      )
+      SourceRebinding.disarm() shouldBe true
+      DeltaCommitClassifier.latestVersion(spark, shared) shouldBe late
+      cursors shouldBe saved
+      meta shouldBe before
+      mvDataVersion(mv) shouldBe before.lastVersion
+      attempt.failed.get.getMessage should include("Conflicting clocked CDF snapshots")
+
+      guarded(mv).getAs[String]("outcome") shouldBe "incremental_executed"
+      cursors shouldBe names.map(_ -> late).toMap
+      meta.changeWatermarks shouldBe names.map(_ -> ChangeWatermark.DeltaVersion(late)).toMap
+      assertMvCorrect(mv, query)
+    }
+  }
+
+  it("refuses clocked aliases with different table IDs at the same path and version") {
+    val table = "di_clock_reused"
+    val ddl   = s"CREATE TABLE $table (id INT) USING DELTA"
+    sql(ddl)
+    val original = DeltaTableVersion.requireSnapshot(spark, table)
+    sql(s"DROP TABLE $table")
+    DeltaLog.clearCache()
+    sql(ddl)
+    val replacement = DeltaTableVersion.requireSnapshot(spark, table)
+    replacement.deltaLog.dataPath shouldBe original.deltaLog.dataPath
+    replacement.version shouldBe original.version
+    replacement.metadata.id should not be original.metadata.id
+    intercept[IllegalStateException] {
+      ClockedCdf.verifyCollectedAliases(Map("a" -> original, "b" -> replacement))
+    }.getMessage should include("Conflicting clocked CDF snapshots")
   }
 }

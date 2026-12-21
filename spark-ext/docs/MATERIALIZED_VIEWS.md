@@ -211,6 +211,11 @@ append into a replacement. The refresh first verifies that those commits
 preserve the table identity, schema, protocol and CDF. Otherwise it refuses
 without moving the target or the cursors.
 
+If two catalog names point to the same Delta path, a clock-dependent CDF
+refresh requires the same table ID and end version for both, even if one
+input had no changes. If they disagree, retry `REFRESH`: the target, clock
+and source cursors have not advanced.
+
 ### Relation-local Delta inputs
 
 Attach options to a raw Delta table or stored view **before** its alias:

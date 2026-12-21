@@ -6751,6 +6751,8 @@ case class RefreshMaterializedViewCommand(
       val inputCut     = if (collectInputs) collectedCut else Map.empty[String, Snapshot]
       val clockedCut   = if (collectClocked) collectedCut else Map.empty[String, Snapshot]
       val joinedCut    = new JoinedCdfCut(spark, if (collectJoin) inputCut else Map.empty)
+      // Check the full cut: quiet aliases have no batch and locked inputs are filtered out before capture.
+      if (clockedCut.size > 1) ClockedCdf.verifyCollectedAliases(clockedCut)
       if (collectJoin) {
         require(joinedCut.snapshots.keySet == changeFeedSources.toSet, "Incomplete joined CDF input cut")
         require(

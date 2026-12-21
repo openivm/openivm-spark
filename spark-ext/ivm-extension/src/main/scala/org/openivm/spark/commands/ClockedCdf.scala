@@ -24,6 +24,20 @@ private[commands] object ClockedCdf {
   def recordedInstant(meta: MvMetadata): Option[Instant] =
     meta.properties.get(Property).flatMap(saved => Try(readInstant(saved)).toOption)
 
+  def verifyCollectedAliases(collected: Map[String, Snapshot]): Unit = {
+    val byPath = collected.groupBy { case (_, end) => MvCommandHelper.normalizeDeltaPath(end.deltaLog.dataPath) }
+    byPath.valuesIterator.filter(_.size > 1).foreach { aliases =>
+      if (aliases.valuesIterator.map(s => s.metadata.id -> s.version).toSet.size != 1) {
+        val inputs = aliases.toSeq.sortBy(_._1).map { case (name, end) =>
+          s"$name (id=${end.metadata.id}, version=${end.version})"
+        }
+        throw new IllegalStateException(
+          s"Conflicting clocked CDF snapshots for one Delta path: ${inputs.mkString(", ")}. Retry REFRESH."
+        )
+      }
+    }
+  }
+
   trait Plan {
     def frozen: LogicalPlan
     def reason: String
