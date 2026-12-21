@@ -120,6 +120,10 @@ final case class StreamingTableResetIntent(
   def replacement(target: StreamingTableTarget): Boolean =
     newGeneration(target) && target.tableId == reservedReplacementId
 
+  // A pre-upgrade retry created its replacement under a random ID and staged it like a first CREATE.
+  private[streaming] def baseCreated(target: StreamingTableTarget): Boolean =
+    replacementTableId.isEmpty && newGeneration(target) && target.tableId != reservedReplacementId
+
 }
 
 final case class StreamingArchiveContext(
@@ -635,9 +639,10 @@ object StreamingTableMetadata {
     archived
   }
 
-  // A replacement must never supply first-CREATE evidence if its reset journal becomes unavailable.
+  // A reserved replacement must never supply first-CREATE evidence if its reset journal becomes
+  // unavailable. Only a pre-upgrade retry staged its random-ID replacement there.
   private def pendingDefinition(target: StreamingTableTarget, reset: Option[StreamingTableResetIntent]): Path =
-    reset match {
+    reset.filterNot(_.baseCreated(target)) match {
       case None         => new Path(target.dataPath, "_openivm-pending-definition-v1.json")
       case Some(intent) => new Path(target.dataPath, s"_openivm-pending-rebuild-${resetBinding(intent)}.json")
     }
@@ -718,6 +723,17 @@ object StreamingTableMetadata {
       readText(fs, pending) != manifestJson(manifestFor(target, definition))
     )
       refuse("missing or mismatched pending definition")
+    val bound = pristineGeneration(spark, target, refuse)
+    StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
+    bound
+  }
+
+  /** Verifies a generation is exactly as its creator left it and returns whether it is bound. */
+  private[streaming] def pristineGeneration(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      refuse: String => Nothing
+  ): Boolean = {
     val log = DeltaTableVersion
       .registeredDeltaLogOption(spark, target.sqlIdentifier)
       .getOrElse(refuse("unverified Delta registration"))
@@ -728,6 +744,7 @@ object StreamingTableMetadata {
     val bound = properties.get(DeltaIdMarkerKey).contains(target.deltaTableId) &&
       properties.get(TargetPathMarkerKey).contains(target.dataPath)
     val checkpoint = new Path(target.checkpointLocation)
+    val fs         = checkpoint.getFileSystem(spark.sessionState.newHadoopConf())
     // A failed rename can leave just the empty manifest directory.
     val priorCheckpoint = fs.exists(checkpoint) && fs.listStatus(checkpoint).exists { entry =>
       !entry.isDirectory || entry.getPath.getName != OpenIvmDirectory || fs.listStatus(entry.getPath).nonEmpty
@@ -737,7 +754,6 @@ object StreamingTableMetadata {
       !((unbound && snapshot.version == 0L) || (bound && snapshot.version == 1L)) ||
       priorCheckpoint
     ) refuse("generation changed or has prior history")
-    StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
     bound
   }
 
@@ -774,7 +790,7 @@ object StreamingTableMetadata {
       spark
     )
     val synced             = StreamingDependencyWitness.configured(spark)
-    val replacementTableId = reset.map(_.reservedReplacementId)
+    val replacementTableId = reset.filterNot(r => interrupted.exists(r.baseCreated)).map(_.reservedReplacementId)
     val tableId = interrupted match {
       case Some(existing) =>
         spec.location.foreach { location =>
@@ -823,7 +839,7 @@ object StreamingTableMetadata {
     val initiallyCreated = awaitReadableTarget(spark, spec.name, requireTableIdMarker = false)
     if (
       initiallyCreated.tableId != tableId || replacementTableId.exists(_ != tableId) ||
-      interrupted.exists(_ != initiallyCreated) || (replacementTableId.nonEmpty &&
+      interrupted.exists(_ != initiallyCreated) || (reset.nonEmpty &&
         !plannedTargetPath(spark, spec.name, spec.location).contains(initiallyCreated.dataPath))
     )
       StreamingTableErrors.invalid(s"Target ${initiallyCreated.sqlIdentifier} changed before ownership binding")

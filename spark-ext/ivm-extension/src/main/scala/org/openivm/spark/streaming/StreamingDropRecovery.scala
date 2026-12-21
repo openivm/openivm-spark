@@ -285,11 +285,19 @@ private[streaming] object StreamingDropRecovery {
         intent.upstreamDropped || intent.operationId.isEmpty ||
         !intent.rebuildDecision.exists(_.requestedFingerprint == intent.replacementDefinitionHash)
       ) refuse()
+      // A pre-upgrade retry resumed the journal but stamped its events with its own operation.
+      val operation =
+        if (intent.replacementTableId.nonEmpty) intent.operationId
+        else
+          Some(event.path("operationId"))
+            .filter(id => id.isTextual && id.asText().trim.nonEmpty)
+            .map(_.asText())
+            .getOrElse(refuse())
       val next = intent.descendants.lift(intent.completedDescendantIdentities.size)
       val context =
         if (owner == target.identity) {
           if (!intent.original(target) || next.nonEmpty) refuse()
-          StreamingArchiveContext("rebuild", intent.operationId, owner, rebuildDecision = intent.rebuildDecision)
+          StreamingArchiveContext("rebuild", operation, owner, rebuildDecision = intent.rebuildDecision)
         } else {
           val child    = next.getOrElse(refuse())
           val parent   = StreamingDependencyCatalog.lookup(spark, owner).getOrElse(refuse())
@@ -307,7 +315,7 @@ private[streaming] object StreamingDropRecovery {
           ) refuse()
           StreamingArchiveContext(
             "cascade",
-            intent.operationId,
+            operation,
             owner,
             child.causedBy.orElse(Some(owner)),
             intent.rebuildDecision
@@ -433,18 +441,38 @@ private[streaming] object StreamingDropRecovery {
     verifyOwned(spark, target, manifest)
     // A pre-upgrade replacement has a random ID, and its manifest was written before the
     // dependency record. Until CREATE publishes it, the record is missing or the retired one.
-    def retired(r: StreamingDependencyTarget): Boolean =
-      r.identity == target.identity && r.name == target.name && r.dataPath == intent.targetPath &&
-        r.deltaTableId == intent.oldDeltaTableId && r.tableId == oldId &&
-        intent.rebuildDecision.exists(_.previousFingerprint == r.definitionHash)
     if (
       target.tableId == oldId || record.exists(r =>
-        !retired(r) && (targetOf(spark, r) != target || r.definitionHash != manifest.definitionHash ||
-          r.formatVersion != manifest.formatVersion || !StreamingDependencyCatalog.isCurrent(spark, r))
+        !retiredOriginal(intent, target, oldId)(r) && (targetOf(spark, r) != target ||
+          r.definitionHash != manifest.definitionHash || r.formatVersion != manifest.formatVersion ||
+          !StreamingDependencyCatalog.isCurrent(spark, r))
       )
     ) invalid(s"Cannot verify replacement generation of legacy rebuild for ${target.sqlIdentifier}")
     true
   }
+
+  // A pre-upgrade retry registered its replacement before staging a manifest. Adopt that
+  // physical generation only while it is exactly as created after the proven original.
+  def baseReplacement(spark: SparkSession, intent: StreamingTableResetIntent, target: StreamingTableTarget): Boolean = {
+    if (!intent.baseCreated(target)) return false
+    def refuse(reason: String): Nothing =
+      invalid(s"Cannot verify replacement generation of legacy rebuild for ${target.sqlIdentifier}: $reason")
+    val oldId = legacyOriginalId(spark, target.name, intent)
+    if (
+      target.tableId == oldId ||
+      StreamingDependencyCatalog.lookup(spark, target.identity).exists(!retiredOriginal(intent, target, oldId)(_)) ||
+      StreamingDependencyCatalog.directChildren(spark, target.identity).nonEmpty
+    ) refuse("a different generation or dependent is registered")
+    pristineGeneration(spark, target, refuse)
+    true
+  }
+
+  private def retiredOriginal(intent: StreamingTableResetIntent, target: StreamingTableTarget, oldId: String)(
+      r: StreamingDependencyTarget
+  ): Boolean =
+    r.identity == target.identity && r.name == target.name && r.dataPath == intent.targetPath &&
+      r.deltaTableId == intent.oldDeltaTableId && r.tableId == oldId &&
+      intent.rebuildDecision.exists(_.previousFingerprint == r.definitionHash)
 
   def generation(target: StreamingTableCascadeTarget): String =
     sha256(s"${target.identity}\n${target.tableId}\n${target.deltaTableId}\n${target.dataPath}")

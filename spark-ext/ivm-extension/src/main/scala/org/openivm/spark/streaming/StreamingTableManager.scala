@@ -316,7 +316,11 @@ object StreamingTableManager {
                   s"A reset recovery for ${StreamingTableMetadata.quoteMultipart(spec.name)} is pending; " +
                     "resubmit the exact replacement with onQueryChange=rebuild"
                 )
-              if (!plannedPath.contains(intent.destination) || interrupted.exists(t => !intent.replacement(t)))
+              if (
+                !plannedPath.contains(intent.destination) ||
+                interrupted
+                  .exists(t => !intent.replacement(t) && !StreamingDropRecovery.baseReplacement(spark, intent, t))
+              )
                 StreamingTableErrors.invalid(
                   s"Reset recovery does not match the journaled replacement at '${intent.destination}'"
                 )

@@ -508,23 +508,32 @@ on retry as well.
 
 If checkpoint archival stops just before or after the directory rename, retry
 the rebuild or drop the still-owned table. The original operation, decision,
-generation and position in the cascade must match the journal. Recovery uses
-the same archive destination; it does not treat an unrelated rebuild event as
-proof of a DROP. For older same-path reset journals without reserved IDs, a
-replacement requires the retired generation's unique archived checkpoint and
-definition, whichever attempt archived it, plus the replacement's matching
-owned manifest at the destination. Its dependency record may still be missing
-or name the retired generation; CREATE publishes the replacement's record
-before clearing the journal. Any other record is refused. A retry that creates
-the replacement derives a stable ID from the immutable journal fields, so it
-can resume even before the dependency record is published.
+generation and position in the cascade must match the journal. Older reset
+journals without reserved IDs accept the event's own nonblank operation ID
+instead, because a pre-upgrade retry stamped its events with its own
+operation. Recovery uses the same archive destination; it does not treat an
+unrelated rebuild event as proof of a DROP. For those older same-path
+journals, a replacement requires the retired generation's unique archived
+checkpoint and definition, whichever attempt archived it. A replacement with
+an owned manifest at the destination must match it. Its dependency record may
+still be missing or name the retired generation; CREATE publishes the
+replacement's record before clearing the journal. Any other record is refused.
+A retry that creates the replacement derives a stable ID from the immutable
+journal fields, so it can resume even before the dependency record is
+published. A pre-upgrade retry could instead register a random-ID replacement
+before its manifest. CREATE keeps that table only while it is unchanged since
+creation, nothing else is registered for it and, with state synchronization,
+its staged first-CREATE definition matches the replacement. Otherwise CREATE
+refuses it without changes. DROP cannot finish such a manifest-less
+replacement; complete it with CREATE first.
 
 With state synchronization, a replacement stages its definition separately,
 bound to this reset. The journal alone cannot authorize binding a copied
 Delta table. A staged replacement is not evidence of a first CREATE, and a
-first-CREATE definition cannot stand in for a replacement. A retained static
-lookup keeps its staged baseline when new rows arrive before retry. Changing
-the lookup identity or rewinding below that baseline is not an append.
+first-CREATE definition cannot stand in for a reserved replacement. A
+retained static lookup keeps its staged baseline when new rows arrive before
+retry. Changing the lookup identity or rewinding below that baseline is not an
+append.
 
 While the journal is pending, do not create new dependents. CREATE checks
 resolved streaming sources under the lifecycle locks, including Delta aliases
