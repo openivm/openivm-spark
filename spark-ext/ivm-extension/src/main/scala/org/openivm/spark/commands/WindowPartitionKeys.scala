@@ -451,9 +451,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       )
     }
 
-    private def validate(node: LogicalPlan, needed: AttributeSet, first: AttributeSet = AttributeSet.empty): Unit = if (
-      !sources.containsKey(node) && !fixed(node)
-    ) {
+    private def validate(
+        node: LogicalPlan,
+        needed: AttributeSet,
+        first: AttributeSet = AttributeSet.empty,
+        groupedRead: Option[AttributeSet] = None
+    ): Unit = if (!sources.containsKey(node) && !fixed(node)) {
       prove(stableInput(node), "Unstable window input")
       node match {
         case _: Project | _: SubqueryAlias | _: Filter | _: Distinct | _: Sort => ()
@@ -476,6 +479,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             case _                                                    => false
           }
           firstOnly.put(w, one && firstOnly.get(w) != java.lang.Boolean.FALSE)
+          required.put(
+            w,
+            Option(required.get(w)).getOrElse(AttributeSet.empty) ++ groupedRead.getOrElse(w.child.outputSet)
+          )
         case j: Join if groupedRange(j)                                                                   => ()
         case j @ Join(_, _, Inner | LeftOuter | FullOuter | LeftAnti | LeftSemi | _: ExistenceJoin, _, _) => link(j)
         case _ => throw new Unproven(s"Unsupported window input: ${node.nodeName}")
@@ -496,7 +503,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             j.condition.map(rankOnes).getOrElse(AttributeSet.empty)
           case _ => AttributeSet.empty
         }
-        validate(child, used.intersect(child.outputSet), ranks.intersect(child.outputSet))
+        // A grouped consumer may count winners without reading the columns
+        // that distinguish tied peers. Only direct projections and predicates
+        // can carry this proof. DISTINCT and joins can observe multiplicities.
+        val reads = node match {
+          case a: Aggregate => Some(a.references)
+          case p: Project =>
+            groupedRead.map { fields =>
+              AttributeSet(p.projectList.filter(e => fields.contains(e.toAttribute)).flatMap(_.references))
+            }
+          case _: Filter | _: Sort | _: SubqueryAlias => groupedRead.map(_ ++ node.references)
+          case _                                      => None
+        }
+        validate(child, used.intersect(child.outputSet), ranks.intersect(child.outputSet), reads)
       }
     }
 
@@ -1248,9 +1267,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               else if ((scope ne d) && direct) read(w.child, scope, old)
               else completeGroups(w.child, w.partitionSpec, scope.copy(beforeRank = true), old)
             def checkPeers(rows: LogicalPlan): LogicalPlan =
-              if ((d.sharedLookup && numbered) || calls.exists(positionSensitive))
-                stableLookup(rows, peers, w.child.output, if (numbered) "ROW_NUMBER" else "window")
-              else {
+              if ((d.sharedLookup && numbered) || calls.exists(positionSensitive)) {
+                val payload = if (firstOnly.get(w) == java.lang.Boolean.TRUE) {
+                  val fields = required.get(w) ++ AttributeSet(d.terms.flatMap(_.references))
+                  w.child.output.filter(fields.contains)
+                } else w.child.output
+                stableLookup(rows, peers, payload, if (numbered) "ROW_NUMBER" else "window")
+              } else {
                 val stable = stableAggregates(rows, peers, calls, window = true)
                 if (numbered && !scope.terms.forall(functionOf(_, peers)))
                   unsplit(stable, scope, peers, Literal(1), "ROW_NUMBER")

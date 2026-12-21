@@ -296,6 +296,28 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_bound_matches", query, "id<>1")
   }
 
+  it("accepts tied lookup winners only for grouped results independent of their payload") {
+    sql("CREATE TABLE sw_orders(k INT, ref INT, rev INT) USING DELTA")
+    sql("CREATE TABLE sw_votes(ref INT, who INT, ts INT, v INT) USING DELTA")
+    sql("INSERT INTO sw_orders VALUES (1,9,1),(2,9,1),(3,7,1)")
+    sql("INSERT INTO sw_votes VALUES (9,1,1,10),(9,1,1,20),(9,2,1,30),(7,3,1,40)")
+    def query(metric: String) = s"""WITH ranked AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY k ORDER BY rev DESC) rn FROM sw_orders
+      |), latest AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY ref,who ORDER BY ts DESC) pos FROM sw_votes
+      |), votes AS (
+      | SELECT ref,$metric AS amount FROM latest WHERE pos=1 GROUP BY ref
+      |)
+      |SELECT a.k,a.rev,b.amount FROM ranked a LEFT JOIN votes b ON a.ref=b.ref WHERE a.rn=1""".stripMargin
+    val counts = query("COUNT(*)")
+    val values = query("SUM(v)")
+    sql(s"CREATE MATERIALIZED VIEW sw_counts $strict AS $counts")
+    sql(s"CREATE MATERIALIZED VIEW sw_values $strict AS $values")
+    sql("INSERT INTO sw_orders VALUES (1,9,2)")
+    refresh("sw_counts", counts, "k<>1")
+    rejectWithoutProgress("sw_values").getMessage should include("ROW_NUMBER")
+  }
+
   it("renumbers distinct tuples only within changed owners when no ordinal escapes") {
     sql("CREATE TABLE sw_events(team INT, event INT) USING DELTA")
     sql("CREATE TABLE sw_fixes(team INT, ts INT) USING DELTA")
