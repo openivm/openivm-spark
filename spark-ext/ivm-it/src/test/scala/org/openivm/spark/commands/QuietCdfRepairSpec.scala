@@ -154,27 +154,39 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
     SparkCommandCompat.errorCondition(failure) shouldBe Some("AMBIGUOUS_REFERENCE")
   }
 
-  it("keeps a committed skip receipt when a replacement view becomes ambiguous") {
-    val mv = "qcr_ambiguous"
-    cancellingPeer(mv)
-    val before = mvDataVersion(mv)
-    sql(s"ALTER TABLE ${mv}_c SET TBLPROPERTIES ('note'='ok')")
-    val result = CommandConcurrencyInjection.withBeforeRefreshFinalize(ambiguousPeer(mv))(guarded(mv))
-    assertReceipt(mv, "noop_fast_exit", before, result)
-    cursors(mv) shouldBe Map(s"default.${mv}_a" -> 0L, s"default.${mv}_b" -> 3L, s"default.${mv}_c" -> 2L)
-    assertMvCorrect(mv, "SELECT 1 AS id UNION ALL SELECT 3 AS id")
+  private def uncastablePeer(mv: String): Unit = {
+    sql(s"DROP TABLE ${mv}_b")
+    sql(s"CREATE TABLE ${mv}_h (xs ARRAY<INT>) USING DELTA")
+    sql(s"CREATE VIEW ${mv}_b AS SELECT xs[0] AS id FROM ${mv}_h")
+    sql(s"DROP TABLE ${mv}_h")
+    sql(s"CREATE TABLE ${mv}_h (xs INT) USING DELTA")
+    intercept[AnalysisException](spark.table(s"${mv}_b").queryExecution.analyzed)
   }
 
-  it("refuses to promote maintenance across an ambiguous replacement view") {
-    val mv = "qcr_ambiguous_maintenance"
-    cancellingPeer(mv)
-    maintain(mv)
-    val before = state(mv)
-    val failure = intercept[IllegalArgumentException] {
-      CommandConcurrencyInjection.withBeforeRefreshFinalize(ambiguousPeer(mv))(guarded(mv))
-    }
-    failure.getMessage should include(s"Cannot verify the committed CDF source default.${mv}_b")
-    state(mv) shouldBe before
+  Seq[(String, String => Unit)]("ambiguous" -> ambiguousPeer, "uncastable" -> uncastablePeer).foreach {
+    case (shape, replace) =>
+      it(s"keeps a committed skip receipt when a replacement view is $shape") {
+        val mv = s"qcr_$shape"
+        cancellingPeer(mv)
+        val before = mvDataVersion(mv)
+        sql(s"ALTER TABLE ${mv}_c SET TBLPROPERTIES ('note'='ok')")
+        val result = CommandConcurrencyInjection.withBeforeRefreshFinalize(replace(mv))(guarded(mv))
+        assertReceipt(mv, "noop_fast_exit", before, result)
+        cursors(mv) shouldBe Map(s"default.${mv}_a" -> 0L, s"default.${mv}_b" -> 3L, s"default.${mv}_c" -> 2L)
+        assertMvCorrect(mv, "SELECT 1 AS id UNION ALL SELECT 3 AS id")
+      }
+
+      it(s"refuses to promote maintenance across a $shape replacement view") {
+        val mv = s"qcr_${shape}_maintenance"
+        cancellingPeer(mv)
+        maintain(mv)
+        val before = state(mv)
+        val failure = intercept[IllegalArgumentException] {
+          CommandConcurrencyInjection.withBeforeRefreshFinalize(replace(mv))(guarded(mv))
+        }
+        failure.getMessage should include(s"Cannot verify the committed CDF source default.${mv}_b")
+        state(mv) shouldBe before
+      }
   }
 
   it("rejects the same unverified peer before promoting a maintained target or repairing any cursor") {

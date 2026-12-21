@@ -163,6 +163,10 @@ object StreamingTableMetadata {
 
   @volatile private var afterTargetCreatedHookForTesting: Seq[String] => Unit = (_: Seq[String]) => ()
   @volatile private var afterTargetBoundHookForTesting: Seq[String] => Unit   = (_: Seq[String]) => ()
+  @volatile private var beforeReplaceForTesting: Path => Unit                 = (_: Path) => ()
+
+  private[spark] def setBeforeReplaceHookForTesting(hook: Path => Unit): Unit =
+    beforeReplaceForTesting = hook
 
   private[streaming] def setAfterTargetCreatedHookForTesting(hook: Seq[String] => Unit): Unit =
     afterTargetCreatedHookForTesting = hook
@@ -1378,6 +1382,7 @@ object StreamingTableMetadata {
       archiveContext: StreamingArchiveContext
   ): Option[String] = {
     assertSafeForDeletion(spark, target, sourcePaths)
+    StreamingDependencyWitness.beforeStreamingDeletion(spark, target)
     val archived = archiveCheckpoint(spark, target, archiveContext)
     spark.sql(s"DROP TABLE ${target.sqlIdentifier}").collect()
     if (catalogTableExists(spark, target.name))
@@ -1820,6 +1825,39 @@ object StreamingTableMetadata {
         )
     }
 
+  private[streaming] def dependencyEdges(sources: Seq[StreamingDependencySource]): JsonNode = {
+    val edges = Mapper.createArrayNode()
+    sources.sortBy(_.parentIdentity).foreach { source =>
+      val edge = edges.addObject()
+      edge.put("parentIdentity", source.parentIdentity)
+      edge.put("parentPath", source.parentPath)
+      edge.put("parentDeltaTableId", source.parentDeltaTableId)
+      edge.put("parentTableId", source.parentTableId)
+      edge.put("formatVersion", source.formatVersion)
+    }
+    edges
+  }
+
+  private[streaming] def parseDependencyEdges(json: String, targetName: String): Seq[StreamingDependencySource] =
+    parseDependencyEdges(Mapper.readTree(json), targetName)
+
+  private def parseDependencyEdges(edges: JsonNode, targetName: String): Seq[StreamingDependencySource] = {
+    if (edges == null || !edges.isArray)
+      StreamingTableErrors.invalid(s"Corrupt dependencySources for $targetName")
+    val sources = edges.elements().asScala.toVector.map { edge =>
+      StreamingDependencySource(
+        parentIdentity = requiredText(edge, "parentIdentity", targetName),
+        parentPath = requiredText(edge, "parentPath", targetName),
+        parentDeltaTableId = requiredText(edge, "parentDeltaTableId", targetName),
+        parentTableId = requiredText(edge, "parentTableId", targetName),
+        formatVersion = requiredInt(edge, "formatVersion", targetName)
+      )
+    }
+    if (sources.map(_.parentIdentity).distinct.size != sources.size)
+      StreamingTableErrors.invalid(s"Duplicate dependency source for $targetName")
+    sources
+  }
+
   private def resetIntentJson(intent: StreamingTableResetIntent): String = {
     val root = Mapper.createObjectNode()
     root.put("format", "openivm-streaming-table-reset")
@@ -1846,15 +1884,7 @@ object StreamingTableMetadata {
       descendant.causedBy.foreach(node.put("causedBy", _))
       val sourcePaths = node.putArray("sourcePaths")
       descendant.sourcePaths.sorted.foreach(sourcePaths.add)
-      val dependencySources = node.putArray("dependencySources")
-      descendant.dependencySources.sortBy(_.parentIdentity).foreach { source =>
-        val edge = dependencySources.addObject()
-        edge.put("parentIdentity", source.parentIdentity)
-        edge.put("parentPath", source.parentPath)
-        edge.put("parentDeltaTableId", source.parentDeltaTableId)
-        edge.put("parentTableId", source.parentTableId)
-        edge.put("formatVersion", source.formatVersion)
-      }
+      node.set[JsonNode]("dependencySources", dependencyEdges(descendant.dependencySources))
     }
     val completed = root.putArray("completedDescendantIdentities")
     intent.completedDescendantIdentities.foreach(completed.add)
@@ -1908,19 +1938,7 @@ object StreamingTableMetadata {
               .sorted,
             causedBy = Option(descendant.get("causedBy")).filter(_.isTextual).map(_.asText()),
             dependencySources = Option(descendant.get("dependencySources"))
-              .map { edges =>
-                if (!edges.isArray)
-                  StreamingTableErrors.invalid(s"Reset journal descendant dependencySources is corrupt for $targetName")
-                edges.elements().asScala.toSeq.map { edge =>
-                  StreamingDependencySource(
-                    parentIdentity = requiredText(edge, "parentIdentity", targetName),
-                    parentPath = requiredText(edge, "parentPath", targetName),
-                    parentDeltaTableId = requiredText(edge, "parentDeltaTableId", targetName),
-                    parentTableId = requiredText(edge, "parentTableId", targetName),
-                    formatVersion = requiredInt(edge, "formatVersion", targetName)
-                  )
-                }
-              }
+              .map(edges => parseDependencyEdges(edges, targetName))
               .getOrElse(Seq.empty)
           )
         }
@@ -2094,6 +2112,7 @@ object StreamingTableMetadata {
     var stream: StreamingCheckpointFileManager.CancellableOutputStream = null
     var closed                                                         = false
     try {
+      beforeReplaceForTesting(path)
       stream = manager.createAtomic(path, overwriteIfPossible = true)
       stream.write(bytes)
       stream.hflush()
