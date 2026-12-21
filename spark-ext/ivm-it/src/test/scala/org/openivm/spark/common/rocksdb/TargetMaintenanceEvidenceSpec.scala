@@ -327,6 +327,13 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
     val target = s"delta.`${before.location}`"
     sql(s"INSERT INTO $target VALUES (3)").collect()
     sql(s"RESTORE TABLE $target TO VERSION AS OF ${before.lastVersion}").collect()
+    val restored = mvDataVersion(mv)
+    refreshMv(mv)
+    assertCut(mv, guarded(mv, "no_pending_deltas"), before.lastVersion, 1L)
+    mvDataVersion(mv) shouldBe restored
+    MvCatalog.lookup(spark, before.name) shouldBe Some(before)
+    CdfWatermarkCatalog.get(spark, mv, before.sourceTables.head) shouldBe None
+    assertMvCorrect(mv, query)
     sql("DELETE FROM tme_rollback_src WHERE k=1")
     guarded(mv, "incremental_executed")
     assertMvCorrect(mv, query)

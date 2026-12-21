@@ -169,6 +169,23 @@ class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-ex
     assertMvCorrect(cut.mv, cut.query(1))
   }
 
+  it("keeps the original target pin across a late RESTORE on a runtime-empty cut") {
+    val cut    = runtimeCut("guard_restore")
+    val pin    = cut.initial.lastVersion
+    val target = s"delta.`${cut.initial.location}`"
+    CommandConcurrencyInjection.withBeforeRefreshFinalize {
+      spark.sql(s"INSERT INTO $target SELECT * FROM $target LIMIT 1").collect()
+      spark.sql(s"RESTORE TABLE $target TO VERSION AS OF $pin").collect()
+    }(cut.refresh()) shouldBe "runtime_empty_delta_skip"
+    val end = mvDataVersion(cut.mv)
+    end should be > pin
+    CdfWatermarkCatalog.get(spark, cut.mv, cut.lookup) shouldBe Some(cut.end)
+    cut.refresh() shouldBe "no_pending_deltas"
+    cut.meta.lastVersion shouldBe pin
+    mvDataVersion(cut.mv) shouldBe end
+    assertMvCorrect(cut.mv, cut.query(1))
+  }
+
   it("keeps a partial runtime-empty pin guard when acquisition fails after validation") {
     val cut     = runtimeCut("guard_interrupted")
     def cursors = CdfWatermarkCatalog.getAll(spark, cut.mv, cut.initial.sourceTables)
