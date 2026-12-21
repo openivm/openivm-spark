@@ -571,7 +571,14 @@ from its durable reset journal when the exact replacement declaration is
 retried. Before stopping writers or advancing the journal, the retry checks
 the root and every unfinished descendant under the admission locks. A new
 reader, a changed generation or a repointed Delta alias prevents replay,
-even when state synchronization is off.
+even when state synchronization is off. A materialized-view `CREATE` takes a
+read lock on the managed generation behind each Delta path it reads, including
+one reached through a differently named alias, and revalidates its sources
+under those locks. Rebuilds and streaming or materialized `DROP` cascades hold
+write locks on every planned generation from their final check until
+retirement ends. A reader admitted first is caught by that check. A later one
+waits and is refused once its source is gone. These locks serialize commands
+within one Spark driver only.
 
 Recreate previously analyzed source DataFrames/Datasets after a destructive
 same-path rebuild. OpenIVM rejects a resolved Delta reader whose bound table
