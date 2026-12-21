@@ -132,39 +132,41 @@ class RefreshNoopFastExitCdfSpec extends IvmParitySpecBase("refresh-noop-fast-ex
     assertMvCorrect(cut.mv, cut.query(1))
   }
 
-  Seq("lookup", "target").foreach { changed =>
-    it(s"rejects a late $changed change before taking the runtime-empty pin guard") {
-      val cut     = runtimeCut(s"guard_$changed")
-      def cursors = CdfWatermarkCatalog.getAll(spark, cut.mv, cut.initial.sourceTables)
-      val before  = cursors
-      val target  = s"delta.`${cut.initial.location}`"
-      val failure = intercept[IllegalArgumentException] {
-        CommandConcurrencyInjection.withBeforeRefreshFinalize {
-          if (changed == "lookup") {
-            sql(s"DROP TABLE ${cut.dim}")
-            sql(s"CREATE TABLE ${cut.dim} USING DELTA AS SELECT 1 AS id, 'new' AS label, array(1) AS unused")
-            sql(s"INSERT INTO ${cut.dim} VALUES (2,'b',array(1)),(2,'b',array(1))")
-          } else spark.sql(s"ALTER TABLE $target SET TBLPROPERTIES ('test.guard'='changed')").collect()
-        }(cut.refresh())
-      }
-      val reason =
-        if (changed == "lookup") "changed physical identity after collection" else "Unproven target maintenance"
-      failure.getMessage should include(reason)
-      cut.meta shouldBe cut.initial
-      cursors shouldBe before
-      mvDataVersion(cut.mv) shouldBe cut.initial.lastVersion + (if (changed == "lookup") 0L else 1L)
-      assertMvCorrect(cut.mv, "SELECT 1 AS id, 'a' AS label")
-      if (changed == "lookup") {
-        refreshMv(cut.mv)
-        assertMvCorrect(cut.mv, cut.query(1))
-        cut.advance()
-        assertMvCorrect(cut.mv, cut.query(2))
-      } else {
-        intercept[IllegalArgumentException](cut.refresh()).getMessage should include(reason)
-        cut.meta shouldBe cut.initial
-        cursors shouldBe before
-      }
+  it("rejects a late lookup change before taking the runtime-empty pin guard") {
+    val cut     = runtimeCut("guard_lookup")
+    def cursors = CdfWatermarkCatalog.getAll(spark, cut.mv, cut.initial.sourceTables)
+    val before  = cursors
+    val failure = intercept[IllegalArgumentException] {
+      CommandConcurrencyInjection.withBeforeRefreshFinalize {
+        sql(s"DROP TABLE ${cut.dim}")
+        sql(s"CREATE TABLE ${cut.dim} USING DELTA AS SELECT 1 AS id, 'new' AS label, array(1) AS unused")
+        sql(s"INSERT INTO ${cut.dim} VALUES (2,'b',array(1)),(2,'b',array(1))")
+      }(cut.refresh())
     }
+    failure.getMessage should include("changed physical identity after collection")
+    cut.meta shouldBe cut.initial
+    cursors shouldBe before
+    mvDataVersion(cut.mv) shouldBe cut.initial.lastVersion
+    assertMvCorrect(cut.mv, "SELECT 1 AS id, 'a' AS label")
+    refreshMv(cut.mv)
+    assertMvCorrect(cut.mv, cut.query(1))
+    cut.advance()
+    assertMvCorrect(cut.mv, cut.query(2))
+  }
+
+  it("publishes a runtime-empty cut across a late backing property change without rewriting the target") {
+    val cut = runtimeCut("guard_target")
+    CommandConcurrencyInjection.withBeforeRefreshFinalize {
+      spark.sql(s"ALTER TABLE delta.`${cut.initial.location}` SET TBLPROPERTIES ('test.guard'='changed')").collect()
+    }(cut.refresh()) shouldBe "runtime_empty_delta_skip"
+    val maintained = mvDataVersion(cut.mv)
+    maintained shouldBe cut.initial.lastVersion + 1L
+    CdfWatermarkCatalog.get(spark, cut.mv, cut.lookup) shouldBe Some(cut.end)
+    assertMvCorrect(cut.mv, cut.query(1))
+    cut.refresh() shouldBe "no_pending_deltas"
+    cut.meta.lastVersion shouldBe maintained
+    mvDataVersion(cut.mv) shouldBe maintained
+    assertMvCorrect(cut.mv, cut.query(1))
   }
 
   it("keeps a partial runtime-empty pin guard when acquisition fails after validation") {

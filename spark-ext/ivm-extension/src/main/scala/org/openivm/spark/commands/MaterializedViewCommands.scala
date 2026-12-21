@@ -48,7 +48,7 @@ import org.apache.spark.sql.execution.command.LeafRunnableCommand
 import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.functions.{col, count, lit, sum, when}
-import org.apache.spark.sql.delta.{DeltaLog, RowId, Snapshot}
+import org.apache.spark.sql.delta.{DeltaLog, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
 import org.apache.spark.sql.types.{
@@ -1087,7 +1087,7 @@ private[commands] object MvStateLag {
   /** Detect MV rows that differ from the version the MV's state records, as left by a refresh
     * that committed after the newest published state snapshot a restarted driver restored, by a
     * failed refresh that was not rolled back, or by a writer outside OpenIVM. Commits that change
-    * no rows (OPTIMIZE, VACUUM, property changes) and rollbacks that RESTORE the recorded version
+    * no rows (OPTIMIZE, REORG PURGE, VACUUM, property changes) and rollbacks that RESTORE the recorded version
     * are not a lag. Unreadable history counts as a lag, so the MV recomputes.
     *
     * @param spark active session
@@ -1107,42 +1107,41 @@ private[commands] object MvStateLag {
   // The lag check precedes source collection and tolerates rollbacks. Rebinding a target
   // read or receipt needs a stricter proof, without reading files that OPTIMIZE retired.
   def maintenanceVersion(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Option[Long] =
-    checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), projection = false)
+    checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), allowOriginalPin = false)
+
+  def verifyBeforeApply(spark: SparkSession, name: TableIdentifier, meta: MvMetadata): Unit = {
+    checkedVersion(spark, name, meta, DeltaTableVersion.requireSnapshot(spark, meta.location), allowOriginalPin = true)
+    ()
+  }
 
   private def checkedVersion(
       spark: SparkSession,
       name: TableIdentifier,
       meta: MvMetadata,
       head: Snapshot,
-      projection: Boolean
+      allowOriginalPin: Boolean
   ): Option[Long] = {
     val id = meta.properties.get(MvMetadata.TargetDeltaTableIdKey)
     require(id.forall(_ == head.metadata.id), s"Materialized view $name changed Delta identity")
     if (head.version == meta.lastVersion) None
     else {
       require(
-        meta.lastVersion >= 0L && head.version > meta.lastVersion && (id.exists(_.nonEmpty) || projection),
+        meta.lastVersion >= 0L && head.version > meta.lastVersion && (id.exists(_.nonEmpty) || allowOriginalPin),
         s"Missing target baseline for $name"
       )
       val log  = head.deltaLog
       val base = log.getSnapshotAt(meta.lastVersion)
-      def maintainedFrom(start: Long): Boolean = {
-        val snapshot =
-          if (projection && start < head.version && RowId.isSupported(head.protocol))
-            Some(if (start == meta.lastVersion) base else log.getSnapshotAt(start))
-          else None
-        DeltaInputRefresh.provesTargetInterval(log, start, head.version, None, snapshot)
-      }
-      lazy val maintained = maintainedFrom(meta.lastVersion)
+      lazy val maintained =
+        DeltaInputRefresh.provesTargetInterval(log, meta.lastVersion, head.version, None, Some(base))
       // A rollback can leave a newer commit than the restored catalog. It permits
       // the original read, never a rebind or a maintenance-only publication.
       def rolledBack: Boolean =
         DeltaCommitClassifier.unchangedSuffixStart(log, meta.lastVersion, head.version).exists { restored =>
-          restored > meta.lastVersion && maintainedFrom(restored)
+          restored > meta.lastVersion && DeltaInputRefresh.provesMaintenance(log, restored, head)
         }
       require(
-        base.version == meta.lastVersion && base.metadata == head.metadata && base.protocol == head.protocol &&
-          (maintained || (projection && rolledBack)),
+        base.version == meta.lastVersion && DeltaInputRefresh.compatibleTarget(base, head) &&
+          (maintained || (allowOriginalPin && rolledBack)),
         s"Unproven target maintenance for $name from ${meta.lastVersion} to ${head.version}"
       )
       val owner     = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
@@ -1160,13 +1159,13 @@ private[commands] object MvStateLag {
   // output proof must start at the actual verified head, not that older pin.
   final class ProjectionTarget(spark: SparkSession, name: TableIdentifier, meta: MvMetadata) {
     private val head     = DeltaTableVersion.requireSnapshot(spark, meta.location)
-    val readVersion      = checkedVersion(spark, name, meta, head, projection = true).getOrElse(meta.lastVersion)
+    val readVersion      = checkedVersion(spark, name, meta, head, allowOriginalPin = true).getOrElse(meta.lastVersion)
     private var verified = head
 
     private def prove(expected: Option[String]): Snapshot = {
       val after = head.deltaLog.update()
       require(
-        after.metadata == head.metadata && after.protocol == head.protocol &&
+        DeltaInputRefresh.compatibleTarget(verified, after) &&
           DeltaInputRefresh
             .provesTargetInterval(head.deltaLog, verified.version, after.version, expected, Some(verified)),
         s"Unproven projection output for $name from ${verified.version} to ${after.version}"
@@ -7118,7 +7117,12 @@ case class RefreshMaterializedViewCommand(
         )
       }
       CommandConcurrencyInjection.maybePauseAfterRefreshCollect()
-      if (collectedChangeBatches.nonEmpty) CdfCreateSnapshots.verifyCollected(spark, inputCut)
+      if (collectedChangeBatches.nonEmpty) {
+        CdfCreateSnapshots.verifyCollected(spark, inputCut)
+        // The lag classifier alone cannot exclude a schema or feed change.
+        if (stateLag.isEmpty && !forcedFull && !initializingPolicy)
+          MvStateLag.verifyBeforeApply(spark, name, meta)
+      }
 
       // A tracked source that is now a different physical Delta table (dropped and recreated) has no
       // change rows relative to the view's rows, and its restarted versions can sit at or below the

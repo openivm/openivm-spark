@@ -36,8 +36,13 @@ the capability and clients must retain their normal fallback.
 When an incremental refresh has no pending deltas, the catalog and new
 `mv_version` evidence can still advance past target-only maintenance. The
 same Delta table must have a continuous log of row-preserving `OPTIMIZE`
-commits or file-free `VACUUM START` / `VACUUM END` entries, with unchanged
-metadata and protocol. This consumes no new input and does not advance the
+or `REORG ... APPLY (PURGE)` rewrites (`dataChange=false`), file-free
+`VACUUM START` / `VACUUM END` entries, or file-free `SET` / `UNSET
+TBLPROPERTIES` commits. Ordinary labels, retention, checkpoint interval,
+statistics, auto-optimization settings and the writer-only `allowColumnDefaults`
+feature are permitted. Each commit must preserve schema, partitioning, column
+mapping, change feed, reader features and OpenIVM bindings, even when a later
+commit reverses the change. This consumes no new input and does not advance the
 evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
@@ -51,7 +56,7 @@ without a stored target ID also keeps its original pin and needs those files
 to remain readable. Neither case authorizes a maintenance rebind.
 
 For these projection writes, each target statement must prove its own Delta
-transaction. On a row-tracked target, each write and row-preserving `OPTIMIZE`
+transaction. On a row-tracked target, each write and row-preserving rewrite
 must advance the `delta.rowTracking` high-water mark by exactly the number
 of physical rows allocated new IDs in that commit. The next commit starts
 from that verified mark. Only row-preserving maintenance may separate the verified writes
@@ -115,7 +120,7 @@ absent partitions too, even if the session uses dynamic partition overwrite.
 When Delta automatically compacts an MV after its write, `mv_version`
 includes the compaction. Both normal completion and interrupted publication
 require a contiguous target log with exactly one transaction for the staged
-refresh. Only row-preserving `OPTIMIZE` commits and `VACUUM` log entries
+refresh. Only row-preserving `OPTIMIZE` or `REORG ... APPLY (PURGE)` commits and `VACUUM` log entries
 without file actions can accompany it. A missing or duplicate transaction,
 another logical write, or a metadata or protocol change fails the refresh
 without advancing the input cursors.

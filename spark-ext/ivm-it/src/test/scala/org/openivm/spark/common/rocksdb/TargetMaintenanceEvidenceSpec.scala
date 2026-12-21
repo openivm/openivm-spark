@@ -151,14 +151,12 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
 
     CdfWatermarkCatalog.put(spark, mv, source, 1L)
     val before = meta
-    val failure = intercept[IllegalArgumentException] {
-      CommandConcurrencyInjection.withAfterRefreshCollect {
-        spark.sql(s"ALTER TABLE delta.`${before.location}` SET TBLPROPERTIES ('test.marker'='1')").collect()
-      }(guarded(mv, "no_pending_deltas"))
-    }
-    failure.getMessage should include("Unproven target maintenance")
-    cursor shouldBe Some(1L)
-    meta shouldBe before
+    CommandConcurrencyInjection.withAfterRefreshCollect {
+      spark.sql(s"ALTER TABLE delta.`${before.location}` SET TBLPROPERTIES ('test.marker'='1')").collect()
+    }(guarded(mv, "no_pending_deltas"))
+    cursor shouldBe Some(2L)
+    meta shouldBe before.copy(lastVersion = mvDataVersion(mv))
+    assertMvCorrect(mv, query)
   }
 
   it("rejects a same-version replacement of a quiet peer before repairing a lagging cursor") {
@@ -210,7 +208,10 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
       val prior    = RefreshEvidence.createRefreshId(spark, mv)
       val previous = RefreshEvidence.evidence(spark, mv, prior)
       val before   = meta
-      val end      = maintain(mv, compact = true, zOrder = "ZORDER BY (id)")
+      val target   = s"delta.`${before.location}`"
+      spark.sql(s"ALTER TABLE $target SET TBLPROPERTIES ('test.marker'='1')").collect()
+      spark.sql(s"ALTER TABLE $target SET TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported')").collect()
+      val end = maintain(mv, compact = true, zOrder = "ZORDER BY (id)")
       restoreProjection(net)
       meta shouldBe before
       sql(s"UPDATE $src SET tag='b2' WHERE seq=2")
@@ -331,7 +332,7 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
     assertMvCorrect(mv, query)
   }
 
-  it("rejects foreign rows and transient property changes after the initial lag check") {
+  it("rejects foreign rows and transient feed changes after the initial lag check") {
     def reject(mv: String, pending: Boolean)(interfere: String => Unit): Unit = {
       create(mv, "SELECT k FROM tme_race_src")
       def meta     = MvCatalog.lookup(spark, TableIdentifier(mv)).get
@@ -358,8 +359,8 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
     Seq(false, true).foreach { pending =>
       reject(s"tme_race_write_$pending", pending)(t => spark.sql(s"INSERT INTO $t VALUES (2)").collect())
       reject(s"tme_race_meta_$pending", pending) { t =>
-        spark.sql(s"ALTER TABLE $t SET TBLPROPERTIES ('test.marker'='1')").collect()
-        spark.sql(s"ALTER TABLE $t UNSET TBLPROPERTIES ('test.marker')").collect()
+        spark.sql(s"ALTER TABLE $t SET TBLPROPERTIES ('delta.enableChangeDataFeed'='false')").collect()
+        spark.sql(s"ALTER TABLE $t SET TBLPROPERTIES ('delta.enableChangeDataFeed'='true')").collect()
       }
     }
   }

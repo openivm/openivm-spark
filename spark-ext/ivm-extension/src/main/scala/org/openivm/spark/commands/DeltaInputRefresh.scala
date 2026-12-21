@@ -12,6 +12,8 @@ import org.apache.spark.sql.delta.actions.{
   AddFile,
   CommitInfo,
   DomainMetadata,
+  Metadata,
+  Protocol,
   RemoveFile,
   SetTransaction
 }
@@ -69,18 +71,59 @@ private[commands] object DeltaInputRefresh {
     if (valid && domains == expected) Some(high) else None
   }
 
+  private val maintenanceProperties = Set(
+    "delta.deletedfileretentionduration",
+    "delta.logretentionduration",
+    "delta.checkpointinterval",
+    "delta.dataskippingnumindexedcols",
+    "delta.dataskippingstatscolumns",
+    "delta.autooptimize.autocompact",
+    "delta.autooptimize.optimizewrite"
+  )
+
+  private def targetContract(metadata: Metadata): Metadata =
+    metadata.copy(configuration = metadata.configuration.filter { case (key, _) =>
+      val k = key.toLowerCase(java.util.Locale.ROOT)
+      (k.startsWith("delta.") && !maintenanceProperties(k)) || k.startsWith("_ivm_") ||
+      k.startsWith("openivm.") || k.startsWith("spark.") || k == MaterializedViewLifecycle.QueryHashKey
+    })
+
+  // Writer-only DEFAULT support does not change existing rows. Never infer safety
+  // from an unchanged reader version alone (e.g. row tracking also affects writes).
+  private def compatibleProtocol(before: Protocol, after: Protocol): Boolean = {
+    val oldFeatures = before.writerFeatures.getOrElse(Set.empty[String])
+    val newFeatures = after.writerFeatures.getOrElse(Set.empty[String])
+    before.minReaderVersion == after.minReaderVersion && before.readerFeatures == after.readerFeatures &&
+    before.minWriterVersion == after.minWriterVersion && oldFeatures.subsetOf(newFeatures) &&
+    (newFeatures -- oldFeatures).subsetOf(Set("allowColumnDefaults"))
+  }
+
+  def compatibleTarget(before: Snapshot, after: Snapshot): Boolean =
+    targetContract(before.metadata) == targetContract(after.metadata) && compatibleProtocol(
+      before.protocol,
+      after.protocol
+    )
+
+  def provesMaintenance(log: DeltaLog, start: Long, head: Snapshot): Boolean = {
+    if (start < 0L || start > head.version) return false
+    if (head.version == start) return true
+    val base = log.getSnapshotAt(start)
+    compatibleTarget(base, head) && provesTargetInterval(log, start, head.version, None, Some(base))
+  }
+
   // Auto-compaction can commit before the writer returns. Prove the whole interval, not just its last commit.
+  // Without a snapshot anchor (notably interrupted transactions), no property changes are credited.
   def provesTargetInterval(
       log: DeltaLog,
       start: Long,
       end: Long,
       expected: Option[String],
-      projectionStart: Option[Snapshot] = None
+      baseline: Option[Snapshot] = None
   ): Boolean = {
-    if (start < 0L || end < start || projectionStart.exists(_.version != start)) return false
+    if (start < 0L || end < start || baseline.exists(_.version != start)) return false
     if (start == end) return expected.isEmpty
     // OPTIMIZE preserves logical IDs but allocates fresh base IDs for its output files.
-    var highWaterMark = projectionStart.filter(s => RowId.isSupported(s.protocol)).map { snapshot =>
+    var highWaterMark = baseline.filter(s => RowId.isSupported(s.protocol)).map { snapshot =>
       RowId.RowTrackingMetadataDomain
         .fromSnapshot(snapshot)
         .map(_.rowIdHighWaterMark)
@@ -89,6 +132,7 @@ private[commands] object DeltaInputRefresh {
     val commits   = log.getChanges(start + 1L, failOnDataLoss = true)
     var cursor    = start
     var remaining = expected
+    var protocol  = baseline.map(_.protocol)
     while (cursor < end) {
       if (!commits.hasNext) return false
       val (version, entries) = commits.next()
@@ -96,7 +140,18 @@ private[commands] object DeltaInputRefresh {
       val actions    = entries.toVector
       val operations = actions.collect { case info: CommitInfo => info.operation }
       val valid = operations match {
-        case Vector("OPTIMIZE") =>
+        case Vector("SET TBLPROPERTIES" | "UNSET TBLPROPERTIES") =>
+          val metadata = actions.collect { case m: Metadata => m }
+          val upgrades = actions.collect { case p: Protocol => p }
+          val compatible = baseline.exists { base =>
+            actions.size == 1 + metadata.size + upgrades.size && actions.size > 1 &&
+            metadata.size <= 1 && metadata.forall(m => targetContract(m) == targetContract(base.metadata)) &&
+            upgrades.size <= 1 && upgrades.forall(p => protocol.exists(compatibleProtocol(_, p)))
+          }
+          protocol = upgrades.headOption.orElse(protocol)
+          compatible
+        case Vector("REORG") if !DeltaCommitClassifier.isPurge(actions) => false
+        case Vector("OPTIMIZE" | "REORG") =>
           actions.forall {
             case _: CommitInfo     => true
             case file: AddFile     => !file.dataChange
@@ -367,7 +422,7 @@ private[commands] object DeltaInputRefresh {
       }
     } else {
       require(
-        provesTargetInterval(target, meta.lastVersion, base, None),
+        provesMaintenance(target, meta.lastVersion, snapshot),
         "Delta subscription target advanced during refresh"
       )
     }

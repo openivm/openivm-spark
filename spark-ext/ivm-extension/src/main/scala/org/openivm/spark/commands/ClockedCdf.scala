@@ -308,16 +308,10 @@ private[commands] object ClockedCdf {
       val target    = DeltaTableVersion.deltaLogOption(spark, meta.location).get
       val head      = target.update()
       require(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id))
-      if (head.version != meta.lastVersion)
-        require(
-          CdfCreateSnapshots.verifyChanges(
-            target,
-            head.metadata.id,
-            meta.lastVersion,
-            head.version,
-            allowMaintenance = true
-          ) == head.version
-        )
+      require(
+        DeltaInputRefresh.provesMaintenance(target, meta.lastVersion, head),
+        "Unproven clocked target maintenance"
+      )
       val current = meta.copy(lastVersion = head.version)
       require(
         head.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq == plan.frozen.output.map(a =>
