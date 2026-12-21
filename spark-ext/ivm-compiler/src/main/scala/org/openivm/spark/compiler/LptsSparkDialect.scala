@@ -213,14 +213,15 @@ object LptsSparkDialect {
     *     sees the exact string-literal content Spark's parser will receive.
     */
   def translate(sql: String): String = {
-    val offsets = preserveDelimitedNames(sql) { input =>
-      val qualified   = SparkFunctionShimSql.rewriteQualifiedSystemIntervals(stripMaterializedCteHints(input))
-      val predicates  = rewriteWhereBooleanColumn(qualified)
-      val unqualified = stripNativeBuiltinQualification(predicates)
-      val counts      = SparkFunctionShimSql.restoreCountIf(unqualified)
-      val castTypes   = rewriteQuotedCastTypes(SparkFunctionShimSql.restorePositionalExtrema(counts))
-      val windows     = SparkFunctionShimSql.rewriteOffsetWindowFrames(castTypes)
-      val operators   = rewriteNowTimestamp(rewriteLikeOperators(windows))
+    // Resolve system.main calls before masking names: both qualification passes
+    // would otherwise unquote a placeholder as if it were a builtin.
+    val qualified   = SparkFunctionShimSql.rewriteQualifiedSystemIntervals(stripMaterializedCteHints(sql))
+    val unqualified = stripNativeBuiltinQualification(qualified)
+    val offsets = preserveDelimitedNames(unqualified) { input =>
+      val counts    = SparkFunctionShimSql.restoreCountIf(rewriteWhereBooleanColumn(input))
+      val castTypes = rewriteQuotedCastTypes(SparkFunctionShimSql.restorePositionalExtrema(counts))
+      val windows   = SparkFunctionShimSql.rewriteOffsetWindowFrames(castTypes)
+      val operators = rewriteNowTimestamp(rewriteLikeOperators(windows))
       SparkFunctionShimSql.restoreRowsFrameLiterals(SparkFunctionShimSql.restoreWindowOffsetLiterals(operators))
     }
     // Struct restoration reads the decoded names to construct Spark field-name literals.
@@ -377,7 +378,7 @@ object LptsSparkDialect {
     }
 
   private val NativeBuiltinQualifier =
-    """(?i)(?:`system`|"system"|system)\s*\.\s*(?:`main`|"main"|main)\s*\.\s*(`[a-z_][a-z0-9_$]*`|"[a-z_][a-z0-9_$]*"|[a-z_][a-z0-9_$]*)(?=\s*\()""".r.pattern
+    """(?i)(?:`system`|"system"|system)\s*\.\s*(?:`main`|"main"|main)\s*\.\s*(`-`|"-"|`[a-z_][a-z0-9_$]*`|"[a-z_][a-z0-9_$]*"|[a-z_][a-z0-9_$]*)(?=\s*\()""".r.pattern
 
   /** DuckDB 2 qualifies bound builtins with its private system catalog. */
   private[compiler] def stripNativeBuiltinQualification(sql: String): String =
@@ -391,7 +392,11 @@ object LptsSparkDialect {
           case '`' | '"' => token.substring(1, token.length - 1)
           case _         => token
         }
-        Some(matcher.end() -> name)
+        val replacement =
+          if (name != "-") name
+          else if (SparkFunctionShimSql.hasSingleArgument(sql, matcher.end())) "negative"
+          else matcher.group()
+        Some(matcher.end() -> replacement)
       } else if (sql.charAt(index) == '`') {
         val end = SparkFunctionShimSql.consumeBacktickQuoted(sql, index)
         Some(end -> sql.substring(index, end))
