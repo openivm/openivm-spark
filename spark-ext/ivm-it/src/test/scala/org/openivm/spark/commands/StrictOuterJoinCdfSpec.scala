@@ -1,5 +1,10 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.OpenIvmCostCountBus
+import org.apache.spark.sql.catalyst.plans.LeftOuter
+import org.apache.spark.sql.catalyst.plans.logical.{Deduplicate, Distinct, Join}
+import org.apache.spark.sql.execution.QueryExecution
+import org.apache.spark.sql.util.QueryExecutionListener
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
@@ -94,7 +99,26 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     }
 
     sql("INSERT INTO sjo_labels VALUES ('x','2024-01-01','late')")
-    check(2, 2)
+    // The label domain depends only on the fact tuple, not the fan-out of tags and codes.
+    val ownerJoins = scala.collection.mutable.ArrayBuffer.empty[Int]
+    val listener = new QueryExecutionListener {
+      override def onSuccess(name: String, qe: QueryExecution, durationNs: Long): Unit =
+        if (
+          name == "left_join_domain" && qe.analyzed.exists {
+            case _: Distinct | _: Deduplicate => true
+            case _                            => false
+          }
+        )
+          ownerJoins += qe.analyzed.collect { case j: Join if j.joinType == LeftOuter => j }.size
+      override def onFailure(name: String, qe: QueryExecution, error: Exception): Unit = ()
+    }
+    OpenIvmCostCountBus.drain(spark.sparkContext)
+    spark.listenerManager.register(listener)
+    try {
+      check(2, 2)
+      OpenIvmCostCountBus.drain(spark.sparkContext)
+      ownerJoins.toList shouldBe List(0)
+    } finally spark.listenerManager.unregister(listener)
     sql("INSERT INTO sjo_labels VALUES ('x','2024-01-01','late'),(NULL,'2024-01-01','ignored')")
     check(2, 4)
     sql("DELETE FROM sjo_labels WHERE v='late'")
@@ -117,6 +141,24 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
     assertMvCorrect(view, body)
     changesAfter(view, prior).select("_change_type").collect().toSeq.map(_.getString(0)) shouldBe Seq("insert")
+  }
+
+  it("retains the domain proof for a constant-projected lookup even when the last lookup has no owner") {
+    val view = "sjo_constant"
+    sql("CREATE TABLE sjo_constant_facts (id INT) USING DELTA")
+    sql("CREATE TABLE sjo_constant_codes (v INT) USING DELTA")
+    sql("CREATE TABLE sjo_constant_labels (id INT, label INT) USING DELTA")
+    sql("INSERT INTO sjo_constant_facts VALUES (1),(2)")
+    sql("INSERT INTO sjo_constant_codes VALUES (3)")
+    val body = """SELECT f.id, a.v, b.label FROM sjo_constant_facts f
+                 |LEFT JOIN (SELECT 1 AS k, v FROM sjo_constant_codes) a ON f.id=a.k
+                 |LEFT JOIN sjo_constant_labels b ON f.id=b.id""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    sql("INSERT INTO sjo_constant_labels VALUES (7,3)")
+    def state  = (mvDataVersion(view), metadata(view).changeWatermarks)
+    val before = state
+    intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("Unsafe window key")
+    state shouldBe before
   }
 
   it("finds owners through both missing and null-valued assignments without selecting unrelated keys") {

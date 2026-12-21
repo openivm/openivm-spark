@@ -307,7 +307,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before: CdfCreateSnapshots.Captured,
       feeds: Map[String, DataFrame],
       refreshType: Int,
-      rawChanges: Set[String] = Set.empty
+      rawChanges: Set[String] = Set.empty,
+      strictLookup: Boolean = false
   ) {
     val kind: String         = WindowPartitionKeys.kind(refreshType)
     private val groupedInput = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
@@ -628,6 +629,48 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       replay(child, Domain(by, share(project(matches, by))), old)
     }
 
+    // Only the reverse probe consumes owner existence. Skipping a LEFT suffix
+    // must not skip an expression that can fail, even on an unmatched row.
+    private def safeOwnerInput(node: LogicalPlan): Boolean =
+      sources.containsKey(node) || (node match {
+        case _: Project | _: Filter | _: SubqueryAlias | Join(_, _, LeftOuter | Inner, _, _) =>
+          node.expressions.forall {
+            case a: Alias => safeProbe(a.child)
+            case e        => safeProbe(e)
+          } && node.children.forall(safeOwnerInput)
+        case _ => false
+      })
+
+    // A derived lookup can invalidate its own domain while replaying (e.g.
+    // a projected constant join key). Keep those proofs on the original path.
+    private def directLookup(node: LogicalPlan): Boolean =
+      sources.containsKey(node) || (node match {
+        case a: SubqueryAlias => directLookup(a.child)
+        case p: Project =>
+          p.outputSet.size == p.output.size && p.projectList.forall {
+            case _: Attribute | Alias(_: Attribute, _) => true
+            case _                                     => false
+          } && directLookup(p.child)
+        case _ => false
+      })
+
+    private def preservedOwners(node: LogicalPlan, d: Domain, terms: Terms): Option[LogicalPlan] = {
+      def skip(n: LogicalPlan, probe: Terms, owners: Terms): Option[LogicalPlan] = n match {
+        case a: SubqueryAlias => skip(a.child, probe, owners)
+        case p: Project if !sources.containsKey(p) && p.outputSet.size == p.output.size =>
+          def bind(e: Expression) = through(e, p.output, p.projectList)
+          skip(p.child, probe.map(bind), owners.map(bind))
+        case Join(left, right, LeftOuter, _, _)
+            if directLookup(right) && (owners ++ probe).forall(_.references.subsetOf(left.outputSet)) &&
+              owners.exists(_.references.nonEmpty) && probe.exists(_.references.nonEmpty) =>
+          Some(lookupOwners(left, d.copy(terms = probe), owners))
+        case _ => None
+      }
+      if (strictLookup && rowLocalPrefix(root) && (terms ++ d.terms).forall(safeProbe) && safeOwnerInput(node))
+        skip(node, d.terms, terms)
+      else None
+    }
+
     // A replay of rn=1 need not pick the stored winner. Match lookup IDs
     // before ranking when the requested owners are partition-local.
     private def lookupOwners(node: LogicalPlan, d: Domain, terms: Terms): LogicalPlan = {
@@ -637,7 +680,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else replay(node, d, old = false, allowPeers = true)
         project(input, terms)
       }
-      if (!node.exists(_.isInstanceOf[Window])) exact
+      if (!node.exists(_.isInstanceOf[Window])) preservedOwners(node, d, terms).getOrElse(exact)
       else
         node match {
           case p: Project =>
@@ -1669,7 +1712,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       before,
       signed.map { case (name, (rows, _)) => name -> rows },
       meta.refreshType,
-      rawChanges = signed.collect { case (name, (_, true)) => name }.toSet
+      rawChanges = signed.collect { case (name, (_, true)) => name }.toSet,
+      strictLookup = meta.refreshType == RefreshTypeCode.SimpleProjection &&
+        meta.refreshPolicy == RefreshPolicy.IncrementalStrict
     )
     publish(planner, meta, target, ordinal, profile)(replace)
   }
