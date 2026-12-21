@@ -127,7 +127,8 @@ private[commands] object NetProjection {
       target: String,
       path: String,
       version: Long,
-      projectedSnapshot: => Option[DataFrame] = None
+      projectedSnapshot: => Option[DataFrame] = None,
+      output: Option[MvStateLag.ProjectionTarget] = None
   )(
       bounded: (DataFrame, Long) => Option[String]
   ): Unit = {
@@ -137,10 +138,11 @@ private[commands] object NetProjection {
     try {
       val stats = net.agg(min(weight), max(weight), count(lit(1))).head()
       if (stats.isNullAt(0)) return
-      val positive = net.filter(weight > 0)
-      val inserts  = if (stats.getDecimal(1).longValueExact() > 1) expand(positive) else positive.drop(SignColumn)
+      def commit(dml: => Unit): Unit = output.fold(dml)(_.write(dml))
+      val positive                   = net.filter(weight > 0)
+      val inserts = if (stats.getDecimal(1).longValueExact() > 1) expand(positive) else positive.drop(SignColumn)
       if (stats.getDecimal(0).longValueExact() >= 0)
-        inserts.write.format("delta").mode("append").save(path)
+        commit { inserts.write.format("delta").mode("append").save(path) }
       else {
         lazy val old = spark.read.format("delta").option("versionAsOf", version).load(path)
         def affected(keys: DataFrame): DataFrame = {
@@ -153,26 +155,27 @@ private[commands] object NetProjection {
             // A locked parent already stores the new bag. Restrict its
             // projection to the very same buckets as the overwrite, including
             // collisions. This avoids regrouping the old target plus the net.
-            projectedSnapshot
-              .fold(replacement(old.where(filter), net))(_.where(filter))
-              .write
-              .format("delta")
-              .mode("overwrite")
-              .option("replaceWhere", filter)
-              .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
-              .save(path)
+            val next = projectedSnapshot.fold(replacement(old.where(filter), net))(_.where(filter))
+            commit {
+              next.write
+                .format("delta")
+                .mode("overwrite")
+                .option("replaceWhere", filter)
+                .option("userMetadata", DeltaCommitClassifier.WindowCdfCommit)
+                .save(path)
+            }
           case None if old.schema.fields.exists(f => !CdfNetChangeGrouping.lossless(f.dataType)) =>
             // A SQL match can include both signs of zero. Replace every row in
             // the affected SQL groups, with multiplicities computed by bits.
             val keys    = net.drop(SignColumn).distinct()
             val current = affected(keys)
-            WindowActiveKeys.replaceKeys(target, keys, replacement(current, net))
+            commit { WindowActiveKeys.replaceKeys(target, keys, replacement(current, net)) }
           case None =>
             // Wide change sets stay relational.
             val neg       = net.filter(weight < 0).withColumn(SignColumn, -weight)
             val keys      = neg.drop(SignColumn)
             val survivors = affected(keys).exceptAll(expand(neg))
-            WindowActiveKeys.replaceKeys(target, keys, survivors.union(inserts))
+            commit { WindowActiveKeys.replaceKeys(target, keys, survivors.union(inserts)) }
         }
       }
     } finally net.unpersist()

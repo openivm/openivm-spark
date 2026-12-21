@@ -3551,8 +3551,8 @@ object SparkRefreshRewriter {
     * If `mvVersionBeforeRefresh` is `None`, falls back to reading the
     * post-DELETE MV state (which yields `_cur = 0` for every retracted
     * group, so the bag-replenish becomes a no-op — i.e. the pre-fix
-    * over-delete behaviour). All in-tree callers pass `Some(meta.lastVersion)`
-    * from [[org.openivm.spark.commands.MaterializedViewCommands]].
+    * over-delete behaviour). REFRESH supplies the recorded version or a
+    * proven row-equivalent snapshot after target maintenance.
     */
   private def rewriteSimpleProjectionDataInsert(
       stmt: String,
