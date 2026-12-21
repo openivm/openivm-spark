@@ -171,14 +171,21 @@ class TargetMaintenanceEvidenceSpec extends IvmParitySpecBase("target-maintenanc
     val before = meta
     val source = before.sourceTables.find(_.endsWith(".tme_events")).get
     CdfWatermarkCatalog.put(spark, mv, source, 0L)
+    def cursors = CdfWatermarkCatalog.getAll(spark, mv, before.sourceTables)
+    val saved   = cursors
+    val version = mvDataVersion(mv)
+    val rows    = spark.read.format("delta").load(before.location).collect().toSeq
     val failure = intercept[IllegalArgumentException] {
       CommandConcurrencyInjection.withBeforeRefreshFinalize {
         sql("DROP TABLE tme_items")
         sql("CREATE TABLE tme_items USING DELTA AS SELECT 1 AS id, 'new' AS label")
       }(guarded(mv, "no_pending_deltas"))
     }
-    failure.getMessage should include("Cannot verify the committed CDF source default.tme_items")
+    failure.getMessage should include("CDF input 'default.tme_items' changed physical identity after collection")
     CdfWatermarkCatalog.get(spark, mv, source) shouldBe Some(0L)
+    cursors shouldBe saved
+    mvDataVersion(mv) shouldBe version
+    spark.read.format("delta").load(before.location).collect().toSeq should contain theSameElementsAs rows
     meta shouldBe before
   }
 
