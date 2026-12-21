@@ -221,6 +221,8 @@ private[spark] object CdfCreateSnapshots {
     }
   }
 
+  private[commands] final class UnverifiedHistory(reason: String) extends IllegalArgumentException(reason)
+
   final case class ProjectedLayout(version: Long, columns: Seq[String])
 
   // CDF can resolve its columns against a later schema. Endpoint schemas
@@ -236,8 +238,10 @@ private[spark] object CdfCreateSnapshots {
       layout: Option[ProjectedLayout] = None
   ): Long = {
     import org.apache.spark.sql.delta.actions.{Action, Metadata, Protocol}
+    def verify(condition: Boolean, reason: => String): Unit =
+      if (!condition) throw new UnverifiedHistory(reason)
     val base = log.getSnapshotAt(start)
-    require(base.version == start && base.metadata.id == id && start <= end)
+    verify(base.version == start && base.metadata.id == id && start <= end, s"Invalid Delta baseline at version $start")
     // Only the latest switch is recorded. Earlier layout overwrites in the
     // registered public diff must preserve every binding and all non-schema metadata.
     def projectedChange(v: Long, next: Metadata, actions: Seq[Action]): Boolean = layout.exists { change =>
@@ -255,10 +259,11 @@ private[spark] object CdfCreateSnapshots {
     if (end > start) {
       val commits = log.getChanges(start + 1L, failOnDataLoss = true).takeWhile(_._1 <= end)
       for (v <- start + 1L to end) {
+        verify(commits.hasNext, s"Missing Delta version $v")
         val (observed, actions) = commits.next()
-        require(observed == v, s"Expected Delta version $v, found $observed")
+        verify(observed == v, s"Expected Delta version $v, found $observed")
         val maintenance = allowMaintenance && DeltaSourceChanges.preservesSnapshot(base.metadata, actions)
-        require(
+        verify(
           maintenance || !actions.exists {
             case m: Metadata => !projectedChange(v, m, actions)
             case _: Protocol => true

@@ -35,7 +35,7 @@ private[commands] object DeltaInputRefresh {
   private def transaction(intent: String): String = "openivm.inputs." + RewriteLineage.sha256Utf8(intent)
 
   // Auto-compaction can commit before the writer returns. Prove the whole interval, not just its last commit.
-  private def provesTargetInterval(log: DeltaLog, start: Long, end: Long, expected: Option[String]): Boolean = {
+  def provesTargetInterval(log: DeltaLog, start: Long, end: Long, expected: Option[String]): Boolean = {
     if (start < 0L || end < start) return false
     if (start == end) return expected.isEmpty
     val commits   = log.getChanges(start + 1L, failOnDataLoss = true)

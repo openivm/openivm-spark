@@ -31,6 +31,63 @@ and fails before writing otherwise. When a state-sync URI is configured, a
 refreshes do not imply remote publication has completed. Older JARs do not advertise
 the capability and clients must retain their normal fallback.
 
+When an incremental refresh has no pending deltas, the catalog and new
+`mv_version` evidence can still advance past target-only maintenance. The
+same Delta table must have a continuous log of row-preserving `OPTIMIZE`
+commits or file-free `VACUUM START` / `VACUUM END` entries, with unchanged
+metadata and protocol. This consumes no new input and does not advance the
+evaluation clock. Only after source and target verification can a lagging
+secondary cursor catch up to an already committed input version. Older
+receipts keep their original versions and require those files.
+
+An ahead cursor alone cannot certify a newer input version. A quiet
+promotion must prove that the intervening source history preserved the
+rows. After a batch commits, repairing a lagging cursor on another input
+is optional. If the history of a quiet input cannot be verified, the
+refresh keeps its success receipt and leaves the lagging cursor alone.
+A later append with the same schema stays pending. A schema change after
+the bounded feed or an ordinary view substituted over the same Delta log
+cannot prove the earlier input version. This also applies when a stored
+view can no longer resolve its columns, even if no cursor is ahead.
+A replaced peer does not inherit the old input's cursor. A quiet public MV
+input must still be the projection CREATE generates for its locked upstream:
+the stored catalog row, its public output names and its analyzed query fix the
+columns, and each one copies a backing column or casts it once, directly, to
+its public type. The locked upstream row is read by its stored key, not through
+the live view, and it is bound to the peer by its recorded backing Delta path
+and table ID before any name: a peer whose stored key has no database, or that
+is read under another database, is still the same peer, a table over the same
+backing log is refused, and an ambiguous binding is unproved. A peer whose
+backing log no longer matches is found by name only, and is then refused. The
+query is analyzed where CREATE analyzed it: in the database that owns the MV
+or, for an unqualified source CREATE read from the caller's current database,
+in a database of one of its stored sources. An analysis counts only when it
+binds exactly the stored source tables and reproduces the source schema
+fingerprint stored at CREATE,
+and the caller's temporary views are set aside, so a same-named table or view
+cannot stand in for the source. When no namespace binds them, when the stored
+public name cannot be tied to the view's database, or when namespaces that
+bind give different public outputs, the peer is unproved and the refresh
+returns its ordinary no-op. Nested nullability, which Delta does not
+keep, is not compared. Public names
+follow the session resolver, so a case-only difference is refused when
+`spark.sql.caseSensitive` is `true`. The view must read the whole backing table
+at its latest version, so a time-travel, partition-restricted or partial scan
+is refused. A body that
+pins another input has no earlier lookup to compare with, so this proof alone
+admits the peer. A filter, computed column, extra type conversion, renamed or
+missing column, unmarked view, or table over the same backing log is refused
+before any advancement, including one that existed before the refresh began.
+A view that Spark can no longer analyze is refused the same way, never raised
+after the success receipt. The catalog row cannot prove the HAVING or Top-K
+view of an upstream whose policy was switched. A refresh with such a peer
+returns its ordinary no-op and credits no target maintenance and repairs no
+cursor, so the earlier version stays until the peer is read again.
+Ordinary
+`REFRESH` can retain its existing version without repairing cursors when
+legacy identity records are absent or a clocked no-op verified a benign
+target property update. Guarded refresh still requires the physical ID.
+
 For a scoped `INCREMENTAL STRICT` CDF window refresh, `incremental_executed`
 with reason `window_partition_keys` means the engine applied affected input
 domains below the windows. The `window_execution_scope` profile step reports
