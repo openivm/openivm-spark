@@ -522,6 +522,14 @@ MIN/MAX grouped aggregates use the `AGGREGATE_GROUP` affected-groups path
 AGGREGATE_GROUP or SIMPLE_PROJECTION path (`JoinsSpec`). MV-over-MV chains are
 supported at depth ≤ 2 (`ChainedSpec`); depth > 2 is out of scope.
 
+A bounded window replacement binds each affected partition key as an exact
+value: text as its UTF-8 bytes, a timestamp as microseconds and a date as
+epoch days. String escaping, the session time zone and the JVM time zone
+cannot change which partition it replaces. A `FLOAT` or `DOUBLE` key is typed
+exactly, and a zero key is matched as the range from `-0.0` to `0.0`: Spark
+puts both zeros in one partition, but a Parquet dictionary filter on an
+equality treats them as different values and would skip rows holding `-0.0`.
+
 ## Opt-in running-window refresh
 
 Set `spark.openivm.refresh.windowRunningIncremental.enabled=true` before starting

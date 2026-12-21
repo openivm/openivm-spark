@@ -14240,8 +14240,7 @@ case class RefreshMaterializedViewCommand(
           val value =
             if (f.dataType.isInstanceOf[org.apache.spark.sql.types.StringType])
               s"CAST(${quoteCol(f.name)} AS BINARY)"
-            else if (f.dataType == DateType) s"unix_date(${quoteCol(f.name)})"
-            else quoteCol(f.name)
+            else windowKeyTransport(quoteCol(f.name), f.dataType).getOrElse(quoteCol(f.name))
           s"CASE WHEN $withinBudget THEN $value END"
         }
     val limit = if (fields.isEmpty) 1 else WindowReplaceMaxLiteralKeys + 1
@@ -14260,8 +14259,7 @@ case class RefreshMaterializedViewCommand(
             // Keep valid UTF-8 bytes exact under either string-literal parser
             // setting; unsafe encodings abandon the entire static predicate.
             case bytes: Array[Byte] => SparkRefreshRewriter.stringTargetKeyLiteral(bytes).getOrElse(return None)
-            case value if field.dataType == DateType => s"date_from_unix_date($value)"
-            case value                               => literalSql(value).get
+            case value              => windowKeyLiteral(value, field.dataType).getOrElse(return None)
           }
         }
         .distinct
@@ -14558,7 +14556,31 @@ case class RefreshMaterializedViewCommand(
 
   private case class WindowSuffixSql(insertSql: String, viewDeltaCtasSql: String, insertFromViewDeltaSql: String)
 
-  private case class WindowReplaceKeySet(targetCol: String, literals: Seq[String], hasNull: Boolean)
+  /** `literals` are exact typed SQL values for one key column. Spark treats `-0.0` and `0.0`
+    * as one floating-point key, but Parquet dictionary filters treat them as two values and
+    * drop row groups that hold only `-0.0` from an equality. A zero key of type `zeroType`
+    * is therefore matched as the closed range from `-0.0` to `0.0`.
+    */
+  private case class WindowReplaceKeySet(
+      targetCol: String,
+      literals: Seq[String],
+      hasNull: Boolean,
+      floating: Boolean = false,
+      zeroType: Option[String] = None
+  ) {
+    def isEmpty: Boolean = literals.isEmpty && zeroType.isEmpty && !hasNull
+
+    def predicate: Option[String] = {
+      val arms = (if (literals.nonEmpty) Seq(s"$targetCol IN (${literals.mkString(", ")})") else Nil) ++
+        zeroType.map(t => s"($targetCol >= CAST('-0.0' AS $t) AND $targetCol <= CAST('0.0' AS $t))") ++
+        (if (hasNull) Seq(s"$targetCol IS NULL") else Nil)
+      arms match {
+        case Nil      => None
+        case Seq(one) => Some(one)
+        case many     => Some(many.mkString("(", " OR ", ")"))
+      }
+    }
+  }
 
   private sealed trait WindowSinglePassPlan
 
@@ -14794,7 +14816,10 @@ case class RefreshMaterializedViewCommand(
             )
             keys.persist()
             try
+              // A floating-point IN list would be pushed into the scan, where Parquet
+              // dictionaries separate -0.0 from 0.0. Leave those joins unpruned.
               collectWindowReplaceKeySet(keys, "openivm_nterm_key", RegularNtermMaxLiteralKeys)
+                .filterNot(_.floating)
                 .map(keySet => request -> keySet.literals)
             finally keys.unpersist()
           } catch {
@@ -14873,20 +14898,10 @@ case class RefreshMaterializedViewCommand(
       keySets: Seq[WindowReplaceKeySet],
       viewDeltaPath: String
   ): Option[WindowSinglePassPlan] = {
-    if (keySets.forall(keys => keys.literals.isEmpty && !keys.hasNull))
+    if (keySets.forall(_.isEmpty))
       return Some(WindowSinglePassNoAffectedPartitions)
 
-    val predicates = keySets.flatMap { keys =>
-      val inPred =
-        if (keys.literals.nonEmpty) Some(s"${keys.targetCol} IN (${keys.literals.mkString(", ")})")
-        else None
-      val nullPred = if (keys.hasNull) Some(s"${keys.targetCol} IS NULL") else None
-      (inPred ++ nullPred).toSeq match {
-        case Nil      => None
-        case Seq(one) => Some(one)
-        case many     => Some(many.mkString("(", " OR ", ")"))
-      }
-    }
+    val predicates = keySets.flatMap(_.predicate)
     if (predicates.isEmpty) return Some(WindowSinglePassNoAffectedPartitions)
 
     val predicate = predicates.mkString("(", " OR ", ")")
@@ -15252,17 +15267,19 @@ case class RefreshMaterializedViewCommand(
       maxLiteralKeys: Int = WindowReplaceMaxLiteralKeys
   ): Option[WindowReplaceKeySet] = {
     if (df.schema.fields.length != 1) return None
-    val integralKey = df.schema.fields.head.dataType match {
+    val field = df.schema.fields.head
+    val integralKey = field.dataType match {
       case org.apache.spark.sql.types.ByteType | org.apache.spark.sql.types.ShortType |
           org.apache.spark.sql.types.IntegerType | org.apache.spark.sql.types.LongType =>
         true
       case _ => false
     }
+    val keys = df.selectExpr(windowKeyTransport(quoteCol(field.name), field.dataType).getOrElse(return None))
     val rows =
       if (integralKey) {
         // Integral cells are bounded in size, so one capped action can prove
         // completeness without first scheduling a separate count/size job.
-        val bounded = df.limit(maxLiteralKeys + 1).collect()
+        val bounded = keys.limit(maxLiteralKeys + 1).collect()
         if (
           bounded.length > maxLiteralKeys ||
           bounded.iterator.filterNot(_.isNullAt(0)).map(_.get(0).toString.length.toLong).sum >
@@ -15272,7 +15289,7 @@ case class RefreshMaterializedViewCommand(
       } else {
         // Variable-width keys still need a source-side size guard before any
         // values reach the driver, including a single oversized string.
-        val sourceCol = quoteCol(df.schema.fields.head.name)
+        val sourceCol = quoteCol(field.name)
         val stats = df
           .selectExpr(
             "COUNT(*) AS openivm_key_count",
@@ -15283,19 +15300,26 @@ case class RefreshMaterializedViewCommand(
           stats.getAs[Long]("openivm_key_count") > maxLiteralKeys ||
           stats.getAs[Long]("openivm_key_bytes") > WindowReplaceMaxPredicateBytes
         ) return None
-        df.collect()
+        keys.collect()
       }
+    val floating = field.dataType == FloatType || field.dataType == DoubleType
     val literals = scala.collection.mutable.ArrayBuffer.empty[String]
     var hasNull  = false
+    var hasZero  = false
     rows.foreach { row =>
       if (row.isNullAt(0)) hasNull = true
+      else if (floating && row.get(0).asInstanceOf[Number].doubleValue() == 0.0d) hasZero = true
       else
-        literalSql(row.get(0)) match {
+        windowKeyLiteral(row.get(0), field.dataType) match {
           case Some(lit) => literals += lit
           case None      => return None
         }
     }
-    Some(WindowReplaceKeySet(targetCol, literals.distinct.toSeq, hasNull))
+    val distinct = literals.distinct.toSeq
+    if (distinct.iterator.map(_.length.toLong + 2L).sum > WindowReplaceMaxPredicateBytes) return None
+    Some(
+      WindowReplaceKeySet(targetCol, distinct, hasNull, floating, Some(field.dataType.sql).filter(_ => hasZero))
+    )
   }
 
   private def rawWindowAffectedKeySql(subquery: String): Option[String] = {
@@ -15391,21 +15415,37 @@ case class RefreshMaterializedViewCommand(
     -1
   }
 
-  private def literalSql(value: Any): Option[String] =
-    value match {
-      case s: String                 => Some("'" + s.replace("'", "''") + "'")
-      case d: java.sql.Date          => Some("DATE '" + d.toString + "'")
-      case t: java.sql.Timestamp     => Some("TIMESTAMP '" + t.toString.replace("'", "''") + "'")
-      case b: java.lang.Boolean      => Some(if (b.booleanValue()) "TRUE" else "FALSE")
-      case bd: java.math.BigDecimal  => Some(bd.toPlainString)
-      case bd: scala.math.BigDecimal => Some(bd.bigDecimal.toPlainString)
-      case n: java.lang.Byte         => Some(n.toString)
-      case n: java.lang.Short        => Some(n.toString)
-      case n: java.lang.Integer      => Some(n.toString)
-      case n: java.lang.Long         => Some(n.toString)
-      case n: java.lang.Float        => if (java.lang.Float.isFinite(n)) Some(n.toString) else None
-      case n: java.lang.Double       => if (java.lang.Double.isFinite(n)) Some(n.toString) else None
-      case _                         => None
+  /** A key representation that survives the driver round trip exactly: string bytes,
+    * timestamp microseconds and epoch days rather than JVM objects formatted in a zone.
+    */
+  private def windowKeyTransport(column: String, dataType: DataType): Option[String] =
+    dataType match {
+      case StringType    => Some(s"CAST($column AS BINARY)")
+      case TimestampType => Some(s"unix_micros($column)")
+      case DateType      => Some(s"unix_date($column)")
+      case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType | _: DecimalType =>
+        Some(column)
+      case _ => None
+    }
+
+  /** Typed SQL for a value collected through [[windowKeyTransport]]. Its meaning does not depend
+    * on string-literal escaping, the session time zone or the JVM default zone. A floating-point
+    * zero has no such literal (see [[WindowReplaceKeySet]]).
+    */
+  private def windowKeyLiteral(value: Any, dataType: DataType): Option[String] =
+    (value, dataType) match {
+      case (bytes: Array[Byte], StringType)           => SparkRefreshRewriter.stringTargetKeyLiteral(bytes)
+      case (micros: java.lang.Long, TimestampType)    => Some(s"timestamp_micros(${micros}L)")
+      case (days: java.lang.Integer, DateType)        => Some(s"date_from_unix_date($days)")
+      case (b: java.lang.Boolean, BooleanType)        => Some(if (b.booleanValue()) "TRUE" else "FALSE")
+      case (bd: java.math.BigDecimal, _: DecimalType) => Some(bd.toPlainString)
+      case (n @ (_: java.lang.Byte | _: java.lang.Short | _: java.lang.Integer | _: java.lang.Long), _) =>
+        Some(n.toString)
+      case (d: java.lang.Double, DoubleType) if java.lang.Double.isFinite(d) && d != 0.0d =>
+        Some(s"CAST('${java.lang.Double.toString(d)}' AS DOUBLE)")
+      case (f: java.lang.Float, FloatType) if java.lang.Float.isFinite(f) && f != 0.0f =>
+        Some(s"CAST('${java.lang.Float.toString(f)}' AS FLOAT)")
+      case _ => None
     }
 
   private def buildWindowSuffixSql(
