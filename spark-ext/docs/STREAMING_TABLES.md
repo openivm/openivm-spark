@@ -408,13 +408,18 @@ for materialized descendants so recovery can retire only the completed child
 generation; a missing or mismatched catalog entry fails closed rather than
 being inferred from a reused name.
 
-Synchronized MV creation records the analyzed parents by qualified Delta
-path, Delta ID and managed generation, including reads through aliases. An
-interrupted initial load may initialize its owner marker only when the
-nonce committed by that load matches its pending CREATE receipt. A completed
-generation cannot use that receipt again. Redefining an MV with managed
-parents requires explicit DROP and CREATE; a policy-only change does not
-replace the generation.
+MV creation records the analyzed parents by qualified Delta path, Delta ID
+and managed generation, including aliases, even without state synchronization.
+For older local records, an existing qualified source takes precedence over
+a same-named object in the current database.
+
+With synchronization, an interrupted initial load can initialize its owner
+marker only when the nonce committed by that load matches its pending CREATE
+receipt. Before registration, OpenIVM seals the receipt to the Delta ID,
+declaration and parent generations. After a lost catalog publication, retry
+the exact declaration. A sealed receipt cannot recreate a missing owner.
+Redefining an MV from or to a query with managed parents requires explicit
+DROP and CREATE; a policy-only change does not replace the generation.
 
 For a synchronized streaming table, first CREATE stages its definition as
 `_openivm-pending-definition-v1.json` in the new target before binding the
@@ -437,7 +442,8 @@ Recovery requires the matching generation and parent bindings, absent data
 and no replacement registration. A missing registration alone never
 authorizes deletion. A replacement that completes a reset publishes its
 catalog synchronously before clearing the journal, even with asynchronous
-backups enabled.
+backups enabled. Reusing a dropped streaming name also publishes the
+retirement synchronously before staging the new generation.
 
 An unchanged legacy streaming declaration can resume with its original
 registered edges. This does not certify new edges or prove that all its

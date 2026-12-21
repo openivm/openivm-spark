@@ -1799,12 +1799,18 @@ private[commands] object MvCommandHelper {
     * relation whose Delta table is unknown could read any materialized view's table, so it takes the key of every one.
     */
   private[commands] def deltaPathLockKeys(spark: SparkSession, plan: LogicalPlan): Set[String] =
+    deltaPathLockKeys(spark, plan, MvCatalog.list(spark))
+
+  private[commands] def deltaPathLockKeys(
+      spark: SparkSession,
+      plan: LogicalPlan,
+      catalog: => Seq[MvMetadata]
+  ): Set[String] =
     (readDeltaPaths(plan) match {
       case Some(paths) if paths.isEmpty => Set.empty[String]
       case Some(paths) =>
         lazy val hconf = spark.sessionState.newHadoopConf()
-        MvCatalog
-          .list(spark)
+        catalog
           .flatMap { mv =>
             try {
               val path = new Path(mv.location)
@@ -1813,7 +1819,7 @@ private[commands] object MvCommandHelper {
           }
           .filter(paths.contains)
           .toSet
-      case None => MvCatalog.list(spark).flatMap(mvBackingIdentity(spark, _)).map(_._1).toSet
+      case None => catalog.flatMap(mvBackingIdentity(spark, _)).map(_._1).toSet
     }).map(deltaPathLockKey)
 
   /** Resolve, at CREATE, the DIRECT managed-MV dependencies of the view being
@@ -3495,16 +3501,17 @@ case class CreateMaterializedViewCommand(
               if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
                 (Seq.empty[String], Seq.empty[String], Seq.empty[StreamingDependencySource])
               else {
-                val analyzed    = isolated.sql(originalQueryText).queryExecution.analyzed
-                val sourceNames = collectSourceSchemas(analyzed)._1
+                val analyzed     = isolated.sql(originalQueryText).queryExecution.analyzed
+                val sourceNames  = collectSourceSchemas(analyzed)._1
+                lazy val catalog = MvCatalog.list(isolated)
                 (
                   computeUpstreamMvByQual(isolated, sourceNames).values
                     .map(meta => metaName(meta.name))
                     .toSeq
                     .distinct
                     .sorted,
-                  deltaPathLockKeys(isolated, analyzed).toSeq.sorted,
-                  StreamingDependencyWitness.analyzedSources(isolated, analyzedDeltaPaths(analyzed))
+                  deltaPathLockKeys(isolated, analyzed, catalog).toSeq.sorted,
+                  StreamingDependencyWitness.analyzedSources(isolated, analyzedDeltaPaths(analyzed), catalog)
                 )
               }
             }
@@ -3559,7 +3566,7 @@ case class CreateMaterializedViewCommand(
                   replacedDataPath,
                   approval,
                   classification => createInsightClassification = Some(classification),
-                  () => publication.metadataPublicationAttempted = true
+                  attempted => publication.metadataPublicationAttempted = attempted
                 )
               }
             } finally OpenIvmMetrics.CreateInflight.decrementAndGet()
@@ -3612,7 +3619,7 @@ case class CreateMaterializedViewCommand(
       lockedReplacedPath: Option[String],
       approval: Option[String],
       recordInsightClassification: OpenIvmMaterializedViewInsightEvents.Classification => Unit,
-      beforeMetadataPublication: () => Unit
+      metadataPublicationAttempted: Boolean => Unit
   ): String = {
     import MvCommandHelper._
 
@@ -3635,8 +3642,8 @@ case class CreateMaterializedViewCommand(
     } match {
       case Some(meta) if replacing.isDefined =>
         if (
-          StreamingDependencyWitness
-            .configured(spark) && StreamingDependencyWitness.materializedSources(spark, meta).nonEmpty
+          StreamingDependencyWitness.configured(spark) &&
+          (managedParents.nonEmpty || StreamingDependencyWitness.materializedSources(spark, meta).nonEmpty)
         )
           MaterializedViewReplacement.reject(name, "a witnessed child of a managed parent requires explicit DROP")
         Some(MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath))
@@ -3686,9 +3693,10 @@ case class CreateMaterializedViewCommand(
     val analyzed = profile.timeStep("create_analyze_query") {
       spark.sql(originalQueryText).queryExecution.analyzed
     }
+    lazy val managedCatalog = MvCatalog.list(spark)
     if (
-      !deltaPathLockKeys(spark, analyzed).subsetOf(lockedSourcePathKeys) ||
-      StreamingDependencyWitness.analyzedSources(spark, analyzedDeltaPaths(analyzed)) != managedParents
+      !deltaPathLockKeys(spark, analyzed, managedCatalog).subsetOf(lockedSourcePathKeys) ||
+      StreamingDependencyWitness.analyzedSources(spark, analyzedDeltaPaths(analyzed), managedCatalog) != managedParents
     )
       throw new AnalysisException(
         "_LEGACY_ERROR_TEMP_2273",
@@ -4485,7 +4493,7 @@ case class CreateMaterializedViewCommand(
       sourceSchemaFingerprint = fingerprint,
       location = dataLocation,
       createdAt = now,
-      properties = allProps ++ StreamingDependencyWitness.sourceProperties(spark, managedParents)
+      properties = allProps ++ StreamingDependencyWitness.sourceProperties(managedParents)
     )
 
     val windowClusterCols =
@@ -4593,6 +4601,7 @@ case class CreateMaterializedViewCommand(
     var writtenDataTableId: Option[String]      = None
     var createdPublicView: Option[CatalogTable] = None
     var publicationCommitted                    = false
+    var pendingEdges                            = Option.empty[MvMetadata]
     var replaceJournal                          = Option.empty[MaterializedViewReplacement.Journal]
     var groupedInitial                          = Option.empty[GroupedWindowStatePlan.Initial]
     var groupedInitialView                      = Option.empty[String]
@@ -5020,8 +5029,12 @@ case class CreateMaterializedViewCommand(
                   .filterNot(_ => reusedDeltaPath)
                   .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
-            StreamingDependencyWitness.recordMaterialized(spark, publishedMeta)
-            beforeMetadataPublication()
+            if (managedParents.nonEmpty && StreamingDependencyWitness.configured(spark)) {
+              pendingEdges = Some(publishedMeta)
+              StreamingDependencyWitness.recordMaterialized(spark, publishedMeta)
+            }
+            metadataPublicationAttempted(true)
+            if (pendingEdges.nonEmpty) StreamingDependencyWitness.beforeMaterializedPublish()
             MvCatalog.upsert(spark, publishedMeta)
             witnessToken.foreach(token =>
               StagingCatalog.recordCompletedRefresh(spark, metaName(meta.name), token, version, writtenDataTableId.get)
@@ -5039,10 +5052,18 @@ case class CreateMaterializedViewCommand(
             catch { case NonFatal(rollbackFailure) => t.addSuppressed(rollbackFailure) }
         } else if (!publicationCommitted) {
           cleanupFailedCreatePublicView(spark, name, createdPublicView)
-          if (rollbackOwnedArtifactsOnFailure)
+          try
             OpenIvmStateBarrier.withMutation(spark) {
-              cleanupFailedCreateArtifacts(spark, name, dataIdent, dataLocation, writtenDataTableId)
+              // An uncertain upsert must never lose its edges. A failed rollback keeps the sealed
+              // generation so an exact retry reuses the same markers instead of orphaning them.
+              val unpublished = pendingEdges.forall(m => MvCatalog.lookupStored(spark, m.name).isEmpty)
+              if (unpublished && pendingEdges.nonEmpty) metadataPublicationAttempted(false)
+              if (unpublished && rollbackOwnedArtifactsOnFailure) {
+                pendingEdges.foreach(StreamingDependencyWitness.retireMaterializedEdges(spark, _))
+                cleanupFailedCreateArtifacts(spark, name, dataIdent, dataLocation, writtenDataTableId)
+              }
             }
+          catch { case NonFatal(rollbackFailure) => t.addSuppressed(rollbackFailure) }
         }
         throw t
     } finally {
@@ -15481,7 +15502,7 @@ case class DropMaterializedViewCommand(
     import MvCommandHelper._
 
     val initialMeta =
-      MaterializedViewReplacement.recoverInterrupted(spark, name, MvCatalog.lookupForRelation(spark, name))
+      MaterializedViewReplacement.recoverInterrupted(spark, name, StreamingDependencyWitness.dropLookup(spark, name))
     if (name.database.isDefined && initialMeta.exists(_.name.database.isEmpty)) {
       // Legacy cascade identities are bare and must resolve in the target namespace.
       return org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
@@ -15521,7 +15542,7 @@ case class DropMaterializedViewCommand(
           targetRelation = Some(viewName)
         )
       )
-      val preflight = MvCatalog.lookupForRelation(spark, name).map { meta =>
+      val preflight = StreamingDependencyWitness.dropLookup(spark, name).map { meta =>
         val descendants = StreamingTableManager.resolveMaterializedCascadeDescendants(spark, meta)
         (meta, descendants, MvCatalog.mvIdentity(meta), mvBackingIdentity(spark, meta))
       }
@@ -15531,7 +15552,7 @@ case class DropMaterializedViewCommand(
         mvLockKeys(spark, name, preflight.map(_._1)) ++
           Seq(name.table, rootIdentity) ++ preflight.toSeq.flatMap(_._2.map(_.identity))
       val publish = RefreshMutex.withLocks(lockKeys, admissionDeadline) {
-        MvCatalog.lookupForRelation(spark, name) match {
+        StreamingDependencyWitness.dropLookup(spark, name) match {
           case None if ifExists =>
             outcome = "drop_missing_ignored"
             OpenIvmStateSync.retryDropBackup(spark)

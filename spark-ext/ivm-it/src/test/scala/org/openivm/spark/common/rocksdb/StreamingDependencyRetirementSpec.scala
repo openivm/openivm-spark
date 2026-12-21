@@ -93,20 +93,23 @@ class StreamingDependencyRetirementSpec extends StreamingDependencySpecBase("str
     spark.catalog.tableExists("srt_unproven_c") shouldBe false
   }
 
-  it("allows qualified MV DROP to finish a proven retirement after physical deletion") {
-    parent("srt_qual_p")
-    sql("CREATE DATABASE srt_qual")
-    sql("CREATE MATERIALIZED VIEW srt_qual.m AS SELECT id FROM default.srt_qual_p").collect()
-    val name = TableIdentifier("m", Some("srt_qual"))
-    val drop = "DROP MATERIALIZED VIEW srt_qual.m"
-    failRetirement(drop)
-    spark.catalog.tableExists("srt_qual.m") shouldBe false
-    restore()
-    MvCatalog.lookup(spark, name) should not be empty
-    sql(drop).collect()
-    restore()
-    MvCatalog.lookup(spark, name) shouldBe empty
-    sql("DROP STREAMING TABLE srt_qual_p").collect()
+  Seq("srt_qual.m", "srt_bare_m").foreach { view =>
+    it(s"allows DROP of $view to finish a proven retirement after physical deletion") {
+      val p = view.replace('.', '_') + "_p"
+      parent(p)
+      if (view.contains(".")) sql("CREATE DATABASE srt_qual")
+      sql(s"CREATE MATERIALIZED VIEW $view AS SELECT id FROM default.$p").collect()
+      val name = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      val drop = s"DROP MATERIALIZED VIEW $view"
+      failRetirement(drop)
+      spark.catalog.tableExists(view) shouldBe false
+      restore()
+      MvCatalog.lookup(spark, name) should not be empty
+      sql(drop).collect()
+      restore()
+      MvCatalog.lookup(spark, name) shouldBe empty
+      sql(s"DROP STREAMING TABLE $p").collect()
+    }
   }
 
   it("does not mistake an unregistered external child for a retired generation") {
@@ -180,6 +183,198 @@ class StreamingDependencyRetirementSpec extends StreamingDependencySpecBase("str
   }
 }
 
+class StreamingDropReplaySpec extends StreamingDependencySpecBase("streaming-drop-replay") {
+  private def parent(name: String): Unit = {
+    sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id")
+    runStream(s"CREATE STREAMING TABLE $name AS SELECT id FROM STREAM ${name}_src")
+  }
+
+  it("retains the original row until the first upstream drop journal update succeeds") {
+    parent("sdp_index_p")
+    runStream("CREATE STREAMING TABLE sdp_index_c AS SELECT id FROM STREAM sdp_index_p")
+    val before  = target("sdp_index_c")
+    val journal = StreamingTableMetadata.resetIntentPath(spark, before)
+    val rebuild = "CREATE STREAMING TABLE sdp_index_c OPTIONS ('onQueryChange'='rebuild') " +
+      "AS SELECT id + 1 AS id FROM STREAM sdp_index_p"
+    val error = new IOException("interrupted journal replacement")
+    StreamingTableMetadata.setBeforeReplaceHookForTesting(path => if (path == journal) throw error)
+    try {
+      val thrown = intercept[Exception](sql(rebuild).collect())
+      Iterator.iterate[Throwable](thrown)(_.getCause).takeWhile(_ != null).toList should contain(error)
+    } finally StreamingTableMetadata.setBeforeReplaceHookForTesting(_ => ())
+    spark.catalog.tableExists("sdp_index_c") shouldBe false
+    StreamingTableMetadata.pendingResetIntent(spark, before.identity).get.upstreamDropped shouldBe false
+    StreamingDependencyCatalog.lookup(spark, before.identity).get.deltaTableId shouldBe before.deltaTableId
+    runStream(rebuild)
+    assertMvCorrect("sdp_index_c", "SELECT 2 AS id")
+    sql("DROP STREAMING TABLE sdp_index_p").collect()
+  }
+
+  Seq("stream", "mv").foreach { kind =>
+    it(s"preflights a $kind root and its surviving co-parent before stopping any descendant") {
+      val p = s"sdp_${kind}_left"
+      val q = s"sdp_${kind}_right"
+      val c = s"sdp_${kind}_middle"
+      val d = s"sdp_${kind}_leaf"
+      parent(p)
+      parent(q)
+      if (kind == "stream")
+        runStream(s"CREATE STREAMING TABLE $c AS SELECT id FROM STREAM $p UNION ALL SELECT id FROM STREAM $q")
+      else sql(s"CREATE MATERIALIZED VIEW $c AS SELECT id FROM $p UNION ALL SELECT id FROM $q").collect()
+      val id     = sql(s"CREATE STREAMING TABLE $d AS SELECT id FROM STREAM $c").head().getAs[String]("query_id")
+      val writer = spark.streams.get(id)
+      val leaf   = target(d)
+      val dir    = new Path(target(q).dataPath, "_openivm-streaming-children-v1")
+      val fs     = dir.getFileSystem(spark.sessionState.newHadoopConf())
+      val marker = fs.listStatus(dir).map(_.getPath).find(_.getName.startsWith("child-")).get
+      val saved  = new Path(dir.getParent, "_saved_child")
+      val rebuild =
+        s"CREATE STREAMING TABLE $c OPTIONS ('onQueryChange'='rebuild') AS SELECT id + 1 AS id FROM STREAM $p"
+      try {
+        writer.processAllAvailable()
+        fs.rename(marker, saved) shouldBe true
+        val direct =
+          if (kind == "stream") Seq(s"DROP STREAMING TABLE $c", rebuild) else Seq(s"DROP MATERIALIZED VIEW $c")
+        (direct ++ Seq(
+          s"DROP STREAMING TABLE $p",
+          s"CREATE STREAMING TABLE $p OPTIONS ('onQueryChange'='rebuild') AS SELECT id + 1 AS id FROM STREAM ${p}_src"
+        )).foreach { statement =>
+          intercept[AnalysisException](sql(statement).collect()).getMessage should include("Missing child marker")
+          writer.isActive shouldBe true
+          target(d) shouldBe leaf
+        }
+        fs.rename(saved, marker) shouldBe true
+        if (kind == "stream") {
+          failPublication(rebuild)
+          fs.rename(marker, saved) shouldBe true
+          intercept[AnalysisException](sql(rebuild).collect()).getMessage should include("Missing child marker")
+          target(d) shouldBe leaf
+        }
+        assertMvCorrect(d, "SELECT 1 AS id UNION ALL SELECT 1 AS id")
+      } finally writer.stop()
+    }
+
+    it(s"replays a two-parent $kind retirement during ordinary DROP") {
+      val p = s"sdp_${kind}_p"
+      val q = s"sdp_${kind}_q"
+      val c = s"sdp_${kind}_c"
+      parent(p)
+      parent(q)
+      if (kind == "stream")
+        runStream(s"CREATE STREAMING TABLE $c AS SELECT id FROM STREAM $p UNION ALL SELECT id FROM STREAM $q")
+      else sql(s"CREATE MATERIALIZED VIEW $c AS SELECT id FROM $p UNION ALL SELECT id FROM $q").collect()
+      val drop  = s"DROP STREAMING TABLE $p"
+      val calls = new AtomicInteger()
+      val error = new IOException("failed to retire the second marker")
+      StreamingDependencyWitness.setBeforeMarkerRetirementHookForTesting(() =>
+        if (calls.incrementAndGet() == 2) throw error
+      )
+      try {
+        val failure = intercept[Exception](sql(drop).collect())
+        Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toList should contain(error)
+      } finally StreamingDependencyWitness.setBeforeMarkerRetirementHookForTesting(null)
+      spark.catalog.tableExists(c) shouldBe false
+      restore()
+      sql(drop).collect()
+      spark.catalog.tableExists(p) shouldBe false
+      assertMvCorrect(q, "SELECT 1 AS id")
+      sql(s"DROP STREAMING TABLE $q").collect()
+    }
+  }
+
+  Seq("staged", "manifested").foreach { phase =>
+    it(s"publishes retirement before a $phase CREATE can lose its snapshot") {
+      val p = s"sdp_${phase}_p"
+      val c = s"sdp_${phase}_c"
+      parent(p)
+      val create = s"CREATE STREAMING TABLE $c AS SELECT id FROM STREAM $p"
+      runStream(create)
+      val old  = target(c)
+      val drop = s"DROP STREAMING TABLE $c"
+      if (phase == "staged") {
+        val error = new IOException("failed marker cleanup")
+        StreamingDependencyWitness.setBeforeMarkerRetirementHookForTesting(() => throw error)
+        try intercept[Exception](sql(drop).collect())
+        finally StreamingDependencyWitness.setBeforeMarkerRetirementHookForTesting(null)
+        StreamingTableMetadata.setAfterTargetBoundHookForTesting(_ => throw error)
+        try intercept[Exception](sql(create).collect())
+        finally StreamingTableMetadata.setAfterTargetBoundHookForTesting(_ => ())
+      } else {
+        loseAsyncPublications(sql(drop).collect())
+        failPublication(create, onCommit = 2)
+      }
+      val fresh = target(c)
+      fresh.deltaTableId should not be old.deltaTableId
+      restore()
+      runStream(create)
+      target(c) shouldBe fresh
+      assertMvCorrect(c, "SELECT 1 AS id")
+      sql(s"DROP STREAMING TABLE $p").collect()
+      spark.catalog.tableExists(c) shouldBe false
+    }
+  }
+}
+
+class StreamingResumeProofSpec extends StreamingDependencySpecBase("streaming-resume-proof") {
+  it("reuses, tunes and resumes a case-insensitive target without accepting a different generation") {
+    sql("CREATE TABLE srp_case_src USING DELTA AS SELECT 1 AS id")
+    val path = new File(warehouseDir, "case-target").toURI
+    def create(name: String, tuning: String = ""): String =
+      s"CREATE STREAMING TABLE $name USING DELTA LOCATION '$path' $tuning AS SELECT id FROM STREAM srp_case_src"
+    val id     = sql(create("srp_case")).head().getAs[String]("query_id")
+    val active = spark.streams.get(id)
+    val tuned  = create("SRP_CASE", "OPTIONS ('displayName'='tuned')")
+    try {
+      active.processAllAvailable()
+      val requests = OpenIvmStateSync.synchronousRequestCountForTesting(spark)
+      sql(create("SRP_CASE")).head().getAs[String]("run_id") shouldBe active.runId.toString
+      OpenIvmStateSync.synchronousRequestCountForTesting(spark) shouldBe requests
+      val row = StreamingDependencyCatalog.lookup(spark, target("srp_case").identity).get
+      StreamingDependencyCatalog.publish(spark, row.copy(deltaTableId = "foreign"))
+      intercept[AnalysisException](sql(tuned).collect()).getMessage should include("unretired")
+      active.isActive shouldBe true
+      StreamingDependencyCatalog.publish(spark, row)
+      sql(tuned).head().getAs[String]("query_id") shouldBe id
+      active.isActive shouldBe false
+      spark.streams.get(id).runId should not be active.runId
+    } finally Option(spark.streams.get(id)).foreach(_.stop())
+    restore()
+    runStream(create("srp_case", "OPTIONS ('displayName'='tuned')")) shouldBe id
+    assertMvCorrect("srp_case", "SELECT 1 AS id")
+    sql("DROP STREAMING TABLE SRP_CASE").collect()
+  }
+
+  Seq("stream", "mv").foreach { kind =>
+    it(s"migrates a compatible definition without certifying a legacy $kind parent") {
+      val p = s"srp_${kind}_p"
+      val c = s"srp_${kind}_c"
+      val d = s"srp_${kind}_lookup"
+      sql(s"CREATE TABLE ${p}_src USING DELTA AS SELECT 1 AS id")
+      sql(s"CREATE TABLE $d USING DELTA AS SELECT 1 AS id")
+      if (kind == "stream") runStream(s"CREATE STREAMING TABLE $p AS SELECT id FROM STREAM ${p}_src")
+      else sql(s"CREATE MATERIALIZED VIEW $p AS SELECT id FROM ${p}_src").collect()
+      val create = s"CREATE STREAMING TABLE $c AS SELECT a.id FROM STREAM $p a JOIN $d b ON a.id=b.id"
+      val id     = runStream(create)
+      val old    = StreamingDependencyCatalog.lookup(spark, target(c).identity).get
+      val dir    = new Path(old.sources.head.parentPath, "_openivm-streaming-children-v1")
+      val fs     = dir.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.rename(dir, new Path(dir.getParent, "_old_markers")) shouldBe true
+      sql(s"ALTER TABLE $d ADD COLUMNS (unused INT)").collect()
+      restore()
+      runStream(create) shouldBe id
+      val updated = StreamingDependencyCatalog.lookup(spark, old.identity).get
+      updated.definitionHash should not be old.definitionHash
+      updated.copy(definitionHash = old.definitionHash) shouldBe old
+      restore()
+      runStream(create) shouldBe id
+      fs.exists(dir) shouldBe false
+      assertMvCorrect(c, "SELECT 1 AS id")
+      intercept[AnalysisException](sql(create.replace(s"TABLE $c ", s"TABLE ${c}_new ")).collect())
+      spark.catalog.tableExists(s"${c}_new") shouldBe false
+    }
+  }
+}
+
 class StreamingDependencyBindingSpec extends StreamingDependencySpecBase("streaming-dependency-binding") {
   private def parent(name: String): Unit = {
     sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id")
@@ -224,7 +419,12 @@ class StreamingDependencyBindingSpec extends StreamingDependencySpecBase("stream
     }.getMessage should include("managed parent")
     MvCatalog.lookup(spark, before.name) shouldBe Some(before)
     assertMvCorrect("srt_swap_m", "SELECT 1 AS id")
+    sql("CREATE MATERIALIZED VIEW srt_swap_plain AS SELECT id FROM srt_swap_p_src").collect()
+    intercept[AnalysisException] {
+      sql("CREATE OR REPLACE MATERIALIZED VIEW srt_swap_plain AS SELECT id + 1 AS id FROM srt_swap_p").collect()
+    }.getMessage should include("managed parent")
     sql("DROP STREAMING TABLE srt_swap_p").collect()
+    assertMvCorrect("srt_swap_plain", "SELECT 1 AS id")
   }
 
   it("resumes an exact legacy edge but rejects new children before target creation") {
@@ -285,6 +485,18 @@ class StreamingDependencyBindingSpec extends StreamingDependencySpecBase("stream
     fs.rename(saved, path) shouldBe true
     val original = DeltaLog.forTable(spark, path).update().metadata.id
     restore()
+    val sealFailure = new IOException("interrupted owner seal")
+    StreamingTableMetadata.setBeforeReplaceHookForTesting(path =>
+      if (path.getName.startsWith("create-")) throw sealFailure
+    )
+    try {
+      val thrown = intercept[Exception](sql(create).collect())
+      Iterator.iterate[Throwable](thrown)(_.getCause).takeWhile(_ != null).toList should contain(sealFailure)
+    } finally StreamingTableMetadata.setBeforeReplaceHookForTesting(_ => ())
+    intercept[AnalysisException](
+      sql(create.replace("SELECT id", "SELECT id AS id")).collect()
+    ).getMessage should include("Cannot certify")
+    spark.catalog.tableExists("srt_ctas_m") shouldBe false
     sql(create).collect()
     DeltaLog.forTable(spark, path).update().metadata.id shouldBe original
     assertMvCorrect("srt_ctas_m", "SELECT 1 AS id")
@@ -292,6 +504,55 @@ class StreamingDependencyBindingSpec extends StreamingDependencySpecBase("stream
     fs.rename(new Path(path, "_openivm-streaming-children-v1"), saved) shouldBe true
     intercept[AnalysisException](sql(create).collect()).getMessage should include("Cannot certify")
     MvCatalog.lookup(spark, TableIdentifier("srt_ctas_m")) shouldBe empty
+  }
+
+  it("reuses only the sealed declaration when an MV publication is lost") {
+    parent("srt_seal_p")
+    val create = "CREATE MATERIALIZED VIEW srt_seal_m AS SELECT id FROM srt_seal_p"
+    val name   = TableIdentifier("srt_seal_m")
+    val before = loseAsyncPublications {
+      sql(create).collect()
+      MvCatalog.lookupStored(spark, name).get
+    }
+    restore()
+    MvCatalog.lookupStored(spark, name) shouldBe empty
+    intercept[AnalysisException](
+      sql(create.replace("SELECT id", "SELECT id AS id")).collect()
+    ).getMessage should include("Cannot certify")
+    MvCatalog.lookupStored(spark, name) shouldBe empty
+    sql(create).collect()
+    MvCatalog.mvIdentity(MvCatalog.lookupStored(spark, name).get) shouldBe MvCatalog.mvIdentity(before)
+    assertMvCorrect("srt_seal_m", "SELECT 1 AS id")
+    sql("DROP STREAMING TABLE srt_seal_p").collect()
+    spark.catalog.tableExists("srt_seal_m") shouldBe false
+  }
+
+  Seq(false, true).foreach { failCleanup =>
+    it(s"recovers after marker publication but before MV upsert (cleanup failure: $failCleanup)") {
+      val p = s"srt_publish_${failCleanup}_p"
+      val m = s"srt_publish_${failCleanup}_m"
+      parent(p)
+      val create  = s"CREATE MATERIALIZED VIEW $m AS SELECT id FROM $p"
+      val error   = new IOException("interrupted before catalog commit")
+      val cleanup = new IOException("parent marker temporarily cannot be deleted")
+      StreamingDependencyWitness.setBeforeMaterializedPublishHookForTesting(() => throw error)
+      if (failCleanup) StreamingDependencyWitness.setBeforeMarkerRetirementHookForTesting(() => throw cleanup)
+      try {
+        val failure = intercept[Exception](sql(create).collect())
+        Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toList should contain(error)
+        if (failCleanup) error.getSuppressed.toSeq should contain(cleanup)
+      } finally {
+        StreamingDependencyWitness.setBeforeMaterializedPublishHookForTesting(null)
+        StreamingDependencyWitness.setBeforeMarkerRetirementHookForTesting(null)
+      }
+      MvCatalog.lookupStored(spark, TableIdentifier(m)) shouldBe empty
+      if (!failCleanup) spark.catalog.tableExists(m) shouldBe false
+      restore()
+      sql(create).collect()
+      assertMvCorrect(m, "SELECT 1 AS id")
+      sql(s"DROP STREAMING TABLE $p").collect()
+      spark.catalog.tableExists(m) shouldBe false
+    }
   }
 
 }

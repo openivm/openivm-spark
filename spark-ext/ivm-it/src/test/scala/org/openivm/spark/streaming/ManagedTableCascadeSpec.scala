@@ -2,8 +2,130 @@ package org.openivm.spark.streaming
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
+import org.apache.hadoop.fs.Path
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{MvCatalog, StreamingDependencyCatalog}
 import org.scalatest.funspec.AnyFunSpec
+
+class LocalDependencyCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
+  Seq("direct", "cascade").foreach { operation =>
+    it(s"retains an external replacement at the registered location during local $operation DROP") {
+      val db = s"local_${operation}_db"
+      val p  = s"local_${operation}_parent"
+      spark.sql(s"CREATE DATABASE $db")
+      createDeltaSource(s"${p}_src", "id INT")
+      insertRows(s"${p}_src", "(1)")
+      process(createStreamingSql(s"CREATE STREAMING TABLE $p AS SELECT id FROM STREAM ${p}_src"))
+      spark.sql(s"CREATE MATERIALIZED VIEW $db.m AS SELECT id FROM default.$p").collect()
+      val name = TableIdentifier("m", Some(db))
+      val path = new Path(MvCatalog.lookupStored(spark, name).get.location)
+      spark.sql(s"DROP TABLE $db.m")
+      val fs = path.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.rename(path, new Path(path.getParent, path.getName + "_old")) shouldBe true
+      DeltaLog.clearCache()
+      spark.sql(s"CREATE TABLE $db.m USING DELTA LOCATION '$path' AS SELECT 42 AS id").collect()
+      spark.sql(if (operation == "direct") s"DROP MATERIALIZED VIEW $db.m" else s"DROP STREAMING TABLE $p").collect()
+      MvCatalog.lookupStored(spark, name) shouldBe empty
+      assertFramesBagEqual(spark.table(s"$db.m"), spark.sql("SELECT 42 AS id"))
+    }
+  }
+
+  it("allows local legacy leaf cleanup without requiring its missing parent storage") {
+    spark.sql("CREATE DATABASE local_leaf")
+    createDeltaSource("local_leaf_src", "id INT")
+    insertRows("local_leaf_src", "(1)")
+    spark.sql("CREATE MATERIALIZED VIEW local_leaf.p AS SELECT id FROM default.local_leaf_src").collect()
+    spark.sql("CREATE MATERIALIZED VIEW local_leaf.m AS SELECT id FROM local_leaf.p").collect()
+    val leaf = MvCatalog.lookupStored(spark, TableIdentifier("m", Some("local_leaf"))).get
+    MvCatalog.upsert(spark, leaf.copy(properties = leaf.properties - StreamingDependencyWitness.SourcesKey))
+    val parent = MvCatalog.lookupStored(spark, TableIdentifier("p", Some("local_leaf"))).get
+    val path   = new Path(parent.location)
+    val fs     = path.getFileSystem(spark.sessionState.newHadoopConf())
+    fs.rename(path, new Path(path.getParent, path.getName + "_old")) shouldBe true
+    DeltaLog.clearCache()
+    spark.sql("DROP MATERIALIZED VIEW local_leaf.m").collect()
+    spark.catalog.tableExists("local_leaf.m") shouldBe false
+    MvCatalog.lookupStored(spark, leaf.name) shouldBe empty
+    MvCatalog.lookupStored(spark, parent.name) shouldBe Some(parent)
+  }
+
+  Seq("new", "legacy").foreach { mode =>
+    it(s"follows a qualified stream through a $mode local edge instead of a shadowing MV") {
+      val p  = s"local_${mode}_p"
+      val db = s"local_${mode}_db"
+      val m  = s"local_${mode}_m"
+      val c  = s"local_${mode}_c"
+      spark.sql(s"CREATE DATABASE $db")
+      createDeltaSource(s"${p}_src", "id INT")
+      insertRows(s"${p}_src", "(1)")
+      spark.sql(s"CREATE MATERIALIZED VIEW $p AS SELECT id + 1 AS id FROM ${p}_src").collect()
+      process(createStreamingSql(s"CREATE STREAMING TABLE $db.$p AS SELECT id FROM STREAM ${p}_src"))
+      spark.sql(s"CREATE MATERIALIZED VIEW $m AS SELECT id FROM $db.$p").collect()
+      process(createStreamingSql(s"CREATE STREAMING TABLE $c AS SELECT id FROM STREAM $m"))
+      if (mode == "legacy") {
+        val meta = MvCatalog.lookup(spark, TableIdentifier(m)).get
+        MvCatalog.upsert(spark, meta.copy(properties = meta.properties - StreamingDependencyWitness.SourcesKey))
+        spark.sql(s"DROP STREAMING TABLE $db.$p").collect()
+      } else {
+        process(
+          createStreamingSql(
+            s"CREATE STREAMING TABLE $db.$p OPTIONS ('onQueryChange'='rebuild') " +
+              s"AS SELECT id + 10 AS id FROM STREAM ${p}_src"
+          )
+        )
+        assertFramesBagEqual(spark.table(s"$db.$p"), spark.sql("SELECT 11 AS id"))
+      }
+      Seq(m, c).foreach(name => spark.catalog.tableExists(name) shouldBe false)
+      assertFramesBagEqual(spark.table(p), spark.sql("SELECT 2 AS id"))
+    }
+  }
+
+  it("discovers aliases of nested local streaming and materialized generations") {
+    createDeltaSource("local_alias_src", "id INT")
+    insertRows("local_alias_src", "(1)")
+    spark.sql("CREATE MATERIALIZED VIEW local_alias_a AS SELECT id FROM local_alias_src").collect()
+    process(createStreamingSql("CREATE STREAMING TABLE local_alias_b AS SELECT id FROM STREAM local_alias_a"))
+    Seq("local_alias_b", "local_alias_c").zip(Seq("local_alias_c", "local_alias_d")).foreach { case (source, child) =>
+      val path = spark.sql(s"DESCRIBE DETAIL $source").select("location").head().getString(0)
+      spark.sql(s"CREATE TABLE ${source}_alias USING DELTA LOCATION '$path'").collect()
+      spark.sql(s"CREATE MATERIALIZED VIEW $child AS SELECT id FROM ${source}_alias").collect()
+    }
+    spark.sql("DROP MATERIALIZED VIEW local_alias_a").collect()
+    Seq("local_alias_b", "local_alias_c", "local_alias_d").foreach(name =>
+      spark.catalog.tableExists(name) shouldBe false
+    )
+  }
+
+  it("finishes a local reset after the child disappeared before journal progress") {
+    createDeltaSource("local_gap_src", "id INT")
+    insertRows("local_gap_src", "(1)")
+    process(createStreamingSql("CREATE STREAMING TABLE local_gap_p AS SELECT id FROM STREAM local_gap_src"))
+    process(createStreamingSql("CREATE STREAMING TABLE local_gap_c AS SELECT id FROM STREAM local_gap_p"))
+    val rebuild = "CREATE STREAMING TABLE local_gap_p OPTIONS ('onQueryChange'='rebuild') " +
+      "AS SELECT id + 1 AS id FROM STREAM local_gap_src"
+    val failure = new IllegalStateException("before child DROP")
+    StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => throw failure)
+    try intercept[IllegalStateException](spark.sql(rebuild).collect()) shouldBe failure
+    finally StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())
+    spark.sql("DROP STREAMING TABLE local_gap_c").collect()
+    process(createStreamingSql(rebuild))
+    assertFramesBagEqual(spark.table("local_gap_p"), spark.sql("SELECT 2 AS id"))
+    spark.catalog.tableExists("local_gap_c") shouldBe false
+  }
+
+  it("keeps local missing DROP IF EXISTS a no-op with a residual dependency row") {
+    createDeltaSource("local_missing_src", "id INT")
+    insertRows("local_missing_src", "(1)")
+    process(createStreamingSql("CREATE STREAMING TABLE local_missing AS SELECT id FROM STREAM local_missing_src"))
+      .stop()
+    val target = StreamingTableMetadata.resolveDeltaTarget(spark, Seq("local_missing"), requireTableIdMarker = true)
+    val record = StreamingDependencyCatalog.lookup(spark, target.identity).get
+    spark.sql("DROP TABLE local_missing").collect()
+    spark.sql("DROP STREAMING TABLE IF EXISTS local_missing").collect()
+    StreamingDependencyCatalog.lookup(spark, target.identity) shouldBe Some(record)
+  }
+}
 
 class ManagedTableCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
 

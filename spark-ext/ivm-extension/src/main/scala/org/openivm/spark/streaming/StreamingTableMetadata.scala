@@ -163,6 +163,10 @@ object StreamingTableMetadata {
 
   @volatile private var afterTargetCreatedHookForTesting: Seq[String] => Unit = (_: Seq[String]) => ()
   @volatile private var afterTargetBoundHookForTesting: Seq[String] => Unit   = (_: Seq[String]) => ()
+  @volatile private var beforeReplaceForTesting: Path => Unit                 = (_: Path) => ()
+
+  private[spark] def setBeforeReplaceHookForTesting(hook: Path => Unit): Unit =
+    beforeReplaceForTesting = hook
 
   private[streaming] def setAfterTargetCreatedHookForTesting(hook: Seq[String] => Unit): Unit =
     afterTargetCreatedHookForTesting = hook
@@ -2108,6 +2112,7 @@ object StreamingTableMetadata {
     var stream: StreamingCheckpointFileManager.CancellableOutputStream = null
     var closed                                                         = false
     try {
+      beforeReplaceForTesting(path)
       stream = manager.createAtomic(path, overwriteIfPossible = true)
       stream.write(bytes)
       stream.hflush()
