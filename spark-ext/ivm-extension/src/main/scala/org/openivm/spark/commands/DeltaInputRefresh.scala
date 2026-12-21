@@ -34,6 +34,9 @@ private[commands] object DeltaInputRefresh {
 
   private def transaction(intent: String): String = "openivm.inputs." + RewriteLineage.sha256Utf8(intent)
 
+  def withTransaction[A](spark: SparkSession, appId: String)(write: => A): A =
+    MvCommandHelper.withSessionConf(spark, Map(TxnId -> appId, TxnVersion -> "0"))(write)
+
   // Auto-compaction can commit before the writer returns. Prove the whole interval, not just its last commit.
   def provesTargetInterval(log: DeltaLog, start: Long, end: Long, expected: Option[String]): Boolean = {
     if (start < 0L || end < start) return false
@@ -319,7 +322,7 @@ private[commands] object DeltaInputRefresh {
         val appId = transaction(intent)
         profile.timeStep(update.step) {
           CommandLocalState.withDmlBypass {
-            MvCommandHelper.withSessionConf(spark, Map(TxnId -> appId, TxnVersion -> "0")) {
+            withTransaction(spark, appId) {
               update.write()
             }
           }

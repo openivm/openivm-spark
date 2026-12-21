@@ -44,7 +44,14 @@ If a CDF projection has pending retractions, the same proof lets it count
 duplicate rows in the compacted target before applying the changes. No
 intervening no-op refresh is needed. The read pin does not advance the
 catalog or consume any input ahead of the write. An exact rollback to the
-recorded version retains the original read pin instead.
+recorded version retains the original read pin instead. An ordinary refresh
+without a stored target ID also keeps its original pin and needs those files
+to remain readable. Neither case authorizes a maintenance rebind.
+
+For these projection writes, each target statement must prove its own Delta
+transaction. Only row-preserving maintenance may separate the verified writes
+and publication. A foreign write or `RESTORE` after apply fails the refresh
+without advancing the input cursor or publishing a receipt.
 
 For a scoped `INCREMENTAL STRICT` CDF window refresh, `incremental_executed`
 with reason `window_partition_keys` means the engine applied affected input
