@@ -450,33 +450,46 @@ object MvMetadata {
     s"$CompileCachePrefix:$sourceSchemaFingerprint:$tier:$suffix"
 }
 
-/** Reverse-edge value of a CREATE that protects its initial intercept load before writing it. */
+/** Reverse-edge value of an intercept CREATE that protects its initial load before reading its sources. */
 private[spark] object InterceptLoadEdge {
   val RecoveryMarkerKey: String = "_ivm_create_watermarks_v1"
   val LoadKey: String           = "_ivm_create_intercept_load_v1"
-  private val Version           = "intercept-load:v1"
+  private val Version           = "intercept-load:v2"
 
-  def encode(proof: String, loadId: String, location: String): String =
-    Seq(Version, proof, loadId, location).mkString("\n")
+  /** @param adoptable whether a CREATE retry may adopt the load; never for a replacement's unique path */
+  final case class Load(proof: String, loadId: String, sources: Seq[String], adoptable: Boolean, location: String)
 
-  /** Whether a CREATE retry could still adopt the load this edge protects: a committed Delta table at
-    * the recorded location carrying the edge's load id. Legacy, FULL and abandoned edges cannot.
-    * Unreadable state keeps the edge.
-    */
-  def mayAuthorizeReuse(spark: SparkSession, value: String): Boolean =
-    value.split("\n", 4) match {
-      case Array(Version, proof, loadId, location) if proof.nonEmpty && loadId.nonEmpty && location.nonEmpty =>
-        try {
-          val path = new org.apache.hadoop.fs.Path(location)
-          val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
-          fs.exists(new org.apache.hadoop.fs.Path(path, "_delta_log")) && {
-            val configuration = DeltaLog.forTable(spark, path).update().metadata.configuration
-            configuration.get(RecoveryMarkerKey).exists(_.equalsIgnoreCase("true")) &&
-            configuration.get(LoadKey).contains(loadId)
-          }
-        } catch { case scala.util.control.NonFatal(_) => true }
-      case _ => false
+  def encode(proof: String, loadId: String, location: String, sources: Seq[String], adoptable: Boolean): String = {
+    val names = sources.distinct.sorted.map(source =>
+      java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(RocksDBCodec.utf8(source))
+    )
+    Seq(Version, if (adoptable) "create" else "replace", proof, loadId, names.mkString(","), location).mkString("\n")
+  }
+
+  def decode(value: String): Option[Load] =
+    value.split("\n", 6) match {
+      case Array(Version, kind @ ("create" | "replace"), proof, loadId, names, location)
+          if proof.nonEmpty && loadId.nonEmpty && location.nonEmpty =>
+        Try(
+          names
+            .split(',')
+            .filter(_.nonEmpty)
+            .map(name => RocksDBCodec.fromUtf8(java.util.Base64.getUrlDecoder.decode(name)))
+        ).toOption.map(sources => Load(proof, loadId, sources.toSeq, kind == "create", location))
+      case _ => None
     }
+
+  /** Whether a committed Delta table at the load's location carries its id. Unreadable state counts as committed. */
+  def committed(spark: SparkSession, load: Load): Boolean =
+    try {
+      val path = new org.apache.hadoop.fs.Path(load.location)
+      val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
+      fs.exists(new org.apache.hadoop.fs.Path(path, "_delta_log")) && {
+        val configuration = DeltaLog.forTable(spark, path).update().metadata.configuration
+        configuration.get(RecoveryMarkerKey).exists(_.equalsIgnoreCase("true")) &&
+        configuration.get(LoadKey).contains(load.loadId)
+      }
+    } catch { case scala.util.control.NonFatal(_) => true }
 }
 
 /** RocksDB-backed catalog for materialized-view metadata. */
@@ -807,34 +820,79 @@ private[common] object RocksDbMvCatalogBackend extends MvCatalogBackend {
   }
 
   /** Readers of `source` that must still consume its stages, read from per-view metadata after a
-    * prune scan, with their bound intercept cuts. `None` while an unregistered CREATE could still
-    * adopt a committed load its edge protects, or when a reader cannot be read.
+    * prune scan, with their bound intercept cuts. `None` while a running CREATE holds an edge's
+    * load, while an unregistered view's complete committed load could still be adopted, or when a
+    * reader cannot be read. Any other load edge is retired before it is ignored, so no later CREATE
+    * adopts a load whose stages were pruned.
     */
   private[common] def currentReaders(
       spark: SparkSession,
       source: String
   ): Option[Map[String, Option[ChangeWatermark.TxnTs]]] =
     if (!OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source))) Some(Map.empty)
-    else
-      collectPrefix(openSourceDependencyDb(spark, source), DependentMvsCf, EmptyBytes).foldLeft(
+    else {
+      val db = openSourceDependencyDb(spark, source)
+      collectPrefix(db, DependentMvsCf, EmptyBytes).foldLeft(
         Option(Map.empty[String, Option[ChangeWatermark.TxnTs]])
       ) { case (readers, (key, value)) =>
         val reader = RocksDBCodec.fromUtf8(key)
+        val edge   = RocksDBCodec.fromUtf8(value)
+        val load   = InterceptLoadEdge.decode(edge)
         readers.flatMap { found =>
-          Try(readMetadataAtPath(spark, perMvDbPath(spark, reader))).toOption.flatMap {
-            case Some(meta)
-                if !meta.sourceTables.contains(source) || meta.refreshPolicy == RefreshPolicy.Full ||
-                  meta.properties.contains(DeltaSourcePolicy.Property) =>
-              Some(found)
-            case Some(meta) =>
-              Some(found + (reader -> meta.changeWatermarks.get(source).collect { case cut: ChangeWatermark.TxnTs =>
-                cut
-              }))
-            case None if InterceptLoadEdge.mayAuthorizeReuse(spark, RocksDBCodec.fromUtf8(value)) => None
-            case None                                                                             => Some(found)
-          }
+          // A CREATE registers before it releases its load, so check the lease before the registration.
+          if (load.exists(running => CreateLoadLease.isLive(spark, running.loadId))) None
+          else
+            Try(readMetadataAtPath(spark, perMvDbPath(spark, reader))).toOption.flatMap { registration =>
+              registration.filter(meta =>
+                meta.sourceTables.contains(source) && meta.refreshPolicy != RefreshPolicy.Full &&
+                  !meta.properties.contains(DeltaSourcePolicy.Property)
+              ) match {
+                case Some(meta) =>
+                  Some(found + (reader -> meta.changeWatermarks.get(source).collect { case cut: ChangeWatermark.TxnTs =>
+                    cut
+                  }))
+                case None =>
+                  load match {
+                    case Some(lost)
+                        if registration.isEmpty && lost.adoptable && recoverable(spark, reader, lost, edge) =>
+                      None
+                    case Some(_) =>
+                      retire(db, reader, edge, keep = registration.exists(_.sourceTables.contains(source)))
+                      Some(found)
+                    case None => Some(found)
+                  }
+              }
+            }
         }
       }
+    }
+
+  /** Whether a retry could adopt `load`: every source still carries `edge` and its Delta table committed. */
+  private def recoverable(spark: SparkSession, reader: String, load: InterceptLoadEdge.Load, edge: String): Boolean =
+    load.sources.forall(source => Try(dependency(spark, source, reader)).toOption.forall(_.contains(edge))) &&
+      InterceptLoadEdge.committed(spark, load)
+
+  /** After registration the view's bound cut replaces its load proof, so a later DROP leaves nothing to adopt. */
+  def expirePreparation(spark: SparkSession, name: TableIdentifier, sources: Seq[String], proof: String): Unit = {
+    val reader = serializeName(name)
+    sources.distinct.sorted.foreach { source =>
+      if (OpenIvmStatePaths.isExistingDb(OpenIvmStatePaths.sourceDependencyDbPath(spark, source)))
+        retire(openSourceDependencyDb(spark, source), reader, proof, keep = true)
+    }
+  }
+
+  /** Reduce `reader`'s edge to a plain entry, or delete it, only while it still holds `edge`. The
+    * comparison and the write share one session, so another driver's newer preparation survives.
+    */
+  private def retire(db: OpenIvmRocksDB, reader: String, edge: String, keep: Boolean): Unit =
+    db.withSession {
+      if (getUtf8(db, DependentMvsCf, dependentMvKey(reader)).contains(edge))
+        db.withBatch { batch =>
+          if (keep) OpenIvmRocksDBBatchOps.put(db, batch, DependentMvsCf, dependentMvKey(reader), EmptyBytes)
+          else OpenIvmRocksDBBatchOps.delete(db, batch, DependentMvsCf, dependentMvKey(reader))
+        }
+      ()
+    }
 
   def upsert(spark: SparkSession, meta: MvMetadata): Unit =
     upsertWithConsumed(spark, meta, Nil)
@@ -1310,9 +1368,21 @@ object MvCatalog {
         RocksDbMvCatalogBackend.discardPreparation(spark, name, sources, proof)
       }
 
+  /** After publication, the registration's bound cut replaces the load proof `proof` in its edges. */
+  private[spark] def expirePreparation(
+      spark: SparkSession,
+      name: TableIdentifier,
+      sources: Seq[String],
+      proof: String
+  ): Unit =
+    if (!FeatureGate.deltaCatalogEnabled(spark))
+      OpenIvmStateBarrier.withMutation(spark) {
+        RocksDbMvCatalogBackend.expirePreparation(spark, name, sources, proof)
+      }
+
   /** Starts [[prepareCreate]] plus early publication of the reverse-dependency
     * entries. Intercept readers need their edges before CTAS so pruning protects
-    * an interrupted initial load. Other loads can overlap the shard fsyncs with
+    * a running or interrupted initial load. Other loads can overlap the shard fsyncs with
     * CTAS. Callers must [[PreparedCreate.await]] before publication or
     * cleanup, and must not hold the state barrier while waiting.
     */

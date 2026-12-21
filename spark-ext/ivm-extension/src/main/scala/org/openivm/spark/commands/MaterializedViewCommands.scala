@@ -2370,14 +2370,21 @@ private[commands] object MvCommandHelper {
     RewriteLineage.sha256Utf8(MvDependencyMapJson.writeValueAsString(fields))
   }
 
-  /** The reverse-edge value that lets a retry adopt this load at `location`. */
+  /** The reverse-edge value of this load at `location`. Only a fresh CREATE's load is ever adopted on retry. */
   def interceptLoadEdge(
       query: String,
       sources: Seq[String],
       properties: Map[String, String],
-      location: String
+      location: String,
+      adoptable: Boolean = true
   ): String =
-    InterceptLoadEdge.encode(interceptLoadProof(query, sources, properties), properties(InterceptLoadKey), location)
+    InterceptLoadEdge.encode(
+      interceptLoadProof(query, sources, properties),
+      properties(InterceptLoadKey),
+      location,
+      sources,
+      adoptable
+    )
 
   def renderTableProperties(properties: Map[String, String]): Seq[String] = {
     def quoted(value: String): String = s"'${value.replace("'", "''")}'"
@@ -4704,7 +4711,8 @@ case class CreateMaterializedViewCommand(
     val createClockMicros = EvaluationClock.now()
     var createClock       = EvaluationClock.NotEvaluated
     val preparationProof =
-      if (protectBeforeLoad) interceptLoadEdge(originalQueryText, qualNames, watermarkProps, dataLocation)
+      if (protectBeforeLoad)
+        interceptLoadEdge(originalQueryText, qualNames, watermarkProps, dataLocation, adoptable = replaced.isEmpty)
       else UUID.randomUUID().toString
     def discardIfRolledBack(): Unit = {
       // Artifact deletion is best effort. Never unprotect a CTAS that could still be retried.
@@ -4712,6 +4720,10 @@ case class CreateMaterializedViewCommand(
       if (!path.getFileSystem(spark.sessionState.newHadoopConf()).exists(path))
         MvCatalog.discardPreparation(spark, name, meta.sourceTables, preparationProof)
     }
+    // Held from before the edges exist until publication or rollback. While it is held, another
+    // driver's prune keeps every stage of the load's sources.
+    val loadLease =
+      if (protectBeforeLoad) Some(CreateLoadLease.acquire(spark, watermarkProps(InterceptLoadKey))) else None
     try {
       def startPreparation(): Unit =
         preparedMetadata = Some(MvCatalog.prepareCreateAsync(spark, name, meta.sourceTables, preparationProof))
@@ -4724,7 +4736,7 @@ case class CreateMaterializedViewCommand(
         }
         profile.appendStep("create_prepare_metadata_background", "", preparationMs)
       }
-      if (replaced.isEmpty) {
+      if (replaced.isEmpty || protectBeforeLoad) {
         startPreparation()
         if (protectBeforeLoad) awaitPreparation()
       }
@@ -5083,10 +5095,12 @@ case class CreateMaterializedViewCommand(
         }
 
         if (replaced.isDefined) {
-          // A replacement's unique path is never adopted on retry. Prepare at the swap,
-          // retaining the same first-shard legacy dependency discovery as a fresh CREATE.
-          startPreparation()
-          awaitPreparation()
+          // A replacement that protects no load prepares at the swap, retaining the same
+          // first-shard legacy dependency discovery as a fresh CREATE.
+          if (!protectBeforeLoad) {
+            startPreparation()
+            awaitPreparation()
+          }
           CommandConcurrencyInjection.maybeBeforeReplacePublication()
         }
         profile.timeStep("create_mv_publish_metadata", s"sources=${meta.sourceTables.size}") {
@@ -5139,6 +5153,12 @@ case class CreateMaterializedViewCommand(
               StagingCatalog.recordCompletedRefresh(spark, metaName(meta.name), token, version, writtenDataTableId.get)
             )
             publicationCommitted = true
+            if (protectBeforeLoad)
+              try MvCatalog.expirePreparation(spark, name, meta.sourceTables, preparationProof)
+              catch {
+                case NonFatal(error) =>
+                  logWarning(s"[openivm] ${metaName(name)} is registered but its edges keep the load proof: $error")
+              }
           }
         }
       }
@@ -5162,6 +5182,7 @@ case class CreateMaterializedViewCommand(
         }
         throw t
     } finally {
+      loadLease.foreach(_.release())
       groupedInitialView.foreach(spark.catalog.dropTempView)
       if (!publicationCommitted) rangeBaseline.foreach(_.discardAfterFailedCreate(meta))
       cdfInitialView.foreach(spark.catalog.dropTempView)

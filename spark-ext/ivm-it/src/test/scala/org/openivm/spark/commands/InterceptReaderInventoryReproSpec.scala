@@ -41,6 +41,35 @@ class InterceptReaderInventoryReproSpec extends IvmParitySpecBase("intercept-rea
     ).collect()
   }
 
+  /** A CREATE of `view` whose driver was lost after its CTAS committed. `text` is a registered
+    * view's identical query text. The load and its edges remain, with no registration.
+    */
+  private def loseAfterLoad(view: TableIdentifier, ddl: String, text: String, inputs: Seq[String]): Unit = {
+    val canonical = new Path(MvCommandHelper.mvLocation(spark, view))
+    val fs        = canonical.getFileSystem(spark.sessionState.newHadoopConf())
+    val stop      = new IllegalStateException("after CTAS")
+    var lost      = Option.empty[(Path, String)]
+    val failure = intercept[Exception] {
+      CommandConcurrencyInjection.withAfterCreateDataWrite {
+        val location = Seq(view, MvCommandHelper.dataTableId(view))
+          .map(MvCommandHelper.mvLocation(spark, _))
+          .find(location => fs.exists(new Path(location, "_delta_log")))
+          .get
+        val load = MvCommandHelper.recoverCreateWatermarkProperties(spark, location).get
+        val edge = MvCommandHelper.interceptLoadEdge(text, inputs, load, location)
+        if (MvCatalog.protectsLoad(spark, view, inputs, edge)) lost = Some(new Path(location) -> edge)
+        // Keep the committed CTAS apart from the in-process rollback, as on a lost driver.
+        fs.rename(new Path(location), new Path(canonical.getParent, s"${view.table}_saved"))
+        throw stop
+      }(sql(ddl).collect())
+    }
+    causes(failure) should contain(stop)
+    val (path, edge) = lost.getOrElse(fail("the CREATE did not protect its load"))
+    fs.rename(new Path(canonical.getParent, s"${view.table}_saved"), path) shouldBe true
+    // A lost driver never discards: restore the edges observed when the load committed.
+    MvCatalog.prepareCreateAsync(spark, view, inputs, edge).await()
+  }
+
   it("retires a reclaimed pending load's edge when its retry fails") {
     val source  = "default.iri_reclaim_fail_src"
     val query   = s"SELECT id FROM $source"
@@ -218,5 +247,58 @@ class InterceptReaderInventoryReproSpec extends IvmParitySpecBase("intercept-rea
     assertMvCorrect(full.unquotedString, query)
     refreshMv(fast)
     assertMvCorrect(fast, query)
+  }
+
+  it("retires a superseded load's edges before pruning past them, so a later retry refuses the load") {
+    val source = "default.iri_superseded_src"
+    val other  = "default.iri_superseded_other"
+    val query  = s"SELECT id FROM $source"
+    val fast   = "iri_superseded_fast"
+    val late   = "iri_superseded_late"
+    val view   = TableIdentifier("iri_superseded_mv", Some("default"))
+    val ddl    = s"CREATE MATERIALIZED VIEW ${view.unquotedString} AS $query"
+    Seq(source, other).foreach { table =>
+      sql(s"CREATE TABLE $table (id INT) USING DELTA")
+      sql(s"INSERT INTO $table VALUES (1)")
+    }
+    sql(s"CREATE MATERIALIZED VIEW $fast AS $query")
+    loseAfterLoad(view, ddl, MvCatalog.lookup(spark, TableIdentifier(fast)).get.querySql, sources(fast))
+    sql(s"CREATE MATERIALIZED VIEW ${view.unquotedString} REFRESH POLICY FULL AS SELECT id FROM $other")
+    sql(s"INSERT INTO $source VALUES (2)")
+    val stage = latestStage(source, fast)
+    sql(s"CREATE MATERIALIZED VIEW $late AS $query")
+    refreshMv(fast)
+    StagingCatalog.referencedStagingPaths(spark) should not contain stage
+    sql(s"DROP MATERIALIZED VIEW ${view.unquotedString}")
+    val failure = intercept[Exception](sql(ddl).collect())
+    causes(failure).map(_.getMessage).mkString(" ") should include("unprotected intercept CREATE")
+    MvCatalog.lookup(spark, view) shouldBe empty
+    assertMvCorrect(fast, query)
+    assertMvCorrect(late, query)
+  }
+
+  it("prunes past the fragment a DROP leaves of a lost load, which no retry can adopt") {
+    val source = "default.iri_fragment_src"
+    val other  = "default.iri_fragment_other"
+    val query  = s"SELECT id FROM $source UNION ALL SELECT id FROM $other"
+    val fast   = "iri_fragment_fast"
+    val view   = TableIdentifier("iri_fragment_mv", Some("default"))
+    val ddl    = s"CREATE MATERIALIZED VIEW ${view.unquotedString} AS $query"
+    Seq(source, other).foreach { table =>
+      sql(s"CREATE TABLE $table (id INT) USING DELTA")
+      sql(s"INSERT INTO $table VALUES (1)")
+    }
+    sql(s"CREATE MATERIALIZED VIEW $fast AS $query")
+    loseAfterLoad(view, ddl, MvCatalog.lookup(spark, TableIdentifier(fast)).get.querySql, sources(fast))
+    // A later definition over `other` alone removes that source's edge when it is dropped.
+    sql(s"CREATE MATERIALIZED VIEW ${view.unquotedString} REFRESH POLICY FULL AS SELECT id FROM $other")
+    sql(s"DROP MATERIALIZED VIEW ${view.unquotedString}")
+    sql(s"INSERT INTO $source VALUES (2)")
+    val stage = latestStage(source, fast)
+    refreshMv(fast)
+    StagingCatalog.referencedStagingPaths(spark) should not contain stage
+    assertQuietReplay(fast, query)
+    val failure = intercept[Exception](sql(ddl).collect())
+    causes(failure).map(_.getMessage).mkString(" ") should include("unprotected intercept CREATE")
   }
 }

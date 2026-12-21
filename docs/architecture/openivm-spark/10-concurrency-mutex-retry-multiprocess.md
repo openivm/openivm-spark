@@ -557,17 +557,29 @@ In intercept mode with the RocksDB catalog, `postRefreshCleanup` orders the work
 1. Commit the target version and input staging receipts in one MV shard batch (`MvCatalog.finalizeIntercept`).
 1. List dependents and prune staging rows covered by their receipts or tagged initial instants.
 
-A fresh incremental intercept CREATE records a load ID in Delta and prepares RocksDB reverse
-edges before CTAS. Each edge holds a proof of the load, query, sources and saved cuts, plus the
-load ID and location. A preparation replaces the reader's own older edge. CREATE holds each
-intercept source lock until publication, so no newer stage appears on the same driver while it runs.
+Every incremental intercept CREATE, fresh or replacement, records a load ID in Delta and prepares
+RocksDB reverse edges before CTAS. Each edge holds a proof of the load, query, sources and saved
+cuts, plus the load ID, its sources, its location and whether a retry may adopt it. A
+replacement's unique path is never adopted. A preparation replaces the reader's own older edge.
+CREATE holds each intercept source lock until publication, so no newer stage appears on the same
+driver while it runs.
 
-After selecting deletion candidates, write and runtime-empty refreshes re-read each source's
-edges and its readers' current metadata. Every registered incremental reader must still cover a
-candidate with its cut or a receipt, whatever the catalog listing saw. An unpublished reader's
-edge keeps stages only while a committed Delta table at its location carries its load ID, so a
-retry could adopt it. Edges of reclaimed, rolled-back, restored, FULL and pre-upgrade loads, and
-edges to sources a registered reader no longer reads, keep nothing.
+From before it writes the edges until publication or rollback, CREATE also holds an exclusive
+lock keyed by its load ID in `_openivm-create-loads.lock` beside the state root. The operating
+system drops it with the driver, so drivers that share the state root see which loads are still
+running, without a timeout. Publication then reduces the edges to plain entries: the bound cut
+takes over, and a later DROP leaves no proof to adopt.
+
+After selecting deletion candidates, write and runtime-empty refreshes and unconsumed-parent
+cleanup re-read each source's edges and its readers' current metadata. Every registered
+incremental reader must still cover a candidate with its cut or a receipt, whatever the catalog
+listing saw. Any other edge keeps every stage of the source while its load is running, or while
+the view is unregistered and a retry could adopt the load: a committed Delta table at its
+location carries its load ID and each of its sources still carries the same edge. Otherwise the
+edge is retired before its stages are pruned, in the RocksDB session that compares it, so no later
+retry adopts the load. It is deleted, or reduced to a plain entry while a registration still reads
+the source. This covers reclaimed, rolled-back, restored, superseded, FULL and replacement loads,
+and fragments a DROP leaves behind.
 
 A retry checks every original edge **before** preparation. If a restore predates those edges,
 or an older load lacks this proof, CREATE refuses to adopt the rows. Recreating an edge cannot
@@ -575,8 +587,8 @@ recover a stage already pruned. The Delta catalog has no such proof and uses onl
 pruning.
 
 Rollback removes only this attempt's edges after the load path is gone and only for sources
-not used by a surviving registration. Replacement builds at fresh paths and publishes its
-dependencies at the swap. Uncertain cleanup can still delay reclamation.
+not used by a surviving registration. Replacement builds at fresh paths. Uncertain cleanup can
+still delay reclamation. Only drivers sharing one state root see each other's running loads.
 The target Delta commit and the RocksDB batch are still separate.
 
 ### Window A: crash after execute, before `MvCatalog.advance`

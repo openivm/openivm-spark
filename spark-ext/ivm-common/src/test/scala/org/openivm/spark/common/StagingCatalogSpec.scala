@@ -211,7 +211,7 @@ class StagingCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers
       remaining shouldBe Set(dPartial.stagingPath, dNone.stagingPath)
     }
 
-    it("retains a parent delta for an unpublished child only while its edge names the committed load") {
+    it("retains a parent delta for an unpublished child only while its load is running or recoverable") {
       val parent   = "default.orders_prune_parent"
       val child    = TableIdentifier("mv_pending_child", Some("default"))
       val location = s"$warehouseDir/pending_child_load"
@@ -229,11 +229,19 @@ class StagingCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matchers
         StagingCatalog.pruneAfterRefresh(spark, parent, Seq.empty, pruneOwnDelta = true)
         !StagingCatalog.pendingGarbage(spark).contains(path)
       }
-      retained(InterceptLoadEdge.encode("proof", loadId, location), 4000L) shouldBe true
-      retained(InterceptLoadEdge.encode("proof", "reclaimed", location), 4001L) shouldBe false
-      retained(InterceptLoadEdge.encode("proof", loadId, s"$warehouseDir/restored"), 4002L) shouldBe false
-      retained("", 4003L) shouldBe false
-      retained(UUID.randomUUID().toString, 4004L) shouldBe false
+      def edge(id: String, at: String = location, sources: Seq[String] = Seq(parent), adoptable: Boolean = true) =
+        InterceptLoadEdge.encode("proof", id, at, sources, adoptable)
+      retained(edge(loadId), 4000L) shouldBe true
+      retained(edge("reclaimed"), 4001L) shouldBe false
+      retained(edge(loadId, at = s"$warehouseDir/restored"), 4002L) shouldBe false
+      retained(edge(loadId, sources = Seq(parent, "default.orders_prune_dropped")), 4003L) shouldBe false
+      retained(edge(loadId, adoptable = false), 4004L) shouldBe false
+      val running = CreateLoadLease.acquire(spark, "running")
+      try retained(edge("running", at = s"$warehouseDir/unwritten"), 4005L) shouldBe true
+      finally running.release()
+      retained(edge("running", at = s"$warehouseDir/unwritten"), 4006L) shouldBe false
+      retained("", 4007L) shouldBe false
+      retained(UUID.randomUUID().toString, 4008L) shouldBe false
     }
 
     it("prunes only through the tagged CREATE instant across JVM time zones and preserves legacy text on rewrite") {
