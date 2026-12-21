@@ -394,7 +394,16 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
         CdfWatermarkCatalog.get(spark, view.name, source) shouldBe Some(head)
         mvDataVersion(view.name) shouldBe end
       }
+      // Prior releases signed SET strings before normalizing the two read flags.
+      val saved = meta(view.name)
+      val digest = MvCommandHelper.withSessionConf(spark, Map(option -> "tRuE")) {
+        FullSourceSnapshot.settings(spark, ignoreBinaryOutputStyle = true)
+      }
+      val clock  = saved.properties(ClockedCdf.Property)
+      val legacy = s"${clock.takeWhile(_ != '|')}|$digest:${clock.split(':').last}"
+      MvCatalog.updateProperties(spark, saved.name, saved.properties.updated(ClockedCdf.Property, legacy))
       refreshMv(view.name)
+      meta(view.name).properties(ClockedCdf.Property) should endWith(legacy.dropWhile(_ != '|'))
       assertMvCorrect(view.name, query)
     }
   }
@@ -411,7 +420,14 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
       sql(s"INSERT INTO $src VALUES (2, 20)")
       refused(view.refresh, view.policy)
     }
-    val before = meta(view.name)
+    val before     = meta(view.name)
+    val retry      = s"CREATE MATERIALIZED VIEW IF NOT EXISTS ${view.name} REFRESH POLICY ${view.policy} AS $query"
+    val inspection = new com.fasterxml.jackson.databind.ObjectMapper().readTree(DeltaInputPlan.explain(spark, retry))
+    inspection.get("scope_sha256").asText() shouldBe before.properties(MvMetadata.DefinitionIdentityKey)
+    val permit = DeltaInputPlan.approve(spark, retry, inspection.get("approval_sha256").asText())
+    try sql(retry).collect()
+    finally DeltaInputPlan.release(spark, permit)
+    meta(view.name) shouldBe before
     MvCommandHelper.withSessionConf(spark, Map("spark.sql.session.timeZone" -> "America/New_York")) {
       intercept[IllegalArgumentException](DeltaInputPlan.explain(spark, view.refresh))
       intercept[IllegalArgumentException](sql(view.refresh).collect())
@@ -432,5 +448,45 @@ class LenientFileReadsCdfSpec extends IvmParitySpecBase("lenient-file-reads") wi
     sql(s"INSERT OVERWRITE TABLE $src VALUES (3, 30)")
     sql(view.refresh).head().getString(6) shouldBe "whole_source_overwrite"
     assertMvCorrect(view.name, s"SELECT k, v FROM $src")
+  }
+
+  it("rejects incomplete prior cuts before repairing cursors even when DISTINCT masks a missing retained row") {
+    MvCommandHelper.withSessionConf(spark, Map(FeatureGate.CatalogBackendKey -> "delta")) {
+      val src = "lfr_partial"
+      sql(s"CREATE TABLE $src (part INT, stamp INT, id INT) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,1,1)")
+      val first = spark.table(src).inputFiles.toSet
+      sql(s"INSERT INTO $src VALUES (1,1,2)")
+      val second = spark.table(src).inputFiles.toSet -- first
+      second.size shouldBe 1
+      val path     = Paths.get(new URI(second.head))
+      val bytes    = Files.readAllBytes(path)
+      val exact    = "lfr_partial_exact"
+      val retained = "lfr_partial_retained"
+      val input    = s"default.$src WITH ('changeFeedMode'='log','skipChangeCommits'='true')"
+      val latest = s"""WITH p AS (SELECT max(part) AS part FROM $input),
+        | s AS (SELECT a.part, max(a.stamp) AS stamp FROM $input a
+        | JOIN p ON a.part=p.part GROUP BY a.part)
+        | SELECT DISTINCT t.part FROM $input t JOIN s ON t.part=s.part AND t.stamp=s.stamp
+        | WHERE t.id > 0""".stripMargin
+      Files.delete(path)
+      try
+        MvCommandHelper.withSessionConf(spark, Map(Missing -> "true")) {
+          View(exact, "INCREMENTAL STRICT", s"SELECT id FROM $src WITH ('changeFeedMode'='cdf')", subscribed = true)
+            .create()
+          View(retained, "INCREMENTAL STRICT", latest, subscribed = true).create()
+        }
+      finally Files.write(path, bytes)
+      sql(s"INSERT INTO $src VALUES (1,1,3)")
+      Seq(exact -> "id", retained -> "part").foreach { case (name, column) =>
+        val saved = meta(name)
+        CdfWatermarkCatalog.removeForView(spark, name)
+        intercept[IllegalArgumentException](refreshMv(name)).getMessage should include("incomplete")
+        meta(name) shouldBe saved
+        mvDataVersion(name) shouldBe saved.lastVersion
+        CdfWatermarkCatalog.get(spark, name, saved.sourceTables.head) shouldBe None
+        assertMvCorrect(name, s"SELECT 1 AS $column")
+      }
+    }
   }
 }

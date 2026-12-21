@@ -2090,8 +2090,15 @@ class MaterializedViewCommandsSpec extends AnyFunSpec with Matchers with BeforeA
 
       spark.sql(s"CREATE MATERIALIZED VIEW ${name.table} AS $viewBody").collect()
       val rowsAtLocation = DeltaTable.forPath(spark, location).toDF.count()
+      val registered     = MvCatalog.lookup(spark, name).get
       spark.sql(s"DROP TABLE IF EXISTS ${MvCommandHelper.sqlIdent(name)}")
       MvCatalog.remove(spark, name)
+      // Leave the load as a CREATE whose driver was lost after its CTAS: unregistered, with the
+      // reverse edges a retry needs before it may adopt the path.
+      val load = MvCommandHelper.recoverCreateWatermarkProperties(spark, registered.location).get
+      val edge =
+        MvCommandHelper.interceptLoadEdge(registered.querySql, registered.sourceTables, load, registered.location)
+      MvCatalog.prepareCreateAsync(spark, registered.name, registered.sourceTables, edge).await()
 
       spark.catalog.tableExists(name.table) shouldBe false
       MvCatalog.lookup(spark, name) shouldBe empty

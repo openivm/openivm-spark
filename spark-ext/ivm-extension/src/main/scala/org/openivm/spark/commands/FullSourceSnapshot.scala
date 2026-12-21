@@ -88,31 +88,46 @@ private[commands] object FullSourceSnapshot {
     spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
   }
 
+  // Older SQLConf digests contain the original spelling of SET, including mixed-case false.
+  private val readFlags = {
+    val common = Vector("false", "true", "FALSE", "TRUE", "False", "True")
+    val variants = Vector("false", "true").flatMap { word =>
+      word.foldLeft(Vector("")) { (prefixes, c) => prefixes.flatMap(p => Vector(p + c, p + c.toUpper)) }
+    }
+    (common ++ variants).distinct
+  }
+
   // The clock sees expanded views; the subscription scope sees the original query. Both digests
   // must describe the same SQL settings. Never install candidate values on a session or a reader.
   def clockSettings(
       spark: SparkSession,
       clockPlan: LogicalPlan,
       scopePlan: LogicalPlan
-  ): Iterator[(String, String)] = {
-    val conf = spark.sessionState.conf
-    val raw  = SqlSettingsDigestInput(spark)
-    def reads(corrupt: Boolean, missing: Boolean): Map[String, String] =
-      raw
-        .updated("spark.sql.files.ignoreCorruptFiles", corrupt.toString)
-        .updated("spark.sql.files.ignoreMissingFiles", missing.toString)
+  ): Iterator[(String, String, Boolean)] = {
+    val conf                        = spark.sessionState.conf
+    val raw                         = SqlSettingsDigestInput(spark)
+    val corrupt                     = "spark.sql.files.ignoreCorruptFiles"
+    val missing                     = "spark.sql.files.ignoreMissingFiles"
+    val lenient                     = conf.ignoreCorruptFiles || conf.ignoreMissingFiles
+    def reads(c: String, m: String) = raw.updated(corrupt, c).updated(missing, m)
 
-    val live = reads(conf.ignoreCorruptFiles, conf.ignoreMissingFiles)
+    val live = reads(conf.ignoreCorruptFiles.toString, conf.ignoreMissingFiles.toString)
     val prior =
-      if (conf.ignoreCorruptFiles || conf.ignoreMissingFiles) Iterator.empty
-      else Iterator(reads(true, false), reads(false, true), reads(true, true))
+      if (lenient) Iterator.empty
+      else
+        for {
+          c <- readFlags.iterator
+          m <- readFlags.iterator
+          input = reads(c, m)
+          if input != live && input != raw
+        } yield input -> (c.toBoolean || m.toBoolean)
     val ignoreClockStyle = !usesBinary(clockPlan)
     val ignoreScopeStyle = if (clockPlan eq scopePlan) ignoreClockStyle else !usesBinary(scopePlan)
-    // Sign the effective booleans, not the spelling of SET. Keep existing raw signatures readable.
-    (Iterator.single(live) ++ Iterator.single(raw).filterNot(_ == live) ++ prior).map { input =>
+    val current          = (Iterator.single(live) ++ Iterator.single(raw).filterNot(_ == live)).map(_ -> lenient)
+    (current ++ prior).map { case (input, wasLenient) =>
       def digest(ignoreStyle: Boolean) = settingsDigest(spark, input, ignoreStyle, ignorePartitionSizing = false)
       val clock                        = digest(ignoreClockStyle)
-      clock -> (if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle))
+      (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
     }
   }
 

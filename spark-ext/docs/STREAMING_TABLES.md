@@ -325,7 +325,13 @@ checkpoint when the archive setting is absent or the move cannot complete.
 Before stopping writers, it checks the normalized archive root against the
 root table and every streaming and materialized target in the cascade. Keep
 the archive and managed data directories disjoint and on the same filesystem
-as the streaming checkpoints so the move can use a directory rename.
+as the streaming checkpoints so the move can use a directory rename. Cascade
+preflight also resolves each complete per-target archive destination, including
+qualified namespace segments and filesystem symlinks, and checks it against all
+paths that the operation can delete before stopping writers. This includes
+fresh rebuilds and retries using a saved reset plan. Archive writes repeat
+the destination check. A leaf materialized view can be dropped or replaced
+without a streaming archive setting.
 
 If a DROP is interrupted, keep the same warehouse and archive root and retry
 the original DROP. `DROP STREAMING TABLE IF EXISTS` also finishes a pending
@@ -447,7 +453,14 @@ Before a streaming DROP or a materialized DROP with streaming dependents,
 OpenIVM synchronously publishes the dependency graph. It removes each
 child's exact parent markers before retiring the local edges. A retry can
 reconcile a restored edge after its marker was removed only for a verified,
-archived child. Unexplained markers still prevent the cascade.
+archived child. Materialized DROP cascades archive a generation-bound witness
+for the root before retiring any descendant. That witness records intent, not
+removal: a still-live root must include its current readers on retry. A shared
+descendant needs one archive proving every planned parent generation. If an
+earlier DROP recorded only part of a diamond, finish that narrower DROP first.
+A receipt-less v1 event in a live checkpoint must match the target generation,
+action and root. Nested v1 cascades may name that same root instead of the
+immediate parent as the cause. Unexplained markers still prevent the cascade.
 
 If the graph is incomplete, restore a current snapshot or resubmit the
 missing declarations in source order before retrying. Resuming a legacy

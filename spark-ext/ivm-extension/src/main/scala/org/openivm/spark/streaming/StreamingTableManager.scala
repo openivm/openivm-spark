@@ -160,6 +160,12 @@ object StreamingTableManager {
       inputs: Option[StreamingInputScope]
   )
 
+  private[spark] final case class CascadePlan(
+      root: StreamingTableCascadeTarget,
+      descendants: Seq[StreamingTableCascadeTarget],
+      parentsByIdentity: Map[String, Seq[StreamingTableCascadeTarget]]
+  )
+
   private[spark] def inputPlan(spark: SparkSession, spec: StreamingTableSpec): Option[DeltaInputPlan.Scope] =
     SparkSessionAccess.withActiveSession(spark) {
       prepare(spark, spec).inputs.map(_.scope)
@@ -606,7 +612,8 @@ object StreamingTableManager {
     val drop        = planned.get
     val target      = drop.target
     val manifest    = drop.manifest
-    val descendants = resolveCascadeDescendants(spark, dropNode(drop), forDrop = true)
+    val plan        = resolveCascadePlan(spark, dropNode(drop), forDrop = true)
+    val descendants = plan.descendants
     insight.selectBranch(org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S8)
     StreamingInsightEvents.branch(
       spark,
@@ -639,8 +646,8 @@ object StreamingTableManager {
       StreamingTableRegistry.withTargetLocks(spark, streamingLockKeys, admissionDeadline) {
         if (StreamingDropRecovery.resolve(spark, name) != planned)
           StreamingTableErrors.invalid(s"Target ${target.sqlIdentifier} changed during DROP admission")
-        val verifiedDescendants = resolveCascadeDescendants(spark, dropNode(drop), forDrop = true)
-        if (verifiedDescendants != descendants)
+        val verifiedPlan = resolveCascadePlan(spark, dropNode(drop), forDrop = true)
+        if (verifiedPlan != plan)
           StreamingTableErrors.invalid(
             s"Downstream dependencies for ${target.sqlIdentifier} changed during DROP admission"
           )
@@ -655,7 +662,7 @@ object StreamingTableManager {
         ) {
           if (
             StreamingDropRecovery.resolve(spark, name) != planned ||
-            resolveCascadeDescendants(spark, dropNode(drop), forDrop = true) != descendants
+            resolveCascadePlan(spark, dropNode(drop), forDrop = true) != plan
           )
             StreamingTableErrors.invalid(s"Target or dependencies of ${target.sqlIdentifier} changed after stopping")
           dropResolvedCascade(
@@ -669,7 +676,8 @@ object StreamingTableManager {
             ),
             deadline = insight.stopDeadline,
             insightOperation = org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Streaming,
-            root = Some(dropNode(drop).target)
+            root = Some(plan.root),
+            parentsByIdentity = plan.parentsByIdentity
           )
           val stopped = before.copy(status = "stopped", isActive = false)
           StreamingInsightEvents.action(
@@ -1277,11 +1285,7 @@ object StreamingTableManager {
         s"Downstream dependencies for ${target.sqlIdentifier} changed during rebuild admission; resubmit CREATE"
       )
     pending.foreach(StreamingDependencyWitness.verifyReset(spark, _))
-    StreamingTableMetadata.checkArchiveRoot(
-      spark,
-      target.dataPath +: descendants.flatMap(deletionPaths(spark, _)),
-      required = true
-    )
+    checkCascadeArchives(spark, Some(streamingTarget(target, manifest)), descendants)
     val branchCode =
       if (pending.nonEmpty) org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S7
       else org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S5
@@ -1503,8 +1507,10 @@ object StreamingTableManager {
       context: StreamingArchiveContext,
       deadline: LifecycleDeadline,
       insightOperation: String = org.openivm.spark.insights.OpenIvmInsightsContract.Operation.Drop,
-      root: Option[StreamingTableCascadeTarget] = None
-  ): Unit =
+      root: Option[StreamingTableCascadeTarget] = None,
+      parentsByIdentity: Map[String, Seq[StreamingTableCascadeTarget]] = Map.empty
+  ): Unit = {
+    checkCascadeArchives(spark, root, descendants)
     StreamingTableStopLifecycle.afterStops(
       Seq(() => stopCascadeWriters(spark, descendants, deadline, context.operationId, insightOperation))
     ) {
@@ -1513,6 +1519,28 @@ object StreamingTableManager {
       val byIdentity = (root.toSeq ++ descendants).map(t => t.identity -> t).toMap
       if (StreamingDependencyWitness.configured(spark) && byIdentity.values.exists(_.kind == "streaming"))
         StreamingDependencyCatalog.backupNow(spark)
+      // Retiring even one child can leave the same driver's next plan empty.
+      if (descendants.nonEmpty) {
+        root.filter(_.kind == "materialized").foreach { target =>
+          val name = tableIdentifier(target.name)
+          val meta = MvCatalog
+            .lookup(spark, name)
+            .getOrElse(
+              StreamingTableErrors
+                .invalid(s"Materialized cascade root '${name.unquotedString}' disappeared during DROP")
+            )
+          val current = materializedNode(spark, meta).target
+          if (current != target)
+            StreamingTableErrors.invalid(s"Materialized cascade root '${name.unquotedString}' changed during DROP")
+          val ownership = MaterializedViewLifecycle.liveOwnership(spark, name, meta)
+          if (ownership.dataOwned && !ownership.dataTableId.contains(target.deltaTableId))
+            StreamingTableErrors
+              .invalid(s"Materialized cascade root '${name.unquotedString}' changed physical generation")
+          if (!ownership.dataOwned && StreamingDropRecovery.materializedRootArchive(spark, target).isEmpty)
+            StreamingTableErrors.invalid(s"Cannot prove materialized cascade root '${name.unquotedString}'")
+          StreamingTableMetadata.archiveMaterializedTarget(spark, target, context, rootDrop = true)
+        }
+      }
       descendants.foreach { descendant =>
         val targetName = descendant.name.mkString(".")
         val causedBy   = descendant.causedBy.orElse(context.causedBy)
@@ -1537,7 +1565,11 @@ object StreamingTableManager {
             deadline,
             insightOperation,
             normalDrop = true,
-            dropParent = causedBy.flatMap(byIdentity.get)
+            dropParent = causedBy.flatMap(byIdentity.get),
+            dropParents = parentsByIdentity.getOrElse(
+              descendant.identity,
+              causedBy.flatMap(byIdentity.get).toSeq
+            )
           )
           emitCascadeDropActions(
             spark,
@@ -1580,6 +1612,7 @@ object StreamingTableManager {
         }
       }
     }
+  }
 
   private def stopCascadeWriters(
       spark: SparkSession,
@@ -1643,18 +1676,7 @@ object StreamingTableManager {
           s"Missing streaming dependencies for ${root.sqlIdentifier}; resubmit its declaration before cleanup"
         )
       case None =>
-        CascadeNode(
-          StreamingTableCascadeTarget(
-            kind = "streaming",
-            name = root.name,
-            identity = root.identity,
-            dataPath = root.dataPath,
-            deltaTableId = root.deltaTableId,
-            tableId = root.tableId,
-            sourcePaths = manifest.sourcePaths
-          ),
-          formatVersion = 1
-        )
+        CascadeNode(streamingTarget(root, manifest), formatVersion = 1)
     }
     resolveCascadeDescendants(spark, rootNode)
   }
@@ -1663,7 +1685,14 @@ object StreamingTableManager {
       spark: SparkSession,
       meta: MvMetadata
   ): Seq[StreamingTableCascadeTarget] =
-    resolveCascadeDescendants(spark, materializedNode(spark, meta), forDrop = true)
+    resolveMaterializedCascadePlan(spark, meta).descendants
+
+  private[spark] def resolveMaterializedCascadePlan(spark: SparkSession, meta: MvMetadata): CascadePlan = {
+    val root = materializedNode(spark, meta)
+    val recovering = materializedAbsent(spark, root.target) &&
+      StreamingDropRecovery.materializedRootArchive(spark, root.target).nonEmpty
+    resolveCascadePlan(spark, root.copy(unlinked = recovering), forDrop = true)
+  }
 
   private final case class CascadeNode(
       target: StreamingTableCascadeTarget,
@@ -1671,21 +1700,44 @@ object StreamingTableManager {
       unlinked: Boolean = false
   )
 
-  private def dropNode(drop: StreamingDropRecovery.Drop): CascadeNode = {
-    val target = drop.target
-    CascadeNode(
-      StreamingTableCascadeTarget(
-        "streaming",
-        target.name,
-        target.identity,
-        target.dataPath,
-        target.deltaTableId,
-        target.tableId,
-        drop.manifest.sourcePaths
-      ),
-      drop.record.formatVersion,
-      unlinked = !drop.registered
+  private def streamingTarget(
+      target: StreamingTableTarget,
+      manifest: StreamingTableManifest
+  ): StreamingTableCascadeTarget =
+    StreamingTableCascadeTarget(
+      "streaming",
+      target.name,
+      target.identity,
+      target.dataPath,
+      target.deltaTableId,
+      target.tableId,
+      manifest.sourcePaths
     )
+
+  private def dropNode(drop: StreamingDropRecovery.Drop): CascadeNode =
+    CascadeNode(streamingTarget(drop.target, drop.manifest), drop.record.formatVersion, unlinked = !drop.registered)
+
+  private def materializedAbsent(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean = {
+    val data = new Path(target.dataPath)
+    !data.getFileSystem(spark.sessionState.newHadoopConf()).exists(data) &&
+    !StreamingTableMetadata.catalogTableExists(spark, target.name)
+  }
+
+  private def checkCascadeArchives(
+      spark: SparkSession,
+      root: Option[StreamingTableCascadeTarget],
+      descendants: Seq[StreamingTableCascadeTarget]
+  ): Unit = {
+    val targets  = root.toSeq ++ descendants
+    val deletes  = targets.flatMap(deletionPaths(spark, _))
+    val required = root.exists(_.kind == "streaming") || descendants.nonEmpty
+    StreamingTableMetadata.checkArchiveRoot(spark, deletes, required)
+    if (required) org.openivm.spark.common.FeatureGate.streamingCheckpointArchiveUri(spark).foreach { archiveRoot =>
+      targets.foreach { target =>
+        val destination = StreamingTableMetadata.archivePath(spark, target.name, target.identity, archiveRoot)
+        StreamingTableMetadata.checkArchiveDestination(spark, destination.toString, deletes)
+      }
+    }
   }
 
   private def deletionPaths(spark: SparkSession, target: StreamingTableCascadeTarget): Seq[String] =
@@ -1697,16 +1749,32 @@ object StreamingTableManager {
       spark: SparkSession,
       root: CascadeNode,
       forDrop: Boolean = false
-  ): Seq[StreamingTableCascadeTarget] = {
+  ): Seq[StreamingTableCascadeTarget] =
+    resolveCascadePlan(spark, root, forDrop).descendants
+
+  private def resolveCascadePlan(
+      spark: SparkSession,
+      root: CascadeNode,
+      forDrop: Boolean
+  ): CascadePlan = {
     val visiting = mutable.Set.empty[String]
     val visited  = mutable.Set.empty[String]
     val ordered  = mutable.ArrayBuffer.empty[StreamingTableCascadeTarget]
+    val parents  = mutable.Map.empty[String, mutable.Map[String, StreamingTableCascadeTarget]]
     val sources  = new MaterializedCascadeSources(spark)
 
     def visit(parent: CascadeNode): Unit = {
       if (!visiting.add(parent.target.identity))
         StreamingTableErrors.invalid(s"Managed dependency graph contains a cycle at '${parent.target.identity}'")
       directCascadeChildren(spark, parent, sources, forDrop).foreach { child =>
+        val byParent = parents.getOrElseUpdate(child.target.identity, mutable.Map.empty)
+        byParent.get(parent.target.identity).foreach { existing =>
+          if (existing != parent.target)
+            StreamingTableErrors.invalid(
+              s"Managed dependency '${child.target.identity}' has conflicting parent generations"
+            )
+        }
+        byParent.update(parent.target.identity, parent.target)
         if (!visited.contains(child.target.identity)) {
           visit(child)
           ordered += child.target.copy(causedBy = Some(parent.target.identity))
@@ -1717,12 +1785,18 @@ object StreamingTableManager {
     }
 
     visit(root)
-    StreamingTableMetadata.checkArchiveRoot(
-      spark,
-      (root.target +: ordered.toVector).flatMap(deletionPaths(spark, _)),
-      required = root.target.kind == "streaming" || ordered.nonEmpty
+    checkCascadeArchives(spark, Some(root.target), ordered.toSeq)
+    val plan = CascadePlan(
+      root.target,
+      ordered.toSeq,
+      parents.iterator.map { case (identity, byParent) =>
+        identity -> byParent.values.toSeq.sortBy(_.identity)
+      }.toMap
     )
-    ordered.toSeq
+    if (forDrop) plan.descendants.filter(_.kind == "materialized").foreach { target =>
+      StreamingDropRecovery.materializedArchive(spark, target, plan.parentsByIdentity(target.identity))
+    }
+    plan
   }
 
   private def directCascadeChildren(
@@ -1774,9 +1848,7 @@ object StreamingTableManager {
       StreamingDependencyWitness.verify(spark, parent.target, records, archived)
     val materializedChildren = sources.childrenOf(parent.target, parent.unlinked).map { meta =>
       val node = materializedNode(spark, meta)
-      val data = new Path(node.target.dataPath)
-      val processed = forDrop && !data.getFileSystem(spark.sessionState.newHadoopConf()).exists(data) &&
-        !StreamingTableMetadata.catalogTableExists(spark, node.target.name) &&
+      val processed = forDrop && materializedAbsent(spark, node.target) &&
         StreamingDropRecovery.materializedArchive(spark, node.target, parent.target).nonEmpty
       node.copy(unlinked = processed)
     }
@@ -1802,18 +1874,7 @@ object StreamingTableManager {
     validateDependencyTarget(record, target)
     val manifest = StreamingTableMetadata.readManifest(spark, target)
     StreamingTableMetadata.verifyOwned(spark, target, manifest)
-    CascadeNode(
-      StreamingTableCascadeTarget(
-        kind = "streaming",
-        name = target.name,
-        identity = target.identity,
-        dataPath = target.dataPath,
-        deltaTableId = target.deltaTableId,
-        tableId = target.tableId,
-        sourcePaths = manifest.sourcePaths
-      ),
-      record.formatVersion
-    )
+    CascadeNode(streamingTarget(target, manifest), record.formatVersion)
   }
 
   private def materializedNode(spark: SparkSession, expected: MvMetadata): CascadeNode = {
@@ -1983,7 +2044,8 @@ object StreamingTableManager {
       deadline: LifecycleDeadline,
       insightOperation: String,
       normalDrop: Boolean = false,
-      dropParent: Option[StreamingTableCascadeTarget] = None
+      dropParent: Option[StreamingTableCascadeTarget] = None,
+      dropParents: Seq[StreamingTableCascadeTarget] = Seq.empty
   ): CascadeDropResult =
     descendant.kind match {
       case "streaming" if normalDrop =>
@@ -2067,7 +2129,15 @@ object StreamingTableManager {
           StreamingTableErrors.invalid(s"Materialized view '${materializedName(name)}' changed physical generation")
         val archived =
           if (ownership.publicOwned || ownership.dataOwned)
-            Some(StreamingTableMetadata.archiveMaterializedTarget(spark, descendant, context, dropParent))
+            Some(
+              StreamingTableMetadata.archiveMaterializedTarget(
+                spark,
+                descendant,
+                context,
+                dropParent,
+                dropParents
+              )
+            )
           else None
         MaterializedViewLifecycle.dropOne(spark, name, meta, context.operationId, Some(ownership))
         CascadeDropResult(archiveLocation = archived, runtime = None)

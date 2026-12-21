@@ -5,7 +5,11 @@ import org.apache.spark.sql.AnalysisException
 import org.openivm.spark.common.{FeatureGate, MvCatalog, StagingCatalog, StagingDelta, StreamingDependencyCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import java.io.{File, IOException}
+import java.net.URI
+import java.nio.file.{Files, Paths}
 import java.util.concurrent.atomic.AtomicBoolean
 
 object StreamingDropTestFs {
@@ -45,6 +49,12 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
 
   private def target(name: String) =
     StreamingTableMetadata.resolveDeltaTarget(spark, Seq(name), requireTableIdMarker = true)
+
+  private def materializedTarget(name: String): StreamingTableCascadeTarget = {
+    val ident = spark.sessionState.sqlParser.parseTableIdentifier(name)
+    val meta  = MvCatalog.lookup(spark, ident).getOrElse(fail(s"Missing materialized view $name"))
+    StreamingTableManager.resolveMaterializedCascadePlan(spark, meta).root
+  }
 
   private def start(name: String, source: String, external: Boolean = false) = {
     val location = if (external) s"LOCATION '${new File(warehouseDir, s"${name}_data").toURI}'" else ""
@@ -165,6 +175,13 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
       try intercept[AnalysisException](drop(name)).getMessage should include("Failed to archive")
       finally StreamingDropTestFs.rejectRename = None
       archives(old) shouldBe empty
+      val eventPath = new Path(old.checkpointLocation, StreamingTableMetadata.ArchiveEventFile)
+      val fs        = eventPath.getFileSystem(spark.sessionState.newHadoopConf())
+      val legacy    = new ObjectMapper().readTree(fs.open(eventPath)).asInstanceOf[ObjectNode]
+      legacy.remove("dropReceipt")
+      val output = fs.create(eventPath, true)
+      try output.write(new ObjectMapper().writeValueAsBytes(legacy))
+      finally output.close()
       intercept[AnalysisException](start(name, s"${name}_src")).getMessage should include("retry DROP")
       drop(name) shouldBe "dropped"
       gone(old)
@@ -271,6 +288,180 @@ abstract class StreamingDropRecoveryCases(prefix: String, sync: Boolean)
   }
 
   if (!sync) {
+    it("preflights the resolved archive destination before stopping the streaming writer") {
+      val name            = s"${prefix}_archive_destination"
+      val writer          = root(name)
+      val old             = target(name)
+      val destination     = StreamingTableMetadata.archivePath(spark, old, spark.conf.get(archive))
+      val destinationPath = Paths.get(destination.toUri)
+      val targetPath      = Paths.get(new URI(old.dataPath))
+      Files.createDirectories(destinationPath.getParent)
+      Files.createSymbolicLink(destinationPath, targetPath)
+      StreamingDropTestFs.rejectRename = Some(new Path(old.checkpointLocation))
+      try {
+        intercept[AnalysisException](drop(name)).getMessage should include("archive destination")
+        writer.isActive shouldBe true
+        target(name) shouldBe old
+        archives(old) shouldBe empty
+      } finally {
+        StreamingDropTestFs.rejectRename = None
+        Files.deleteIfExists(destinationPath)
+        writer.stop()
+      }
+    }
+
+    it("allows leaf replacement and DROP without an archive but refuses a nonempty cascade") {
+      val name     = s"${prefix}_leaf"
+      val original = spark.conf.get(archive)
+      sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id").collect()
+      sql(s"CREATE MATERIALIZED VIEW $name AS SELECT id FROM ${name}_src").collect()
+      try {
+        spark.conf.unset(archive)
+        val query = s"SELECT id + 1 AS id FROM ${name}_src"
+        sql(s"CREATE OR REPLACE MATERIALIZED VIEW $name AS $query").collect()
+        assertMvCorrect(name, query)
+        sql(s"CREATE MATERIALIZED VIEW ${name}_child AS SELECT id FROM $name").collect()
+        intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW $name").collect()).getMessage should include(archive)
+        spark.conf.set(archive, " ")
+        sql(s"DROP MATERIALIZED VIEW IF EXISTS ${name}_child").collect()
+        sql(s"DROP MATERIALIZED VIEW $name").collect()
+        spark.catalog.tableExists(name) shouldBe false
+      } finally spark.conf.set(archive, original)
+    }
+
+    it("preflights cross-target rebuild destinations on both fresh and journal plans") {
+      val name   = s"${prefix}_routing"
+      val child  = s"${name}_child"
+      val writer = root(name)
+      val reader = start(child, name)
+      val parent = target(name)
+      val old    = target(child)
+      val rebuild = s"CREATE STREAMING TABLE $name OPTIONS ('onQueryChange'='rebuild') " +
+        s"AS SELECT id + 1 AS id FROM STREAM ${name}_src"
+      def rejectDestination(t: StreamingTableTarget): Unit = {
+        val route = Paths.get(StreamingTableMetadata.archivePath(spark, t, spark.conf.get(archive)).toUri)
+        Files.createDirectories(route.getParent)
+        Files.createSymbolicLink(route, Paths.get(new URI(parent.dataPath)))
+        try intercept[AnalysisException](sql(rebuild).collect()).getMessage should include("archive destination")
+        finally Files.deleteIfExists(route)
+      }
+      rejectDestination(old)
+      rejectDestination(parent)
+      writer.isActive shouldBe true
+      reader.isActive shouldBe true
+      StreamingTableMetadata.pendingResetIntent(spark, parent) shouldBe empty
+      StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => throw new IllegalStateException("journal cut"))
+      try intercept[IllegalStateException](sql(rebuild).collect()).getMessage should include("journal cut")
+      finally StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())
+      val pending = StreamingTableMetadata.pendingResetIntent(spark, parent).get
+      rejectDestination(old)
+      StreamingTableMetadata.pendingResetIntent(spark, parent) shouldBe Some(pending)
+      target(child) shouldBe old
+      archives(old) shouldBe empty
+    }
+  }
+
+  if (sync) {
+    it("persists materialized root intent before child retirement and keeps live readers on retry") {
+      val name  = s"${prefix}_materialized_root"
+      val child = s"${name}_child"
+      sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id").collect()
+      sql(s"CREATE MATERIALIZED VIEW $name AS SELECT id FROM ${name}_src").collect()
+      start(child, name).stop()
+      val rootTarget = materializedTarget(name)
+      val old        = target(child)
+      StreamingDropTestFs.rejectRename = Some(new Path(old.checkpointLocation))
+      try
+        intercept[AnalysisException](sql(s"DROP MATERIALIZED VIEW default.$name").collect()).getMessage should include(
+          "Failed to archive"
+        )
+      finally StreamingDropTestFs.rejectRename = None
+      val proof = StreamingDropRecovery.materializedRootArchive(spark, rootTarget).get
+      val late  = s"${name}_late"
+      start(late, name).stop()
+      sql(s"DROP MATERIALIZED VIEW default.$name").collect()
+
+      StreamingDropRecovery.materializedRootArchive(spark, rootTarget) shouldBe Some(proof)
+      spark.catalog.tableExists(name) shouldBe false
+      spark.catalog.tableExists(child) shouldBe false
+      spark.catalog.tableExists(late) shouldBe false
+      MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)) shouldBe empty
+    }
+  }
+
+  if (!sync) {
+    Seq(false, true).foreach { materialized =>
+      it(s"upgrades a nested v1 root-as-cause event only for its original root (materialized=$materialized)") {
+        val name   = s"${prefix}_nested_$materialized"
+        val middle = s"${name}_a"
+        val child  = s"${name}_c"
+        val identity = if (materialized) {
+          sql(s"CREATE TABLE ${name}_src USING DELTA AS SELECT 1 AS id").collect()
+          sql(s"CREATE MATERIALIZED VIEW $name AS SELECT id FROM ${name}_src").collect()
+          materializedTarget(name).identity
+        } else {
+          root(name).stop()
+          target(name).identity
+        }
+        start(middle, name).stop()
+        start(child, middle).stop()
+        val old     = target(child)
+        val context = StreamingArchiveContext("cascade", "legacy", identity, Some(identity))
+        StreamingDropTestFs.rejectRename = Some(new Path(old.checkpointLocation))
+        try
+          intercept[AnalysisException](
+            StreamingTableMetadata.archiveCheckpoint(spark, old, context)
+          ).getMessage should include("Failed to archive")
+        finally StreamingDropTestFs.rejectRename = None
+        intercept[AnalysisException](drop(middle)).getMessage should include("Conflicting archive event")
+        target(child) shouldBe old
+        if (materialized) sql(s"DROP MATERIALIZED VIEW $name").collect() else drop(name) shouldBe "dropped"
+        gone(old)
+      }
+    }
+
+    Seq(false, true).foreach { direct =>
+      it(s"refuses a narrower diamond archive before stopping writers (direct=$direct)") {
+        val name   = s"${prefix}_diamond_$direct"
+        val left   = s"${name}_left"
+        val right  = if (direct) name else s"${name}_right"
+        val shared = s"${name}_shared"
+        val writer = root(name)
+        val reader = start(left, name)
+        if (!direct) start(right, name).stop()
+        sql(s"CREATE MATERIALIZED VIEW $shared AS SELECT l.id FROM $left l JOIN $right r ON l.id = r.id").collect()
+        val mv     = materializedTarget(shared)
+        val parent = target(left)
+        val narrow = StreamingTableCascadeTarget(
+          "streaming",
+          parent.name,
+          parent.identity,
+          parent.dataPath,
+          parent.deltaTableId,
+          parent.tableId,
+          StreamingTableMetadata.readManifest(spark, parent).sourcePaths
+        )
+        StreamingTableMetadata.archiveMaterializedTarget(
+          spark,
+          mv,
+          StreamingArchiveContext("cascade", "narrow", parent.identity, Some(parent.identity)),
+          Some(narrow)
+        )
+        try {
+          intercept[AnalysisException](drop(name)).getMessage should include("Partial parent generation proof")
+          writer.isActive shouldBe true
+          reader.isActive shouldBe true
+          materializedTarget(shared) shouldBe mv
+          archives(parent) shouldBe empty
+        } finally {
+          writer.stop()
+          reader.stop()
+        }
+        drop(left) shouldBe "dropped"
+        drop(name) shouldBe "dropped"
+      }
+    }
+
     it("preflights mixed cascades before streaming DROP, rebuild or materialized DROP") {
       val parent = s"${prefix}_mixed"
       val mv     = s"${parent}_mv"
