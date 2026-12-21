@@ -25,6 +25,14 @@ Each generation uses one data-object upload regardless of file count.
 No synchronous request succeeds before upload/close, validation and atomic
 commit publication.
 
+[Streaming table](STREAMING_TABLES.md) dependency reads restore state before
+checking for a local catalog. With `spark.openivm.stateSync.async.enabled=false`
+or guarded SQL persistence, the target and reverse edges must be published
+before the native writer starts or resumes. If publication fails, retry the
+same declaration. DROP publishes the completed cascade; `DROP STREAMING TABLE
+IF EXISTS` retries a failed publication in the same driver. Asynchronous mode
+still queues backups and can lag behind committed streaming batches.
+
 Packing samples full 64 KiB blocks as it reads them. When a sample saves less
 than 2%, the writer uses level-zero DEFLATE for that block. This keeps ZIP CRC
 and SHA256 verification intact without a second read. Archives can be slightly

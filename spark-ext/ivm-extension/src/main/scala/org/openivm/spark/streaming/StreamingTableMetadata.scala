@@ -13,7 +13,7 @@ import org.apache.spark.sql.delta.skipping.clustering.temp.ClusterBySpec
 import org.apache.spark.sql.delta.stats.SkippingEligibleDataType
 import org.apache.spark.sql.connector.expressions.Expressions
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.openivm.spark.common.{DeltaTableVersion, FeatureGate}
+import org.openivm.spark.common.{DeltaTableVersion, FeatureGate, StreamingDependencyCatalog, StreamingDependencySource}
 
 import java.nio.charset.StandardCharsets
 import java.util.Locale
@@ -96,7 +96,8 @@ final case class StreamingTableResetIntent(
     rebuildDecision: Option[StreamingRebuildDecision] = None,
     descendants: Seq[StreamingTableCascadeTarget] = Seq.empty,
     completedDescendantIdentities: Seq[String] = Seq.empty,
-    upstreamDropped: Boolean = false
+    upstreamDropped: Boolean = false,
+    oldTableId: String = ""
 )
 
 final case class StreamingArchiveContext(
@@ -115,7 +116,8 @@ final case class StreamingTableCascadeTarget(
     deltaTableId: String,
     tableId: String,
     sourcePaths: Seq[String],
-    causedBy: Option[String] = None
+    causedBy: Option[String] = None,
+    dependencySources: Seq[StreamingDependencySource] = Seq.empty
 )
 
 /** Catalog and Hadoop-filesystem ownership contract for one streaming table. */
@@ -161,11 +163,15 @@ object StreamingTableMetadata {
 
   @volatile private var afterTargetCreatedHookForTesting: Seq[String] => Unit = (_: Seq[String]) => ()
   @volatile private var afterTargetBoundHookForTesting: Seq[String] => Unit   = (_: Seq[String]) => ()
+  @volatile private var beforeReplaceForTesting: Path => Unit                 = (_: Path) => ()
+
+  private[spark] def setBeforeReplaceHookForTesting(hook: Path => Unit): Unit =
+    beforeReplaceForTesting = hook
 
   private[streaming] def setAfterTargetCreatedHookForTesting(hook: Seq[String] => Unit): Unit =
     afterTargetCreatedHookForTesting = hook
 
-  private[streaming] def setAfterTargetBoundHookForTesting(hook: Seq[String] => Unit): Unit =
+  private[spark] def setAfterTargetBoundHookForTesting(hook: Seq[String] => Unit): Unit =
     afterTargetBoundHookForTesting = hook
 
   def canonicalIdentity(spark: SparkSession, name: Seq[String]): String = {
@@ -444,8 +450,8 @@ object StreamingTableMetadata {
   /** Returns the owned target left by a creation that stopped before its manifest was written.
     *
     * Creation commits `CREATE TABLE`, binds the Delta identity, then writes the manifest. A failure between
-    * those steps leaves a target that carries this table's ownership markers but no data files and no
-    * manifest. Finishing that creation is safe; refusing it would block every retry permanently.
+    * those steps can leave a candidate with no data files or manifest. This alone does not prove
+    * that a synchronized target is safe to bind; see [[verifyFirstCreation]].
     *
     * @param spark
     *   The active session.
@@ -619,6 +625,99 @@ object StreamingTableMetadata {
     archived
   }
 
+  private def pendingDefinition(target: StreamingTableTarget): Path =
+    new Path(target.dataPath, "_openivm-pending-definition-v1.json")
+
+  // A copied unbound table can have the same properties and version zero, but a different Delta ID.
+  // Only the creator stages this definition. Publishing it as the manifest consumes the proof.
+  private[streaming] def verifyFirstCreation(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      definition: StreamingTableDefinition
+  ): Unit = {
+    if (!StreamingDependencyWitness.configured(spark)) return
+    requirePendingDefinition(spark, target, definition)
+    if (
+      StreamingDependencyCatalog.lookup(spark, target.identity).nonEmpty ||
+      StreamingDependencyCatalog.directChildren(spark, target.identity).nonEmpty
+    )
+      StreamingTableErrors.invalid(
+        s"Cannot finish first CREATE of ${target.sqlIdentifier}: a target or dependent is already registered. " +
+          "Verify the original generation before manual recovery."
+      )
+  }
+
+  private[streaming] def verifiedPendingManifest(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      definition: StreamingTableDefinition,
+      pending: Path
+  ): StreamingTableManifest = {
+    def refuse(reason: String): Nothing =
+      StreamingTableErrors.invalid(
+        s"Cannot finish first CREATE of ${target.sqlIdentifier}: $reason. " +
+          "Retry the original declaration or restore matching ownership metadata before manual recovery."
+      )
+
+    val fs = pending.getFileSystem(spark.sessionState.newHadoopConf())
+    if (!fs.exists(pending) || !fs.getFileStatus(pending).isFile)
+      refuse("missing pending definition")
+    val stagedJson         = readText(fs, pending)
+    val staged             = parseManifest(stagedJson, target.sqlIdentifier)
+    val expected           = manifestFor(target, definition)
+    val stagedNode         = Mapper.readTree(stagedJson)
+    val expectedNode       = Mapper.readTree(manifestJson(expected))
+    val stagedDefinition   = stagedNode.path("definition")
+    val expectedDefinition = expectedNode.path("definition")
+    if (
+      staged.lookupVersions.keySet != expected.lookupVersions.keySet ||
+      !stagedDefinition.isObject || !expectedDefinition.isObject
+    )
+      refuse("mismatched pending definition")
+    val stagedDefinitionObject   = stagedDefinition.asInstanceOf[ObjectNode]
+    val expectedDefinitionObject = expectedDefinition.asInstanceOf[ObjectNode]
+    stagedDefinitionObject.remove("lookupVersions")
+    stagedDefinitionObject.remove("lookupVersionsHash")
+    expectedDefinitionObject.remove("lookupVersions")
+    expectedDefinitionObject.remove("lookupVersionsHash")
+    if (stagedNode != expectedNode) refuse("mismatched pending definition")
+
+    val log = DeltaTableVersion
+      .registeredDeltaLogOption(spark, target.sqlIdentifier)
+      .getOrElse(refuse("unverified Delta registration"))
+    val current    = targetFromLog(spark, target.name, log, requireTableIdMarker = false)
+    val snapshot   = log.update()
+    val properties = snapshot.metadata.configuration
+    val unbound    = !properties.contains(DeltaIdMarkerKey) && !properties.contains(TargetPathMarkerKey)
+    val bound = properties.get(DeltaIdMarkerKey).contains(target.deltaTableId) &&
+      properties.get(TargetPathMarkerKey).contains(target.dataPath)
+    val checkpoint = new Path(target.checkpointLocation)
+    val priorCheckpoint = fs.exists(checkpoint) && fs.listStatus(checkpoint).exists { entry =>
+      !entry.isDirectory || entry.getPath.getName != OpenIvmDirectory || fs.listStatus(entry.getPath).nonEmpty
+    }
+    if (
+      current != target || snapshot.metadata.id != target.deltaTableId ||
+      !((unbound && snapshot.version == 0L) || (bound && snapshot.version == 1L)) ||
+      priorCheckpoint
+    ) refuse("generation changed or has prior history")
+    StreamingDependencyWitness.verifyFirstCreation(spark, target, bound)
+    staged
+  }
+
+  private def requirePendingDefinition(
+      spark: SparkSession,
+      target: StreamingTableTarget,
+      definition: StreamingTableDefinition
+  ): Boolean = {
+    verifiedPendingManifest(spark, target, definition, pendingDefinition(target))
+    val properties = DeltaTableVersion
+      .registeredDeltaLogOption(spark, target.sqlIdentifier)
+      .map(_.update().metadata.configuration)
+      .getOrElse(Map.empty[String, String])
+    properties.get(DeltaIdMarkerKey).contains(target.deltaTableId) &&
+    properties.get(TargetPathMarkerKey).contains(target.dataPath)
+  }
+
   /** Creates and binds an owned streaming target, or finishes binding an interrupted creation.
     *
     * @param spark
@@ -627,6 +726,8 @@ object StreamingTableMetadata {
     *   The requested streaming table.
     * @param schema
     *   The streaming query's output schema.
+    * @param definition
+    *   The declaration to bind to this physical generation.
     * @param interrupted
     *   A target returned by [[interruptedCreation]] to finish instead of creating a new one.
     */
@@ -634,6 +735,7 @@ object StreamingTableMetadata {
       spark: SparkSession,
       spec: StreamingTableSpec,
       schema: StructType,
+      definition: StreamingTableDefinition,
       interrupted: Option[StreamingTableTarget] = None
   ): StreamingTableTarget = {
     validateProvider(spec)
@@ -645,6 +747,7 @@ object StreamingTableMetadata {
       spec.tableProperties,
       spark
     )
+    val synced = StreamingDependencyWitness.configured(spark)
     val tableId = interrupted match {
       case Some(existing) =>
         spec.location.foreach { location =>
@@ -672,19 +775,39 @@ object StreamingTableMetadata {
           TargetIdentityMarkerKey -> canonicalIdentity(spark, spec.name)
         )
         spark.sql(createTableSql(spec, schema, properties)).collect()
+        if (synced) {
+          val created = awaitReadableTarget(spark, spec.name, requireTableIdMarker = false)
+          if (
+            created.tableId != createdTableId ||
+            !plannedTargetPath(spark, spec.name, spec.location).contains(created.dataPath)
+          )
+            StreamingTableErrors.invalid(s"Target ${created.sqlIdentifier} changed during first CREATE")
+          val pending = pendingDefinition(created)
+          writeNewAtomically(
+            pending.getFileSystem(spark.sessionState.newHadoopConf()),
+            pending,
+            manifestJson(manifestFor(created, definition)).getBytes(StandardCharsets.UTF_8)
+          )
+        }
         afterTargetCreatedHookForTesting(spec.name)
         createdTableId
     }
 
     val initiallyCreated = awaitReadableTarget(spark, spec.name, requireTableIdMarker = false)
-    val setIdentitySql =
-      s"ALTER TABLE ${initiallyCreated.sqlIdentifier} SET TBLPROPERTIES " +
-        s"(${sqlString(DeltaIdMarkerKey)}=${sqlString(initiallyCreated.deltaTableId)}, " +
-        s"${sqlString(TargetPathMarkerKey)}=${sqlString(initiallyCreated.dataPath)})"
-    spark.sql(setIdentitySql).collect()
+    if (initiallyCreated.tableId != tableId || interrupted.exists(_ != initiallyCreated))
+      StreamingTableErrors.invalid(s"Target ${initiallyCreated.sqlIdentifier} changed during first CREATE")
+    val bound = synced && requirePendingDefinition(spark, initiallyCreated, definition)
+    if (!bound) {
+      StreamingDependencyWitness.initialize(spark, initiallyCreated.dataPath, initiallyCreated.deltaTableId)
+      val setIdentitySql =
+        s"ALTER TABLE ${initiallyCreated.sqlIdentifier} SET TBLPROPERTIES " +
+          s"(${sqlString(DeltaIdMarkerKey)}=${sqlString(initiallyCreated.deltaTableId)}, " +
+          s"${sqlString(TargetPathMarkerKey)}=${sqlString(initiallyCreated.dataPath)})"
+      spark.sql(setIdentitySql).collect()
+    }
 
     val target = awaitReadableTarget(spark, spec.name, requireTableIdMarker = true)
-    if (target.tableId != tableId)
+    if (target != initiallyCreated)
       StreamingTableErrors.invalid(
         s"Target ${target.sqlIdentifier} changed ownership identity while it was being created"
       )
@@ -909,12 +1032,18 @@ object StreamingTableMetadata {
   ): StreamingTableManifest = {
     val manifest = manifestFor(target, definition)
     val path     = definitionPath(target)
-    writeNewAtomically(
-      path.getFileSystem(spark.sessionState.newHadoopConf()),
-      path,
-      manifestJson(manifest).getBytes(StandardCharsets.UTF_8)
-    )
-    manifest
+    val fs       = path.getFileSystem(spark.sessionState.newHadoopConf())
+    if (StreamingDependencyWitness.configured(spark)) {
+      val pending = pendingDefinition(target)
+      if (!requirePendingDefinition(spark, target, definition))
+        StreamingTableErrors.invalid(s"Cannot publish an unbound first CREATE for ${target.sqlIdentifier}")
+      if (
+        (!fs.exists(path.getParent) && !fs.mkdirs(path.getParent)) ||
+        fs.exists(path) || !fs.rename(pending, path) || !fs.exists(path)
+      )
+        StreamingTableErrors.invalid(s"Cannot publish first CREATE for ${target.sqlIdentifier}; check its checkpoint")
+    } else writeNewAtomically(fs, path, manifestJson(manifest).getBytes(StandardCharsets.UTF_8))
+    if (StreamingDependencyWitness.configured(spark)) readManifest(spark, target) else manifest
   }
 
   def replaceManifest(
@@ -987,7 +1116,8 @@ object StreamingTableMetadata {
       sourcePaths = sourcePaths.distinct.sorted,
       operationId = operationId,
       rebuildDecision = Some(rebuildDecision),
-      descendants = descendants
+      descendants = descendants,
+      oldTableId = target.tableId
     )
     val path = resetIntentPath(spark, target)
     val fs   = path.getFileSystem(spark.sessionState.newHadoopConf())
@@ -1023,6 +1153,7 @@ object StreamingTableMetadata {
     existing.targetIdentity == proposed.targetIdentity &&
       existing.targetPath == proposed.targetPath &&
       existing.oldDeltaTableId == proposed.oldDeltaTableId &&
+      existing.oldTableId == proposed.oldTableId &&
       existing.replacementDefinitionHash == proposed.replacementDefinitionHash &&
       existing.sourcePaths == proposed.sourcePaths &&
       existing.descendants == proposed.descendants &&
@@ -1251,6 +1382,7 @@ object StreamingTableMetadata {
       archiveContext: StreamingArchiveContext
   ): Option[String] = {
     assertSafeForDeletion(spark, target, sourcePaths)
+    StreamingDependencyWitness.beforeStreamingDeletion(spark, target)
     val archived = archiveCheckpoint(spark, target, archiveContext)
     spark.sql(s"DROP TABLE ${target.sqlIdentifier}").collect()
     if (catalogTableExists(spark, target.name))
@@ -1693,6 +1825,39 @@ object StreamingTableMetadata {
         )
     }
 
+  private[streaming] def dependencyEdges(sources: Seq[StreamingDependencySource]): JsonNode = {
+    val edges = Mapper.createArrayNode()
+    sources.sortBy(_.parentIdentity).foreach { source =>
+      val edge = edges.addObject()
+      edge.put("parentIdentity", source.parentIdentity)
+      edge.put("parentPath", source.parentPath)
+      edge.put("parentDeltaTableId", source.parentDeltaTableId)
+      edge.put("parentTableId", source.parentTableId)
+      edge.put("formatVersion", source.formatVersion)
+    }
+    edges
+  }
+
+  private[streaming] def parseDependencyEdges(json: String, targetName: String): Seq[StreamingDependencySource] =
+    parseDependencyEdges(Mapper.readTree(json), targetName)
+
+  private def parseDependencyEdges(edges: JsonNode, targetName: String): Seq[StreamingDependencySource] = {
+    if (edges == null || !edges.isArray)
+      StreamingTableErrors.invalid(s"Corrupt dependencySources for $targetName")
+    val sources = edges.elements().asScala.toVector.map { edge =>
+      StreamingDependencySource(
+        parentIdentity = requiredText(edge, "parentIdentity", targetName),
+        parentPath = requiredText(edge, "parentPath", targetName),
+        parentDeltaTableId = requiredText(edge, "parentDeltaTableId", targetName),
+        parentTableId = requiredText(edge, "parentTableId", targetName),
+        formatVersion = requiredInt(edge, "formatVersion", targetName)
+      )
+    }
+    if (sources.map(_.parentIdentity).distinct.size != sources.size)
+      StreamingTableErrors.invalid(s"Duplicate dependency source for $targetName")
+    sources
+  }
+
   private def resetIntentJson(intent: StreamingTableResetIntent): String = {
     val root = Mapper.createObjectNode()
     root.put("format", "openivm-streaming-table-reset")
@@ -1700,6 +1865,7 @@ object StreamingTableMetadata {
     root.put("targetIdentity", intent.targetIdentity)
     root.put("targetPath", intent.targetPath)
     root.put("oldDeltaTableId", intent.oldDeltaTableId)
+    if (intent.oldTableId.nonEmpty) root.put("oldTableId", intent.oldTableId)
     root.put("replacementDefinitionHash", intent.replacementDefinitionHash)
     if (intent.operationId.nonEmpty) root.put("operationId", intent.operationId)
     intent.rebuildDecision.foreach(decision => writeRebuildDecision(root.putObject("rebuildDecision"), decision))
@@ -1718,6 +1884,7 @@ object StreamingTableMetadata {
       descendant.causedBy.foreach(node.put("causedBy", _))
       val sourcePaths = node.putArray("sourcePaths")
       descendant.sourcePaths.sorted.foreach(sourcePaths.add)
+      node.set[JsonNode]("dependencySources", dependencyEdges(descendant.dependencySources))
     }
     val completed = root.putArray("completedDescendantIdentities")
     intent.completedDescendantIdentities.foreach(completed.add)
@@ -1769,7 +1936,10 @@ object StreamingTableMetadata {
               }
               .distinct
               .sorted,
-            causedBy = Option(descendant.get("causedBy")).filter(_.isTextual).map(_.asText())
+            causedBy = Option(descendant.get("causedBy")).filter(_.isTextual).map(_.asText()),
+            dependencySources = Option(descendant.get("dependencySources"))
+              .map(edges => parseDependencyEdges(edges, targetName))
+              .getOrElse(Seq.empty)
           )
         }
       }
@@ -1810,6 +1980,7 @@ object StreamingTableMetadata {
         targetIdentity = requiredText(root, "targetIdentity", targetName),
         targetPath = requiredText(root, "targetPath", targetName),
         oldDeltaTableId = requiredText(root, "oldDeltaTableId", targetName),
+        oldTableId = Option(root.get("oldTableId")).filter(_.isTextual).map(_.asText()).getOrElse(""),
         replacementDefinitionHash = requiredText(root, "replacementDefinitionHash", targetName),
         sourcePaths = sourcePaths
           .elements()
@@ -1941,6 +2112,7 @@ object StreamingTableMetadata {
     var stream: StreamingCheckpointFileManager.CancellableOutputStream = null
     var closed                                                         = false
     try {
+      beforeReplaceForTesting(path)
       stream = manager.createAtomic(path, overwriteIfPossible = true)
       stream.write(bytes)
       stream.hflush()
