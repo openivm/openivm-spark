@@ -472,11 +472,11 @@ for the root before retiring any descendant. That witness records intent, not
 removal: a still-live root must include its current readers on retry. After
 restore, an unqualified root whose registration is gone requires that exact
 witness in the requested catalog and namespace, with both binding and data
-absent. For qualified sources sharing a short name, a saved path and Delta ID
-can rule out an unrelated parent, but cannot replace the actual edge's archive
-proof. A shared descendant needs one archive proving every planned parent
-generation. If an earlier DROP recorded only part of a diamond, finish that
-narrower DROP first.
+absent. For qualified sources sharing a short name, a snapshot or version pin
+with one consistent path and Delta ID can rule out an unrelated parent. Neither
+replaces the actual edge's archive proof. A shared descendant needs one
+archive proving every planned parent generation. If an earlier DROP recorded
+only part of a diamond, finish that narrower DROP first.
 A receipt-less v1 event in a live checkpoint must match the target generation,
 action and root. Nested v1 cascades may name that same root instead of the
 immediate parent as the cause. Unexplained markers still prevent the cascade.
@@ -498,7 +498,11 @@ The reset journal binds the old generation and reserves a separate streaming
 table ID for the replacement. Its sibling file stays beside the old path;
 the warehouse index points back to it. A surviving copy can resume the same
 operation. Conflicting copies, an unverified path or a changed dependency
-generation stop recovery rather than authorizing cleanup.
+generation stop recovery rather than authorizing cleanup. Before stopping
+writers or advancing the journal, the retry checks the root and every
+unfinished descendant under the admission locks. A new reader, a changed
+generation or a repointed Delta alias prevents replay, even when state
+synchronization is off.
 
 Before stopping any writer, a rebuild checks its physical inputs against the
 entire deletion plan. A replacement cannot read a descendant it would remove,

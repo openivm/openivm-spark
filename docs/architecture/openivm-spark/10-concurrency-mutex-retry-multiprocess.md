@@ -581,6 +581,18 @@ backfills a legacy source adds only missing entries. A rollback or DROP deletes 
 while it still holds the value that command wrote or read, so a CREATE of the same name that
 prepares in the meantime keeps its edge.
 
+Commands of one view name on different drivers do not interleave their reverse-index writes. A
+CREATE, replacement, promotion or DROP holds the view's lifecycle lock, a second kind of region in
+the same lock file keyed by the lowercased table name. It takes the lock before its first
+reverse-index write and keeps it until that cleanup ends: publication or rollback, the
+promotion's commit or rollback, or the DROP's last delete. A command of the same name on another
+driver waits five seconds and then fails before it writes anything. So a replacement's old-source
+cleanup never deletes a newer load's edge, a second preparation never replaces a running load's
+edge, and a DROP never deletes the plain entry a later CREATE wrote. Commands of one driver share
+the lock, since they are already serialized by name there. Prunes, DML interception and ordinary
+refreshes never take it, and views of other names are unaffected. Same-named views of different
+databases share the lock.
+
 After selecting deletion candidates, write and runtime-empty refreshes and unconsumed-parent
 cleanup re-read each source's edges and its readers' current metadata. Every registered
 incremental reader must still cover a candidate with its cut or a receipt, whatever the catalog

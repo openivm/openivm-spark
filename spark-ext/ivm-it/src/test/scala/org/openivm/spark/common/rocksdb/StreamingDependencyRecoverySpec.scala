@@ -5,6 +5,7 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{FeatureGate, MvCatalog, StreamingDependencyCatalog}
+import org.openivm.spark.compiler.SparkTimeTravelSql
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 import org.openivm.spark.streaming.{StreamingPathFault, StreamingTableMetadata}
 
@@ -228,19 +229,27 @@ class StreamingDependencyRecoverySpec extends IvmParitySpecBase("streaming-depen
     }
   }
 
-  Seq(false, true).foreach { siblings =>
-    it(s"replays distinct qualified generations with a shared short name (siblings=$siblings)") {
-      val p = s"sdr_shared_$siblings"
-      val a = s"${p}_a.t_$siblings"
-      val b = s"${p}_b.t_$siblings"
+  for {
+    siblings <- Seq(false, true)
+    pinned   <- Seq(false, true)
+  } {
+    it(s"replays distinct qualified generations with a shared short name (siblings $siblings, pinned $pinned)") {
+      val p = s"sdr_shared_${siblings}_$pinned"
+      val a = s"${p}_a.${p}_t"
+      val b = s"${p}_b.${p}_t"
       sql(s"CREATE DATABASE ${p}_a")
       sql(s"CREATE DATABASE ${p}_b")
       sql(s"CREATE TABLE ${p}_src USING DELTA AS SELECT 1 AS id")
       runStream(s"CREATE STREAMING TABLE $p AS SELECT id FROM STREAM ${p}_src")
       runStream(s"CREATE STREAMING TABLE $a AS SELECT id FROM STREAM $p")
       runStream(s"CREATE STREAMING TABLE $b AS SELECT id FROM STREAM ${if (siblings) p else a}")
-      sql(s"CREATE MATERIALIZED VIEW ${p}_mv REFRESH POLICY FULL AS SELECT id FROM $b")
-      val mv      = TableIdentifier(s"${p}_mv")
+      val mv = TableIdentifier(s"${p}_mv")
+      if (pinned) {
+        val version = sql(s"DESCRIBE HISTORY $b LIMIT 1").head().getAs[Long]("version")
+        sql(s"CREATE MATERIALIZED VIEW ${p}_mv AS SELECT id FROM $b VERSION AS OF $version")
+        val properties = MvCatalog.lookupStored(spark, mv).get.properties
+        properties.keySet should contain(SparkTimeTravelSql.PinnedSourceIdentitiesPropertyKey)
+      } else sql(s"CREATE MATERIALIZED VIEW ${p}_mv REFRESH POLICY FULL AS SELECT id FROM $b")
       val streams = Seq(a, b).map(n => StreamingTableMetadata.canonicalIdentity(spark, n.split("\\.").toSeq))
       val drop    = s"DROP STREAMING TABLE ${if (siblings) p else a}"
       failPublication(drop, onCommit = 2)

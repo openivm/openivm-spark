@@ -1349,15 +1349,12 @@ object StreamingTableManager {
       StreamingTableErrors.invalid(
         s"Downstream dependencies for ${target.sqlIdentifier} changed during rebuild admission; resubmit CREATE"
       )
+    val root = streamingTarget(target, manifest)
     pending.foreach { intent =>
-      val completed = intent.completedDescendantIdentities.toSet
-      descendants.filter(d => d.kind == "streaming" && !completed(d.identity)).foreach { child =>
-        StreamingTableMetadata.verifyResetChild(spark, child)
-      }
       StreamingDependencyWitness.verifyReset(spark, intent)
       verifyResetClosure(spark, target, intent)
     }
-    preflightRebuild(spark, definition, streamingTarget(target, manifest), destination, descendants)
+    preflightRebuild(spark, definition, root, destination, descendants)
     val branchCode =
       if (pending.nonEmpty) org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S7
       else org.openivm.spark.insights.OpenIvmInsightsContract.BranchCode.S5
@@ -1770,7 +1767,7 @@ object StreamingTableManager {
 
   private[spark] def resolveMaterializedCascadePlan(spark: SparkSession, meta: MvMetadata): CascadePlan = {
     val root = materializedNode(spark, meta)
-    val recovering = materializedAbsent(spark, root.target) &&
+    val recovering = targetAbsent(spark, root.target) &&
       StreamingDropRecovery.materializedRootArchive(spark, root.target).nonEmpty
     resolveCascadePlan(spark, root.copy(unlinked = recovering), forDrop = true)
   }
@@ -1816,7 +1813,7 @@ object StreamingTableManager {
     drop.parked.toString
   }
 
-  private def materializedAbsent(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean = {
+  private def targetAbsent(spark: SparkSession, target: StreamingTableCascadeTarget): Boolean = {
     val data = new Path(target.dataPath)
     !data.getFileSystem(spark.sessionState.newHadoopConf()).exists(data) &&
     !StreamingTableMetadata.catalogTableExists(spark, target.name)
@@ -1903,31 +1900,36 @@ object StreamingTableManager {
     plan
   }
 
+  private def verifiedStreamingChildren(
+      spark: SparkSession,
+      parent: StreamingTableCascadeTarget,
+      formatVersion: Int
+  ): Seq[StreamingDependencyTarget] = {
+    val records = StreamingDependencyCatalog.directChildren(spark, parent.identity)
+    val source = StreamingDependencySource(
+      parent.identity,
+      parent.dataPath,
+      parent.deltaTableId,
+      parent.tableId,
+      formatVersion
+    )
+    records.foreach { child =>
+      if (!child.sources.contains(source))
+        StreamingTableErrors.invalid(
+          s"Streaming dependency child '${child.identity}' is bound to a stale generation of '${parent.identity}'"
+        )
+    }
+    records
+  }
+
   private def directCascadeChildren(
       spark: SparkSession,
       parent: CascadeNode,
       sources: MaterializedCascadeSources,
       forDrop: Boolean
   ): Seq[CascadeNode] = {
-    val records = StreamingDependencyCatalog.directChildren(spark, parent.target.identity)
+    val records = verifiedStreamingChildren(spark, parent.target, parent.formatVersion)
     val streamingChildren = records.map { child =>
-      val source = child.sources
-        .find(_.parentIdentity == parent.target.identity)
-        .getOrElse(
-          StreamingTableErrors.invalid(
-            s"Streaming dependency child '${child.identity}' is missing its parent edge"
-          )
-        )
-      if (
-        source.parentPath != parent.target.dataPath ||
-        source.parentDeltaTableId != parent.target.deltaTableId ||
-        source.parentTableId != parent.target.tableId ||
-        source.formatVersion != parent.formatVersion
-      )
-        StreamingTableErrors.invalid(
-          s"Streaming dependency child '${child.identity}' is bound to a stale generation of " +
-            s"'${parent.target.identity}'"
-        )
       if (!forDrop) streamingNode(spark, child)
       else {
         val drop = StreamingDropRecovery
@@ -1952,7 +1954,7 @@ object StreamingTableManager {
       StreamingDependencyWitness.verify(spark, parent.target, records, archived)
     val materializedChildren = sources.childrenOf(parent.target, parent.unlinked).map { meta =>
       val node = materializedNode(spark, meta)
-      val processed = forDrop && materializedAbsent(spark, node.target) &&
+      val processed = forDrop && targetAbsent(spark, node.target) &&
         StreamingDropRecovery.materializedArchive(spark, node.target, parent.target).nonEmpty
       node.copy(unlinked = processed)
     }
@@ -2027,7 +2029,7 @@ object StreamingTableManager {
       meta.name == bare && MvCatalog.legacyMatches(spark, qualified, meta).isEmpty &&
       meta.properties.get(MvMetadata.TargetDeltaTableIdKey).exists { id =>
         val target = materializedTarget(spark, meta, id).copy(name = tableNameParts(qualified))
-        materializedAbsent(spark, target) && StreamingDropRecovery.materializedRootArchive(spark, target).nonEmpty
+        targetAbsent(spark, target) && StreamingDropRecovery.materializedRootArchive(spark, target).nonEmpty
       }
     }
   }
@@ -2064,8 +2066,8 @@ object StreamingTableManager {
       intent.sourcePaths
     )
 
-  // A retry may see fewer edges, never a new child or a different generation. Check the live graph
-  // as well as the durable witnesses: MV edges and non-synchronized warehouses have no child markers.
+  // A retry may see fewer edges, never a new child or a different generation. Re-read every remaining
+  // parent under the admission locks, including MV edges and readers without a durable child marker.
   private def verifyResetClosure(
       spark: SparkSession,
       root: StreamingTableTarget,
@@ -2108,20 +2110,20 @@ object StreamingTableManager {
           )
           if (registered && StreamingTableMetadata.registeredTarget(spark, parent.name) != target)
             changed(parent.identity)
-          if (registered) StreamingDropRecovery.verifyRebuildArchive(spark, target, root.identity)
-          else StreamingTableMetadata.requireOwnedResidue(spark, target)
+          if (registered) {
+            val manifest = StreamingDropRecovery.rebuildManifest(spark, target, root.identity)
+            StreamingTableMetadata.verifyOwned(spark, target, manifest)
+            if (manifest.sourcePaths.distinct.sorted != parent.sourcePaths.distinct.sorted) changed(parent.identity)
+          } else StreamingTableMetadata.requireOwnedResidue(spark, target)
+          StreamingTableMetadata.verifyResetChild(spark, parent)
         }
-        StreamingDependencyCatalog.directChildren(spark, parent.identity).foreach { child =>
+        verifiedStreamingChildren(spark, parent, StreamingTableDefinition.FormatVersion).foreach { child =>
           val expected = planned.getOrElse(child.identity, changed(child.identity))
           if (
             expected.kind != "streaming" || child.name != expected.name || child.dataPath != expected.dataPath ||
             child.deltaTableId != expected.deltaTableId || child.tableId != expected.tableId ||
-            !child.sources.exists(s =>
-              s.parentIdentity == parent.identity && s.parentPath == parent.dataPath &&
-                s.parentDeltaTableId == parent.deltaTableId && s.parentTableId == parent.tableId
-            )
-          )
-            changed(child.identity)
+            !StreamingDependencyCatalog.isCurrent(spark, child)
+          ) changed(child.identity)
           parents += ((parent.identity, child.identity))
         }
         sources.childrenOf(parent, unlinked = !registered).foreach { meta =>

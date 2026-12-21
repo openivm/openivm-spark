@@ -108,8 +108,9 @@ nothing to collect keeps it as recorded. Ordinary projection and intercept
 readers keep their existing decoding. If an incremental child exists, a
 latest-distinct parent with a text result refuses a change when its prior or
 proposed result contains a string that cannot round-trip through UTF-8. Only a
-strict catalog listing proves that no such child exists, and a strict refresh
-never reuses a listing scanned with lenient file reads. The
+strict catalog listing proves that no such child exists. A strict refresh
+never reuses a listing scanned with lenient file reads, and a Delta catalog
+read scans the catalog's committed files, never rows another query cached. The
 check follows the result, not the reader, so it covers ordinary CDF refreshes
 and subscription resets and runs before the target, retained rows or cursors
 change. This protects both inserted and retracted rows; projecting
