@@ -621,9 +621,8 @@ object SparkRefreshRewriter {
     val columns    = (keys :+ count).mkString(", ")
     val membership = keys.map(k => s"d.$k <=> m.$k").mkString(" AND ")
     val matchKeys  = keys.map(k => s"v.$k <=> d.$k").mkString(" AND ")
-    val exists     = s"EXISTS (SELECT 1 FROM $target m WHERE $membership)"
     val oldAppend =
-      s"$insertHeader$columns, $mult) SELECT $sourceKeys, NULL, -1 FROM $stage d WHERE d.$mult > 0 AND $exists"
+      s"$insertHeader$columns, $mult) SELECT $sourceKeys, NULL, -1 ${companionSource(stage, target, membership)}"
     val projected = keys.map(k => s"$ident AS $k").mkString(", ")
     val output    = s"(?is).*\\) SELECT $projected, $count AS $count, $ident AS $mult FROM t[0-9]+_projection"
     val oldDelete = s"DELETE FROM $target WHERE COALESCE($count, 0) = 0"
@@ -1642,7 +1641,8 @@ object SparkRefreshRewriter {
         RewriteLineage.ExecutorHelper
       case _ => RewriteLineage.Unknown
     }
-    LineageRule(name, "1", classification)
+    val version = if (kind == StatementKind.ViewDeltaCompanion) "2" else "1"
+    LineageRule(name, version, classification)
   }
 
   /** Lower the native affected-key snapshot and its signed publication together.
@@ -3388,6 +3388,9 @@ object SparkRefreshRewriter {
     }
   }
 
+  private def companionSource(stage: String, target: String, membership: String): String =
+    s"FROM $stage d LEFT SEMI JOIN $target m ON $membership WHERE d.openivm_multiplicity > 0"
+
   /** Rewrite the AGGREGATE_GROUP / AGGREGATE_HAVING retract companion INSERT
     * (emitted by openivm when `force_view_delta_cascade=true`):
     *
@@ -3401,9 +3404,8 @@ object SparkRefreshRewriter {
     *
     *   INSERT INTO delta.`<viewDeltaPath>` (cols)
     *   SELECT d.<key>, 0, …, -1
-    *   FROM   delta.`<viewDeltaPath>` d
-    *   WHERE  d.openivm_multiplicity > 0
-    *     AND  EXISTS (SELECT 1 FROM <mvName> m WHERE …);
+    *   FROM   delta.`<viewDeltaPath>` d LEFT SEMI JOIN <mvName> m ON …
+    *   WHERE  d.openivm_multiplicity > 0;
     *
     * Notes:
     *  - The `openivm_timestamp` predicate is stripped (the per-refresh
@@ -3419,21 +3421,21 @@ object SparkRefreshRewriter {
       mvName: TableIdentifier,
       viewDeltaPath: String
   ): String = {
-    var s           = stmt
-    val escapedPath = viewDeltaPath.replace("`", "``")
+    var s     = stmt
+    val stage = s"delta.`${viewDeltaPath.replace("`", "``")}`"
 
     // Replace the INSERT target: `INSERT INTO openivm_delta_<view>` → `INSERT INTO delta.\`<path>\``
     val insertTargetRe = ("(?i)INSERT\\s+INTO\\s+`?openivm_delta_" +
       java.util.regex.Pattern.quote(viewLogicalName) + "`?").r
     s = insertTargetRe.replaceAllIn(
       s,
-      java.util.regex.Matcher.quoteReplacement(s"INSERT INTO delta.`$escapedPath`")
+      java.util.regex.Matcher.quoteReplacement(s"INSERT INTO $stage")
     )
 
     // Replace the FROM/EXISTS source delta-view references: `openivm_delta_<view>` → `delta.\`<path>\``
     val deltaViewRe = ("(?i)\\bopenivm_delta_" +
       java.util.regex.Pattern.quote(viewLogicalName) + "\\b").r
-    s = deltaViewRe.replaceAllIn(s, java.util.regex.Matcher.quoteReplacement(s"delta.`$escapedPath`"))
+    s = deltaViewRe.replaceAllIn(s, java.util.regex.Matcher.quoteReplacement(stage))
 
     // Replace data-table reference inside the EXISTS subquery: `openivm_data_<view>` → MV table name
     val dataViewRe = ("(?i)\\bopenivm_data_" +
@@ -3445,7 +3447,17 @@ object SparkRefreshRewriter {
     // scratch; no historical timestamp horizon to filter against).
     s = stripTimestampPredicate(s)
 
-    s
+    // Inside EXISTS, Spark can bind d.key as a field of an inner column named d.
+    // A semi join binds both aliases locally and never multiplies a retract.
+    val from = findTopLevelSqlKeyword(s, 0, s.length, "FROM").getOrElse(return s)
+    val key  = s"d\\.$SqlColumnIdentifier\\s*(?:<=>|IS\\s+NOT\\s+DISTINCT\\s+FROM)\\s*m\\.$SqlColumnIdentifier"
+    val probe = ("(?is)FROM\\s+" + java.util.regex.Pattern.quote(stage) +
+      "\\s+d\\s+WHERE\\s+d\\.openivm_multiplicity\\s*>\\s*0\\s+AND\\s+EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+" +
+      java.util.regex.Pattern.quote(mvSqlName) + s"\\s+m\\s+WHERE\\s+($key(?:\\s+AND\\s+$key)*+)\\s*\\)\\s*").r
+    s.substring(from) match {
+      case probe(membership) => s.substring(0, from) + companionSource(stage, mvSqlName, membership)
+      case _                 => s
+    }
   }
 
   // ── Statement C rewrite (MERGE INTO openivm_data_<view>) ─────────────────
