@@ -216,8 +216,15 @@ private[commands] object RecomputeDiff {
     * the counts come from one pass over `changed`. Returns the shrinking tuple count
     * and the number of rows appended.
     */
-  def write(spark: SparkSession, location: String, changed: DataFrame, schema: StructType): (Long, Long) = {
-    val shrinks = col(NewRows) < col(OldRows)
+  def write(
+      spark: SparkSession,
+      location: String,
+      changed: DataFrame,
+      schema: StructType,
+      output: Option[MvStateLag.ProjectionTarget] = None
+  ): (Long, Long) = {
+    def commit(dml: => Unit): Unit = output.fold(dml)(_.write(dml))
+    val shrinks                    = col(NewRows) < col(OldRows)
     val copies: Column =
       when(shrinks, col(NewRows)).otherwise(col(NewRows) - col(OldRows))
     val width =
@@ -271,14 +278,17 @@ private[commands] object RecomputeDiff {
         else ""
       source.createOrReplaceTempView(view)
       try
-        spark
-          .sql(
-            s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
-              schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
-          )
-          .collect()
+        commit {
+          spark
+            .sql(
+              s"MERGE INTO delta.${quote(location)} AS v USING ${quote(view)} AS d ON d.${quote(Delete)} AND " +
+                schema.fields.map(same(_, "v", "d")).mkString(" AND ") + " WHEN MATCHED THEN DELETE" + insert
+            )
+            .collect()
+          ()
+        }
       finally spark.catalog.dropTempView(view)
-    } else if (count > 0L) compact(appended).write.format("delta").mode("append").save(location)
+    } else if (count > 0L) commit { compact(appended).write.format("delta").mode("append").save(location) }
     (deleted, count)
   }
 }

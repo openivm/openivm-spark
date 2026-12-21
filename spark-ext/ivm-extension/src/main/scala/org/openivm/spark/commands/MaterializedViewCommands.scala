@@ -9753,11 +9753,15 @@ case class RefreshMaterializedViewCommand(
           }
           .map(plan => org.apache.spark.sql.openivm.StreamingDatasetAccess.ofRows(spark, plan) -> target)
       }
+      // The diff's prior image and its MERGE must start from one proven target cut, and
+      // publication must find only that MERGE after it. A retry proves the cut again.
       def writeRecomputeDiff(current: DataFrame, target: StructType): Unit = {
-        val prior   = spark.read.format("delta").option("versionAsOf", meta.lastVersion).load(meta.location)
+        val output  = new MvStateLag.ProjectionTarget(spark, name, meta)
+        val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
         val changed = RecomputeDiff.changes(current, prior, target).persist()
         try {
-          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target)
+          val (shrunk, appended) = RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
+          projectionOutput = Some(output)
           profile.appendStep("recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
         } finally changed.unpersist()
       }
@@ -12973,12 +12977,14 @@ case class RefreshMaterializedViewCommand(
                 cascadeProducedChanges = false
               } else if (groupDiff.isDefined) {
                 val (current, target) = groupDiff.get
-                val prior   = spark.read.format("delta").option("versionAsOf", meta.lastVersion).load(meta.location)
+                val output            = new MvStateLag.ProjectionTarget(spark, name, meta)
+                val prior   = spark.read.format("delta").option("versionAsOf", output.readVersion).load(meta.location)
                 val changed = RecomputeDiff.changes(current, prior, target).persist()
                 try {
                   val (shrunk, appended) = profile.timeStep("recompute_diff_write") {
-                    RecomputeDiff.write(spark, meta.location, changed, target)
+                    RecomputeDiff.write(spark, meta.location, changed, target, Some(output))
                   }
+                  projectionOutput = Some(output)
                   profile.appendStep("group_recompute_diff", s"shrunk_rows=$shrunk;appended_rows=$appended", 0L)
                 } finally changed.unpersist()
                 cascadeProducedChanges = false
