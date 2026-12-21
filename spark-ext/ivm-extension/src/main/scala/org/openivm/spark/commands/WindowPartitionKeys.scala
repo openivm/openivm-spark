@@ -319,7 +319,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val kind: String         = WindowPartitionKeys.kind(refreshType)
     private val groupedInput = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
     private val sources      = new java.util.IdentityHashMap[LogicalPlan, String]()
-    private val root =
+    private val bound =
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
         // Keep the owner side of a grid on the left. Attribute identities and
         // output order still match the original projection.
@@ -328,6 +328,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               !l.exists(_.isInstanceOf[Window]) && !changedInput(l) =>
           Project(j.output, j.copy(left = r, right = l, joinType = Cross, condition = None))
       }
+    lazy val extrema: Option[WindowExtrema] = {
+      def input(n: LogicalPlan): Boolean = sources.containsKey(n) || (stableInput(n) && (n match {
+        case _: Project | _: Filter | _: SubqueryAlias => input(n.children.head)
+        case _                                         => false
+      }))
+      if (refreshType == RefreshTypeCode.WindowPartition) WindowExtrema.lift(spark, bound, input) else None
+    }
+    private lazy val root = extrema.fold(bound)(_.plan)
     private lazy val previous = {
       val byId = mutable.Map.empty[(String, ExprId), LogicalPlan]
       before.bind(spark, query, (leaf, s) => byId(s.name -> leaf.output.head.exprId) = leaf, pinSmallInputs = true)
@@ -1495,8 +1503,13 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
 
     private def ownerKeys(leading: Option[String]): (Seq[Attribute], LogicalPlan) = {
       validate(root, root.outputSet)
-      val candidates = root.output.filter(a => leading.forall(_ == a.name) && CdfNetChangeGrouping.lossless(a.dataType))
-      val localKeys  = candidates.filter(owner(root, _, allowPeer = false))
+      // A folded extremum looks constant within each partition. It changes
+      // between versions, so it must never become part of the repair key.
+      val labels = extrema.toSeq.flatMap(_.labels.keys).map(root.output).map(_.exprId).toSet
+      val candidates = root.output.filter(a =>
+        !labels(a.exprId) && leading.forall(_ == a.name) && CdfNetChangeGrouping.lossless(a.dataType)
+      )
+      val localKeys = candidates.filter(owner(root, _, allowPeer = false))
       // Use inherited group fields as the owner of generated rows. When a
       // sequence shrinks, the same owner also covers its old trailing rows.
       val inherited =
@@ -1889,13 +1902,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val fields                   = ordinal.filter(_.hasConstant).fold(keys.columns.toSeq)(o => Seq(o.rank))
       val diff                     = WindowActiveKeys.changedKeys(current.rows, prior, fields)
       val Staged(changed, size, _) = planner.stage(diff, s"${kind}_changed_keys")
+      val retained = planner.extrema
+        .map { extrema =>
+          prove(ordinal.isEmpty, "A global ordinal cannot move independently of extrema")
+          planner.stage(extrema.retained(stored, keys), "window_retained_extrema")
+        }
+        .filter(_.size > 0L)
       planner.cut.verify(spark)
       require(
         MvCommandHelper.deltaPhysicalIdentity(spark, target).contains(identity) &&
           log.update().version == head.version,
         "Window target changed before write"
       )
-      if (size != 0) replace(changed, UnionRepairKeys.restrict(current.rows, changed), current.singleWriter)
+      lazy val updated = UnionRepairKeys.restrict(current.rows, changed)
+      retained match {
+        case Some(extra) =>
+          val columns   = keys.columns.toSeq.map(name => extra.rows.col(DistinctPresence.quote(name)))
+          val extraKeys = extra.rows.select(columns: _*).distinct()
+          replace(changed.unionByName(extraKeys), updated.unionByName(extra.rows), false)
+          profile.appendStep("window_retained_extrema", s"rows=${extra.size}", 0L)
+        case None if size != 0 => replace(changed, updated, current.singleWriter)
+        case None              => ()
+      }
       val scope = meta.refreshType match {
         case RefreshTypeCode.GroupRecompute   => "affected_groups"
         case RefreshTypeCode.SimpleProjection => "affected_keys"

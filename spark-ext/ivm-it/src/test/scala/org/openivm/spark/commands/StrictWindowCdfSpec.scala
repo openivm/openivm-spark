@@ -296,6 +296,24 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_bound_matches", query, "id<>1")
   }
 
+  it("patches global extrema without reranking untouched partitions") {
+    sql("CREATE TABLE sw_jobs(k INT,ts INT,t INT) USING DELTA")
+    sql("INSERT INTO sw_jobs SELECT id,10, NULL FROM range(18)")
+    val query = """SELECT k,ts,t,mx AS last_seen,mn AS first_seen,rn FROM (
+      | SELECT *,MAX(t) OVER () AS mx,MIN(t) OVER () AS mn,
+      | ROW_NUMBER() OVER (PARTITION BY k ORDER BY ts DESC) rn FROM sw_jobs
+      |) WHERE rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_job_status $strict AS $query")
+    sql(s"CREATE MATERIALIZED VIEW sw_latest_only $strict AS $query AND mx IS NOT NULL")
+    sql("INSERT INTO sw_jobs VALUES (1,9,99),(1,8,2)")
+    refresh("sw_job_status", query, "false", limit = 3)
+    rejectWithoutProgress("sw_latest_only")
+    sql("INSERT INTO sw_jobs VALUES (3,12,10)")
+    refresh("sw_job_status", query, "k<>3", limit = 2)
+    sql("DELETE FROM sw_jobs WHERE k=1 AND ts<10")
+    refresh("sw_job_status", query, "false", limit = 1)
+  }
+
   it("traces an exploded member to its ranked owner and keeps a losing member out of the result") {
     sql("CREATE TABLE sw_groups(k INT,ts INT,members ARRAY<INT>) USING DELTA")
     sql("CREATE TABLE sw_health(id INT,v INT) USING DELTA")
