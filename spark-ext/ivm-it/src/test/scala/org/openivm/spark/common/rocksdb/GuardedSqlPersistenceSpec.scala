@@ -6,7 +6,8 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Paths}
 import java.util.concurrent.TimeUnit
 import org.apache.spark.sql.SparkSession
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, StreamingDependencyCatalog}
+import org.openivm.spark.streaming.StreamingTableMetadata
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 import scala.jdk.CollectionConverters._
@@ -114,6 +115,18 @@ private[rocksdb] object GuardedSqlPersistenceProbe {
           Seq(ProcessHandle.current().pid().toString, generation.get, offset.toString, version(mv).toString).asJava,
           UTF_8
         )
+      } else if (phase == "stream") {
+        val refreshed = generation.get
+        val child     = spark.sql(s"CREATE STREAMING TABLE gsql_child AS SELECT k FROM STREAM $mv").head()
+        val writer    = spark.streams.get(child.getAs[String]("query_id"))
+        try {
+          require(generation.exists(_ != refreshed))
+          writer.processAllAvailable()
+        } finally writer.stop()
+      } else if (phase == "stream-restore") {
+        val identity = StreamingTableMetadata.canonicalIdentity(spark, Seq("gsql_child"))
+        require(Files.notExists(local))
+        require(StreamingDependencyCatalog.lookup(spark, identity).exists(_.sources.nonEmpty))
       } else {
         val prior = Files.readAllLines(receipt, UTF_8).asScala.toVector
         require(prior(0).toLong != ProcessHandle.current().pid())
@@ -142,7 +155,7 @@ class GuardedSqlPersistenceSpec extends AnyFunSpec with Matchers {
     val java = Paths.get(System.getProperty("java.home"), "bin", "java").toString
     val modules = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala
       .filter(arg => arg.startsWith("--add-opens=") || arg.startsWith("--add-exports="))
-    for (phase <- Seq("prepare", "restore")) {
+    for (phase <- Seq("prepare", "restore", "stream", "stream-restore")) {
       val log = root.resolve(s"$phase.log")
       val process = new ProcessBuilder(
         (Seq(java, "-Xmx2g") ++ modules ++ Seq(
