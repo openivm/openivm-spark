@@ -1,11 +1,44 @@
 package org.openivm.spark.streaming
 
+import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import org.openivm.spark.common.{MvCatalog, StreamingDependencyCatalog}
 import org.scalatest.funspec.AnyFunSpec
 
 class ManagedTableCascadeSpec extends AnyFunSpec with StreamingSqlTestSupport {
 
   describe("managed streaming and materialized table cascades") {
+    it("resumes a local mixed cascade from a journal predating parent bindings") {
+      createDeltaSource("managed_local_src", "id INT")
+      insertRows("managed_local_src", "(1)")
+      process(createStreamingSql("CREATE STREAMING TABLE managed_local_p AS SELECT id FROM STREAM managed_local_src"))
+      spark.sql("CREATE MATERIALIZED VIEW managed_local_m AS SELECT id FROM managed_local_p").collect()
+      process(createStreamingSql("CREATE STREAMING TABLE managed_local_c AS SELECT id FROM STREAM managed_local_m"))
+      val root = StreamingTableMetadata.resolveDeltaTarget(spark, Seq("managed_local_p"), requireTableIdMarker = true)
+      val rebuild = "CREATE STREAMING TABLE managed_local_p OPTIONS ('onQueryChange'='rebuild') " +
+        "AS SELECT id + 2 AS id FROM STREAM managed_local_src"
+      val failure = new IllegalStateException("interrupted before first descendant")
+      StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => throw failure)
+      try intercept[IllegalStateException](spark.sql(rebuild).collect()) shouldBe failure
+      finally StreamingTableManager.setBeforeCascadeDropHookForTesting(_ => ())
+
+      val mapper = new ObjectMapper()
+      Seq(
+        StreamingTableMetadata.resetIntentPath(spark, root),
+        StreamingTableMetadata.resetIndexPath(spark, root.identity)
+      ).foreach { path =>
+        val fs    = path.getFileSystem(spark.sessionState.newHadoopConf())
+        val json  = mapper.readTree(StreamingTableMetadata.readText(fs, path))
+        val nodes = json.get("descendants").elements()
+        while (nodes.hasNext) nodes.next().asInstanceOf[ObjectNode].remove("dependencySources")
+        StreamingTableMetadata.writeReplacingAtomically(spark, path, mapper.writeValueAsBytes(json))
+      }
+      process(createStreamingSql(rebuild))
+      assertFramesBagEqual(spark.table("managed_local_p"), spark.sql("SELECT 3 AS id"))
+      Seq("managed_local_c", "managed_local_m").foreach(name => spark.catalog.tableExists(name) shouldBe false)
+      StreamingTableMetadata.pendingResetIntent(spark, root.identity) shouldBe empty
+    }
+
     it("drops transitive materialized-view descendants before their upstream MV") {
       createDeltaSource("managed_mv_chain_source", "id INT, value STRING")
       insertRows("managed_mv_chain_source", "(1, 'one')")

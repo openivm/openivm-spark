@@ -408,6 +408,14 @@ for materialized descendants so recovery can retire only the completed child
 generation; a missing or mismatched catalog entry fails closed rather than
 being inferred from a reused name.
 
+Synchronized MV creation records the analyzed parents by qualified Delta
+path, Delta ID and managed generation, including reads through aliases. An
+interrupted initial load may initialize its owner marker only when the
+nonce committed by that load matches its pending CREATE receipt. A completed
+generation cannot use that receipt again. Redefining an MV with managed
+parents requires explicit DROP and CREATE; a policy-only change does not
+replace the generation.
+
 For a synchronized streaming table, first CREATE stages its definition as
 `_openivm-pending-definition-v1.json` in the new target before binding the
 Delta ID. A retry must match the declaration, source identities, lookup set and
@@ -421,9 +429,19 @@ is not proof of ownership.
 
 If the graph is incomplete, restore a current snapshot or resubmit the
 missing declarations in source order before retrying. A failed child-marker
-retirement keeps its dependency record so `DROP STREAMING TABLE IF EXISTS` can
-retry after the physical target is already gone. Resuming a legacy generation
-cannot prove that all its children are known. Without a generation marker,
+retirement keeps its dependency record. OpenIVM records the last authorized
+deletion for each target in `_openivm-streaming-reset-index` under the
+warehouse. Keep this directory with the warehouse. Retry DROP (use `IF
+EXISTS` for a streaming table) or resubmit the exact interrupted rebuild.
+Recovery requires the matching generation and parent bindings, absent data
+and no replacement registration. A missing registration alone never
+authorizes deletion. A replacement that completes a reset publishes its
+catalog synchronously before clearing the journal, even with asynchronous
+backups enabled.
+
+An unchanged legacy streaming declaration can resume with its original
+registered edges. This does not certify new edges or prove that all its
+children are known. Without a generation marker,
 synchronized deployments refuse automatic destructive cleanup; verify the
 dependents and perform a controlled migration instead.
 

@@ -3488,25 +3488,27 @@ case class CreateMaterializedViewCommand(
           if (OpenIvmStateSync.publicationBinding(spark) != required)
             throw new java.io.IOException("CREATE publication retry binding does not match the failed publication")
         }
-        val (createUpstreamReadKeys, createSourcePathKeys) = profile.timeObservedStep("create_guard_discovery") {
-          org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
-            MvCatalog.ensureTables(isolated)
-            if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
-              (Seq.empty[String], Seq.empty[String])
-            else {
-              val analyzed    = isolated.sql(originalQueryText).queryExecution.analyzed
-              val sourceNames = collectSourceSchemas(analyzed)._1
-              (
-                computeUpstreamMvByQual(isolated, sourceNames).values
-                  .map(meta => metaName(meta.name))
-                  .toSeq
-                  .distinct
-                  .sorted,
-                deltaPathLockKeys(isolated, analyzed).toSeq.sorted
-              )
+        val (createUpstreamReadKeys, createSourcePathKeys, managedParents) =
+          profile.timeObservedStep("create_guard_discovery") {
+            org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
+              MvCatalog.ensureTables(isolated)
+              if (replacing.isEmpty && MvCatalog.lookupForRelation(isolated, name).isDefined)
+                (Seq.empty[String], Seq.empty[String], Seq.empty[StreamingDependencySource])
+              else {
+                val analyzed    = isolated.sql(originalQueryText).queryExecution.analyzed
+                val sourceNames = collectSourceSchemas(analyzed)._1
+                (
+                  computeUpstreamMvByQual(isolated, sourceNames).values
+                    .map(meta => metaName(meta.name))
+                    .toSeq
+                    .distinct
+                    .sorted,
+                  deltaPathLockKeys(isolated, analyzed).toSeq.sorted,
+                  StreamingDependencyWitness.analyzedSources(isolated, analyzedDeltaPaths(analyzed))
+                )
+              }
             }
           }
-        }
         // A replacement retires the old Delta table, so it excludes every CREATE that reads that table, whatever
         // name the CREATE reads it through.
         val replacedDataPath =
@@ -3515,7 +3517,7 @@ case class CreateMaterializedViewCommand(
           )
         val lockWaitT0 = System.nanoTime()
         val outcome = RefreshMutex.withLocks(
-          createUpstreamReadKeys ++ createSourcePathKeys,
+          createUpstreamReadKeys ++ createSourcePathKeys ++ managedParents.map(_.parentIdentity),
           createLockKeys ++ replacedDataPath.map(deltaPathLockKey),
           createLockKeys,
           metaName(MvCatalog.qualifiedName(spark, name))
@@ -3553,6 +3555,7 @@ case class CreateMaterializedViewCommand(
                   sqlLog,
                   createUpstreamReadKeys.toSet,
                   createSourcePathKeys.toSet,
+                  managedParents,
                   replacedDataPath,
                   approval,
                   classification => createInsightClassification = Some(classification),
@@ -3605,6 +3608,7 @@ case class CreateMaterializedViewCommand(
       sqlLog: RefreshSqlLog,
       expectedUpstreamMvLockKeys: Set[String],
       lockedSourcePathKeys: Set[String],
+      managedParents: Seq[StreamingDependencySource],
       lockedReplacedPath: Option[String],
       approval: Option[String],
       recordInsightClassification: OpenIvmMaterializedViewInsightEvents.Classification => Unit,
@@ -3630,6 +3634,11 @@ case class CreateMaterializedViewCommand(
       MaterializedViewReplacement.recoverHeld(spark, name, MvCatalog.lookupForRelation(spark, name))
     } match {
       case Some(meta) if replacing.isDefined =>
+        if (
+          StreamingDependencyWitness
+            .configured(spark) && StreamingDependencyWitness.materializedSources(spark, meta).nonEmpty
+        )
+          MaterializedViewReplacement.reject(name, "a witnessed child of a managed parent requires explicit DROP")
         Some(MaterializedViewReplacement.admit(spark, name, meta, lockedReplacedPath))
       case Some(meta) if ifNotExists =>
         if (sourceOptions.nonEmpty || meta.properties.contains(DeltaSourcePolicy.Property)) {
@@ -3677,7 +3686,10 @@ case class CreateMaterializedViewCommand(
     val analyzed = profile.timeStep("create_analyze_query") {
       spark.sql(originalQueryText).queryExecution.analyzed
     }
-    if (!deltaPathLockKeys(spark, analyzed).subsetOf(lockedSourcePathKeys))
+    if (
+      !deltaPathLockKeys(spark, analyzed).subsetOf(lockedSourcePathKeys) ||
+      StreamingDependencyWitness.analyzedSources(spark, analyzedDeltaPaths(analyzed)) != managedParents
+    )
       throw new AnalysisException(
         "_LEGACY_ERROR_TEMP_2273",
         Map("message" -> s"Delta sources for '${metaName(name)}' changed during CREATE admission")
@@ -4409,6 +4421,8 @@ case class CreateMaterializedViewCommand(
       )
     }
     val userProps = properties -- Seq(
+      StreamingDependencyWitness.SourcesKey,
+      StreamingDependencyWitness.CreateKey,
       MvMetadata.BackingViewSuffixKey,
       MvMetadata.RefreshPolicyKey,
       DistinctPresence.Property,
@@ -4471,7 +4485,7 @@ case class CreateMaterializedViewCommand(
       sourceSchemaFingerprint = fingerprint,
       location = dataLocation,
       createdAt = now,
-      properties = allProps
+      properties = allProps ++ StreamingDependencyWitness.sourceProperties(spark, managedParents)
     )
 
     val windowClusterCols =
@@ -4495,6 +4509,9 @@ case class CreateMaterializedViewCommand(
           .map(cols => s"CLUSTER BY (${cols.map(c => s"`${c.replace("`", "``")}`").mkString(", ")}) ")
           .getOrElse("")
 
+    val nonce = if (StreamingDependencyWitness.configured(spark)) Some(UUID.randomUUID().toString) else None
+    val createBinding =
+      s"${metaName(name)}\n$originalQueryText\n${meta.properties.get(StreamingDependencyWitness.SourcesKey)}"
     val requiredDataTableProps =
       FeatureGate.mvDataTblProperties(spark, effectiveClusterCols.getOrElse(Nil)) ++
         (if (sourceRules.nonEmpty) Map("delta.enableChangeDataFeed" -> "true") else Map.empty[String, String]) ++
@@ -4506,7 +4523,8 @@ case class CreateMaterializedViewCommand(
          else Map.empty[String, String]) ++
         watermarkProps +
         (CreateRecoveryWatermarksMarker -> "true") ++
-        staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
+        staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
+        nonce.map(StreamingDependencyWitness.CreateKey -> _)
     var rangeBaseline = Option.empty[RangeAggregateState.Prepared]
     val requiredDataTablePropKeys =
       (requiredDataTableProps.keySet + RangeAggregateState.Property).map(_.toLowerCase(java.util.Locale.ROOT))
@@ -4612,6 +4630,9 @@ case class CreateMaterializedViewCommand(
                 CdfCreateSnapshots.verifyRecovered(spark, recovered, qualNames)
               }
               if (!reusedDeltaPath) {
+                nonce.foreach(n =>
+                  StreamingDependencyWitness.beginMaterializedCreate(spark, dataLocation, createBinding, n)
+                )
                 groupedInitial = groupedWindowPlan.flatMap { plan =>
                   profile.timeStep("create_grouped_window_state") {
                     plan.initial(
@@ -4817,6 +4838,13 @@ case class CreateMaterializedViewCommand(
               )
             }
           writtenDataTableId = dataTableId
+          StreamingDependencyWitness.finishMaterializedCreate(
+            spark,
+            dataLocation,
+            createBinding,
+            dataTableId.get,
+            committedProperties
+          )
           // Reusing committed rows does not prove they were written under the retry's settings.
           if (reusedDeltaPath)
             committedStaticSettings =
@@ -4962,9 +4990,7 @@ case class CreateMaterializedViewCommand(
           // a `DeltaTable.history` read would submit a Spark job that has to
           // queue behind the concurrent Delta data writes for a task slot.
           val version = DeltaTableVersion.requireLatest(spark, dataLocation)
-          if (!reusedDeltaPath) StreamingDependencyWitness.initialize(spark, dataLocation, writtenDataTableId.get)
           OpenIvmStateBarrier.withMutation(spark) {
-            beforeMetadataPublication()
             DeltaInputPlan.bindTarget(approval, writtenDataTableId.get)
             val witnessToken =
               if (interceptWitnessEnabled(spark)) Some(UUID.randomUUID().toString) else None
@@ -4994,8 +5020,9 @@ case class CreateMaterializedViewCommand(
                   .filterNot(_ => reusedDeltaPath)
                   .map(snapshot => FullSourceSnapshot.Key -> FullSourceSnapshot.encode(version, snapshot))
             )
-            MvCatalog.upsert(spark, publishedMeta)
             StreamingDependencyWitness.recordMaterialized(spark, publishedMeta)
+            beforeMetadataPublication()
+            MvCatalog.upsert(spark, publishedMeta)
             witnessToken.foreach(token =>
               StagingCatalog.recordCompletedRefresh(spark, metaName(meta.name), token, version, writtenDataTableId.get)
             )
@@ -15262,6 +15289,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
     val viewName  = metaName(name)
     val ownership = probedOwnership.getOrElse(liveOwnership(spark, name, meta))
+    StreamingDependencyWitness.beforeMaterializedDeletion(spark, meta)
     if (!ownership.owned) {
       logWarning(
         s"[openivm] materialized view $viewName was replaced or dropped outside OpenIVM " +
@@ -15330,6 +15358,11 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
     val fs          = hadoopPath.getFileSystem(spark.sessionState.newHadoopConf())
     val pathExisted = fs.exists(hadoopPath)
     val pathDeleted = !pathExisted || (ownership.dataOwned && fs.delete(hadoopPath, /* recursive = */ true))
+    if (StreamingDependencyWitness.configured(spark) && (!pathDeleted || fs.exists(hadoopPath)))
+      throw new AnalysisException(
+        "_LEGACY_ERROR_TEMP_2273",
+        Map("message" -> s"Cannot retire materialized dependencies while data remains at '${meta.location}'")
+      )
     OpenIvmInsightEvents.action(
       spark,
       operationId,

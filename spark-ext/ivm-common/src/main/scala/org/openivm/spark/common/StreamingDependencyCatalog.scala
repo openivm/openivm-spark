@@ -70,7 +70,8 @@ object StreamingDependencyCatalog {
   private[openivm] def publish(
       spark: SparkSession,
       target: StreamingDependencyTarget,
-      afterPublish: () => Unit
+      afterPublish: () => Unit,
+      completingReset: Boolean = false
   ): Unit = {
     validateTarget(target)
     val db = open(spark)
@@ -104,7 +105,10 @@ object StreamingDependencyCatalog {
       }
     }
     // Capture needs the exclusive root barrier, so it must run after the RocksDB session closes.
-    OpenIvmStateSync.backupForCommand(spark, afterPublish)
+    if (completingReset) {
+      OpenIvmStateSync.backupNow(spark)
+      afterPublish()
+    } else OpenIvmStateSync.backupForCommand(spark, afterPublish)
   }
 
   def lookup(spark: SparkSession, identity: String): Option[StreamingDependencyTarget] =
