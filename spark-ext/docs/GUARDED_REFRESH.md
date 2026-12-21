@@ -49,7 +49,15 @@ A later append with the same schema stays pending. A schema change after
 the bounded feed or an ordinary view substituted over the same Delta log
 cannot prove the earlier input version. This also applies when a stored
 view can no longer resolve its columns, even if no cursor is ahead.
-A replaced peer does not inherit the old input's cursor. Ordinary
+A replaced peer does not inherit the old input's cursor. A quiet public MV
+input must still be the projection CREATE generates for its locked upstream:
+the stored catalog row, its public output names and its analyzed query fix the
+columns, and each one copies or casts a backing column. A body that pins
+another input has no earlier lookup to compare with, so this proof alone
+admits the peer. A filter, computed column, renamed or missing column,
+unmarked view, or table over the same backing log is refused before any
+advancement, including one that existed before the refresh began.
+Ordinary
 `REFRESH` can retain its existing version without repairing cursors when
 legacy identity records are absent or a clocked no-op verified a benign
 target property update. Guarded refresh still requires the physical ID.

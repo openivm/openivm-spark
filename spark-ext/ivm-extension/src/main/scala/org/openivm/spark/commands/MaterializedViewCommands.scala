@@ -6839,29 +6839,49 @@ case class RefreshMaterializedViewCommand(
         val offsets = CdfWatermarkCatalog.getAll(spark, viewNameStr, peers)
         // Reject a substituted view by catalog kind before Spark tries to expand its SQL.
         // An authorized projection or a rebind between lookups can still fail column resolution.
+        // A pinned body binds no input before collection, so a public projection has no earlier lookup to
+        // compare with. The stored catalog row of the locked upstream proves its layout instead.
+        def peerLayoutProven(source: String, view: Option[View], head: Snapshot): Boolean = {
+          val key = qualifiedSourceKey(spark, source)
+          lockedUpstreams.find(dep => qualifiedSourceKey(spark, dep.key) == key) match {
+            case None => view.isEmpty
+            case Some(dep) =>
+              normalizeDeltaPath(head.deltaLog.dataPath) == dep.deltaLogDataPath &&
+              head.metadata.id == dep.deltaTableMetadataId &&
+              MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(dep.key)).exists { upstream =>
+                mvBackingIdentity(spark, upstream).contains((dep.deltaLogDataPath, dep.deltaTableMetadataId)) &&
+                view.fold(!upstream.usesBackingDataTable)(PublicProjectionLayout.generatedFor(spark, _, upstream))
+              }
+          }
+        }
         def resolvePeer(source: String): Option[(DataFrame, Snapshot)] = {
+          val started = resolvedCdf.get(source)
           val previous =
-            resolvedCdf.get(source).flatMap(s => MvProjectionSource.projection(s.rows.queryExecution.analyzed))
+            started.flatMap(s => MvProjectionSource.projection(s.rows.queryExecution.analyzed))
           val (rows, plan) =
             try {
               val state = spark.sessionState
               val parts = state.sqlParser.parseMultipartIdentifier(source)
               state.executePlan(UnresolvedTableOrView(parts, "REFRESH MATERIALIZED VIEW", true)).analyzed match {
-                case _: ResolvedTable if previous.isEmpty           => ()
-                case _: ResolvedPersistentView if previous.nonEmpty => ()
-                case _                                              => return None
+                case _: ResolvedTable if previous.isEmpty                              => ()
+                case _: ResolvedPersistentView if previous.nonEmpty || started.isEmpty => ()
+                case _                                                                 => return None
               }
               val current = spark.table(source)
               current -> current.queryExecution.analyzed
             } catch {
               case e: AnalysisException if peerBindingFailure(e) => return None
             }
-          val backing = MvProjectionSource.projection(plan) match {
-            case Some(view) if previous.exists(_.desc == view.desc) => view.child
-            case None if previous.isEmpty                           => plan
-            case _                                                  => return None
+          val view = MvProjectionSource.projection(plan)
+          val backing = view match {
+            case Some(projection) if previous.forall(_.desc == projection.desc) => projection.child
+            case None if previous.isEmpty && !plan.exists(_.isInstanceOf[View]) => plan
+            case _                                                              => return None
           }
-          DeltaTableVersion.registeredDeltaLogOption(backing).map(log => rows -> log.update())
+          DeltaTableVersion
+            .registeredDeltaLogOption(backing)
+            .map(log => rows -> log.update())
+            .filter { case (_, head) => peerLayoutProven(source, view, head) }
         }
         def preservesCut(rows: DataFrame, head: Snapshot, batch: CdfChangeBatch): Boolean =
           try unchangedCdfInterval(spark, rows, head, batch)
