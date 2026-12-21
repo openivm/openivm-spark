@@ -63,6 +63,7 @@ object DeltaInputPlan {
       private[DeltaInputPlan] val report: ObjectNode,
       private[DeltaInputPlan] val pins: Vector[Pin],
       private[DeltaInputPlan] val targetId: Option[String],
+      private[DeltaInputPlan] val reads: Option[(Boolean, Boolean)],
       val digest: String,
       binding: OpenIvmStateSync.PublicationBinding
   ) {
@@ -85,7 +86,8 @@ object DeltaInputPlan {
       checkpoint: Option[String],
       targetId: Option[String],
       definition: String,
-      inputs: Seq[Source]
+      inputs: Seq[Source],
+      reads: Option[(Boolean, Boolean)] = None
   ): Scope = {
     val binding = OpenIvmStateSync.publicationBinding(spark)
     val node    = json.createObjectNode()
@@ -136,7 +138,7 @@ object DeltaInputPlan {
       entry.put("skip_change_commits", pin.policy.skip)
       entry.put("version", pin.version)
     }
-    new Scope(node, entries.map(_._2), targetId, digest, binding)
+    new Scope(node, entries.map(_._2), targetId, reads, digest, binding)
   }
 
   private[spark] def streaming(
@@ -189,8 +191,16 @@ object DeltaInputPlan {
       None,
       targetId,
       s"${sha256Utf8(sql)}:$views:${settings.scope}",
-      inputs
+      inputs,
+      Some(fileReads(spark))
     )
+  }
+
+  // A registration can accept a saved lenient pair from a strict session, so the scope digest
+  // cannot reveal a switch after approval. Bind each live flag; lenient reads can skip a file.
+  private def fileReads(spark: SparkSession): (Boolean, Boolean) = {
+    val conf = spark.sessionState.conf
+    (conf.ignoreMissingFiles, conf.ignoreCorruptFiles)
   }
 
   // A retry can precede catalog publication. Inspect only a committed CREATE stamp, never
@@ -245,6 +255,7 @@ object DeltaInputPlan {
       sql: String,
       digest: String,
       pins: Vector[Pin],
+      reads: Option[(Boolean, Boolean)],
       created: Long
   )
   private final case class Publication(version: Long, cut: String, outcome: String, reason: Option[String])
@@ -293,7 +304,10 @@ object DeltaInputPlan {
         sessions.synchronized {
           val proposed = session(spark).proposals
           require(proposed.size < 1024, "Too many unclaimed Delta input proposals")
-          proposed.update(approval, Permit(target, plan.targetId, statement, plan.digest, plan.pins, System.nanoTime()))
+          proposed.update(
+            approval,
+            Permit(target, plan.targetId, statement, plan.digest, plan.pins, plan.reads, System.nanoTime())
+          )
         }
         plan.report.put("statement_sha256", statement).put("approval_sha256", approval)
     }
@@ -408,6 +422,7 @@ object DeltaInputPlan {
       val permit = ticket.permit
       val plan   = actual.getOrElse(throw new IllegalStateException("Approved Delta input disappeared"))
       require(ticket.targetId == plan.targetId, "Delta input target changed since approval")
+      require(permit.reads == plan.reads, "Delta input file-read settings changed since approval")
       require(permit.digest == plan.digest && permit.pins.size == plan.pins.size, "Delta input scope changed")
       permit.pins.zip(plan.pins).foreach { case (from, to) =>
         require(from.copy(version = to.version) == to && from.version <= to.version, "Delta input was substituted")

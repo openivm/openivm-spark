@@ -246,13 +246,23 @@ private[commands] object DeltaInputRefresh {
         s"Unproven Delta input publication for $view"
       )
       val encoded    = pending.get("cut").asText()
-      val restore    = validate(encoded)
       val clock      = pending.get("clock").asText()
       val preparedAt = program.previous(Map(ClockedCdf.Property -> clock))
+      require(
+        DeltaInputs.definition(Map(Property -> encoded)) == scope.digest,
+        "Recovered Delta input definition changed"
+      )
       // A prior reclaim may have removed unwritten segments before clearing the intent.
       // Recollect from the committed vector unless our exact transaction needs finalizing.
       if (written) {
-        val restored = restore()
+        // An older engine could prepare an exact cut past its seed without decoding a row.
+        // Only its own transaction wrote the target, so the target must match that cut.
+        val preparedExact = DeltaInputs.unmarkedExact(encoded, winner)
+        val restored      = validate(encoded, preparedExact)()
+        if (preparedExact && program.proofQuery.isEmpty) {
+          requireStrictReads()
+          ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), preparedAt, restored, snapshot, base)
+        }
         if (checkChild) {
           requireStrictReads()
           LatestDistinctSnapshot.requireReadableCascade(

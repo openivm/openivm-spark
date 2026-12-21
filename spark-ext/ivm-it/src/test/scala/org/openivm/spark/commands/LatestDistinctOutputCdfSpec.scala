@@ -4,7 +4,9 @@ import java.net.URI
 import java.nio.file.{Files, Paths}
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.delta.DeltaLog
 import org.openivm.spark.common.{
   CdfWatermarkCatalog,
   ChangeWatermark,
@@ -12,7 +14,8 @@ import org.openivm.spark.common.{
   FeatureGate,
   MvCatalog,
   MvMetadata,
-  RetainedDeltaRows
+  RetainedDeltaRows,
+  RewriteLineage
 }
 import org.openivm.spark.common.rocksdb.{OpenIvmRocksDBRegistry, RocksDBCodec}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
@@ -83,8 +86,62 @@ class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-out
 
   private def exact(src: String): String = s"default.$src WITH ('changeFeedMode'='cdf','skipChangeCommits'='false')"
 
+  // A lenient scan of a new catalog version omits a child whose metadata file is missing.
+  // Restoring the file without a catalog commit must not leave that listing for a strict refresh.
+  private def staleListing(child: String): Unit = {
+    val path  = FeatureGate.catalogPath(spark).stripSuffix("/") + "/mv_metadata"
+    val files = spark.read.format("delta").load(path).where(s"substring_index(name, '.', -1) = '$child'").inputFiles
+    files.length shouldBe 1
+    val file   = Paths.get(new URI(files.head))
+    val hidden = file.resolveSibling(s"${file.getFileName}.hidden")
+    Files.move(file, hidden)
+    try
+      MvCommandHelper.withSessionConf(spark, Map("spark.sql.files.ignoreMissingFiles" -> "true")) {
+        spark.sql(s"ALTER TABLE delta.`$path` SET TBLPROPERTIES ('openivm.test.listing'='$child')").collect()
+        MvCatalog.list(spark).map(_.name.identifier) should not contain child
+      }
+    finally Files.move(hidden, file)
+    MvCatalog.list(spark).map(_.name.identifier) should contain(child)
+  }
+
+  /** Stages the reset intent an engine without the byte-exact marker prepared, and optionally its write. */
+  private def legacyPending(view: String, written: Option[String]): Unit = {
+    val meta    = MvCatalog.lookup(spark, TableIdentifier(view)).get
+    val query   = sql(meta.querySql).queryExecution.analyzed
+    val schemas = MvCommandHelper.collectSourceSchemas(query)._2
+    val end     = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, query)
+    val cut     = DeltaInputs.collect(spark, meta, query, end, None)
+    cut.overwrite shouldBe true
+    json.readTree(cut.encoded).get("sources").get(0).has("latest_distinct_cdf_decoder") shouldBe false
+    val target = DeltaLog.forTable(spark, new Path(meta.location)).update()
+    val clock  = meta.properties(ClockedCdf.Property)
+    val intent = json.writeValueAsString(
+      json
+        .createObjectNode()
+        .put("table", target.metadata.id)
+        .put("before", RewriteLineage.sha256Utf8(meta.properties(DeltaSourcePolicy.Property) + "\n" + clock))
+        .put("base", target.version)
+        .put("cut", cut.encoded)
+        .put("clock", clock)
+        .put("reason", "whole_source_overwrite")
+    )
+    RetainedDeltaRows.prepare(spark, view, intent)
+    written.foreach { rows =>
+      val txn = Map(
+        "spark.databricks.delta.write.txnAppId"   -> ("openivm.inputs." + RewriteLineage.sha256Utf8(intent)),
+        "spark.databricks.delta.write.txnVersion" -> "0"
+      )
+      CommandLocalState.withDmlBypass {
+        MvCommandHelper.withSessionConf(spark, txn) {
+          spark.sql(rows).write.format("delta").mode("overwrite").save(meta.location)
+        }
+      }
+      mvDataVersion(view) shouldBe target.version + 1L
+    }
+  }
+
   for (mode <- Seq("ordinary", "cdf", "log"); sign <- Seq("insert", "delete"))
-    it(s"refuses an unreadable $mode winner $sign before changing the child feed or repairing progress") {
+    it(s"refuses an unreadable $mode winner $sign after a partial lenient listing, before any progress") {
       val src      = s"ldo_${mode}_$sign"
       val parent   = src + "_mv"
       val child    = src + "_child"
@@ -119,6 +176,7 @@ class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-out
         Files.delete(Paths.get(new URI(append.head)))
         CdfWatermarkCatalog.removeForView(spark, parent)
       }
+      staleListing(child)
       val before = progress(parent)
       intercept[IllegalArgumentException](refreshMv(parent)).getMessage should include("ordinary child")
       progress(parent) shouldBe before
@@ -173,5 +231,46 @@ class LatestDistinctOutputCdfSpec extends IvmParitySpecBase("latest-distinct-out
     intercept[IllegalArgumentException](refreshMv(view)).getMessage should include("incomplete")
     progress(view) shouldBe before
     assertMvCorrect(view, "SELECT 1 AS id,'61' AS note")
+  }
+
+  it("publishes an older engine's written exact reset only if it matches, and recollects an unwritten one") {
+    def reset(src: String, view: String): Unit = {
+      sql(s"CREATE TABLE $src (part INT, stamp INT, id INT, note STRING) USING DELTA")
+      sql(s"INSERT INTO $src VALUES (1,1,1,'a')")
+      create(view, latest(exact(src), "hex(t.note)"))
+      sql(s"INSERT OVERWRITE TABLE $src VALUES (1,1,1,'a')")
+      sql(s"INSERT INTO $src VALUES (1,1,2,'b')")
+    }
+    def extend(src: String, view: String): Unit = {
+      RetainedDeltaRows.pending(spark, view) shouldBe None
+      assertMvCorrect(view, s"SELECT id,hex(note) AS note FROM $src")
+      sql(s"INSERT INTO $src VALUES (1,1,3,CAST(X'80' AS STRING))")
+      refreshMv(view)
+      decoder(view) shouldBe Some("bytes_v1")
+      assertMvCorrect(view, s"SELECT id,hex(note) AS note FROM $src")
+    }
+
+    reset("ldo_written", "ldo_written_mv")
+    legacyPending("ldo_written_mv", Some("SELECT id,hex(note) AS note FROM ldo_written"))
+    val written = mvDataVersion("ldo_written_mv")
+    refreshMv("ldo_written_mv")
+    mvDataVersion("ldo_written_mv") shouldBe written
+    decoder("ldo_written_mv") shouldBe None
+    extend("ldo_written", "ldo_written_mv")
+
+    reset("ldo_wrong", "ldo_wrong_mv")
+    legacyPending("ldo_wrong_mv", Some("SELECT 1 AS id,'61' AS note"))
+    val wrong = progress("ldo_wrong_mv")
+    intercept[IllegalArgumentException](refreshMv("ldo_wrong_mv")).getMessage should include("incomplete")
+    progress("ldo_wrong_mv") shouldBe wrong
+
+    reset("ldo_unwritten", "ldo_unwritten_mv")
+    legacyPending("ldo_unwritten_mv", None)
+    val prepared = mvDataVersion("ldo_unwritten_mv")
+    val location = MvCatalog.lookup(spark, TableIdentifier("ldo_unwritten_mv")).get.location
+    spark.newSession().sql(s"OPTIMIZE delta.`$location` ZORDER BY (id)").collect()
+    mvDataVersion("ldo_unwritten_mv") should be > prepared
+    refreshMv("ldo_unwritten_mv")
+    extend("ldo_unwritten", "ldo_unwritten_mv")
   }
 }
