@@ -5,7 +5,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
 import org.apache.spark.sql.catalyst.plans.logical._
-import org.apache.spark.sql.delta.DeltaTable
+import org.apache.spark.sql.delta.{DeltaTable, Snapshot}
 import org.apache.spark.sql.delta.catalog.DeltaTableV2
 import org.apache.spark.sql.delta.files.TahoeLogFileIndex
 import org.apache.spark.sql.execution.datasources.LogicalRelation
@@ -56,8 +56,9 @@ private[commands] object DeltaInputs {
   private def orderedInputs(query: LogicalPlan): Seq[String] = {
     def stable(node: LogicalPlan): Boolean = node match {
       case a: Aggregate => CompactCdfWrite.orderIndependent(a)
-      case _: SubqueryAlias | _: Project | _: Filter | _: Join | _: Union | _: Distinct | _: Generate |
-          _: ResolvedHint | _: View | _: Sort =>
+      case d: Distinct  => d.output.forall(a => CdfNetChangeGrouping.lossless(a.dataType))
+      case _: SubqueryAlias | _: Project | _: Filter | _: Join | _: Union | _: Generate | _: ResolvedHint | _: View |
+          _: Sort =>
         true
       case _ => node.children.isEmpty
     }
@@ -371,7 +372,8 @@ private[commands] object DeltaInputs {
       insertOnly: Boolean,
       overwrite: Boolean,
       skipped: Boolean,
-      encoded: String
+      encoded: String,
+      originalTables: Set[String]
   )
 
   def collect(
@@ -380,8 +382,10 @@ private[commands] object DeltaInputs {
       analyzed: LogicalPlan,
       captured: Captured,
       previousClock: Option[Long],
-      plan: ClockedCdf.Plan
+      program: ClockedCdf.Program,
+      target: Snapshot
   ): Cut = {
+    val plan     = program.plan
     val view     = MvCommandHelper.metaName(meta.name)
     val state    = readCut(meta.properties(Property))
     val entries  = state.get("sources").elements().asScala.toVector
@@ -434,10 +438,10 @@ private[commands] object DeltaInputs {
       !overwrite && !old(name).rule.policy.skip && change.maintenance.nonEmpty && reads.nonEmpty
     }
     val (original, relocated) = candidates.partition { case (name, _) => ordered(old(name).source.tableId) }
-    original.values.foreach(_.verifyOriginalFiles())
-    RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
-    val exactBefore = relocated.map { case (name, change) => name -> change.beforeImageVersion }
-    val before      = prior.atVersions(exactBefore).withInputs(points.flatMap(_.retained(spark, view)).toMap)
+    val originalTables        = original.keySet.map(name => old(name).source.tableId)
+    val exactBefore           = relocated.map { case (name, change) => name -> change.beforeImageVersion }
+    val retained              = points.flatMap(_.retained(spark, view)).toMap
+    val before                = prior.atVersions(exactBefore).withInputs(retained)
     // A compaction alone can change a lookup winner. Compare the two images
     // with an empty signed feed before publishing the new baseline.
     val compare = original.collect { case (name, change) if change.retiresOriginalFiles => name }.toSet
@@ -456,6 +460,42 @@ private[commands] object DeltaInputs {
           MvProjectionSource.outputNames(spark, name)
         )
     }
+    val active     = intervals.filter(b => feeds.contains(b.baseTable))
+    val insertOnly = active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly)
+    def appends(name: String): DataFrame = {
+      val positive = org.apache.spark.sql.functions
+        .when(NetProjection.changeWeight === 1, lit(true))
+        .otherwise(org.apache.spark.sql.functions.raise_error(lit("Negative change in an append subscription")))
+      feeds(name).where(positive).drop("_change_type")
+    }
+    // Mixed cuts must prove prior reads before even staging a retained segment.
+    // Preview new projected appends ahead of their parent, just as the retained scan does.
+    if (originalTables.nonEmpty && feeds.keys.exists(retained.contains)) {
+      val preview = retained.map { case (name, previous) =>
+        val point = old(name)
+        val rows =
+          if (!feeds.contains(name)) previous
+          else
+            () => {
+              val projection = point.rule.projection.get
+              projection.restore(projection.select(appends(name)), point.source.schema).unionByName(previous())
+            }
+        name -> rows
+      }
+      val probe = ClockedCdf.Inputs(
+        spark,
+        meta.copy(lastVersion = target.version),
+        program.previous(meta.properties),
+        captured.withInputs(preview, Some(before)),
+        active,
+        b => feeds(b.baseTable),
+        insertOnly,
+        _ => false,
+        originalTables = originalTables
+      )
+      require(program.changes(probe, target).isDefined, "Cannot verify the retained Delta input cut")
+    }
+    RetainedDeltaRows.reclaim(spark, view, points.flatMap(_.head.map(_.id)).toSet)
     val current = captured.sources.sortBy(_.name).map { s =>
       val p = old(s.name).copy(source = s)
       changes.get(s.name) match {
@@ -464,13 +504,7 @@ private[commands] object DeltaInputs {
           val restart  = reset.fold(p)(v => p.copy(baseline = v, head = None))
           val base     = reset.map(v => CdfCreateSnapshots.readSnapshot(spark, s.copy(version = v)))
           val appended = change.accepted.lastOption.map(_._2).filter(_ > restart.baseline)
-          val plus = appended.map { _ =>
-            val feed = feeds(s.name)
-            val positive = org.apache.spark.sql.functions
-              .when(NetProjection.changeWeight === 1, lit(true))
-              .otherwise(org.apache.spark.sql.functions.raise_error(lit("Negative change in an append subscription")))
-            feed.where(positive).drop("_change_type")
-          }
+          val plus     = appended.map(_ => appends(s.name))
           (base.toSeq ++ plus).reduceOption(_.unionByName(_)) match {
             case None       => p
             case Some(rows) => restart.retain(view, rows, appended.getOrElse(restart.baseline))
@@ -485,16 +519,16 @@ private[commands] object DeltaInputs {
     previousClock.fold(next.putNull("previous_clock_micros"))(next.put("previous_clock_micros", _))
     val array = next.putArray("sources")
     current.foreach(p => array.add(p.entry(view, versions(p.name), changes.get(p.name))))
-    val active = intervals.filter(b => feeds.contains(b.baseTable))
     Cut(
       captured.withInputs(after, Some(before)),
       intervals,
       active,
       feeds,
-      active.nonEmpty && active.forall(b => changes(b.baseTable).insertOnly),
+      insertOnly,
       overwrite,
       changes.values.exists(_.skipped.nonEmpty),
-      json.writeValueAsString(next)
+      json.writeValueAsString(next),
+      originalTables
     )
   }
 }

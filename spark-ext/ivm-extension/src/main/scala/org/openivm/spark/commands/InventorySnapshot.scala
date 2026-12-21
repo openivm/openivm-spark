@@ -212,11 +212,11 @@ private[commands] object InventorySnapshot extends PredicateHelper {
         fast <- InventorySnapshot.plan(input.spark, rewritten, input.meta.sourceTables, at).collect {
           case s: Snapshot if s.scalars.isEmpty => s
         }
-      } yield ClockedCdf.Update("clocked_window_local_calendar", () => fast.replace(input))
-      local.orElse(Some(ClockedCdf.Update(reason, () => replace(input))))
+      } yield input.prepared("clocked_window_local_calendar", () => fast.prepare(input))
+      local.orElse(Some(input.prepared(reason, () => prepare(input))))
     }
 
-    private def replace(input: ClockedCdf.Inputs): Unit = {
+    private def prepare(input: ClockedCdf.Inputs): () => Unit = {
       val spark                           = input.spark
       def rows(p: LogicalPlan): DataFrame = StreamingDatasetAccess.ofRows(spark, p)
       def path(p: LogicalPlan)            = Iterator.iterate(p)(_.children.head).take(keys.size).toVector
@@ -228,7 +228,8 @@ private[commands] object InventorySnapshot extends PredicateHelper {
         val nodes = path(bound)
         val computed = scalars.map { scalar =>
           val agg    = nodes(scalar.index).asInstanceOf[Join].right
-          val result = rows(agg).collect()
+          val data   = rows(agg)
+          val result = (if (snapshot eq input.before) input.priorRows(data) else data).collect()
           require(result.length == 1)
           val values = agg.output.zipWithIndex.map { case (a, k) => Literal.create(result.head.get(k), a.dataType) }
           agg -> values
@@ -275,7 +276,7 @@ private[commands] object InventorySnapshot extends PredicateHelper {
       val changed = input.batches.map(_.baseTable).toSet
       val affectedLookups = lookups.filter(l => l.clock || l.dependencies.exists(changed)).flatMap { lookup =>
         val i      = lookup.index
-        val before = rows(previous(i).asInstanceOf[Join].right)
+        val before = input.priorRows(rows(previous(i).asInstanceOf[Join].right))
         val after  = rows(current(i).asInstanceOf[Join].right)
         // A date grid can be identical even when the timestamps differ.
         // Compare only plans reduced entirely to constants.
@@ -301,18 +302,19 @@ private[commands] object InventorySnapshot extends PredicateHelper {
       // Rebind the target predicate to the proven driving key below the
       // window. Both sides include the same hash collisions. Calendar bounds
       // and the independent lookup inputs retain their full pinned scope.
-      input.replaceKeys(
-        affected,
-        filter => {
-          val probe = projected(w.child, keys(window)).where(filter).queryExecution.analyzed.asInstanceOf[Filter]
-          restricted(Filter(substitute(probe.condition, probe.child.output, Seq(keys(window))), w.child))
+      () =>
+        input.replaceKeys(
+          affected,
+          filter => {
+            val probe = projected(w.child, keys(window)).where(filter).queryExecution.analyzed.asInstanceOf[Filter]
+            restricted(Filter(substitute(probe.condition, probe.child.output, Seq(keys(window))), w.child))
+          }
+        ) {
+          val selection = affected.queryExecution.analyzed
+          val selected =
+            Join(w.child, selection, LeftSemi, Some(EqualNullSafe(keys(window), selection.output.head)), JoinHint.NONE)
+          restricted(selected)
         }
-      ) {
-        val selection = affected.queryExecution.analyzed
-        val selected =
-          Join(w.child, selection, LeftSemi, Some(EqualNullSafe(keys(window), selection.output.head)), JoinHint.NONE)
-        restricted(selected)
-      }
     }
   }
 }

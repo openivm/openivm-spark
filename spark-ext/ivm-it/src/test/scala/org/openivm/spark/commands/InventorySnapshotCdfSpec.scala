@@ -328,10 +328,18 @@ class InventorySnapshotCdfSpec extends IvmParitySpecBase("inventory-snapshot") w
     val previous = program.previous(meta.properties)
     val schemas  = MvCommandHelper.collectSourceSchemas(analyzed)._2
     val physical = CdfCreateSnapshots.capture(spark, meta.sourceTables, schemas, Nil, program.plan.frozen)
+    val target   = DeltaLog.forTable(spark, meta.location).update()
     val cut =
-      DeltaInputs.collect(spark, meta, analyzed, physical, Some(DateTimeUtils.instantToMicros(previous)), program.plan)
+      DeltaInputs.collect(
+        spark,
+        meta,
+        analyzed,
+        physical,
+        Some(DateTimeUtils.instantToMicros(previous)),
+        program,
+        target
+      )
     cut.intervals shouldBe empty
-    val target = DeltaLog.forTable(spark, meta.location).update()
     target.numOfFiles shouldBe 0L
     val inputs = ClockedCdf.Inputs(
       spark,

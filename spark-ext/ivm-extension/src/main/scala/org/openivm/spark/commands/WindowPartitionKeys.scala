@@ -1223,7 +1223,6 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     val reason                                         = "group_recompute_keys"
     override def byteExactOwnerProbes: Boolean         = true
     override def unchanged(previous: Instant): Boolean = true
-    override def beforeImagePlans: Seq[LogicalPlan]    = Seq(frozen)
 
     def changes(input: ClockedCdf.Inputs): Option[ClockedCdf.Update] = Some(
       ClockedCdf.Update(
