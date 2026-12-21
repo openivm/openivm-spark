@@ -6908,12 +6908,16 @@ case class RefreshMaterializedViewCommand(
         val active  = changeBatches.iterator.map(_.baseTable).toSet
         val peers   = meta.sourceTables.distinct.filterNot(active)
         val offsets = CdfWatermarkCatalog.getAll(spark, viewNameStr, peers)
+        // Peers whose generated layout the stored row could not be bound to prove.
+        val unproved = scala.collection.mutable.Set.empty[String]
         def lockedUpstream(source: String): Option[DirectMvDependency] = {
           val key = qualifiedSourceKey(spark, source)
           lockedUpstreams.find(dep => qualifiedSourceKey(spark, dep.key) == key)
         }
+        // The row is read under the key it was stored with. A name lookup may expand the peer's view, which
+        // has not been checked and can fail after the refresh already committed.
         def upstreamRow(dep: DirectMvDependency): Option[MvMetadata] =
-          MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(dep.key))
+          MvCatalog.lookupStored(spark, spark.sessionState.sqlParser.parseTableIdentifier(dep.key))
         // A HAVING or Top-K view applies its filter or limit when read, which the generated-layout proof omits.
         def filteredPublicView(source: String): Boolean =
           lockedUpstream(source).flatMap(upstreamRow).exists { upstream =>
@@ -6929,7 +6933,13 @@ case class RefreshMaterializedViewCommand(
               head.metadata.id == dep.deltaTableMetadataId &&
               upstreamRow(dep).exists { upstream =>
                 mvBackingIdentity(spark, upstream).contains((dep.deltaLogDataPath, dep.deltaTableMetadataId)) &&
-                view.fold(!upstream.usesBackingDataTable)(PublicProjectionLayout.generatedFor(spark, _, upstream))
+                view.fold(!upstream.usesBackingDataTable) { projection =>
+                  PublicProjectionLayout.verdict(spark, projection, upstream) match {
+                    case PublicProjectionLayout.Generated   => true
+                    case PublicProjectionLayout.Unproved    => unproved += source; true
+                    case PublicProjectionLayout.Substituted => false
+                  }
+                }
               }
           }
         def resolvePeer(source: String): Option[(DataFrame, Snapshot)] = {
@@ -6993,13 +7003,13 @@ case class RefreshMaterializedViewCommand(
                 (through == saved || preservesCut(rows, head, CdfChangeBatch(source, saved, through)))
               }
           }
-        def uncovered(source: String): Boolean =
-          !frozenSources.contains(source.toLowerCase) && filteredPublicView(source)
-        peers.find(source => !uncovered(source) && !verified(source)) match {
+        def covered(source: String): Boolean =
+          frozenSources.contains(source.toLowerCase) || !filteredPublicView(source)
+        peers.find(source => covered(source) && !verified(source)) match {
           case Some(source) if publishing =>
             throw new IllegalArgumentException(s"Cannot verify the committed CDF source $source for $viewLabel")
           case Some(_) => None
-          case None if peers.exists(uncovered) =>
+          case None if peers.exists(source => !covered(source) || unproved(source)) =>
             logInfo(s"[openivm-mv] refresh view='${sqlIdent(name)}' quiet_peer='uncovered' state='unchanged'")
             None
           case None => Some(quietCdfRepair.filter { case (source, version) => offsets.get(source).exists(_ < version) })
