@@ -651,9 +651,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       safeProbe(key) && key.references == AttributeSet(parts.flatMap(_.references))
     }
 
-    private def owner(node: LogicalPlan, key: Expression, allowPeer: Boolean, inherited: Boolean = false): Boolean = {
+    private def owner(
+        node: LogicalPlan,
+        key: Expression,
+        allowPeer: Boolean,
+        inherited: Boolean = false,
+        labels: Boolean = false
+    ): Boolean = {
+      if (labels && key.isInstanceOf[Literal]) return true
       if (key.references.isEmpty || !key.references.subsetOf(node.outputSet)) return false
-      def below(child: LogicalPlan, term: Expression = key) = owner(child, term, allowPeer, inherited)
+      def below(child: LogicalPlan, term: Expression = key) = owner(child, term, allowPeer, inherited, labels)
       if (sources.containsKey(node) || fixed(node)) true
       else
         node match {
@@ -1846,9 +1853,14 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val localKeys = candidates.filter(owner(root, _, allowPeer = false))
       // Use inherited group fields as the owner of generated rows. When a
       // sequence shrinks, the same owner also covers its old trailing rows.
+      // A grouped window over UNION ALL can expose both the partition and a
+      // mutable measure (like a running count). The count cannot identify
+      // partitions before reranking. Trace through to the source keys first.
+      val windowUnion = refreshType == RefreshTypeCode.WindowPartition && root.isInstanceOf[Aggregate] &&
+        root.exists(_.isInstanceOf[Window]) && root.exists(_.isInstanceOf[Union]) && !root.exists(_.isInstanceOf[Join])
       val inherited =
         if (
-          rankedProjection || ((joinedPaths || rankedPath) && localKeys.size > 1) || root.exists {
+          windowUnion || rankedProjection || ((joinedPaths || rankedPath) && localKeys.size > 1) || root.exists {
             case g: Generate => !calendar(g); case _ => false
           }
         )
@@ -1859,7 +1871,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       lazy val peers =
         if (rankedProjection) localKeys.filter(owner(root, _, allowPeer = true, inherited = true)) else Nil
       val fields =
-        if (inherited.nonEmpty) inherited
+        // A literal arm label narrows a real key. Never key a repair on labels alone.
+        if (windowUnion && inherited.nonEmpty)
+          localKeys.filter(owner(root, _, allowPeer = false, inherited = true, labels = true))
+        else if (inherited.nonEmpty) inherited
         else if (peers.nonEmpty) peers
         else if (localKeys.nonEmpty) localKeys
         else candidates.filter(owner(root, _, allowPeer = true))

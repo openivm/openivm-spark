@@ -101,6 +101,31 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("uses the source partition and literal branch when a window count in a DISTINCT key changes") {
+    Seq("a", "b").foreach { t =>
+      sql(s"CREATE TABLE sw_bill_$t USING DELTA AS SELECT id customer, 4 units FROM range(80)")
+    }
+    val body = """WITH charges AS (
+                 | SELECT 'a' product, customer, units FROM sw_bill_a
+                 | UNION ALL SELECT 'b' product, customer, units FROM sw_bill_b
+                 |)
+                 |SELECT DISTINCT product,customer,total,n FROM (
+                 | SELECT product,customer,
+                 |   SUM(units) OVER(PARTITION BY product,customer ORDER BY units
+                 |     ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) total,
+                 |   COUNT(*) OVER(PARTITION BY product,customer) n
+                 | FROM charges)""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_reports $strict AS $body")
+    sql("INSERT INTO sw_bill_a VALUES (5,8)")
+    refresh("sw_reports", body, "customer<>5 OR product='b'", limit = 2)
+    val scopes = RefreshProfileCatalog
+      .scanAll(spark)
+      .filter(r => r.viewName.endsWith("sw_reports") && r.stepName == "window_execution_scope")
+    scopes.map(_.detail) shouldBe Seq("scope=affected_partitions;changed_keys=1;selected_rows=1")
+    sql("DELETE FROM sw_bill_a WHERE customer=5 AND units=4")
+    refresh("sw_reports", body, "customer<>5 OR product='b'", limit = 1)
+  }
+
   it("finds both owners across a ranked inner join without ranking the unaffected histories") {
     sql("CREATE TABLE sw_ops (op INT, client INT, step INT, ts INT, rev INT) USING DELTA")
     sql("INSERT INTO sw_ops SELECT id, id, 0, 0, 1 FROM range(100, 140)")
