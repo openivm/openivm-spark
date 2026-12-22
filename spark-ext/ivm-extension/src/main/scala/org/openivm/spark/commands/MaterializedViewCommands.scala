@@ -13323,6 +13323,9 @@ case class RefreshMaterializedViewCommand(
                   val cacheWindowSinglePassSnapshot =
                     isWindowNewSnapshotCreateSql(sql) &&
                       windowSinglePassPlan.isDefined &&
+                      !(propagation.requiresMvCdf && windowSinglePassPlan.contains(
+                        WindowSinglePassNoAffectedPartitions
+                      )) &&
                       !useCascadeFirstWindowPlan &&
                       !recomputeSnapshotPaths.contains(windowCurrentPath) &&
                       FeatureGate.windowSnapshotCacheEnabled(spark)
@@ -13330,16 +13333,16 @@ case class RefreshMaterializedViewCommand(
                   // CDF publishes the replacement, so both a whole and a selective
                   // overwrite have one reader of the new snapshot. A MERGE can
                   // consume its input more than once.
-                  val oneWindowReader = cacheWindowSinglePassSnapshot &&
+                  val cdfWindowSnapshot = cacheWindowSinglePassSnapshot &&
                     (globalWindowSnapshotTarget.nonEmpty || (lockedInputs.nonEmpty && meta.sourceTables.forall(
                       lockedInputs.contains
                     ))) &&
                     propagation.requiresMvCdf && !propagation.requiresDmlInterception &&
-                    windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx > idx &&
-                    windowSinglePassPlan.exists {
-                      case p: WindowSinglePassWrite => p.directSql.startsWith("INSERT INTO ")
-                      case _                        => false
-                    }
+                    windowCascadeCtasIdx > windowInsertIdx && windowInsertIdx > idx
+                  val oneWindowReader = cdfWindowSnapshot && windowSinglePassPlan.exists {
+                    case p: WindowSinglePassWrite => p.directSql.startsWith("INSERT INTO ")
+                    case _                        => false
+                  }
 
                   val atomicApply = atomicAggregateApply.filter(_._1 == idx).map(_._2).filter { candidate =>
                     val current = spark.table(quoteCol(candidate.recompute)).queryExecution.optimizedPlan
@@ -13802,14 +13805,21 @@ case class RefreshMaterializedViewCommand(
                       val snapshotName = s"openivm_new_${name.table}"
                       val snapshot     = quoteCol(snapshotName)
                       lazy val current = spark.table(snapshot)
-                      val singleReader = oneWindowReader &&
-                        Try(stableWindowSnapshot(current.queryExecution.analyzed)).getOrElse(false)
-                      if (singleReader) {
+                      lazy val stable  = Try(stableWindowSnapshot(current.queryExecution.analyzed)).getOrElse(false)
+                      if (oneWindowReader && stable) {
                         Try(PrefixRangeMin(current)).toOption.flatten.foreach { rows =>
                           rows.createOrReplaceTempView(snapshotName)
                           profile.appendStep("window_prefix_range_min", "", 0L)
                         }
                         profile.appendStep("window_single_reader", "", 0L)
+                      } else if (
+                        cdfWindowSnapshot && materializedWindowAffectedView.nonEmpty &&
+                        meta.sourceTables.size == 1 && lockedInputs.size == 1 && stable
+                      ) {
+                        // The partition MERGE deletes by the staged keys. Populate the cache
+                        // on its first read of the new rows, avoiding a separate count job.
+                        executeSqlAt(s"CACHE LAZY TABLE $snapshot", idx)
+                        profile.appendStep("window_merge_lazy_snapshot", "", 0L)
                       } else executeSqlAt(s"CACHE TABLE $snapshot", idx)
                     }
                     // After any CTAS that wrote to the view-delta path, log a diagnostic
