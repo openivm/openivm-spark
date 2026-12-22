@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import java.net.URI
 import java.util.UUID
 
 import scala.util.Try
@@ -225,13 +226,14 @@ private[spark] object MaterializedViewReplacement {
 
   /** Views whose unpublished replacement generation `plan` reads. */
   def unpublishedReads(spark: SparkSession, plan: LogicalPlan, catalog: => Seq[MvMetadata]): Seq[MvMetadata] = {
-    val reads = analyzedDeltaPaths(plan)
+    val reads = analyzedDeltaPaths(plan).map(URI.create)
     if (reads.isEmpty) Nil
     else {
       val hconf = spark.sessionState.newHadoopConf()
-      def qualified(location: String): String = {
+      // Hadoop qualification can spell file:///x where DeltaLog reports file:/x.
+      def qualified(location: String): URI = {
         val path = new Path(location)
-        normalizeDeltaPath(path.getFileSystem(hconf).makeQualified(path))
+        URI.create(normalizeDeltaPath(path.getFileSystem(hconf).makeQualified(path)))
       }
       catalog.filter(meta => unpublishedPaths(meta).exists(path => reads.contains(qualified(path))))
     }
