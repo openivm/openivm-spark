@@ -1,6 +1,6 @@
 package org.openivm.spark.commands
 
-import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, RetainedDeltaRows}
+import org.openivm.spark.common.{CdfWatermarkCatalog, FeatureGate, MvCatalog, PublicOutputNames, RetainedDeltaRows}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class ExactTextCdfSpec extends IvmParitySpecBase("exact-text-cdf") with CdfMode {
@@ -25,6 +25,64 @@ class ExactTextCdfSpec extends IvmParitySpecBase("exact-text-cdf") with CdfMode 
     assertMvCorrect(mv, "SELECT CAST(X'80' AS STRING) AS label")
     refreshMv(mv)
     assertMvCorrect(mv, s"SELECT k AS label FROM $src")
+  }
+
+  it("keeps exact DISTINCT text keys through duplicate and last-copy retractions") {
+    val src   = "etc_distinct_src"
+    val mv    = "etc_distinct_mv"
+    val query = s"SELECT DISTINCT k FROM $src"
+    sql(s"CREATE TABLE $src (k STRING, id INT) USING DELTA")
+    sql(s"INSERT INTO $src SELECT CAST(X'80FF' AS STRING), CAST(id AS INT) FROM range(3)")
+    sql(s"INSERT INTO $src VALUES (CAST(X'EFBFBDEFBFBD' AS STRING),3),(NULL,4),(NULL,5),('ok',6)")
+    sql(s"CREATE MATERIALIZED VIEW $mv AS $query")
+    def check(dml: String): Unit = {
+      sql(dml)
+      refreshMv(mv)
+      assertMvCorrect(mv, query)
+      val stored =
+        spark.read.format("delta").load(mvDataLocation(mv)).selectExpr("hex(k)", DistinctPresence.CountColumn)
+      val expected = sql(s"SELECT hex(k),count(*) FROM $src GROUP BY k")
+      stored.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(stored).count() shouldBe 0L
+    }
+    check(s"DELETE FROM $src WHERE id IN (0,4)")
+    check(s"UPDATE $src SET k=CAST(X'EFBFBDEFBFBD' AS STRING) WHERE id=1")
+    check(s"INSERT INTO $src VALUES (CAST(X'80FF' AS STRING),7),(CAST(X'C3' AS STRING),8)")
+    check(s"DELETE FROM $src WHERE id IN (2,5,7)")
+  }
+
+  it("rejects a historical DISTINCT count collision even when visible membership matches") {
+    val src   = "etc_prior_distinct_src"
+    val mv    = "etc_prior_distinct_mv"
+    val query = s"SELECT DISTINCT k AS ${DistinctPresence.CountColumn} FROM $src"
+    sql(s"CREATE TABLE $src (k STRING, id INT) USING DELTA")
+    sql(s"CREATE MATERIALIZED VIEW $mv $strict AS $query")
+    sql(
+      s"INSERT INTO $src VALUES (CAST(X'80' AS STRING),1),(CAST(X'EFBFBD' AS STRING),2),(CAST(X'EFBFBD' AS STRING),3)"
+    )
+    refreshMv(mv)
+    val id   = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    def meta = MvCatalog.lookup(spark, id).get
+    val key  = PublicOutputNames.of(meta.properties).physical(DistinctPresence.CountColumn)
+    def historical(invalidCount: Int): Unit = {
+      CommandLocalState.withDmlBypass {
+        sql(
+          s"UPDATE delta.`${meta.location}` SET ${DistinctPresence.CountColumn}=" +
+            s"IF(hex($key)='80',$invalidCount,3-$invalidCount) WHERE hex($key) IN ('80','EFBFBD')"
+        ).collect()
+      }
+      MvCatalog.upsert(spark, meta.copy(lastVersion = mvDataVersion(mv)))
+    }
+    historical(1)
+    sql(s"INSERT INTO $src VALUES ('ok',4)")
+    refreshMv(mv)
+    historical(2)
+    assertMvCorrect(mv, query)
+    val before = meta
+    sql(s"DELETE FROM $src WHERE id=1")
+    intercept[IllegalArgumentException](refreshMv(mv)).getMessage should include("historical CDF text cut")
+    meta shouldBe before
+    mvDataVersion(mv) shouldBe before.lastVersion
   }
 
   for ((mode, options) <- Seq("ordinary" -> "", "subscription" -> local)) {
