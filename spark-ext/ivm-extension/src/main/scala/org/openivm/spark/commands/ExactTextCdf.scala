@@ -2,20 +2,32 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Distinct, Filter, LogicalPlan, Project, SubqueryAlias}
 import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.types.StringType
 import org.openivm.spark.common._
+import org.openivm.spark.compiler.SparkExpressionPrepass
 
 import java.util.concurrent.ConcurrentHashMap
 
-/** Direct STRING keys commute with a signed change only while both images stay in Catalyst. */
+/** STRING inputs must stay in Catalyst until the projection, key or extremum has been evaluated. */
 private[commands] object ExactTextCdf {
+  private def text(e: Expression): Boolean = e match {
+    case a: Attribute           => a.dataType == StringType
+    case Alias(a: Attribute, _) => a.dataType == StringType
+    case _                      => false
+  }
+
   def applies(meta: MvMetadata, query: => LogicalPlan): Boolean = {
-    def text(e: Expression): Boolean = e match {
-      case a: Attribute           => a.dataType == StringType
-      case Alias(a: Attribute, _) => a.dataType == StringType
-      case _                      => false
+    // Local subscriptions can have pending positives under the legacy expression decoder.
+    val ordinary = !meta.properties.contains(DeltaSourcePolicy.Property)
+    def readsText(e: Expression): Boolean =
+      ordinary && e.references.exists(text) && AppendOnlyProjection.rowLocal(e)
+    def extrema(e: Expression): Boolean = e.exists {
+      case m: Min => readsText(m.child)
+      case m: Max => readsText(m.child)
+      case _      => false
     }
     def source(plan: LogicalPlan): Boolean = plan match {
       case a: SubqueryAlias => source(a.child)
@@ -23,7 +35,7 @@ private[commands] object ExactTextCdf {
       case other            => WindowRefreshSources.identifier(other).nonEmpty
     }
     def projection(p: Project): Boolean =
-      source(p.child) && (p.projectList.exists(text) || p.child.exists {
+      source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || p.child.exists {
         case f: Filter => f.condition.references.exists(text)
         case _         => false
       })
@@ -36,8 +48,10 @@ private[commands] object ExactTextCdf {
       case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute =>
         query match {
           case Distinct(p: Project) => projection(p)
-          case a: Aggregate         => source(a.child) && a.groupingExpressions.exists(text)
-          case _                    => false
+          case a: Aggregate =>
+            source(a.child) && a.groupingExpressions.nonEmpty &&
+            (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema))
+          case _ => false
         }
       case _ => false
     }) && !EvaluationClock.dependsOn(query) && query.output.forall(a => CdfNetChangeGrouping.supports(a.dataType))
@@ -86,9 +100,10 @@ private[commands] object ExactTextCdf {
         "Unverifiable CDF text source identity"
       )
       if (verified.contains(key(targetVersion, sourceVersion))) return
+      val rows = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
       // A legacy retraction can shift a count between two still-present keys. Presence-only
       // views recheck membership against the source and do not consume the backing count.
-      val (expected, hidden) = query match {
+      val (expected, stored) = query match {
         case Distinct(input)
             if meta.refreshType == RefreshTypeCode.AggregateGroup &&
               !meta.properties.get(DistinctPresence.Property).contains("true") =>
@@ -96,11 +111,26 @@ private[commands] object ExactTextCdf {
           val counts = keys
             .groupBy(keys.columns.toSeq.map(k => col(DistinctPresence.quote(k))): _*)
             .agg(count(lit(1)).as(DistinctPresence.CountColumn))
-          counts -> Seq(DistinctPresence.CountColumn)
-        case _ => prior.initialRows(spark, query) -> Nil
+          counts -> MvProjectionSource.project(
+            rows,
+            query.schema,
+            Seq(DistinctPresence.CountColumn),
+            PublicOutputNames.of(meta.properties)
+          )
+        case a: Aggregate if meta.usesBackingDataTable && !a.groupingExpressions.exists(text) =>
+          // Public rows can hide a derived group key or its count. Replay CREATE's physical projection.
+          val sql = meta.properties.getOrElse(
+            SparkExpressionPrepass.RestoredInitialLoadProperty,
+            throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing grouping state")
+          )
+          prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed) -> rows
+        case _ =>
+          prior.initialRows(spark, query) -> MvProjectionSource.project(
+            rows,
+            query.schema,
+            names = PublicOutputNames.of(meta.properties)
+          )
       }
-      val rows   = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
-      val stored = MvProjectionSource.project(rows, query.schema, hidden, PublicOutputNames.of(meta.properties))
       ClockedCdf.requireComplete(
         stored,
         expected,
