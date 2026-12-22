@@ -52,7 +52,8 @@ private[commands] object BoundedLeftJoinFact {
       batch: Option[CdfChangeBatch],
       verdict: Option[BatchVerdict],
       bindSnapshotFiles: Boolean,
-      resolved: Option[DataFrame] = None
+      resolved: Option[DataFrame] = None,
+      exactRows: Option[DataFrame] = None
   ): BoundedLeftJoinFact = {
     val log = resolved
       .fold(DeltaTableVersion.registeredDeltaLogOption(spark, source)) { df =>
@@ -83,11 +84,13 @@ private[commands] object BoundedLeftJoinFact {
     // All images identify affected keys. Only a proven insert-only feed
     // can supply the unmodified append arm of the hybrid repair.
     val changes = batch.map { _ =>
-      reader
-        .option("readChangeFeed", "true")
-        .option("startingVersion", start + 1L)
-        .option("endingVersion", end)
-        .load(path)
+      exactRows.getOrElse(
+        reader
+          .option("readChangeFeed", "true")
+          .option("startingVersion", start + 1L)
+          .option("endingVersion", end)
+          .load(path)
+      )
     }
     // Both the reverse lookup and the replacement scan the same end version.
     // Keep the normal Delta reader when the transaction log cannot prove the file set.
