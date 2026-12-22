@@ -3248,7 +3248,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       val checked =
         if (
           lookupInserts && current.singleWriter && current.size > 0 && fields.size > 1 &&
-          (stored ne previous) && head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes
+          head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes
         )
           Some(planner.stage(prior, s"${kind}_prior"))
         else None
