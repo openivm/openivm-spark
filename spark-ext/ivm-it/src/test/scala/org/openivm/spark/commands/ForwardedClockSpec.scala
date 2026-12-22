@@ -9,6 +9,28 @@ class ForwardedClockSpec extends IvmParitySpecBase("forward-clock") with CdfMode
   private def metadata(name: String) =
     MvCatalog.lookup(spark, spark.sessionState.sqlParser.parseTableIdentifier(name)).get
 
+  it("keeps refreshing a clocked view after ALTER TABLE ADD COLUMNS registers a Spark 4.1 SQL setting") {
+    // Spark 4.1 registers this setting's default on a JVM's first ALTER TABLE ADD COLUMNS, here after the
+    // view recorded its settings digest.
+    val key        = "spark.sql.collation.allowInMapKeys"
+    def registered = spark.sessionState.conf.getAllDefinedConfs.exists(_._1 == key)
+    val lazily     = spark.version.startsWith("4.1.")
+    sql("CREATE TABLE clk_reg_src(id INT, n INT) USING DELTA")
+    sql("INSERT INTO clk_reg_src VALUES (1,5),(2,8)")
+    val query = "SELECT id, n, current_timestamp() AS seen FROM clk_reg_src"
+    sql(s"CREATE MATERIALIZED VIEW clk_reg REFRESH POLICY INCREMENTAL STRICT AS $query")
+    metadata("clk_reg").properties.contains(ClockedCdf.Property) shouldBe true
+    if (lazily) registered shouldBe false
+    sql("CREATE TABLE clk_reg_other(id INT) USING DELTA")
+    sql("ALTER TABLE clk_reg_other ADD COLUMNS (note STRING)")
+    if (lazily) registered shouldBe true
+    sql("INSERT INTO clk_reg_src VALUES (3,9)")
+    refreshMv("clk_reg")
+    val time   = java.time.Instant.parse(metadata("clk_reg").properties(ClockedCdf.Property).takeWhile(_ != '|'))
+    val micros = time.getEpochSecond * 1000000L + time.getNano / 1000
+    assertMvCorrect("clk_reg", query.replace("current_timestamp()", s"timestamp_micros($micros)"))
+  }
+
   it("forwards a certified parent timestamp through a strict date-sensitive rank") {
     sql("CREATE TABLE clk_series(region STRING,item INT,observed DATE) USING DELTA")
     sql("""INSERT INTO clk_series VALUES ('a',1,current_date()-3),('a',2,current_date()-8),(NULL,3,NULL)""")
