@@ -502,6 +502,38 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_marked_excluded", marked, "k<>'b'")
   }
 
+  it("uses extra membership witnesses only to find owners across shared ranked groups") {
+    sql("CREATE TABLE sw_primary(id INT, site STRING) USING DELTA")
+    sql("CREATE TABLE sw_factor(id INT, points INT) USING DELTA")
+    sql("CREATE TABLE sw_backup(id INT, attrs STRING, points INT) USING DELTA")
+    sql("INSERT INTO sw_primary VALUES (1,'a'),(9,'z')")
+    sql("INSERT INTO sw_factor VALUES (1,1),(9,2)")
+    sql("""INSERT INTO sw_backup VALUES (1,'{"site":"B"}',30),(2,'{"site":"A"}',2)""")
+    val q = """WITH entries AS (
+      | SELECT p.id,p.site,f.points FROM sw_primary p LEFT JOIN sw_factor f ON p.id=f.id
+      | UNION DISTINCT
+      | SELECT b.id,LOWER(GET_JSON_OBJECT(b.attrs,'$.site')),b.points
+      | FROM sw_backup b LEFT ANTI JOIN sw_primary p ON b.id=p.id
+      |), ranked AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id,site ORDER BY points DESC) rn FROM entries
+      |), counts AS (
+      | SELECT site,COUNT(*) AS n FROM ranked WHERE rn=1 GROUP BY site
+      |), result AS (
+      | SELECT r.id,r.site,r.points,c.n,
+      | ROW_NUMBER() OVER (PARTITION BY r.id ORDER BY r.points DESC, r.site) pos
+      | FROM ranked r LEFT JOIN counts c ON r.site=c.site WHERE r.rn=1
+      |)
+      |SELECT id,site,points,n FROM result WHERE pos=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_sites $strict AS $q")
+    sql("INSERT INTO sw_factor VALUES (1,7)")
+    sql("""INSERT INTO sw_backup VALUES (2,'{"site":"A"}',1),(3,'{"site":"A"}',3)""")
+    refresh("sw_sites", q, "id=9", limit = 8)
+    sql("DELETE FROM sw_primary WHERE id=1")
+    refresh("sw_sites", q, "id=9", limit = 8)
+    sql("INSERT INTO sw_factor VALUES (9,5)")
+    refresh("sw_sites", q, "id<>9", limit = 8)
+  }
+
   it("uses only the first ordering value for integer lookups with nulls last") {
     sql("CREATE TABLE sw_requests (item INT, shard INT) USING DELTA")
     sql("CREATE TABLE sw_scores (shard INT, points INT, note STRING) USING DELTA")

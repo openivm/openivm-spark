@@ -450,15 +450,19 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               if (ix.contains(-1)) hold else u.withNewChildren(u.children.map(c => members(c, ix.map(c.output))))
             case f: Filter => first(f, cols).getOrElse(hold)
             case Join(l, r, LeftOuter, Some(on), _)
-                if cols.forall(l.outputSet.contains) && directLookup(r) && safeProbe(on) && (!changedInput(
-                  r
-                ) || changedInput(l)) =>
+                if cols.forall(l.outputSet.contains) && directLookup(r) && safeProbe(on) =>
               members(l, cols)
             case _ => hold
           }
       }
       val observed = a.references.toSeq
-      if (observed.isEmpty) None else first(a.child, observed).map(g => a.copy(child = g))
+      if (observed.isEmpty) None
+      else
+        first(a.child, observed)
+          // The entire set still needs a changed path, but that path can
+          // be in another arm of the union.
+          .filter(g => !changedInput(a.child) || changedInput(g))
+          .map(g => a.copy(child = g))
     }
 
     // An existence test needs only the right-hand join columns. A LEFT
@@ -964,12 +968,24 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
-    // For a rank over an inner join, the lookup key and the window
-    // partition can come from opposite sides. Any matching row must
+    // A membership test can be skipped during discovery. For an inner
+    // join the probe and partition can come from opposite sides. Any matching row must
     // cross the equality edge. Include losing candidates here and apply
     // the complete rank, filters and residual predicates during repair.
     private def joinedCandidates(node: LogicalPlan, d: Domain, to: Terms, old: Boolean): Option[LogicalPlan] = {
-      if (refreshType != RefreshTypeCode.WindowPartition || !node.exists(_.isInstanceOf[Window])) return None
+      if (refreshType != RefreshTypeCode.WindowPartition) return None
+      if (!node.exists(_.isInstanceOf[Window])) {
+        val fields = d.terms ++ to
+        if (
+          !fields.forall(safeProbe) || !node.exists {
+            case Join(_, _, LeftSemi | LeftAnti, _, _) => true
+            case _                                     => false
+          }
+        ) return None
+        return candidateRows(node, AttributeSet(fields.flatMap(_.references)), lookups = true)
+          .filter(rowLocalPrefix)
+          .map(c => project(d.copy(beforeRank = true).restrict(snapshot(c, old)), to))
+      }
       def candidates(side: LogicalPlan, fields: Terms): Option[LogicalPlan] = {
         val refs = AttributeSet(fields.flatMap(_.references))
         if (refs.isEmpty || !fields.forall(safeProbe)) None
@@ -1089,9 +1105,12 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       if (sources.containsKey(node)) return Some(node)
       def below(child: LogicalPlan, fields: AttributeSet) = candidateRows(child, fields, lookups)
       def select(child: LogicalPlan, columns: Seq[NamedExpression]): Option[LogicalPlan] = {
-        val retained                 = columns.filter(c => needed.contains(c.toAttribute))
-        val used                     = if (lookups) retained.distinct else retained
-        def safe(e: NamedExpression) = e match { case a: Alias => safeProbe(a.child); case t => safeProbe(t) }
+        val retained = columns.filter(c => needed.contains(c.toAttribute))
+        val used     = if (lookups) retained.distinct else retained
+        def safe(e: NamedExpression): Boolean = e match {
+          case a: Alias => candidateProbe(a.child, jsonKey = true)
+          case t        => safeProbe(t)
+        }
         if (lookups && (used.size != needed.size || !used.forall(safe))) None
         else below(child, AttributeSet(used.flatMap(_.references))).map(Project(used, _))
       }
@@ -1103,6 +1122,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           below(g.child, fromChild).map(c => g.copy(child = c, unrequiredChildIndex = Nil))
         case _: SubqueryAlias | _: Distinct | _: Filter | _: Sort | _: Window =>
           below(node.children.head, needed)
+        // Extra left witnesses are safe during discovery. The real replay
+        // still checks membership before materializing any rows.
+        case Join(l, _, LeftSemi | LeftAnti, _, _) if lookups => below(l, needed)
         case j: Join if !lookups && (j.joinType == LeftOuter || j.joinType.isInstanceOf[ExistenceJoin]) =>
           below(j.left, needed)
         case j @ Join(l, r, Inner | LeftOuter, condition, _) if lookups && directLookup(r) =>
@@ -2390,19 +2412,28 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     )
 
   // Determinism alone does not make a predicate safe on transient change images.
-  private def safeProbe(e: Expression): Boolean = e match {
-    case _: Attribute | _: Literal => true
-    case c: Cast                   =>
+  private def safeProbe(e: Expression): Boolean = candidateProbe(e, jsonKey = false)
+
+  private def candidateProbe(e: Expression, jsonKey: Boolean): Boolean = e match {
+    // Only the discovery projection may decode a JSON key. Never move a
+    // computed path, numeric conversion or its source filter across a join.
+    case g: GetJsonObject if jsonKey && g.children.last.isInstanceOf[Literal] => g.children.forall(safeProbe)
+    case _: Attribute | _: Literal                                            => true
+    case c: Cast                                                              =>
       // A temporal upcast can overflow when converting days to microseconds.
       val from     = c.child.dataType
       val to       = c.dataType
       val widening = from.isInstanceOf[NumericType] && to.isInstanceOf[NumericType] && Cast.canUpCast(from, to)
-      (from == to || from == NullType || widening || (from == StringType && to == BinaryType)) && safeProbe(c.child)
+      (from == to || from == NullType || widening || (from == StringType && to == BinaryType)) && candidateProbe(
+        c.child,
+        jsonKey
+      )
     case _: BinaryComparison | _: And | _: Or | _: Not | _: In | _: InSet | _: IsNull | _: IsNotNull | _: If |
         _: CaseWhen | _: Coalesce | _: NullIf | _: Lower | _: Upper | _: StringTrim | _: GetStructField =>
-      e.children.forall(safeProbe)
-    case other if SparkExpressionCompat.isCommonExpressionBinding(other) => other.children.forall(safeProbe)
-    case _                                                               => false
+      e.children.forall(candidateProbe(_, jsonKey))
+    case other if SparkExpressionCompat.isCommonExpressionBinding(other) =>
+      other.children.forall(candidateProbe(_, jsonKey))
+    case _ => false
   }
 
   // The existing key proof can replace a whole output bucket. Pushing that key below
