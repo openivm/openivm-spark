@@ -9251,7 +9251,10 @@ case class RefreshMaterializedViewCommand(
       // complete physical feeds we can consume the same verified cut here,
       // before materializing or compiling an unused change program.
       lazy val compositeLookup = strictLookup && !filteredBackingCascade && !hasJoinedLookup &&
-        nullableInputs.values.forall(_ > 1) && wrapperResets.isEmpty && policyChange.isEmpty &&
+        nullableInputs.values.forall(_ > 0) && changeBatches.exists(b =>
+          nullableInputs.get(b.baseTable).exists(_ > 1)
+        ) &&
+        wrapperResets.isEmpty && policyChange.isEmpty &&
         cdfRebaselineReasons.isEmpty && !SparkTimeTravelSql.hasSnapshotPin(meta.querySql) &&
         meta.usesBackingDataTable && meta.properties.contains(SparkExpressionPrepass.RestoredInitialLoadProperty) &&
         spark.read.format("delta").load(meta.location).schema.fieldNames.contains("openivm_left_key")

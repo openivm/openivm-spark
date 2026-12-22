@@ -97,6 +97,35 @@ class StrictOuterJoinCdfSpec extends IvmParitySpecBase("strict-outer-join") with
     } finally spark.conf.set(setting, initial)
   }
 
+  it("uses the composite key while a parent lookup can still affect multiple snapshots") {
+    val view = "sjo_parent_resolution"
+    sql("CREATE TABLE sjo_reports (id STRING, ts INT, parent INT) USING DELTA")
+    sql("INSERT INTO sjo_reports VALUES ('a',1,7),('a',1,8),('a',2,7),('b',1,9)")
+    sql("CREATE TABLE sjo_parents (id INT, label STRING) USING DELTA")
+    sql("INSERT INTO sjo_parents VALUES (7,'old'),(7,'old'),(8,'other')")
+    sql("CREATE TABLE sjo_skus (id STRING, ts INT, sku STRING) USING DELTA")
+    val body = """SELECT r.id,r.ts,r.parent,p.label,s.sku
+                 |FROM sjo_reports r
+                 |LEFT JOIN (SELECT DISTINCT id,label FROM sjo_parents) p ON p.id=r.parent
+                 |LEFT JOIN sjo_skus s ON r.id=s.id AND s.ts=r.ts""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW $view $strict AS $body")
+    def check(): Unit = {
+      val start = mvDataVersion(view)
+      val row   = guarded(view)
+      row.getAs[String]("reason") shouldBe "left_join_affected_keys"
+      val steps = RefreshProfileCatalog.scanAll(spark).filter(_.refreshId == row.getAs[String]("refresh_id"))
+      steps.exists(_.stepName == "generate_refresh_sql.compile") shouldBe false
+      changesAfter(view, start).where("id='b'").count() shouldBe 0L
+      assertMvCorrect(view, body)
+    }
+    sql("INSERT INTO sjo_skus VALUES ('a',1,'small')")
+    sql("INSERT INTO sjo_parents VALUES (7,'new')")
+    check()
+    sql("UPDATE sjo_parents SET id=8 WHERE id=7 AND label='old'")
+    sql("DELETE FROM sjo_skus WHERE ts=1")
+    check()
+  }
+
   it("retracts and restores null-extended copies on a qualified composite lookup without rewriting siblings") {
     val view = "sjo_enriched"
     sql("CREATE TABLE sjo_facts (k STRING, t TIMESTAMP) USING DELTA")

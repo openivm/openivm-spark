@@ -1936,23 +1936,24 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           case _ => None
         }
 
-    // If every optional source uses the same published composite key, its
-    // change feed already carries the complete repair domain. Do not lose a
-    // component to a projection or a differently keyed lookup in the chain.
+    // Prefer a complete composite key published by the preserved side.
+    // Aligned lookups can report it directly. Other lookup keys still go
+    // through reverseLookup to find every surviving owner.
     private def lookupTuple(fields: Seq[Attribute]): Seq[Attribute] = {
       def step(n: LogicalPlan, terms: Terms, common: Seq[Int]): Seq[Int] = n match {
         case _ if sources.containsKey(n) => common
         case p: Project if p.outputSet.size == p.output.size =>
           step(p.child, terms.map(through(_, p.output, p.projectList)), common)
         case a: SubqueryAlias => step(a.child, terms, common)
-        case j: Join if j.joinType == LeftOuter && directLookup(j.right) =>
+        case j: Join if j.joinType == LeftOuter && terms.forall(_.references.subsetOf(j.left.outputSet)) =>
           val pair = link(j)
           val idx  = pair.left.map(k => terms.indexWhere(_.semanticEquals(k))).sorted
           if (
-            idx.size < 2 || idx.head < 0 || idx.distinct != idx || (common.nonEmpty && idx != common) ||
+            idx.size < 2 || idx.head < 0 || idx.distinct != idx || !directLookup(j.right) ||
             !exactLookup(j, pair) || !(pair.left ++ pair.right).forall(_.isInstanceOf[Attribute])
-          ) Nil
-          else step(j.left, terms, idx)
+          ) step(j.left, terms, common)
+          else if (common.isEmpty || common == idx) step(j.left, terms, idx)
+          else Nil
         case _ => Nil
       }
       step(root, fields, Nil).map(fields)
