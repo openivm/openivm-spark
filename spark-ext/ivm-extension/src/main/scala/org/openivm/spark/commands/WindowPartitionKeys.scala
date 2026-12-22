@@ -2333,7 +2333,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       // Empty CTAS can still have a Parquet file. Limit this extra check to
       // targets small enough to read for the cost of opening a file.
       lazy val emptyOrdinal = ordinal.exists(o => !o.hasConstant && o.clock.isEmpty) &&
-        (head.numOfFiles == 0L || (head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes && stored.isEmpty))
+        (head.numOfFiles == 0L || (EmptyWindowInputs.mayBeEmpty(head) &&
+          head.sizeInBytes <= spark.sessionState.conf.filesOpenCostInBytes && stored.isEmpty))
       val (keys, scoped) = planner.scoped(table.schema, groupedOwner.orElse(ordinal.map(_.order.head)), emptyOrdinal)
       planner.lookupNet.foreach(detail => profile.appendStep(s"${kind}_lookup_net", detail, 0L))
       prove(comparableResult(stored.schema, keys.columns.toSeq), "Unsupported window result schema")
