@@ -23,6 +23,13 @@ if its schema and table ID match. Refresh refuses before writing or consuming
 the range, including when the changes cancel. Restore the original binding
 and retry, or recreate the materialized view for the new definition.
 
+Refresh reads a collected range from the change files of the snapshot that
+set it, with that snapshot's log, versions and schema. It does not depend on
+how the engine plans a `readChangeFeed` read with a starting and ending
+version; Microsoft Fabric's native execution engine, for example, plans such
+reads with its own reader. If the table was replaced, or its schema changed,
+after collection, refresh refuses before writing.
+
 ## Per-view refresh policy
 
 A refresh policy applies to one materialized view, not to its sources or its

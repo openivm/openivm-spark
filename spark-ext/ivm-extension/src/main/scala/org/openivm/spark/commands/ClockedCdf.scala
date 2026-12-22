@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -357,14 +358,15 @@ private[commands] object ClockedCdf {
           last,
           snapshots,
           batches,
-          batch => {
-            val rows = readChanges(spark, inputs(batch.baseTable), batch, locked, plan.byteExactOrder)
-            if (!plan.byteExactOrder)
-              collected.get(batch.baseTable).foreach { end =>
-                MvProjectionSource.verifyFeed(rows, batch.baseTable, batch.startVersionExclusive + 1L, end)
-              }
-            rows
-          },
+          batch =>
+            readChanges(
+              spark,
+              inputs(batch.baseTable),
+              batch,
+              locked,
+              plan.byteExactOrder,
+              collected = collected.get(batch.baseTable)
+            ),
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
           keyPredicate,
@@ -381,7 +383,8 @@ private[commands] object ClockedCdf {
       batch: CdfChangeBatch,
       locked: Map[String, CdfChangePropagation.ResolvedSource],
       byteExact: Boolean,
-      includeTimestamp: Boolean = false
+      includeTimestamp: Boolean = false,
+      collected: Option[Snapshot] = None
   ): DataFrame = {
     val raw = if (byteExact) {
       // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
@@ -400,14 +403,26 @@ private[commands] object ClockedCdf {
         readSchemaSnapshot = Some(end)
       )
     } else
-      spark.read
-        .format("delta")
-        .option("ignoreMissingFiles", "false")
-        .option("ignoreCorruptFiles", "false")
-        .option("readChangeFeed", "true")
-        .option("startingVersion", batch.startVersionExclusive + 1L)
-        .option("endingVersion", source.version)
-        .load(source.dataPath)
+      collected.fold(
+        spark.read
+          .format("delta")
+          .option("ignoreMissingFiles", "false")
+          .option("ignoreCorruptFiles", "false")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", batch.startVersionExclusive + 1L)
+          .option("endingVersion", source.version)
+          .load(source.dataPath)
+      ) { end =>
+        require(
+          end.version == source.version && end.metadata.id == source.tableId &&
+            MvCommandHelper.normalizeDeltaPath(end.deltaLog.dataPath) ==
+            MvCommandHelper.normalizeDeltaPath(new Path(source.dataPath)),
+          s"Clocked CDF source '${source.name}' did not bind the collected CDF range: captured " +
+            s"${source.dataPath} (id=${source.tableId}, version=${source.version}), collected " +
+            s"${end.deltaLog.dataPath} (id=${end.metadata.id}, version=${end.version})"
+        )
+        CollectedChangeFeed.read(spark, source.name, batch.startVersionExclusive + 1L, end)
+      }
     MvProjectionSource.project(
       raw,
       source.schema,

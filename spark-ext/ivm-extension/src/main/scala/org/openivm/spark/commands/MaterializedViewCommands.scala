@@ -8528,17 +8528,27 @@ case class RefreshMaterializedViewCommand(
         else if (textCut.nonEmpty)
           exactChanges(batch).map(_.filter("_change_type = 'insert'").drop("_change_type", "_commit_timestamp"))
         else {
-          val raw = spark.read
-            .format("delta")
-            .option("readChangeFeed", "true")
-            .option("startingVersion", batch.startVersionExclusive + 1L)
-            .option("endingVersion", batch.endVersionInclusive)
-            .load(log.dataPath.toString)
-            .filter("_change_type = 'insert'")
           val source = batch.baseTable
-          inputCut
+          val raw = inputCut
             .get(source)
-            .foreach(MvProjectionSource.verifyFeed(raw, source, batch.startVersionExclusive + 1L, _))
+            .fold(
+              spark.read
+                .format("delta")
+                .option("readChangeFeed", "true")
+                .option("startingVersion", batch.startVersionExclusive + 1L)
+                .option("endingVersion", batch.endVersionInclusive)
+                .load(log.dataPath.toString)
+            ) { end =>
+              require(
+                end.version == batch.endVersionInclusive && end.metadata.id == tableId &&
+                  normalizeDeltaPath(end.deltaLog.dataPath) == normalizeDeltaPath(log.dataPath),
+                s"Source '$source' did not bind the collected CDF range: appends end at " +
+                  s"${batch.endVersionInclusive} of ${log.dataPath} (id=$tableId), collected ${end.version} of " +
+                  s"${end.deltaLog.dataPath} (id=${end.metadata.id})"
+              )
+              CollectedChangeFeed.read(spark, source, batch.startVersionExclusive + 1L, end)
+            }
+            .filter("_change_type = 'insert'")
           Some(
             MvProjectionSource.project(
               raw,
