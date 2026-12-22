@@ -1,14 +1,25 @@
 package org.openivm.spark.commands
 
-import org.apache.spark.sql.SparkSessionExtensions
+import org.apache.spark.sql.{DataFrame, SparkSessionExtensions}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
-import org.openivm.spark.common.{CollectedChangeFeed, DeltaTableVersion, FeatureGate, MvCatalog, RefreshTypeCode}
+import org.openivm.spark.common.{
+  CdfChangeBatch,
+  CollectedChangeFeed,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog,
+  MvProjectionSource,
+  RefreshTypeCode
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
+
+import java.net.URI
+import java.nio.file.{Files, Paths}
 
 /** Models Microsoft Fabric's Delta reader, which expands a batch `readChangeFeed` read during analysis instead of
   * planning a `DeltaCDFRelation`. As measured in Fabric, a range without change files leaves only an empty schema
@@ -229,5 +240,62 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
     (1 to 4).foreach(i => sql(s"INSERT INTO $table VALUES ($i, 'replaced')"))
     intercept[IllegalArgumentException](CollectedChangeFeed.read(spark, table, 1L, end)).getMessage should
       include(s"collected ${end.metadata.id}")
+  }
+
+  private def refusesLenientReads(read: => Any): Unit = {
+    val failure = intercept[Exception](read)
+    Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).map(_.getMessage).mkString("\n") should
+      include("Collected CDF requires strict file reads")
+  }
+
+  it("refuses lenient file reads in every collected change-feed reader, when read and when scanned") {
+    session(native = false)
+    val table = "ncr_strict"
+    sql(s"CREATE TABLE $table (id INT, label STRING) USING DELTA")
+    sql(s"INSERT INTO $table VALUES (1, 'one'), (2, 'two')")
+    val existing = spark.table(table).inputFiles.toSet
+    sql(s"INSERT INTO $table VALUES (3, 'three'), (4, 'four')")
+    val written = spark.table(table).inputFiles.filterNot(existing).map(file => Paths.get(new URI(file))).toSeq
+    written should not be empty
+    val end   = DeltaTableVersion.requireSnapshot(spark, table)
+    val range = Map("readChangeFeed" -> "true", "startingVersion" -> "1", "endingVersion" -> end.version.toString)
+    val input = CdfCreateSnapshots.Source(
+      table,
+      end.deltaLog.dataPath.toString,
+      end.metadata.id,
+      end.version,
+      spark.table(table).schema,
+      tracked = true
+    )
+    val batch = CdfChangeBatch(table, 0L, end.version)
+    val readers = Seq[(String, () => DataFrame)](
+      "collected feed"    -> (() => CollectedChangeFeed.read(spark, table, 1L, end)),
+      "projection source" -> (() => MvProjectionSource.read(spark, table, range, spark.table(table), Some(end))),
+      "clocked changes" -> (() =>
+        ClockedCdf.readChanges(spark, input, batch, Map.empty, byteExact = false, collected = Some(end))
+      )
+    )
+    readers.foreach { case (name, reader) => withClue(s"$name: ")(reader().count() shouldBe 4L) }
+
+    // Corrupt the second insert's files, then delete them: a lenient scan would skip them.
+    Seq("spark.sql.files.ignoreCorruptFiles", "spark.sql.files.ignoreMissingFiles").foreach { setting =>
+      val built = readers.map { case (name, reader) => name -> reader() }
+      val saved = written.map(path => path -> Files.readAllBytes(path))
+      saved.foreach { case (path, bytes) =>
+        if (setting.endsWith("CorruptFiles")) Files.write(path, Array.fill[Byte](bytes.length)('*'.toByte))
+        else Files.delete(path)
+      }
+      try
+        MvCommandHelper.withSessionConf(spark, Map(setting -> "true")) {
+          readers.foreach { case (name, reader) =>
+            withClue(s"$name read with $setting: ")(refusesLenientReads(reader()))
+          }
+          built.foreach { case (name, frame) =>
+            withClue(s"$name scanned with $setting: ")(refusesLenientReads(frame.collect()))
+          }
+        }
+      finally saved.foreach { case (path, bytes) => Files.write(path, bytes) }
+    }
+    readers.foreach { case (name, reader) => withClue(s"$name: ")(reader().count() shouldBe 4L) }
   }
 }
