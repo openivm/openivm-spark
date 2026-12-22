@@ -47,11 +47,12 @@ evaluation clock. Only after source and target verification can a lagging
 secondary cursor catch up to an already committed input version. Older
 receipts keep their original versions and require those files.
 
-Automatic and manual `OPTIMIZE` may record a new `delta.targetFileSize.adaptive`
-alongside the rewritten files. On a source or a target, the proof compares
-the metadata with the immediately preceding version. No other metadata
-difference, protocol action or data-changing file is allowed in that
-compaction. A separate foreign target write still invalidates the proof.
+Automatic and manual `OPTIMIZE` may record a new or repeated
+`delta.targetFileSize.adaptive` alongside the rewritten files. On a source or
+a target, the proof compares the metadata with the immediately preceding
+version. No other metadata difference, protocol action or data-changing file
+is allowed in that compaction. A separate foreign target write still
+invalidates the proof.
 
 If a CDF projection has pending retractions, the same proof lets it count
 duplicate rows in the compacted target before applying the changes. No

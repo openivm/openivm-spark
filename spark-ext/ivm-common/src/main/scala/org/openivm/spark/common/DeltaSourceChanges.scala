@@ -305,11 +305,10 @@ object DeltaSourceChanges {
 
   private[spark] val AdaptiveFileSize = "delta.targetFileSize.adaptive"
 
-  // OPTIMIZE can record its new write size alongside the rewritten files. Compare the
+  // OPTIMIZE can record or repeat its write size alongside the rewritten files. Compare the
   // full metadata with the immediately preceding commit, not just the interval endpoints.
   private[spark] def adaptiveSizeOnly(before: Metadata, after: Metadata): Boolean =
-    before.configuration.get(AdaptiveFileSize) != after.configuration.get(AdaptiveFileSize) &&
-      before.copy(configuration = before.configuration - AdaptiveFileSize) ==
+    before.copy(configuration = before.configuration - AdaptiveFileSize) ==
       after.copy(configuration = after.configuration - AdaptiveFileSize)
 
   /** A clock may use newer files for the same row bag, never a new table or a changed reader contract. */
