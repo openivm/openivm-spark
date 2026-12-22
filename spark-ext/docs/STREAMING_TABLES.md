@@ -340,9 +340,10 @@ the original DROP. `DROP STREAMING TABLE IF EXISTS` also finishes a pending
 removal after catalog unlink. Do not move checkpoints back, delete residual
 files, or recreate the table first. A receipt under the warehouse's
 `_openivm-streaming-drops-v1` directory preserves the generation and parent
-edges while cleanup is in flight. Only DROP can use a moved checkpoint: its
-archive event and definition must match the qualified identity, path, Delta
-ID, streaming-table ID and definition fingerprint. For an external `LOCATION`,
+edges while cleanup is in flight. A moved checkpoint is evidence for cleanup,
+not a checkpoint from which to start a writer. Its archive event and definition
+must match the qualified identity, path, Delta ID, streaming-table ID and
+definition fingerprint. For an external `LOCATION`,
 DROP first renames the verified data into a private sibling directory before
 recursive deletion. A retry never treats a replacement at the old location as
 leftover data. An absent table alone is not evidence of a completed DROP.
@@ -566,19 +567,92 @@ dependents and perform a controlled migration instead.
 The cascade does not recreate descendants. After an upstream streaming rebuild,
 an orchestrator must resubmit all dropped streaming-table and materialized-view
 declarations in topological order so new checkpoints and definitions bind to
-the replacement source generation. An interrupted streaming rebuild resumes
-from its durable reset journal when the exact replacement declaration is
-retried. Before stopping writers or advancing the journal, the retry checks
-the root and every unfinished descendant under the admission locks. A new
-reader, a changed generation or a repointed Delta alias prevents replay,
-even when state synchronization is off. A materialized-view `CREATE` takes a
-read lock on the managed generation behind each Delta path it reads, including
-one reached through a differently named alias, and revalidates its sources
-under those locks. Rebuilds and streaming or materialized `DROP` cascades hold
-write locks on every planned generation from their final check until
-retirement ends. A reader admitted first is caught by that check. A later one
-waits and is refused once its source is gone. These locks serialize commands
-within one Spark driver only.
+the replacement source generation.
+
+Retry an interrupted rebuild with the exact replacement declaration, including
+`onQueryChange=rebuild` and the **new** `LOCATION` if the table is moving. The
+reset journal binds the old generation and reserves a separate streaming table
+ID for the replacement. Its sibling file stays beside the old path; the
+warehouse index points back to it. A surviving copy can resume the same
+operation. Conflicting copies, an unverified path or a changed dependency
+generation stop recovery rather than authorizing cleanup. Before stopping
+writers or advancing the journal, the retry checks the root and every
+unfinished descendant under the admission locks. A new reader, a changed
+generation or a repointed Delta alias prevents replay, even when state
+synchronization is off. A materialized-view `CREATE` takes a read lock on the
+managed generation behind each Delta path it reads, including one reached
+through a differently named alias, and revalidates its sources under those
+locks. Rebuilds and streaming or materialized `DROP` cascades hold write locks
+on every planned generation from their final check until retirement ends. A
+reader admitted first is caught by that check. A later one waits and is
+refused once its source is gone. These locks serialize commands within one
+Spark driver only.
+
+Before stopping any writer, a rebuild checks its physical inputs against the
+entire deletion plan. A replacement cannot read a descendant it would remove,
+even through a static join or a Delta alias. Each table's archive directory
+must also be disjoint from the plan and replacement location. This applies
+on retry as well.
+
+If checkpoint archival stops just before or after the directory rename, retry
+the rebuild or drop the still-owned table. The original operation, decision,
+generation and position in the cascade must match the journal. Older reset
+journals without reserved IDs accept the event's own nonblank operation ID
+instead, because a pre-upgrade retry stamped its events with its own
+operation. Recovery uses the same archive destination; it does not treat an
+unrelated rebuild event as proof of a DROP. For those older same-path
+journals, a replacement requires the retired generation's unique archived
+checkpoint and definition, whichever attempt archived it. A failed rename
+could leave the event's original timestamp in a later archive directory.
+Only a verified legacy event can explain that difference. An ordinary DROP
+could also retire the original without clearing a same-path reset. In that
+case the exact replacement requires a complete descendant plan, the original
+archived definition and a matching DROP receipt, including any managed parent
+generations. An empty directory at an unregistered destination is not proof
+of ownership. An older CREATE
+retry could also register a replacement before recording the original's
+retirement. Recovery checks both generations and the completed descendant
+plan before treating the old path as occupied by the replacement. A replacement with
+an owned manifest at the destination must match it. Its dependency record may
+still be missing or name the retired generation; CREATE publishes the
+replacement's record before clearing the journal. Any other record is refused.
+A retry that creates the replacement derives a stable ID from the immutable
+journal fields, so it can resume even before the dependency record is
+published. A pre-upgrade retry could instead register a random-ID replacement
+before its manifest. Before repairing the journal or binding that table,
+CREATE checks its Delta schema, partitioning, clustering and declared properties
+against the replacement. It must still be the pristine unbound (version 0)
+or bound (version 1) generation, with no conflicting registrations. A retry
+does not bind version 1 again. With state synchronization the staged
+first-CREATE definition must also match; disabling synchronization cannot
+bypass an existing pending definition or dependency witness. Otherwise CREATE
+refuses it without changes. DROP cannot finish such a manifest-less
+replacement; complete it with CREATE first.
+
+With state synchronization, a replacement stages its definition separately,
+bound to this reset. The journal alone cannot authorize binding a copied
+Delta table. A staged replacement is not evidence of a first CREATE, and a
+first-CREATE definition cannot stand in for a reserved replacement. A
+retained static lookup keeps its staged baseline when new rows arrive before
+retry. Changing the lookup identity or rewinding below that baseline is not an
+append.
+
+While the journal is pending, do not create new dependents. CREATE checks
+resolved streaming sources under the lifecycle locks, including Delta aliases
+and path reads. A retry can finish a journaled materialized child whose
+registration, relations and stored data are already gone. To abandon a rebuild
+of a still-owned table, use `DROP STREAMING TABLE`. If cleanup is interrupted,
+retry DROP before reusing the name; its receipt remains until the matching
+reset journal has been cleared. A pre-upgrade DROP receipt did not include
+a reset binding. For a matching legacy generation, retry pins the journal
+separately so the original archive receipt and parked path remain valid.
+DROP rechecks the journal before clearing it, including after a partial clear.
+For a journal or rebuild handoff it also saves a retirement proof alongside
+the archived checkpoint before removing the ticket. If the prior dependency
+snapshot is restored, DROP can retire its exact surviving edges against that
+archive without reusing an occupied path or archiving the checkpoint again.
+Keep the proof with the original event and definition; a rebuild event by
+itself is not evidence of a completed DROP.
 
 Recreate previously analyzed source DataFrames/Datasets after a destructive
 same-path rebuild. OpenIVM rejects a resolved Delta reader whose bound table
