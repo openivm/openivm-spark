@@ -6,12 +6,13 @@ import org.apache.spark.sql.catalyst.expressions.Alias
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
-import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.openivm.spark.common.{CollectedChangeFeed, DeltaTableVersion, FeatureGate, MvCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
-/** Models an engine that plans a bounded Delta change-feed read as its change-file scans, as Microsoft Fabric's
-  * native execution engine does when a read sets both versions. No `DeltaCDFRelation` reaches the analyzed plan.
+/** Models Microsoft Fabric's Delta reader, which expands a batch `readChangeFeed` read during analysis instead of
+  * planning a `DeltaCDFRelation`. As measured in Fabric, a range without change files leaves only an empty schema
+  * anchor (`LogicalRDD`); otherwise the anchor is unioned with the change-file scans (`CdcAddFileIndex`, ...).
   */
 class NativeCdfReaderTestExtensions extends (SparkSessionExtensions => Unit) {
   override def apply(extensions: SparkSessionExtensions): Unit =
@@ -70,16 +71,37 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
   private def guardedRefresh(mv: String): String =
     sql(s"REFRESH MATERIALIZED VIEW $mv EXPECT QUERY HASH '$Hash' IF EXISTS").head().getAs[String]("outcome")
 
-  // Maintenance commits VACUUM START and VACUUM END only.
-  private def vacuum(location: String): Unit = {
+  // Maintenance commits VACUUM START and VACUUM END only. Returns the version before them.
+  private def vacuum(location: String): Long = {
     val before = DeltaTableVersion.latest(spark, location)
     val lite   = if (spark.version.startsWith("4.")) " LITE" else ""
     spark.newSession().sql(s"VACUUM delta.`$location`$lite RETAIN 168 HOURS").collect()
     DeltaTableVersion.latest(spark, location) shouldBe before + 2L
+    before
   }
 
   private def location(table: String): String =
     DeltaTableVersion.requireSnapshot(spark, table).deltaLog.dataPath.toString
+
+  // The leaves the session's reader plans for a bounded change-feed read.
+  private def readerLeaves(location: String, start: Long): Seq[String] =
+    spark.read
+      .format("delta")
+      .option("readChangeFeed", "true")
+      .option("startingVersion", start)
+      .option("endingVersion", DeltaTableVersion.latest(spark, location))
+      .load(location)
+      .queryExecution
+      .analyzed
+      .collectLeaves()
+      .map {
+        case scan: LogicalRelation =>
+          scan.relation match {
+            case files: HadoopFsRelation => files.location.getClass.getSimpleName
+            case other                   => other.getClass.getSimpleName
+          }
+        case leaf => leaf.getClass.getSimpleName
+      }
 
   for (native <- Seq(false, true)) {
     it(s"refreshes a filtered projection of a view after VACUUM-only and data ranges (native reader: $native)") {
@@ -103,13 +125,16 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
       create(mv, query)
       MvCatalog.lookup(spark, TableIdentifier(mv)).get.refreshType shouldBe RefreshTypeCode.SimpleProjection
 
-      vacuum(location(observations))
+      val source = location(observations)
+      val cut    = vacuum(source)
       vacuum(mvDataLocation(mv))
+      if (native) readerLeaves(source, cut + 1L) shouldBe Seq("LogicalRDD")
       guardedRefresh(mv) should not be "no_pending_deltas"
       assertMvCorrect(mv, query)
 
       sql(s"INSERT INTO $events VALUES ('MiLinkOperation', 'failover', 't5', 4), ('MiLinkOperation', 'create', '', 5)")
       refreshMv(observations)
+      if (native) readerLeaves(source, cut + 3L) should contain("CdcAddFileIndex")
       guardedRefresh(mv) shouldBe "incremental_executed"
       assertMvCorrect(mv, query)
 
@@ -154,7 +179,9 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
            |WHERE c.selection_rank = 1""".stripMargin
       create(mv, query)
 
-      vacuum(location(changes))
+      val source = location(changes)
+      val cut    = vacuum(source)
+      if (native) readerLeaves(source, cut + 1L) shouldBe Seq("LogicalRDD")
       guardedRefresh(mv) should not be "no_pending_deltas"
       assertMvCorrect(mv, query)
 
@@ -162,6 +189,7 @@ class NativeCdfReaderSpec extends IvmParitySpecBase("native-cdf-reader") with Cd
         s"INSERT INTO $changes VALUES ('e4', TIMESTAMP '2026-12-03 00:00:00', 'k2', '100', 'two moved')," +
           " ('e5', TIMESTAMP '2026-12-01 00:00:00', 'k3', '300', 'three')"
       )
+      if (native) readerLeaves(source, cut + 3L) should contain("CdcAddFileIndex")
       guardedRefresh(mv) shouldBe "incremental_executed"
       assertMvCorrect(mv, query)
 

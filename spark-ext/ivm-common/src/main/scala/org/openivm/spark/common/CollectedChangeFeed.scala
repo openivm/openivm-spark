@@ -26,13 +26,19 @@ private[spark] final case class CollectedChangeFeed(end: Snapshot, start: Long, 
   override val schema: StructType =
     CDCReader.cdcReadSchema(DeltaChangeFeedCompat.readSchema(sqlContext.sparkSession, end))
 
-  override lazy val sizeInBytes: Long = {
-    val conf = sqlContext.sparkSession.sessionState.conf
-    val estimate =
-      try ChangeFeedStatistics.estimate(end, start, end.version, conf.fileCompressionFactor)
-      catch { case NonFatal(_) => None }
-    estimate.getOrElse(conf.defaultSizeInBytes)
-  }
+  /** Bytes the scan reads, from commit summaries, or `None` when they cannot tell. */
+  lazy val estimatedBytes: Option[Long] =
+    try
+      ChangeFeedStatistics.estimate(
+        end,
+        start,
+        end.version,
+        sqlContext.sparkSession.sessionState.conf.fileCompressionFactor
+      )
+    catch { case NonFatal(_) => None }
+
+  override def sizeInBytes: Long =
+    estimatedBytes.getOrElse(sqlContext.sparkSession.sessionState.conf.defaultSizeInBytes)
 
   override def buildScan(requiredColumns: Array[String], filters: Array[Filter]): RDD[Row] =
     CDCReader

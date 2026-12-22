@@ -63,6 +63,13 @@ private[spark] object ChangeFeedStatistics {
     case _                                                                           => false
   }
 
+  /** The size estimate a change-feed scan carries, or `None` when it has none. */
+  def estimatedBytes(relation: BaseRelation): Option[Long] = relation match {
+    case _: SizedChangeFeed        => Some(relation.sizeInBytes)
+    case feed: CollectedChangeFeed => feed.estimatedBytes
+    case _                         => None
+  }
+
   /** Bytes the scan reads, from the commit summaries refresh planning already loaded for its range. */
   private def estimate(relation: CDCReader.DeltaCDFRelation): Option[Long] =
     for {
