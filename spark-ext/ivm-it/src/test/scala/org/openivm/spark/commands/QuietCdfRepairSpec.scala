@@ -46,8 +46,9 @@ class QuietCdfRepairSpec extends IvmParitySpecBase("quiet-cdf-repair") with CdfM
 
   private def prepare(mv: String, nested: Boolean = false, verified: Boolean = false): String = {
     val query = create(mv, nested)
-    val key   = if (verified) "test.note" else "delta.logRetentionDuration"
-    sql(s"ALTER TABLE ${mv}_b SET TBLPROPERTIES ('$key'='interval 60 days')")
+    // Retention is read-neutral, so the unverified peer sets another Delta property.
+    val property = if (verified) "'test.note'='ok'" else "'delta.randomizeFilePrefixes'='false'"
+    sql(s"ALTER TABLE ${mv}_b SET TBLPROPERTIES ($property)")
     CdfWatermarkCatalog.putAll(spark, mv, Map(s"default.${mv}_a" -> 0L, s"default.${mv}_b" -> 2L))
     query
   }
