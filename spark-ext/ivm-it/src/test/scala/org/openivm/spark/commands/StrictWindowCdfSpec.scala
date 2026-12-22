@@ -119,10 +119,11 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     sql(s"CREATE MATERIALIZED VIEW sw_reports $strict AS $body")
     sql("INSERT INTO sw_bill_a VALUES (5,8)")
     refresh("sw_reports", body, "customer<>5 OR product='b'", limit = 2)
-    val scopes = RefreshProfileCatalog
-      .scanAll(spark)
-      .filter(r => r.viewName.endsWith("sw_reports") && r.stepName == "window_execution_scope")
-    scopes.map(_.detail) shouldBe Seq("scope=affected_partitions;changed_keys=1;selected_rows=1")
+    val steps                 = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("sw_reports"))
+    def details(name: String) = steps.filter(_.stepName == name).map(_.detail)
+    details("window_execution_scope") shouldBe Seq("scope=affected_partitions;changed_keys=1;selected_rows=1")
+    details("window_selected_rows_stage") shouldBe Seq("rows=1")
+    details("window_changed_keys_stage") shouldBe Seq("rows=1")
     sql("DELETE FROM sw_bill_a WHERE customer=5 AND units=4")
     refresh("sw_reports", body, "customer<>5 OR product='b'", limit = 1)
   }

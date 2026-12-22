@@ -315,7 +315,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       feeds: Map[String, DataFrame],
       refreshType: Int,
       rawChanges: Map[String, () => DataFrame] = Map.empty,
-      strictLookup: Boolean = false
+      strictLookup: Boolean = false,
+      profile: RefreshProfile = RefreshProfile.NoOp
   ) {
     val kind: String         = WindowPartitionKeys.kind(refreshType)
     private val groupedInput = refreshType == RefreshTypeCode.GroupRecompute && cut.hasLogicalInputs
@@ -503,6 +504,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     // Stage the bounded data once, with its own observable SQL execution. Keep
     // recoverable RDD lineage, but never inline both copies at each lookup fork.
     def stage(frame: DataFrame, name: String, forWrite: Boolean = false): Staged = {
+      val start     = System.nanoTime()
       val execution = frame.queryExecution
       SQLExecution.withNewExecutionId(execution, Some(name)) {
         val data = execution.toRdd.map(_.copy()).setName(name).persist(StorageLevel.MEMORY_AND_DISK)
@@ -531,6 +533,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                 Iterator.single(n -> total)
               }
               .fold(0L -> 0L)((a, b) => (a._1 + b._1) -> math.min(budget, a._2 + b._2))
+        profile.appendStep(s"${name}_stage", s"rows=$size", (System.nanoTime() - start) / 1000000L)
         Staged(StreamingDatasetAccess.fromInternalRows(spark, data, frame.schema), size, bytes < budget)
       }
     }
@@ -2371,7 +2374,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             feeds.size == input.batches.size && feeds.keySet == input.meta.sourceTables.toSet,
             "Incomplete grouped input coverage"
           )
-          val planner = new Planner(input.spark, frozen, input.pinned, input.before, feeds, refreshType)
+          val planner =
+            new Planner(input.spark, frozen, input.pinned, input.before, feeds, refreshType, profile = input.profile)
           publish(planner, input.meta, input.target, None, input.profile, Some(owner)) { (keys, rows, _) =>
             WindowActiveKeys.replaceKeys(input.target, keys, rows)
           }
@@ -2459,7 +2463,8 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       signed.map { case (name, (rows, _)) => name -> rows },
       meta.refreshType,
       rawChanges = signed.collect { case (name, (_, Some(read))) => name -> read },
-      strictLookup = strictLookup
+      strictLookup = strictLookup,
+      profile = profile
     )
     publish(planner, meta, target, ordinal, profile, lookupInserts = lookupInserts)(replace)
   }
