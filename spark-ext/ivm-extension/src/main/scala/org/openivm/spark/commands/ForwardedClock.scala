@@ -126,7 +126,7 @@ private[commands] object ForwardedClock {
     require(
       meta.properties
         .get(StatementClockProjection.Property)
-        .contains(FullSourceSnapshot.encode(meta.lastVersion, proof.snapshot.copy(sources = previous)))
+        .exists(proof.snapshot.copy(sources = previous).encodings(meta.lastVersion).contains)
     )
     lazy val plan = InlineCTE(alwaysInline = true)(spark.sql(meta.querySql).queryExecution.analyzed)
     propagate(spark, meta, current, changed, old, plan)

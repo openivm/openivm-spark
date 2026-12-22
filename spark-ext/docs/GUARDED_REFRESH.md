@@ -179,7 +179,11 @@ Use `RefreshEvidence.expected` for comparison: a `logical` input reads the
 recorded retained history, **not** the raw snapshot at the end version.
 `RefreshEvidence.verifyRetainedInput(spark, view, refreshId, source, rdd)`
 checks a replay scan against its evidence. A plan that only names an RDD
-like the recorded `retained_scan` does not pass this check.
+like the recorded `retained_scan` does not pass this check. Each of these
+refuses a session whose Spark version or SQL settings differ from the
+refresh's. A fresh session or JVM can replay evidence before running any
+query, including evidence recorded before Spark registered a lazily declared
+default (see [Materialized views](MATERIALIZED_VIEWS.md)).
 
 A latest-distinct subscription that uses text in a maximum, filter or
 projection reads CDF bytes before evaluating expressions or retaining

@@ -7613,7 +7613,7 @@ case class RefreshMaterializedViewCommand(
       val staticSettings =
         if (meta.refreshType == RefreshTypeCode.Static)
           Some(
-            FullSourceSnapshot.settings(
+            FullSourceSnapshot.settingsCandidates(
               spark,
               ignoreBinaryOutputStyle =
                 meta.properties.get(FullSourceSnapshot.StaticIgnoresBinaryStyleKey).contains("true")
@@ -7621,7 +7621,7 @@ case class RefreshMaterializedViewCommand(
           )
         else None
       val staticSettingsChanged = staticSettings.exists { settings =>
-        !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).contains(settings)
+        !meta.properties.get(FullSourceSnapshot.StaticSettingsKey).exists(settings.contains)
       }
 
       val cdfChangeBatches   = changeBatches.collect { case b: CdfChangeBatch => b }
@@ -8974,7 +8974,7 @@ case class RefreshMaterializedViewCommand(
           if changeBatches.nonEmpty || sourceVersion == snapshot.version
           if meta.properties
             .get(AppendOnlyProjection.DateSnapshotKey)
-            .contains(date.atVersion(meta.lastVersion, sourceVersion, snapshot.metadata.id))
+            .exists(date.recordedAt(meta.lastVersion, sourceVersion, snapshot.metadata.id).contains)
         } yield ()).isDefined && Try(DeltaTableVersion.requireLatest(spark, meta.location) == meta.lastVersion)
           .getOrElse(false)
 
@@ -9175,7 +9175,9 @@ case class RefreshMaterializedViewCommand(
               fullRefreshPlan,
               projectedUnion = distinctUnion
             )
-          policyBaselineProperties ++= staticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _)
+          policyBaselineProperties ++= staticSettings.map(settings =>
+            FullSourceSnapshot.StaticSettingsKey -> settings.head
+          )
           policyBaselineProperties ++= clockedProgram.toSeq.flatMap(_.state)
           val publicSchema = spark.table(sqlIdent(name)).schema
           val publicNames  = PublicOutputNames.of(meta.properties)

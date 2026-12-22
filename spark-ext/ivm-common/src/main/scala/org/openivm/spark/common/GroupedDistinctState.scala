@@ -55,10 +55,10 @@ private[spark] final class GroupedDistinctState(
   private val FreqPrefix  = RocksDBCodec.utf8("grouped_distinct:v1:f:")
   private val FreqEnd     = RocksDBCodec.utf8("grouped_distinct:v1:f;")
   private val Header      = RocksDBCodec.utf8("grouped_distinct:v1:header")
-  private def settingsFingerprint: String = {
-    // REFRESH overrides this execution-policy knob in its isolated session.
-    // It changes join selection, not the meaning of cached grouped values.
-    val sql = SqlSettingsDigestInput(spark).toVector
+  // REFRESH overrides this execution-policy knob in its isolated session.
+  // It changes join selection, not the meaning of cached grouped values.
+  private def fingerprint(input: Map[String, String]): String = {
+    val sql = input.toVector
       .filter { case (key, _) =>
         key.startsWith("spark.sql.") && key != "spark.sql.adaptive.autoBroadcastJoinThreshold"
       }
@@ -66,11 +66,18 @@ private[spark] final class GroupedDistinctState(
     val encoded = mapper.writeValueAsBytes(sql.map { case (k, v) => Array(k, v) }.toArray)
     spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
   }
-  private val settings                = settingsFingerprint
-  private def requireSettings(): Unit = require(settingsFingerprint == settings, "group-state SQL settings changed")
-  private val identity =
-    "typed-frequency-v3\n" + program + "\n" + inputSchema.json + "\n" + summarySchema.json + "\n" + keys.mkString(",") +
-      "\n" + channels.mkString(",") + "\n" + spark.conf.get("spark.sql.session.timeZone") + "\n" + settings
+  private def settingsFingerprint: String = fingerprint(SqlSettingsDigestInput(spark))
+  private val settings                    = settingsFingerprint
+  private def requireSettings(): Unit     = require(settingsFingerprint == settings, "group-state SQL settings changed")
+  private def identityOf(input: StructType, summary: StructType, sql: String): String =
+    "typed-frequency-v3\n" + program + "\n" + input.json + "\n" + summary.json + "\n" + keys.mkString(",") +
+      "\n" + channels.mkString(",") + "\n" + spark.conf.get("spark.sql.session.timeZone") + "\n" + sql
+  // A generation published before Spark 4.1 registered a lazy default lacks it, and one published after has it.
+  // Both still describe this state; the next publication re-signs it.
+  private val identity = identityOf(inputSchema, summarySchema, settings)
+  private val accepted = (for {
+    sql <- SqlSettingsDigestInput.registrations(spark, SqlSettingsDigestInput(spark)).map(fingerprint)
+  } yield identityOf(inputSchema, summarySchema, sql)).toSet + identity
   private val g = "__rd_g"; private val ch = "__rd_ch"; private val value = "__rd_v"; private val weight = "__rd_w"
 
   private val tg         = "__rd_group"; private val tv = "__rd_value"
@@ -152,7 +159,7 @@ private[spark] final class GroupedDistinctState(
     val raw = db.get(Cf, Header).getOrElse(throw new IllegalArgumentException("missing demand-state generation"))
     val v   = mapper.readTree(raw)
     require(
-      v.size() == 3 && v.get(0).asText() == identity && v.get(1).asText() == epoch,
+      v.size() == 3 && accepted.contains(v.get(0).asText()) && v.get(1).asText() == epoch,
       "stale demand-state generation"
     )
     val n = v.get(2).asText().toLong; require(n >= 0 && n <= maxCache, "invalid frequency cache size"); n
