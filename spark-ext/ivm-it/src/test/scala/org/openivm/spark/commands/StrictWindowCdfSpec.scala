@@ -703,6 +703,43 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_meter_counts", q, "id IN (2,4)")
   }
 
+  it("follows only the old and new winners' groups when a changed partition has a long history") {
+    sql("CREATE TABLE sw_past_hosts(id INT,room STRING,rev INT) USING DELTA")
+    sql("CREATE TABLE sw_past_log(meter STRING,room STRING,rev INT,active INT) USING DELTA")
+    sql("CREATE TABLE sw_past_reported(meter STRING) USING DELTA")
+    // Hosts 100 to 139 share a room that meter A visited but never ends in.
+    sql("INSERT INTO sw_past_hosts VALUES (1,'one',1),(2,'two',1),(3,'none',1),(4,'three',1)")
+    sql("INSERT INTO sw_past_hosts SELECT CAST(id AS INT),'crowd',1 FROM range(100,140)")
+    sql("""INSERT INTO sw_past_log VALUES ('A','crowd',1,1),('a','ONE',2,1),('A','crowd',99,0),
+      |('b','crowd',1,1),('B',NULL,2,1),('c','three',1,1)""".stripMargin)
+    sql("INSERT INTO sw_past_reported VALUES ('c')")
+    val q = """WITH latest AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(meter) ORDER BY rev DESC) pos
+      | FROM sw_past_log WHERE active=1
+      |), shown AS (
+      | SELECT LOWER(l.meter) AS meter,LOWER(COALESCE(l.room,'NONE')) AS room
+      | FROM latest l LEFT ANTI JOIN sw_past_reported x ON LOWER(l.meter)=x.meter WHERE l.pos=1
+      |), totals AS (
+      | SELECT room,COUNT(*) n FROM shown GROUP BY room
+      |), hosts AS (
+      | SELECT *,ROW_NUMBER() OVER(PARTITION BY id ORDER BY rev DESC) pos FROM sw_past_hosts
+      |)
+      |SELECT h.id,h.room,t.n FROM hosts h LEFT JOIN totals t ON h.room=t.room WHERE h.pos=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_past_counts $strict AS $q")
+    // The old winner survives below a new one. The inactive row must not hide it.
+    sql("INSERT INTO sw_past_log VALUES ('A','two',3,1)")
+    refresh("sw_past_counts", q, "id>2", limit = 8)
+    RefreshProfileCatalog
+      .scanAll(spark)
+      .exists(s => s.viewName.endsWith("sw_past_counts") && s.stepName == "window_surviving_winners") shouldBe true
+    // Removing the winner exposes the previous one again.
+    sql("DELETE FROM sw_past_log WHERE rev=3")
+    refresh("sw_past_counts", q, "id>2", limit = 8)
+    // Only membership moves. The winners of both partitions have no row change.
+    sql("UPDATE sw_past_reported SET meter='b' WHERE meter='c'")
+    refresh("sw_past_counts", q, "id NOT IN (3,4)", limit = 8)
+  }
+
   it("checks ties only in admitted partitions of a shared lookup") {
     sql("CREATE TABLE sw_jobs(k INT, ref STRING, rev INT) USING DELTA")
     sql("CREATE TABLE sw_sellers(ref STRING, price INT, seller INT) USING DELTA")

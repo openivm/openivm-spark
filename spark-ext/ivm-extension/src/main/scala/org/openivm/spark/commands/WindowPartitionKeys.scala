@@ -1058,6 +1058,84 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         Union(Seq(owners, project(current, fields)))
       }
 
+    // Read a ranked input without its membership joins. Each join must admit
+    // or hide a whole partition, so it cannot reorder rows inside one. Row
+    // filters stay: a row they reject must not outrank a visible winner.
+    private def unhiddenRows(n: LogicalPlan, needed: AttributeSet, parts: Terms): Option[LogicalPlan] =
+      if (!needed.subsetOf(n.outputSet)) None
+      else if (sources.containsKey(n)) Some(n)
+      else if (!stableInput(n)) None
+      else
+        n match {
+          case a: SubqueryAlias => unhiddenRows(a.child, needed, parts)
+          case p: Project if parts.forall(_.references.subsetOf(p.outputSet)) =>
+            val kept = p.projectList.filter(e => needed.contains(e.toAttribute)).distinct
+            val safe = kept.size == needed.size && kept.forall {
+              case a: Alias => candidateProbe(a.child, jsonKey = true)
+              case e        => safeProbe(e)
+            }
+            if (!safe) None
+            else
+              unhiddenRows(
+                p.child,
+                AttributeSet(kept.flatMap(_.references)),
+                parts.map(through(_, p.output, p.projectList))
+              ).map(Project(kept, _))
+          case f: Filter if safeProbe(f.condition) =>
+            unhiddenRows(f.child, needed ++ f.references, parts).map(c => f.copy(child = c))
+          case j @ Join(l, r, LeftSemi | LeftAnti, Some(on), _) =>
+            val pairs = UnionRepairKeys.equalities(j, r)
+            val whole = pairs.nonEmpty && pairs.size == splitConjunctivePredicates(on).size && pairs.forall {
+              case (e, _, _) =>
+                e.references.nonEmpty && e.references.subsetOf(l.outputSet) && functionOf(e, parts)
+            }
+            if (whole) unhiddenRows(l, needed, parts) else None
+          case _ => None
+        }
+
+    // Only the old and new first rows of a partition can move a value read
+    // after ROW_NUMBER = 1. If either has a (partition, order, value) tuple in
+    // the signed images, the images supply its value. Otherwise it exists at
+    // both cuts. Every row left after removing the signed tuples existed at
+    // both cuts too, so none of them can sort before it. Keep all ties.
+    private def survivingWinners(w: Window, value: Expression, keys: LogicalPlan): Option[LogicalPlan] = {
+      val parts  = w.partitionSpec
+      val fields = (parts ++ w.orderSpec.map(_.child)) :+ value
+      if (
+        w.orderSpec.isEmpty || !w.orderSpec.forall(o =>
+          safeProbe(o.child) && CdfNetChangeGrouping.lossless(o.child.dataType)
+        )
+      ) return None
+      val number = w.windowExpressions match {
+        case Seq(Alias(e @ WindowExpression(_: RowNumber, _), _)) => e
+        case _                                                    => return None
+      }
+      unhiddenRows(w.child, AttributeSet(fields.flatMap(_.references)), parts).map { input =>
+        val current = project(Domain(parts, keys).restrict(input), fields)
+        val signed  = affected(input, fields).map(share)
+        val rest = signed.fold(current) { images =>
+          val same = current.output
+            .zip(images.output)
+            .map { case (a, b) => EqualNullSafe(a, b): Expression }
+            .reduce(And(_, _))
+          Join(current, images, LeftAnti, Some(same), JoinHint.NONE)
+        }
+        val by     = current.output.take(parts.size)
+        val orders = w.orderSpec.zip(current.output.drop(parts.size)).map { case (o, a) => o.copy(child = a) }
+        val rank = Alias(
+          number.copy(
+            windowFunction = DenseRank(orders.map(_.child)),
+            windowSpec = number.windowSpec.copy(partitionSpec = by, orderSpec = orders)
+          ),
+          "openivm_survivor_rank"
+        )()
+        val ranked = w.copy(windowExpressions = Seq(rank), partitionSpec = by, orderSpec = orders, child = rest)
+        val first  = Project(Seq(current.output.last), Filter(EqualTo(rank.toAttribute, Literal(1)), ranked))
+        profile.appendStep("window_surviving_winners", s"signed=${signed.nonEmpty}", 0L)
+        signed.fold[LogicalPlan](first)(images => Union(Seq(Project(Seq(images.output.last), images), first)))
+      }
+    }
+
     private def rawCandidates(w: Window, terms: Terms): Option[LogicalPlan] = {
       terms match {
         case Seq(t: Attribute)
@@ -1079,7 +1157,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           for {
             input <- candidateRows(w.child, needed, lookups = true).filter(singleSourceInput)
             keys  <- affected(w.child, parts)
-          } yield {
+          } yield survivingWinners(w, t, keys).getOrElse {
             val current = project(Domain(parts, keys).restrict(input), terms)
             affected(input, terms).fold(current)(signed => Union(Seq(signed, current)))
           }
