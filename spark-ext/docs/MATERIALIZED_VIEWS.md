@@ -311,6 +311,14 @@ refresh requires the same table ID and end version for both, even if one
 input had no changes. If they disagree, retry `REFRESH`: the target, clock
 and source cursors have not advanced.
 
+On an ordinary single-source CDF view, supported projections (including
+`DISTINCT`), grouping expressions and grouped `MIN`/`MAX` evaluate both
+change images on the original `STRING` bytes. For example, `hex(s)` can
+distinguish malformed input from a valid replacement character. Before
+extending an unknown historical cut, refresh also checks the stored
+multiplicities for counted `DISTINCT` and the physical grouping state
+for derived keys that are not visible in the result.
+
 For ordinary, non-clocked CDF views, supported `INNER JOIN` and `LEFT JOIN`
 projections, joined aggregates grouped by a direct `STRING` column, and
 `UNION ALL` of direct text projections preserve the original bytes in both
