@@ -11,8 +11,12 @@ import java.security.MessageDigest
 /** A view depends only on the source columns it reads (#297). dbt rebuilds an upstream `table` model with
   * `CREATE OR REPLACE TABLE ... AS SELECT`, which can add a column no view reads, and column mapping lets a
   * source rename or drop one. The views over it must keep refreshing; a change to a column they read must not.
+  *
+  * With `mixedCase` the source declares `Id`, `K`, `V` and `Note`, while the view bodies and writes spell them in
+  * lower case, as dbt renders them. The columns a view reads must still match the source's.
   */
-abstract class SourceColumnDriftScenarios extends IvmParitySpecBase("source-column-drift") {
+abstract class SourceColumnDriftScenarios(mixedCase: Boolean = false)
+    extends IvmParitySpecBase(if (mixedCase) "mixed-case-column-drift" else "source-column-drift") {
   self: IvmParityMode =>
 
   override protected def extraSparkConf: Map[String, String] = Map(
@@ -23,6 +27,8 @@ abstract class SourceColumnDriftScenarios extends IvmParitySpecBase("source-colu
   private val queryHash = "0f4e8d1c2b3a49586a7b8c9d0e1f2a3b"
   private val mapped =
     "'delta.columnMapping.mode' = 'name', 'delta.minReaderVersion' = '2', 'delta.minWriterVersion' = '5'"
+  private val tag     = if (mixedCase) "mcd" else "scd"
+  private val columns = if (mixedCase) Seq("Id", "K", "V", "Note") else Seq("id", "k", "v", "note")
 
   private case class View(name: String, body: String, strict: Boolean)
 
@@ -43,7 +49,8 @@ abstract class SourceColumnDriftScenarios extends IvmParitySpecBase("source-colu
   private def table(prefix: String, columnMapping: Boolean = false): String = {
     val source = s"${prefix}_src"
     val props  = if (columnMapping) s" TBLPROPERTIES ($mapped)" else ""
-    sql(s"CREATE TABLE $source (id INT, k INT, v INT, note STRING) USING DELTA$props")
+    val schema = columns.zip(Seq("INT", "INT", "INT", "STRING")).map { case (name, kind) => s"$name $kind" }
+    sql(s"CREATE TABLE $source (${schema.mkString(", ")}) USING DELTA$props")
     sql(s"INSERT INTO $source VALUES (1, 1, 10, 'a'), (2, 1, 11, 'b'), (3, 2, 20, 'c'), (4, 3, 30, 'd')")
     source
   }
@@ -91,26 +98,21 @@ abstract class SourceColumnDriftScenarios extends IvmParitySpecBase("source-colu
     metadata(view).sourceTables.map(source => source -> spark.table(source).schema).toMap
 
   /** dbt-fabricspark's `table` materialization: a CREATE OR REPLACE from the model's compiled SELECT. */
-  private def rebuild(source: String, columns: String, rows: String, names: String): Unit = {
+  private def rebuild(source: String, names: Seq[String], rows: String): Unit = {
     val staged = s"${source}_stg"
     spark.sql(s"DROP TABLE IF EXISTS $staged")
-    spark.sql(s"CREATE TABLE $staged USING DELTA AS SELECT * FROM VALUES $rows AS s($names)")
+    spark.sql(s"CREATE TABLE $staged USING DELTA AS SELECT * FROM VALUES $rows AS s(${names.mkString(", ")})")
     spark.sql(
       s"CREATE OR REPLACE TABLE $source USING DELTA TBLPROPERTIES ('delta.enableChangeDataFeed' = 'true') " +
-        s"AS SELECT $columns FROM $staged"
+        s"AS SELECT ${names.mkString(", ")} FROM $staged"
     )
   }
 
   it("refreshes views exactly after a dbt table rebuild adds a column no view reads") {
-    val (source, views) = model("scd_rebuild")
+    val (source, views) = model(s"${tag}_rebuild")
     write(source, 10)
     incremental(views)
-    rebuild(
-      source,
-      "id, k, v, note, extra",
-      "(1, 1, 10, 'a', 7), (3, 2, 25, 'c', 8), (5, 4, 50, 'e', 9)",
-      "id, k, v, note, extra"
-    )
+    rebuild(source, columns :+ "extra", "(1, 1, 10, 'a', 7), (3, 2, 25, 'c', 8), (5, 4, 50, 'e', 9)")
     // A rebuild replaces the source, as one without the new column does: AUTO recomputes, STRICT refuses that.
     views.filterNot(_.strict).foreach { view =>
       withClue(s"${view.name}: ")(Set("full_refresh_executed", "incremental_executed") should contain(refresh(view)))
@@ -128,16 +130,16 @@ abstract class SourceColumnDriftScenarios extends IvmParitySpecBase("source-colu
   }
 
   it("keeps views incremental and exact when a column no view reads is renamed") {
-    val (source, views) = model("scd_rename", columnMapping = true)
+    val (source, views) = model(s"${tag}_rename", columnMapping = true)
     write(source, 10)
     incremental(views)
-    sql(s"ALTER TABLE $source RENAME COLUMN note TO memo")
+    sql(s"ALTER TABLE $source RENAME COLUMN ${columns(3)} TO memo")
     write(source, 11)
     incremental(views)
   }
 
   it("keeps views incremental and exact when a column no view reads is added, dropped and added again") {
-    val (source, views) = model("scd_added", columnMapping = true)
+    val (source, views) = model(s"${tag}_added", columnMapping = true)
     sql(s"ALTER TABLE $source ADD COLUMNS (extra INT)")
     sql(s"INSERT INTO $source (id, k, v, note, extra) VALUES (10, 2, 100, 'x', 1)")
     incremental(views)
@@ -151,15 +153,10 @@ abstract class SourceColumnDriftScenarios extends IvmParitySpecBase("source-colu
   }
 
   it("refuses a type change of a column the views read") {
-    val (source, views) = model("scd_widened")
+    val (source, views) = model(s"${tag}_widened")
     write(source, 10)
     incremental(views)
-    rebuild(
-      source,
-      "id, k, v, note",
-      "(1, 1, CAST(10 AS BIGINT), 'a'), (3, 2, CAST(25 AS BIGINT), 'c')",
-      "id, k, v, note"
-    )
+    rebuild(source, columns, "(1, 1, CAST(10 AS BIGINT), 'a'), (3, 2, CAST(25 AS BIGINT), 'c')")
     refused(views)
   }
 
@@ -170,21 +167,40 @@ abstract class SourceColumnDriftScenarios extends IvmParitySpecBase("source-colu
         failure(view) should (include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE") or include("UNRESOLVED_COLUMN"))
       }
     }
-    val (renamed, views) = model("scd_read_rename", columnMapping = true)
-    sql(s"ALTER TABLE $renamed RENAME COLUMN v TO amount")
+    val (renamed, views) = model(s"${tag}_read_rename", columnMapping = true)
+    sql(s"ALTER TABLE $renamed RENAME COLUMN ${columns(2)} TO amount")
     sql(s"INSERT INTO $renamed (id, k, amount) VALUES (10, 2, 100)")
     unreadable(views)
 
-    val (dropped, others) = model("scd_read_drop", columnMapping = true)
-    sql(s"ALTER TABLE $dropped DROP COLUMN v")
+    val (dropped, others) = model(s"${tag}_read_drop", columnMapping = true)
+    sql(s"ALTER TABLE $dropped DROP COLUMN ${columns(2)}")
     sql(s"INSERT INTO $dropped (id, k) VALUES (10, 2)")
     unreadable(others)
   }
 
+  it("recomputes AUTO views and refuses STRICT ones when a column they read is dropped and added again") {
+    val (source, views) = model(s"${tag}_read_readd", columnMapping = true)
+    write(source, 10)
+    incremental(views)
+    sql(s"ALTER TABLE $source DROP COLUMN ${columns(2)}")
+    sql(s"ALTER TABLE $source ADD COLUMNS (${columns(2)} INT)")
+    write(source, 11)
+    // Every earlier row now reads NULL for the column, and no change row records that.
+    views.filterNot(_.strict).foreach { view =>
+      withClue(s"${view.name}: ")(refresh(view) shouldBe "full_refresh_executed")
+      assertMvCorrect(view.name, view.body)
+    }
+    views.filter(_.strict).foreach { view =>
+      withClue(s"${view.name}: ")(failure(view) should include("INCREMENTAL STRICT refuses a full refresh"))
+    }
+    write(source, 12)
+    incremental(views.filterNot(_.strict))
+  }
+
   it("keeps the columns of a SELECT * view and refuses to refresh it once its source gains a column") {
-    val source = table("scd_star")
+    val source = table(s"${tag}_star")
     val views = Seq(false, true).map { strict =>
-      View(s"scd_star_all${if (strict) "_strict" else ""}", s"SELECT * FROM $source", strict)
+      View(s"${tag}_star_all${if (strict) "_strict" else ""}", s"SELECT * FROM $source", strict)
     }
     views.foreach(view => create(view))
     write(source, 10)
@@ -196,19 +212,19 @@ abstract class SourceColumnDriftScenarios extends IvmParitySpecBase("source-colu
         val message = failure(view)
         message should include("INCOMPATIBLE_VIEW_SCHEMA_CHANGE")
         message should include("extra")
-        spark.table(view.name).columns.toSeq shouldBe Seq("id", "k", "v", "note")
+        spark.table(view.name).columns.toSeq shouldBe columns
       }
     }
     // The same SQL, created again, reads the new column.
     views.foreach { view =>
       create(view, replace = true)
-      spark.table(view.name).columns.toSeq shouldBe Seq("id", "k", "v", "note", "extra")
+      spark.table(view.name).columns.toSeq shouldBe columns :+ "extra"
       assertMvCorrect(view.name, view.body)
     }
   }
 
   it("accepts a fingerprint recorded over every column after a column no view reads was added") {
-    val (source, views) = model("scd_legacy")
+    val (source, views) = model(s"${tag}_legacy")
     // A CREATE before #297 recorded every column, with comments, and no read columns.
     views.foreach { view =>
       val meta    = metadata(view)
@@ -237,5 +253,7 @@ abstract class SourceColumnDriftScenarios extends IvmParitySpecBase("source-colu
   }
 }
 
-class SourceColumnDriftSpec    extends SourceColumnDriftScenarios with InterceptMode
-class SourceColumnDriftCdfSpec extends SourceColumnDriftScenarios with CdfMode
+class SourceColumnDriftSpec             extends SourceColumnDriftScenarios with InterceptMode
+class SourceColumnDriftCdfSpec          extends SourceColumnDriftScenarios with CdfMode
+class MixedCaseSourceColumnDriftSpec    extends SourceColumnDriftScenarios(mixedCase = true) with InterceptMode
+class MixedCaseSourceColumnDriftCdfSpec extends SourceColumnDriftScenarios(mixedCase = true) with CdfMode
