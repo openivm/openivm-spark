@@ -3776,7 +3776,14 @@ case class CreateMaterializedViewCommand(
                     replacedDataPath,
                     approval,
                     classification => createInsightClassification = Some(classification),
-                    attempted => publication.metadataPublicationAttempted = attempted
+                    attempted => {
+                      // A failure after metadata publication starts must leave a binding its retry can verify.
+                      if (attempted && publication.binding.isEmpty)
+                        publication.binding = Some(
+                          publication.previousFailure.flatten.getOrElse(OpenIvmStateSync.publicationBinding(spark))
+                        )
+                      publication.metadataPublicationAttempted = attempted
+                    }
                   )
                 }
               }
@@ -5376,6 +5383,7 @@ case class CreateMaterializedViewCommand(
                   .filter(p => !reusedDeltaPath && p.day.forall(_.stillToday))
                   .map(p => StatementClockProjection.Property -> p.atVersion(version)) ++
                 witnessToken.map(StagingCatalog.CompletedRefreshTokenKey -> _) ++
+                witnessToken.map(StagingCatalog.CreatedRefreshKey -> StagingCatalog.createdRefresh(_, version)) ++
                 committedStaticSettings.map(FullSourceSnapshot.StaticSettingsKey -> _) ++
                 (for {
                   date   <- calendarCreateWitness if !reusedDeltaPath && date.stillToday
@@ -5828,6 +5836,30 @@ case class RefreshMaterializedViewCommand(
               )
             }
             OpenIvmStateSync.backupNow(spark)
+          }
+          currentMeta.filterNot(_.properties.contains(DeltaSourcePolicy.Property)).foreach { meta =>
+            val viewKey = metaName(meta.name)
+            // A row still at its CREATE's publication with a witness under another token, or none, was left by a
+            // CREATE that stopped before its witness or by a dropped generation. Record a stale witness for this
+            // generation, so the refresh recomputes rather than trusting state its CREATE never witnessed.
+            StagingCatalog
+              .createdWitness(meta)
+              .filter(created =>
+                StagingCatalog.completedRefreshWitness(spark, viewKey).forall(_.token != created.token)
+              )
+              .filter(created => deltaIdentityAt(spark, meta.location).flatMap(_._1).contains(created.tableId))
+              .foreach { created =>
+                OpenIvmStateBarrier.withMutation(spark) {
+                  StagingCatalog.recordCompletedRefresh(
+                    spark,
+                    viewKey,
+                    UUID.randomUUID().toString,
+                    created.dataVersion,
+                    created.tableId
+                  )
+                }
+                OpenIvmStateSync.backupNow(spark)
+              }
           }
         }
         val missing = expectedQueryHash.isDefined && currentMeta.isEmpty
@@ -16430,6 +16462,7 @@ private[spark] object MaterializedViewLifecycle extends org.apache.spark.interna
 
     org.openivm.spark.streaming.StreamingDependencyWitness.retireMaterializedEdges(spark, meta)
     MvCatalog.removeStored(spark, meta.name)
+    StagingCatalog.retireCompletedRefresh(spark, mvQual)
     onCatalogRemoved()
     OpenIvmInsightEvents.action(
       spark,

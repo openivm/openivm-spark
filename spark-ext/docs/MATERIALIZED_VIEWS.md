@@ -509,6 +509,18 @@ their reset journals and pending DROP receipts again under lock, including
 operations that outlive a catalog entry. A mixed query still checks each
 resolved Delta source by physical identity, even through an alias or path.
 
+### Interrupted CREATE
+
+With a Delta catalog and intercepted changes, CREATE publishes the catalog row
+and then a completed-refresh witness in the view's state. If that witness write
+fails, or the driver stops between the two, the next `REFRESH` of the same
+generation recomputes the view once from its sources and then refreshes
+incrementally again. A retried CREATE in the same driver reports that the view
+exists, and `CREATE ... IF NOT EXISTS` succeeds. DROP deletes the witness, and
+a witness from an earlier generation of the name is never accepted. A
+relation-local `cdf` or `log` subscription cannot be recomputed this way and
+keeps failing its refresh; drop and recreate it.
+
 ## Supported RefreshTypes
 
 | RefreshType            | Code | Strategy                                         | Reference spec         |

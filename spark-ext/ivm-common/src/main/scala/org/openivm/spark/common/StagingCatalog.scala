@@ -97,7 +97,25 @@ object StagingCatalog {
   private val CompletedRefreshKey      = RocksDBCodec.utf8("_ivm_completed_refresh_witness")
   val CompletedRefreshTokenKey: String = "_ivm_completed_refresh_token"
 
+  /** Catalog property recording the witness a view's CREATE published, as `<data version>:<token>`. */
+  val CreatedRefreshKey: String = "_ivm_created_refresh"
+
   final case class CompletedRefreshWitness(token: String, dataVersion: Long, tableId: String)
+
+  def createdRefresh(token: String, dataVersion: Long): String = s"$dataVersion:$token"
+
+  /** The witness `meta`'s CREATE published, while its catalog row is still that publication.
+    *
+    * Every refresh replaces the row's token, so a row that still carries its CREATE's token and data
+    * version proves no refresh of this generation committed. Any stored witness with another token then
+    * predates the CREATE: a dropped generation's, or none if the CREATE stopped before writing it.
+    */
+  def createdWitness(meta: MvMetadata): Option[CompletedRefreshWitness] =
+    for {
+      token   <- meta.properties.get(CompletedRefreshTokenKey)
+      tableId <- meta.properties.get(MvMetadata.TargetDeltaTableIdKey) if tableId.nonEmpty
+      if meta.properties.get(CreatedRefreshKey).contains(createdRefresh(token, meta.lastVersion))
+    } yield CompletedRefreshWitness(token, meta.lastVersion, tableId)
 
   def completedRefreshWitness(spark: SparkSession, viewName: String): Option[CompletedRefreshWitness] =
     openTrackedMvDb(spark, viewName).flatMap(_.get(MetaCf, CompletedRefreshKey)).map { value =>
@@ -129,6 +147,13 @@ object StagingCatalog {
     )
     db.withBatch(batch => OpenIvmRocksDBBatchOps.put(db, batch, MetaCf, CompletedRefreshKey, value))
   }
+
+  /** Delete a dropped view's witness, so no later generation of the name reads it. */
+  def retireCompletedRefresh(spark: SparkSession, viewName: String): Unit =
+    openTrackedMvDb(spark, viewName).foreach { db =>
+      if (db.get(MetaCf, CompletedRefreshKey).nonEmpty)
+        db.withBatch(batch => OpenIvmRocksDBBatchOps.delete(db, batch, MetaCf, CompletedRefreshKey))
+    }
 
   private def baseTableDbPath(spark: SparkSession, baseTable: String): String =
     OpenIvmStatePaths.baseTableDbPath(spark, baseTable)
