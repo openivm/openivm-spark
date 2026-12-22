@@ -27,7 +27,14 @@ import org.apache.spark.sql.delta.commands.WriteIntoDelta
 import org.apache.spark.sql.delta.commands.cdc.CDCReader
 import org.apache.spark.sql.functions.{array, explode, expr, lit, when}
 import org.apache.spark.sql.delta.sources.DeltaSQLConf
-import org.apache.spark.sql.delta.files.{TahoeBatchFileIndex, TahoeLogFileIndex}
+import org.apache.spark.sql.delta.files.{
+  CdcAddFileIndex,
+  TahoeBatchFileIndex,
+  TahoeChangeFileIndex,
+  TahoeLogFileIndex,
+  TahoeRemoveFileIndex
+}
+import org.apache.spark.sql.execution.LogicalRDD
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelation}
 import org.apache.spark.sql.internal.SQLConf
 
@@ -94,6 +101,23 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
     )
   }
 
+  // The byte-exact reader exposes the physical CDF scans instead of a DeltaCDFRelation.
+  // A remove index counts an unknown file size as zero, which is not a bound.
+  private def lookupFeedBytes(leaf: LogicalPlan): Option[Long] = leaf match {
+    case r: LogicalRelation if !r.isStreaming =>
+      r.relation match {
+        case files: HadoopFsRelation =>
+          files.location match {
+            case _: CdcAddFileIndex | _: TahoeChangeFileIndex => Some(files.sizeInBytes)
+            case index: TahoeRemoveFileIndex if index.filesByVersion.forall(_.actions.forall(_.size.exists(_ >= 0L))) =>
+              Some(files.sizeInBytes)
+            case _ => None
+          }
+        case _ => None
+      }
+    case _ => None
+  }
+
   private def planBytes(input: LogicalPlan, keyProbe: Boolean, membership: Boolean, budget: Long): Option[Long] = {
     if (
       input.exists {
@@ -104,14 +128,18 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
           membershipKey(j).isEmpty
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
+        // CDCReader unions an empty schema anchor with its file scans.
+        case r: LogicalRDD if keyProbe => r.isStreaming || r.rdd.getNumPartitions != 0
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
         case _                                                                               => true
       }
     ) return None
-    val leaves = input.collectLeaves()
-    if (!membership && !leaves.exists(feedBytes(_).isDefined)) return None
+    def measuredFeed(leaf: LogicalPlan): Option[Long] =
+      feedBytes(leaf).orElse(if (keyProbe) lookupFeedBytes(leaf) else None)
+    val leaves = input.collectLeaves().filterNot(_.isInstanceOf[LogicalRDD])
+    if (!membership && !leaves.exists(measuredFeed(_).isDefined)) return None
     val bytes = leaves.foldLeft(BigInt(0)) { (sum, leaf) =>
-      sum + feedBytes(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return None)
+      sum + measuredFeed(leaf).orElse(sourceBytes(leaf)).filter(_ >= 0L).getOrElse(return None)
     }
     if (bytes > budget) None
     else Some(bytes.toLong)

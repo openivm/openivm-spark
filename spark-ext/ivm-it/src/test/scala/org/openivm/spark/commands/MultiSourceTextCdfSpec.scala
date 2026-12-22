@@ -1,7 +1,16 @@
 package org.openivm.spark.commands
 
+import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.openivm.spark.common.{CdfWatermarkCatalog, DeltaCommitClassifier, FeatureGate, MvCatalog}
+import org.apache.spark.sql.delta.commands.cdc.CDCReader
+import org.openivm.spark.common.{
+  CdfWatermarkCatalog,
+  DeltaCommitClassifier,
+  DeltaCommitSummaries,
+  DeltaTableVersion,
+  FeatureGate,
+  MvCatalog
+}
 import org.openivm.spark.parity.base.{CdfMode, IvmParitySpecBase}
 
 class MultiSourceTextCdfSpec extends IvmParitySpecBase("multi-source-text") with CdfMode {
@@ -104,6 +113,33 @@ class MultiSourceTextCdfSpec extends IvmParitySpecBase("multi-source-text") with
     check(mv, query)
     sql("DELETE FROM mstx_fact WHERE id=4")
     check(mv, query)
+  }
+
+  it("charges every copy of a byte-exact lookup feed and rejects an unmeasured sibling") {
+    val src = "mstx_lookup_feed"
+    sql(s"CREATE TABLE $src (k STRING, id INT) USING DELTA")
+    val start = DeltaTableVersion.requireLatest(spark, src) + 1L
+    sql(s"INSERT INTO $src VALUES (CAST(X'80' AS STRING),1),(CAST(X'EFBFBD' AS STRING),2),(NULL,3)")
+    sql(s"UPDATE $src SET k=CAST(X'C3' AS STRING) WHERE id=1")
+    sql(s"DELETE FROM $src")
+    val end = DeltaTableVersion.requireSnapshot(spark, src)
+    val bytes =
+      DeltaCommitSummaries.range(end.deltaLog, end.metadata.id, start, end.version).map(_._2.changeFeedBytes.get).sum
+    val keys =
+      CDCReader.changesToBatchDF(end.deltaLog, start, end.version, spark, readSchemaSnapshot = Some(end)).select("k")
+    val cost = "spark.sql.files.openCostInBytes"
+    MvCommandHelper.withSessionConf(spark, Map("spark.sql.shuffle.partitions" -> "4", cost -> bytes.toString)) {
+      val packed   = CompactCdfWrite.forLookupKeys(keys).getOrElse(fail(s"Expected the full $bytes-byte feed to fit"))
+      val expected = sql("SELECT k FROM VALUES ('80'), ('EFBFBD'), ('C3'), (NULL) AS input(k) CROSS JOIN range(2)")
+      val actual   = packed.selectExpr("hex(k) AS k")
+      actual.exceptAll(expected).count() shouldBe 0L
+      expected.exceptAll(actual).count() shouldBe 0L
+      CompactCdfWrite.forLookupKeys(keys.union(keys)) shouldBe None
+      val extra = spark.createDataFrame(spark.sparkContext.parallelize(Seq(Row("more"))), keys.schema)
+      CompactCdfWrite.forLookupKeys(keys.union(extra)) shouldBe None
+      spark.conf.set(cost, (bytes - 1L).toString)
+      CompactCdfWrite.forLookupKeys(keys) shouldBe None
+    }
   }
 
   it("checks the entire historical cut even if only a quiet peer's cursor changed") {
