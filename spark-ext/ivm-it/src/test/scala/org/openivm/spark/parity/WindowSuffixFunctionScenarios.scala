@@ -47,6 +47,21 @@ abstract class WindowSuffixFunctionScenarios extends IvmParitySpecBase("window-s
     )
   }
 
+  it("recomputes CUME_DIST and PERCENT_RANK under default and STRICT policies when appended ids sort last") {
+    sql("CREATE TABLE wsf_dist_src (id INT, g INT, v INT) USING DELTA")
+    sql("INSERT INTO wsf_dist_src VALUES (1,1,10),(2,1,20),(3,2,30),(4,2,30)")
+    val views = for {
+      (name, function) <- Seq("wsf_dist_cume" -> "CUME_DIST", "wsf_dist_prank" -> "PERCENT_RANK")
+      (suffix, policy) <- Seq("" -> "", "_strict" -> "REFRESH POLICY INCREMENTAL STRICT")
+    } yield (s"$name$suffix", policy, windowed(s"$function() OVER (PARTITION BY g ORDER BY id)")("wsf_dist_src"))
+    views.foreach { case (mv, policy, body) => sql(s"CREATE MATERIALIZED VIEW $mv $policy AS $body") }
+    sql("INSERT INTO wsf_dist_src VALUES (5,1,30),(6,2,40)")
+    views.foreach { case (mv, _, body) =>
+      refreshMv(mv)
+      assertMvCorrect(mv, body)
+    }
+  }
+
   it("updates the previous last row's LEAD when a row is appended under an ascending key") {
     assertView(
       "wsf_lead",
