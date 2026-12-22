@@ -810,7 +810,7 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
       | SELECT *,ROW_NUMBER() OVER(PARTITION BY LOWER(meter) ORDER BY rev DESC) pos
       | FROM sw_past_log WHERE active=1
       |), shown AS (
-      | SELECT LOWER(l.meter) AS meter,LOWER(COALESCE(l.room,'NONE')) AS room
+      | SELECT LOWER(COALESCE(l.room,'NONE')) AS room
       | FROM latest l LEFT ANTI JOIN sw_past_reported x ON LOWER(l.meter)=x.meter WHERE l.pos=1
       |), totals AS (
       | SELECT room,COUNT(*) n FROM shown GROUP BY room

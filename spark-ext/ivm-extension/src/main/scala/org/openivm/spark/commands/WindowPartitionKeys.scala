@@ -1410,10 +1410,11 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
         // A window preserves every input row. When neither the probe
         // nor the owner reads the window output, the filtered input itself
         // supplies exactly the same witnesses, including losing rows.
+        // A probe projected from winners must tolerate those losers.
         case w: Window
             if refreshType == RefreshTypeCode.WindowPartition &&
               probes.forall(_.references.subsetOf(w.child.outputSet)) && sourceRows(w.child, probes) =>
-          project(replay(w.child, d, old = false, allowPeers = true), terms)
+          project(replay(w.child, d.copy(beforeRank = true), old = false, allowPeers = true), terms)
         case w: Window
             if terms.forall(partitionLocal(w, _, expandProject = true)) &&
               (d.terms ++ terms).forall(_.references.subsetOf(w.child.outputSet)) =>
