@@ -1,6 +1,5 @@
 package org.openivm.spark.commands
 
-import java.net.URI
 import java.util.UUID
 
 import scala.util.Try
@@ -14,7 +13,13 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.{CatalogTable, CatalogTableType}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
 import org.apache.spark.sql.delta.DeltaLog
-import org.openivm.spark.common.{DeltaSourcePolicy, MvCatalog, MvMetadata, PublicOutputNames}
+import org.openivm.spark.common.{
+  CreateCatalogPublicationAdmission,
+  DeltaSourcePolicy,
+  MvCatalog,
+  MvMetadata,
+  PublicOutputNames
+}
 import org.openivm.spark.streaming.StreamingTableManager
 
 /** Thrown by a test hook to simulate a driver crash in the middle of a
@@ -29,11 +34,11 @@ private[spark] final class SimulatedReplaceCrash extends RuntimeException("simul
   * output schema) only transitions the refresh policy, through exactly the
   * `ALTER MATERIALIZED VIEW ... SET REFRESH POLICY` path. Any other definition
   * is built completely at fresh physical paths by the CREATE path. Only after
-  * the new data is committed does a short swap journal the old registrations
-  * into the old metadata row, detach them, register the new relations and
-  * publish the new metadata row, which atomically clears the journal. A failure
-  * before that commit restores the old view in process; a crash is restored by
-  * the next OpenIVM command on the view. Views whose state cannot be swapped
+  * the new data is committed do we journal the current registrations. Detach
+  * them before publishing metadata and register the new relations only after
+  * publication. Each generation journals its own desired registrations, so a
+  * stop in the gap restores the old names before commit or finishes installing
+  * the new names after commit. Views whose state cannot be swapped
   * this way are rejected before anything is touched.
   */
 private[spark] object MaterializedViewReplacement {
@@ -54,13 +59,24 @@ private[spark] object MaterializedViewReplacement {
       text: String,
       properties: Map[String, String],
       namespace: Seq[String]
-  )
+  ) {
+    def ddl(name: TableIdentifier): String = {
+      val props =
+        if (properties.isEmpty) ""
+        else s"TBLPROPERTIES (${renderTableProperties(properties).mkString(", ")}) "
+      s"CREATE VIEW ${sqlIdent(name)} ${props}AS $text"
+    }
+  }
 
+  /** In a fenced swap `previous` binds the old path and Delta id. Before commit `newPaths` holds
+    * staged data to discard; the committed journal has no staged paths. Legacy journals have no fence.
+    */
   final case class Journal(
       name: TableIdentifier,
       newPaths: Seq[String],
       tables: Seq[(TableIdentifier, String)],
-      view: Option[SavedView]
+      view: Option[SavedView],
+      previous: Option[(String, String)] = None
   )
 
   def run(spark: SparkSession, cmd: CreateMaterializedViewCommand): Seq[Row] = {
@@ -170,29 +186,86 @@ private[spark] object MaterializedViewReplacement {
     }
   }
 
-  /** Journals the old registrations into the old metadata row, then detaches them. */
-  def detach(spark: SparkSession, name: TableIdentifier, old: MvMetadata, newPaths: Seq[String]): Journal = {
-    val catalog = spark.sessionState.catalog
-    val table   = catalog.getTableMetadata(if (old.usesBackingDataTable) dataTableId(name) else name)
+  /** Keep the published name and its backing table intact while the swap is prepared. */
+  def prepare(spark: SparkSession, name: TableIdentifier, old: MvMetadata, newPaths: Seq[String]): Journal = {
+    val catalog   = spark.sessionState.catalog
+    val qualified = plain(MvCatalog.qualifiedName(spark, name))
+    val table     = if (old.usesBackingDataTable) dataTableId(qualified) else qualified
+    val oldId = mvBackingIdentity(spark, old)
+      .getOrElse(
+        throw new IllegalStateException(s"Missing replacement source at ${old.location}")
+      )
+      ._2
     val view =
       if (!old.usesBackingDataTable) None
       else {
         val desc = catalog.getTableMetadata(name)
         if (desc.tableType != CatalogTableType.VIEW || desc.viewText.isEmpty)
           throw new IllegalStateException(s"${sqlIdent(name)} is not the public view of its materialized view")
-        Some(SavedView(plain(desc.identifier), desc.viewText.get, savedProperties(desc), desc.viewCatalogAndNamespace))
+        Some(SavedView(qualified, desc.viewText.get, savedProperties(desc), desc.viewCatalogAndNamespace))
       }
-    val journal = Journal(
-      plain(MvCatalog.qualifiedName(spark, name)),
-      newPaths,
-      Seq(plain(table.identifier) -> old.location),
-      view
-    )
+    val journal = Journal(qualified, newPaths, Seq(table -> old.location), view, Some(old.location -> oldId))
     MvCatalog.upsert(spark, old.copy(properties = old.properties + (JournalKey -> encode(journal))))
-    view.foreach(saved => spark.sql(s"DROP VIEW IF EXISTS ${sqlIdent(saved.ident)}"))
-    spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(plain(table.identifier))}")
     journal
   }
+
+  /** The catalog row is the commit point. Neither the backing name nor the public
+    * name can expose the next generation before that write is confirmed.
+    */
+  def publish(
+      spark: SparkSession,
+      before: Journal,
+      meta: MvMetadata,
+      view: Option[SavedView]
+  ): Unit = {
+    val (oldTable, oldPath) = before.tables.head
+    val old = MvCatalog
+      .lookupStored(spark, meta.name)
+      .getOrElse(
+        throw new IllegalStateException(s"Missing replacement journal for ${sqlIdent(before.name)}")
+      )
+    require(old.properties.get(JournalKey).exists(text => decode(text) == before), "Replacement journal changed")
+    val oldId = before.previous.get._2
+    require(
+      old.location == oldPath && old.properties.get(MvMetadata.TargetDeltaTableIdKey).forall(_ == oldId),
+      "Replacement source changed"
+    )
+    val targetId = meta.properties(MvMetadata.TargetDeltaTableIdKey)
+    require(
+      before.newPaths.contains(meta.location) && targetId != oldId &&
+        deltaIdentityAt(spark, meta.location).flatMap(_._1).contains(targetId),
+      "Staged replacement changed before publication"
+    )
+    validateCatalogRegistration(spark, oldTable, oldPath, requireExists = true, expectedTableId = Some(oldId))
+    val table = if (meta.usesBackingDataTable) dataTableId(before.name) else before.name
+    require(view.isDefined == meta.usesBackingDataTable, "Incomplete replacement view")
+    if (table != oldTable && table != before.name && spark.sessionState.catalog.tableExists(table))
+      reject(before.name, s"${sqlIdent(table)} already exists")
+    val after   = Journal(before.name, Nil, Seq(table -> meta.location), view, before.previous)
+    val pending = meta.copy(properties = meta.properties.updated(JournalKey, encode(after)))
+    before.view.foreach { saved =>
+      val current = spark.sessionState.catalog.getTableMetadata(saved.ident)
+      require(matches(current, saved), s"Public view ${sqlIdent(saved.ident)} changed during replacement")
+      spark.sql(s"DROP VIEW ${sqlIdent(saved.ident)}")
+    }
+    spark.sql(s"DROP TABLE ${sqlIdent(oldTable)}")
+    CommandConcurrencyInjection.replaceSwapPoint(published = false)
+    MvCatalog.upsert(spark, pending)
+    require(
+      MvCatalog
+        .lookupStored(spark, meta.name)
+        .exists(current =>
+          current.location == meta.location &&
+            current.properties.get(JournalKey) == pending.properties.get(JournalKey) &&
+            current.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(targetId)
+        ),
+      s"Replacement publication not confirmed for ${sqlIdent(before.name)}"
+    )
+  }
+
+  private def matches(desc: CatalogTable, saved: SavedView): Boolean =
+    desc.tableType == CatalogTableType.VIEW && desc.viewText.contains(saved.text) &&
+      savedProperties(desc) == saved.properties
 
   /** Undoes a replacement that did not publish its metadata. */
   def rollback(spark: SparkSession, old: MvMetadata, newPaths: Seq[String]): Unit =
@@ -206,36 +279,36 @@ private[spark] object MaterializedViewReplacement {
     }
 
   /** Best-effort removal of the old data once the new definition is published. */
-  def retire(spark: SparkSession, journal: Journal, old: MvMetadata): Unit =
+  private def retire(spark: SparkSession, path: String, tableId: String): Unit =
     try {
-      val path = old.location
-      val owned = deltaIdentityAt(spark, path).exists { case (_, config) =>
-        config.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true"))
+      val owned = deltaIdentityAt(spark, path).exists { case (id, config) =>
+        id.contains(tableId) && config.get(CreateRecoveryWatermarksMarker).exists(_.equalsIgnoreCase("true"))
       }
-      if (
-        owned && !journal.newPaths.exists(samePath(spark, _, path)) &&
-        !MvCatalog.list(spark).exists(meta => samePath(spark, meta.location, path))
-      ) deletePath(spark, path)
+      if (owned && !MvCatalog.list(spark).exists(meta => samePath(spark, meta.location, path)))
+        deletePath(spark, path)
     } catch { case NonFatal(_) => () }
 
-  /** Paths of the generation an unfinished replacement registered under `meta`'s name and has neither published nor
-    * rolled back.
+  /** A child cannot bind either side of a swap until the parent's name is stable.
+    * Older interrupted swaps may already have registered one of the staged paths.
     */
-  def unpublishedPaths(meta: MvMetadata): Seq[String] =
-    meta.properties.get(JournalKey).toSeq.flatMap(journal => decode(journal).newPaths)
+  def pendingPaths(meta: MvMetadata): Seq[String] =
+    meta.properties.get(JournalKey).toSeq.flatMap { text =>
+      val journal = decode(text)
+      (meta.location +: journal.newPaths) ++ journal.previous.map(_._1)
+    }
 
-  /** Views whose unpublished replacement generation `plan` reads. */
+  /** Views undergoing replacement that `plan` reads. */
   def unpublishedReads(spark: SparkSession, plan: LogicalPlan, catalog: => Seq[MvMetadata]): Seq[MvMetadata] = {
-    val reads = analyzedDeltaPaths(plan).map(URI.create)
+    val reads = analyzedDeltaPaths(plan)
     if (reads.isEmpty) Nil
     else {
-      val hconf = spark.sessionState.newHadoopConf()
-      // Hadoop qualification can spell file:///x where DeltaLog reports file:/x.
-      def qualified(location: String): URI = {
+      val hconf     = spark.sessionState.newHadoopConf()
+      lazy val uris = reads.map(java.net.URI.create)
+      def qualified(location: String): java.net.URI = {
         val path = new Path(location)
-        URI.create(normalizeDeltaPath(path.getFileSystem(hconf).makeQualified(path)))
+        path.getFileSystem(hconf).makeQualified(path).toUri.normalize()
       }
-      catalog.filter(meta => unpublishedPaths(meta).exists(path => reads.contains(qualified(path))))
+      catalog.filter(meta => pendingPaths(meta).exists(path => uris.contains(qualified(path))))
     }
   }
 
@@ -280,32 +353,48 @@ private[spark] object MaterializedViewReplacement {
       case _                                                  => found
     }
 
-  private def storedJournal(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] =
-    try {
-      val qualified = plain(MvCatalog.qualifiedName(spark, name))
-      Seq(qualified, TableIdentifier(name.table)).distinct.iterator
-        .flatMap(MvCatalog.lookupStored(spark, _))
-        .find(_.properties.get(JournalKey).exists(journal => decode(journal).name == qualified))
-    } catch { case NonFatal(_) => None }
+  private def storedJournal(spark: SparkSession, name: TableIdentifier): Option[MvMetadata] = {
+    val qualified = plain(MvCatalog.qualifiedName(spark, name))
+    Seq(qualified, TableIdentifier(name.table)).distinct.iterator
+      .flatMap(MvCatalog.lookupStored(spark, _))
+      .find(_.properties.get(JournalKey).exists(journal => decode(journal).name == qualified))
+  }
 
   private def restore(spark: SparkSession, meta: MvMetadata): MvMetadata = {
-    val journal  = decode(meta.properties(JournalKey))
-    val catalog  = spark.sessionState.catalog
+    val journal   = decode(meta.properties(JournalKey))
+    val catalog   = spark.sessionState.catalog
+    val fenced    = journal.previous.nonEmpty
+    val committed = fenced && journal.newPaths.isEmpty
+    val expectedId = meta.properties
+      .get(MvMetadata.TargetDeltaTableIdKey)
+      .orElse(journal.previous.collect { case (path, id) if path == meta.location => id })
+    if (fenced) {
+      val data = if (meta.usesBackingDataTable) dataTableId(journal.name) else journal.name
+      require(
+        journal.tables == Seq(data -> meta.location) &&
+          journal.view.map(_.ident) == (if (meta.usesBackingDataTable) Some(journal.name) else None) &&
+          expectedId.nonEmpty && deltaIdentityAt(spark, meta.location).flatMap(_._1) == expectedId,
+        s"Cannot install unverified replacement for ${sqlIdent(journal.name)}"
+      )
+    }
     val newPaths = journal.newPaths.filterNot(samePath(spark, _, meta.location))
     def describe(id: TableIdentifier): Option[CatalogTable] =
       if (catalog.tableExists(id)) Some(catalog.getTableMetadata(id)) else None
     CommandLocalState.withDmlBypass {
-      Seq(journal.name, dataTableId(journal.name)).distinct.foreach { id =>
+      val registrations = journal.name +: journal.tables.map(_._1)
+      val inspect       = if (fenced) registrations else registrations :+ dataTableId(journal.name)
+      inspect.distinct.foreach { id =>
         describe(id).foreach { desc =>
           if (desc.tableType == CatalogTableType.VIEW) {
-            val keep = journal.view.exists { saved =>
-              saved.ident == id && desc.viewText.contains(saved.text) && savedProperties(desc) == saved.properties
+            val keep = journal.view.exists(saved => saved.ident == id && matches(desc, saved))
+            if (!keep) {
+              require(!fenced, s"Cannot overwrite a different view at ${sqlIdent(id)}")
+              spark.sql(s"DROP VIEW IF EXISTS ${sqlIdent(id)}")
             }
-            if (!keep) spark.sql(s"DROP VIEW IF EXISTS ${sqlIdent(id)}")
           } else if (
             !journal.tables.exists { case (table, path) => table == id && registrationResolvesTo(spark, id, path) }
           ) {
-            if (newPaths.exists(registrationResolvesTo(spark, id, _)))
+            if (!fenced && newPaths.exists(registrationResolvesTo(spark, id, _)))
               spark.sql(s"DROP TABLE IF EXISTS ${sqlIdent(id)}")
             else
               throw new IllegalStateException(
@@ -315,23 +404,29 @@ private[spark] object MaterializedViewReplacement {
         }
       }
       journal.tables.foreach { case (id, path) =>
-        if (!catalog.tableExists(id)) spark.sql(createCatalogRegistrationSql(id, path))
-        if (!registrationResolvesTo(spark, id, path))
-          throw new IllegalStateException(s"Cannot re-register ${sqlIdent(id)} at $path")
+        CreateCatalogPublicationAdmission.withPermit(spark) {
+          if (!catalog.tableExists(id)) spark.sql(createCatalogRegistrationSql(id, path))
+          if (fenced)
+            validateCatalogRegistration(spark, id, path, requireExists = true, expectedTableId = expectedId)
+          else if (!registrationResolvesTo(spark, id, path))
+            throw new IllegalStateException(s"Cannot re-register ${sqlIdent(id)} at $path")
+        }
       }
       journal.view.filterNot(saved => catalog.tableExists(saved.ident)).foreach { saved =>
         org.apache.spark.sql.openivm.SparkSessionAccess.withIsolatedSession(spark) { isolated =>
           saved.namespace.lastOption.foreach(isolated.catalog.setCurrentDatabase)
-          val props =
-            if (saved.properties.isEmpty) ""
-            else s"TBLPROPERTIES (${renderTableProperties(saved.properties).mkString(", ")}) "
-          isolated.sql(s"CREATE VIEW ${sqlIdent(saved.ident)} ${props}AS ${saved.text}")
+          isolated.sql(saved.ddl(saved.ident))
         }
       }
     }
     newPaths.foreach(deletePath(spark, _))
+    finish(spark, meta, if (committed) journal.previous else None)
+  }
+
+  def finish(spark: SparkSession, meta: MvMetadata, retired: Option[(String, String)]): MvMetadata = {
     val restored = meta.copy(properties = meta.properties - JournalKey)
     MvCatalog.upsert(spark, restored)
+    retired.foreach { case (path, id) => retire(spark, path, id) }
     restored
   }
 
@@ -507,6 +602,11 @@ private[spark] object MaterializedViewReplacement {
       putIdent(node, id)
       node.put("location", location)
     }
+    journal.previous.foreach { case (path, id) =>
+      val node = root.putObject("previous")
+      node.put("location", path)
+      node.put("id", id)
+    }
     journal.view.foreach { saved =>
       val node = root.putObject("view")
       putIdent(node, saved.ident)
@@ -534,7 +634,8 @@ private[spark] object MaterializedViewReplacement {
           items(node.get("properties")).map(pair => pair.get(0).asText() -> pair.get(1).asText()).toMap,
           strings(node.get("namespace"))
         )
-      }
+      },
+      Option(root.get("previous")).map(node => node.get("location").asText() -> node.get("id").asText())
     )
   }
 }

@@ -3,6 +3,7 @@ package org.openivm.spark.common.rocksdb
 import java.io.File
 import java.nio.file.{Files, Paths}
 
+import org.openivm.spark.commands.{CommandConcurrencyInjection, SimulatedReplaceCrash}
 import org.openivm.spark.common.{FeatureGate, MvCatalog, OpenIvmStatePaths, RefreshProfileCatalog, StagingCatalog}
 import org.openivm.spark.parity.base.{InterceptMode, IvmParitySpecBase}
 import org.openivm.spark.telemetry.metrics.OpenIvmMetrics
@@ -64,6 +65,33 @@ class LegacyInterceptWitnessSpec extends IvmParitySpecBase("legacy-intercept-wit
     OpenIvmRocksDBRegistry.closeAll()
     sql(s"INSERT INTO $src VALUES (1, 5), (3, 30)")
     refreshMv(mv)
+    assertMvCorrect(mv, query)
+    refreshIncrementally(src, mv, query)
+  }
+
+  it("recovers the published replacement rather than trusting the old generation's completed witness") {
+    val src   = "liw_swap_src"
+    val mv    = "liw_swap"
+    val query = createSource(src)
+    sql(s"CREATE MATERIALIZED VIEW $mv AS SELECT id, amount FROM $src")
+    val previous = StagingCatalog.completedRefreshWitness(spark, mv).get
+    val failure = intercept[Exception] {
+      CommandConcurrencyInjection.withReplaceSwapPoint { published =>
+        if (published) throw new SimulatedReplaceCrash
+      }(sql(s"CREATE OR REPLACE MATERIALIZED VIEW $mv AS $query").collect())
+    }
+    Iterator
+      .iterate[Throwable](failure)(_.getCause)
+      .takeWhile(_ != null)
+      .exists(_.isInstanceOf[SimulatedReplaceCrash]) shouldBe true
+    spark.catalog.tableExists(mv) shouldBe false
+    StagingCatalog.completedRefreshWitness(spark, mv) shouldBe Some(previous)
+    OpenIvmRocksDBRegistry.closeAll()
+    sql(s"INSERT INTO $src VALUES (1, 5)")
+    RefreshProfileCatalog.removeAll(spark)
+    refreshMv(mv)
+    refreshProfile() should include("state_lag=true")
+    StagingCatalog.completedRefreshWitness(spark, mv).get.tableId should not be previous.tableId
     assertMvCorrect(mv, query)
     refreshIncrementally(src, mv, query)
   }
