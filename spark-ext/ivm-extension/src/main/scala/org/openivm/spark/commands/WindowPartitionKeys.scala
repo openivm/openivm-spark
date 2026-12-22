@@ -1008,9 +1008,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private def replay(node: LogicalPlan, d: Domain, old: Boolean, allowPeers: Boolean = false): LogicalPlan =
       read(node, d.copy(sharedLookup = true), old, allowPeers = allowPeers)
 
-    // For a rank over a single row-local source, a displaced owner is
-    // either in the signed feed or still present in the new partition.
-    // Read every spelling, including losing rows, without sorting twice.
+    // A former winner is signed away or still present in the new group.
+    // Carry both images of changes and use the current group for surviving rows.
+    private def winnerCandidates(child: LogicalPlan, parts: Terms, fields: Terms): Option[LogicalPlan] =
+      affected(child, parts ++ fields).map { images =>
+        val changes = share(images)
+        val keys    = Project(changes.output.take(parts.size), changes)
+        val owners  = Project(changes.output.drop(parts.size), changes)
+        val current = replay(child, Domain(parts, keys), old = false)
+        Union(Seq(owners, project(current, fields)))
+      }
+
     private def rawCandidates(w: Window, terms: Terms): Option[LogicalPlan] = {
       terms match {
         case Seq(t: Attribute)
@@ -1018,14 +1026,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               w.child.outputSet.contains(t) && w.child.outputSet.size == w.child.output.size &&
               partitionInput(w, t) && singleSourceInput(w.child) && w.partitionSpec
                 .forall(e => CdfNetChangeGrouping.lossless(e.dataType)) =>
-          val parts = w.partitionSpec
-          affected(w.child, parts :+ t).map { images =>
-            val changes = share(images)
-            val keys    = Project(changes.output.take(parts.size), changes)
-            val owners  = Project(changes.output.takeRight(1), changes)
-            val current = replay(w.child, Domain(parts, keys), old = false)
-            Union(Seq(owners, project(current, terms)))
-          }
+          winnerCandidates(w.child, w.partitionSpec, terms)
         // A semi or anti join can hide the old winner at the new cut.
         // Discover partitions with the membership predicate intact, then
         // take both signed images and the surviving raw candidates without it.
@@ -1650,7 +1651,17 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
             if (mapped.forall(functionOf(_, a.groupingExpressions))) affected(a.child, mapped.map(ownerTerm(a, _)))
             else
               winnerOwners(mapped) match {
-                case Some((_, owners)) => both(a.child, a.groupingExpressions, identity, owners)
+                case Some((_, owners)) =>
+                  val fields = owners.map(_.transformUp { case GetStructField(s: CreateNamedStruct, i, _) =>
+                    s.valExprs(i)
+                  })
+                  val groups = a.groupingExpressions
+                  if (
+                    refreshType == RefreshTypeCode.WindowPartition && groups.nonEmpty && singleSourceInput(a.child) &&
+                    (groups ++ fields)
+                      .forall(t => t.references.nonEmpty && safeProbe(t) && CdfNetChangeGrouping.lossless(t.dataType))
+                  ) winnerCandidates(a.child, groups, fields)
+                  else both(a.child, groups, identity, owners)
                 case None =>
                   val groups = a.groupingExpressions
                   both(a.child, groups, child => a.copy(child = stableAggregates(child, groups, mapped)))

@@ -986,6 +986,12 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_totals", query, "id NOT IN (1,2)")
     sql("UPDATE sw_items SET account=3 WHERE item='p1'")
     refresh("sw_totals", query, "id NOT IN (1,3)")
+    // Inserting a new winner does not retract the old parent in the source feed.
+    sql("INSERT INTO sw_items VALUES ('P1',4,7,5,0)")
+    refresh("sw_totals", query, "id NOT IN (3,4)")
+    // Moving the winner to a different group exposes losers in both partitions.
+    sql("UPDATE sw_items SET item='P5', account=6 WHERE item='P1'")
+    refresh("sw_totals", query, "id NOT IN (3,4,5,6)")
   }
 
   it("keeps a lookup shared when a different union arm selects only one owner of a composite key") {
