@@ -2,96 +2,228 @@ package org.openivm.spark.commands
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, Expression}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Project, SubqueryAlias}
+import org.apache.spark.sql.catalyst.expressions.aggregate.{Max, Min}
+import org.apache.spark.sql.catalyst.plans.{Inner, LeftOuter}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Distinct,
+  Filter,
+  Join,
+  LogicalPlan,
+  Project,
+  SubqueryAlias,
+  Union,
+  Window
+}
+import org.apache.spark.sql.functions.{col, count, lit}
 import org.apache.spark.sql.types.StringType
 import org.openivm.spark.common._
+import org.openivm.spark.compiler.SparkExpressionPrepass
 
 import java.util.concurrent.ConcurrentHashMap
 
-/** Direct STRING keys commute with a signed change only while both images stay in Catalyst. */
+/** STRING inputs must stay in Catalyst until the projection, key or extremum has been evaluated. */
 private[commands] object ExactTextCdf {
-  def applies(meta: MvMetadata, query: => LogicalPlan): Boolean = {
-    def text(e: Expression): Boolean = e match {
-      case a: Attribute           => a.dataType == StringType
-      case Alias(a: Attribute, _) => a.dataType == StringType
-      case _                      => false
-    }
-    def source(plan: LogicalPlan): Boolean = plan match {
-      case a: SubqueryAlias => source(a.child)
-      case f: Filter        => source(f.child)
-      case other            => WindowRefreshSources.identifier(other).nonEmpty
-    }
-    meta.sourceTables.size == 1 && !meta.queryHasJoin && (meta.refreshType match {
-      case RefreshTypeCode.SimpleProjection =>
-        query match {
-          case p: Project =>
-            source(p.child) && (p.projectList.exists(text) || p.child.exists {
-              case f: Filter => f.condition.references.exists(text)
-              case _         => false
-            })
-          case _ => false
-        }
-      case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute =>
-        query match {
-          case a: Aggregate => source(a.child) && a.groupingExpressions.exists(text)
-          case _            => false
-        }
-      case _ => false
-    }) && !EvaluationClock.dependsOn(query) && query.output.forall(a => CdfNetChangeGrouping.supports(a.dataType))
+  private def text(e: Expression): Boolean = e match {
+    case a: Attribute           => a.dataType == StringType
+    case Alias(a: Attribute, _) => a.dataType == StringType
+    case _                      => false
   }
 
-  // No durable decoder tag exists. A cold driver must prove an advanced cut from its two immutable
-  // snapshots. Remember only exact physical cuts, never trust a table name or a cursor by itself.
+  def applies(meta: MvMetadata, query: => LogicalPlan): Boolean = {
+    val multiple = meta.sourceTables.size > 1
+    if (!multiple && (meta.sourceTables.isEmpty || meta.queryHasJoin)) return false
+
+    // Local subscriptions can have pending positives under the legacy expression decoder.
+    val ordinarySingle = !multiple && !meta.properties.contains(DeltaSourcePolicy.Property)
+    def readsText(e: Expression): Boolean =
+      ordinarySingle && e.references.exists(text) && AppendOnlyProjection.rowLocal(e)
+    def extrema(e: Expression): Boolean = e.exists {
+      case m: Min => readsText(m.child)
+      case m: Max => readsText(m.child)
+      case _      => false
+    }
+    def source(plan: LogicalPlan): Boolean = plan match {
+      case a: SubqueryAlias                                             => source(a.child)
+      case f: Filter                                                    => source(f.child)
+      case Join(left, right, Inner | LeftOuter, Some(_), _) if multiple => source(left) && source(right)
+      case other => WindowRefreshSources.identifier(other).nonEmpty
+    }
+    def projection(plan: LogicalPlan): Boolean = plan match {
+      case p: Project =>
+        source(p.child) && (p.projectList.exists(e => text(e) || readsText(e)) || p.child.exists {
+          case f: Filter           => f.condition.references.exists(text)
+          case j: Join if multiple => j.condition.exists(_.references.exists(text))
+          case _                   => false
+        })
+      case u: Union if multiple && !u.byName && !u.allowMissingCol => u.children.forall(projection)
+      case _                                                       => false
+    }
+    val candidate = meta.refreshType match {
+      case RefreshTypeCode.SimpleProjection           => projection(query)
+      case RefreshTypeCode.GroupRecompute if multiple => false
+      case RefreshTypeCode.AggregateGroup | RefreshTypeCode.GroupRecompute =>
+        query match {
+          case Distinct(p: Project) if !multiple => projection(p)
+          case a: Aggregate =>
+            source(a.child) && a.groupingExpressions.nonEmpty &&
+            (a.groupingExpressions.exists(e => text(e) || readsText(e)) || a.aggregateExpressions.exists(extrema))
+          case _ => false
+        }
+      case _ => false
+    }
+    candidate && !EvaluationClock.dependsOn(query) &&
+    query.output.forall(a => CdfNetChangeGrouping.supports(a.dataType)) &&
+    (!multiple || query.find(node => !node.expressions.forall(AppendOnlyProjection.rowLocal)).isEmpty)
+  }
+
+  def window(meta: MvMetadata, query: => LogicalPlan): Boolean =
+    meta.refreshType == RefreshTypeCode.WindowPartition && meta.sourceTables.size == 1 && !meta.queryHasJoin &&
+      query.exists {
+        case w: Window => w.partitionSpec.exists(_.dataType == StringType)
+        case _         => false
+      } && !EvaluationClock.dependsOn(query)
+
+  // A quiet peer can affect every signed row. Its identity and version are part of the proof
+  // even if neither the active source's start nor the target version changed.
   private final case class Key(
       target: String,
       id: String,
       version: Long,
-      source: CdfCreateSnapshots.Source,
-      sql: String
+      sources: Seq[CdfCreateSnapshots.Source],
+      sql: String,
+      clock: Option[String] = None,
+      subscription: Option[String] = None
   )
   private val verified = ConcurrentHashMap.newKeySet[Key]()
 
+  private def record(key: Key): Unit = {
+    if (verified.size() >= 4096) verified.clear()
+    verified.add(key)
+    ()
+  }
+
+  // The same physical input versions can represent different retained bags or different clock ticks.
+  final class ClockedWindow(
+      meta: MvMetadata,
+      inputs: CdfCreateSnapshots.Captured,
+      clock: String,
+      subscription: Option[String] = None
+  ) {
+    private val key = Key(
+      meta.location,
+      meta.properties(MvMetadata.TargetDeltaTableIdKey),
+      meta.lastVersion,
+      inputs.sources,
+      meta.querySql,
+      Some(clock),
+      subscription.map(RewriteLineage.sha256Utf8)
+    )
+    def known: Boolean                = verified.contains(key)
+    def remember(version: Long): Unit = record(key.copy(version = version))
+  }
+
   final class Cut(meta: MvMetadata, captured: CdfCreateSnapshots.Captured) {
-    require(captured.sources.size == 1 && captured.sources.head.tracked, "Expected one tracked CDF source")
-    val source = captured.sources.head
+    private val inputs = captured.sources.map(s => s.name -> s).toMap
+    require(
+      inputs.nonEmpty && inputs.size == captured.sources.size && inputs.keySet == meta.sourceTables.toSet &&
+        captured.sources.forall(_.tracked),
+      "Incomplete CDF text input cut"
+    )
     private val targetId = meta.properties.getOrElse(
       MvMetadata.TargetDeltaTableIdKey,
       throw new IllegalStateException("Unverifiable CDF text target identity")
     )
-    private def key(targetVersion: Long, sourceVersion: Long): Key =
-      Key(
-        meta.location,
-        targetId,
-        targetVersion,
-        source.copy(version = sourceVersion),
-        meta.querySql
-      )
+    private def key(targetVersion: Long, cut: CdfCreateSnapshots.Captured): Key =
+      Key(meta.location, targetId, targetVersion, cut.sources, meta.querySql)
 
-    def remember(targetVersion: Long, sourceVersion: Long): Unit = {
-      if (verified.size() >= 4096) verified.clear()
-      verified.add(key(targetVersion, sourceVersion))
-      ()
+    def remember(targetVersion: Long): Unit = record(key(targetVersion, captured))
+
+    def source(batch: CdfChangeBatch): CdfCreateSnapshots.Source = {
+      require(
+        inputs.get(batch.baseTable).exists(_.version == batch.endVersionInclusive) &&
+          batch.startVersionExclusive >= 0L && batch.startVersionExclusive < batch.endVersionInclusive,
+        "CDF text feed differs from the collected cut"
+      )
+      inputs(batch.baseTable)
     }
 
-    def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, sourceVersion: Long): Unit = {
-      require(sourceVersion >= 0L && sourceVersion <= source.version, "Unverifiable CDF text cursor")
-      val prior = captured.atVersions(Map(source.name -> sourceVersion))
+    def verifyBatches(spark: SparkSession, query: LogicalPlan, view: String, batches: Seq[CdfChangeBatch]): Unit = {
+      val changed = batches.map(b => source(b).name -> b.startVersionExclusive).toMap
+      require(changed.size == batches.size, "Duplicate CDF text input range")
+      // A quiet input has no batch. Its collected end must still equal its effective starting cursor.
+      val quiet = captured.versions -- changed.keySet
+      if (quiet.nonEmpty) {
+        val saved   = meta.changeWatermarks
+        val offsets = CdfWatermarkCatalog.getAll(spark, view, quiet.keys.toSeq)
+        require(
+          quiet.forall { case (name, start) =>
+            saved.get(name).exists {
+              case ChangeWatermark.DeltaVersion(v) =>
+                v >= 0L && offsets.get(name).forall(_ >= 0L) && math.max(v, offsets.getOrElse(name, v)) == start
+              case _ => false
+            }
+          },
+          "CDF text input does not match the collected watermark"
+        )
+      }
+      verify(spark, query, meta.lastVersion, quiet ++ changed)
+    }
+
+    def verify(spark: SparkSession, query: LogicalPlan, targetVersion: Long, versions: Map[String, Long]): Unit = {
+      require(
+        versions.keySet == inputs.keySet && versions.forall { case (name, v) =>
+          v >= 0L && v <= inputs(name).version
+        },
+        "Unverifiable CDF text cursor"
+      )
+      val prior = captured.atVersions(versions)
       if (meta.properties.get(CdfCreateSnapshots.Property) == prior.properties.get(CdfCreateSnapshots.Property)) return
       require(
-        CdfCreateSnapshots
-          .trackedAtCreate(meta.properties, source.name, source.dataPath, source.tableId, sourceVersion),
+        prior.sources.forall(s =>
+          CdfCreateSnapshots.trackedAtCreate(meta.properties, s.name, s.dataPath, s.tableId, s.version)
+        ),
         "Unverifiable CDF text source identity"
       )
-      if (verified.contains(key(targetVersion, sourceVersion))) return
-      val expected = prior.initialRows(spark, query)
-      val rows     = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
-      val stored   = MvProjectionSource.project(rows, expected.schema, names = PublicOutputNames.of(meta.properties))
+      val proof = key(targetVersion, prior)
+      if (verified.contains(proof)) return
+      val rows = StatementClockProjection.previousRows(spark, meta.copy(lastVersion = targetVersion))
+      // A legacy retraction can shift a count between two still-present keys. Presence-only
+      // views recheck membership against the source and do not consume the backing count.
+      val (expected, stored) = query match {
+        case Distinct(input: Project)
+            if inputs.size == 1 && meta.refreshType == RefreshTypeCode.AggregateGroup &&
+              !meta.properties.get(DistinctPresence.Property).contains("true") =>
+          val keys = prior.initialRows(spark, input)
+          val counts = keys
+            .groupBy(keys.columns.toSeq.map(k => col(DistinctPresence.quote(k))): _*)
+            .agg(count(lit(1)).as(DistinctPresence.CountColumn))
+          counts -> MvProjectionSource.project(
+            rows,
+            query.schema,
+            Seq(DistinctPresence.CountColumn),
+            PublicOutputNames.of(meta.properties)
+          )
+        case a: Aggregate if inputs.size == 1 && meta.usesBackingDataTable && !a.groupingExpressions.exists(text) =>
+          // Public rows can hide a derived group key or its count. Replay CREATE's physical projection.
+          val sql = meta.properties.getOrElse(
+            SparkExpressionPrepass.RestoredInitialLoadProperty,
+            throw new IllegalArgumentException("Unverifiable historical CDF text cut: missing grouping state")
+          )
+          prior.initialRows(spark, spark.sql(sql).queryExecution.analyzed) -> rows
+        case _ =>
+          prior.initialRows(spark, query) -> MvProjectionSource.project(
+            rows,
+            query.schema,
+            names = PublicOutputNames.of(meta.properties)
+          )
+      }
       ClockedCdf.requireComplete(
         stored,
         expected,
         "Incompatible historical CDF text cut; recreate the materialized view"
       )
-      remember(targetVersion, sourceVersion)
+      record(proof)
     }
   }
 }

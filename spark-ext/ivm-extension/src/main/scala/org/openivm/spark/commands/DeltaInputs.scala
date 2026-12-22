@@ -424,6 +424,13 @@ private[commands] object DeltaInputs {
     inputs.get(0).path("skip_change_commits").isBoolean && !inputs.get(0).get("skip_change_commits").asBoolean()
   }
 
+  def advancedWindowCdf(encoded: String, sources: Set[String]): Boolean =
+    sources.nonEmpty && readCut(encoded).get("sources").elements().asScala.exists { node =>
+      sources(node.path("name").asText()) && node.path("change_feed_mode").asText() == "cdf" &&
+      !node.path("skip_change_commits").asBoolean(true) &&
+      node.path("version").asLong(-1L) != node.path("baseline_version").asLong(-1L)
+    }
+
   def definition(properties: Map[String, String]): String =
     readCut(properties(Property)).get("definition").asText()
 

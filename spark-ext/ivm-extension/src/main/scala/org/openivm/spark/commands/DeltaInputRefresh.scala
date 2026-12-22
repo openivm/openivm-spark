@@ -316,7 +316,16 @@ private[commands] object DeltaInputRefresh {
     val winner = LatestDistinctSnapshot.textSource(program.plan)
     // An older engine could advance an exact cursor without decoding a change row. Such a cut
     // is used only after the stored target matches the query at that cut, read byte-exactly.
-    val legacyExact = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
+    val legacyExact   = DeltaInputs.unmarkedExact(meta.properties(Property), winner)
+    val windowSources = pinned.sources.filter(program.plan.textWindow).map(_.name).toSet
+    def windowCut(inputs: CdfCreateSnapshots.Captured, clock: String, encoded: String) =
+      new ExactTextCdf.ClockedWindow(meta, inputs, clock, Some(encoded))
+    lazy val priorWindow =
+      windowCut(pinned.atVersions(positions), meta.properties(ClockedCdf.Property), meta.properties(Property))
+    val proveWindow = program.proofQuery.isEmpty &&
+      DeltaInputs.advancedWindowCdf(meta.properties(Property), windowSources) && !priorWindow.known
+    // Only a lenient baseline needs the retained seed files again. The window probe changes
+    // non-skipping CDF reads; its proof uses the verified logical bag for any skipping peer.
     def validate(encoded: String, provenExact: Boolean = false) =
       DeltaInputs.validateRecorded(
         spark,
@@ -330,10 +339,14 @@ private[commands] object DeltaInputRefresh {
         provenExact
       )
     lazy val committed = validate(meta.properties(Property), legacyExact)()
-    if (winner.nonEmpty || program.proofQuery.nonEmpty)
+    if (winner.nonEmpty || program.proofQuery.nonEmpty || windowSources.nonEmpty)
       require(committed.versions == positions, "Delta input cursor differs from the committed cut")
     program.proofQuery.foreach { original =>
       ClockedCdf.verifyBaseline(spark, original, previous, committed, snapshot, meta.lastVersion)
+    }
+    if (proveWindow) {
+      ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), previous, committed, snapshot, meta.lastVersion)
+      priorWindow.remember(meta.lastVersion)
     }
     lazy val proveExact: Unit =
       if (legacyExact && program.proofQuery.isEmpty) {
@@ -348,9 +361,10 @@ private[commands] object DeltaInputRefresh {
       ) {
         require(committed.versions == positions, "Delta input cursor differs from the committed cut")
         val cut = new ExactTextCdf.Cut(meta, pinned)
-        cut.verify(spark, query, meta.lastVersion, positions(cut.source.name))
+        cut.verify(spark, query, meta.lastVersion, positions)
         Some(cut)
       } else None
+    val exactOutput = exact.nonEmpty || windowSources.nonEmpty
     lazy val checkChild = LatestDistinctSnapshot.textOutput(program.plan) &&
       RefreshPolicyTransition.consumers(spark, meta, inventory).nonEmpty
     lazy val checkWinner: Option[CdfCreateSnapshots.Captured => Unit] =
@@ -397,10 +411,11 @@ private[commands] object DeltaInputRefresh {
       if (written) {
         // An older engine could prepare an exact cut past its seed without decoding a row.
         // Only its own transaction wrote the target, so the target must match that cut.
-        val preparedExact = DeltaInputs.unmarkedExact(encoded, winner)
-        val restored      = validate(encoded, preparedExact)()
-        exact.foreach(c => c.verify(spark, query, base, restored.versions(c.source.name)))
-        if (preparedExact && program.proofQuery.isEmpty) {
+        val preparedExact  = DeltaInputs.unmarkedExact(encoded, winner)
+        val preparedWindow = DeltaInputs.advancedWindowCdf(encoded, windowSources)
+        val restored       = validate(encoded, preparedExact)()
+        exact.foreach(c => c.verify(spark, query, base, restored.versions))
+        if ((preparedExact || preparedWindow) && program.proofQuery.isEmpty) {
           requireStrictReads()
           ClockedCdf.verifyBaseline(spark, DeltaInputs.expanded(query), preparedAt, restored, snapshot, base)
         }
@@ -423,7 +438,7 @@ private[commands] object DeltaInputRefresh {
           clock,
           if (reason == Reset) Repair else "incremental_executed",
           Some(reason)
-        ).copy(exactText = exact.nonEmpty)
+        ).copy(exactText = exactOutput)
       }
     } else {
       require(
@@ -463,7 +478,7 @@ private[commands] object DeltaInputRefresh {
             Nil,
             if (reason == Reset) Repair else "incremental_executed",
             Some(reason),
-            exactText = exact.nonEmpty
+            exactText = exactOutput
           )
         }
       }
@@ -582,7 +597,9 @@ private[commands] object DeltaInputRefresh {
           else "incremental_executed" -> Some(update.step)
         result(meta, cut.pinned, after.version, cut.encoded, clock, outcome, reason)
     }
-    exact.foreach(c => c.remember(completed.meta.lastVersion, c.source.version))
-    completed.copy(exactText = exact.nonEmpty)
+    exact.foreach(_.remember(completed.meta.lastVersion))
+    if (windowSources.nonEmpty)
+      windowCut(cut.pinned, clock, cut.encoded).remember(completed.meta.lastVersion)
+    completed.copy(exactText = exactOutput)
   }
 }

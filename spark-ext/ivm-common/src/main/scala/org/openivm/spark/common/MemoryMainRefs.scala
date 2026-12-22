@@ -41,10 +41,13 @@ object MemoryMainRefs {
     * callers that key their maps case-insensitively must fold it themselves.
     */
   def rewrite(sql: String)(replacement: String => String): String =
+    rewriteAt(sql)((short, _) => replacement(short))
+
+  private[common] def rewriteAt(sql: String)(replacement: (String, Int) => String): String =
     if (sql == null || sql.isEmpty) sql
     else
       Ref.replaceAllIn(
         sql,
-        m => java.util.regex.Matcher.quoteReplacement(Option(m.group(2)).fold(m.matched)(replacement))
+        m => java.util.regex.Matcher.quoteReplacement(Option(m.group(2)).fold(m.matched)(replacement(_, m.end)))
       )
 }

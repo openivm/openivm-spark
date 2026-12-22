@@ -92,6 +92,22 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       (baseline == digest(spark, input, ignoreBinaryStyle = true) && !FullSourceSnapshot.usesBinary(query))
     }
 
+  /** Recorded settings keys that this session does not reproduce. */
+  def driftedSettings(spark: SparkSession, properties: Map[String, String], query: => LogicalPlan): Set[String] =
+    SettingsKeys.filter(key => properties.get(key).exists(saved => !matchesSettings(spark, saved, query))).toSet
+
+  /** Whether rows can depend on the session time zone, as `CAST(ts AS DATE)` does. */
+  def readsSessionZone(query: LogicalPlan): Boolean =
+    query
+      .collectWithSubqueries { case node =>
+        node.expressions.exists(_.exists {
+          case cast: Cast                 => cast.needsTimeZone
+          case _: TimeZoneAwareExpression => true
+          case _                          => false
+        })
+      }
+      .contains(true)
+
   def baselineSettings(
       spark: SparkSession,
       refreshType: Int,

@@ -7164,7 +7164,8 @@ case class RefreshMaterializedViewCommand(
         else Map.empty[String, Int]
       val ordinaryCdfCut = propagation.mode == ChangeFeedMode.Cdf && !clocked && !initializingPolicy &&
         preparedSourceAdvance.isEmpty && executionSnapshotPinsByQualified.isEmpty
-      lazy val exactText = ordinaryCdfCut && !forcedFull && stateLag.isEmpty && ExactTextCdf.applies(meta, scopeQuery)
+      lazy val exactText = ordinaryCdfCut && !forcedFull && stateLag.isEmpty &&
+        (ExactTextCdf.applies(meta, scopeQuery) || ExactTextCdf.window(meta, scopeQuery))
       val requireCommittedCut = ordinaryCdfCut && meta.refreshPolicy == RefreshPolicy.IncrementalStrict &&
         (meta.refreshType == RefreshTypeCode.WindowPartition || joinedGroup || distinctUnion || nullableInputs.nonEmpty)
       // A later STRICT promotion keeps the current rows and source versions.
@@ -7261,7 +7262,9 @@ case class RefreshMaterializedViewCommand(
       val collectedCut = inputSnapshots.result()
       val inputCut     = if (collectInputs || exactText) collectedCut else Map.empty[String, Snapshot]
       val clockedCut   = if (collectClocked) collectedCut else Map.empty[String, Snapshot]
-      val joinedCut    = new JoinedCdfCut(spark, if (collectJoin) inputCut else Map.empty)
+      // Recompute the selected partitions at the same end version as their signed images.
+      val bindCurrent = collectJoin || (exactText && meta.refreshType == RefreshTypeCode.WindowPartition)
+      val joinedCut   = new JoinedCdfCut(spark, if (bindCurrent) inputCut else Map.empty)
       // Check the full cut: quiet aliases have no batch and locked inputs are filtered out before capture.
       if (clockedCut.size > 1) ClockedCdf.verifyCollectedAliases(clockedCut)
       if (collectJoin) {
@@ -7547,14 +7550,22 @@ case class RefreshMaterializedViewCommand(
 
       lazy val directTextCut = {
         val schemas = collectSourceSchemas(scopeQuery)._2
+        // Even a locked lookup may have a newer physical head after collection.
+        val held =
+          if (meta.sourceTables.size == 1) resolvedCdf
+          else {
+            require(inputCut.keySet == meta.sourceTables.toSet, "Incomplete CDF text input snapshots")
+            ClockedCdf.verifyCollectedAliases(inputCut)
+            Map.empty[String, CdfChangePropagation.ResolvedSource]
+          }
         val captured = CdfCreateSnapshots.capture(
           spark,
           meta.sourceTables,
           schemas,
           Nil,
           scopeQuery,
-          resolvedCdf,
-          inputCut -- resolvedCdf.keySet
+          held,
+          inputCut -- held.keySet
         )
         new ExactTextCdf.Cut(meta, captured)
       }
@@ -7562,8 +7573,8 @@ case class RefreshMaterializedViewCommand(
       // A quiet exit can record target maintenance before it repairs a cursor. Guard both writes up front.
       if (quietCdfRepair.nonEmpty) {
         requireStrictFileReads()
-        if (exactText)
-          directTextCut.verify(spark, scopeQuery, meta.lastVersion, quietCdfRepair(directTextCut.source.name))
+        if (exactText && cdfChangeBatches.isEmpty)
+          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, Nil)
       }
 
       // The receipt uses max(saved, secondary). A higher offset alone isn't proof
@@ -7959,21 +7970,17 @@ case class RefreshMaterializedViewCommand(
       )
       val textCut =
         if (
-          exactText && cdfChangeBatches.size == 1 && cdfChangeBatches.head.hasBaseline &&
+          exactText && cdfChangeBatches.nonEmpty && cdfChangeBatches.forall(_.hasBaseline) &&
           layoutBatches.isEmpty && wrapperResets.isEmpty
         ) {
-          directTextCut.verify(spark, scopeQuery, meta.lastVersion, cdfChangeBatches.head.startVersionExclusive)
+          directTextCut.verifyBatches(spark, scopeQuery, viewNameStr, cdfChangeBatches)
           if (cdfRebaselineReasons.isEmpty) Some(directTextCut) else None
         } else None
       def exactChanges(batch: CdfChangeBatch): Option[DataFrame] = textCut.map { cut =>
-        require(
-          cut.source.name == batch.baseTable && cut.source.version == batch.endVersionInclusive,
-          "CDF text feed differs from the collected cut"
-        )
-        ClockedCdf.readChanges(spark, cut.source, batch, resolvedCdf, byteExact = true, includeTimestamp = true)
+        ClockedCdf.readChanges(spark, cut.source(batch), batch, resolvedCdf, byteExact = true, includeTimestamp = true)
       }
       def rememberText(version: Long): Unit =
-        textCut.foreach(c => c.remember(version, c.source.version))
+        textCut.foreach(_.remember(version))
       val canConsumeCdfWithoutWrite =
         !initializingPolicy && !forcedFull && stateLag.isEmpty && layoutBatches.isEmpty && wrapperResets.isEmpty &&
           meta.refreshType != RefreshTypeCode.FullRefresh && !clocked &&
@@ -8066,11 +8073,13 @@ case class RefreshMaterializedViewCommand(
       var policyLayoutChanged      = false
       var policyBaselineProperties = Map.empty[String, String]
       var refreshProperties        = meta.properties
+      var settledSettingsDrift     = Option.empty[Set[String]]
       var identityResetSources     = Set.empty[String]
       var fullSourceSnapshot       = Option.empty[FullSourceSnapshot.Snapshot]
       var calendarRefreshWitness   = Option.empty[(AppendOnlyProjection.DateSnapshot, Long, String)]
       var statementClock           = Option.empty[StatementClockProjection.Proof]
       var rewrittenClock           = Option.empty[String]
+      var clockedTextWindow        = Option.empty[ExactTextCdf.ClockedWindow]
       var calendarSet              = Option.empty[RollingSetAppend.Plan]
       var runningWindowStateUpdate = Option.empty[RunningWindowStateCache.Update]
       var groupedWindowStateUpdate = Option.empty[GroupedWindowStatePlan.Refresh]
@@ -8083,9 +8092,11 @@ case class RefreshMaterializedViewCommand(
         val staleSettings = WindowPartitionKeys.SettingsKeys.filter { key =>
           if (capturedSettings.nonEmpty) !capturedSettings.contains(key)
           else
-            refreshProperties
-              .get(key)
-              .exists(saved => !WindowPartitionKeys.matchesSettings(spark, saved, originalAnalyzed))
+            settledSettingsDrift.fold(
+              refreshProperties
+                .get(key)
+                .exists(saved => !WindowPartitionKeys.matchesSettings(spark, saved, originalAnalyzed))
+            )(_.contains(key))
         }
         val invalidateSettings = staleSettings.exists(refreshProperties.contains)
         val cleanupMeta        = meta.copy(properties = refreshProperties -- staleSettings)
@@ -8167,6 +8178,7 @@ case class RefreshMaterializedViewCommand(
           suppressNonCascadeTrigger = preparedSourceAdvance.nonEmpty
         )
         rememberText(dataVersion)
+        clockedTextWindow.foreach(_.remember(dataVersion))
         repairQuietCursors()
         preparedSourceAdvance.foreach(_.markCommitted())
       }
@@ -9454,6 +9466,7 @@ case class RefreshMaterializedViewCommand(
             return Seq.empty
           case Some(update: ClockedCdf.Update) =>
             rewrittenClock = update.uniformClock
+            clockedTextWindow = update.textWindow
             return applyBoundedCdf(cdfChangeBatches, update.step, clockedProgram.get.state)(update.write())
           case Some(ClockedCdf.RangeUpdate(pinned, update)) =>
             return publishRanges(pinned, update, clockedProgram.get.state)
@@ -9516,20 +9529,31 @@ case class RefreshMaterializedViewCommand(
         }
         if (pending.nonEmpty) return publishRanges(pinned, pending.get, Map.empty)
       }
+      // Retained rows of CAST(ts AS DATE) use the recorded session time zone. Rather than merge them
+      // with rows evaluated in another zone, a permissive policy recomputes the view and records the
+      // new baseline. STRICT refuses below.
+      lazy val settingsDrift = WindowPartitionKeys.driftedSettings(spark, meta.properties, scopeQuery)
+      lazy val sqlSettingsChanged =
+        meta.refreshPolicy != RefreshPolicy.IncrementalStrict && !clocked && preparedSourceAdvance.isEmpty &&
+          settingsDrift.nonEmpty && WindowPartitionKeys.readsSessionZone(scopeQuery)
       if (
         forcedFull || initializingPolicy || meta.refreshType == RefreshTypeCode.FullRefresh ||
-        stateLag.nonEmpty || staticSettingsChanged || (checkedUnionAppends.isEmpty && replaceBatch)
+        stateLag.nonEmpty || staticSettingsChanged || sqlSettingsChanged ||
+        (checkedUnionAppends.isEmpty && replaceBatch)
       ) {
         val reason =
           if (forcedFull) "policy_full"
           else if (initializingPolicy) "policy_initialization"
           else if (stateLag.nonEmpty) "state_lag"
           else if (staticSettingsChanged) "static_settings_changed"
+          else if (sqlSettingsChanged) "sql_settings_changed"
           else if (meta.refreshType == RefreshTypeCode.FullRefresh) "persisted_full_refresh"
           else if (cdfRebaselineReasons.nonEmpty) "cdf_rebaseline"
           else "replacement_or_unavailable_classifier"
         return executeFull(reason)
       }
+      // Decide before any write. An input replaced after the write must not be analyzed again.
+      settledSettingsDrift = Some(settingsDrift)
 
       // Direct writers bypass the scoped planner. An append cannot repair
       // retained rows produced under different SQL settings before promotion.
@@ -9837,7 +9861,8 @@ case class RefreshMaterializedViewCommand(
           changedInputs.get(source),
           cdfBatchVerdicts.get(source),
           bindSnapshotFiles,
-          projectionInputs.get(source)
+          projectionInputs.get(source),
+          changedInputs.get(source).flatMap(exactChanges)
         )
         if (fact.filesBound) profile.appendStep("pinned_snapshot_files", "", 0L)
         fact
@@ -10233,7 +10258,8 @@ case class RefreshMaterializedViewCommand(
                               freshSchemas(source),
                               Seq(batch),
                               feedInput(source),
-                              joinedCut.snapshots.get(source)
+                              joinedCut.snapshots.get(source),
+                              exactChanges(batch)
                             )
                           case _ => propagation.registerSourceDeltaView(spark, source, freshSchemas(source), Seq(batch))
                         }
@@ -10889,7 +10915,7 @@ case class RefreshMaterializedViewCommand(
                           .publicSnapshot(spark, upstream, spark.table(source).schema, names, version)
                       })
                       .map { snapshot =>
-                        val prefix   = if (collectJoin) "openivm_source_before" else "openivm_source_snapshot"
+                        val prefix   = if (bindCurrent) "openivm_source_before" else "openivm_source_snapshot"
                         val tempName = s"${prefix}_${source.split("\\.").last}"
                         snapshot.createOrReplaceTempView(tempName)
                         sourceSnapshotTempViews += tempName
@@ -12919,7 +12945,12 @@ case class RefreshMaterializedViewCommand(
                     case (source, batches)
                         if !cdfBatchVerdicts.get(source).contains(BatchVerdict.Noop) &&
                           (cdfBatchVerdicts.get(source).contains(BatchVerdict.InsertOnly) ||
-                            cdfSourceBatchesHaveNetChanges(spark, batches, joinedCut.snapshots)) =>
+                            cdfSourceBatchesHaveNetChanges(
+                              spark,
+                              batches,
+                              joinedCut.snapshots,
+                              byteExactText = textCut.nonEmpty
+                            )) =>
                       source
                   }
                 }
