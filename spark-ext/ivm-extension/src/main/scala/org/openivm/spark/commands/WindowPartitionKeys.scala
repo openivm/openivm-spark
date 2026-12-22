@@ -1246,10 +1246,23 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
           else fallback
         case _: SubqueryAlias | _: Distinct | _: Sort if window || trace => lookupOwners(node.children.head, d, terms)
         case f: Filter if window || (trace && safeProbe(f.condition))    => lookupOwners(f.child, d, terms)
+        // A window preserves every input row. When neither the probe
+        // nor the owner reads the window output, the filtered input itself
+        // supplies exactly the same witnesses, including losing rows.
+        case w: Window
+            if refreshType == RefreshTypeCode.WindowPartition &&
+              probes.forall(_.references.subsetOf(w.child.outputSet)) && sourceRows(w.child, probes) =>
+          project(replay(w.child, d, old = false, allowPeers = true), terms)
         case w: Window
             if terms.forall(partitionLocal(w, _, expandProject = true)) &&
               (d.terms ++ terms).forall(_.references.subsetOf(w.child.outputSet)) =>
           lookupOwners(w.child, d.copy(beforeRank = true), terms)
+        // A LEFT JOIN can multiply witnesses but cannot remove a key
+        // projected only from its preserved input. Replay retains the join.
+        case j: Join
+            if refreshType == RefreshTypeCode.WindowPartition && j.joinType == LeftOuter &&
+              j.left.exists(_.isInstanceOf[Window]) && probes.forall(_.references.subsetOf(j.left.outputSet)) =>
+          lookupOwners(j.left, d, terms)
         case j: Join
             if trace && !window && j.joinType == Inner &&
               terms.forall(_.references.subsetOf(j.left.outputSet)) &&

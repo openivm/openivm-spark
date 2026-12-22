@@ -102,6 +102,37 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     }
   }
 
+  it("finds historical status keys through the preserved side of ranked lookups") {
+    sql("CREATE TABLE sw_events(sensor INT,host INT,ts INT,kind STRING,active BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sw_sensors(sensor INT,label STRING,live BOOLEAN) USING DELTA")
+    sql("CREATE TABLE sw_hosts(host INT,since INT,location STRING) USING DELTA")
+    sql("INSERT INTO sw_events SELECT CAST(id AS INT),CAST(id AS INT),1,'blue',true FROM range(30)")
+    sql("INSERT INTO sw_events VALUES (1,9,2,'blue',true),(1,9,3,'red',false),(2,9,4,'red',true)")
+    sql("INSERT INTO sw_sensors VALUES (1,'one',true),(2,'two',false)")
+    sql("INSERT INTO sw_hosts VALUES (9,2,'east')")
+    val query = """WITH observed AS (
+      |  SELECT sensor, host, ts, kind,
+      |    sha2(to_json(named_struct('sensor',sensor,'kind',kind)),256) AS status_id,
+      |    min(ts) OVER(PARTITION BY sensor) AS first_time
+      |  FROM sw_events WHERE active
+      |), ranked AS (
+      |  SELECT *,row_number() OVER(PARTITION BY status_id ORDER BY ts DESC) AS position,
+      |    count(*) OVER(PARTITION BY status_id) AS copies
+      |  FROM observed
+      |)
+      |SELECT r.status_id,r.sensor,r.host,r.first_time,r.ts,r.copies,d.label,h.location
+      |FROM ranked r
+      |LEFT JOIN sw_sensors d ON r.sensor=d.sensor AND d.live
+      |LEFT JOIN sw_hosts h ON r.host=h.host AND r.ts>=h.since
+      |WHERE r.position=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_status $strict AS $query")
+    sql("UPDATE sw_hosts SET since=3,location='west' WHERE host=9")
+    refresh("sw_status", query, "sensor NOT IN (1,2)", limit = 6)
+    sql("DELETE FROM sw_events WHERE sensor=1 AND ts=2")
+    sql("UPDATE sw_sensors SET live=true WHERE sensor=2")
+    refresh("sw_status", query, "sensor NOT IN (1,2)", limit = 6)
+  }
+
   it("uses the source partition and literal branch when a window count in a DISTINCT key changes") {
     Seq("a", "b").foreach { t =>
       sql(s"CREATE TABLE sw_bill_$t USING DELTA AS SELECT id customer, 4 units FROM range(80)")
