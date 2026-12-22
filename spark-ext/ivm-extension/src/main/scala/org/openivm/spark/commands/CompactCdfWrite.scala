@@ -102,7 +102,7 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
 
   // The byte-exact reader exposes the physical CDF scans instead of a DeltaCDFRelation.
   // A remove index counts an unknown file size as zero, which is not a bound.
-  private def lookupFeedBytes(leaf: LogicalPlan): Option[Long] = leaf match {
+  private def physicalFeedBytes(leaf: LogicalPlan): Option[Long] = leaf match {
     case r: LogicalRelation if !r.isStreaming =>
       r.relation match {
         case files: HadoopFsRelation =>
@@ -128,13 +128,13 @@ private[commands] object CompactCdfWrite extends PredicateHelper {
         case j: Join if keyProbe && j.joinType == LeftSemi =>
           j.expressions.exists(e => !e.deterministic || SubqueryExpression.hasSubquery(e))
         // CDCReader unions an empty schema anchor with its file scans.
-        case r: LogicalRDD if keyProbe => r.isStreaming || r.rdd.getNumPartitions != 0
+        case r: LogicalRDD => r.isStreaming || r.rdd.getNumPartitions != 0
         case n @ (_: Project | _: Filter | _: SubqueryAlias | _: Union | _: LogicalRelation) => !bounded(n)
         case _                                                                               => true
       }
     ) return None
     def measuredFeed(leaf: LogicalPlan): Option[Long] =
-      feedBytes(leaf).orElse(if (keyProbe) lookupFeedBytes(leaf) else None)
+      feedBytes(leaf).orElse(physicalFeedBytes(leaf))
     val leaves = input.collectLeaves().filterNot(_.isInstanceOf[LogicalRDD])
     if (!membership && !leaves.exists(measuredFeed(_).isDefined)) return None
     val bytes = leaves.foldLeft(BigInt(0)) { (sum, leaf) =>
