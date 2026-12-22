@@ -532,6 +532,30 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     refresh("sw_device_count", count, "id=3")
   }
 
+  it("keeps the sort and filter columns of a nested rank that supplies group membership") {
+    sql("CREATE TABLE sw_readers(id INT, room INT, ts INT) USING DELTA")
+    sql("CREATE TABLE sw_history(meter INT, room INT, seq INT, active INT, note STRING) USING DELTA")
+    sql("INSERT INTO sw_readers VALUES (1,1,1),(2,2,1)")
+    sql("INSERT INTO sw_history VALUES (7,2,1,1,'old'),(7,1,2,1,'new'),(8,1,1,0,'hidden'),(9,2,1,1,'other')")
+    val query = """WITH history AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY meter ORDER BY seq DESC) pos FROM sw_history
+      |), members AS (
+      | SELECT meter,COALESCE(room,-1) AS room,seq FROM history WHERE pos=1 AND active=1
+      |), chosen AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY meter,room ORDER BY seq DESC) best FROM members
+      |), totals AS (
+      | SELECT room,COUNT(*) AS n FROM chosen WHERE best=1 GROUP BY room
+      |), readers AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) rn FROM sw_readers
+      |)
+      |SELECT r.id,r.ts,t.n FROM readers r LEFT JOIN totals t ON r.room=t.room WHERE r.rn=1""".stripMargin
+    sql(s"CREATE MATERIALIZED VIEW sw_reader_count $strict AS $query")
+    sql("INSERT INTO sw_readers VALUES (1,1,2)")
+    refresh("sw_reader_count", query, "id=2")
+    val steps = RefreshProfileCatalog.scanAll(spark).filter(_.viewName.endsWith("sw_reader_count"))
+    steps.exists(_.stepName == "window_member_columns_pruned") shouldBe true
+  }
+
   it("uses rank membership only when an exclusion joins partitions without looking at the winners") {
     sql("CREATE TABLE sw_versions(id INT,rev INT) USING DELTA")
     sql("CREATE TABLE sw_installed(id INT,rev INT) USING DELTA")
