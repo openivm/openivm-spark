@@ -16,6 +16,24 @@ class LegacyInterceptWitnessSpec extends IvmParitySpecBase("legacy-intercept-wit
     FeatureGate.GcEnabledKey             -> "false"
   )
 
+  it("ignores bare t: text from an older Delta catalog without losing or replaying inserts") {
+    val source = "default.liw_legacy_cut"
+    val mv     = "liw_legacy_cut_mv"
+    val id     = spark.sessionState.sqlParser.parseTableIdentifier(mv)
+    val query  = s"SELECT id FROM $source"
+    sql(s"CREATE TABLE $source (id INT) USING DELTA")
+    sql(s"CREATE MATERIALIZED VIEW $mv AS $query")
+    val saved = MvCatalog.lookup(spark, id).get.properties
+    MvCatalog.updateProperties(spark, id, saved.updated(s"_ivm_watermark:$source", "t:4102444800000"))
+    sql(s"INSERT INTO $source VALUES (2), (2)")
+    refreshMv(mv)
+    assertMvCorrect(mv, query)
+    val version = mvDataVersion(mv)
+    refreshMv(mv)
+    mvDataVersion(mv) shouldBe version
+    assertMvCorrect(mv, query)
+  }
+
   it("bootstraps an existing view without changing its incremental refresh path") {
     val source = "legacy_witness_src"
     val mv     = "legacy_witness_mv"
