@@ -416,6 +416,36 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     rejectWithoutProgress("sw_by_seller").getMessage should include("ROW_NUMBER")
   }
 
+  it("counts ranked partitions independently of tied payloads but refuses a sum of the winners") {
+    sql("CREATE TABLE sw_devices_by_room(id INT, room INT, ts INT) USING DELTA")
+    sql("CREATE TABLE sw_readings_by_room(meter INT, room INT, seq INT, amount INT) USING DELTA")
+    sql("CREATE TABLE sw_spare_meters(meter INT, room INT, amount INT) USING DELTA")
+    sql("INSERT INTO sw_devices_by_room VALUES (1,1,1),(2,1,1),(3,2,1)")
+    sql("INSERT INTO sw_readings_by_room VALUES (7,1,1,10),(7,1,1,20),(8,1,1,30),(9,2,1,40)")
+    sql("INSERT INTO sw_spare_meters VALUES (8,1,5),(10,1,15)")
+    def query(measure: String) = s"""WITH readings AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY meter,room ORDER BY seq DESC) pos FROM sw_readings_by_room
+      |), combined AS (
+      | SELECT meter,room,amount FROM readings WHERE pos=1 UNION DISTINCT SELECT * FROM sw_spare_meters
+      |), chosen AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY meter,room ORDER BY amount DESC) best FROM combined
+      |), totals AS (
+      | SELECT room,$measure AS n FROM chosen WHERE best=1 GROUP BY room
+      |), devices AS (
+      | SELECT *,ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) rn FROM sw_devices_by_room
+      |)
+      |SELECT d.id,d.ts,t.n FROM devices d LEFT JOIN totals t ON d.room=t.room WHERE d.rn=1""".stripMargin
+    val count = query("COUNT(*)")
+    val sum   = query("SUM(amount)")
+    sql(s"CREATE MATERIALIZED VIEW sw_device_count $strict AS $count")
+    sql(s"CREATE MATERIALIZED VIEW sw_device_amount $strict AS $sum")
+    sql("INSERT INTO sw_devices_by_room VALUES (1,1,2)")
+    refresh("sw_device_count", count, "id<>1")
+    rejectWithoutProgress("sw_device_amount").getMessage should include("ROW_NUMBER")
+    sql("DELETE FROM sw_readings_by_room WHERE meter=7")
+    refresh("sw_device_count", count, "id=3")
+  }
+
   it("checks ties only in admitted partitions of a shared lookup") {
     sql("CREATE TABLE sw_jobs(k INT, ref STRING, rev INT) USING DELTA")
     sql("CREATE TABLE sw_sellers(ref STRING, price INT, seller INT) USING DELTA")

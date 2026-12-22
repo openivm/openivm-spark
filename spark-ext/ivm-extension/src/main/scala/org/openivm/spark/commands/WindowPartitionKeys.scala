@@ -321,6 +321,10 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
     private val sources      = new java.util.IdentityHashMap[LogicalPlan, String]()
     private val bound =
       cut.bind(spark, query, (leaf, s) => sources.put(leaf, s.name), pinSmallInputs = true).transformUp {
+        case a: Aggregate
+            if refreshType == RefreshTypeCode.WindowPartition && a.groupingExpressions.nonEmpty && a.child
+              .exists(_.isInstanceOf[Window]) =>
+          partitionSet(a).getOrElse(a)
         case j @ Join(_, r, LeftAnti | LeftSemi, Some(on), _)
             if refreshType == RefreshTypeCode.WindowPartition && rowLocalPrefix(r) =>
           val membership =
@@ -339,6 +343,86 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
               !l.exists(_.isInstanceOf[Window]) && !changedInput(l) =>
           Project(j.output, j.copy(left = r, right = l, joinType = Cross, condition = None))
       }
+    // A group reading only the partition columns gets exactly one row
+    // per complete partition after ROW_NUMBER = 1. Its choice of peer,
+    // the peer's payload and the ordering do not enter the group.
+    private def partitionSet(a: Aggregate): Option[LogicalPlan] = {
+      // Spark can pass the same rank attribute through a projection twice.
+      // Refuse conflicting definitions, including aliases to computed terms.
+      def rename(p: Project, cols: Seq[Attribute]): Option[Seq[Attribute]] = {
+        val fields = cols.flatMap { c =>
+          val defs = p.projectList.filter(_.exprId == c.exprId)
+          if (defs.nonEmpty && defs.tail.forall(_.semanticEquals(defs.head))) WindowRankOne.atWindow(c, List(p))
+          else None
+        }
+        if (fields.size == cols.size) Some(fields) else None
+      }
+      def first(n: LogicalPlan, columns: Seq[Attribute], winner: Option[Attribute]): Option[LogicalPlan] = n match {
+        case _ if sources.containsKey(n) || !stableInput(n) => None
+        case s: SubqueryAlias                               => first(s.child, columns, winner)
+        case p: Project =>
+          rename(p, columns ++ winner.toSeq).flatMap { names =>
+            first(p.child, names.take(columns.size), names.drop(columns.size).headOption).map { r =>
+              Project(
+                r.output.zip(columns).map { case (f, c) =>
+                  Alias(f, c.name)(exprId = c.exprId, qualifier = c.qualifier)
+                },
+                r
+              )
+            }
+          }
+        case f: Filter if winner.isEmpty =>
+          WindowRankOne.oneRankAttribute(f.condition).flatMap(r => first(f.child, columns, Some(r)))
+        case w: Window
+            if winner.nonEmpty && w.windowExpressions.size == 1 &&
+              w.partitionSpec.nonEmpty && w.partitionSpec.forall(_.isInstanceOf[Attribute]) && w.orderSpec
+                .forall(o => safeProbe(o.child)) =>
+          val keys = w.partitionSpec.map(_.asInstanceOf[Attribute]).distinct
+          val number = w.windowExpressions.head match {
+            case a @ Alias(WindowExpression(_: RowNumber, _), _) => winner.exists(_.semanticEquals(a.toAttribute))
+            case _                                               => false
+          }
+          if (
+            number &&
+            columns.forall(t => keys.exists(_.semanticEquals(t))) && keys
+              .forall(t => CdfNetChangeGrouping.lossless(t.dataType))
+          ) {
+            Some(Project(columns, Distinct(members(w.child, keys))))
+          } else None
+        case _ => None
+      }
+      // Only membership matters below the final DISTINCT. Omit a lower
+      // deduplication if its output is used solely through its own keys.
+      def members(n: LogicalPlan, cols: Seq[Attribute]): LogicalPlan = {
+        def hold = Project(cols, n)
+        if (sources.containsKey(n) || !stableInput(n)) hold
+        else
+          n match {
+            case p: Project =>
+              rename(p, cols)
+                .map { keys =>
+                  val bindings = cols.map(c => p.projectList.find(_.exprId == c.exprId).get)
+                  Project(bindings, members(p.child, keys.distinct))
+                }
+                .getOrElse(hold)
+            case s: SubqueryAlias => members(s.child, cols)
+            case Distinct(child)  => members(child, cols)
+            case u: Union if !u.byName && !u.allowMissingCol && u.outputSet.size == u.output.size =>
+              val ix = cols.map(c => u.output.indexWhere(_.exprId == c.exprId))
+              if (ix.contains(-1)) hold else u.withNewChildren(u.children.map(c => members(c, ix.map(c.output))))
+            case f: Filter => first(f, cols, None).getOrElse(hold)
+            case Join(l, r, LeftOuter, Some(on), _)
+                if cols.forall(l.outputSet.contains) && directLookup(r) && safeProbe(on) && (!changedInput(
+                  r
+                ) || changedInput(l)) =>
+              members(l, cols)
+            case _ => hold
+          }
+      }
+      val observed = a.references.toSeq
+      if (observed.isEmpty) None else first(a.child, observed, None).map(g => a.copy(child = g))
+    }
+
     // An existence test needs only the right-hand join columns. A LEFT
     // JOIN on that side can multiply matching rows, but never remove them.
     private def membershipPrefix(node: LogicalPlan, needed: AttributeSet): Option[LogicalPlan] = {
