@@ -450,6 +450,9 @@ class StrictWindowCdfSpec extends IvmParitySpecBase("strict-window") with CdfMod
     rejectWithoutProgress("sw_device_amount").getMessage should include("ROW_NUMBER")
     sql("DELETE FROM sw_readings_by_room WHERE meter=7")
     refresh("sw_device_count", count, "id=3")
+    // A copy in the other branch and two equal new rows add just one meter.
+    sql("INSERT INTO sw_spare_meters VALUES (8,1,30),(11,1,17),(11,1,17)")
+    refresh("sw_device_count", count, "id=3")
   }
 
   it("checks ties only in admitted partitions of a shared lookup") {

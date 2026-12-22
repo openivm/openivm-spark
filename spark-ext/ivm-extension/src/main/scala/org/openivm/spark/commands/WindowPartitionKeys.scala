@@ -420,6 +420,16 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
     }
 
+    // Native DISTINCT over UNION is also emitted as GROUP BY all
+    // columns. Only a set of keys is observed by the two probes below.
+    private def deduplication(a: Aggregate): Boolean =
+      a.groupingExpressions.nonEmpty && a.groupingExpressions.forall(_.isInstanceOf[Attribute]) &&
+        a.aggregateExpressions.forall {
+          case c: Attribute =>
+            a.groupingExpressions.exists(_.semanticEquals(c)) && CdfNetChangeGrouping.lossless(c.dataType)
+          case _ => false
+        }
+
     // A group reading only the partition columns gets exactly one row
     // per complete partition after ROW_NUMBER = 1. Its choice of peer,
     // the peer's payload and the ordering do not enter the group.
@@ -444,8 +454,9 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
                   Project(bindings, members(p.child, keys.distinct))
                 }
                 .getOrElse(hold)
-            case s: SubqueryAlias => members(s.child, cols)
-            case Distinct(child)  => members(child, cols)
+            case s: SubqueryAlias                 => members(s.child, cols)
+            case Distinct(child)                  => members(child, cols)
+            case a: Aggregate if deduplication(a) => members(a.child, cols)
             case u: Union if !u.byName && !u.allowMissingCol && u.outputSet.size == u.output.size =>
               val ix = cols.map(c => u.output.indexWhere(_.exprId == c.exprId))
               if (ix.contains(-1)) hold else u.withNewChildren(u.children.map(c => members(c, ix.map(c.output))))
@@ -1122,6 +1133,7 @@ private[commands] object WindowPartitionKeys extends PredicateHelper {
       }
       node match {
         case p: Project                                       => select(p.child, p.projectList)
+        case a: Aggregate if lookups && deduplication(a)      => below(a.child, needed)
         case a: Aggregate if !lookups && sourceKey(a, needed) => select(a.child, a.aggregateExpressions)
         case g: Generate if !lookups && g.generator.isInstanceOf[Explode] =>
           val fromChild = needed.intersect(g.child.outputSet) ++ g.generator.references
