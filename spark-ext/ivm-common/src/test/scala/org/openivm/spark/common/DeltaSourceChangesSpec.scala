@@ -3,7 +3,7 @@ package org.openivm.spark.common
 import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.delta.{DeltaLog, DeltaOperations}
-import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, Metadata, Protocol, RemoveFile}
+import org.apache.spark.sql.delta.actions.{AddCDCFile, AddFile, CommitInfo, Metadata, Protocol, RemoveFile}
 import org.apache.spark.sql.types.{LongType, StringType, TimestampType}
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funspec.AnyFunSpec
@@ -259,6 +259,81 @@ class DeltaSourceChangesSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       rows.schema("_change_type").dataType shouldBe StringType
       rows.schema("_commit_version").dataType shouldBe LongType
       rows.schema("_commit_timestamp").dataType shouldBe TimestampType
+    }
+
+    it("distinguishes a partitioned reload from partial and tagged dynamic writes in both feeds") {
+      val table = create("reload", cdf = true, partitioned = true)
+      spark.sql(s"INSERT INTO $table VALUES (1,'old'),(2,'kept')")
+      val writer = spark.newSession()
+      writer.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+      writer.sql(s"INSERT OVERWRITE TABLE $table VALUES (1,'partial')")
+      writer.sql(s"INSERT OVERWRITE TABLE $table VALUES (1,'new'),(2,'new')")
+      val info = log(table).getChanges(3L, failOnDataLoss = true).next()._2.collectFirst { case c: CommitInfo => c }.get
+      val tagged = info.operationParameters.get("isDynamicPartitionOverwrite").contains("true")
+      tagged shouldBe (io.delta.VERSION == "4.2.0")
+      spark.sql(s"INSERT INTO $table VALUES (3,'tail'),(3,'tail')")
+      spark.sql(s"INSERT OVERWRITE TABLE $table SELECT 1, 'empty' WHERE false")
+      spark.sql(s"INSERT INTO $table VALUES (4,'staged')")
+      Seq("log", "cdf").foreach { mode =>
+        val partial = plan(table, 1, 2, mode, skip = true)
+        partial.skipped shouldBe Vector(2L -> 2L)
+        partial.overwrites shouldBe empty
+        assertChanges(plan(table, 1, 2, mode), "(1,'old','delete',2L),(1,'partial','insert',2L)")
+        val exact = plan(table, 2, 4, mode)
+        val tail  = "(3,'tail','insert',4L),(3,'tail','insert',4L)"
+        if (tagged) {
+          exact.overwrites shouldBe empty
+          val removed = "(1,'partial','delete',3L),(2,'kept','delete',3L)"
+          assertChanges(exact, s"$removed,(1,'new','insert',3L),(2,'new','insert',3L),$tail")
+          val skipped = plan(table, 2, 4, mode, skip = true)
+          skipped.skipped shouldBe Vector(3L -> 3L)
+          skipped.overwrites shouldBe empty
+          assertChanges(skipped, tail)
+        } else {
+          exact.overwrites.map(_.version) shouldBe Vector(3L)
+          assertChanges(exact, tail)
+          intercept[IllegalArgumentException](plan(table, 2, 4, mode, skip = true)).getMessage should include(
+            "Ambiguous partitioned Delta overwrite"
+          )
+        }
+        val staged = plan(table, 4, 6, mode, skip = true)
+        staged.overwrites.map(_.version) shouldBe Vector(5L)
+        assertChanges(staged, "(4,'staged','insert',6L)")
+      }
+    }
+
+    it("requires evidence from the committing writer for a skipping partitioned reload") {
+      val table = create("reload_writer", partitioned = true)
+      spark.sql(s"INSERT INTO $table VALUES (1,'old')")
+      val source = log(table)
+      def replace(engine: String, scope: String = ""): Long = {
+        val snapshot = source.update()
+        val version  = snapshot.version + 1L
+        val old      = snapshot.allFiles.collect().map(_.remove.json)
+        val files    = source.startTransaction(None, None).writeFiles(spark.sql(s"SELECT 1 AS id, '$version' AS v"))
+        val params   = s"""{"mode":"Overwrite","partitionBy":"[]"$scope}"""
+        val info     = s"""{"commitInfo":{"operation":"WRITE","operationParameters":$params$engine}}"""
+        val path     = new Path(source.logPath, f"$version%020d.json")
+        val actions  = Iterator(info) ++ old.iterator ++ files.iterator.map(_.json)
+        source.store.write(path, actions, false, source.newDeltaHadoopConf())
+        version
+      }
+      def writer(v: String): String = s""", "engineInfo":"Apache-Spark/4.1.0 Delta-Lake/$v""""
+      Seq("", writer("3.2.0"), writer("4.1.0"), writer("4.2.0-vendor"), writer("4.2.1")).foreach { engine =>
+        val v = replace(engine)
+        intercept[IllegalArgumentException](plan(table, v - 1, v, skip = true)).getMessage should include(
+          "Ambiguous partitioned Delta overwrite"
+        )
+        plan(table, v - 1, v).overwrites.map(_.version) shouldBe Vector(v)
+      }
+      val static = replace("", """, "partitionOverwriteMode":"static"""")
+      plan(table, static - 1, static, skip = true).overwrites.map(_.version) shouldBe Vector(static)
+      val dynamic = replace(writer("4.2.0"), """, "isDynamicPartitionOverwrite":true""")
+      plan(table, dynamic - 1, dynamic, skip = true).skipped shouldBe Vector(dynamic -> dynamic)
+      val known = replace(writer("4.2.0"))
+      plan(table, known - 1, known, skip = true).overwrites.map(_.version) shouldBe Vector(known)
+      remove(table, source.update().allFiles.collect().head.path)
+      intercept[FileNotFoundException](plan(table, known - 1, known, skip = true))
     }
 
     it("keeps exact signed managed overwrites despite the skip option and a recompute tag") {

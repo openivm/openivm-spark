@@ -190,7 +190,8 @@ private[commands] object InventorySnapshot extends PredicateHelper {
     val refreshType         = RefreshTypeCode.WindowPartition
     val refreshTypeName     = "WINDOW_PARTITION"
 
-    override def drivingTable: Option[String] = Some(source)
+    override def byteExactOwnerProbes: Boolean = true
+    override def drivingTable: Option[String]  = Some(source)
 
     override def beforeImagePlans: Seq[LogicalPlan] =
       Iterator.iterate(frozen)(_.children.head).take(window).collect { case j: Join => j.right }.toList

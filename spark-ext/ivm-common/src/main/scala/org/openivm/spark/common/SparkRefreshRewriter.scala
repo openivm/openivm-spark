@@ -6,10 +6,11 @@ import java.security.MessageDigest
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAttribute, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{And, Cast, EqualTo, Expression}
+import org.apache.spark.sql.catalyst.expressions.{And, Cast, EqualTo, Expression, RowOrdering}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.Inner
 import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, LogicalPlan, Project, SubqueryAlias}
+import org.apache.spark.sql.types.{ArrayType, DataType, DoubleType, FloatType, StructType}
 
 import scala.util.Try
 import scala.util.matching.Regex
@@ -293,6 +294,40 @@ object SparkRefreshRewriter {
   private[spark] def isSimpleProjectionDeleteMerge(sql: String): Boolean =
     sql.contains(SimpleProjectionDeleteMergeMarker)
 
+  /** Lower-case names of groupable columns whose values contain floating-point numbers. */
+  private[spark] def floatingColumns(schema: StructType): Set[String] = {
+    def floating(dataType: DataType): Boolean = dataType match {
+      case DoubleType | FloatType => true
+      case ArrayType(element, _)  => floating(element)
+      case struct: StructType     => struct.fields.exists(f => floating(f.dataType))
+      case _                      => false
+    }
+    schema.fields
+      .filter(f => floating(f.dataType) && RowOrdering.isOrderable(f.dataType))
+      .map(_.name.toLowerCase(java.util.Locale.ROOT))
+      .toSet
+  }
+
+  /** Backticked bag-apply columns whose values contain floating-point numbers. */
+  private def signedZeroColumns(columns: Seq[String], floatingColumns: Set[String]): Set[String] =
+    columns.filter { c =>
+      floatingColumns.contains(
+        c.stripPrefix("`").stripSuffix("`").replace("``", "`").toLowerCase(java.util.Locale.ROOT)
+      )
+    }.toSet
+
+  /** NULL-safe equality of bag rows. Spark compares `-0.0` and `0.0` as equal, so a
+    * floating-point column must also match as text to keep each sign's copies apart.
+    */
+  private def bagRowEquality(lhs: String, rhs: String, columns: Seq[String], signedZero: Set[String]): String =
+    columns
+      .map { c =>
+        val same = s"$lhs.$c IS NOT DISTINCT FROM $rhs.$c"
+        if (signedZero(c)) s"$same AND CAST($lhs.$c AS STRING) IS NOT DISTINCT FROM CAST($rhs.$c AS STRING)"
+        else same
+      }
+      .mkString(" AND ")
+
   /** Fuse our bag-correct DELETE/INSERT pair into one Delta commit. The insert
     * source already restores partially retracted duplicates from the pinned
     * pre-refresh snapshot; insert rows must never match the delete branch.
@@ -302,7 +337,8 @@ object SparkRefreshRewriter {
       insertSql: String,
       mvName: TableIdentifier,
       columns: Seq[String],
-      targetPredicate: Option[String]
+      targetPredicate: Option[String],
+      floatingColumns: Set[String] = Set.empty
   ): Option[String] = {
     if (!isSimpleProjectionDeleteMerge(deleteSql) || columns.exists(_.equalsIgnoreCase("__openivm_apply_delete")))
       return None
@@ -314,8 +350,9 @@ object SparkRefreshRewriter {
     val open  = header.length - 1
     val close = findMatchingCloseParen(sql, open)
     if (close < 0) return None
-    val expectedOn = cols.map(c => s"v.$c IS NOT DISTINCT FROM d.$c").mkString(" AND ")
-    if (sql.substring(close + 1).trim != s"AS d ON $expectedOn\nWHEN MATCHED THEN DELETE") return None
+    val expectedOn                  = bagRowEquality("v", "d", cols, signedZeroColumns(cols, floatingColumns))
+    def words(text: String): String = text.trim.split("\\s+").mkString(" ")
+    if (words(sql.substring(close + 1)) != words(s"AS d ON $expectedOn WHEN MATCHED THEN DELETE")) return None
     val insertPrefix = s"INSERT INTO $target\nSELECT ${cols.mkString(", ")}\n"
     if (!insertSql.startsWith(insertPrefix)) return None
     val query     = insertSql.substring(s"INSERT INTO $target\n".length)
@@ -350,6 +387,32 @@ object SparkRefreshRewriter {
       .replace(RunningWindowFallbackMarker, "")
       .replace(RunningWindowSuffixMarker, "")
       .trim
+
+  /** OpenIVM recomputes a floating-point SUM or AVG group from its source only after the
+    * group becomes NaN or infinite. Adding signed changes in another order also changes
+    * finite sums, so the repair must cover every group the refresh changed. Returns the
+    * repair-rows view with that scope, or None for any other statement.
+    */
+  private[spark] def repairChangedFloatingGroups(sql: String): Option[String] = {
+    if (!sql.startsWith("CREATE OR REPLACE TEMP VIEW openivm_repair_rows_")) return None
+    val cte = "WITH openivm_repair_scope AS "
+    val at  = sql.indexOf(cte)
+    if (at < 0 || !sql.startsWith("(", at + cte.length)) return None
+    val open  = at + cte.length
+    val close = findMatchingCloseParen(sql, open)
+    val where = sql.indexOf(" openivm_bad WHERE ", open)
+    if (close < 0 || where < 0 || where > close) return None
+    val start  = where + " openivm_bad WHERE ".length
+    val exists = sql.indexOf(" AND EXISTS (SELECT 1 FROM ", start)
+    if (exists < 0 || exists > close) return None
+    val ident = "(?:`(?:[^`]|``)+`|[A-Za-z_][A-Za-z0-9_]*)"
+    val nonFinite = sql
+      .substring(start, exists)
+      .replaceAll(s"isnan\\(openivm_bad\\.$ident\\)", "")
+      .replaceAll(s"abs\\(openivm_bad\\.$ident\\)\\s*=\\s*CAST\\('Infinity' AS DOUBLE\\)", "")
+    if (sql.substring(start, exists).trim.isEmpty || nonFinite.replaceAll("\\bOR\\b|[()\\s]", "").nonEmpty) None
+    else Some(sql.substring(0, start) + "true" + sql.substring(exists))
+  }
 
   private[spark] def injectSelectiveBroadcastHints(
       sql: String,
@@ -558,9 +621,8 @@ object SparkRefreshRewriter {
     val columns    = (keys :+ count).mkString(", ")
     val membership = keys.map(k => s"d.$k <=> m.$k").mkString(" AND ")
     val matchKeys  = keys.map(k => s"v.$k <=> d.$k").mkString(" AND ")
-    val exists     = s"EXISTS (SELECT 1 FROM $target m WHERE $membership)"
     val oldAppend =
-      s"$insertHeader$columns, $mult) SELECT $sourceKeys, NULL, -1 FROM $stage d WHERE d.$mult > 0 AND $exists"
+      s"$insertHeader$columns, $mult) SELECT $sourceKeys, NULL, -1 ${companionSource(stage, target, membership)}"
     val projected = keys.map(k => s"$ident AS $k").mkString(", ")
     val output    = s"(?is).*\\) SELECT $projected, $count AS $count, $ident AS $mult FROM t[0-9]+_projection"
     val oldDelete = s"DELETE FROM $target WHERE COALESCE($count, 0) = 0"
@@ -1228,7 +1290,8 @@ object SparkRefreshRewriter {
       reusePublishedSnapshotForCascade: Boolean = true,
       materializeUnpinnedOldSnapshot: Boolean = false,
       caseSensitive: Boolean = false,
-      sourceCurrentRelations: Map[String, String] = Map.empty
+      sourceCurrentRelations: Map[String, String] = Map.empty,
+      floatingColumns: Set[String] = Set.empty
   ): RewrittenRefresh = {
     val _                      = sourceTempViews // reserved for future passes
     val materializeOldSnapshot = materializeUnpinnedOldSnapshot && mvVersionBeforeRefresh.isEmpty
@@ -1326,7 +1389,8 @@ object SparkRefreshRewriter {
               mvName,
               mvLocation,
               inputPath,
-              mvVersionBeforeRefresh
+              mvVersionBeforeRefresh,
+              floatingColumns
             )
           case StatementKind.ScalarUpdate =>
             Seq(rewriteScalarUpdate(stmt, viewLogicalName, mvName, inputPath))
@@ -1577,7 +1641,8 @@ object SparkRefreshRewriter {
         RewriteLineage.ExecutorHelper
       case _ => RewriteLineage.Unknown
     }
-    LineageRule(name, "1", classification)
+    val version = if (kind == StatementKind.ViewDeltaCompanion) "2" else "1"
+    LineageRule(name, version, classification)
   }
 
   /** Lower the native affected-key snapshot and its signed publication together.
@@ -3160,7 +3225,7 @@ object SparkRefreshRewriter {
     val currentMap   = activeCurrentRelations.get()
     val pinMap       = activeSnapshotPins.get()
     val pathMap      = activePinnedPaths.get()
-    MemoryMainRefs.rewrite(sql) { short =>
+    MemoryMainRefs.rewriteAt(sql) { (short, end) =>
       snapshotPinFor(short, pinMap) match {
         case Some(clause) =>
           // Frozen pinned read: bind to the verified physical Delta path, never
@@ -3176,12 +3241,21 @@ object SparkRefreshRewriter {
               )
           }
         case None =>
-          currentMap.get(short.toLowerCase(java.util.Locale.ROOT)).getOrElse {
-            qualifiedMap.get(short) match {
-              case Some(qual) => qual.split("\\.").map(p => s"`$p`").mkString(".")
-              case _          => s"`$short`"
+          currentMap
+            .get(short.toLowerCase(java.util.Locale.ROOT))
+            .map { relation =>
+              // The running-window fallback correlates its EXISTS with the unaliased source name.
+              val where = skipWhitespace(sql, end)
+              if (isKeywordAt(sql, where, "WHERE") && isKeywordAt(sql, skipWhitespace(sql, where + 5), "EXISTS"))
+                s"$relation AS `$short`"
+              else relation
             }
-          }
+            .getOrElse {
+              qualifiedMap.get(short) match {
+                case Some(qual) => qual.split("\\.").map(p => s"`$p`").mkString(".")
+                case _          => s"`$short`"
+              }
+            }
       }
     }
   }
@@ -3345,6 +3419,9 @@ object SparkRefreshRewriter {
     }
   }
 
+  private def companionSource(stage: String, target: String, membership: String): String =
+    s"FROM $stage d LEFT SEMI JOIN $target m ON $membership WHERE d.openivm_multiplicity > 0"
+
   /** Rewrite the AGGREGATE_GROUP / AGGREGATE_HAVING retract companion INSERT
     * (emitted by openivm when `force_view_delta_cascade=true`):
     *
@@ -3358,9 +3435,8 @@ object SparkRefreshRewriter {
     *
     *   INSERT INTO delta.`<viewDeltaPath>` (cols)
     *   SELECT d.<key>, 0, …, -1
-    *   FROM   delta.`<viewDeltaPath>` d
-    *   WHERE  d.openivm_multiplicity > 0
-    *     AND  EXISTS (SELECT 1 FROM <mvName> m WHERE …);
+    *   FROM   delta.`<viewDeltaPath>` d LEFT SEMI JOIN <mvName> m ON …
+    *   WHERE  d.openivm_multiplicity > 0;
     *
     * Notes:
     *  - The `openivm_timestamp` predicate is stripped (the per-refresh
@@ -3376,21 +3452,21 @@ object SparkRefreshRewriter {
       mvName: TableIdentifier,
       viewDeltaPath: String
   ): String = {
-    var s           = stmt
-    val escapedPath = viewDeltaPath.replace("`", "``")
+    var s     = stmt
+    val stage = s"delta.`${viewDeltaPath.replace("`", "``")}`"
 
     // Replace the INSERT target: `INSERT INTO openivm_delta_<view>` → `INSERT INTO delta.\`<path>\``
     val insertTargetRe = ("(?i)INSERT\\s+INTO\\s+`?openivm_delta_" +
       java.util.regex.Pattern.quote(viewLogicalName) + "`?").r
     s = insertTargetRe.replaceAllIn(
       s,
-      java.util.regex.Matcher.quoteReplacement(s"INSERT INTO delta.`$escapedPath`")
+      java.util.regex.Matcher.quoteReplacement(s"INSERT INTO $stage")
     )
 
     // Replace the FROM/EXISTS source delta-view references: `openivm_delta_<view>` → `delta.\`<path>\``
     val deltaViewRe = ("(?i)\\bopenivm_delta_" +
       java.util.regex.Pattern.quote(viewLogicalName) + "\\b").r
-    s = deltaViewRe.replaceAllIn(s, java.util.regex.Matcher.quoteReplacement(s"delta.`$escapedPath`"))
+    s = deltaViewRe.replaceAllIn(s, java.util.regex.Matcher.quoteReplacement(stage))
 
     // Replace data-table reference inside the EXISTS subquery: `openivm_data_<view>` → MV table name
     val dataViewRe = ("(?i)\\bopenivm_data_" +
@@ -3402,7 +3478,17 @@ object SparkRefreshRewriter {
     // scratch; no historical timestamp horizon to filter against).
     s = stripTimestampPredicate(s)
 
-    s
+    // Inside EXISTS, Spark can bind d.key as a field of an inner column named d.
+    // A semi join binds both aliases locally and never multiplies a retract.
+    val from = findTopLevelSqlKeyword(s, 0, s.length, "FROM").getOrElse(return s)
+    val key  = s"d\\.$SqlColumnIdentifier\\s*(?:<=>|IS\\s+NOT\\s+DISTINCT\\s+FROM)\\s*m\\.$SqlColumnIdentifier"
+    val probe = ("(?is)FROM\\s+" + java.util.regex.Pattern.quote(stage) +
+      "\\s+d\\s+WHERE\\s+d\\.openivm_multiplicity\\s*>\\s*0\\s+AND\\s+EXISTS\\s*\\(\\s*SELECT\\s+1\\s+FROM\\s+" +
+      java.util.regex.Pattern.quote(mvSqlName) + s"\\s+m\\s+WHERE\\s+($key(?:\\s+AND\\s+$key)*+)\\s*\\)\\s*").r
+    s.substring(from) match {
+      case probe(membership) => s.substring(0, from) + companionSource(stage, mvSqlName, membership)
+      case _                 => s
+    }
   }
 
   // ── Statement C rewrite (MERGE INTO openivm_data_<view>) ─────────────────
@@ -3571,7 +3657,8 @@ object SparkRefreshRewriter {
       mvName: TableIdentifier,
       mvLocation: String,
       viewDeltaPath: String,
-      mvVersionBeforeRefresh: Option[Long]
+      mvVersionBeforeRefresh: Option[Long],
+      floatingColumns: Set[String] = Set.empty
   ): Seq[String] = {
     val mv          = backtickMvName(mvName)
     val escapedPath = viewDeltaPath.replace("`", "``")
@@ -3603,16 +3690,27 @@ object SparkRefreshRewriter {
     val netViewBackticked = s"`${netView.replace("`", "``")}`"
 
     // NULL-safe value-equality (mirrors DuckDB's `IS NOT DISTINCT FROM`)
-    val nullSafeEq = (lhs: String, rhs: String) =>
-      userCols.map(c => s"$lhs.$c IS NOT DISTINCT FROM $rhs.$c").mkString(" AND ")
+    val signedZero = signedZeroColumns(userCols, floatingColumns)
+    val nullSafeEq = (lhs: String, rhs: String) => bagRowEquality(lhs, rhs, userCols, signedZero)
+    // Spark's grouping turns -0.0 into 0.0. Group floating-point values by their text,
+    // which differs for the two zeros, and keep the stored value of each group.
+    def grouped(prefix: String): (String, String) = {
+      val selected = userCols.map { c =>
+        if (signedZero(c)) s"MAX($prefix$c) AS $c" else if (prefix.isEmpty) c else s"$prefix$c AS $c"
+      }
+      val keys = userCols.map(c => if (signedZero(c)) s"CAST($prefix$c AS STRING)" else s"$prefix$c")
+      (selected.mkString(", "), keys.mkString(", "))
+    }
+    val (netColumns, netKeys)     = grouped("")
+    val (currentColumns, curKeys) = grouped("v.")
 
     // ─── Statement A: consolidate the view-delta into one net row per group ───
     val createNetView =
       s"""|CREATE OR REPLACE TEMPORARY VIEW $netViewBackticked AS
-          |SELECT $colList,
+          |SELECT $netColumns,
           |       SUM(CAST(`openivm_multiplicity` AS BIGINT)) AS __openivm_net
           |FROM $deltaRef
-          |GROUP BY $colList
+          |GROUP BY $netKeys
           |HAVING SUM(CAST(`openivm_multiplicity` AS BIGINT)) != 0""".stripMargin
 
     // ─── Statement B: MERGE-DELETE all MV rows in any negative-net group ───
@@ -3641,8 +3739,6 @@ object SparkRefreshRewriter {
       case Some(v) => s"delta.`$escapedMvLocation` VERSION AS OF $v"
       case None    => s"delta.`$escapedMvLocation`"
     }
-    val mvUserCols  = userCols.map(c => s"v.$c").mkString(", ")
-    val aliasMvCols = userCols.map(c => s"v.$c AS $c").mkString(", ")
 
     val insertSql =
       s"""|INSERT INTO $mv
@@ -3660,11 +3756,11 @@ object SparkRefreshRewriter {
           |    END AS __openivm_to_insert
           |  FROM $netViewBackticked n
           |  LEFT JOIN (
-          |    SELECT $aliasMvCols, COUNT(*) AS __openivm_cur
+          |    SELECT $currentColumns, COUNT(*) AS __openivm_cur
           |    FROM $mvSnapshotRef v
           |    JOIN $netViewBackticked n2
           |      ON n2.__openivm_net < 0 AND ${nullSafeEq("v", "n2")}
-          |    GROUP BY $mvUserCols
+          |    GROUP BY $curKeys
           |  ) a ON ${nullSafeEq("n", "a")}
           |) __openivm_src
           |LATERAL VIEW EXPLODE(
@@ -5353,6 +5449,9 @@ object SparkRefreshRewriter {
 
         // Gate 1: NULL-safe predicate is the trigger we care about.
         if (!onPredicate.toUpperCase.contains("IS NOT DISTINCT FROM")) return stmt
+        // A bag apply matches floating-point values by text to keep -0.0 apart from 0.0.
+        // DISTINCT would turn -0.0 into 0.0 before that comparison.
+        if (onPredicate.toUpperCase.contains(" AS STRING) IS NOT DISTINCT FROM CAST(")) return stmt
 
         // Gate 2: only DELETE WHEN clauses (no INSERT/UPDATE that would need
         // non-key source columns).  Look at the WHEN-body up to the next

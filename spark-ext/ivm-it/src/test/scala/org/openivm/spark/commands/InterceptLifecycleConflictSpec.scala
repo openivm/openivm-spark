@@ -191,6 +191,33 @@ class InterceptLifecycleConflictSpec extends IvmParitySpecBase("intercept-lifecy
     }
   }
 
+  it("refuses a REFRESH while another driver's replacement has staged its data but not published it") {
+    val t = "default.ilc_src_staged"
+    val u = "default.ilc_u_staged"
+    val b = "ilc_b_staged"
+    dropping(b) {
+      sql(s"CREATE TABLE $t (id INT) USING DELTA LOCATION '$warehouseDir/input_staged'")
+      sql(s"INSERT INTO $t VALUES (1)")
+      sql(s"CREATE TABLE $u (id INT) USING DELTA")
+      sql(s"INSERT INTO $u VALUES (10)")
+      sql(s"CREATE MATERIALIZED VIEW $b AS SELECT id FROM $t")
+      // The replacement committed its data and journaled the swap. The published generation still reads t.
+      var ran = false
+      CommandConcurrencyInjection.withBeforeReplacePublication {
+        ran = true
+        otherDriver("staged", b, s"REFRESH MATERIALIZED VIEW $b", stages = false)
+      }(sql(s"CREATE OR REPLACE MATERIALIZED VIEW $b AS SELECT id FROM $u").collect())
+      ran shouldBe true
+      driverSucceeded()
+      refused("staged") shouldBe true
+      sources(b) shouldBe defined
+      assertIndexed(b)
+      sql(s"INSERT INTO $u VALUES (11)")
+      refreshMv(b)
+      assertMvCorrect(b, s"SELECT id FROM $u")
+    }
+  }
+
   it("refuses a second replacement onto a source while another driver's replacement is paused before CTAS") {
     val t = "default.ilc_src_twice"
     val u = "default.ilc_u_twice"

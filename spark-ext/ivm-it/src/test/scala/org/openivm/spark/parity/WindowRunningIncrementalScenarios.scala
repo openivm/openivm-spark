@@ -1,5 +1,7 @@
 package org.openivm.spark.parity
 
+import org.apache.hadoop.fs.Path
+import org.openivm.spark.commands.PendingCreateWriter
 import org.openivm.spark.common.{ChangeFeedMode, FeatureGate, MvCatalog, RefreshProfileCatalog, RefreshTypeCode}
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
@@ -297,19 +299,25 @@ abstract class WindowRunningIncrementalScenarios extends IvmParitySpecBase("wind
       sql(s"CREATE MATERIALIZED VIEW wri_retry_mv AS $query")
       val childQuery = "SELECT k,COUNT(*) AS n,MIN(lo) AS lo,MAX(hi) AS hi FROM wri_retry_mv GROUP BY k"
       sql(s"CREATE MATERIALIZED VIEW wri_retry_child AS $childQuery")
-      val path = mvDataLocation("wri_retry_mv").replace("`", "``")
-      sql(s"ALTER TABLE delta.`$path` ADD CONSTRAINT wri_retry_order CHECK (t < 3)")
 
-      // Consume the constraint's metadata version before exercising the cache's
-      // prepare-before-mutation path on the next refresh.
       sql("INSERT INTO wri_retry_source VALUES ('A',2,8)")
       refreshMv("wri_retry_mv")
       refreshMv("wri_retry_child")
       val beforeVersion = mvDataVersion("wri_retry_mv")
+      RefreshProfileCatalog.removeAll(spark)
       sql("INSERT INTO wri_retry_source VALUES ('A',3,6)")
-      intercept[Exception] { refreshMv("wri_retry_mv") }
+      val log    = new Path(mvDataLocation("wri_retry_mv"), "_delta_log")
+      val reject = new IllegalStateException("reject suffix commit")
+      val saved  = PendingCreateWriter.beforeCommit
+      PendingCreateWriter.beforeCommit = path => {
+        if (path.getParent == log && path.getName.endsWith(".json")) throw reject
+      }
+      val failure =
+        try intercept[Exception](refreshMv("wri_retry_mv"))
+        finally PendingCreateWriter.beforeCommit = saved
+      Iterator.iterate[Throwable](failure)(_.getCause).takeWhile(_ != null).toList should contain(reject)
       mvDataVersion("wri_retry_mv") shouldBe beforeVersion
-      sql("SELECT COUNT(*) FROM wri_retry_mv").head().getLong(0) shouldBe 2L
+      assertMvCorrect("wri_retry_mv", s"$query WHERE t < 3")
       assertMvCorrect("wri_retry_child", childQuery)
       val failedProfile = RefreshProfileCatalog
         .scanAll(spark)
@@ -317,11 +325,9 @@ abstract class WindowRunningIncrementalScenarios extends IvmParitySpecBase("wind
       failedProfile.count(_.stepName == "window_running_state_prepare") shouldBe 1
       failedProfile.count(_.stepName == "window_running_state_commit") shouldBe 0
 
-      sql(s"ALTER TABLE delta.`$path` DROP CONSTRAINT wri_retry_order")
       refreshMv("wri_retry_mv")
       refreshMv("wri_retry_child")
-      // Dropping the constraint and the successful append each commit once.
-      mvDataVersion("wri_retry_mv") shouldBe beforeVersion + 2L
+      mvDataVersion("wri_retry_mv") shouldBe beforeVersion + 1L
       assertMvCorrect("wri_retry_mv", query)
       assertMvCorrect("wri_retry_child", childQuery)
       assertCascadeStorageMode("wri_retry_mv")

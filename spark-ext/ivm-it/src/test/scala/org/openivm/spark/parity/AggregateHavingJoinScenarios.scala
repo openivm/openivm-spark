@@ -1,5 +1,6 @@
 package org.openivm.spark.parity
 
+import org.openivm.spark.common.{MvCatalog, MvMetadata, RefreshTypeCode}
 import org.openivm.spark.parity.base.IvmParitySpecBase
 
 /** Split-off from `AggregateSpec.scala` so that each chunk of ~10 tests runs
@@ -72,6 +73,47 @@ abstract class AggregateHavingJoinScenarios extends IvmParitySpecBase("aggregate
 
   // openivm test/sql/aggregate.test §JOIN + GROUP BY + HAVING
   describe("JOIN + GROUP BY + HAVING — agghj_ajh_orders/agghj_ajh_customers") {
+    it("filters GROUP_RECOMPUTE groups at publication and across both HAVING threshold crossings") {
+      sql("CREATE TABLE agghj_broker (id INT, region STRING) USING DELTA")
+      sql("CREATE TABLE agghj_trade (broker INT, account INT, amount INT) USING DELTA")
+      sql("INSERT INTO agghj_broker VALUES (1, 'east'), (99, 'west')")
+      sql("INSERT INTO agghj_trade VALUES (1, 1, 10), (1, 1, NULL), (99, 2, NULL)")
+      val body =
+        """SELECT b.id, b.region, COUNT(*) AS trade_count, COUNT(DISTINCT t.account) AS accounts,
+          |       COUNT(DISTINCT t.amount) AS amounts, SUM(t.amount) AS total, AVG(t.amount) AS mean_amount
+          |FROM agghj_trade t JOIN agghj_broker b ON t.broker = b.id
+          |GROUP BY b.id, b.region HAVING COUNT(*) >= 2""".stripMargin
+      val view = "agghj_summary"
+      sql(s"CREATE MATERIALIZED VIEW $view AS $body")
+      val id = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      MvCatalog.lookup(spark, id).get.refreshType shouldBe RefreshTypeCode.GroupRecompute
+      assertMvCorrect(view, body)
+
+      sql("INSERT INTO agghj_trade VALUES (99, 3, NULL)")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+      sql("DELETE FROM agghj_trade WHERE amount = 10")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+    }
+
+    it("keeps a GROUP_RECOMPUTE HAVING on an unprojected aggregate incremental across both threshold crossings") {
+      sql("CREATE TABLE agghj_hidden (k INT, v INT) USING DELTA")
+      sql("INSERT INTO agghj_hidden VALUES (1, 10), (2, NULL)")
+      val view = "agghj_hidden_mv"
+      val body = "SELECT k, COUNT(DISTINCT v) AS n FROM agghj_hidden GROUP BY k HAVING SUM(v) > 0"
+      sql(s"CREATE MATERIALIZED VIEW $view AS $body")
+      val id = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      MvCatalog.lookup(spark, id).get.refreshType shouldBe RefreshTypeCode.GroupRecompute
+      assertMvCorrect(view, body)
+      sql("UPDATE agghj_hidden SET v = -10 WHERE k = 1")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+      sql("INSERT INTO agghj_hidden VALUES (2, 5)")
+      refreshMv(view)
+      assertMvCorrect(view, body)
+    }
+
     it("Region totals above threshold stay correct as rows are added / dropped") {
       sql("CREATE TABLE agghj_ajh_orders (id INT, cust_id INT, amount INT) USING DELTA")
       sql("CREATE TABLE agghj_ajh_customers (id INT, region STRING) USING DELTA")
@@ -172,17 +214,14 @@ abstract class AggregateHavingJoinScenarios extends IvmParitySpecBase("aggregate
   }
 
   // openivm test/sql/aggregate.test §HAVING hidden COUNT (agghj_hav_hidden_count)
-  // TODO: The AGGREGATE_HAVING path (RefreshType 4) does not
-  // yet support HAVING predicates that reference aggregates absent from the
-  // SELECT clause (e.g. `HAVING COUNT(*) > 3` when COUNT(*) is not selected).
-  // The Spark-side data table only carries the SELECTed aggregate plus a single
-  // `openivm_having_0` hidden column, so a multi-aggregate HAVING refers to
-  // missing columns. openivm's fix is in `parser.cpp` (it materialises every
-  // HAVING-referenced aggregate as a hidden column); needs the same treatment
-  // on the Spark createMV path. Re-enable when openivm-spark materialises all
-  // HAVING aggregates as hidden columns.
+  // COUNT(*) is not selected, so the rewritten AGGREGATE_HAVING (RefreshType 4)
+  // predicate names a column the data table would not carry. CREATE detects
+  // this and falls back to FULL_REFRESH (`having_pred_hidden_agg`); this test
+  // pins that fallback and its exactness. Incremental maintenance still needs
+  // every HAVING-referenced aggregate stored as a hidden column, as openivm's
+  // `parser.cpp` does.
   describe("HAVING referencing aggregates not in SELECT — agghj_hav_hidden_count") {
-    ignore("Hidden COUNT(*) > 3 predicate is correctly evaluated through batched DML") {
+    it("Hidden COUNT(*) > 3 falls back to a full refresh and stays exact through batched DML") {
       sql("CREATE TABLE agghj_hav_hidden_count (w INT, i INT, amt INT) USING DELTA")
       sql(
         "INSERT INTO agghj_hav_hidden_count VALUES " +
@@ -193,6 +232,10 @@ abstract class AggregateHavingJoinScenarios extends IvmParitySpecBase("aggregate
         "SELECT w, i, SUM(amt) AS revenue FROM agghj_hav_hidden_count GROUP BY w, i " +
           "HAVING SUM(amt) > 200 AND COUNT(*) > 3"
       sql(s"CREATE MATERIALIZED VIEW agghj_mv_hav_hidden_count AS $viewBody")
+      val id   = spark.sessionState.sqlParser.parseTableIdentifier("agghj_mv_hav_hidden_count")
+      val meta = MvCatalog.lookup(spark, id).get
+      meta.refreshType shouldBe RefreshTypeCode.FullRefresh
+      meta.properties.get(MvMetadata.RefreshReasonKey) shouldBe Some("having_pred_hidden_agg")
       assertMvCorrect("agghj_mv_hav_hidden_count", viewBody)
 
       // Batched DML

@@ -279,15 +279,17 @@ class StrictGroupedCdfSpec extends IvmParitySpecBase("strict-grouped") with CdfM
       metadata(view).properties should contain key (WindowPartitionKeys.SettingsKey)
       sql("INSERT INTO sg_promo VALUES (TIMESTAMP '2026-01-03 00:30:00Z','west','order','k1',true,9,'late')")
       MvCommandHelper.withSessionConf(spark, Map(zone -> "America/Los_Angeles")) {
-        guarded(view).getAs[String]("outcome") shouldBe "incremental_executed"
+        val receipt = guarded(view)
+        (receipt.getAs[String]("outcome"), receipt.getAs[String]("reason")) shouldBe
+          (("full_refresh_executed", "sql_settings_changed"))
         assertMvCorrect(view, body)
       }
       val written = metadata(view)
       val before  = state(view)
-      written.properties.get(WindowPartitionKeys.SettingsKey) shouldBe None
+      written.properties should contain key (WindowPartitionKeys.SettingsKey)
       sql(s"ALTER MATERIALIZED VIEW $view SET REFRESH POLICY INCREMENTAL STRICT")
       sql("DELETE FROM sg_promo WHERE area='west'")
-      intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("Missing grouped SQL settings")
+      intercept[WindowPartitionKeys.Unproven](guarded(view)).getMessage should include("spark.sql.session.timeZone")
       state(view) shouldBe before
       metadata(view).lastVersion shouldBe written.lastVersion
 

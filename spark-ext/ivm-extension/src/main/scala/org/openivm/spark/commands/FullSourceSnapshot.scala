@@ -49,7 +49,20 @@ private[commands] object FullSourceSnapshot {
   private val json                 = new ObjectMapper()
 
   final case class Source(name: String, path: String, tableId: String, version: Long)
-  final case class Snapshot(settings: String, sources: Seq[Source])
+
+  /** `settings` is the settings digest a refresh records. `earlier` holds the digests another refresh may have
+    * recorded for the same settings (see [[settingsCandidates]]), and no encoding includes them.
+    */
+  final case class Snapshot(settings: String, sources: Seq[Source], earlier: Seq[String] = Nil) {
+
+    /** Whether `recorded` names these sources under these settings. */
+    def reproduces(recorded: Snapshot): Boolean =
+      recorded.sources == sources && (settings +: earlier).contains(recorded.settings)
+
+    /** Every way a refresh may have encoded this snapshot at `mvVersion`, the current one first. */
+    def encodings(mvVersion: Long): Seq[String] =
+      (settings +: earlier).distinct.map(digest => encode(mvVersion, Snapshot(digest, sources)))
+  }
 
   // Execution tuning, which OpenIVM overrides inside a refresh, cannot change a query's rows.
   private val tuningPrefixes =
@@ -72,6 +85,20 @@ private[commands] object FullSourceSnapshot {
       ignorePartitionSizing: Boolean = false
   ): String =
     settingsDigest(spark.version, SqlSettingsDigestInput(spark), ignoreBinaryOutputStyle, ignorePartitionSizing)
+
+  /** [[settings]], then each digest the same settings have in a JVM that has, or has not, registered a lazily
+    * declared default (see [[SqlSettingsDigestInput.registrations]]), which another refresh may have recorded.
+    */
+  def settingsCandidates(
+      spark: SparkSession,
+      ignoreBinaryOutputStyle: Boolean = false,
+      ignorePartitionSizing: Boolean = false
+  ): List[String] = {
+    val input = SqlSettingsDigestInput(spark)
+    (input :: SqlSettingsDigestInput.registrations(spark, input))
+      .map(settingsDigest(spark.version, _, ignoreBinaryOutputStyle, ignorePartitionSizing))
+      .distinct
+  }
 
   def settingsDigest(
       version: String,
@@ -125,12 +152,16 @@ private[commands] object FullSourceSnapshot {
     val ignoreClockStyle = !usesBinary(clockPlan)
     val ignoreScopeStyle = if (clockPlan eq scopePlan) ignoreClockStyle else !usesBinary(scopePlan)
     val current          = (Iterator.single(live) ++ Iterator.single(raw).filterNot(_ == live)).map(_ -> lenient)
-    (current ++ prior).map { case (input, wasLenient) =>
-      def digest(ignoreStyle: Boolean) =
-        settingsDigest(spark.version, input, ignoreStyle, ignorePartitionSizing = false)
-      val clock = digest(ignoreClockStyle)
-      (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
-    }
+    (current ++ prior)
+      .flatMap { case (input, wasLenient) =>
+        SqlSettingsDigestInput.registrations(spark, input).iterator.map(_ -> wasLenient)
+      }
+      .map { case (input, wasLenient) =>
+        def digest(ignoreStyle: Boolean) =
+          settingsDigest(spark.version, input, ignoreStyle, ignorePartitionSizing = false)
+        val clock = digest(ignoreClockStyle)
+        (clock, if (ignoreScopeStyle == ignoreClockStyle) clock else digest(ignoreScopeStyle), wasLenient)
+      }
   }
 
   // The Spark SQL CLI lazily sets this display knob, but CSV/XML expressions can use it to produce rows.
@@ -261,7 +292,8 @@ private[commands] object FullSourceSnapshot {
             require(indexes.forall(_.metadata.id == snapshot.metadata.id), s"$path changed Delta identity")
             Source(tracked.getOrElse(path, path), path, snapshot.metadata.id, versions.head)
           }
-          Some(Snapshot(settings(spark), sources))
+          val digests = settingsCandidates(spark)
+          Some(Snapshot(digests.head, sources, digests.tail))
         }
       }
     } catch { case NonFatal(_) => None }
@@ -308,7 +340,7 @@ private[commands] object FullSourceSnapshot {
       meta.properties.get(Key).exists { encoded =>
         val (mvVersion, recorded) = decode(encoded)
         mvVersion == meta.lastVersion && DeltaTableVersion.requireLatest(spark, meta.location) == mvVersion &&
-        capture(spark, meta.sourceTables, spark.sql(query).queryExecution.analyzed).contains(recorded)
+        capture(spark, meta.sourceTables, spark.sql(query).queryExecution.analyzed).exists(_.reproduces(recorded))
       }
     } catch { case NonFatal(_) => false }
 }

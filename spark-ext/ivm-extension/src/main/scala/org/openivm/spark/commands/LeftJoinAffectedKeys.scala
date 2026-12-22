@@ -9,12 +9,16 @@ import org.apache.spark.sql.catalyst.optimizer.InlineCTE
 import org.apache.spark.sql.catalyst.plans.{FullOuter, LeftOuter, RightOuter}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.execution.datasources.LogicalRelation
+import org.apache.spark.sql.types.{DataType, DoubleType, FloatType}
 import org.openivm.spark.common.{MvProjectionSource, SparkRefreshRewriter, StagingDeltaView}
 
 import scala.util.control.NonFatal
 
 private[commands] object LeftJoinAffectedKeys extends PredicateHelper with Logging {
   val EnabledKey = "spark.openivm.refresh.leftJoinAffectedKeys.enabled"
+
+  def floatingOwner(name: String, dataType: DataType): Boolean =
+    name == "openivm_left_key" && (dataType == FloatType || dataType == DoubleType)
 
   /** A positive probe can omit the withdrawn NULL row. Resolve each optional input
     * and the fewest preserved equality terms among its roles: a single-key role

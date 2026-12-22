@@ -3,8 +3,6 @@ package org.openivm.spark.common
 import org.apache.spark.sql.{AnalysisException, DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias, View}
 import org.apache.spark.sql.delta.Snapshot
-import org.apache.spark.sql.delta.commands.cdc.CDCReader
-import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types.StructType
 
@@ -74,32 +72,39 @@ object MvProjectionSource {
       resolved: DataFrame,
       cdfEnd: Option[Snapshot] = None
   ): DataFrame = {
-    val readOptions =
-      if (cdfEnd.isDefined)
-        options ++ Map("ignoreMissingFiles" -> "false", "ignoreCorruptFiles" -> "false")
-      else options
-    val frame = readProjection(spark, resolved, readOptions).getOrElse {
-      val reader = spark.read.format("delta").options(readOptions)
-      cdfEnd.fold(reader.table(source))(end => reader.load(end.deltaLog.dataPath.toString))
-    }
-    cdfEnd.foreach(verifyFeed(frame, source, options("startingVersion").toLong, _))
+    val frame = cdfEnd.fold(
+      readProjection(spark, resolved, options).getOrElse(spark.read.format("delta").options(options).table(source))
+    )(readCollected(spark, source, options, resolved, _))
     if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedStatistics.sized(spark, frame)
     else frame
   }
 
-  // Delta can resolve CDF columns against a newer schema even with an explicit endingVersion.
-  private[spark] def verifyFeed(frame: DataFrame, source: String, start: Long, end: Snapshot): Unit = {
-    val scans = frame.queryExecution.analyzed.collect { case r: LogicalRelation => r.relation }
-    val matches = scans match {
-      case Seq(feed: CDCReader.DeltaCDFRelation) =>
-        val bound = feed.snapshotWithSchemaMode.snapshot
-        bound.deltaLog.dataPath == end.deltaLog.dataPath && bound.metadata.id == end.metadata.id &&
-        bound.metadata.schema == end.metadata.schema && feed.startingVersion.contains(start) &&
-        feed.endingVersion.contains(end.version)
-      case _ => false
+  // The data source may plan a bounded CDF read through another relation or a newer schema.
+  private def readCollected(
+      spark: SparkSession,
+      source: String,
+      options: Map[String, String],
+      resolved: DataFrame,
+      end: Snapshot
+  ): DataFrame = {
+    require(
+      options.get("readChangeFeed").exists(_.equalsIgnoreCase("true")) &&
+        options.get("endingVersion").contains(end.version.toString),
+      s"Source '$source' did not bind the collected CDF range ending at version ${end.version}: " +
+        s"read options end at ${options.getOrElse("endingVersion", "the latest version")}"
+    )
+    val feed = CollectedChangeFeed.read(spark, source, options("startingVersion").toLong, end)
+    projection(resolved.queryExecution.analyzed).fold(feed) { view =>
+      require(
+        DeltaTableVersion.deltaLogFromPlan(view.child).exists(_.dataPath == end.deltaLog.dataPath),
+        s"Source '$source' did not bind the collected CDF range: its public projection no longer reads " +
+          s"${end.deltaLog.dataPath}"
+      )
+      project(feed, resolved.schema, ChangeFeedColumns, PublicOutputNames.of(view.desc.properties))
     }
-    require(matches, s"Source '$source' did not bind the collected CDF range")
   }
+
+  private val ChangeFeedColumns = Seq("_change_type", "_commit_version", "_commit_timestamp")
 
   def readProjection(spark: SparkSession, logical: DataFrame, options: Map[String, String]): Option[DataFrame] = {
     val plan = logical.queryExecution.analyzed
@@ -111,8 +116,7 @@ object MvProjectionSource {
       }
       val raw = spark.read.format("delta").options(options).load(log.dataPath.toString)
       val metadata =
-        if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true")))
-          Seq("_change_type", "_commit_version", "_commit_timestamp")
+        if (options.get("readChangeFeed").exists(_.equalsIgnoreCase("true"))) ChangeFeedColumns
         else Nil
       project(raw, logical.schema, metadata, PublicOutputNames.of(view.desc.properties))
     }

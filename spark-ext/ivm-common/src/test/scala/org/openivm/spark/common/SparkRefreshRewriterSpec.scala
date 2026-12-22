@@ -2321,6 +2321,29 @@ class SparkRefreshRewriterSpec extends AnyFunSpec with Matchers {
       )
     }
 
+    it("preserves the correlated fallback qualifier when binding a collected window snapshot") {
+      val body =
+        """CREATE OR REPLACE TEMP TABLE openivm_new_wradm_mv AS
+          |SELECT k FROM `memory`.`main`.`prices`
+          |WHERE EXISTS (SELECT 1 FROM openivm_run_fallback_wradm_mv AS f WHERE f.k <=> prices.k)
+          |UNION ALL SELECT p.k FROM memory.main.prices AS p WHERE EXISTS
+          |(SELECT 1 FROM openivm_run_fallback_wradm_mv AS f WHERE f.k <=> p.k)""".stripMargin
+      val statement = SparkRefreshRewriter
+        .rewrite(
+          compiledSql = body,
+          mvName = p52MvName,
+          mvLocation = mvLocation,
+          viewLogicalName = p52ViewLogicalName,
+          sourceTempViews = Map.empty,
+          viewDeltaPath = viewDeltaPath,
+          sourceCurrentRelations = Map("default.prices" -> "`prices_at_cut`")
+        )
+        .statements
+        .head
+      statement should include("FROM `prices_at_cut` AS `prices`")
+      statement should include("FROM `prices_at_cut` AS p")
+    }
+
     it("CTAS-creates the view-delta on the fallback cascade and APPENDS the fast cascade") {
       // Cascade-source running window (force_view_delta_cascade=true): openivm
       // emits TWO `INSERT INTO openivm_delta_<view>` — the fallback signed

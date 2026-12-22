@@ -1,5 +1,6 @@
 package org.openivm.spark.commands
 
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.catalyst.expressions.{CurrentDate, CurrentTimestamp, Literal}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
@@ -47,8 +48,12 @@ private[commands] object ClockedCdf {
     def reason: String
     def refreshType: Int
     def refreshTypeName: String
-    def byteExactOrder: Boolean               = false
-    def byteExactOwnerProbes: Boolean         = false
+    def byteExactOrder: Boolean       = false
+    def byteExactOwnerProbes: Boolean = false
+    final def textWindow(source: CdfCreateSnapshots.Source): Boolean =
+      byteExactOwnerProbes && refreshType == RefreshTypeCode.WindowPartition && WindowPartitionKeys.containsText(
+        source.schema
+      )
     def unchanged(previous: Instant): Boolean = false
     // Only plans that cannot emit a row without this input can name a driver.
     def drivingTable: Option[String] = None
@@ -152,8 +157,13 @@ private[commands] object ClockedCdf {
   type SliceWriter = KeySlice => Boolean
 
   sealed trait Result
-  case object Unchanged                                                                         extends Result
-  final case class Update(step: String, write: () => Unit, uniformClock: Option[String] = None) extends Result
+  case object Unchanged extends Result
+  final case class Update(
+      step: String,
+      write: () => Unit,
+      uniformClock: Option[String] = None,
+      textWindow: Option[ExactTextCdf.ClockedWindow] = None
+  ) extends Result
   final case class RangeUpdate(pinned: CdfCreateSnapshots.Captured, prepared: RangeAggregateState.Prepared)
       extends Result
 
@@ -188,7 +198,11 @@ private[commands] object ClockedCdf {
         RangeAggregateState.analyze(spark, snapshots, frozen).map(_ => RangeGroups(frozen))
       }.toOption.flatten
 
-  def requireComplete(actual: DataFrame, expected: DataFrame): Unit = {
+  def requireComplete(
+      actual: DataFrame,
+      expected: DataFrame,
+      mismatch: String = "The recorded clocked baseline is incomplete under strict file reads"
+  ): Unit = {
     def columns(frame: DataFrame) = frame.schema.fields.map(f => f.name -> f.dataType).toSeq
     require(columns(actual) == columns(expected), "Cannot verify a changed clocked baseline schema")
     val (left, right) = (FloatingPointBits.comparable(actual), FloatingPointBits.comparable(expected))
@@ -197,7 +211,7 @@ private[commands] object ClockedCdf {
       difference.queryExecution.withCachedData.collectWithSubqueries { case _: InMemoryRelation => true }.isEmpty,
       "Cannot prove a clocked baseline from cached rows"
     )
-    require(difference.collect().isEmpty, "The recorded clocked baseline is incomplete under strict file reads")
+    require(difference.collect().isEmpty, mismatch)
   }
 
   // A settings match proves which options were used, not whether every file was actually read.
@@ -332,16 +346,10 @@ private[commands] object ClockedCdf {
       val target    = DeltaTableVersion.deltaLogOption(spark, meta.location).get
       val head      = target.update()
       require(meta.properties.get(MvMetadata.TargetDeltaTableIdKey).contains(head.metadata.id))
-      if (head.version != meta.lastVersion)
-        require(
-          CdfCreateSnapshots.verifyChanges(
-            target,
-            head.metadata.id,
-            meta.lastVersion,
-            head.version,
-            allowMaintenance = true
-          ) == head.version
-        )
+      require(
+        DeltaInputRefresh.provesMaintenance(target, meta.lastVersion, head),
+        "Unproven clocked target maintenance"
+      )
       val current = meta.copy(lastVersion = head.version)
       require(
         head.metadata.schema.fields.map(f => f.name -> f.dataType).toSeq == plan.frozen.output.map(a =>
@@ -352,6 +360,18 @@ private[commands] object ClockedCdf {
         require(!usesRanges, "Cannot verify a lenient range-state baseline")
         verifyBaseline(spark, query, last, pinned.before(batches), head, head.version)
       }
+      val textWindow = pinned.sources.exists(plan.textWindow)
+      if (textWindow && proofQuery.isEmpty) {
+        val prior = pinned.before(batches)
+        val cut   = new ExactTextCdf.ClockedWindow(meta, prior, meta.properties(Property))
+        if (
+          !cut.known && prior.properties
+            .get(CdfCreateSnapshots.Property) != meta.properties.get(CdfCreateSnapshots.Property)
+        ) {
+          verifyBaseline(spark, spark.sql(meta.querySql).queryExecution.analyzed, last, prior, head, meta.lastVersion)
+          cut.remember(meta.lastVersion)
+        }
+      }
       changes(
         Inputs(
           spark,
@@ -360,12 +380,9 @@ private[commands] object ClockedCdf {
           snapshots,
           batches,
           batch => {
-            val rows = readChanges(spark, inputs(batch.baseTable), batch, locked, plan.byteExactOrder)
-            if (!plan.byteExactOrder)
-              collected.get(batch.baseTable).foreach { end =>
-                MvProjectionSource.verifyFeed(rows, batch.baseTable, batch.startVersionExclusive + 1L, end)
-              }
-            rows
+            val source = inputs(batch.baseTable)
+            val exact  = plan.byteExactOrder || plan.textWindow(source)
+            readChanges(spark, source, batch, locked, exact, collected = collected.get(batch.baseTable))
           },
           appends.nonEmpty || insertOnly,
           slice => writeSlice(current, slice),
@@ -373,7 +390,11 @@ private[commands] object ClockedCdf {
           checkOutput = checkOutput
         ),
         head
-      )
+      ).map {
+        case u: Update if textWindow =>
+          u.copy(textWindow = Some(new ExactTextCdf.ClockedWindow(meta, pinned, state(Property))))
+        case other => other
+      }
     }
   }
 
@@ -382,7 +403,9 @@ private[commands] object ClockedCdf {
       source: CdfCreateSnapshots.Source,
       batch: CdfChangeBatch,
       locked: Map[String, CdfChangePropagation.ResolvedSource],
-      byteExact: Boolean
+      byteExact: Boolean,
+      includeTimestamp: Boolean = false,
+      collected: Option[Snapshot] = None
   ): DataFrame = {
     val raw = if (byteExact) {
       // DeltaCDFRelation converts strings to JVM Rows. Use its underlying
@@ -401,18 +424,30 @@ private[commands] object ClockedCdf {
         readSchemaSnapshot = Some(end)
       )
     } else
-      spark.read
-        .format("delta")
-        .option("ignoreMissingFiles", "false")
-        .option("ignoreCorruptFiles", "false")
-        .option("readChangeFeed", "true")
-        .option("startingVersion", batch.startVersionExclusive + 1L)
-        .option("endingVersion", source.version)
-        .load(source.dataPath)
+      collected.fold(
+        spark.read
+          .format("delta")
+          .option("ignoreMissingFiles", "false")
+          .option("ignoreCorruptFiles", "false")
+          .option("readChangeFeed", "true")
+          .option("startingVersion", batch.startVersionExclusive + 1L)
+          .option("endingVersion", source.version)
+          .load(source.dataPath)
+      ) { end =>
+        require(
+          end.version == source.version && end.metadata.id == source.tableId &&
+            MvCommandHelper.normalizeDeltaPath(end.deltaLog.dataPath) ==
+            MvCommandHelper.normalizeDeltaPath(new Path(source.dataPath)),
+          s"Clocked CDF source '${source.name}' did not bind the collected CDF range: captured " +
+            s"${source.dataPath} (id=${source.tableId}, version=${source.version}), collected " +
+            s"${end.deltaLog.dataPath} (id=${end.metadata.id}, version=${end.version})"
+        )
+        CollectedChangeFeed.read(spark, source.name, batch.startVersionExclusive + 1L, end)
+      }
     MvProjectionSource.project(
       raw,
       source.schema,
-      Seq("_change_type"),
+      if (includeTimestamp) Seq("_change_type", "_commit_timestamp") else Seq("_change_type"),
       locked
         .get(source.name)
         .fold(MvProjectionSource.outputNames(spark, source.name))(s =>

@@ -813,11 +813,16 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     s"SELECT ${hint}openivm_r.* FROM $relation openivm_r LEFT SEMI JOIN ${quote(keysView)} openivm_k ON $on"
   }
 
-  /** Whether every column can be compared by its exact value; keys must not need raw-bit grouping. */
+  /** Only the compiler's left-join owner can select a floating equality class. */
   def comparable(schema: StructType, keys: Seq[String]): Boolean = {
     val resolver = (a: String, b: String) => a.equalsIgnoreCase(b)
     schema.fields.forall(f => CdfNetChangeGrouping.supports(f.dataType)) &&
-    keys.forall(k => schema.fields.exists(f => resolver(f.name, k) && CdfNetChangeGrouping.lossless(f.dataType)))
+    keys.forall(k =>
+      schema.fields.exists(f =>
+        resolver(f.name, k) && (CdfNetChangeGrouping.lossless(f.dataType) ||
+          (keys.size == 1 && LeftJoinAffectedKeys.floatingOwner(f.name, f.dataType)))
+      )
+    )
   }
 
   /** Keys whose recomputed rows differ, as a multiset with exact floating-point bits, from the stored rows. */
@@ -828,8 +833,11 @@ private[commands] object WindowActiveKeys extends PredicateHelper {
     val cols   = fields.map(f => col(quote(f.name)))
     val signed =
       recomputed.select(cols :+ lit(1L).as(sign): _*).unionByName(stored.select(cols :+ lit(-1L).as(sign): _*))
-    val keyCols   = keys.map(k => col(quote(k)))
-    val valueCols = fields.filterNot(f => keys.exists(_.equalsIgnoreCase(f.name))).map(CdfNetChangeGrouping.key)
+    val keyCols = keys.map(k => col(quote(k)))
+    // Keep the raw bits as well as the SQL key until equal row copies have cancelled.
+    val valueCols = fields
+      .filterNot(f => CdfNetChangeGrouping.lossless(f.dataType) && keys.exists(_.equalsIgnoreCase(f.name)))
+      .map(CdfNetChangeGrouping.key)
     signed
       .groupBy(keyCols ++ valueCols: _*)
       .agg(sum(col(sign)).as(net))

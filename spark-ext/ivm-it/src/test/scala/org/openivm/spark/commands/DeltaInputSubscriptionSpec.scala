@@ -214,6 +214,45 @@ class DeltaInputSubscriptionSpec extends IvmParitySpecBase("delta-input-subscrip
     } finally saved.fold(spark.conf.unset(key))(spark.conf.set(key, _))
   }
 
+  it("replays a whole partitioned reload once or refuses before publishing a skipping cut") {
+    val raw = "dsu_reload_source"
+    spark.sql(
+      s"CREATE TABLE $raw (id INT, p STRING) USING DELTA PARTITIONED BY (p) " +
+        "TBLPROPERTIES ('delta.enableChangeDataFeed'='true')"
+    )
+    sql(s"INSERT INTO $raw VALUES (1,'x'),(2,'y')")
+    val views = for (mode <- Seq("cdf", "log"); skip <- Seq(false, true)) yield {
+      val view = s"dsu_reload_${mode}_$skip"
+      create(view, s"SELECT id, p FROM $raw WITH ('changeFeedMode'='$mode','skipChangeCommits'='$skip')")
+      val id      = spark.sessionState.sqlParser.parseTableIdentifier(view)
+      val before  = MvCatalog.lookup(spark, id).get.changeWatermarks
+      val version = mvDataVersion(view)
+      def check(reload: Boolean): Unit = withClue(s"$view reload=$reload: ") {
+        if (skip && io.delta.VERSION != "4.2.0") {
+          intercept[IllegalArgumentException](guarded(view)).getMessage should include(
+            "Ambiguous partitioned Delta overwrite"
+          )
+          mvDataVersion(view) shouldBe version
+          MvCatalog.lookup(spark, id).get.changeWatermarks shouldBe before
+          assertMvCorrect(view, "SELECT * FROM VALUES (1,'x'),(2,'y') AS t(id,p)")
+        } else {
+          val row = guarded(view)
+          if (reload) row.getString(6) shouldBe "whole_source_overwrite"
+          else row.getString(5) shouldBe "incremental_executed"
+          assertMvCorrect(view, s"SELECT * FROM $raw")
+          val current = mvDataVersion(view)
+          guarded(view).getString(5) shouldBe "no_pending_deltas"
+          mvDataVersion(view) shouldBe current
+        }
+      }
+      check _
+    }
+    sql(s"INSERT OVERWRITE TABLE $raw VALUES (101,'x'),(101,'x'),(102,'y')")
+    views.foreach(_(true))
+    sql(s"INSERT INTO $raw VALUES (900,'y')")
+    views.foreach(_(false))
+  }
+
   it("refuses contradictory source policies, unavailable feeds and managed aliases before publication") {
     val table = "dsu_guard_src"
     val mv    = "dsu_guard_mv"

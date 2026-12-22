@@ -14,7 +14,11 @@ private[spark] object SqlSettingsDigestInput {
   private val SetPrefix = "set:"
 
   private def raw(spark: SparkSession): Map[String, String] = {
-    val conf    = spark.sessionState.conf
+    val state = spark.sessionState
+    // Building the analyzer runs the session extensions, and Delta's enable Parquet field-id reads.
+    // Build it first, so a session reports the same settings before and after its first query.
+    require(state.analyzer != null)
+    val conf    = state.conf
     val defined = conf.getAllDefinedConfs.map(entry => entry._1 -> entry._2).toMap
     defined ++ conf.getAllConfs
   }
@@ -40,4 +44,18 @@ private[spark] object SqlSettingsDigestInput {
       case _                                  => all
     }
   }
+
+  // Public settings a Spark line declares lazily, with their defaults. Spark 4.1 registers the map-key
+  // collation default on first use, e.g. on a session's first ALTER TABLE ADD COLUMNS.
+  private val LazyDefaults = Seq(("4.1.", "spark.sql.collation.allowInMapKeys", "false"))
+
+  /** `input` as a digest should record it, then as one captured before Spark registered a lazily declared
+    * default may have: without that default.
+    */
+  def registrations(spark: SparkSession, input: Map[String, String]): List[Map[String, String]] =
+    LazyDefaults.foldLeft(List(input)) { case (inputs, (line, key, default)) =>
+      if (spark.version.startsWith(line) && input.get(key).forall(_ == default))
+        inputs.map(_.updated(key, default)) ++ inputs.map(_ - key)
+      else inputs
+    }
 }

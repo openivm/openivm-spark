@@ -323,6 +323,65 @@ class WindowStateCatalogSpec extends AnyFunSpec with BeforeAndAfterAll with Matc
       }
     }
 
+    it("reuses grouped state written before Spark registered a lazily declared setting") {
+      import com.fasterxml.jackson.databind.ObjectMapper
+      import org.apache.spark.sql.{DataFrame, Row}
+      import org.apache.spark.sql.functions._
+      import org.apache.spark.sql.types._
+      import org.openivm.spark.common.rocksdb.OpenIvmRocksDBBatchOps
+      import java.security.MessageDigest
+      val schema                 = new StructType().add("g", LongType).add("v", LongType)
+      def summary(df: DataFrame) = df.groupBy("g").agg(count(lit(1L)).as("n"), countDistinct(col("v")).as("d"))
+      def fingerprint(input: Map[String, String]): String = {
+        val sql = input.toVector
+          .filter { case (key, _) =>
+            key.startsWith("spark.sql.") && key != "spark.sql.adaptive.autoBroadcastJoinThreshold"
+          }
+          .sortBy(_._1)
+        val encoded = new ObjectMapper().writeValueAsBytes(sql.map { case (k, v) => Array(k, v) }.toArray)
+        spark.version + ":" + MessageDigest.getInstance("SHA-256").digest(encoded).map(b => f"${b & 255}%02x").mkString
+      }
+      // A session's first ALTER TABLE ADD COLUMNS registers Spark 4.1's map-key collation default.
+      spark.sql("CREATE TABLE lazy_grouped_columns (k INT) USING parquet")
+      spark.sql("ALTER TABLE lazy_grouped_columns ADD COLUMNS (v INT)")
+      val view = "default.lazy_grouped"
+      def newState() = new GroupedDistinctState(
+        spark,
+        view,
+        "lazy",
+        schema,
+        summary(spark.createDataFrame(java.util.Collections.emptyList[Row](), schema)).schema,
+        Vector("g"),
+        "n",
+        Vector("v" -> "d")
+      )
+      val state = newState()
+      try {
+        state
+          .prepareBootstrap(summary(spark.createDataFrame(Seq(Row(1L, 1L)).asJava, schema)), "0")
+          .publish(Array[Byte](0))
+        val db = OpenIvmRocksDBRegistry.getOrOpen(
+          spark,
+          OpenIvmStatePaths.perMvDbPath(spark, view),
+          OpenIvmStatePaths.PerMvColumnFamilies
+        )
+        val key     = RocksDBCodec.utf8("grouped_distinct:v1:header")
+        val mapper  = new ObjectMapper()
+        val header  = mapper.readTree(db.get("default", key).get)
+        val input   = SqlSettingsDigestInput(spark)
+        val written = fingerprint(input)
+        val earlier = fingerprint(input - "spark.sql.collation.allowInMapKeys")
+        header.get(0).asText() should endWith("\n" + written)
+        (earlier != written) shouldBe spark.version.startsWith("4.1.")
+        val identity  = header.get(0).asText().stripSuffix(written) + earlier
+        val rewritten = Array(identity, header.get(1).asText(), header.get(2).asText())
+        db.withBatch(batch =>
+          OpenIvmRocksDBBatchOps.put(db, batch, "default", key, mapper.writeValueAsBytes(rewritten))
+        )
+        newState().cachedSize("0") shouldBe 0L
+      } finally state.close()
+    }
+
     it("preserves timestamp and timestamp-NTZ microseconds in grouped snapshots and refreshes") {
       import org.apache.spark.sql.DataFrame
       import org.apache.spark.sql.functions._

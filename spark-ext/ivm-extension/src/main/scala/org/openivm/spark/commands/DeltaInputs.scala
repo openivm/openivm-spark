@@ -418,6 +418,19 @@ private[commands] object DeltaInputs {
     state
   }
 
+  def exactCdf(meta: MvMetadata): Boolean = {
+    val inputs = readCut(meta.properties(Property)).get("sources")
+    inputs.size() == 1 && inputs.get(0).path("change_feed_mode").asText() == "cdf" &&
+    inputs.get(0).path("skip_change_commits").isBoolean && !inputs.get(0).get("skip_change_commits").asBoolean()
+  }
+
+  def advancedWindowCdf(encoded: String, sources: Set[String]): Boolean =
+    sources.nonEmpty && readCut(encoded).get("sources").elements().asScala.exists { node =>
+      sources(node.path("name").asText()) && node.path("change_feed_mode").asText() == "cdf" &&
+      !node.path("skip_change_commits").asBoolean(true) &&
+      node.path("version").asLong(-1L) != node.path("baseline_version").asLong(-1L)
+    }
+
   def definition(properties: Map[String, String]): String =
     readCut(properties(Property)).get("definition").asText()
 
@@ -502,7 +515,8 @@ private[commands] object DeltaInputs {
       target: Snapshot,
       winner: Option[String] = None,
       checkWinner: Option[Captured => Unit] = None,
-      provenExact: Boolean = false
+      provenExact: Boolean = false,
+      exactText: Boolean = false
   ): Cut = {
     val plan     = program.plan
     val view     = MvCommandHelper.metaName(meta.name)
@@ -569,11 +583,11 @@ private[commands] object DeltaInputs {
       case (name, change)
           if compare(name) || (change.accepted.nonEmpty && (!overwrite || old(name).rule.policy.skip)) =>
         val p = old(name)
-        // Only transient owner discovery uses the raw images. Payloads come from the pinned snapshot.
+        // Owner probes use the raw images transiently; their payloads come from the pinned snapshot.
         val raw = plan.byteExactOwnerProbes && !p.rule.policy.skip && p.rule.policy.mode == "cdf" &&
           WindowPartitionKeys.containsText(p.source.schema)
         name -> MvProjectionSource.project(
-          change.read(spark, byteExact = raw || p.rawWinner),
+          change.read(spark, byteExact = raw || p.rawWinner || exactText),
           p.source.schema,
           Seq("_change_type"),
           MvProjectionSource.outputNames(spark, name)

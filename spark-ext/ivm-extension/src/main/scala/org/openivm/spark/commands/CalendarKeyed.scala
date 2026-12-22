@@ -545,6 +545,7 @@ private[commands] object CalendarKeyed extends PredicateHelper {
         extrema.isEmpty && projected.isEmpty && !flag.exists(_.perRefresh) &&
         ((boundaries.isEmpty && flag.isEmpty) || day(previous) == today)
 
+    override def byteExactOwnerProbes: Boolean      = ranked && projected.nonEmpty
     override def beforeImagePlans: Seq[LogicalPlan] = grid.toSeq.map(_.bounds)
 
     def changes(input: Inputs): Option[Update] = {

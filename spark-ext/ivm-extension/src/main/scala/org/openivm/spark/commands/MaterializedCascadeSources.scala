@@ -73,7 +73,7 @@ private[spark] final class MaterializedCascadeSources(spark: SparkSession) {
       replacements.getOrElseUpdate(
         source,
         StagingCatalog
-          .collectFor(spark, key, Seq(source), meta.sourceWatermarks)
+          .collectForView(spark, key, Seq(source), meta.changeWatermarks)
           .exists(_.opType == StagingDelta.OpTypes.Overwrite)
       )
 

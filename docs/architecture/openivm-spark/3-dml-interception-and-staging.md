@@ -526,6 +526,7 @@ Decoded schema:
 | ------------------------------ | -------------------------------------------------------------- | ----------------------------------------------------- |
 | per-base RocksDB, `staging` CF | composite `(txnTsMillis: Long big-endian, stagingPath: UTF-8)` | composite `(opType: UTF-8)`                           |
 | per-base RocksDB, `ledger` CF  | `source`                                                       | composite `(deltaTableId: UTF-8, version: Long big-endian)` |
+| per-base RocksDB, `ledger` CF  | `stamp`                                                        | highest assigned `txnTsMillis` (`Long` big-endian)    |
 | per-base RocksDB, `gc` CF      | `stagingPath: UTF-8` of a pruned record                        | empty                                                 |
 
 The index DB's `table_index` CF maps `baseTable -> baseDbPath`, written at
